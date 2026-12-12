@@ -146,3 +146,35 @@ cargo test -p jewel-orchestrator
 JEWEL_DATA_DIR=./data cargo run -p jewel-server -- serve
 curl http://127.0.0.1:3000/healthz
 ```
+
+## M7 打包、备份与加固（基础能力已实现）
+
+### 已实现
+
+- `jewel-server backup --output <目录>` 将 WAL checkpoint 后的 SQLite 数据库、bare repositories 和 manifest 一起保存。
+- `jewel-server restore --input <目录>` 校验备份结构后以临时文件切换数据库，并恢复仓库文件。
+- HTTP `/metrics` 提供 Prometheus 文本格式的基础进程指标；`serve`/`migrate` 会自动创建数据目录。
+- CI 同时运行 Rust 质量门禁和 `agent/` Python 测试；供应链检查仍由 CI 执行。
+
+### 未实现
+
+- Dockerfile、docker-compose、musl 发布物/SBOM、非 root 容器、完整 E2E、速率限制/CSRF、安全响应头和系统性密钥扫描。
+- 真实 M1–M6 API/SSH/Agent/Actions/部署连接和前端完整页面。
+
+### 已知问题
+
+- 当前 backup/restore 不包含主密钥，符合密钥单独保管原则；恢复前应停止 Jewel 服务，避免运行中的写入覆盖恢复结果。
+- `/metrics` 目前是基础占位指标，真实 Run、队列、网关、部署和服务器指标需在持久化服务接入后补齐。
+
+### 测试结果
+
+- `cargo fmt --all -- --check`、`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- Python `pytest agent` 通过（2 tests）。备份/恢复 smoke test 通过。
+
+### 演示命令
+
+```sh
+cargo run -p jewel-server -- migrate
+cargo run -p jewel-server -- backup --output ./backup
+cargo run -p jewel-server -- restore --input ./backup
+```

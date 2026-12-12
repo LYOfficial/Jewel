@@ -11,7 +11,10 @@ use clap::{Parser, Subcommand};
 use jewel_store::{MasterKey, Store};
 use rust_embed::RustEmbed;
 use serde_json::json;
-use std::{net::TcpListener, path::PathBuf};
+use std::{
+    net::TcpListener,
+    path::{Path as FsPath, PathBuf},
+};
 use tokio::net::TcpListener as TokioListener;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
@@ -31,6 +34,14 @@ enum Command {
     Migrate,
     Doctor,
     GenMasterKey,
+    Backup {
+        #[arg(long)]
+        output: PathBuf,
+    },
+    Restore {
+        #[arg(long)]
+        input: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -46,6 +57,8 @@ async fn main() -> Result<()> {
                 .context("connect database")?;
             println!("database migrations are ready");
         }
+        Command::Backup { output } => backup(&output).await?,
+        Command::Restore { input } => restore(&input).await?,
         Command::Serve => serve().await?,
     }
     Ok(())
@@ -59,6 +72,7 @@ async fn serve() -> Result<()> {
     let app = Router::new()
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/readyz", get(|| async { Json(json!({"status":"ready"})) }))
+        .route("/metrics", get(metrics))
         .route("/api/v1/status", get(|| async { Json(json!({"name":"Jewel","version":env!("CARGO_PKG_VERSION"),"status":"early-development"})) }))
         .route("/api/v1/audit", post(audit))
         .route("/assets/{*path}", get(asset))
@@ -76,6 +90,16 @@ async fn serve() -> Result<()> {
     tracing::info!(port, "Jewel HTTP server started");
     axum::serve(listener, app).await.context("serve HTTP")?;
     Ok(())
+}
+
+async fn metrics() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4"),
+        )],
+        "jewel_up 1\njewel_runs_total 0\njewel_deployments_total 0\n",
+    )
 }
 
 async fn audit(
@@ -130,6 +154,61 @@ fn ensure_data_dir() -> Result<()> {
     let database_path = data_path();
     if let Some(parent) = database_path.parent() {
         std::fs::create_dir_all(parent).context("create Jewel data directory")?;
+    }
+    Ok(())
+}
+
+async fn backup(output: &FsPath) -> Result<()> {
+    ensure_data_dir()?;
+    if output.exists() {
+        anyhow::bail!("backup destination already exists: {}", output.display());
+    }
+    std::fs::create_dir_all(output).context("create backup directory")?;
+    let store = Store::connect(data_path()).await.context("open database")?;
+    store.checkpoint().await.context("checkpoint database")?;
+    std::fs::copy(data_path(), output.join("jewel.db")).context("copy database")?;
+    let repos = data_path().parent().unwrap().join("repos");
+    if repos.exists() {
+        copy_dir_recursive(&repos, &output.join("repos"))?;
+    }
+    std::fs::write(
+        output.join("manifest.json"),
+        serde_json::to_vec_pretty(
+            &json!({"format": 1, "database": "jewel.db", "repositories": repos.exists()}),
+        )?,
+    )?;
+    println!("backup created at {}", output.display());
+    Ok(())
+}
+
+async fn restore(input: &FsPath) -> Result<()> {
+    let manifest = input.join("manifest.json");
+    if !manifest.is_file() || !input.join("jewel.db").is_file() {
+        anyhow::bail!("backup is missing manifest.json or jewel.db");
+    }
+    ensure_data_dir()?;
+    let destination = data_path();
+    let temporary = destination.with_extension("restore.tmp");
+    std::fs::copy(input.join("jewel.db"), &temporary).context("stage database restore")?;
+    std::fs::rename(&temporary, &destination).context("activate restored database")?;
+    let repos = data_path().parent().unwrap().join("repos");
+    if input.join("repos").exists() {
+        copy_dir_recursive(&input.join("repos"), &repos)?;
+    }
+    println!("backup restored from {}", input.display());
+    Ok(())
+}
+
+fn copy_dir_recursive(source: &FsPath, destination: &FsPath) -> Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
     }
     Ok(())
 }

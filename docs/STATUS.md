@@ -18,7 +18,7 @@
 ### 已实现
 
 - Cargo workspace 与主提示词要求的 12 个 Rust crate 骨架。
-- `jewel-core` 的 UUIDv7 ID 新类型、UTC 时间别名、Run 状态迁移基础与日志脱敏函数。
+- `jewel-core` 的 UUIDv7 ID 新类型、UTC `jiff::Timestamp` 时间别名、Run 状态迁移基础与日志脱敏函数。
 - `jewel-store` 的 SQLite WAL 连接、只追加 AuditLog 写入和 XChaCha20-Poly1305 信封加解密基元。
 - `jewel-server` 的 `serve`、`migrate`、`doctor`、`gen-master-key` 命令骨架。
 - GPL 标识、基本工程约定、首批 ADR 与 CI 骨架文档。
@@ -36,7 +36,7 @@
 ### 测试结果
 
 - 已通过：`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`。
-- `cargo deny` 当前未安装，未执行该检查；CI 配置已预留依赖审计步骤。
+- `cargo deny check` 已通过；当前仅保留重复依赖与未使用许可证白名单提示。
 
 ## M4 Agent 运行时与网关（离线核心已完成）
 
@@ -173,6 +173,7 @@ curl http://127.0.0.1:3000/healthz
 - `cargo fmt --all -- --check`、`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - Python `pytest agent` 通过（2 tests）。备份/恢复 smoke test 通过。
 - `docker compose config` 已通过；容器镜像构建与 Linux Docker E2E 需在本机 Docker daemon 可用时继续执行。
+- GitHub Actions 最近运行的 Rust 编译、测试、Clippy 已通过；此前失败原因为 `cargo deny` 检出 `libsqlite3-sys`/`chrono` advisories，已升级 SQLx/SQLite 并改用 jiff。
 
 ### 演示命令
 

@@ -1,5 +1,18 @@
 # Jewel 状态
 
+## M1 Forge 核心（已完成可验证核心）
+
+### 已实现
+
+- `jewel-core` 身份、组织成员与角色权限模型，以及 Repository、Issue、Pull Request、Review 领域类型。
+- M11 外部身份/对象与检查、标签等扩展字段预留。
+- `jewel-git` 安全路径约束、bare 仓库初始化和无 shell 的 upload-pack/receive-pack 接口。
+- 相关单元测试与实现边界说明见 `docs/REFERENCES.md`。
+
+### 未实现
+
+- Smart HTTP、SSH 全功能协议服务、Forge 持久化 CRUD 与外部平台同步。
+
 ## M0 工程脚手架（已完成）
 
 ### 已实现
@@ -24,6 +37,28 @@
 
 - 已通过：`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`。
 - `cargo deny` 当前未安装，未执行该检查；CI 配置已预留依赖审计步骤。
+
+## M4 Agent 运行时与网关（离线核心已完成）
+
+- `jewel-gateway` 提供 `ModelProfile` 与上下文、输出、短期令牌预算校验。
+- `agent/` 提供规范事件、工具 allow-list、提示数据边界、mock loop 与脱敏 checkpoint。
+- 外部 CLI/ACP 适配未实现；当前实现不宣称具备外部连接能力。
+
+## M2 SSH 服务器池与节点 RPC（核心边界已实现）
+
+### 已实现
+
+- `jewel-ssh`：服务器模型、必需的 OpenSSH host-key 指纹确认、相对路径安全校验、argv 命令模型、sandbox 后端选择与确定性单测。
+- `jewel-node`：NDJSON JSON-RPC 请求/响应编解码、部署步骤与 revision 幂等计划模型、健康/容量感知且稳定的节点调度选择与单测。
+
+### 明确未实现
+
+- 尚未实现 `russh` 网络客户端、连接池、远程执行或真实 host-key 读取；当前 crate 只提供其适配器必须遵守的可验证策略边界。
+- 尚未实现 Docker Compose 集成、sandbox 进程启动、节点 daemon 生命周期和持久化部署状态。
+
+### ADR
+
+- M2 采用 argv 而不是 shell 字符串，并把 host-key 指纹确认置于连接适配器之前；NDJSON 每行一个 JSON 值，部署 revision 是重试幂等键。详见 `docs/adr/0006-m2-node-boundaries.md`。
 
 ### 演示命令
 

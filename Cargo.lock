@@ -806,6 +806,10 @@ dependencies = [
 [[package]]
 name = "jewel-gateway"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+]
 
 [[package]]
 name = "jewel-git"
@@ -820,6 +824,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -851,6 +856,7 @@ dependencies = [
 name = "jewel-ssh"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "thiserror",
 ]
 

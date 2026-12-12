@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Domain primitives shared by Jewel services.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp as JiffTimestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
@@ -47,7 +47,7 @@ id_type!(DeploymentId);
 id_type!(IssueId);
 id_type!(PullRequestId);
 id_type!(ReviewId);
-pub type Timestamp = DateTime<Utc>;
+pub type Timestamp = JiffTimestamp;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct User {

@@ -18,7 +18,7 @@
 ### 已实现
 
 - Cargo workspace 与主提示词要求的 12 个 Rust crate 骨架。
-- `jewel-core` 的 UUIDv7 ID 新类型、UTC 时间别名、Run 状态迁移基础与日志脱敏函数。
+- `jewel-core` 的 UUIDv7 ID 新类型、UTC `jiff::Timestamp` 时间别名、Run 状态迁移基础与日志脱敏函数。
 - `jewel-store` 的 SQLite WAL 连接、只追加 AuditLog 写入和 XChaCha20-Poly1305 信封加解密基元。
 - `jewel-server` 的 `serve`、`migrate`、`doctor`、`gen-master-key` 命令骨架。
 - GPL 标识、基本工程约定、首批 ADR 与 CI 骨架文档。
@@ -36,7 +36,7 @@
 ### 测试结果
 
 - 已通过：`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`。
-- `cargo deny` 当前未安装，未执行该检查；CI 配置已预留依赖审计步骤。
+- `cargo deny check` 已通过；当前仅保留重复依赖与未使用许可证白名单提示。
 
 ## M4 Agent 运行时与网关（离线核心已完成）
 
@@ -119,4 +119,68 @@ cargo test -p jewel-actions
 
 ```sh
 cargo test -p jewel-orchestrator
+```
+
+## M6 Web UI（首版可嵌入壳已完成）
+
+### 已实现
+
+- Rust 服务提供 `/healthz`、`/readyz`、`/api/v1/status`、审计写入入口和嵌入式静态 UI。
+- `web/dist` 提供无 Node 运行时依赖的工作台壳，含响应式布局、状态卡片、Run 列表和移动端底部导航。
+
+### 未实现
+
+- React/Vite 开发源、完整原型页面、真实 API 状态管理、SSE/WebSocket、编辑器与 Playwright 验收。
+
+### 已知问题
+
+- 当前 `web/dist` 是可运行的离线壳，Task 按钮暂不创建后端 Task；完整 SPA 构建链在后续小步补齐。
+
+### 测试结果
+
+- Rust workspace 的 build、test、clippy 和 fmt 检查通过。
+
+### 演示命令
+
+```sh
+JEWEL_DATA_DIR=./data cargo run -p jewel-server -- serve
+curl http://127.0.0.1:3000/healthz
+```
+
+## M7 打包、备份与加固（基础能力已实现）
+
+### 已实现
+
+- `jewel-server backup --output <目录>` 将 WAL checkpoint 后的 SQLite 数据库、bare repositories 和 manifest 一起保存。
+- `jewel-server restore --input <目录>` 校验备份结构后以临时文件切换数据库，并恢复仓库文件。
+- HTTP `/metrics` 提供 Prometheus 文本格式的基础进程指标；`serve`/`migrate` 会自动创建数据目录。
+- CI 同时运行 Rust 质量门禁和 `agent/` Python 测试；供应链检查仍由 CI 执行。
+- 提供非 root、多阶段 `Dockerfile`、Compose 服务、`.env.example` 和 `scripts/e2e-demo.sh` 基础 smoke E2E。
+- 新增 `docs/ARCHITECTURE.md`、`docs/API.md`、`docs/OPERATIONS.md`、`docs/SECURITY.md`。
+
+### 未实现
+
+- Dockerfile、docker-compose、musl 发布物/SBOM、非 root 容器、完整 E2E、速率限制/CSRF、安全响应头和系统性密钥扫描。
+- 真实 M1–M6 API/SSH/Agent/Actions/部署连接和前端完整页面。
+
+### 已知问题
+
+- 当前 backup/restore 不包含主密钥，符合密钥单独保管原则；恢复前应停止 Jewel 服务，避免运行中的写入覆盖恢复结果。
+- `/metrics` 目前是基础占位指标，真实 Run、队列、网关、部署和服务器指标需在持久化服务接入后补齐。
+
+### 测试结果
+
+- `cargo fmt --all -- --check`、`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- Python `pytest agent` 通过（2 tests）。备份/恢复 smoke test 通过。
+- `docker compose config` 已通过；容器镜像构建与 Linux Docker E2E 需在本机 Docker daemon 可用时继续执行。
+- GitHub Actions 最近运行的 Rust 编译、测试、Clippy 已通过；此前失败原因为 `cargo deny` 检出 `libsqlite3-sys`/`chrono` advisories，已升级 SQLx/SQLite 并改用 jiff。
+
+### 演示命令
+
+```sh
+cargo run -p jewel-server -- migrate
+cargo run -p jewel-server -- backup --output ./backup
+cargo run -p jewel-server -- restore --input ./backup
+docker compose up -d --build
+sh scripts/e2e-demo.sh
 ```

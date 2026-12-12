@@ -53,6 +53,14 @@ impl Store {
             .await?;
         Ok(())
     }
+
+    /// Flush the WAL before an operator copies the database for a backup.
+    pub async fn checkpoint(&self) -> Result<(), StoreError> {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]

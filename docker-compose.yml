@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+services:
+  jewel:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: jewel:local
+    restart: unless-stopped
+    ports:
+      - "${JEWEL_HTTP_BIND:-3000}:3000"
+    environment:
+      JEWEL_DATA_DIR: /data
+      JEWEL_HTTP_PORT: 3000
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - jewel-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:3000/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  mock-llm:
+    image: python:3.11-slim
+    profiles: [demo]
+    command: ["python", "-m", "http.server", "8080"]
+    read_only: true
+    tmpfs:
+      - /tmp
+
+volumes:
+  jewel-data:

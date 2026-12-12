@@ -94,3 +94,29 @@ JEWEL_DATA_DIR=./data cargo run -p jewel-server -- doctor
 ```sh
 cargo test -p jewel-actions
 ```
+
+## M5 Run 编排（离线闭环已完成）
+
+### 已实现
+
+- `jewel-orchestrator` 提供 Task/Run、事件序号、审校结果、确定性门禁、返工上限和合并策略。
+- 默认 `human_required` 需要人工批准；健康检查失败会进入回滚终态。
+- 状态机图与 Rust 迁移事实源见 `docs/run-state-machine.md`。
+
+### 未实现
+
+- HTTP/SSE、数据库事务、真实 Agent/SSH/CI/部署适配、合并池和接管锁。
+
+### 已知问题
+
+- 当前闭环是可注入 transport 的领域编排核心，尚未连接网络服务与持久化仓储。
+
+### 测试结果
+
+- 已覆盖打回返工后批准、人工批准门禁、健康检查失败回滚和确定性门禁拒绝；workspace Rust 检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-orchestrator
+```

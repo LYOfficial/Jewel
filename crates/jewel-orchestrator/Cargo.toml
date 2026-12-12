@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 jewel-core = { path = "../jewel-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

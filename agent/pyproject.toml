@@ -1,0 +1,11 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "jewel-agent"
+version = "0.1.0"
+description = "Offline Jewel agent runtime primitives"
+requires-python = ">=3.11"
+license = {text = "GPL-3.0-or-later"}
+[tool.pytest.ini_options]
+pythonpath = ["."]

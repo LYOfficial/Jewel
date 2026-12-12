@@ -44,7 +44,145 @@ id_type!(RunId);
 id_type!(TaskId);
 id_type!(ServerId);
 id_type!(DeploymentId);
+id_type!(IssueId);
+id_type!(PullRequestId);
+id_type!(ReviewId);
 pub type Timestamp = DateTime<Utc>;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct User {
+    pub id: UserId,
+    pub username: String,
+    pub display_name: String,
+    /// Reserved for M11 external identity linking.
+    pub external_id: Option<String>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Organization {
+    pub id: OrgId,
+    pub name: String,
+    pub slug: String,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Owner,
+    Maintainer,
+    Developer,
+    Reporter,
+    Guest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Membership {
+    pub org_id: OrgId,
+    pub user_id: UserId,
+    pub role: Role,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Repository {
+    pub id: RepoId,
+    pub org_id: OrgId,
+    pub name: String,
+    pub default_branch: String,
+    pub is_archived: bool,
+    /// Reserved for M11 repository mirroring/provider integration.
+    pub external_id: Option<String>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IssueState {
+    Open,
+    Closed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Issue {
+    pub id: IssueId,
+    pub repo_id: RepoId,
+    pub author_id: UserId,
+    pub title: String,
+    pub body: String,
+    pub state: IssueState,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    /// Reserved for M11 labels, milestones, and external issue links.
+    pub external_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PullRequestState {
+    Open,
+    Closed,
+    Merged,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub id: PullRequestId,
+    pub repo_id: RepoId,
+    pub author_id: UserId,
+    pub title: String,
+    pub body: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub state: PullRequestState,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    /// Reserved for M11 checks, linked issues, and merge metadata.
+    pub external_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewDecision {
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Review {
+    pub id: ReviewId,
+    pub pull_request_id: PullRequestId,
+    pub reviewer_id: UserId,
+    pub decision: ReviewDecision,
+    pub body: String,
+    pub submitted_at: Timestamp,
+    /// Reserved for M11 inline comments and automated review provenance.
+    pub external_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Permission {
+    Read,
+    CreateIssue,
+    CreatePullRequest,
+    Review,
+    Merge,
+    Admin,
+}
+
+pub fn allows(role: Role, permission: Permission) -> bool {
+    use Permission::*;
+    match permission {
+        Read => true,
+        CreateIssue => !matches!(role, Role::Guest),
+        CreatePullRequest => matches!(role, Role::Owner | Role::Maintainer | Role::Developer),
+        Review => matches!(role, Role::Owner | Role::Maintainer | Role::Developer),
+        Merge => matches!(role, Role::Owner | Role::Maintainer),
+        Admin => matches!(role, Role::Owner),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -151,5 +289,15 @@ mod tests {
     #[test]
     fn sensitive_values_are_redacted() {
         assert_eq!(redact("api_key=secret"), "[REDACTED]");
+    }
+
+    #[test]
+    fn permissions_follow_role_boundaries() {
+        assert!(allows(Role::Guest, Permission::Read));
+        assert!(!allows(Role::Guest, Permission::CreateIssue));
+        assert!(allows(Role::Developer, Permission::CreatePullRequest));
+        assert!(!allows(Role::Developer, Permission::Merge));
+        assert!(allows(Role::Maintainer, Permission::Merge));
+        assert!(allows(Role::Owner, Permission::Admin));
     }
 }

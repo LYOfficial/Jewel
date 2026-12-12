@@ -4,3 +4,8 @@ version = "0.1.0"
 description = "Workflow parsing and job model"
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true

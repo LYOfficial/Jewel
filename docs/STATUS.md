@@ -1,5 +1,18 @@
 # Jewel 状态
 
+## M1 Forge 核心（已完成可验证核心）
+
+### 已实现
+
+- `jewel-core` 身份、组织成员与角色权限模型，以及 Repository、Issue、Pull Request、Review 领域类型。
+- M11 外部身份/对象与检查、标签等扩展字段预留。
+- `jewel-git` 安全路径约束、bare 仓库初始化和无 shell 的 upload-pack/receive-pack 接口。
+- 相关单元测试与实现边界说明见 `docs/REFERENCES.md`。
+
+### 未实现
+
+- Smart HTTP、SSH 全功能协议服务、Forge 持久化 CRUD 与外部平台同步。
+
 ## M0 工程脚手架（已完成）
 
 ### 已实现
@@ -25,10 +38,85 @@
 - 已通过：`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`。
 - `cargo deny` 当前未安装，未执行该检查；CI 配置已预留依赖审计步骤。
 
+## M4 Agent 运行时与网关（离线核心已完成）
+
+- `jewel-gateway` 提供 `ModelProfile` 与上下文、输出、短期令牌预算校验。
+- `agent/` 提供规范事件、工具 allow-list、提示数据边界、mock loop 与脱敏 checkpoint。
+- 外部 CLI/ACP 适配未实现；当前实现不宣称具备外部连接能力。
+
+## M2 SSH 服务器池与节点 RPC（核心边界已实现）
+
+### 已实现
+
+- `jewel-ssh`：服务器模型、必需的 OpenSSH host-key 指纹确认、相对路径安全校验、argv 命令模型、sandbox 后端选择与确定性单测。
+- `jewel-node`：NDJSON JSON-RPC 请求/响应编解码、部署步骤与 revision 幂等计划模型、健康/容量感知且稳定的节点调度选择与单测。
+
+### 明确未实现
+
+- 尚未实现 `russh` 网络客户端、连接池、远程执行或真实 host-key 读取；当前 crate 只提供其适配器必须遵守的可验证策略边界。
+- 尚未实现 Docker Compose 集成、sandbox 进程启动、节点 daemon 生命周期和持久化部署状态。
+
+### ADR
+
+- M2 采用 argv 而不是 shell 字符串，并把 host-key 指纹确认置于连接适配器之前；NDJSON 每行一个 JSON 值，部署 revision 是重试幂等键。详见 `docs/adr/0006-m2-node-boundaries.md`。
+
 ### 演示命令
 
 ```sh
 cargo run -p jewel-server -- gen-master-key
 JEWEL_DATA_DIR=./data cargo run -p jewel-server -- migrate
 JEWEL_DATA_DIR=./data cargo run -p jewel-server -- doctor
+```
+
+## M3 Actions 与部署策略（离线核心已完成）
+
+### 已实现
+
+- `jewel-actions` 支持三种 workflow 搜索目录、基础 job/step/env/needs 解析。
+- 对未知 action 明确报错，仅接受 `actions/checkout`，避免静默忽略不支持语法。
+- 提供部署策略与健康检查类型边界，供后续 M5 编排接入。
+
+### 未实现
+
+- Forgejo runner ConnectRPC、沙箱执行、日志持久化、密钥下发和真实远程部署。
+- 跨地域传输、租约回滚与 Docker Compose 部署。
+
+### 已知问题
+
+- 当前解析器是离线策略校验器，不是完整 GitHub Actions 解释器。
+
+### 测试结果
+
+- `cargo fmt --all -- --check`、`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-actions
+```
+
+## M5 Run 编排（离线闭环已完成）
+
+### 已实现
+
+- `jewel-orchestrator` 提供 Task/Run、事件序号、审校结果、确定性门禁、返工上限和合并策略。
+- 默认 `human_required` 需要人工批准；健康检查失败会进入回滚终态。
+- 状态机图与 Rust 迁移事实源见 `docs/run-state-machine.md`。
+
+### 未实现
+
+- HTTP/SSE、数据库事务、真实 Agent/SSH/CI/部署适配、合并池和接管锁。
+
+### 已知问题
+
+- 当前闭环是可注入 transport 的领域编排核心，尚未连接网络服务与持久化仓储。
+
+### 测试结果
+
+- 已覆盖打回返工后批准、人工批准门禁、健康检查失败回滚和确定性门禁拒绝；workspace Rust 检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-orchestrator
 ```

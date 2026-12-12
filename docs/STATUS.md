@@ -67,3 +67,30 @@ cargo run -p jewel-server -- gen-master-key
 JEWEL_DATA_DIR=./data cargo run -p jewel-server -- migrate
 JEWEL_DATA_DIR=./data cargo run -p jewel-server -- doctor
 ```
+
+## M3 Actions 与部署策略（离线核心已完成）
+
+### 已实现
+
+- `jewel-actions` 支持三种 workflow 搜索目录、基础 job/step/env/needs 解析。
+- 对未知 action 明确报错，仅接受 `actions/checkout`，避免静默忽略不支持语法。
+- 提供部署策略与健康检查类型边界，供后续 M5 编排接入。
+
+### 未实现
+
+- Forgejo runner ConnectRPC、沙箱执行、日志持久化、密钥下发和真实远程部署。
+- 跨地域传输、租约回滚与 Docker Compose 部署。
+
+### 已知问题
+
+- 当前解析器是离线策略校验器，不是完整 GitHub Actions 解释器。
+
+### 测试结果
+
+- `cargo fmt --all -- --check`、`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-actions
+```

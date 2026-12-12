@@ -120,3 +120,29 @@ cargo test -p jewel-actions
 ```sh
 cargo test -p jewel-orchestrator
 ```
+
+## M6 Web UI（首版可嵌入壳已完成）
+
+### 已实现
+
+- Rust 服务提供 `/healthz`、`/readyz`、`/api/v1/status`、审计写入入口和嵌入式静态 UI。
+- `web/dist` 提供无 Node 运行时依赖的工作台壳，含响应式布局、状态卡片、Run 列表和移动端底部导航。
+
+### 未实现
+
+- React/Vite 开发源、完整原型页面、真实 API 状态管理、SSE/WebSocket、编辑器与 Playwright 验收。
+
+### 已知问题
+
+- 当前 `web/dist` 是可运行的离线壳，Task 按钮暂不创建后端 Task；完整 SPA 构建链在后续小步补齐。
+
+### 测试结果
+
+- Rust workspace 的 build、test、clippy 和 fmt 检查通过。
+
+### 演示命令
+
+```sh
+JEWEL_DATA_DIR=./data cargo run -p jewel-server -- serve
+curl http://127.0.0.1:3000/healthz
+```

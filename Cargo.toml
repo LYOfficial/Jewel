@@ -15,6 +15,7 @@ rust-version = "1.82"
 
 [workspace.dependencies]
 anyhow = "1.0"
+axum = "0.8"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["clock", "serde"] }
@@ -24,9 +25,11 @@ rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
+rust-embed = "8.5"
 sqlx = { version = "0.8", default-features = false, features = ["chrono", "migrate", "runtime-tokio", "sqlite", "uuid"] }
 thiserror = "2.0"
 tokio = { version = "1.42", features = ["macros", "rt-multi-thread", "signal", "process", "net", "time"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1.11", features = ["serde", "v7"] }

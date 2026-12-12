@@ -1,0 +1,9 @@
+[package]
+name = "jewel-proxy"
+version = "0.1.0"
+description = "Reverse proxy engine boundary"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true

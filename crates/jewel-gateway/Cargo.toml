@@ -1,0 +1,6 @@
+[package]
+name = "jewel-gateway"
+version = "0.1.0"
+description = "LLM gateway domain boundary"
+edition.workspace = true
+license.workspace = true

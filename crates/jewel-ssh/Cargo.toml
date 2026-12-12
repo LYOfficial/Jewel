@@ -1,0 +1,9 @@
+[package]
+name = "jewel-ssh"
+version = "0.1.0"
+description = "SSH server pool and command boundaries"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true

@@ -1,0 +1,10 @@
+[advisories]
+version = 2
+
+[licenses]
+version = 2
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "GPL-3.0-or-later", "MIT", "MPL-2.0", "Unicode-3.0", "ISC", "Zlib"]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"

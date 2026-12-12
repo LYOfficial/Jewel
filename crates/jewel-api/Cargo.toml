@@ -1,0 +1,10 @@
+[package]
+name = "jewel-api"
+version = "0.1.0"
+description = "REST and event API boundary"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

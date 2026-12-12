@@ -1,0 +1,12 @@
+[package]
+name = "jewel-core"
+version = "0.1.0"
+description = "Jewel domain types and policies"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

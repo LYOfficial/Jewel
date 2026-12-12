@@ -1,0 +1,9 @@
+[package]
+name = "jewel-git"
+version = "0.1.0"
+description = "Bare Git repository primitives"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true

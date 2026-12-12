@@ -1,0 +1,13 @@
+[package]
+name = "jewel-server"
+version = "0.1.0"
+description = "Jewel single-binary server"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+jewel-store = { path = "../jewel-store" }
+tokio.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "jewel-orchestrator"
+version = "0.1.0"
+description = "Run orchestration boundary"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jewel-core = { path = "../jewel-core" }

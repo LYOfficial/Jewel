@@ -1,0 +1,10 @@
+[package]
+name = "jewel-node"
+version = "0.1.0"
+description = "Deployment node RPC boundary"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

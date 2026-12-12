@@ -155,6 +155,8 @@ curl http://127.0.0.1:3000/healthz
 - `jewel-server restore --input <目录>` 校验备份结构后以临时文件切换数据库，并恢复仓库文件。
 - HTTP `/metrics` 提供 Prometheus 文本格式的基础进程指标；`serve`/`migrate` 会自动创建数据目录。
 - CI 同时运行 Rust 质量门禁和 `agent/` Python 测试；供应链检查仍由 CI 执行。
+- 提供非 root、多阶段 `Dockerfile`、Compose 服务、`.env.example` 和 `scripts/e2e-demo.sh` 基础 smoke E2E。
+- 新增 `docs/ARCHITECTURE.md`、`docs/API.md`、`docs/OPERATIONS.md`、`docs/SECURITY.md`。
 
 ### 未实现
 
@@ -170,6 +172,7 @@ curl http://127.0.0.1:3000/healthz
 
 - `cargo fmt --all -- --check`、`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - Python `pytest agent` 通过（2 tests）。备份/恢复 smoke test 通过。
+- `docker compose config` 已通过；容器镜像构建与 Linux Docker E2E 需在本机 Docker daemon 可用时继续执行。
 
 ### 演示命令
 
@@ -177,4 +180,6 @@ curl http://127.0.0.1:3000/healthz
 cargo run -p jewel-server -- migrate
 cargo run -p jewel-server -- backup --output ./backup
 cargo run -p jewel-server -- restore --input ./backup
+docker compose up -d --build
+sh scripts/e2e-demo.sh
 ```

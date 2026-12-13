@@ -98,6 +98,7 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
+        .route("/logo.svg", get(logo))
         .route(
             "/api/v1/status",
             get(|| async {
@@ -1499,6 +1500,13 @@ async fn manifest() -> Response {
 async fn service_worker() -> Response {
     match WebAssets::get("sw.js") {
         Some(file) => ([(header::CONTENT_TYPE, "text/javascript")], file.data).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn logo() -> Response {
+    match WebAssets::get("logo.svg") {
+        Some(file) => ([(header::CONTENT_TYPE, "image/svg+xml")], file.data).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }

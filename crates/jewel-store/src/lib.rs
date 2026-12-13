@@ -606,6 +606,52 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_file(path);
     }
+
+    #[tokio::test]
+    async fn pull_request_merge_requires_an_approval() {
+        let path = std::env::temp_dir().join(format!("jewel-pr-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let pull_request = store
+            .create_pull_request(
+                "pr-1",
+                &CreatePullRequestInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "Add health version",
+                    body: "Expose a version from healthz",
+                    source_branch: "feature/health",
+                    target_branch: "main",
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.merge_pull_request(&pull_request.id).await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        store
+            .create_review(
+                "review-1",
+                &CreateReviewInput {
+                    pull_request_id: &pull_request.id,
+                    reviewer: "maintainer",
+                    decision: "approve",
+                    body: "looks good",
+                },
+            )
+            .await
+            .unwrap();
+        let merged = store.merge_pull_request(&pull_request.id).await.unwrap();
+        assert_eq!(merged.state, "merged");
+        assert_eq!(store.reviews(&pull_request.id).await.unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn encryption_round_trip_and_tamper_detection() {
         let key = MasterKey::generate();

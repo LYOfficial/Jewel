@@ -752,3 +752,60 @@ curl -I http://127.0.0.1:3000/logo.svg
 printf '%s\n' '{"id":1,"method":"node.health","params":{}}' | cargo run -q -p jewel-node
 COMPOSE_PROJECT_NAME=jewel-e2e sh scripts/e2e-demo.sh
 ```
+
+## M2 russh 纳管与节点探测垂直切片
+
+### 已实现
+
+- `jewel-ssh` 已接入 russh，使用固定 host-key SHA-256 指纹和私钥认证建立 SSH 会话。
+- 连接器通过固定的 `~/.jewel/bin/jewel-node` 命令交换 NDJSON，不接受远程 shell 命令字符串。
+- 新增服务器 host-key 指纹持久化、兼容旧数据库的列升级，以及 `POST /api/v1/servers/{id}/probe` 探测入口。探测成功或失败会更新服务器状态。
+
+### 未实现
+
+- 服务器添加向导尚未自动读取指纹并写入专用密钥，连接池、断线重连和远程 node 部署仍需接入。
+- 节点的 worktree、沙箱、反向隧道和部署 journal 尚未通过 SSH RPC 暴露。
+
+### 已知问题
+
+- 探测入口读取 `JEWEL_SSH_PRIVATE_KEY`，部署容器默认未配置该路径，未配置时会明确返回 503。
+- 旧服务器记录没有历史指纹，必须重新确认指纹后才能探测。
+
+### 测试结果
+
+- russh ring 后端通过 `cargo check --locked`、Clippy 和相关 crate 测试，避免 Windows 构建依赖 NASM。
+- 使用 208 服务器真实 OpenSSH host key、私钥和已部署的 `jewel-node` 完成 SSH 连接、指纹校验和 `node.health` 请求，返回 `status: ok`。
+
+### 演示命令
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/v1/servers/<server-id>/probe
+```
+
+## M6 主页原型图标补齐
+
+### 已实现
+
+- 主页指标卡恢复 Run、Pull Request、部署、费用四类线性 SVG 图标，并改为使用真实 API 统计值。
+- “待我处理”“运行中”“最近部署”卡片标题恢复原型图标，顶部恢复通知铃铛入口，侧栏继续使用 `design/logo/jewel.svg`。
+- 服务器表单补充主机指纹输入，服务器卡片的重新探测按钮调用探测 API。
+
+### 未实现
+
+- 通知铃铛当前只提供视觉入口，通知列表接口尚未接入。
+
+### 已知问题
+
+- 计费数据接口尚未接入，主页“今日花费”显示为未接入状态。
+
+### 测试结果
+
+- `npm run typecheck`、`npm run build` 通过，生成产物含主页 SVG 图标和 `/logo.svg` 引用。
+- `cargo fmt --check`、`cargo build --locked`、`cargo test --locked`、`cargo clippy --locked -- -D warnings` 通过。
+
+### 演示命令
+
+```sh
+docker compose up -d --build
+curl -I http://127.0.0.1:3000/logo.svg
+```

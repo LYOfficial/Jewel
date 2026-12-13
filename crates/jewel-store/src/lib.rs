@@ -128,6 +128,7 @@ pub struct ServerRecord {
     pub region: String,
     pub status: String,
     pub host_key_confirmed: i64,
+    pub host_key_fingerprint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -251,6 +252,7 @@ pub struct CreateServerInput<'a> {
     pub role: &'a str,
     pub region: &'a str,
     pub host_key_confirmed: bool,
+    pub host_key_fingerprint: &'a str,
 }
 
 #[derive(Debug, Clone)]
@@ -326,7 +328,21 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS external_identities (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, provider_user_id TEXT NOT NULL, login TEXT NOT NULL, verified_emails TEXT NOT NULL DEFAULT '[]', linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_user_id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, state TEXT NOT NULL, cursor TEXT, imported INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_items (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES import_jobs(id), source_url TEXT NOT NULL, target_owner TEXT NOT NULL, target_name TEXT NOT NULL, state TEXT NOT NULL, error TEXT, UNIQUE(job_id, source_url))").execute(&pool).await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0, host_key_fingerprint TEXT NOT NULL DEFAULT '')").execute(&pool).await?;
+        let server_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('servers')")
+                .fetch_all(&pool)
+                .await?;
+        if !server_columns
+            .iter()
+            .any(|column| column == "host_key_fingerprint")
+        {
+            sqlx::query(
+                "ALTER TABLE servers ADD COLUMN host_key_fingerprint TEXT NOT NULL DEFAULT ''",
+            )
+            .execute(&pool)
+            .await?;
+        }
         sqlx::query("CREATE TABLE IF NOT EXISTS model_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL, model TEXT NOT NULL, protocol TEXT NOT NULL, scope TEXT NOT NULL, harness TEXT NOT NULL, adaptation_status TEXT NOT NULL, api_key_last4 TEXT NOT NULL DEFAULT '')").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
@@ -878,7 +894,7 @@ impl Store {
         } else {
             "pending"
         };
-        sqlx::query("INSERT INTO servers (id, name, host, port, user, role, region, status, host_key_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        sqlx::query("INSERT INTO servers (id, name, host, port, user, role, region, status, host_key_confirmed, host_key_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(id)
             .bind(input.name)
             .bind(input.host)
@@ -888,6 +904,7 @@ impl Store {
             .bind(input.region)
             .bind(status)
             .bind(i64::from(input.host_key_confirmed))
+            .bind(input.host_key_fingerprint)
             .execute(&self.pool)
             .await
             .map_err(|error| match error {
@@ -902,7 +919,7 @@ impl Store {
     }
 
     pub async fn server(&self, id: &str) -> Result<ServerRecord, StoreError> {
-        sqlx::query_as("SELECT id, name, host, port, user, role, region, status, host_key_confirmed FROM servers WHERE id = ?")
+        sqlx::query_as("SELECT id, name, host, port, user, role, region, status, host_key_confirmed, host_key_fingerprint FROM servers WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -910,9 +927,26 @@ impl Store {
     }
 
     pub async fn servers(&self) -> Result<Vec<ServerRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT id, name, host, port, user, role, region, status, host_key_confirmed FROM servers ORDER BY name")
+        Ok(sqlx::query_as("SELECT id, name, host, port, user, role, region, status, host_key_confirmed, host_key_fingerprint FROM servers ORDER BY name")
             .fetch_all(&self.pool)
             .await?)
+    }
+
+    pub async fn update_server_status(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> Result<ServerRecord, StoreError> {
+        validate_name(status, "server status")?;
+        let result = sqlx::query("UPDATE servers SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.server(id).await
     }
 
     pub async fn create_model_profile(
@@ -1324,6 +1358,7 @@ mod tests {
                     role: "deploy",
                     region: "test",
                     host_key_confirmed: true,
+                    host_key_fingerprint: "SHA256:test",
                 },
             )
             .await

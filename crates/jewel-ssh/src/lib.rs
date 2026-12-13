@@ -4,7 +4,16 @@
 //! This crate deliberately contains no network client.  It models the data and
 //! checks that a future `russh` adapter must obey.
 
+use bytes::Bytes;
+use jewel_node::{decode_line, encode_line, RpcRequest, RpcResponse};
+use russh::{client, keys, Channel, ChannelMsg};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +137,164 @@ pub enum SandboxBackend {
     None,
     Bubblewrap,
     Docker,
+}
+
+#[derive(Debug, Clone)]
+pub struct SshConnectOptions {
+    pub server: SshServer,
+    pub private_key_path: PathBuf,
+    pub connect_timeout: Duration,
+}
+
+impl SshConnectOptions {
+    pub fn with_default_timeout(server: SshServer, private_key_path: PathBuf) -> Self {
+        Self {
+            server,
+            private_key_path,
+            connect_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum SshClientError {
+    #[error("invalid SSH server: {0}")]
+    InvalidServer(#[from] SshError),
+    #[error("could not load SSH private key: {0}")]
+    Key(#[from] keys::Error),
+    #[error("SSH connection failed: {0}")]
+    Ssh(#[from] russh::Error),
+    #[error("SSH connection timed out")]
+    Timeout,
+    #[error("SSH public-key authentication failed")]
+    Authentication,
+    #[error("host-key fingerprint mismatch: expected {expected}, got {actual}")]
+    FingerprintMismatch { expected: String, actual: String },
+    #[error("node protocol failed: {0}")]
+    Protocol(#[from] jewel_node::ProtocolError),
+    #[error("remote node channel closed")]
+    ChannelClosed,
+    #[error("remote node exited with status {0}")]
+    RemoteExit(u32),
+}
+
+struct ClientHandler {
+    expected_fingerprint: String,
+    observed_fingerprint: Arc<Mutex<Option<String>>>,
+}
+
+impl client::Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let actual = server_public_key
+            .public_key()
+            .fingerprint(ssh_key::HashAlg::Sha256)
+            .to_string();
+        if let Ok(mut observed) = self.observed_fingerprint.lock() {
+            *observed = Some(actual.clone());
+        }
+        Ok(normalize_fingerprint(&actual) == self.expected_fingerprint)
+    }
+}
+
+pub struct NodeSession {
+    channel: Channel<client::Msg>,
+    response_timeout: Duration,
+}
+
+impl NodeSession {
+    pub async fn connect(options: SshConnectOptions) -> Result<Self, SshClientError> {
+        options.server.validate()?;
+        let expected_fingerprint = normalize_fingerprint(&options.server.host_key_fingerprint);
+        let observed_fingerprint = Arc::new(Mutex::new(None));
+        let handler = ClientHandler {
+            expected_fingerprint: expected_fingerprint.clone(),
+            observed_fingerprint: observed_fingerprint.clone(),
+        };
+        let config = Arc::new(client::Config {
+            inactivity_timeout: Some(options.connect_timeout),
+            ..Default::default()
+        });
+        let address = (options.server.host.as_str(), options.server.port);
+        let mut session = match tokio::time::timeout(
+            options.connect_timeout,
+            client::connect(config, address, handler),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => return Err(SshClientError::Timeout),
+        };
+        let key = keys::load_secret_key(&options.private_key_path, None)?;
+        let authentication = session
+            .authenticate_publickey(
+                options.server.user,
+                keys::PrivateKeyWithHashAlg::new(
+                    Arc::new(key),
+                    session.best_supported_rsa_hash().await?.flatten(),
+                ),
+            )
+            .await?;
+        if !authentication.success() {
+            return Err(SshClientError::Authentication);
+        }
+        let channel = session.channel_open_session().await?;
+        channel.exec(true, b"~/.jewel/bin/jewel-node").await?;
+        if let Ok(observed) = observed_fingerprint.lock() {
+            if let Some(actual) = observed.clone() {
+                if normalize_fingerprint(&actual) != expected_fingerprint {
+                    return Err(SshClientError::FingerprintMismatch {
+                        expected: expected_fingerprint,
+                        actual,
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            channel,
+            response_timeout: Duration::from_secs(30),
+        })
+    }
+
+    pub async fn request(
+        &mut self,
+        request: RpcRequest<Value>,
+    ) -> Result<RpcResponse<Value>, SshClientError> {
+        let line = encode_line(&request)?;
+        self.channel
+            .data_bytes(Bytes::from(line))
+            .await
+            .map_err(SshClientError::Ssh)?;
+        let mut buffer = Vec::new();
+        loop {
+            let message = tokio::time::timeout(self.response_timeout, self.channel.wait())
+                .await
+                .map_err(|_| SshClientError::Timeout)?
+                .ok_or(SshClientError::ChannelClosed)?;
+            match message {
+                ChannelMsg::Data { data } => {
+                    buffer.extend_from_slice(data.as_ref());
+                    if let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+                        let line = String::from_utf8_lossy(&buffer[..newline]);
+                        return decode_line(&line).map_err(SshClientError::Protocol);
+                    }
+                }
+                ChannelMsg::ExitStatus { exit_status } => {
+                    return Err(SshClientError::RemoteExit(exit_status));
+                }
+                ChannelMsg::Eof | ChannelMsg::Close => return Err(SshClientError::ChannelClosed),
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn close(&self) -> Result<(), SshClientError> {
+        self.channel.close().await.map_err(SshClientError::Ssh)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

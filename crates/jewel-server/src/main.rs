@@ -17,6 +17,8 @@ use jewel_core::{
     ExternalProvider, RunState,
 };
 use jewel_git::{bare_repo_path, init_bare_with_branch, merge_bare_ref};
+use jewel_node::RpcRequest;
+use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateDeploymentInput, CreateExternalIdentityInput, CreateImportItemInput,
     CreateImportJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
@@ -159,6 +161,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs/{id}/transition", post(transition_run))
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route("/api/v1/servers", get(list_servers).post(create_server))
+        .route("/api/v1/servers/{id}/probe", post(probe_server))
         .route("/api/v1/models", get(list_models).post(create_model))
         .route(
             "/api/v1/deployments",
@@ -890,6 +893,8 @@ struct CreateServerRequest {
     region: String,
     #[serde(default)]
     host_key_confirmed: bool,
+    #[serde(default)]
+    host_key_fingerprint: String,
 }
 
 fn default_ssh_port() -> u16 {
@@ -923,12 +928,103 @@ async fn create_server(
                 role: &request.role,
                 region: &request.region,
                 host_key_confirmed: request.host_key_confirmed,
+                host_key_fingerprint: &request.host_key_fingerprint,
             },
         )
         .await
     {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(error) => store_error(error),
+    }
+}
+
+async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    let server = match store.server(&id).await {
+        Ok(server) => server,
+        Err(error) => return store_error(error),
+    };
+    if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "host key fingerprint must be confirmed before probing"})),
+        )
+            .into_response();
+    }
+    let key_path = match std::env::var_os("JEWEL_SSH_PRIVATE_KEY") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
+            )
+                .into_response()
+        }
+    };
+    let port = match u16::try_from(server.port) {
+        Ok(port) => port,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "server SSH port is invalid"})),
+            )
+                .into_response()
+        }
+    };
+    let ssh_server = SshServer {
+        id: server.id.clone(),
+        host: server.host.clone(),
+        port,
+        user: server.user.clone(),
+        host_key_fingerprint: server.host_key_fingerprint.clone(),
+    };
+    let options = SshConnectOptions::with_default_timeout(ssh_server, key_path);
+    let mut session = match NodeSession::connect(options).await {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = store.update_server_status(&id, "offline").await;
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": error.to_string(), "status": "offline"})),
+            )
+                .into_response();
+        }
+    };
+    let node_response = session
+        .request(RpcRequest {
+            id: 1,
+            method: "node.health".into(),
+            params: serde_json::Value::Object(Default::default()),
+        })
+        .await;
+    let _ = session.close().await;
+    match node_response {
+        Ok(response) if response.error.is_none() => {
+            let updated = store.update_server_status(&id, "ready").await;
+            match updated {
+                Ok(server) => (
+                    StatusCode::OK,
+                    Json(json!({"server": server, "node": response.result})),
+                )
+                    .into_response(),
+                Err(error) => store_error(error),
+            }
+        }
+        Ok(response) => {
+            let _ = store.update_server_status(&id, "degraded").await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": response.error, "status": "degraded"})),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            let _ = store.update_server_status(&id, "degraded").await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": error.to_string(), "status": "degraded"})),
+            )
+                .into_response()
+        }
     }
 }
 

@@ -131,6 +131,34 @@ JEWEL_DATA_DIR=./data cargo run -p jewel-server -- doctor
 cargo test -p jewel-actions
 ```
 
+## M1 Git 合并边界（可验证核心增强）
+
+### 已实现
+
+- 新建 bare 仓库时设置请求的默认分支，避免 HEAD 仍指向 `master`。
+- 增加分支名校验、受保护分支拒绝和 Agent 只能推送 `agent/*` 的策略函数。
+- 增加 `git update-ref` compare-and-swap 更新和无工作目录的 `merge-tree`/`commit-tree` 原子合并路径。
+- PR 合并入口在源 ref 存在时执行真实 Git 合并，冲突返回 409，不再只修改数据库状态。
+
+### 未实现
+
+- Git SSH 服务、公钥账号映射、HTTP 接收包的真实用户权限和 pre-receive 钩子仍未接入。
+
+### 已知问题
+
+- 公开 API 当前仍使用实例级 Bearer token，尚未绑定本地用户或 Agent 账号。
+- 空仓库或缺少目标 ref 时，PR 仍由持久化审查门禁处理，真实合并会等待初始化提交。
+
+### 测试结果
+
+- `cargo test -p jewel-git -p jewel-server`、Clippy 和格式检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-git -p jewel-server
+```
+
 ## M5 Run 编排（离线闭环已完成）
 
 ### 已实现

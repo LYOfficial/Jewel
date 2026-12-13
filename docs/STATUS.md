@@ -220,6 +220,7 @@ cargo run -p jewel-server -- serve
 - `docker compose config` 通过，Compose 保持 Jewel 服务不挂载 `docker.sock`。
 - 本地 Rust 服务实际通过 `/healthz`、`/manifest.webmanifest`、Repository/Task/Run API 和 Git Smart HTTP discovery。
 - 在临时 bare 仓库上真实推送 `main` 与 `agent/run-1`，创建 PR、提交批准审校，并由 API 完成 `merge-tree`/`commit-tree` 合并；目标分支 HEAD 已前进。
+- 使用用户提供的 SSH 私钥连接 `ly@208.68.182.185`，通过远端 Rust Docker 构建出 Linux 二进制，在服务器回环 `127.0.0.1:33100` 启动并实际通过 healthz、PWA manifest、状态 API 和 Git discovery，随后已清理测试进程与临时文件。
 - GitHub Actions 最近 8 次运行均为 `completed / success`，最新提交 `e494af2` 的 CI 已通过。
 - `cargo deny check` 通过，只有未使用许可证白名单和重复依赖提示；本机未安装 `cargo-audit`，CI 会安装后执行。
 

@@ -212,6 +212,35 @@ cargo test -p jewel-gateway
 cargo run -p jewel-server -- serve
 ```
 
+## 2026-12-13 集成验证记录
+
+### 已验证
+
+- 全仓 `cargo fmt --all -- --check`、`cargo build --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `python -m pytest agent` 通过。
+- `docker compose config` 通过，Compose 保持 Jewel 服务不挂载 `docker.sock`。
+- 本地 Rust 服务实际通过 `/healthz`、`/manifest.webmanifest`、Repository/Task/Run API 和 Git Smart HTTP discovery。
+- 在临时 bare 仓库上真实推送 `main` 与 `agent/run-1`，创建 PR、提交批准审校，并由 API 完成 `merge-tree`/`commit-tree` 合并；目标分支 HEAD 已前进。
+- GitHub Actions 最近 8 次运行均为 `completed / success`，最新提交 `e494af2` 的 CI 已通过。
+- `cargo deny check` 通过，只有未使用许可证白名单和重复依赖提示；本机未安装 `cargo-audit`，CI 会安装后执行。
+
+### 当前阻塞
+
+- 本机 Docker daemon 不可用，`scripts/e2e-demo.sh`、镜像构建、Compose 运行时和 16 步演示尚未在本机完成。
+- GitHub Dependabot alerts 匿名 API 返回 401，公开接口未提供告警详情；当前没有公开的 Dependabot 更新 PR，依赖锁文件已由 CI 的 `cargo deny` 检查。
+- M2/M3/M4/M8/M9/M10/M11 的真实 SSH、节点、模型 HTTP、OAuth、Docker Engine、ACME 和跨地域执行仍是未接入适配器，状态文档中的各节已分别列明。
+
+### 可复现命令
+
+```sh
+cargo fmt --all -- --check
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+python -m pytest agent
+docker compose config
+sh scripts/e2e-demo.sh
+```
+
 ## M5 Run 编排（离线闭环已完成）
 
 ### 已实现

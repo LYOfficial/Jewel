@@ -440,6 +440,32 @@ cargo test -p jewel-node
 python -m pytest agent
 ```
 
+## M10 代理路由安全核心（本次增量）
+
+### 已实现
+
+- `jewel-proxy` 增加经过校验的路由表快照，替换时整体验证并原子切换，查找不会看到半套配置。
+- 增加部署声明端口校验和回环绑定校验，拒绝将应用端口绑定到 `0.0.0.0` 等公网地址。
+- 转发头清理覆盖 `X-Forwarded-*` 和 hop-by-hop 头，代理根据真实请求重新写入转发信息。
+
+### 未实现
+
+- 尚未接入 hyper/rustls 转发循环、SSH direct-tcpip、ACME 证书、访问控制和运行时指标。
+
+### 已知问题
+
+- 路由表是可复用的内存安全核心，服务端仍需把它连接到真实监听器和纳管服务器通道。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo test -p jewel-proxy` 和 `cargo clippy -p jewel-proxy --all-targets -- -D warnings` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-proxy
+```
+
 ## M3 Actions 计划器（解析边界已增强）
 
 ### 已实现

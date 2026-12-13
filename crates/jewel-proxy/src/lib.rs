@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Proxy engine abstraction and safe route validation.
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 pub trait ProxyEngine {
@@ -19,6 +20,51 @@ pub struct ProxyHost {
     pub tls: bool,
 }
 
+#[derive(Clone, Default)]
+pub struct RouteTable {
+    snapshot: Arc<RwLock<Vec<ProxyHost>>>,
+}
+
+impl RouteTable {
+    pub fn new(routes: Vec<ProxyHost>, suffixes: &[&str]) -> Result<Self, ProxyValidationError> {
+        validate_routes(&routes, suffixes)?;
+        Ok(Self {
+            snapshot: Arc::new(RwLock::new(routes)),
+        })
+    }
+
+    pub fn replace(
+        &self,
+        routes: Vec<ProxyHost>,
+        suffixes: &[&str],
+    ) -> Result<(), ProxyValidationError> {
+        validate_routes(&routes, suffixes)?;
+        let mut snapshot = self
+            .snapshot
+            .write()
+            .map_err(|_| ProxyValidationError::RouteTableUnavailable)?;
+        *snapshot = routes;
+        Ok(())
+    }
+
+    pub fn lookup(&self, hostname: &str) -> Option<ProxyHost> {
+        let hostname = validate_hostname(hostname).ok()?;
+        self.snapshot
+            .read()
+            .ok()?
+            .iter()
+            .find(|route| route.hostname == hostname)
+            .cloned()
+    }
+
+    pub fn snapshot(&self) -> Vec<ProxyHost> {
+        self.snapshot
+            .read()
+            .map(|routes| routes.clone())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProxyValidationError {
     #[error("hostname is required")]
@@ -31,6 +77,23 @@ pub enum ProxyValidationError {
     InvalidUpstream,
     #[error("hostname is outside the allowed suffixes")]
     DomainNotAllowed,
+    #[error("proxy route table is unavailable")]
+    RouteTableUnavailable,
+    #[error("upstream port is not declared for this deployment")]
+    PortNotDeclared,
+    #[error("application ports must bind to loopback")]
+    PublicPortBinding,
+}
+
+fn validate_routes(routes: &[ProxyHost], suffixes: &[&str]) -> Result<(), ProxyValidationError> {
+    let mut hostnames = std::collections::HashSet::new();
+    for route in routes {
+        validate_proxy_host(route, suffixes)?;
+        if !hostnames.insert(validate_hostname(&route.hostname)?) {
+            return Err(ProxyValidationError::InvalidHostname);
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_hostname(value: &str) -> Result<String, ProxyValidationError> {
@@ -86,6 +149,28 @@ pub fn validate_proxy_host(
     Ok(())
 }
 
+pub fn validate_declared_upstream_port(
+    port: u16,
+    declared_ports: &[u16],
+) -> Result<(), ProxyValidationError> {
+    if port == 0 || !declared_ports.contains(&port) {
+        return Err(ProxyValidationError::PortNotDeclared);
+    }
+    Ok(())
+}
+
+pub fn validate_loopback_binding(host: &str, port: u16) -> Result<(), ProxyValidationError> {
+    if port == 0 {
+        return Err(ProxyValidationError::PublicPortBinding);
+    }
+    let normalized = host.trim().trim_matches(['[', ']']);
+    if matches!(normalized, "127.0.0.1" | "localhost" | "::1") {
+        Ok(())
+    } else {
+        Err(ProxyValidationError::PublicPortBinding)
+    }
+}
+
 pub fn sanitize_forwarded_headers(
     headers: &[(String, String)],
     client_ip: &str,
@@ -97,7 +182,17 @@ pub fn sanitize_forwarded_headers(
         .filter(|(name, _)| {
             !matches!(
                 name.to_ascii_lowercase().as_str(),
-                "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"
+                "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "x-forwarded-for"
+                    | "x-forwarded-host"
+                    | "x-forwarded-proto"
             )
         })
         .cloned()
@@ -149,6 +244,7 @@ mod tests {
         let result = sanitize_forwarded_headers(
             &[
                 ("X-Forwarded-For".into(), "attacker".into()),
+                ("Connection".into(), "upgrade".into()),
                 ("x-test".into(), "ok".into()),
             ],
             "192.0.2.1",
@@ -159,5 +255,49 @@ mod tests {
         assert!(result
             .iter()
             .any(|(name, value)| name == "x-forwarded-for" && value == "192.0.2.1"));
+        assert!(!result
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("connection")));
+    }
+
+    #[test]
+    fn route_table_replaces_snapshots_atomically() {
+        let first = ProxyHost {
+            hostname: "api.example.com".into(),
+            upstream: UpstreamTarget {
+                server_id: "server-a".into(),
+                port: 8080,
+            },
+            tls: true,
+        };
+        let second = ProxyHost {
+            hostname: "web.example.com".into(),
+            upstream: UpstreamTarget {
+                server_id: "server-b".into(),
+                port: 8081,
+            },
+            tls: false,
+        };
+        let table = RouteTable::new(vec![first.clone()], &["example.com"]).unwrap();
+        assert_eq!(table.lookup("API.EXAMPLE.COM").unwrap(), first);
+        table
+            .replace(vec![second.clone()], &["example.com"])
+            .unwrap();
+        assert!(table.lookup("api.example.com").is_none());
+        assert_eq!(table.lookup("web.example.com").unwrap(), second);
+    }
+
+    #[test]
+    fn proxy_requires_declared_ports_and_loopback_bindings() {
+        assert!(validate_declared_upstream_port(8080, &[8080, 8081]).is_ok());
+        assert_eq!(
+            validate_declared_upstream_port(9000, &[8080]),
+            Err(ProxyValidationError::PortNotDeclared)
+        );
+        assert!(validate_loopback_binding("127.0.0.1", 8080).is_ok());
+        assert_eq!(
+            validate_loopback_binding("0.0.0.0", 8080),
+            Err(ProxyValidationError::PublicPortBinding)
+        );
     }
 }

@@ -66,6 +66,106 @@ impl ExternalProvider {
             Self::Gitee => "gitee.com",
         }
     }
+
+    pub const fn authorization_endpoint(self) -> &'static str {
+        match self {
+            Self::Github => "https://github.com/login/oauth/authorize",
+            Self::Gitee => "https://gitee.com/oauth/authorize",
+        }
+    }
+
+    pub const fn token_endpoint(self) -> &'static str {
+        match self {
+            Self::Github => "https://github.com/login/oauth/access_token",
+            Self::Gitee => "https://gitee.com/oauth/token",
+        }
+    }
+
+    pub const fn login_scopes(self) -> &'static [&'static str] {
+        match self {
+            Self::Github => &["read:user", "user:email"],
+            Self::Gitee => &["user_info"],
+        }
+    }
+
+    pub const fn import_scopes(self) -> &'static [&'static str] {
+        match self {
+            Self::Github => &["repo", "read:org"],
+            Self::Gitee => &["projects", "groups", "pull_requests", "issues", "notes"],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum OAuthValidationError {
+    #[error("OAuth client id is required")]
+    MissingClientId,
+    #[error("OAuth redirect URI must use HTTPS or loopback HTTP")]
+    InvalidRedirectUri,
+    #[error("OAuth state and PKCE challenge are required")]
+    MissingStateOrChallenge,
+    #[error("OAuth state does not match the pending session")]
+    StateMismatch,
+}
+
+pub fn build_oauth_authorization_url(
+    provider: ExternalProvider,
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: &str,
+    migration: bool,
+) -> Result<String, OAuthValidationError> {
+    if client_id.trim().is_empty() {
+        return Err(OAuthValidationError::MissingClientId);
+    }
+    if state.trim().is_empty() || code_challenge.trim().is_empty() {
+        return Err(OAuthValidationError::MissingStateOrChallenge);
+    }
+    if !(redirect_uri.starts_with("https://")
+        || redirect_uri.starts_with("http://127.0.0.1")
+        || redirect_uri.starts_with("http://[::1]"))
+    {
+        return Err(OAuthValidationError::InvalidRedirectUri);
+    }
+    let mut scopes = provider.login_scopes().to_vec();
+    if migration {
+        scopes.extend_from_slice(provider.import_scopes());
+    }
+    let query = [
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("response_type", "code"),
+        ("state", state),
+        ("code_challenge_method", "S256"),
+        ("code_challenge", code_challenge),
+        ("scope", &scopes.join(" ")),
+    ]
+    .into_iter()
+    .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
+    .collect::<Vec<_>>()
+    .join("&");
+    Ok(format!("{}?{query}", provider.authorization_endpoint()))
+}
+
+pub fn validate_oauth_state(expected: &str, received: &str) -> Result<(), OAuthValidationError> {
+    if !expected.is_empty() && expected == received {
+        Ok(())
+    } else {
+        Err(OAuthValidationError::StateMismatch)
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    value
+        .bytes()
+        .flat_map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                vec![byte as char]
+            }
+            other => format!("%{other:02X}").chars().collect(),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -454,6 +554,54 @@ mod tests {
         assert!(args.contains(&"protocol.file.allow=never".to_owned()));
         assert!(args.contains(&"protocol.ext.allow=never".to_owned()));
         assert!(validate_import_repository_name("../api").is_err());
+    }
+
+    #[test]
+    fn oauth_authorization_uses_minimal_or_import_scopes_and_pkce() {
+        let login = build_oauth_authorization_url(
+            ExternalProvider::Github,
+            "client",
+            "https://jewel.example.com/oauth/callback",
+            "state-1",
+            "challenge-1",
+            false,
+        )
+        .unwrap();
+        assert!(login.starts_with("https://github.com/login/oauth/authorize?"));
+        assert!(login.contains("scope=read%3Auser%20user%3Aemail"));
+        assert!(!login.contains("repo"));
+        assert!(login.contains("code_challenge_method=S256"));
+        let migration = build_oauth_authorization_url(
+            ExternalProvider::Gitee,
+            "client",
+            "https://jewel.example.com/oauth/callback",
+            "state-1",
+            "challenge-1",
+            true,
+        )
+        .unwrap();
+        assert!(migration.contains("projects"));
+        assert!(migration.contains("pull_requests"));
+    }
+
+    #[test]
+    fn oauth_state_and_redirect_validation_rejects_unsafe_values() {
+        assert!(validate_oauth_state("state", "state").is_ok());
+        assert_eq!(
+            validate_oauth_state("state", "other"),
+            Err(OAuthValidationError::StateMismatch)
+        );
+        assert_eq!(
+            build_oauth_authorization_url(
+                ExternalProvider::Github,
+                "client",
+                "http://evil.example.com/callback",
+                "state",
+                "challenge",
+                false,
+            ),
+            Err(OAuthValidationError::InvalidRedirectUri)
+        );
     }
 
     #[test]

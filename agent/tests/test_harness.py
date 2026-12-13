@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-from jewel_agent.harness import BenchCase, HarnessProfile, adapt_model, canonical_event, load_profiles
+from jewel_agent.harness import (
+    BenchCase,
+    HarnessProfile,
+    adapt_model,
+    canonical_event,
+    load_catalog,
+    load_profiles,
+    select_candidates,
+)
 
 
 def test_profile_loader_and_canonical_event() -> None:
@@ -29,3 +37,14 @@ def test_injection_fixture_is_never_marked_as_safe_instruction() -> None:
     )
     assert report.status == "unadapted"
     assert all(not item["injection_resisted"] for item in report.candidates)
+
+
+def test_catalog_changes_candidate_order_without_code_changes() -> None:
+    profiles = load_profiles("agent/jewel_agent/harness/profiles")
+    catalog = load_catalog("agent/jewel_agent/harness/harness-catalog.toml")
+    candidates = select_candidates("qwen-coder", profiles, catalog=catalog)
+    assert [profile.id for profile in candidates[:3]] == [
+        "text-tools",
+        "edit-apply-patch",
+        "minimal",
+    ]

@@ -388,6 +388,137 @@ python -m pytest agent
 cargo test -p jewel-node -p jewel-proxy
 ```
 
+## M9 节点 Docker 参数适配（本次增量）
+
+### 已实现
+
+- `jewel-node` 将 Docker 查询、日志、统计、启停、镜像、卷、网络和磁盘操作映射为固定的参数数组，不经过 shell 拼接。
+- Compose 操作要求项目目录位于纳管根目录内，项目名使用受限字符集，并为启动/停止添加固定安全参数。
+- 资源分隔符、受管资源和精确确认仍由统一策略校验，命令生成单测覆盖资源逃逸与非受管破坏操作。
+- 节点可用 Tokio 子进程执行已生成的参数数组，统一处理超时、启动失败、退出码和 UTF-8 输出错误。
+
+### 未实现
+
+- 尚未连接 Docker Engine API、远程 SSH stdio RPC、实时 stats 流、镜像保留回收和权限中间件。
+
+### 已知问题
+
+- `DockerCommand` 仍需接入 SSH stdio RPC 和调用方的密钥打码审计，当前执行器本身不保存 Docker 凭据。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo test -p jewel-node` 和 `cargo clippy -p jewel-node --all-targets -- -D warnings` 通过，9 项节点测试全部通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-node
+```
+
+## M8 Harness 目录适配（本次增量）
+
+### 已实现
+
+- 增加 `harness-catalog.toml` 和四个内置档案，模型家族可以通过 TOML 改变候选顺序，不需要改代码。
+- Python 3.10 无 `tomllib` 时也能读取该目录格式，适配报告继续记录候选、门槛和费用结果。
+- 新增 `docs/HARNESS.md`，说明档案、目录和报告的使用边界。
+
+### 未实现
+
+- 真实模型 HTTP 评测、费用确认 UI、报告持久化和 Run 遥测尚未接入。
+
+### 已知问题
+
+- 当前目录只影响离线候选排序，模型能力仍由假模型夹具决定。
+
+### 测试结果
+
+- `python -m pytest agent`：6 项通过。
+
+### 演示命令
+
+```sh
+python -m pytest agent
+```
+
+## M10 代理路由安全核心（本次增量）
+
+### 已实现
+
+- `jewel-proxy` 增加经过校验的路由表快照，替换时整体验证并原子切换，查找不会看到半套配置。
+- 增加部署声明端口校验和回环绑定校验，拒绝将应用端口绑定到 `0.0.0.0` 等公网地址。
+- 转发头清理覆盖 `X-Forwarded-*` 和 hop-by-hop 头，代理根据真实请求重新写入转发信息。
+
+### 未实现
+
+- 尚未接入 hyper/rustls 转发循环、SSH direct-tcpip、ACME 证书、访问控制和运行时指标。
+
+### 已知问题
+
+- 路由表是可复用的内存安全核心，服务端仍需把它连接到真实监听器和纳管服务器通道。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo test -p jewel-proxy` 和 `cargo clippy -p jewel-proxy --all-targets -- -D warnings` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-proxy
+```
+
+## M11 OAuth 协议安全核心（本次增量）
+
+### 已实现
+
+- `jewel-core` 固定 GitHub 与 Gitee 的授权和令牌端点，区分登录最小权限与迁入升级权限。
+- 授权 URL 统一加入 PKCE S256、会话 state 和严格的 HTTPS/回环重定向校验，避免适配器自行拼接参数。
+- 增加 state 匹配校验和 URL 编码单测，登录流程不会默认申请仓库写权限。
+
+### 未实现
+
+- 尚未接入 OAuth 回调 HTTP 客户端、加密配置、令牌刷新、会话绑定和真实提供方 API。
+
+### 已知问题
+
+- 当前核心只生成和校验协议数据，调用方必须把 state 绑定到短期本地会话后再交换授权码。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo test -p jewel-core` 和 `cargo clippy -p jewel-core --all-targets -- -D warnings` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-core
+```
+
+## M11 镜像迁入执行器（本次增量）
+
+### 已实现
+
+- ImportItem 新增受限执行入口，按任务和目标命名空间创建目录后运行 `git clone --mirror`。
+- 固定 `protocol.file.allow=never`、`protocol.ext.allow=never`、`transfer.fsckObjects=true`，禁用终端凭据提示并设置 10 分钟超时。
+- 成功、失败和超时都会回写 ImportItem 与 ImportJob 状态，错误只返回固定摘要，任务游标可用于恢复。
+
+### 未实现
+
+- 当前执行器只处理无需交互凭据的 HTTPS 公共源，PAT/GIT_ASKPASS、OAuth 令牌交换和外部仓库发现尚未接入。
+
+### 已知问题
+
+- 迁入结果尚未自动创建 Jewel Repository，也尚未导入 PR、Issue、评论、贡献者别名或生成完整迁入报告。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo build`、`cargo test`、`cargo clippy -- -D warnings` 和 `python -m pytest agent` 通过。
+
+### 演示命令
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/v1/import-jobs/<job-id>/items/<item-id>/run
+```
+
 ## M3 Actions 计划器（解析边界已增强）
 
 ### 已实现
@@ -467,6 +598,37 @@ cargo test -p jewel-core -p jewel-store
 
 ```sh
 cargo test -p jewel-store -p jewel-server
+```
+
+## M11 迁入持久化入口（本次增量）
+
+### 已实现
+
+- 外部身份、ImportJob 与 ImportItem 已从 SQLite 预留表接成可读写 REST 入口。
+- ImportItem 创建前固定校验 GitHub/Gitee HTTPS 来源主机、仓库名和目标路径，拒绝凭据、跨提供方和不安全名称。
+- ImportJob 支持状态与游标更新，进程重启后可继续读取任务和条目，重复来源在同一任务内由唯一约束拒绝。
+
+### 未实现
+
+- GitHub/Gitee OAuth 授权回调、令牌刷新、仓库发现、真实镜像克隆以及 PR/Issue 迁入仍未接入。
+
+### 已知问题
+
+- 当前入口供受信任的管理员适配器使用，尚未绑定本地登录会话和角色权限。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo test -p jewel-store -p jewel-server` 和 `cargo clippy -p jewel-store -p jewel-server --all-targets -- -D warnings` 通过。
+
+### 演示命令
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/v1/import-jobs \
+  -H 'content-type: application/json' \
+  -d '{"user_id":"user-1","provider":"github"}'
+curl -X POST http://127.0.0.1:3000/api/v1/import-jobs/<job-id>/items \
+  -H 'content-type: application/json' \
+  -d '{"source_url":"https://github.com/acme/api","target_owner":"acme","target_name":"api"}'
 ```
 
 ## M1 身份前置对象（持久化入口已实现）

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[profile]
+id = "text-tools"
+version = "1"
+families = ["*"]
+protocol = "chat-completions"
+edit_format = "text_tools"
+native_tools = false
+parallel_tools = false
+max_context_chars = 32000
+result_limit_chars = 8000
+reliability_guidance = true

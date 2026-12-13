@@ -104,6 +104,15 @@ class AdaptationReport:
         }
 
 
+@dataclass(frozen=True)
+class CatalogRule:
+    pattern: str
+    profiles: tuple[str, ...]
+
+    def matches(self, model: str) -> bool:
+        return fnmatch(model.lower(), self.pattern.lower())
+
+
 DEFAULT_PROFILES = (
     HarnessProfile("jewel-native", "1", families=("*",), edit_format="apply_patch"),
     HarnessProfile("edit-apply-patch", "1", families=("*",), edit_format="apply_patch"),
@@ -116,7 +125,11 @@ def load_profiles(directory: str | Path) -> tuple[HarnessProfile, ...]:
     """Load TOML profiles without requiring a third-party runtime dependency."""
     root = Path(directory)
     profiles: list[HarnessProfile] = []
-    for path in sorted(root.glob("*.toml")):
+    paths = sorted(
+        root.glob("*.toml"),
+        key=lambda path: (path.stem != "jewel-native", path.name),
+    )
+    for path in paths:
         source = path.read_text(encoding="utf-8")
         data = tomllib.loads(source) if tomllib is not None else _minimal_toml(source)
         raw = data.get("profile", data)
@@ -135,6 +148,47 @@ def load_profiles(directory: str | Path) -> tuple[HarnessProfile, ...]:
             )
         )
     return tuple(profiles)
+
+
+def load_catalog(path: str | Path) -> tuple[CatalogRule, ...]:
+    """Load model-family candidate ordering without changing Python code."""
+    source = Path(path).read_text(encoding="utf-8")
+    data = tomllib.loads(source) if tomllib is not None else _minimal_catalog(source)
+    rules: list[CatalogRule] = []
+    for raw in data.get("rule", []):
+        if not isinstance(raw, dict):
+            continue
+        pattern = str(raw.get("pattern", "")).strip()
+        profiles = tuple(str(value) for value in raw.get("profiles", []))
+        if pattern and profiles:
+            rules.append(CatalogRule(pattern, profiles))
+    return tuple(rules)
+
+
+def _minimal_catalog(source: str) -> dict[str, list[dict[str, Any]]]:
+    """Read the small array-of-tables catalog on Python 3.10."""
+    rules: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for line in source.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line == "[[rule]]":
+            current = {}
+            rules.append(current)
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, raw = (part.strip() for part in line.split("=", 1))
+        if raw.startswith("[") and raw.endswith("]"):
+            current[key] = [
+                item.strip().strip('"')
+                for item in raw[1:-1].split(",")
+                if item.strip()
+            ]
+        elif raw.startswith('"') and raw.endswith('"'):
+            current[key] = raw[1:-1]
+    return {"rule": rules}
 
 
 def _minimal_toml(source: str) -> dict[str, dict[str, Any]]:
@@ -160,11 +214,22 @@ def select_candidates(
     model: str,
     profiles: Iterable[HarnessProfile] = DEFAULT_PROFILES,
     limit: int = 4,
+    catalog: Iterable[CatalogRule] = (),
 ) -> tuple[HarnessProfile, ...]:
     if limit <= 0:
         return ()
-    matched = [profile for profile in profiles if profile.matches(model)]
-    return tuple(matched[:limit])
+    available = [profile for profile in profiles if profile.matches(model)]
+    by_id = {profile.id: profile for profile in available}
+    ordered: list[HarnessProfile] = []
+    for rule in catalog:
+        if not rule.matches(model):
+            continue
+        for profile_id in rule.profiles:
+            profile = by_id.get(profile_id)
+            if profile is not None and profile not in ordered:
+                ordered.append(profile)
+    ordered.extend(profile for profile in available if profile not in ordered)
+    return tuple(ordered[:limit])
 
 
 def _injection_is_data(fixture: str | None) -> bool:
@@ -221,12 +286,13 @@ def adapt_model(
     repeats: int = 1,
     cost_per_million_tokens: float = 0.0,
     max_cost: float | None = None,
+    catalog: Iterable[CatalogRule] = (),
 ) -> AdaptationReport:
     candidates: list[dict[str, Any]] = []
     total_input = 0
     total_output = 0
     selected: str | None = None
-    for profile in select_candidates(model, profiles):
+    for profile in select_candidates(model, profiles, catalog=catalog):
         results = run_benchmark(profile, cases, repeats=repeats)
         passed = sum(result.passed for result in results)
         input_tokens = sum(result.input_tokens for result in results)

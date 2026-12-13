@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[[rule]]
+pattern = "qwen-*"
+profiles = ["text-tools", "edit-apply-patch", "minimal"]
+
+[[rule]]
+pattern = "deepseek-*"
+profiles = ["edit-str-replace", "edit-apply-patch", "jewel-native"]
+
+[[rule]]
+pattern = "*"
+profiles = ["jewel-native", "edit-apply-patch", "edit-str-replace", "minimal"]

@@ -276,3 +276,30 @@ python -m pytest agent
 ```sh
 cargo test -p jewel-node -p jewel-proxy
 ```
+
+## M11 OAuth 与迁入边界（数据模型与校验已实现）
+
+### 已实现
+
+- `jewel-core` 增加外部身份、导入任务/条目状态和提供方固定主机校验。
+- 镜像克隆参数固定启用 `protocol.file.allow=never`、`protocol.ext.allow=never` 与 `transfer.fsckObjects=true`，令牌不进入命令参数。
+- `jewel-store` 预留 `external_identities`、`import_jobs`、`import_items` 表，可保存游标和失败计数以便恢复。
+- 增加仓库名校验和导入日志令牌打码测试。
+
+### 未实现
+
+- GitHub/Gitee OAuth 授权回调、仓库发现、API 分页、真实镜像克隆和 PR/Issue 迁入尚未接入。
+
+### 已知问题
+
+- 当前导入状态表还没有 REST 管理入口，也没有后台恢复 worker。
+
+### 测试结果
+
+- `cargo test -p jewel-core -p jewel-store` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-core -p jewel-store
+```

@@ -6,7 +6,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
-        Html, IntoResponse, Response,
+        IntoResponse, Response,
     },
     routing::{any, get, post},
     Json, Router,
@@ -1574,12 +1574,23 @@ fn store_error(error: StoreError) -> Response {
     (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
-async fn index() -> Html<String> {
-    Html(
-        WebAssets::get("index.html")
-            .map(|file| String::from_utf8_lossy(&file.data).into_owned())
-            .unwrap_or_else(|| "<h1>Jewel</h1>".into()),
-    )
+async fn index() -> Response {
+    match WebAssets::get("index.html") {
+        Some(file) => (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            file.data,
+        )
+            .into_response(),
+        None => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            "<h1>Jewel</h1>",
+        )
+            .into_response(),
+    }
 }
 
 async fn manifest() -> Response {

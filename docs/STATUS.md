@@ -277,6 +277,32 @@ python -m pytest agent
 cargo test -p jewel-node -p jewel-proxy
 ```
 
+## M3 Actions 计划器（解析边界已增强）
+
+### 已实现
+
+- 工作流支持标准 `runs-on`（兼容旧的 `runs_on` 输入）、`needs` 拓扑排序和依赖循环检测。
+- 识别 `push`、`pull_request`、`workflow_dispatch`、`schedule`、`jewel.merged`、`jewel.run`，未知触发器和未知 action 明确报错。
+- 提供基础变更路径匹配和 registry/git-build/relay 传输策略选择函数。
+
+### 未实现
+
+- 尚未执行完整 Actions 语法、Forgejo ConnectRPC runner、Secrets 分级下发、真实节点部署或跨地域断点续传。
+
+### 已知问题
+
+- 路径匹配是离线 glob 子集，不宣称兼容全部 GitHub Actions 表达式。
+
+### 测试结果
+
+- `cargo test -p jewel-actions`、Clippy 和格式检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-actions
+```
+
 ## M11 OAuth 与迁入边界（数据模型与校验已实现）
 
 ### 已实现

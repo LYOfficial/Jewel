@@ -15,7 +15,8 @@ use clap::{Parser, Subcommand};
 use jewel_core::RunState;
 use jewel_git::{bare_repo_path, init_bare_with_branch, merge_bare_ref};
 use jewel_store::{
-    CreatePullRequestInput, CreateReviewInput, CreateTaskInput, MasterKey, Store, StoreError,
+    CreateDeploymentInput, CreateModelProfileInput, CreatePullRequestInput, CreateReviewInput,
+    CreateServerInput, CreateTaskInput, MasterKey, Store, StoreError,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -121,10 +122,21 @@ async fn serve() -> Result<()> {
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/events", get(run_events_json))
         .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
         .route("/api/v1/runs/{id}/transition", post(transition_run))
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
+        .route("/api/v1/servers", get(list_servers).post(create_server))
+        .route("/api/v1/models", get(list_models).post(create_model))
+        .route(
+            "/api/v1/deployments",
+            get(list_deployments).post(create_deployment),
+        )
+        .route(
+            "/api/v1/deployments/{id}/state",
+            post(update_deployment_state),
+        )
         .route("/git/{*path}", any(git_dispatch))
         .route("/assets/{*path}", get(asset))
         .fallback(get(index))
@@ -472,6 +484,136 @@ async fn create_repository(
 }
 
 #[derive(Debug, Deserialize)]
+struct CreateServerRequest {
+    name: String,
+    host: String,
+    #[serde(default = "default_ssh_port")]
+    port: u16,
+    user: String,
+    #[serde(default = "default_server_role")]
+    role: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    host_key_confirmed: bool,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_server_role() -> String {
+    "worker".into()
+}
+
+async fn list_servers(State(store): State<Store>) -> impl IntoResponse {
+    match store.servers().await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_server(
+    State(store): State<Store>,
+    Json(request): Json<CreateServerRequest>,
+) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_server(
+            &id,
+            &CreateServerInput {
+                name: &request.name,
+                host: &request.host,
+                port: request.port,
+                user: &request.user,
+                role: &request.role,
+                region: &request.region,
+                host_key_confirmed: request.host_key_confirmed,
+            },
+        )
+        .await
+    {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateModelRequest {
+    name: String,
+    base_url: String,
+    model: String,
+    #[serde(default = "default_model_protocol")]
+    protocol: String,
+    #[serde(default = "default_model_scope")]
+    scope: String,
+    #[serde(default = "default_harness")]
+    harness: String,
+    #[serde(default = "default_adaptation_status")]
+    adaptation_status: String,
+    #[serde(default)]
+    api_key: String,
+}
+
+fn default_model_protocol() -> String {
+    "openai_compatible".into()
+}
+
+fn default_model_scope() -> String {
+    "instance".into()
+}
+
+fn default_harness() -> String {
+    "jewel-native@1".into()
+}
+
+fn default_adaptation_status() -> String {
+    "unadapted".into()
+}
+
+async fn list_models(State(store): State<Store>) -> impl IntoResponse {
+    match store.model_profiles().await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_model(
+    State(store): State<Store>,
+    Json(request): Json<CreateModelRequest>,
+) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    let last4 = request
+        .api_key
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
+    match store
+        .create_model_profile(
+            &id,
+            &CreateModelProfileInput {
+                name: &request.name,
+                base_url: &request.base_url,
+                model: &request.model,
+                protocol: &request.protocol,
+                scope: &request.scope,
+                harness: &request.harness,
+                adaptation_status: &request.adaptation_status,
+                api_key_last4: &last4,
+            },
+        )
+        .await
+    {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct CreateTaskRequest {
     owner: String,
     repository: String,
@@ -670,6 +812,13 @@ async fn create_run(State(store): State<Store>, Path(task_id): Path<String>) -> 
     }
 }
 
+async fn run_children(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.run_children(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
 async fn list_runs(State(store): State<Store>) -> impl IntoResponse {
     match store.runs().await {
         Ok(runs) => (StatusCode::OK, Json(json!({"items": runs}))).into_response(),
@@ -680,6 +829,66 @@ async fn list_runs(State(store): State<Store>) -> impl IntoResponse {
 async fn get_run(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
     match store.run(&id).await {
         Ok(run) => (StatusCode::OK, Json(run)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateDeploymentRequest {
+    run_id: String,
+    server_id: String,
+    revision: String,
+    #[serde(default = "default_health")]
+    health: String,
+    rollback_revision: Option<String>,
+}
+
+fn default_health() -> String {
+    "pending".into()
+}
+
+async fn list_deployments(State(store): State<Store>) -> impl IntoResponse {
+    match store.deployments().await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_deployment(
+    State(store): State<Store>,
+    Json(request): Json<CreateDeploymentRequest>,
+) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_deployment(
+            &id,
+            &CreateDeploymentInput {
+                run_id: &request.run_id,
+                server_id: &request.server_id,
+                revision: &request.revision,
+                health: &request.health,
+                rollback_revision: request.rollback_revision.as_deref(),
+            },
+        )
+        .await
+    {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DeploymentStateRequest {
+    state: String,
+}
+
+async fn update_deployment_state(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<DeploymentStateRequest>,
+) -> impl IntoResponse {
+    match store.update_deployment_state(&id, &request.state).await {
+        Ok(item) => (StatusCode::OK, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -767,6 +976,7 @@ async fn run_workflow(
             "Planning" => (RunState::Working, "agent started"),
             "Working" => (RunState::PrCreated, "pull request created"),
             "PrCreated" => (RunState::Reviewing, "review started"),
+            "Rework" => (RunState::Working, "agent resumed rework"),
             "Reviewing" => {
                 return store_error(StoreError::InvalidValue(
                     "review approval requires the approve action".into(),
@@ -803,6 +1013,23 @@ async fn run_workflow(
             }
         },
         "approve" if run.state == "Reviewing" => (RunState::Approved, "review approved"),
+        "request-changes" if run.state == "Reviewing" => {
+            if run.rework_count >= task.max_rework {
+                (RunState::NeedsHuman, "rework limit exceeded")
+            } else {
+                (RunState::Rework, "review requested changes")
+            }
+        }
+        "conflict" if run.state == "Reviewing" => {
+            (RunState::MergeConflict, "merge conflict detected")
+        }
+        "resolve-conflict" if run.state == "MergeConflict" => {
+            if run.rework_count >= task.max_rework {
+                (RunState::NeedsHuman, "conflict rework limit exceeded")
+            } else {
+                (RunState::Rework, "conflict resolution requested")
+            }
+        }
         "fail-health" if run.state == "Verifying" => {
             (RunState::VerifyFailed, "health check failed")
         }
@@ -814,6 +1041,32 @@ async fn run_workflow(
         }
     };
     match store.transition_run(&id, next, message).await {
+        Ok(updated) if updated.state == "RolledBack" => {
+            let follow_up_id = uuid::Uuid::now_v7().to_string();
+            let follow_up = store
+                .create_task(
+                    &follow_up_id,
+                    &CreateTaskInput {
+                        owner: &task.repository_owner,
+                        repository: &task.repository_name,
+                        title: "Investigate failed deployment",
+                        description:
+                            "Automatically generated from a failed health check and rollback.",
+                        mode: "single",
+                        merge_policy: &task.merge_policy,
+                        max_rework: task.max_rework as u8,
+                    },
+                )
+                .await;
+            match follow_up {
+                Ok(follow_up) => (
+                    StatusCode::OK,
+                    Json(json!({"run": updated, "follow_up_task": follow_up})),
+                )
+                    .into_response(),
+                Err(error) => store_error(error),
+            }
+        }
         Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
         Err(error) => store_error(error),
     }

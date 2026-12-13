@@ -100,6 +100,53 @@ pub struct ReviewRecord {
     pub submitted_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct ServerRecord {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: i64,
+    pub user: String,
+    pub role: String,
+    pub region: String,
+    pub status: String,
+    pub host_key_confirmed: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct ModelProfileRecord {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub protocol: String,
+    pub scope: String,
+    pub harness: String,
+    pub adaptation_status: String,
+    pub api_key_last4: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct RunChildRecord {
+    pub id: String,
+    pub run_id: String,
+    pub role: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct DeploymentRecord {
+    pub id: String,
+    pub run_id: String,
+    pub server_id: String,
+    pub revision: String,
+    pub state: String,
+    pub health: String,
+    pub rollback_revision: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateTaskInput<'a> {
     pub owner: &'a str,
@@ -129,6 +176,38 @@ pub struct CreateReviewInput<'a> {
     pub body: &'a str,
 }
 
+#[derive(Debug, Clone)]
+pub struct CreateServerInput<'a> {
+    pub name: &'a str,
+    pub host: &'a str,
+    pub port: u16,
+    pub user: &'a str,
+    pub role: &'a str,
+    pub region: &'a str,
+    pub host_key_confirmed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateModelProfileInput<'a> {
+    pub name: &'a str,
+    pub base_url: &'a str,
+    pub model: &'a str,
+    pub protocol: &'a str,
+    pub scope: &'a str,
+    pub harness: &'a str,
+    pub adaptation_status: &'a str,
+    pub api_key_last4: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateDeploymentInput<'a> {
+    pub run_id: &'a str,
+    pub server_id: &'a str,
+    pub revision: &'a str,
+    pub health: &'a str,
+    pub rollback_revision: Option<&'a str>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
@@ -155,6 +234,10 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS external_identities (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, provider_user_id TEXT NOT NULL, login TEXT NOT NULL, verified_emails TEXT NOT NULL DEFAULT '[]', linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_user_id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, state TEXT NOT NULL, cursor TEXT, imported INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_items (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES import_jobs(id), source_url TEXT NOT NULL, target_owner TEXT NOT NULL, target_name TEXT NOT NULL, state TEXT NOT NULL, error TEXT, UNIQUE(job_id, source_url))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS model_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL, model TEXT NOT NULL, protocol TEXT NOT NULL, scope TEXT NOT NULL, harness TEXT NOT NULL, adaptation_status TEXT NOT NULL, api_key_last4 TEXT NOT NULL DEFAULT '')").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         Ok(Self { pool })
     }
     pub fn pool(&self) -> &SqlitePool {
@@ -396,7 +479,7 @@ impl Store {
     }
 
     pub async fn create_run(&self, id: &str, task_id: &str) -> Result<RunRecord, StoreError> {
-        self.task(task_id).await?;
+        let task = self.task(task_id).await?;
         let mut transaction = self.pool.begin().await?;
         sqlx::query("INSERT INTO runs (id, task_id, state) VALUES (?, ?, 'Created')")
             .bind(id)
@@ -405,8 +488,195 @@ impl Store {
             .await?;
         sqlx::query("INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, 0, 'Created', 'run created')")
             .bind(id).execute(&mut *transaction).await?;
+        if task.mode == "group" {
+            for (role, label) in [("planner", "Planning"), ("coder", "Working")] {
+                sqlx::query(
+                    "INSERT INTO run_children (id, run_id, role, state) VALUES (?, ?, ?, ?)",
+                )
+                .bind(uuid::Uuid::now_v7().to_string())
+                .bind(id)
+                .bind(role)
+                .bind(label)
+                .execute(&mut *transaction)
+                .await?;
+            }
+        }
         transaction.commit().await?;
         self.run(id).await
+    }
+
+    pub async fn run_children(&self, run_id: &str) -> Result<Vec<RunChildRecord>, StoreError> {
+        self.run(run_id).await?;
+        Ok(sqlx::query_as(
+            "SELECT id, run_id, role, state FROM run_children WHERE run_id = ? ORDER BY role",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn create_server(
+        &self,
+        id: &str,
+        input: &CreateServerInput<'_>,
+    ) -> Result<ServerRecord, StoreError> {
+        validate_name(input.name, "server name")?;
+        validate_name(input.user, "server user")?;
+        if input.host.trim().is_empty() || input.port == 0 || input.role.trim().is_empty() {
+            return Err(StoreError::InvalidValue("server fields".into()));
+        }
+        let status = if input.host_key_confirmed {
+            "ready"
+        } else {
+            "pending"
+        };
+        sqlx::query("INSERT INTO servers (id, name, host, port, user, role, region, status, host_key_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(id)
+            .bind(input.name)
+            .bind(input.host)
+            .bind(i64::from(input.port))
+            .bind(input.user)
+            .bind(input.role)
+            .bind(input.region)
+            .bind(status)
+            .bind(i64::from(input.host_key_confirmed))
+            .execute(&self.pool)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(database)
+                    if database.message().to_ascii_lowercase().contains("unique") =>
+                {
+                    StoreError::Conflict
+                }
+                other => StoreError::Database(other),
+            })?;
+        self.server(id).await
+    }
+
+    pub async fn server(&self, id: &str) -> Result<ServerRecord, StoreError> {
+        sqlx::query_as("SELECT id, name, host, port, user, role, region, status, host_key_confirmed FROM servers WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn servers(&self) -> Result<Vec<ServerRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT id, name, host, port, user, role, region, status, host_key_confirmed FROM servers ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn create_model_profile(
+        &self,
+        id: &str,
+        input: &CreateModelProfileInput<'_>,
+    ) -> Result<ModelProfileRecord, StoreError> {
+        validate_name(input.name, "model name")?;
+        if input.base_url.trim().is_empty()
+            || input.model.trim().is_empty()
+            || input.protocol.trim().is_empty()
+            || input.scope.trim().is_empty()
+            || input.harness.trim().is_empty()
+            || input.adaptation_status.trim().is_empty()
+            || input.api_key_last4.len() > 4
+        {
+            return Err(StoreError::InvalidValue("model profile fields".into()));
+        }
+        sqlx::query("INSERT INTO model_profiles (id, name, base_url, model, protocol, scope, harness, adaptation_status, api_key_last4) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(id)
+            .bind(input.name)
+            .bind(input.base_url)
+            .bind(input.model)
+            .bind(input.protocol)
+            .bind(input.scope)
+            .bind(input.harness)
+            .bind(input.adaptation_status)
+            .bind(input.api_key_last4)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(database)
+                    if database.message().to_ascii_lowercase().contains("unique") =>
+                {
+                    StoreError::Conflict
+                }
+                other => StoreError::Database(other),
+            })?;
+        self.model_profile(id).await
+    }
+
+    pub async fn model_profile(&self, id: &str) -> Result<ModelProfileRecord, StoreError> {
+        sqlx::query_as("SELECT id, name, base_url, model, protocol, scope, harness, adaptation_status, api_key_last4 FROM model_profiles WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn model_profiles(&self) -> Result<Vec<ModelProfileRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT id, name, base_url, model, protocol, scope, harness, adaptation_status, api_key_last4 FROM model_profiles ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn create_deployment(
+        &self,
+        id: &str,
+        input: &CreateDeploymentInput<'_>,
+    ) -> Result<DeploymentRecord, StoreError> {
+        self.run(input.run_id).await?;
+        self.server(input.server_id).await?;
+        if input.revision.trim().is_empty()
+            || !matches!(input.health, "pending" | "healthy" | "failed")
+        {
+            return Err(StoreError::InvalidValue("deployment fields".into()));
+        }
+        sqlx::query("INSERT INTO deployments (id, run_id, server_id, revision, state, health, rollback_revision) VALUES (?, ?, ?, ?, 'queued', ?, ?)")
+            .bind(id)
+            .bind(input.run_id)
+            .bind(input.server_id)
+            .bind(input.revision)
+            .bind(input.health)
+            .bind(input.rollback_revision)
+            .execute(&self.pool)
+            .await?;
+        self.deployment(id).await
+    }
+
+    pub async fn deployment(&self, id: &str) -> Result<DeploymentRecord, StoreError> {
+        sqlx::query_as("SELECT id, run_id, server_id, revision, state, health, rollback_revision, created_at, updated_at FROM deployments WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn deployments(&self) -> Result<Vec<DeploymentRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT id, run_id, server_id, revision, state, health, rollback_revision, created_at, updated_at FROM deployments ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn update_deployment_state(
+        &self,
+        id: &str,
+        state: &str,
+    ) -> Result<DeploymentRecord, StoreError> {
+        if !matches!(
+            state,
+            "queued" | "deploying" | "verifying" | "succeeded" | "failed" | "rolled_back"
+        ) {
+            return Err(StoreError::InvalidValue("deployment state".into()));
+        }
+        sqlx::query(
+            "UPDATE deployments SET state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(state)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.deployment(id).await
     }
 
     pub async fn run(&self, id: &str) -> Result<RunRecord, StoreError> {
@@ -462,7 +732,8 @@ impl Store {
         .bind(id)
         .fetch_one(&mut *transaction)
         .await?;
-        sqlx::query("UPDATE runs SET state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        sqlx::query("UPDATE runs SET state = ?, rework_count = rework_count + CASE WHEN ? = 'Rework' THEN 1 ELSE 0 END, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(&state)
             .bind(&state)
             .bind(id)
             .execute(&mut *transaction)
@@ -476,6 +747,20 @@ impl Store {
         .bind(message)
         .execute(&mut *transaction)
         .await?;
+        if next == jewel_core::RunState::Working {
+            sqlx::query("UPDATE run_children SET state = 'Working' WHERE run_id = ? AND state IN ('Planning', 'Rework')")
+                .bind(id)
+                .execute(&mut *transaction)
+                .await?;
+        } else if next == jewel_core::RunState::Succeeded
+            || next == jewel_core::RunState::RolledBack
+        {
+            sqlx::query("UPDATE run_children SET state = ? WHERE run_id = ?")
+                .bind(&state)
+                .bind(id)
+                .execute(&mut *transaction)
+                .await?;
+        }
         transaction.commit().await?;
         self.run(id).await
     }
@@ -651,6 +936,72 @@ mod tests {
         let merged = store.merge_pull_request(&pull_request.id).await.unwrap();
         assert_eq!(merged.state, "merged");
         assert_eq!(store.reviews(&pull_request.id).await.unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn group_runs_create_children_and_deployments_are_persisted() {
+        let path = std::env::temp_dir().join(format!("jewel-group-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let task = store
+            .create_task(
+                "task-1",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "group task",
+                    description: "split work",
+                    mode: "group",
+                    merge_policy: "human_required",
+                    max_rework: 2,
+                },
+            )
+            .await
+            .unwrap();
+        let run = store.create_run("run-1", &task.id).await.unwrap();
+        assert_eq!(store.run_children(&run.id).await.unwrap().len(), 2);
+        let server = store
+            .create_server(
+                "server-1",
+                &CreateServerInput {
+                    name: "deploy-b",
+                    host: "127.0.0.1",
+                    port: 22,
+                    user: "jewel",
+                    role: "deploy",
+                    region: "test",
+                    host_key_confirmed: true,
+                },
+            )
+            .await
+            .unwrap();
+        let deployment = store
+            .create_deployment(
+                "deployment-1",
+                &CreateDeploymentInput {
+                    run_id: &run.id,
+                    server_id: &server.id,
+                    revision: "abc123",
+                    health: "failed",
+                    rollback_revision: Some("old123"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(deployment.state, "queued");
+        assert_eq!(
+            store
+                .update_deployment_state(&deployment.id, "rolled_back")
+                .await
+                .unwrap()
+                .state,
+            "rolled_back"
+        );
         drop(store);
         let _ = std::fs::remove_file(path);
     }

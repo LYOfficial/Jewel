@@ -24,15 +24,19 @@ loopback/private network.
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
+| GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
+| GET/POST | `/api/v1/servers` | List or register a server-pool entry |
+| GET/POST | `/api/v1/models` | List or register a ModelProfile without storing an API key |
+| GET/POST | `/api/v1/deployments` | List or create a deployment record |
+| POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | GET | `/git/{owner}/{repo}[.git]/info/refs?service=git-upload-pack` | Git Smart HTTP advertisement |
 | POST | `/git/{owner}/{repo}[.git]/git-upload-pack` | Git Smart HTTP fetch transport |
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
 
-Full Forge CRUD and Git SSH remain reserved for the next integration
-milestones. User identity, roles, CSRF protection, and audit attribution are
-still pending; use `JEWEL_API_TOKEN` and a private network for development.
+Git SSH, local account identity, CSRF protection, and per-user audit attribution
+remain pending. Use `JEWEL_API_TOKEN` and a private network for development.

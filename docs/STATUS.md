@@ -440,3 +440,31 @@ cargo test -p jewel-actions
 ```sh
 cargo test -p jewel-core -p jewel-store
 ```
+
+## M2/M4/M5/M3 集成垂直切片（真实持久化入口已实现）
+
+### 已实现
+
+- 服务器池条目、模型档案、部署记录和部署状态均写入 SQLite，并通过 REST 读取或创建。
+- 模型 API 只返回 API key 末四位，输入的完整密钥不会进入数据库字段。
+- `group` Task 创建 Run 时自动建立 planner/coder 两个子 Run，可通过 children API 回放。
+- Run workflow 支持 `request-changes`、`conflict`、`resolve-conflict`、返工上限和回滚后自动生成后续 Task。
+
+### 未实现
+
+- 服务器记录尚未由 russh 连接器探测，部署记录尚未驱动真实 jewel-node、Docker Compose 或健康检查。
+- 子 Run 目前是持久化编排对象，尚未启动真实并行 Python Agent。
+
+### 已知问题
+
+- 新增 REST 仍使用实例级 Bearer token，账号角色和审计操作者待身份模块接入。
+
+### 测试结果
+
+- `cargo test -p jewel-store -p jewel-server`、Clippy 和格式检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-store -p jewel-server
+```

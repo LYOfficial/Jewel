@@ -159,6 +159,32 @@ cargo test -p jewel-actions
 cargo test -p jewel-git -p jewel-server
 ```
 
+## M4 网关契约（短期令牌核心已实现）
+
+### 已实现
+
+- `ModelProfile` 增加服务端 base URL、加密密钥引用、作用域、harness 引用和适配状态字段。
+- `GatewayToken` 绑定 `run_id`、模型、过期时间和输入/输出累计预算，过期、串 Run、串模型和超预算请求会被拒绝。
+- 令牌随机值只作为短期凭据返回，模型档案不保存明文 API key。
+
+### 未实现
+
+- 尚未提供 OpenAI/Anthropic HTTP 代理、流式透传、真实用量记账或 Rust-Python 进程桥接。
+
+### 已知问题
+
+- 令牌吊销目前依赖 Run 生命周期外部删除，尚未接入持久化令牌黑名单。
+
+### 测试结果
+
+- `cargo test -p jewel-gateway`、Clippy 和格式检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-gateway
+```
+
 ## M5 Run 编排（离线闭环已完成）
 
 ### 已实现

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[profile]
+id = "edit-str-replace"
+version = "1"
+families = ["*"]
+protocol = "chat-completions"
+edit_format = "str_replace"
+native_tools = false
+parallel_tools = false
+max_context_chars = 48000
+result_limit_chars = 12000
+reliability_guidance = true

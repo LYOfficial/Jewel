@@ -3,9 +3,11 @@ from .events import AgentEvent, EventKind
 from .harness import (
     AdaptationReport,
     BenchCase,
+    CatalogRule,
     HarnessProfile,
     adapt_model,
     canonical_event,
+    load_catalog,
     load_profiles,
     select_candidates,
 )

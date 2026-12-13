@@ -414,6 +414,32 @@ cargo test -p jewel-node -p jewel-proxy
 cargo test -p jewel-node
 ```
 
+## M8 Harness 目录适配（本次增量）
+
+### 已实现
+
+- 增加 `harness-catalog.toml` 和四个内置档案，模型家族可以通过 TOML 改变候选顺序，不需要改代码。
+- Python 3.10 无 `tomllib` 时也能读取该目录格式，适配报告继续记录候选、门槛和费用结果。
+- 新增 `docs/HARNESS.md`，说明档案、目录和报告的使用边界。
+
+### 未实现
+
+- 真实模型 HTTP 评测、费用确认 UI、报告持久化和 Run 遥测尚未接入。
+
+### 已知问题
+
+- 当前目录只影响离线候选排序，模型能力仍由假模型夹具决定。
+
+### 测试结果
+
+- `python -m pytest agent`：6 项通过。
+
+### 演示命令
+
+```sh
+python -m pytest agent
+```
+
 ## M3 Actions 计划器（解析边界已增强）
 
 ### 已实现

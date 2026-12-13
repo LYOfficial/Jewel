@@ -7,6 +7,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,12 +112,147 @@ pub enum DockerMethod {
     ImagesTag,
     ImagesRemove,
     ImagesPrune,
+    Exec,
     VolumesList,
     VolumesInspect,
     VolumesUsage,
     VolumesRemove,
     NetworksList,
     DiskUsage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeMethod {
+    List,
+    Ps,
+    Up,
+    Down,
+    Pull,
+    Logs,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ComposePolicyError {
+    #[error("compose project directory must be absolute")]
+    RelativeProjectDirectory,
+    #[error("compose project directory escapes its managed root")]
+    ProjectDirectoryEscape,
+    #[error("compose project name is unsafe")]
+    UnsafeProjectName,
+}
+
+pub fn docker_command(request: &DockerRequest) -> Result<DockerCommand, DockerPolicyError> {
+    validate_docker_request(request)?;
+    let (subcommand, needs_resource) = match request.method {
+        DockerMethod::Info => ("info", false),
+        DockerMethod::Ps => ("ps", false),
+        DockerMethod::Inspect => ("inspect", true),
+        DockerMethod::Logs => ("logs", true),
+        DockerMethod::Stats => ("stats", true),
+        DockerMethod::Start => ("start", true),
+        DockerMethod::Stop => ("stop", true),
+        DockerMethod::Restart => ("restart", true),
+        DockerMethod::Kill => ("kill", true),
+        DockerMethod::Remove => ("rm", true),
+        DockerMethod::Exec => ("exec", true),
+        DockerMethod::ImagesList => ("images", false),
+        DockerMethod::ImagesPull => ("pull", true),
+        DockerMethod::ImagesTag => ("tag", true),
+        DockerMethod::ImagesRemove => ("rmi", true),
+        DockerMethod::ImagesPrune => ("image prune", false),
+        DockerMethod::VolumesList => ("volume ls", false),
+        DockerMethod::VolumesInspect => ("volume inspect", true),
+        DockerMethod::VolumesUsage => ("volume inspect", true),
+        DockerMethod::VolumesRemove => ("volume rm", true),
+        DockerMethod::NetworksList => ("network ls", false),
+        DockerMethod::DiskUsage => ("system df", false),
+    };
+    let mut args = vec!["--log-level=error".into()];
+    args.extend(subcommand.split_whitespace().map(str::to_owned));
+    if request.method == DockerMethod::ImagesPrune {
+        args.push("--force".into());
+    }
+    if request.method == DockerMethod::Ps || request.method == DockerMethod::ImagesList {
+        args.push("--format".into());
+        args.push("{{json .}}".into());
+    }
+    if request.method == DockerMethod::Logs {
+        args.extend(["--tail".into(), "100".into()]);
+    }
+    if request.method == DockerMethod::Stats {
+        args.push("--no-stream".into());
+    }
+    if needs_resource {
+        if let Some(resource) = request.resource.as_deref() {
+            args.push("--".into());
+            args.push(resource.to_owned());
+        }
+    }
+    Ok(DockerCommand {
+        program: "docker".into(),
+        args,
+    })
+}
+
+pub fn compose_command(
+    project_root: &Path,
+    project_dir: &Path,
+    project_name: &str,
+    method: ComposeMethod,
+) -> Result<DockerCommand, ComposePolicyError> {
+    if !project_root.is_absolute() || !project_dir.is_absolute() {
+        return Err(ComposePolicyError::RelativeProjectDirectory);
+    }
+    let root = project_root
+        .canonicalize()
+        .map_err(|_| ComposePolicyError::ProjectDirectoryEscape)?;
+    let directory = project_dir
+        .canonicalize()
+        .map_err(|_| ComposePolicyError::ProjectDirectoryEscape)?;
+    if !directory.starts_with(&root) {
+        return Err(ComposePolicyError::ProjectDirectoryEscape);
+    }
+    if project_name.is_empty()
+        || project_name.len() > 64
+        || !project_name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(ComposePolicyError::UnsafeProjectName);
+    }
+    let action = match method {
+        ComposeMethod::List => "config",
+        ComposeMethod::Ps => "ps",
+        ComposeMethod::Up => "up",
+        ComposeMethod::Down => "down",
+        ComposeMethod::Pull => "pull",
+        ComposeMethod::Logs => "logs",
+    };
+    let mut args = vec![
+        "compose".into(),
+        "--project-directory".into(),
+        directory.to_string_lossy().into_owned(),
+        "--project-name".into(),
+        project_name.into(),
+        action.into(),
+    ];
+    if method == ComposeMethod::Up {
+        args.extend(["--detach".into()]);
+    }
+    if method == ComposeMethod::Down {
+        args.push("--remove-orphans".into());
+    }
+    Ok(DockerCommand {
+        program: "docker".into(),
+        args,
+    })
 }
 
 impl DockerMethod {
@@ -323,5 +459,44 @@ mod tests {
         assert_eq!(redact_log("token=abc", &["abc"]), "token=[REDACTED]");
         assert!(!validate_loopback_port("0.0.0.0", 8080));
         assert!(validate_loopback_port("127.0.0.1", 8080));
+    }
+
+    #[test]
+    fn docker_commands_use_fixed_subcommands_and_delimit_resources() {
+        let request = DockerRequest {
+            method: DockerMethod::Logs,
+            resource: Some("web".into()),
+            managed: true,
+            confirmation: None,
+        };
+        let command = docker_command(&request).unwrap();
+        assert_eq!(command.program, "docker");
+        assert_eq!(
+            command.args,
+            vec!["--log-level=error", "logs", "--tail", "100", "--", "web"]
+        );
+    }
+
+    #[test]
+    fn compose_commands_are_confined_to_managed_project_root() {
+        let root = std::env::temp_dir().join(format!("jewel-compose-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let command =
+            compose_command(&root, &root.join("project"), "jewel-api", ComposeMethod::Up).unwrap();
+        assert_eq!(command.program, "docker");
+        assert!(command
+            .args
+            .windows(2)
+            .any(|pair| pair[0] == "up" && pair[1] == "--detach"));
+        assert_eq!(
+            compose_command(
+                &root,
+                &std::env::temp_dir(),
+                "jewel-api",
+                ComposeMethod::Down,
+            ),
+            Err(ComposePolicyError::ProjectDirectoryEscape)
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

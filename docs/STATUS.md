@@ -388,6 +388,32 @@ python -m pytest agent
 cargo test -p jewel-node -p jewel-proxy
 ```
 
+## M9 节点 Docker 参数适配（本次增量）
+
+### 已实现
+
+- `jewel-node` 将 Docker 查询、日志、统计、启停、镜像、卷、网络和磁盘操作映射为固定的参数数组，不经过 shell 拼接。
+- Compose 操作要求项目目录位于纳管根目录内，项目名使用受限字符集，并为启动/停止添加固定安全参数。
+- 资源分隔符、受管资源和精确确认仍由统一策略校验，命令生成单测覆盖资源逃逸与非受管破坏操作。
+
+### 未实现
+
+- 尚未连接 Docker Engine API、远程 SSH stdio RPC、实时 stats 流、镜像保留回收和权限中间件。
+
+### 已知问题
+
+- `DockerCommand` 目前是节点适配器的安全参数边界，调用方仍需在目标服务器进程中执行并审计输出。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo test -p jewel-node` 和 `cargo clippy -p jewel-node --all-targets -- -D warnings` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-node
+```
+
 ## M3 Actions 计划器（解析边界已增强）
 
 ### 已实现

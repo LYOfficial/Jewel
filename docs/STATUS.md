@@ -220,3 +220,33 @@ cargo run -p jewel-server -- restore --input ./backup
 docker compose up -d --build
 sh scripts/e2e-demo.sh
 ```
+
+## M8 Harness 预适配（离线核心已实现）
+
+### 已实现
+
+- `agent/jewel_agent/harness.py` 定义版本化 HarnessProfile、规范事件、候选筛选、离线评测和 AdaptationReport。
+- 内置 `jewel-native` 等保守档案，支持 `apply_patch`、精确替换和文本工具编辑格式，档案可由 TOML 扩展。
+- 评测记录工具调用解析失败、编辑失败、提示注入抵抗、步数、token 和费用估算，并支持费用上限阻止自动选型。
+- 假夹具测试覆盖正确档案选型、TOML 加载、规范事件排序和提示注入数据边界。
+
+### 未实现
+
+- 尚未连接真实模型、Rust 网关 HTTP 端点或外部 ACP CLI。
+- 真实模型评测仍需管理员在确认费用后手动运行。
+
+### 已知问题
+
+- 本地 Python 3.10 只用于开发测试，正式包仍要求 Python 3.11 或更新版本。
+- 离线夹具只用于验证适配逻辑，不代表模型的通用能力排名。
+
+### 测试结果
+
+- `python -m pytest agent`：5 项通过。
+- `git diff --check`：通过。
+
+### 演示命令
+
+```sh
+python -m pytest agent
+```

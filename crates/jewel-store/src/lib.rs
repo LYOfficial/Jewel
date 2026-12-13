@@ -523,6 +523,27 @@ impl Store {
             .await?)
     }
 
+    pub async fn update_import_item_state(
+        &self,
+        id: &str,
+        state: &str,
+        error: Option<&str>,
+    ) -> Result<ImportItemRecord, StoreError> {
+        if !matches!(
+            state,
+            "queued" | "running" | "succeeded" | "failed" | "cancelled" | "skipped"
+        ) {
+            return Err(StoreError::InvalidValue("import item state".into()));
+        }
+        sqlx::query("UPDATE import_items SET state = ?, error = ? WHERE id = ?")
+            .bind(state)
+            .bind(error)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.import_item(id).await
+    }
+
     pub async fn update_import_job_state(
         &self,
         id: &str,
@@ -1389,6 +1410,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(running.cursor.as_deref(), Some("repo-2"));
+        let item = store
+            .update_import_item_state("item-1", "failed", Some("network unavailable"))
+            .await
+            .unwrap();
+        assert_eq!(item.state, "failed");
+        assert_eq!(item.error.as_deref(), Some("network unavailable"));
         assert_eq!(store.import_items(&job.id).await.unwrap().len(), 1);
         drop(store);
         let _ = std::fs::remove_file(path);

@@ -492,6 +492,32 @@ cargo test -p jewel-proxy
 cargo test -p jewel-core
 ```
 
+## M11 镜像迁入执行器（本次增量）
+
+### 已实现
+
+- ImportItem 新增受限执行入口，按任务和目标命名空间创建目录后运行 `git clone --mirror`。
+- 固定 `protocol.file.allow=never`、`protocol.ext.allow=never`、`transfer.fsckObjects=true`，禁用终端凭据提示并设置 10 分钟超时。
+- 成功、失败和超时都会回写 ImportItem 与 ImportJob 状态，错误只返回固定摘要，任务游标可用于恢复。
+
+### 未实现
+
+- 当前执行器只处理无需交互凭据的 HTTPS 公共源，PAT/GIT_ASKPASS、OAuth 令牌交换和外部仓库发现尚未接入。
+
+### 已知问题
+
+- 迁入结果尚未自动创建 Jewel Repository，也尚未导入 PR、Issue、评论、贡献者别名或生成完整迁入报告。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo build`、`cargo test`、`cargo clippy -- -D warnings` 和 `python -m pytest agent` 通过。
+
+### 演示命令
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/v1/import-jobs/<job-id>/items/<item-id>/run
+```
+
 ## M3 Actions 计划器（解析边界已增强）
 
 ### 已实现

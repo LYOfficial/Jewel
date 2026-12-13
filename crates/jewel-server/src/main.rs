@@ -13,7 +13,8 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use jewel_core::{
-    validate_import_repository_name, validate_import_source, ExternalProvider, RunState,
+    mirror_clone_argv, redact_import_text, validate_import_repository_name, validate_import_source,
+    ExternalProvider, RunState,
 };
 use jewel_git::{bare_repo_path, init_bare_with_branch, merge_bare_ref};
 use jewel_store::{
@@ -124,6 +125,10 @@ async fn serve() -> Result<()> {
         .route(
             "/api/v1/import-jobs/{id}/items",
             get(list_import_items).post(create_import_item),
+        )
+        .route(
+            "/api/v1/import-jobs/{id}/items/{item_id}/run",
+            post(run_import_item),
         )
         .route(
             "/api/v1/organizations",
@@ -461,6 +466,133 @@ async fn create_import_item(
     {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(error) => store_error(error),
+    }
+}
+
+async fn run_import_item(
+    State(store): State<Store>,
+    Path((job_id, item_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let job = match store.import_job(&job_id).await {
+        Ok(job) => job,
+        Err(error) => return store_error(error),
+    };
+    let item = match store.import_item(&item_id).await {
+        Ok(item) if item.job_id == job.id => item,
+        Ok(_) => return store_error(StoreError::NotFound),
+        Err(error) => return store_error(error),
+    };
+    let provider = match job.provider.as_str() {
+        "github" => ExternalProvider::Github,
+        "gitee" => ExternalProvider::Gitee,
+        _ => return store_error(StoreError::InvalidValue("import provider".into())),
+    };
+    if let Err(error) = validate_import_source(provider, &item.source_url) {
+        return store_error(StoreError::InvalidValue(error.to_string()));
+    }
+    let data_dir = data_path()
+        .parent()
+        .unwrap_or_else(|| FsPath::new("data"))
+        .join("imports")
+        .join(&job.id)
+        .join(&item.target_owner);
+    if let Err(error) = std::fs::create_dir_all(&data_dir) {
+        return store_error(StoreError::InvalidValue(error.to_string()));
+    }
+    if let Err(error) = store
+        .update_import_item_state(&item.id, "running", None)
+        .await
+    {
+        return store_error(error);
+    }
+    if let Err(error) = store
+        .update_import_job_state(&job.id, "running", Some(&item.id))
+        .await
+    {
+        return store_error(error);
+    }
+    let argv = match mirror_clone_argv(provider, &item.source_url, &item.target_name) {
+        Ok(argv) => argv,
+        Err(error) => {
+            let _ = store
+                .update_import_item_state(&item.id, "failed", Some(&error.to_string()))
+                .await;
+            return store_error(StoreError::InvalidValue(error.to_string()));
+        }
+    };
+    let output = timeout(
+        Duration::from_secs(600),
+        TokioCommand::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(&data_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    match output {
+        Ok(Ok(output)) if output.status.success() => {
+            let item = match store
+                .update_import_item_state(&item.id, "succeeded", None)
+                .await
+            {
+                Ok(item) => item,
+                Err(error) => return store_error(error),
+            };
+            let _ = store
+                .update_import_job_state(&job.id, "succeeded", Some(&item.id))
+                .await;
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let target_path = data_dir.join(&item.target_name);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "item": item,
+                    "path": target_path,
+                    "stdout": redact_import_text(&stdout, &[]),
+                    "stderr": redact_import_text(&stderr, &[]),
+                })),
+            )
+                .into_response()
+        }
+        Ok(Ok(output)) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let message = redact_import_text(&stderr, &[]);
+            let _ = store
+                .update_import_item_state(&item.id, "failed", Some(&message))
+                .await;
+            let _ = store
+                .update_import_job_state(&job.id, "failed", Some(&item.id))
+                .await;
+            store_error(StoreError::InvalidValue("git mirror clone failed".into()))
+        }
+        Ok(Err(error)) => {
+            let message = error.to_string();
+            let _ = store
+                .update_import_item_state(&item.id, "failed", Some(&message))
+                .await;
+            let _ = store
+                .update_import_job_state(&job.id, "failed", Some(&item.id))
+                .await;
+            store_error(StoreError::InvalidValue(
+                "git mirror clone could not start".into(),
+            ))
+        }
+        Err(_) => {
+            let _ = store
+                .update_import_item_state(&item.id, "failed", Some("clone timeout"))
+                .await;
+            let _ = store
+                .update_import_job_state(&job.id, "failed", Some(&item.id))
+                .await;
+            store_error(StoreError::InvalidValue(
+                "git mirror clone timed out".into(),
+            ))
+        }
     }
 }
 

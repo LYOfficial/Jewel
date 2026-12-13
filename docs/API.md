@@ -17,6 +17,7 @@ loopback/private network.
 | GET/POST | `/api/v1/import-jobs` | List or create resumable import jobs |
 | GET/POST | `/api/v1/import-jobs/{id}` | Read or update an import job state and cursor |
 | GET/POST | `/api/v1/import-jobs/{id}/items` | List or queue validated source repositories |
+| POST | `/api/v1/import-jobs/{id}/items/{item_id}/run` | Run a bounded, non-interactive mirror clone |
 | GET | `/api/v1/repositories` | List repositories |
 | POST | `/api/v1/repositories` | Create a repository record |
 | GET | `/api/v1/tasks` | List Tasks |

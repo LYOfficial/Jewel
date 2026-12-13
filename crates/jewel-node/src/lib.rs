@@ -34,6 +34,217 @@ pub struct RpcError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecSpawnRequest {
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecSpawnResponse {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeInfo {
+    pub os: String,
+    pub arch: String,
+    pub hostname: String,
+    pub git: bool,
+    pub bubblewrap: bool,
+    pub docker: bool,
+    pub podman: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeHealth {
+    pub status: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Error)]
+pub enum NodeRequestError {
+    #[error("invalid request parameters: {0}")]
+    InvalidParams(String),
+    #[error("unsupported node method: {0}")]
+    UnsupportedMethod(String),
+    #[error("command failed: {0}")]
+    Command(#[from] CommandExecutionError),
+}
+
+pub fn validate_exec_request(request: &ExecSpawnRequest) -> Result<(), NodeRequestError> {
+    if request.argv.is_empty() {
+        return Err(NodeRequestError::InvalidParams(
+            "argv must contain a program".into(),
+        ));
+    }
+    if request
+        .argv
+        .iter()
+        .any(|value| value.is_empty() || value.contains('\0'))
+    {
+        return Err(NodeRequestError::InvalidParams(
+            "argv contains an empty or NUL argument".into(),
+        ));
+    }
+    if request
+        .env
+        .iter()
+        .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
+    {
+        return Err(NodeRequestError::InvalidParams(
+            "environment contains an invalid key or value".into(),
+        ));
+    }
+    if let Some(cwd) = request.cwd.as_deref() {
+        let path = Path::new(cwd);
+        if !path.is_absolute() || cwd.contains('\0') {
+            return Err(NodeRequestError::InvalidParams(
+                "cwd must be an absolute path".into(),
+            ));
+        }
+    }
+    if request.timeout_ms.unwrap_or(30_000) == 0 || request.timeout_ms.unwrap_or(30_000) > 600_000 {
+        return Err(NodeRequestError::InvalidParams(
+            "timeout_ms must be between 1 and 600000".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn run_argv(
+    argv: &[String],
+    cwd: Option<&str>,
+    env: &BTreeMap<String, String>,
+    timeout_after: Duration,
+) -> Result<CommandOutput, CommandExecutionError> {
+    let mut command = tokio::process::Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .envs(env);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let output = tokio::time::timeout(timeout_after, command.output())
+        .await
+        .map_err(|_| CommandExecutionError::Timeout)?
+        .map_err(CommandExecutionError::Spawn)?;
+    let stdout =
+        String::from_utf8(output.stdout).map_err(|_| CommandExecutionError::InvalidUtf8)?;
+    let stderr =
+        String::from_utf8(output.stderr).map_err(|_| CommandExecutionError::InvalidUtf8)?;
+    Ok(CommandOutput {
+        status: output.status.code().unwrap_or(-1),
+        stdout,
+        stderr,
+    })
+}
+
+async fn command_available(program: &str) -> bool {
+    run_argv(
+        &[program.to_owned(), "--version".into()],
+        None,
+        &BTreeMap::new(),
+        Duration::from_secs(2),
+    )
+    .await
+    .is_ok()
+}
+
+pub async fn node_info() -> NodeInfo {
+    NodeInfo {
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        hostname: std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into()),
+        git: command_available("git").await,
+        bubblewrap: command_available("bwrap").await,
+        docker: command_available("docker").await,
+        podman: command_available("podman").await,
+    }
+}
+
+pub async fn dispatch_request(
+    request: RpcRequest<serde_json::Value>,
+) -> RpcResponse<serde_json::Value> {
+    let id = request.id;
+    let result = match request.method.as_str() {
+        "node.health" => serde_json::to_value(NodeHealth {
+            status: "ok".into(),
+            pid: std::process::id(),
+        })
+        .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
+        "node.info" => serde_json::to_value(node_info().await)
+            .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
+        "exec.spawn" => {
+            let params: ExecSpawnRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => {
+                    return RpcResponse {
+                        id,
+                        result: None,
+                        error: Some(RpcError {
+                            code: -32602,
+                            message: error.to_string(),
+                        }),
+                    }
+                }
+            };
+            if let Err(error) = validate_exec_request(&params) {
+                Err(error)
+            } else {
+                let timeout_after = Duration::from_millis(params.timeout_ms.unwrap_or(30_000));
+                run_argv(
+                    &params.argv,
+                    params.cwd.as_deref(),
+                    &params.env,
+                    timeout_after,
+                )
+                .await
+                .and_then(|output| {
+                    serde_json::to_value(ExecSpawnResponse {
+                        status: output.status,
+                        stdout: output.stdout,
+                        stderr: output.stderr,
+                    })
+                    .map_err(|_| CommandExecutionError::InvalidUtf8)
+                })
+                .map_err(NodeRequestError::from)
+            }
+        }
+        method => Err(NodeRequestError::UnsupportedMethod(method.into())),
+    };
+    match result {
+        Ok(result) => RpcResponse {
+            id,
+            result: Some(result),
+            error: None,
+        },
+        Err(error) => RpcResponse {
+            id,
+            result: None,
+            error: Some(RpcError {
+                code: if matches!(error, NodeRequestError::UnsupportedMethod(_)) {
+                    -32601
+                } else {
+                    -32000
+                },
+                message: error.to_string(),
+            }),
+        },
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProtocolError {
     #[error("invalid JSON-RPC line: {0}")]

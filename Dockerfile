@@ -15,7 +15,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY --from=web-builder /web/dist ./web/dist
 COPY agent ./agent
-RUN cargo build --release --locked -p jewel-server
+RUN cargo build --release --locked -p jewel-server -p jewel-node
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
@@ -26,6 +26,7 @@ RUN apt-get update \
     && mkdir -p /data \
     && chown -R jewel:jewel /data
 COPY --from=builder /src/target/release/jewel-server /usr/local/bin/jewel
+COPY --from=builder /src/target/release/jewel-node /usr/local/bin/jewel-node
 USER jewel
 WORKDIR /data
 ENV JEWEL_DATA_DIR=/data JEWEL_HTTP_HOST=0.0.0.0 JEWEL_HTTP_PORT=3000

@@ -11,6 +11,8 @@ axum.workspace = true
 clap.workspace = true
 jewel-core = { path = "../jewel-core" }
 jewel-git = { path = "../jewel-git" }
+jewel-node = { path = "../jewel-node" }
+jewel-ssh = { path = "../jewel-ssh" }
 jewel-store = { path = "../jewel-store" }
 rust-embed.workspace = true
 serde.workspace = true

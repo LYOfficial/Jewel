@@ -722,3 +722,33 @@ cargo test -p jewel-store -p jewel-server
 docker compose up -d --build
 curl -I http://127.0.0.1:3000/logo.svg
 ```
+
+## M2 jewel-node stdio RPC 垂直切片
+
+### 已实现
+
+- `jewel-node` 已提供可执行的 NDJSON JSON-RPC 进程，支持 `node.health`、`node.info` 和 `exec.spawn`。
+- `exec.spawn` 仅接收参数数组，校验工作目录、环境变量、超时和 NUL 字符，不经过 shell 拼接，并在超时后终止子进程。
+- `node.info` 探测 Git、bubblewrap、Docker 和 Podman 能力；Dockerfile 会同时构建并带出 `jewel-node` 二进制。
+
+### 未实现
+
+- Jewel 主服务尚未通过 russh 自动连接纳管服务器并启动远端 `jewel-node`，节点能力仍需由上层 SSH 连接器消费。
+- worktree、文件监视、反向隧道和节点本地部署 journal 尚未接入。
+
+### 已知问题
+
+- 节点进程本身假设调用方已经建立受信任的 SSH stdio 通道，认证和审计仍由 Jewel SSH 连接器负责。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo build --locked`、`cargo test --locked` 和 `cargo clippy --locked --all-targets -- -D warnings` 通过。
+- 本地 NDJSON 进程测试返回健康状态、Git 能力探测和参数数组执行结果，shell 元字符不会被解释。
+- 隔离 Docker Compose 环境中的 `scripts/e2e-demo.sh` 11 步演示全部通过。
+
+### 演示命令
+
+```sh
+printf '%s\n' '{"id":1,"method":"node.health","params":{}}' | cargo run -q -p jewel-node
+COMPOSE_PROJECT_NAME=jewel-e2e sh scripts/e2e-demo.sh
+```

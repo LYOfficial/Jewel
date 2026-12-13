@@ -395,6 +395,7 @@ cargo test -p jewel-node -p jewel-proxy
 - `jewel-node` 将 Docker 查询、日志、统计、启停、镜像、卷、网络和磁盘操作映射为固定的参数数组，不经过 shell 拼接。
 - Compose 操作要求项目目录位于纳管根目录内，项目名使用受限字符集，并为启动/停止添加固定安全参数。
 - 资源分隔符、受管资源和精确确认仍由统一策略校验，命令生成单测覆盖资源逃逸与非受管破坏操作。
+- 节点可用 Tokio 子进程执行已生成的参数数组，统一处理超时、启动失败、退出码和 UTF-8 输出错误。
 
 ### 未实现
 
@@ -402,11 +403,11 @@ cargo test -p jewel-node -p jewel-proxy
 
 ### 已知问题
 
-- `DockerCommand` 目前是节点适配器的安全参数边界，调用方仍需在目标服务器进程中执行并审计输出。
+- `DockerCommand` 仍需接入 SSH stdio RPC 和调用方的密钥打码审计，当前执行器本身不保存 Docker 凭据。
 
 ### 测试结果
 
-- `cargo fmt --check`、`cargo test -p jewel-node` 和 `cargo clippy -p jewel-node --all-targets -- -D warnings` 通过。
+- `cargo fmt --check`、`cargo test -p jewel-node` 和 `cargo clippy -p jewel-node --all-targets -- -D warnings` 通过，9 项节点测试全部通过。
 
 ### 演示命令
 

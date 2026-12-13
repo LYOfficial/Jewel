@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Typed node protocol and deployment planning primitives.
 //!
-//! The transport is intentionally only an NDJSON codec.  A process launcher,
-//! SSH client, and Docker Compose integration belong to later adapters.
+//! The protocol stays typed and shell-free.  Process execution is exposed as
+//! a bounded adapter so SSH and server lifecycle code can add their own RPC.
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,6 +126,51 @@ pub enum DockerMethod {
 pub struct DockerCommand {
     pub program: String,
     pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Error)]
+pub enum CommandExecutionError {
+    #[error("node command could not start: {0}")]
+    Spawn(#[source] std::io::Error),
+    #[error("node command timed out")]
+    Timeout,
+    #[error("node command output was not UTF-8")]
+    InvalidUtf8,
+}
+
+pub async fn execute_command(
+    command: DockerCommand,
+    timeout_after: Duration,
+) -> Result<CommandOutput, CommandExecutionError> {
+    let output = tokio::time::timeout(
+        timeout_after,
+        tokio::process::Command::new(&command.program)
+            .args(&command.args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| CommandExecutionError::Timeout)?
+    .map_err(CommandExecutionError::Spawn)?;
+    let stdout =
+        String::from_utf8(output.stdout).map_err(|_| CommandExecutionError::InvalidUtf8)?;
+    let stderr =
+        String::from_utf8(output.stderr).map_err(|_| CommandExecutionError::InvalidUtf8)?;
+    Ok(CommandOutput {
+        status: output.status.code().unwrap_or(-1),
+        stdout,
+        stderr,
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -498,5 +544,18 @@ mod tests {
             Err(ComposePolicyError::ProjectDirectoryEscape)
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn command_runner_never_falls_back_to_a_shell() {
+        let result = execute_command(
+            DockerCommand {
+                program: "jewel-command-that-does-not-exist".into(),
+                args: vec!["echo should not run through a shell".into()],
+            },
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(result, Err(CommandExecutionError::Spawn(_))));
     }
 }

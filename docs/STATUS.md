@@ -185,6 +185,63 @@ cargo test -p jewel-git -p jewel-server
 cargo test -p jewel-gateway
 ```
 
+## M6 Web UI（真实 API 工作台壳增强）
+
+### 已实现
+
+- dashboard 继续读取真实 Repository、Task、Run 和 RunEvent API，不再使用原型模拟数据。
+- 增加 Run 详情的时间线、状态操作按钮、筛选、仓库深链接、服务器/模型/部署/管理/个人设置入口。
+- 增加移动端底部导航、状态语义色、深链接页面和 PWA manifest/service worker 壳。
+- 增加 `/manifest.webmanifest` 与 `/sw.js` 静态入口，并保留无 Node 运行时启动方式。
+
+### 未实现
+
+- 尚未接入完整 React/Vite 源码、文件编辑器、PR 审阅、服务器向导、真实 SSE 自动补事件和浏览器截图回归。
+
+### 已知问题
+
+- 未连接的页面会显示明确的未接入提示，不显示伪造的服务器、模型或部署记录。
+
+### 测试结果
+
+- `cargo test -p jewel-server`、Clippy、格式检查和静态资源 diff 检查通过。
+
+### 演示命令
+
+```sh
+cargo run -p jewel-server -- serve
+```
+
+## 2026-12-13 集成验证记录
+
+### 已验证
+
+- 全仓 `cargo fmt --all -- --check`、`cargo build --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `python -m pytest agent` 通过。
+- `docker compose config` 通过，Compose 保持 Jewel 服务不挂载 `docker.sock`。
+- 本地 Rust 服务实际通过 `/healthz`、`/manifest.webmanifest`、Repository/Task/Run API 和 Git Smart HTTP discovery。
+- 在临时 bare 仓库上真实推送 `main` 与 `agent/run-1`，创建 PR、提交批准审校，并由 API 完成 `merge-tree`/`commit-tree` 合并；目标分支 HEAD 已前进。
+- 使用用户提供的 SSH 私钥连接 `ly@208.68.182.185`，通过远端 Rust Docker 构建出 Linux 二进制，在服务器回环 `127.0.0.1:33100` 启动并实际通过 healthz、PWA manifest、状态 API 和 Git discovery，随后已清理测试进程与临时文件。
+- GitHub Actions 最近 8 次运行均为 `completed / success`，最新提交 `e494af2` 的 CI 已通过。
+- `cargo deny check` 通过，只有未使用许可证白名单和重复依赖提示；本机未安装 `cargo-audit`，CI 会安装后执行。
+
+### 当前阻塞
+
+- 本机 Docker daemon 不可用，`scripts/e2e-demo.sh`、镜像构建、Compose 运行时和 16 步演示尚未在本机完成。
+- GitHub Dependabot alerts 匿名 API 返回 401，公开接口未提供告警详情；当前没有公开的 Dependabot 更新 PR，依赖锁文件已由 CI 的 `cargo deny` 检查。
+- M2/M3/M4/M8/M9/M10/M11 的真实 SSH、节点、模型 HTTP、OAuth、Docker Engine、ACME 和跨地域执行仍是未接入适配器，状态文档中的各节已分别列明。
+
+### 可复现命令
+
+```sh
+cargo fmt --all -- --check
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+python -m pytest agent
+docker compose config
+sh scripts/e2e-demo.sh
+```
+
 ## M5 Run 编排（离线闭环已完成）
 
 ### 已实现
@@ -382,4 +439,57 @@ cargo test -p jewel-actions
 
 ```sh
 cargo test -p jewel-core -p jewel-store
+```
+
+## M2/M4/M5/M3 集成垂直切片（真实持久化入口已实现）
+
+### 已实现
+
+- 服务器池条目、模型档案、部署记录和部署状态均写入 SQLite，并通过 REST 读取或创建。
+- 模型 API 只返回 API key 末四位，输入的完整密钥不会进入数据库字段。
+- `group` Task 创建 Run 时自动建立 planner/coder 两个子 Run，可通过 children API 回放。
+- Run workflow 支持 `request-changes`、`conflict`、`resolve-conflict`、返工上限和回滚后自动生成后续 Task。
+
+### 未实现
+
+- 服务器记录尚未由 russh 连接器探测，部署记录尚未驱动真实 jewel-node、Docker Compose 或健康检查。
+- 子 Run 目前是持久化编排对象，尚未启动真实并行 Python Agent。
+
+### 已知问题
+
+- 新增 REST 仍使用实例级 Bearer token，账号角色和审计操作者待身份模块接入。
+
+### 测试结果
+
+- `cargo test -p jewel-store -p jewel-server`、Clippy 和格式检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-store -p jewel-server
+```
+
+## M1 身份前置对象（持久化入口已实现）
+
+### 已实现
+
+- `users`、`organizations` 和组织成员关系表已加入 SQLite 初始化流程。
+- 提供本地 User 与 Organization 的创建/列表 API，支持 E2E 在真实数据库中建立管理员和组织前置对象。
+
+### 未实现
+
+- 尚未接入密码哈希、会话、个人访问令牌、公钥认证和角色授权中间件。
+
+### 已知问题
+
+- 当前创建入口仍依赖实例级 Bearer token，不能代表完整登录系统。
+
+### 测试结果
+
+- `cargo test -p jewel-store -p jewel-server`、Clippy 和格式检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-store -p jewel-server
 ```

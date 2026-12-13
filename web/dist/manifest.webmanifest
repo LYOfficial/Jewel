@@ -1,0 +1,9 @@
+{
+  "name": "Jewel",
+  "short_name": "Jewel",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f8fb",
+  "theme_color": "#3975e8",
+  "icons": []
+}

@@ -75,6 +75,31 @@ pub struct RunEventRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct PullRequestRecord {
+    pub id: String,
+    pub repository_id: String,
+    pub repository_owner: String,
+    pub repository_name: String,
+    pub title: String,
+    pub body: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub state: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct ReviewRecord {
+    pub id: String,
+    pub pull_request_id: String,
+    pub reviewer: String,
+    pub decision: String,
+    pub body: String,
+    pub submitted_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateTaskInput<'a> {
     pub owner: &'a str,
@@ -84,6 +109,24 @@ pub struct CreateTaskInput<'a> {
     pub mode: &'a str,
     pub merge_policy: &'a str,
     pub max_rework: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatePullRequestInput<'a> {
+    pub owner: &'a str,
+    pub repository: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub source_branch: &'a str,
+    pub target_branch: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateReviewInput<'a> {
+    pub pull_request_id: &'a str,
+    pub reviewer: &'a str,
+    pub decision: &'a str,
+    pub body: &'a str,
 }
 
 #[derive(Clone)]
@@ -107,6 +150,8 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, description TEXT NOT NULL, mode TEXT NOT NULL, merge_policy TEXT NOT NULL, max_rework INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), state TEXT NOT NULL, rework_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_events (run_id TEXT NOT NULL REFERENCES runs(id), sequence INTEGER NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(run_id, sequence))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS pull_requests (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), reviewer TEXT NOT NULL, decision TEXT NOT NULL, body TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         Ok(Self { pool })
     }
     pub fn pool(&self) -> &SqlitePool {
@@ -220,6 +265,133 @@ impl Store {
             .fetch_all(&self.pool).await?)
     }
 
+    pub async fn create_pull_request(
+        &self,
+        id: &str,
+        input: &CreatePullRequestInput<'_>,
+    ) -> Result<PullRequestRecord, StoreError> {
+        if input.title.trim().is_empty()
+            || input.title.len() > 200
+            || input.body.len() > 100_000
+            || input.source_branch.is_empty()
+            || input.target_branch.is_empty()
+            || input.source_branch.contains(' ')
+            || input.target_branch.contains(' ')
+        {
+            return Err(StoreError::InvalidValue("pull request fields".into()));
+        }
+        let repository_id: String =
+            sqlx::query_scalar("SELECT id FROM repositories WHERE owner = ? AND name = ?")
+                .bind(input.owner)
+                .bind(input.repository)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        sqlx::query("INSERT INTO pull_requests (id, repository_id, title, body, source_branch, target_branch) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(id)
+            .bind(repository_id)
+            .bind(input.title)
+            .bind(input.body)
+            .bind(input.source_branch)
+            .bind(input.target_branch)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(database)
+                    if database.message().to_ascii_lowercase().contains("unique") =>
+                {
+                    StoreError::Conflict
+                }
+                other => StoreError::Database(other),
+            })?;
+        self.pull_request(id).await
+    }
+
+    pub async fn pull_request(&self, id: &str) -> Result<PullRequestRecord, StoreError> {
+        sqlx::query_as("SELECT p.id, p.repository_id, r.owner AS repository_owner, r.name AS repository_name, p.title, p.body, p.source_branch, p.target_branch, p.state, p.created_at, p.updated_at FROM pull_requests p JOIN repositories r ON r.id = p.repository_id WHERE p.id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn pull_requests(&self) -> Result<Vec<PullRequestRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT p.id, p.repository_id, r.owner AS repository_owner, r.name AS repository_name, p.title, p.body, p.source_branch, p.target_branch, p.state, p.created_at, p.updated_at FROM pull_requests p JOIN repositories r ON r.id = p.repository_id ORDER BY p.created_at DESC")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn create_review(
+        &self,
+        id: &str,
+        input: &CreateReviewInput<'_>,
+    ) -> Result<ReviewRecord, StoreError> {
+        if input.reviewer.trim().is_empty()
+            || input.reviewer.len() > 200
+            || input.body.len() > 100_000
+        {
+            return Err(StoreError::InvalidValue("review fields".into()));
+        }
+        if !matches!(input.decision, "comment" | "approve" | "request_changes") {
+            return Err(StoreError::InvalidValue("review decision".into()));
+        }
+        self.pull_request(input.pull_request_id).await?;
+        sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) VALUES (?, ?, ?, ?, ?)")
+            .bind(id)
+            .bind(input.pull_request_id)
+            .bind(input.reviewer)
+            .bind(input.decision)
+            .bind(input.body)
+            .execute(&self.pool)
+            .await?;
+        self.review(id).await
+    }
+
+    pub async fn review(&self, id: &str) -> Result<ReviewRecord, StoreError> {
+        sqlx::query_as("SELECT id, pull_request_id, reviewer, decision, body, submitted_at FROM reviews WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn reviews(&self, pull_request_id: &str) -> Result<Vec<ReviewRecord>, StoreError> {
+        self.pull_request(pull_request_id).await?;
+        Ok(sqlx::query_as("SELECT id, pull_request_id, reviewer, decision, body, submitted_at FROM reviews WHERE pull_request_id = ? ORDER BY submitted_at")
+            .bind(pull_request_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn merge_pull_request(&self, id: &str) -> Result<PullRequestRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let state: String = sqlx::query_scalar("SELECT state FROM pull_requests WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if state != "open" {
+            return Err(StoreError::Conflict);
+        }
+        let approved: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM reviews WHERE pull_request_id = ? AND decision = 'approve'",
+        )
+        .bind(id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if approved == 0 {
+            return Err(StoreError::InvalidTransition(
+                "pull request requires an approving review".into(),
+            ));
+        }
+        sqlx::query("UPDATE pull_requests SET state = 'merged', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        self.pull_request(id).await
+    }
+
     pub async fn create_run(&self, id: &str, task_id: &str) -> Result<RunRecord, StoreError> {
         self.task(task_id).await?;
         let mut transaction = self.pool.begin().await?;
@@ -237,6 +409,16 @@ impl Store {
     pub async fn run(&self, id: &str) -> Result<RunRecord, StoreError> {
         sqlx::query_as("SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?")
             .bind(id).fetch_optional(&self.pool).await?.ok_or(StoreError::NotFound)
+    }
+
+    pub async fn task_for_run(&self, id: &str) -> Result<TaskRecord, StoreError> {
+        sqlx::query_as(
+            "SELECT t.id, t.repository_id, r.owner AS repository_owner, r.name AS repository_name, t.title, t.description, t.mode, t.merge_policy, t.max_rework, t.created_at FROM tasks t JOIN repositories r ON r.id = t.repository_id JOIN runs run ON run.task_id = t.id WHERE run.id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)
     }
 
     pub async fn runs(&self) -> Result<Vec<RunRecord>, StoreError> {

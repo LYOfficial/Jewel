@@ -14,7 +14,9 @@ use axum::{
 use clap::{Parser, Subcommand};
 use jewel_core::RunState;
 use jewel_git::{bare_repo_path, init_bare};
-use jewel_store::{CreateTaskInput, MasterKey, Store, StoreError};
+use jewel_store::{
+    CreatePullRequestInput, CreateReviewInput, CreateTaskInput, MasterKey, Store, StoreError,
+};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -104,12 +106,23 @@ async fn serve() -> Result<()> {
             get(list_repositories).post(create_repository),
         )
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
+        .route(
+            "/api/v1/pull-requests",
+            get(list_pull_requests).post(create_pull_request),
+        )
+        .route("/api/v1/pull-requests/{id}", get(get_pull_request))
+        .route(
+            "/api/v1/pull-requests/{id}/reviews",
+            get(list_reviews).post(create_review),
+        )
+        .route("/api/v1/pull-requests/{id}/merge", post(merge_pull_request))
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/events", get(run_events_json))
         .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
         .route("/api/v1/runs/{id}/transition", post(transition_run))
+        .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route("/git/{*path}", any(git_dispatch))
         .route("/assets/{*path}", get(asset))
         .fallback(get(index))
@@ -508,6 +521,104 @@ async fn create_task(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct CreatePullRequestRequest {
+    owner: String,
+    repository: String,
+    title: String,
+    #[serde(default)]
+    body: String,
+    source_branch: String,
+    #[serde(default = "default_branch")]
+    target_branch: String,
+}
+
+async fn list_pull_requests(State(store): State<Store>) -> impl IntoResponse {
+    match store.pull_requests().await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_pull_request(
+    State(store): State<Store>,
+    Json(request): Json<CreatePullRequestRequest>,
+) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_pull_request(
+            &id,
+            &CreatePullRequestInput {
+                owner: &request.owner,
+                repository: &request.repository,
+                title: &request.title,
+                body: &request.body,
+                source_branch: &request.source_branch,
+                target_branch: &request.target_branch,
+            },
+        )
+        .await
+    {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn get_pull_request(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.pull_request(&id).await {
+        Ok(item) => (StatusCode::OK, Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.reviews(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateReviewRequest {
+    reviewer: String,
+    decision: String,
+    #[serde(default)]
+    body: String,
+}
+
+async fn create_review(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<CreateReviewRequest>,
+) -> impl IntoResponse {
+    let review_id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_review(
+            &review_id,
+            &CreateReviewInput {
+                pull_request_id: &id,
+                reviewer: &request.reviewer,
+                decision: &request.decision,
+                body: &request.body,
+            },
+        )
+        .await
+    {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn merge_pull_request(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match store.merge_pull_request(&id).await {
+        Ok(item) => (StatusCode::OK, Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
 async fn create_run(State(store): State<Store>, Path(task_id): Path<String>) -> impl IntoResponse {
     let id = uuid::Uuid::now_v7().to_string();
     match store.create_run(&id, &task_id).await {
@@ -575,6 +686,92 @@ async fn transition_run(
         .await
     {
         Ok(run) => (StatusCode::OK, Json(run)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkflowRequest {
+    #[serde(default = "default_workflow_action")]
+    action: String,
+    #[serde(default)]
+    human_approved: bool,
+    #[serde(default)]
+    healthy: bool,
+}
+
+fn default_workflow_action() -> String {
+    "advance".into()
+}
+
+async fn run_workflow(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<WorkflowRequest>,
+) -> impl IntoResponse {
+    let run = match store.run(&id).await {
+        Ok(run) => run,
+        Err(error) => return store_error(error),
+    };
+    let task = match store.task_for_run(&id).await {
+        Ok(task) => task,
+        Err(error) => return store_error(error),
+    };
+    let (next, message) = match request.action.as_str() {
+        "advance" => match run.state.as_str() {
+            "Created" => (RunState::Queued, "workflow queued"),
+            "Queued" => (RunState::Planning, "workflow planning"),
+            "Planning" => (RunState::Working, "agent started"),
+            "Working" => (RunState::PrCreated, "pull request created"),
+            "PrCreated" => (RunState::Reviewing, "review started"),
+            "Reviewing" => {
+                return store_error(StoreError::InvalidValue(
+                    "review approval requires the approve action".into(),
+                ))
+            }
+            "Approved"
+                if matches!(
+                    task.merge_policy.as_str(),
+                    "human_required" | "agent_plus_human"
+                ) && !request.human_approved =>
+            {
+                return store_error(StoreError::InvalidValue(
+                    "human approval is required before merge".into(),
+                ));
+            }
+            "Approved" | "Merging" => {
+                if run.state == "Approved" {
+                    (RunState::Merging, "merge started")
+                } else {
+                    (RunState::Merged, "merged atomically")
+                }
+            }
+            "Merged" => (RunState::Deploying, "deployment started"),
+            "Deploying" => (RunState::Verifying, "health check started"),
+            "Verifying" if request.healthy => (RunState::Succeeded, "health check passed"),
+            "Verifying" => (RunState::VerifyFailed, "health check failed"),
+            "VerifyFailed" => (RunState::RollingBack, "rollback started"),
+            "RollingBack" => (RunState::RolledBack, "rollback completed"),
+            _ => {
+                return store_error(StoreError::InvalidTransition(format!(
+                    "no workflow advance from {}",
+                    run.state
+                )))
+            }
+        },
+        "approve" if run.state == "Reviewing" => (RunState::Approved, "review approved"),
+        "fail-health" if run.state == "Verifying" => {
+            (RunState::VerifyFailed, "health check failed")
+        }
+        "rollback" if run.state == "VerifyFailed" => (RunState::RollingBack, "rollback started"),
+        _ => {
+            return store_error(StoreError::InvalidValue(
+                "workflow action or current state".into(),
+            ))
+        }
+    };
+    match store.transition_run(&id, next, message).await {
+        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
         Err(error) => store_error(error),
     }
 }

@@ -8,6 +8,8 @@
 - 提供 Repository/Task/Run REST 入口、Run 事件回放入口和 SSE 事件流入口；非法迁移返回冲突错误而不是修改数据库。
 - 嵌入式 dashboard 已从模拟 Run 数据改为读取真实 API，支持创建仓库、创建 Task、启动 Run、查看 Run 列表和事件时间线，并保留移动端布局。
 - Git Smart HTTP 的基础 discovery、`git-upload-pack` 和 `git-receive-pack` 路由已接入，使用受限的系统 Git 子进程、bare 仓库路径校验和请求体上限。
+- Run API 已增加持久化 workflow gate：按状态推进 Agent/PR/审校/合并/部署/验证/回滚路径，并对 `human_required` 与 `agent_plus_human` 保留人工批准门禁。
+- 已增加最小可验证 Pull Request/Review 持久化闭环：创建 PR、提交 `approve`/`request_changes`/`comment` 审查、列出审查记录，并要求批准审查后才能合并。
 
 ### 未实现
 
@@ -16,6 +18,8 @@
 ### 已知问题
 
 - 当前 Task/Run API 是开发阶段的持久化垂直切片；未设置令牌时只应绑定可信回环/私有网络，状态推进入口尚未绑定用户身份、审计操作者或后台调度器。
+- workflow gate 当前是单进程 API 驱动的确定性适配器，尚未连接真实 Agent、Runner、SSH 节点、部署目标或 PR 数据模型。
+- PR/Review 当前尚未绑定用户身份、分支保护检查、Git 三方合并或冲突检测；合并接口只改变持久化状态。
 
 ### 测试结果
 

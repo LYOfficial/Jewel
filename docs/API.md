@@ -15,12 +15,19 @@ loopback/private network.
 | POST | `/api/v1/repositories` | Create a repository record |
 | GET | `/api/v1/tasks` | List Tasks |
 | POST | `/api/v1/tasks` | Create a Task |
+| GET | `/api/v1/pull-requests` | List persisted Pull Requests |
+| POST | `/api/v1/pull-requests` | Create a Pull Request |
+| GET | `/api/v1/pull-requests/{id}` | Read a Pull Request |
+| GET | `/api/v1/pull-requests/{id}/reviews` | List Pull Request reviews |
+| POST | `/api/v1/pull-requests/{id}/reviews` | Submit a review |
+| POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
+| POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
 | GET | `/git/{owner}/{repo}[.git]/info/refs?service=git-upload-pack` | Git Smart HTTP advertisement |
 | POST | `/git/{owner}/{repo}[.git]/git-upload-pack` | Git Smart HTTP fetch transport |
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |

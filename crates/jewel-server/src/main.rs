@@ -168,6 +168,7 @@ async fn serve() -> Result<()> {
             post(update_deployment_state),
         )
         .route("/git/{*path}", any(git_dispatch))
+        .route("/_next/{*path}", get(next_asset))
         .route("/assets/{*path}", get(asset))
         .fallback(get(index))
         .layer(CorsLayer::new())
@@ -1508,6 +1509,28 @@ async fn asset(Path(path): Path<String>) -> Response {
                 "text/javascript"
             } else if path.ends_with(".css") {
                 "text/css"
+            } else {
+                "application/octet-stream"
+            };
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            response
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn next_asset(Path(path): Path<String>) -> Response {
+    match WebAssets::get(&format!("_next/{path}")) {
+        Some(file) => {
+            let mut response = Response::new(file.data.into());
+            let content_type = if path.ends_with(".js") {
+                "text/javascript"
+            } else if path.ends_with(".css") {
+                "text/css"
+            } else if path.ends_with(".json") || path.ends_with(".map") {
+                "application/json"
             } else {
                 "application/octet-stream"
             };

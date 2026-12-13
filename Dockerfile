@@ -1,10 +1,18 @@
 # syntax=docker/dockerfile:1
 # SPDX-License-Identifier: GPL-3.0-or-later
+FROM node:22-bookworm-slim AS web-builder
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/tsconfig.json web/next-env.d.ts web/next.config.ts web/postcss.config.mjs web/tailwind.config.ts ./
+COPY web/src ./src
+RUN npm run build
+
 FROM rust:1.94-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY web ./web
+COPY --from=web-builder /web/dist ./web/dist
 COPY agent ./agent
 RUN cargo build --release --locked -p jewel-server
 

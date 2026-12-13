@@ -1,9 +1,1 @@
-{
-  "name": "Jewel",
-  "short_name": "Jewel",
-  "start_url": "/",
-  "display": "standalone",
-  "background_color": "#f7f8fb",
-  "theme_color": "#3975e8",
-  "icons": []
-}
+{"name":"Jewel","short_name":"Jewel","start_url":"/","display":"standalone","background_color":"#f5f7fb","theme_color":"#2f6bff","icons":[]}

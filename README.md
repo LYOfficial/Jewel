@@ -21,6 +21,8 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 > 🚧 **早期开发中**:产品设计与 UI 原型已完成,核心功能正按里程碑实现,
 > 当前进度见 [docs/STATUS.md](docs/STATUS.md)。目前还不适合生产使用。
 
+前端使用 Next.js、React、TypeScript 和 Tailwind CSS 构建，并在 Docker 构建阶段静态导出后嵌入 Rust 单二进制。首次访问启用 `JEWEL_API_TOKEN` 的实例时，在页面令牌弹层中输入访问令牌即可连接工作台。
+
 ## 它做什么
 
 一句话下发任务 → Agent 在你的服务器上写代码 → 开 PR → 审校 Agent 检查,有问题打回返工

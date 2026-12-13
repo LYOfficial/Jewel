@@ -164,6 +164,42 @@ pub struct DeploymentRecord {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct ExternalIdentityRecord {
+    pub id: String,
+    pub user_id: String,
+    pub provider: String,
+    pub provider_user_id: String,
+    pub login: String,
+    pub verified_emails: String,
+    pub linked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct ImportJobRecord {
+    pub id: String,
+    pub user_id: String,
+    pub provider: String,
+    pub state: String,
+    pub cursor: Option<String>,
+    pub imported: i64,
+    pub skipped: i64,
+    pub failed: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct ImportItemRecord {
+    pub id: String,
+    pub job_id: String,
+    pub source_url: String,
+    pub target_owner: String,
+    pub target_name: String,
+    pub state: String,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateTaskInput<'a> {
     pub owner: &'a str,
@@ -236,6 +272,29 @@ pub struct CreateDeploymentInput<'a> {
     pub revision: &'a str,
     pub health: &'a str,
     pub rollback_revision: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateExternalIdentityInput<'a> {
+    pub user_id: &'a str,
+    pub provider: &'a str,
+    pub provider_user_id: &'a str,
+    pub login: &'a str,
+    pub verified_emails: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateImportJobInput<'a> {
+    pub user_id: &'a str,
+    pub provider: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateImportItemInput<'a> {
+    pub job_id: &'a str,
+    pub source_url: &'a str,
+    pub target_owner: &'a str,
+    pub target_name: &'a str,
 }
 
 #[derive(Clone)]
@@ -335,6 +394,154 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    pub async fn create_external_identity(
+        &self,
+        id: &str,
+        input: &CreateExternalIdentityInput<'_>,
+    ) -> Result<ExternalIdentityRecord, StoreError> {
+        if input.user_id.trim().is_empty()
+            || input.provider_user_id.trim().is_empty()
+            || input.login.trim().is_empty()
+            || !matches!(input.provider, "github" | "gitee")
+        {
+            return Err(StoreError::InvalidValue("external identity".into()));
+        }
+        serde_json::from_str::<Vec<String>>(input.verified_emails)
+            .map_err(|_| StoreError::InvalidValue("verified emails".into()))?;
+        sqlx::query("INSERT INTO external_identities (id, user_id, provider, provider_user_id, login, verified_emails) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(id)
+            .bind(input.user_id)
+            .bind(input.provider)
+            .bind(input.provider_user_id)
+            .bind(input.login)
+            .bind(input.verified_emails)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(database)
+                    if database.message().to_ascii_lowercase().contains("unique") =>
+                {
+                    StoreError::Conflict
+                }
+                other => StoreError::Database(other),
+            })?;
+        self.external_identity(id).await
+    }
+
+    pub async fn external_identity(&self, id: &str) -> Result<ExternalIdentityRecord, StoreError> {
+        sqlx::query_as("SELECT id, user_id, provider, provider_user_id, login, verified_emails, linked_at FROM external_identities WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn external_identities(&self) -> Result<Vec<ExternalIdentityRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT id, user_id, provider, provider_user_id, login, verified_emails, linked_at FROM external_identities ORDER BY linked_at DESC")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn create_import_job(
+        &self,
+        id: &str,
+        input: &CreateImportJobInput<'_>,
+    ) -> Result<ImportJobRecord, StoreError> {
+        if input.user_id.trim().is_empty() || !matches!(input.provider, "github" | "gitee") {
+            return Err(StoreError::InvalidValue("import provider".into()));
+        }
+        sqlx::query(
+            "INSERT INTO import_jobs (id, user_id, provider, state) VALUES (?, ?, ?, 'queued')",
+        )
+        .bind(id)
+        .bind(input.user_id)
+        .bind(input.provider)
+        .execute(&self.pool)
+        .await?;
+        self.import_job(id).await
+    }
+
+    pub async fn import_job(&self, id: &str) -> Result<ImportJobRecord, StoreError> {
+        sqlx::query_as("SELECT id, user_id, provider, state, cursor, imported, skipped, failed, created_at, updated_at FROM import_jobs WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn import_jobs(&self) -> Result<Vec<ImportJobRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT id, user_id, provider, state, cursor, imported, skipped, failed, created_at, updated_at FROM import_jobs ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn create_import_item(
+        &self,
+        id: &str,
+        input: &CreateImportItemInput<'_>,
+    ) -> Result<ImportItemRecord, StoreError> {
+        validate_name(input.target_owner, "target owner")?;
+        validate_name(input.target_name, "target name")?;
+        if input.source_url.trim().is_empty() {
+            return Err(StoreError::InvalidValue("source URL".into()));
+        }
+        self.import_job(input.job_id).await?;
+        sqlx::query("INSERT INTO import_items (id, job_id, source_url, target_owner, target_name, state) VALUES (?, ?, ?, ?, ?, 'queued')")
+            .bind(id)
+            .bind(input.job_id)
+            .bind(input.source_url)
+            .bind(input.target_owner)
+            .bind(input.target_name)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(database)
+                    if database.message().to_ascii_lowercase().contains("unique") =>
+                {
+                    StoreError::Conflict
+                }
+                other => StoreError::Database(other),
+            })?;
+        self.import_item(id).await
+    }
+
+    pub async fn import_item(&self, id: &str) -> Result<ImportItemRecord, StoreError> {
+        sqlx::query_as("SELECT id, job_id, source_url, target_owner, target_name, state, error FROM import_items WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn import_items(&self, job_id: &str) -> Result<Vec<ImportItemRecord>, StoreError> {
+        self.import_job(job_id).await?;
+        Ok(sqlx::query_as("SELECT id, job_id, source_url, target_owner, target_name, state, error FROM import_items WHERE job_id = ? ORDER BY rowid")
+            .bind(job_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn update_import_job_state(
+        &self,
+        id: &str,
+        state: &str,
+        cursor: Option<&str>,
+    ) -> Result<ImportJobRecord, StoreError> {
+        if !matches!(
+            state,
+            "queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled"
+        ) {
+            return Err(StoreError::InvalidValue("import state".into()));
+        }
+        sqlx::query("UPDATE import_jobs SET state = ?, cursor = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(state)
+            .bind(cursor)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.import_job(id).await
     }
 
     pub async fn create_organization(
@@ -1122,6 +1329,67 @@ mod tests {
                 .state,
             "rolled_back"
         );
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn import_identity_jobs_and_items_are_resumable() {
+        let path = std::env::temp_dir().join(format!("jewel-import-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_user(
+                "user-1",
+                &CreateUserInput {
+                    username: "alice",
+                    display_name: "Alice",
+                    kind: "human",
+                },
+            )
+            .await
+            .unwrap();
+        let identity = store
+            .create_external_identity(
+                "identity-1",
+                &CreateExternalIdentityInput {
+                    user_id: "user-1",
+                    provider: "github",
+                    provider_user_id: "42",
+                    login: "alice-gh",
+                    verified_emails: r#"["alice@example.com"]"#,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(identity.provider_user_id, "42");
+        let job = store
+            .create_import_job(
+                "job-1",
+                &CreateImportJobInput {
+                    user_id: "user-1",
+                    provider: "github",
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .create_import_item(
+                "item-1",
+                &CreateImportItemInput {
+                    job_id: &job.id,
+                    source_url: "https://github.com/acme/api",
+                    target_owner: "acme",
+                    target_name: "api",
+                },
+            )
+            .await
+            .unwrap();
+        let running = store
+            .update_import_job_state(&job.id, "running", Some("repo-2"))
+            .await
+            .unwrap();
+        assert_eq!(running.cursor.as_deref(), Some("repo-2"));
+        assert_eq!(store.import_items(&job.id).await.unwrap().len(), 1);
         drop(store);
         let _ = std::fs::remove_file(path);
     }

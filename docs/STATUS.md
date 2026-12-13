@@ -469,6 +469,37 @@ cargo test -p jewel-core -p jewel-store
 cargo test -p jewel-store -p jewel-server
 ```
 
+## M11 迁入持久化入口（本次增量）
+
+### 已实现
+
+- 外部身份、ImportJob 与 ImportItem 已从 SQLite 预留表接成可读写 REST 入口。
+- ImportItem 创建前固定校验 GitHub/Gitee HTTPS 来源主机、仓库名和目标路径，拒绝凭据、跨提供方和不安全名称。
+- ImportJob 支持状态与游标更新，进程重启后可继续读取任务和条目，重复来源在同一任务内由唯一约束拒绝。
+
+### 未实现
+
+- GitHub/Gitee OAuth 授权回调、令牌刷新、仓库发现、真实镜像克隆以及 PR/Issue 迁入仍未接入。
+
+### 已知问题
+
+- 当前入口供受信任的管理员适配器使用，尚未绑定本地登录会话和角色权限。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo test -p jewel-store -p jewel-server` 和 `cargo clippy -p jewel-store -p jewel-server --all-targets -- -D warnings` 通过。
+
+### 演示命令
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/v1/import-jobs \
+  -H 'content-type: application/json' \
+  -d '{"user_id":"user-1","provider":"github"}'
+curl -X POST http://127.0.0.1:3000/api/v1/import-jobs/<job-id>/items \
+  -H 'content-type: application/json' \
+  -d '{"source_url":"https://github.com/acme/api","target_owner":"acme","target_name":"api"}'
+```
+
 ## M1 身份前置对象（持久化入口已实现）
 
 ### 已实现

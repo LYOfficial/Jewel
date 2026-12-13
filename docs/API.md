@@ -12,7 +12,11 @@ loopback/private network.
 | GET | `/api/v1/status` | Build and development status |
 | POST | `/api/v1/audit` | Append a JSON audit event |
 | GET/POST | `/api/v1/users` | List or create local user records |
+| GET/POST | `/api/v1/external-identities` | List or record a verified GitHub/Gitee identity link |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
+| GET/POST | `/api/v1/import-jobs` | List or create resumable import jobs |
+| GET/POST | `/api/v1/import-jobs/{id}` | Read or update an import job state and cursor |
+| GET/POST | `/api/v1/import-jobs/{id}/items` | List or queue validated source repositories |
 | GET | `/api/v1/repositories` | List repositories |
 | POST | `/api/v1/repositories` | Create a repository record |
 | GET | `/api/v1/tasks` | List Tasks |

@@ -6,6 +6,7 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/tsconfig.json web/next-env.d.ts web/next.config.ts web/postcss.config.mjs web/tailwind.config.ts ./
 COPY web/src ./src
+COPY web/public ./public
 RUN npm run build
 
 FROM rust:1.94-bookworm AS builder

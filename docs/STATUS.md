@@ -468,3 +468,28 @@ cargo test -p jewel-core -p jewel-store
 ```sh
 cargo test -p jewel-store -p jewel-server
 ```
+
+## M1 身份前置对象（持久化入口已实现）
+
+### 已实现
+
+- `users`、`organizations` 和组织成员关系表已加入 SQLite 初始化流程。
+- 提供本地 User 与 Organization 的创建/列表 API，支持 E2E 在真实数据库中建立管理员和组织前置对象。
+
+### 未实现
+
+- 尚未接入密码哈希、会话、个人访问令牌、公钥认证和角色授权中间件。
+
+### 已知问题
+
+- 当前创建入口仍依赖实例级 Bearer token，不能代表完整登录系统。
+
+### 测试结果
+
+- `cargo test -p jewel-store -p jewel-server`、Clippy 和格式检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-store -p jewel-server
+```

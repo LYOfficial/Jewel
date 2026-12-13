@@ -44,6 +44,23 @@ pub struct RepositoryRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct UserRecord {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub kind: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct OrganizationRecord {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct TaskRecord {
     pub id: String,
     pub repository_id: String,
@@ -159,6 +176,19 @@ pub struct CreateTaskInput<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct CreateUserInput<'a> {
+    pub username: &'a str,
+    pub display_name: &'a str,
+    pub kind: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateOrganizationInput<'a> {
+    pub name: &'a str,
+    pub slug: &'a str,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreatePullRequestInput<'a> {
     pub owner: &'a str,
     pub repository: &'a str,
@@ -225,6 +255,9 @@ impl Store {
             .execute(&pool)
             .await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'human', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS organizations (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS organization_memberships (organization_id TEXT NOT NULL REFERENCES organizations(id), user_id TEXT NOT NULL REFERENCES users(id), role TEXT NOT NULL, PRIMARY KEY (organization_id, user_id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS repositories (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, default_branch TEXT NOT NULL, visibility TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(owner, name))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, description TEXT NOT NULL, mode TEXT NOT NULL, merge_policy TEXT NOT NULL, max_rework INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), state TEXT NOT NULL, rework_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
@@ -257,6 +290,93 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn create_user(
+        &self,
+        id: &str,
+        input: &CreateUserInput<'_>,
+    ) -> Result<UserRecord, StoreError> {
+        validate_name(input.username, "username")?;
+        if input.display_name.trim().is_empty() || input.kind.trim().is_empty() {
+            return Err(StoreError::InvalidValue("user fields".into()));
+        }
+        sqlx::query("INSERT INTO users (id, username, display_name, kind) VALUES (?, ?, ?, ?)")
+            .bind(id)
+            .bind(input.username)
+            .bind(input.display_name)
+            .bind(input.kind)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(database)
+                    if database.message().to_ascii_lowercase().contains("unique") =>
+                {
+                    StoreError::Conflict
+                }
+                other => StoreError::Database(other),
+            })?;
+        self.user(id).await
+    }
+
+    pub async fn user(&self, id: &str) -> Result<UserRecord, StoreError> {
+        sqlx::query_as(
+            "SELECT id, username, display_name, kind, created_at FROM users WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn users(&self) -> Result<Vec<UserRecord>, StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT id, username, display_name, kind, created_at FROM users ORDER BY username",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn create_organization(
+        &self,
+        id: &str,
+        input: &CreateOrganizationInput<'_>,
+    ) -> Result<OrganizationRecord, StoreError> {
+        validate_name(input.slug, "organization slug")?;
+        if input.name.trim().is_empty() {
+            return Err(StoreError::InvalidValue("organization name".into()));
+        }
+        sqlx::query("INSERT INTO organizations (id, name, slug) VALUES (?, ?, ?)")
+            .bind(id)
+            .bind(input.name)
+            .bind(input.slug)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(database)
+                    if database.message().to_ascii_lowercase().contains("unique") =>
+                {
+                    StoreError::Conflict
+                }
+                other => StoreError::Database(other),
+            })?;
+        self.organization(id).await
+    }
+
+    pub async fn organization(&self, id: &str) -> Result<OrganizationRecord, StoreError> {
+        sqlx::query_as("SELECT id, name, slug, created_at FROM organizations WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn organizations(&self) -> Result<Vec<OrganizationRecord>, StoreError> {
+        Ok(
+            sqlx::query_as("SELECT id, name, slug, created_at FROM organizations ORDER BY name")
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     pub async fn create_repository(

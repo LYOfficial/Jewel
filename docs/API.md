@@ -11,6 +11,8 @@ loopback/private network.
 | GET | `/metrics` | Prometheus text metrics |
 | GET | `/api/v1/status` | Build and development status |
 | POST | `/api/v1/audit` | Append a JSON audit event |
+| GET/POST | `/api/v1/users` | List or create local user records |
+| GET/POST | `/api/v1/organizations` | List or create organization records |
 | GET | `/api/v1/repositories` | List repositories |
 | POST | `/api/v1/repositories` | Create a repository record |
 | GET | `/api/v1/tasks` | List Tasks |

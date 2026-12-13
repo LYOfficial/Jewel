@@ -15,8 +15,9 @@ use clap::{Parser, Subcommand};
 use jewel_core::RunState;
 use jewel_git::{bare_repo_path, init_bare_with_branch, merge_bare_ref};
 use jewel_store::{
-    CreateDeploymentInput, CreateModelProfileInput, CreatePullRequestInput, CreateReviewInput,
-    CreateServerInput, CreateTaskInput, MasterKey, Store, StoreError,
+    CreateDeploymentInput, CreateModelProfileInput, CreateOrganizationInput,
+    CreatePullRequestInput, CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput,
+    MasterKey, Store, StoreError,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,11 @@ async fn serve() -> Result<()> {
             }),
         )
         .route("/api/v1/audit", post(audit))
+        .route("/api/v1/users", get(list_users).post(create_user))
+        .route(
+            "/api/v1/organizations",
+            get(list_organizations).post(create_organization),
+        )
         .route(
             "/api/v1/repositories",
             get(list_repositories).post(create_repository),
@@ -236,6 +242,79 @@ async fn audit(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"accepted":false})),
         ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateUserRequest {
+    username: String,
+    display_name: String,
+    #[serde(default = "default_user_kind")]
+    kind: String,
+}
+
+fn default_user_kind() -> String {
+    "human".into()
+}
+
+async fn list_users(State(store): State<Store>) -> impl IntoResponse {
+    match store.users().await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_user(
+    State(store): State<Store>,
+    Json(request): Json<CreateUserRequest>,
+) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_user(
+            &id,
+            &CreateUserInput {
+                username: &request.username,
+                display_name: &request.display_name,
+                kind: &request.kind,
+            },
+        )
+        .await
+    {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateOrganizationRequest {
+    name: String,
+    slug: String,
+}
+
+async fn list_organizations(State(store): State<Store>) -> impl IntoResponse {
+    match store.organizations().await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_organization(
+    State(store): State<Store>,
+    Json(request): Json<CreateOrganizationRequest>,
+) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_organization(
+            &id,
+            &CreateOrganizationInput {
+                name: &request.name,
+                slug: &request.slug,
+            },
+        )
+        .await
+    {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(error) => store_error(error),
     }
 }
 

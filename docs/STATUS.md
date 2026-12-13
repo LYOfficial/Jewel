@@ -713,6 +713,7 @@ cargo test -p jewel-store -p jewel-server
 
 - `npm run typecheck`、`npm run build` 通过。
 - `cargo fmt --check`、`cargo build --locked`、`cargo test --locked`、`cargo clippy --locked -- -D warnings` 通过。
+- 提交 `a93e8d4` 已部署到 `http://208.68.182.185:33100/`，容器健康检查通过；根页面、`/logo.svg`、Next.js CSS 与脚本资源均返回 HTTP 200。
 - 208 服务器 `http://208.68.182.185:33100/` 实际渲染截图确认 Logo、导航图标和指标卡图标可见。
 - GitHub Actions 提交 `5dfbb32` 的 CI 已通过。
 

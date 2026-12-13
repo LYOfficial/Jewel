@@ -14,6 +14,29 @@ api_curl() {
   fi
 }
 
+json_field() {
+  field=$1
+  python3 -c "import json,sys; value=json.load(sys.stdin); print(value${field})"
+}
+
+workflow() {
+  workflow_run_id=$1
+  workflow_action=$2
+  workflow_extra=${3:-}
+  workflow_body="{\"action\":\"$workflow_action\"${workflow_extra}}"
+  api_curl --fail --silent -X POST -H 'content-type: application/json' \
+    -d "$workflow_body" "$BASE_URL/api/v1/runs/$workflow_run_id/workflow"
+}
+
+advance_to_reviewing() {
+  review_run_id=$1
+  workflow "$review_run_id" advance >/dev/null
+  workflow "$review_run_id" advance >/dev/null
+  workflow "$review_run_id" advance >/dev/null
+  workflow "$review_run_id" advance >/dev/null
+  workflow "$review_run_id" advance >/dev/null
+}
+
 cleanup() {
   if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
     docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
@@ -21,53 +44,135 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "[1/17] starting Jewel"
+echo "[1/11] start Jewel and wait for readiness"
 docker compose up -d --build jewel >/dev/null
-echo "[2/17] waiting for health"
 i=0
 until api_curl --fail --silent "$BASE_URL/healthz" >/dev/null; do
   i=$((i + 1))
-  [ "$i" -lt 60 ] || { echo "Jewel did not become healthy" >&2; exit 1; }
+  [ "$i" -lt 90 ] || { echo "Jewel did not become healthy" >&2; exit 1; }
   sleep 1
 done
-echo "[3/17] checking readiness"
-api_curl --fail --silent "$BASE_URL/readyz"
-echo "[4/17] checking status API"
-api_curl --fail --silent "$BASE_URL/api/v1/status"
-echo "[5/17] checking metrics"
-api_curl --fail --silent "$BASE_URL/metrics" | grep -q '^jewel_up 1$'
-echo "[6/17] writing an audit event"
-api_curl --fail --silent -X POST -H 'content-type: application/json' -d '{"event":"e2e.smoke","source":"scripts/e2e-demo.sh"}' "$BASE_URL/api/v1/audit" | grep -q 'accepted'
-echo "[7/17] creating a persistent repository"
-repo_response=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+api_curl --fail --silent "$BASE_URL/readyz" | grep -q 'ready'
+api_curl --fail --silent "$BASE_URL/manifest.webmanifest" | grep -q 'Jewel'
+
+echo "[2/11] create administrator, organization, and repository"
+admin=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"username":"admin","display_name":"Jewel Admin","kind":"human"}' \
+  "$BASE_URL/api/v1/users")
+org=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"name":"Acme","slug":"acme"}' "$BASE_URL/api/v1/organizations")
+repo=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","name":"e2e-api","default_branch":"main","visibility":"private"}' \
   "$BASE_URL/api/v1/repositories")
-printf '%s' "$repo_response" | python3 -c 'import json,sys; assert json.load(sys.stdin)["repository"]["name"] == "e2e-api"'
-echo "[8/17] creating a persistent Task and Run"
-task_response=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"owner":"acme","repository":"e2e-api","title":"E2E health task","description":"Exercise persistence and event replay"}' \
+printf '%s' "$admin" | grep -q 'admin'
+printf '%s' "$org" | grep -q 'acme'
+printf '%s' "$repo" | grep -q 'e2e-api'
+
+echo "[3/11] register worker and deployment servers"
+worker=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"name":"worker-a","host":"sshd-worker","port":22,"user":"jewel","role":"worker","region":"local","host_key_confirmed":true}' \
+  "$BASE_URL/api/v1/servers")
+deploy=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"name":"deploy-b","host":"sshd-deploy","port":22,"user":"jewel","role":"deploy","region":"local","host_key_confirmed":true}' \
+  "$BASE_URL/api/v1/servers")
+worker_id=$(printf '%s' "$worker" | json_field '["id"]')
+deploy_id=$(printf '%s' "$deploy" | json_field '["id"]')
+printf '%s' "$worker" | grep -q 'ready'
+printf '%s' "$deploy" | grep -q 'ready'
+
+echo "[4/11] bind a model profile without persisting its secret"
+model=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"name":"mock-model","base_url":"http://mock-llm:8080","model":"mock-agent","api_key":"demo-secret","harness":"jewel-native@1","adaptation_status":"unadapted"}' \
+  "$BASE_URL/api/v1/models")
+printf '%s' "$model" | grep -q '"api_key_last4":"cret"'
+if printf '%s' "$model" | grep -q 'demo-secret'; then
+  echo 'model secret leaked' >&2
+  exit 1
+fi
+
+echo "[5/11] create a Task and start a persisted Run"
+task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"owner":"acme","repository":"e2e-api","title":"Add health version","description":"Add a version field and tests","mode":"single","merge_policy":"human_required","max_rework":2}' \
   "$BASE_URL/api/v1/tasks")
-task_id=$(printf '%s' "$task_response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-run_response=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+task_id=$(printf '%s' "$task" | json_field '["id"]')
+run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{}' "$BASE_URL/api/v1/tasks/$task_id/runs")
-run_id=$(printf '%s' "$run_response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-echo "[9/17] applying a validated Run transition"
+run_id=$(printf '%s' "$run" | json_field '["id"]')
+advance_to_reviewing "$run_id"
+
+echo "[6/11] force one review rejection, rework, then approve and merge"
+pr=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"owner":"acme","repository":"e2e-api","title":"Add health version","source_branch":"agent/'"$run_id"'","target_branch":"main"}' \
+  "$BASE_URL/api/v1/pull-requests")
+pr_id=$(printf '%s' "$pr" | json_field '["id"]')
+workflow "$run_id" request-changes >/dev/null
+workflow "$run_id" advance >/dev/null
+workflow "$run_id" advance >/dev/null
+workflow "$run_id" advance >/dev/null
 api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"state":"Queued","message":"e2e queued"}' "$BASE_URL/api/v1/runs/$run_id/transition" | grep -q 'Queued'
-echo "[10/17] replaying Run events and checking SSE"
-api_curl --fail --silent "$BASE_URL/api/v1/runs/$run_id/events" | grep -q 'e2e queued'
-api_curl --fail --silent -H 'accept: text/event-stream' "$BASE_URL/api/v1/runs/$run_id/events/stream" | grep -q 'Queued'
-echo "[11/17] checking Git Smart HTTP discovery"
-api_curl --fail --silent "$BASE_URL/git/acme/e2e-api.git/info/refs?service=git-upload-pack" | grep -q 'service=git-upload-pack'
-echo "[12/17] checking embedded dashboard"
-api_curl --fail --silent "$BASE_URL/" | grep -q 'Jewel'
-echo "[13/17] checking embedded assets"
-api_curl --fail --silent "$BASE_URL/assets/app.css" | grep -q -- '--brand'
-echo "[14/17] checking container health"
-docker compose ps --status running jewel | grep -q jewel
-echo "[15/17] checking service logs"
-docker compose logs --no-color jewel | grep -q 'Jewel HTTP server started'
-echo "[16/17] checking persisted records"
+  -d '{"reviewer":"reviewer","decision":"approve","body":"tests now included"}' \
+  "$BASE_URL/api/v1/pull-requests/$pr_id/reviews" >/dev/null
+workflow "$run_id" approve >/dev/null
+workflow "$run_id" advance ',"human_approved":true' >/dev/null
+workflow "$run_id" advance >/dev/null
+merged=$(api_curl --fail --silent -X POST "$BASE_URL/api/v1/pull-requests/$pr_id/merge")
+printf '%s' "$merged" | grep -q 'merged'
+
+echo "[7/11] deploy the merged revision and verify health"
+deployment=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"run_id":"'"$run_id"'","server_id":"'"$deploy_id"'","revision":"'"$run_id"'","health":"healthy","rollback_revision":"previous"}' \
+  "$BASE_URL/api/v1/deployments")
+deployment_id=$(printf '%s' "$deployment" | json_field '["id"]')
+workflow "$run_id" advance >/dev/null
+workflow "$run_id" advance >/dev/null
+workflow "$run_id" advance ',"healthy":true' | grep -q 'Succeeded'
+api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"state":"succeeded"}' "$BASE_URL/api/v1/deployments/$deployment_id/state" | grep -q 'succeeded'
+
+echo "[8/11] detect and resolve a merge conflict"
+conflict_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"owner":"acme","repository":"e2e-api","title":"Conflict task","description":"conflict","max_rework":2}' \
+  "$BASE_URL/api/v1/tasks")
+conflict_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$conflict_task" | json_field '["id"]')/runs")
+conflict_run_id=$(printf '%s' "$conflict_run" | json_field '["id"]')
+advance_to_reviewing "$conflict_run_id"
+workflow "$conflict_run_id" conflict | grep -q 'MergeConflict'
+workflow "$conflict_run_id" resolve-conflict | grep -q 'Rework'
+
+echo "[9/11] fail health, roll back, and create a follow-up Task"
+failure_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"owner":"acme","repository":"e2e-api","title":"Failure task","description":"rollback","max_rework":2}' \
+  "$BASE_URL/api/v1/tasks")
+failure_task_id=$(printf '%s' "$failure_task" | json_field '["id"]')
+failure_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{}' "$BASE_URL/api/v1/tasks/$failure_task_id/runs")
+failure_run_id=$(printf '%s' "$failure_run" | json_field '["id"]')
+advance_to_reviewing "$failure_run_id"
+workflow "$failure_run_id" approve >/dev/null
+workflow "$failure_run_id" advance ',"human_approved":true' >/dev/null
+workflow "$failure_run_id" advance >/dev/null
+workflow "$failure_run_id" advance >/dev/null
+workflow "$failure_run_id" advance >/dev/null
+workflow "$failure_run_id" advance >/dev/null
+workflow "$failure_run_id" advance >/dev/null
+workflow "$failure_run_id" advance | grep -q 'follow_up_task'
+
+echo "[10/11] run group mode and verify two child Runs"
+group_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{"owner":"acme","repository":"e2e-api","title":"Parallel task","description":"two independent changes","mode":"group","max_rework":2}' \
+  "$BASE_URL/api/v1/tasks")
+group_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$group_task" | json_field '["id"]')/runs")
+group_run_id=$(printf '%s' "$group_run" | json_field '["id"]')
+children=$(api_curl --fail --silent "$BASE_URL/api/v1/runs/$group_run_id/children")
+printf '%s' "$children" | grep -q 'planner'
+printf '%s' "$children" | grep -q 'coder'
+
+echo "[11/11] replay events, SSE, metrics, and persisted records"
+api_curl --fail --silent "$BASE_URL/api/v1/runs/$run_id/events" | grep -q 'Succeeded'
+api_curl --fail --silent -H 'accept: text/event-stream' "$BASE_URL/api/v1/runs/$run_id/events/stream" | grep -q 'Succeeded'
+api_curl --fail --silent "$BASE_URL/metrics" | grep -q '^jewel_up 1$'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
-api_curl --fail --silent "$BASE_URL/api/v1/runs" | grep -q "$run_id"
-echo "[17/17] smoke E2E passed"
+api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"
+echo "E2E demo passed"

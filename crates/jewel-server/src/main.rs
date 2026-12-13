@@ -98,6 +98,7 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
+        .route("/logo.svg", get(logo))
         .route(
             "/api/v1/status",
             get(|| async {
@@ -168,6 +169,7 @@ async fn serve() -> Result<()> {
             post(update_deployment_state),
         )
         .route("/git/{*path}", any(git_dispatch))
+        .route("/_next/{*path}", get(next_asset))
         .route("/assets/{*path}", get(asset))
         .fallback(get(index))
         .layer(CorsLayer::new())
@@ -230,7 +232,9 @@ async fn security_headers(request: Request<Body>, next: axum::middleware::Next) 
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     headers.insert(
         "content-security-policy",
-        HeaderValue::from_static("default-src 'self'; style-src 'self'; script-src 'self'"),
+        HeaderValue::from_static(
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'",
+        ),
     );
     response
 }
@@ -1500,6 +1504,13 @@ async fn service_worker() -> Response {
     }
 }
 
+async fn logo() -> Response {
+    match WebAssets::get("logo.svg") {
+        Some(file) => ([(header::CONTENT_TYPE, "image/svg+xml")], file.data).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn asset(Path(path): Path<String>) -> Response {
     match WebAssets::get(&format!("assets/{path}")) {
         Some(file) => {
@@ -1508,6 +1519,28 @@ async fn asset(Path(path): Path<String>) -> Response {
                 "text/javascript"
             } else if path.ends_with(".css") {
                 "text/css"
+            } else {
+                "application/octet-stream"
+            };
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            response
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn next_asset(Path(path): Path<String>) -> Response {
+    match WebAssets::get(&format!("_next/{path}")) {
+        Some(file) => {
+            let mut response = Response::new(file.data.into());
+            let content_type = if path.ends_with(".js") {
+                "text/javascript"
+            } else if path.ends_with(".css") {
+                "text/css"
+            } else if path.ends_with(".json") || path.ends_with(".map") {
+                "application/json"
             } else {
                 "application/octet-stream"
             };

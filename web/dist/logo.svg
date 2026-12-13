@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="56 40 400 400" role="img" aria-label="Jewel">
+  <title>Jewel</title>
+  <defs>
+    <!-- 光源固定在左上:上方与左侧斜面最亮,右下最暗 -->
+    <linearGradient id="gTable" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#2a2e38"/>
+      <stop offset="1" stop-color="#0c0d10"/>
+    </linearGradient>
+    <linearGradient id="gJ" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#cfd5e3"/>
+    </linearGradient>
+    <clipPath id="clipHex">
+      <polygon points="256,48 424,140 424,340 256,432 88,340 88,140"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#clipHex)">
+    <!-- 6 个斜面(外六边形 → 内台面),每面一个明度 -->
+    <polygon points="256,48 424,140 343,188 256,140" fill="#6c7284"/>  <!-- 上右:朝上,最亮 -->
+    <polygon points="88,140 256,48 256,140 169,188"  fill="#565b6b"/>  <!-- 上左 -->
+    <polygon points="88,340 88,140 169,188 169,292"  fill="#40444f"/>  <!-- 左 -->
+    <polygon points="256,432 88,340 169,292 256,340" fill="#2a2d36"/>  <!-- 下左 -->
+    <polygon points="424,140 424,340 343,292 343,188" fill="#252830"/>  <!-- 右 -->
+    <polygon points="424,340 256,432 256,340 343,292" fill="#15171c"/>  <!-- 下右:最暗 -->
+
+    <!-- 台面 -->
+    <polygon points="256,140 343,188 343,292 256,340 169,292 169,188" fill="url(#gTable)"/>
+
+    <!-- 台面左上角的一道斜光 -->
+    <polygon points="169,188 256,140 256,158 169,208" fill="#ffffff" opacity="0.10"/>
+  </g>
+
+  <!-- 仅保留两组线:台面轮廓 + 6 条棱线,粗细一致 -->
+  <g stroke="#ffffff" stroke-width="4" stroke-linejoin="round" stroke-linecap="round" fill="none" opacity="0.6">
+    <polygon points="256,140 343,188 343,292 256,340 169,292 169,188"/>
+    <line x1="256" y1="48"  x2="256" y2="140"/>
+    <line x1="424" y1="140" x2="343" y2="188"/>
+    <line x1="424" y1="340" x2="343" y2="292"/>
+    <line x1="256" y1="432" x2="256" y2="340"/>
+    <line x1="88"  y1="340" x2="169" y2="292"/>
+    <line x1="88"  y1="140" x2="169" y2="188"/>
+  </g>
+
+  <!-- 外轮廓 -->
+  <polygon points="256,48 424,140 424,340 256,432 88,340 88,140" fill="none" stroke="#ffffff" stroke-width="14" stroke-linejoin="round"/>
+
+  <!-- J:刻在台面上 -->
+  <g transform="translate(17 -9)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M274 192 V262 C274 292 256 306 238 306 C220 306 208 296 204 278" stroke="#000" stroke-opacity="0.45" stroke-width="26" transform="translate(0 5)"/>
+    <path d="M274 192 V262 C274 292 256 306 238 306 C220 306 208 296 204 278" stroke="url(#gJ)" stroke-width="26"/>
+  </g>
+</svg>

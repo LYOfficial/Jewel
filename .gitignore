@@ -7,3 +7,6 @@
 __pycache__/
 .pytest_cache/
 *.py[cod]
+web/node_modules/
+web/.next/
+web/tsconfig.tsbuildinfo

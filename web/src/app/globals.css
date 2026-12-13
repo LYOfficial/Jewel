@@ -1,0 +1,83 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #f5f7fb;
+  --bg2: #eef2f8;
+  --card: #ffffff;
+  --line: #e3e8f2;
+  --line2: #edf1f7;
+  --text: #18213a;
+  --muted: #687590;
+  --faint: #98a4bc;
+  --brand: #2f6bff;
+  --brand2: #19b5c9;
+  --brand-soft: #eaf0ff;
+  --ok: #16a36a;
+  --ok-soft: #e4f6ec;
+  --warn: #c77d07;
+  --warn-soft: #fff2d9;
+  --bad: #e5484d;
+  --bad-soft: #fdebec;
+  --run-soft: #eaf0ff;
+  --code: #fbfcfe;
+  --term: #172033;
+  --term-text: #cbd6ee;
+}
+
+[data-theme="dark"] {
+  --bg: #0d1322;
+  --bg2: #151c31;
+  --card: #171f35;
+  --line: #293552;
+  --line2: #202a45;
+  --text: #e9edf8;
+  --muted: #9ca8c4;
+  --faint: #6e7b9e;
+  --brand-soft: #1d2e5d;
+  --ok-soft: #103421;
+  --warn-soft: #3a2a0a;
+  --bad-soft: #3d1b20;
+  --run-soft: #1d2e5d;
+  --code: #121a31;
+  --term: #080d19;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: inherit; text-decoration: none; }
+button, input, select, textarea { font: inherit; }
+button { cursor: pointer; }
+h1, h2, h3, h4, p { margin: 0; }
+
+@layer components {
+  .j-card { @apply rounded-[14px] border shadow-jewel; border-color: var(--line); background: var(--card); }
+  .j-card-head { @apply flex items-center justify-between gap-3 border-b px-[18px] py-[14px]; border-color: var(--line2); }
+  .j-btn { @apply inline-flex h-9 items-center justify-center gap-1.5 rounded-[10px] border px-3.5 text-[13px] font-semibold transition; border-color: var(--line); background: var(--card); }
+  .j-btn:hover { background: var(--bg2); }
+  .j-btn-primary { @apply border-0 text-white shadow-lg; background: linear-gradient(135deg, var(--brand), var(--brand2)); box-shadow: 0 4px 14px rgba(47,107,255,.25); }
+  .j-btn-primary:hover { filter: brightness(1.07); }
+  .j-btn-sm { @apply h-[30px] rounded-lg px-2.5 text-xs; }
+  .j-chip { @apply inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-xs font-semibold; background: var(--bg2); color: var(--muted); }
+  .j-chip-run { background: var(--run-soft); color: var(--brand); }
+  .j-chip-ok { background: var(--ok-soft); color: var(--ok); }
+  .j-chip-warn { background: var(--warn-soft); color: var(--warn); }
+  .j-chip-bad { background: var(--bad-soft); color: var(--bad); }
+  .j-input { @apply h-[38px] w-full rounded-[10px] border px-3 outline-none; border-color: var(--line); background: var(--card); color: var(--text); }
+  .j-input:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(47,107,255,.18); }
+  .j-muted { color: var(--muted); }
+  .j-faint { color: var(--faint); }
+  .j-divider { border-color: var(--line2); }
+}
+
+@keyframes jewel-pulse { 50% { opacity: .35; transform: scale(.7); } }
+.j-pulse { animation: jewel-pulse 1.4s infinite; }
+.j-scrollbar::-webkit-scrollbar { width: 8px; height: 8px; }
+.j-scrollbar::-webkit-scrollbar-thumb { border-radius: 99px; background: var(--line); }

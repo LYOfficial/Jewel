@@ -1,5 +1,42 @@
 # Jewel 状态
 
+## 2026-12-13 Next.js 前端迁移
+
+### 已实现
+
+- 前端改为 Next.js + React + TypeScript + Tailwind CSS，并使用静态导出嵌入 Rust 单二进制。
+- 按 UI 原型落地工作台、Runs、Run 三栏详情、仓库内页、Pull Request 审校、服务器池、模型、部署、管理、个人设置、登录/安装和状态页。
+- 统一实现原型中的窄侧栏、状态语义色、渐变主按钮、深浅色主题、令牌连接弹层和移动端底部导航。
+- 页面数据通过现有 REST API 读取或写入，令牌保存在当前浏览器 localStorage；未接入的文件浏览和 Issue 区域显示明确空状态，不使用原型模拟数据。
+- Dockerfile 增加 Node 构建阶段，生成的 Next 静态资源由 Rust 的 `/_next/*` 嵌入路由提供。
+
+### 未实现
+
+- 网页文件浏览、在线编辑器、Issue 持久化接口、真实 SSE 自动刷新和浏览器截图回归仍未接入。
+
+### 已知问题
+
+- Next 静态导出使用 hash 深链接，服务端未提供独立的服务端渲染页面；直接访问任意 hash 仍从工作台加载后由浏览器切换。
+- 当前服务使用实例级 Bearer token，首次访问远程实例需要在令牌弹层粘贴管理员令牌。
+
+### 测试结果
+
+- `npm run typecheck` 通过。
+- `npm run build` 通过，Next 静态导出生成 `web/dist`。
+- `cargo fmt --check`、`cargo build --locked`、`cargo test --locked`、`cargo clippy --all-targets --locked -- -D warnings` 通过。
+- 本机 Rust 服务实际返回 Next HTML、`/_next` JavaScript/CSS、`/manifest.webmanifest` 和 `/sw.js`。
+
+### 演示命令
+
+```sh
+cd web
+npm ci
+npm run typecheck
+npm run build
+cd ..
+cargo run -p jewel-server -- serve
+```
+
 ## 当前集成进度（持续更新）
 
 ### 已实现
@@ -654,4 +691,34 @@ curl -X POST http://127.0.0.1:3000/api/v1/import-jobs/<job-id>/items \
 
 ```sh
 cargo test -p jewel-store -p jewel-server
+```
+
+## M6 Web UI 图标与 Logo 修复
+
+### 已实现
+
+- 将原型中的线性 SVG 图标接入 Next.js、React、TypeScript 和 Tailwind CSS 前端，导航、搜索、指标卡、Run、仓库、PR、服务器与模型页面使用统一图标组件。
+- 使用 `design/logo/jewel.svg` 作为正式 Jewel 标志，并通过 Rust 服务的 `/logo.svg` 路由提供容器内静态资源。
+- Docker 构建阶段复制 `web/public`，避免生产镜像遗漏 Logo。
+
+### 未实现
+
+- 原型中尚未接入后端数据的编辑器、Issue 操作和部分向导仍保留明确的未接入状态。
+
+### 已知问题
+
+- GitHub Dependabot 告警接口需要认证，当前只能通过 CI 和本地依赖检查确认构建状态。
+
+### 测试结果
+
+- `npm run typecheck`、`npm run build` 通过。
+- `cargo fmt --check`、`cargo build --locked`、`cargo test --locked`、`cargo clippy --locked -- -D warnings` 通过。
+- 208 服务器 `http://208.68.182.185:33100/` 实际渲染截图确认 Logo、导航图标和指标卡图标可见。
+- GitHub Actions 提交 `5dfbb32` 的 CI 已通过。
+
+### 演示命令
+
+```sh
+docker compose up -d --build
+curl -I http://127.0.0.1:3000/logo.svg
 ```

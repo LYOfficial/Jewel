@@ -692,3 +692,33 @@ curl -X POST http://127.0.0.1:3000/api/v1/import-jobs/<job-id>/items \
 ```sh
 cargo test -p jewel-store -p jewel-server
 ```
+
+## M6 Web UI 图标与 Logo 修复
+
+### 已实现
+
+- 将原型中的线性 SVG 图标接入 Next.js、React、TypeScript 和 Tailwind CSS 前端，导航、搜索、指标卡、Run、仓库、PR、服务器与模型页面使用统一图标组件。
+- 使用 `design/logo/jewel.svg` 作为正式 Jewel 标志，并通过 Rust 服务的 `/logo.svg` 路由提供容器内静态资源。
+- Docker 构建阶段复制 `web/public`，避免生产镜像遗漏 Logo。
+
+### 未实现
+
+- 原型中尚未接入后端数据的编辑器、Issue 操作和部分向导仍保留明确的未接入状态。
+
+### 已知问题
+
+- GitHub Dependabot 告警接口需要认证，当前只能通过 CI 和本地依赖检查确认构建状态。
+
+### 测试结果
+
+- `npm run typecheck`、`npm run build` 通过。
+- `cargo fmt --check`、`cargo build --locked`、`cargo test --locked`、`cargo clippy --locked -- -D warnings` 通过。
+- 208 服务器 `http://208.68.182.185:33100/` 实际渲染截图确认 Logo、导航图标和指标卡图标可见。
+- GitHub Actions 提交 `5dfbb32` 的 CI 已通过。
+
+### 演示命令
+
+```sh
+docker compose up -d --build
+curl -I http://127.0.0.1:3000/logo.svg
+```

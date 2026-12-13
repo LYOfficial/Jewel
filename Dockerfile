@@ -19,7 +19,7 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/jewel-server /usr/local/bin/jewel
 USER jewel
 WORKDIR /data
-ENV JEWEL_DATA_DIR=/data JEWEL_HTTP_PORT=3000
+ENV JEWEL_DATA_DIR=/data JEWEL_HTTP_HOST=0.0.0.0 JEWEL_HTTP_PORT=3000
 EXPOSE 3000 2222
 VOLUME ["/data"]
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 CMD curl --fail --silent http://127.0.0.1:3000/healthz || exit 1

@@ -7,10 +7,12 @@ services:
     image: jewel:local
     restart: unless-stopped
     ports:
-      - "${JEWEL_HTTP_BIND:-3000}:3000"
+      - "${JEWEL_HTTP_BIND:-127.0.0.1:3000}:3000"
     environment:
       JEWEL_DATA_DIR: /data
       JEWEL_HTTP_PORT: 3000
+      JEWEL_HTTP_HOST: 0.0.0.0
+      JEWEL_API_TOKEN: ${JEWEL_API_TOKEN:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - jewel-data:/data

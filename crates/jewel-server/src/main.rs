@@ -1,21 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use anyhow::{Context, Result};
 use axum::{
-    extract::Path,
-    http::{header, HeaderValue, StatusCode},
-    response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    body::{to_bytes, Body},
+    extract::{Path, State},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Html, IntoResponse, Response,
+    },
+    routing::{any, get, post},
     Json, Router,
 };
 use clap::{Parser, Subcommand};
-use jewel_store::{MasterKey, Store};
+use jewel_core::RunState;
+use jewel_git::{bare_repo_path, init_bare};
+use jewel_store::{CreateTaskInput, MasterKey, Store, StoreError};
 use rust_embed::RustEmbed;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    collections::HashMap,
     net::TcpListener,
     path::{Path as FsPath, PathBuf},
+    process::Stdio,
 };
-use tokio::net::TcpListener as TokioListener;
+use tokio::{
+    io::AsyncWriteExt,
+    net::TcpListener as TokioListener,
+    process::Command as TokioCommand,
+    time::{timeout, Duration},
+};
+use tokio_stream as stream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 #[derive(RustEmbed)]
@@ -73,23 +88,105 @@ async fn serve() -> Result<()> {
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/readyz", get(|| async { Json(json!({"status":"ready"})) }))
         .route("/metrics", get(metrics))
-        .route("/api/v1/status", get(|| async { Json(json!({"name":"Jewel","version":env!("CARGO_PKG_VERSION"),"status":"early-development"})) }))
+        .route(
+            "/api/v1/status",
+            get(|| async {
+                Json(json!({
+                    "name": "Jewel",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "status": "early-development"
+                }))
+            }),
+        )
         .route("/api/v1/audit", post(audit))
+        .route(
+            "/api/v1/repositories",
+            get(list_repositories).post(create_repository),
+        )
+        .route("/api/v1/tasks", get(list_tasks).post(create_task))
+        .route("/api/v1/tasks/{id}/runs", post(create_run))
+        .route("/api/v1/runs", get(list_runs))
+        .route("/api/v1/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}/events", get(run_events_json))
+        .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
+        .route("/api/v1/runs/{id}/transition", post(transition_run))
+        .route("/git/{*path}", any(git_dispatch))
         .route("/assets/{*path}", get(asset))
         .fallback(get(index))
-        .layer(CorsLayer::permissive())
+        .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            2 * 1024 * 1024,
+        ))
+        .layer(axum::middleware::from_fn(security_headers))
+        .layer(axum::middleware::from_fn(require_api_token))
         .with_state(store);
+    let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port: u16 = std::env::var("JEWEL_HTTP_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000);
-    let listener = TokioListener::bind(("0.0.0.0", port))
+    let listener = TokioListener::bind((host.as_str(), port))
         .await
         .context("bind HTTP listener")?;
     tracing::info!(port, "Jewel HTTP server started");
     axum::serve(listener, app).await.context("serve HTTP")?;
     Ok(())
+}
+
+async fn require_api_token(request: Request<Body>, next: axum::middleware::Next) -> Response {
+    let protected =
+        request.uri().path().starts_with("/api/") || request.uri().path().starts_with("/git/");
+    if protected {
+        if let Ok(expected) = std::env::var("JEWEL_API_TOKEN") {
+            if expected.is_empty() {
+                return next.run(request).await;
+            }
+            let supplied = request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "));
+            if supplied
+                .is_none_or(|value| !constant_time_equal(value.as_bytes(), expected.as_bytes()))
+            {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer")],
+                    Json(json!({ "error": "authentication required" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(request).await
+}
+
+async fn security_headers(request: Request<Body>, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'self'; style-src 'self'; script-src 'self'"),
+    );
+    response
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    let mut difference = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        difference |= usize::from(
+            left.get(index).copied().unwrap_or_default()
+                ^ right.get(index).copied().unwrap_or_default(),
+        );
+    }
+    difference == 0
 }
 
 async fn metrics() -> impl IntoResponse {
@@ -113,6 +210,385 @@ async fn audit(
             Json(json!({"accepted":false})),
         ),
     }
+}
+
+async fn git_info_refs(
+    Path((owner, repo)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let service = match query.get("service").map(String::as_str) {
+        Some("git-upload-pack") => "git-upload-pack",
+        Some("git-receive-pack") => "git-receive-pack",
+        _ => return git_error(StatusCode::BAD_REQUEST),
+    };
+    let command = if service == "git-upload-pack" {
+        "upload-pack"
+    } else {
+        "receive-pack"
+    };
+    let path = match git_http_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => return git_error(status),
+    };
+    let mut process = TokioCommand::new("git");
+    process
+        .args([command, "--stateless-rpc", "--advertise-refs", "--"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(protocol) = headers
+        .get("git-protocol")
+        .and_then(|value| value.to_str().ok())
+    {
+        process.env("GIT_PROTOCOL", protocol);
+    }
+    match timeout(Duration::from_secs(30), process.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let service_line = format!("# service={service}\n");
+            let prefix = format!("{:04x}{service_line}0000", 4 + service_line.len());
+            let mut body = prefix.into_bytes();
+            body.extend(output.stdout);
+            let content_type =
+                HeaderValue::from_str(&format!("application/x-{service}-advertisement"))
+                    .expect("static git service content type");
+            (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response()
+        }
+        _ => git_error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn git_dispatch(Path(path): Path<String>, request: Request<Body>) -> Response {
+    let mut parts = path.split('/');
+    let owner = match parts.next() {
+        Some(value) if !value.is_empty() => value.to_owned(),
+        _ => return git_error(StatusCode::NOT_FOUND),
+    };
+    let repo = match parts.next() {
+        Some(value) if !value.is_empty() => value.trim_end_matches(".git").to_owned(),
+        _ => return git_error(StatusCode::NOT_FOUND),
+    };
+    let action = match (parts.next(), parts.next(), parts.next()) {
+        (Some("info"), Some("refs"), None) => "info/refs",
+        (Some("git-upload-pack"), None, None) => "git-upload-pack",
+        (Some("git-receive-pack"), None, None) => "git-receive-pack",
+        _ => return git_error(StatusCode::NOT_FOUND),
+    };
+    let (request_parts, body) = request.into_parts();
+    if action == "info/refs" && request_parts.method == axum::http::Method::GET {
+        let query: HashMap<String, String> = request_parts
+            .uri
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .filter_map(|item| item.split_once('='))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        return git_info_refs(
+            Path((owner, repo)),
+            axum::extract::Query(query),
+            request_parts.headers,
+        )
+        .await
+        .into_response();
+    }
+    if action == "git-upload-pack" && request_parts.method == axum::http::Method::POST {
+        return git_rpc(owner, repo, "upload-pack", request_parts.headers, body).await;
+    }
+    if action == "git-receive-pack" && request_parts.method == axum::http::Method::POST {
+        return git_rpc(owner, repo, "receive-pack", request_parts.headers, body).await;
+    }
+    git_error(StatusCode::METHOD_NOT_ALLOWED)
+}
+
+async fn git_rpc(
+    owner: String,
+    repo: String,
+    command: &str,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let path = match git_http_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => return git_error(status),
+    };
+    let payload = match to_bytes(body, 64 * 1024 * 1024).await {
+        Ok(payload) => payload,
+        Err(_) => return git_error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let mut process = TokioCommand::new("git");
+    process
+        .args([command, "--stateless-rpc", "--"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(protocol) = headers
+        .get("git-protocol")
+        .and_then(|value| value.to_str().ok())
+    {
+        process.env("GIT_PROTOCOL", protocol);
+    }
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(_) => return git_error(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(&payload).await.is_err() {
+            return git_error(StatusCode::BAD_REQUEST);
+        }
+    }
+    match timeout(Duration::from_secs(120), child.wait_with_output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let content_type = HeaderValue::from_str(&format!("application/x-{command}-result"))
+                .expect("static git result content type");
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, content_type)],
+                output.stdout,
+            )
+                .into_response()
+        }
+        _ => git_error(StatusCode::BAD_REQUEST),
+    }
+}
+
+fn git_http_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode> {
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    let database_path = data_path();
+    let data_dir = database_path
+        .parent()
+        .unwrap_or_else(|| FsPath::new("data"));
+    let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if path.is_dir() {
+        Ok(path)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+fn git_error(status: StatusCode) -> Response {
+    (
+        status,
+        Json(json!({ "error": "git transport request failed" })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateRepositoryRequest {
+    owner: String,
+    name: String,
+    #[serde(default = "default_branch")]
+    default_branch: String,
+    #[serde(default = "default_visibility")]
+    visibility: String,
+}
+
+fn default_branch() -> String {
+    "main".into()
+}
+fn default_visibility() -> String {
+    "private".into()
+}
+
+#[derive(Debug, Serialize)]
+struct RepositoryResponse {
+    repository: jewel_store::RepositoryRecord,
+}
+
+async fn list_repositories(State(store): State<Store>) -> impl IntoResponse {
+    match store.repositories().await {
+        Ok(repositories) => (StatusCode::OK, Json(json!({"items": repositories}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_repository(
+    State(store): State<Store>,
+    Json(request): Json<CreateRepositoryRequest>,
+) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    let database_path = data_path();
+    let data_dir = database_path
+        .parent()
+        .unwrap_or_else(|| FsPath::new("data"));
+    let repository_existed = bare_repo_path(data_dir, &request.owner, &request.name)
+        .map(|path| path.is_dir())
+        .unwrap_or(false);
+    let repository_path = match init_bare(data_dir, &request.owner, &request.name) {
+        Ok(path) => path,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    match store
+        .create_repository(
+            &id,
+            &request.owner,
+            &request.name,
+            &request.default_branch,
+            &request.visibility,
+        )
+        .await
+    {
+        Ok(repository) => {
+            (StatusCode::CREATED, Json(RepositoryResponse { repository })).into_response()
+        }
+        Err(error) => {
+            if matches!(&error, StoreError::Conflict) && !repository_existed {
+                let _ = std::fs::remove_dir_all(repository_path);
+            }
+            store_error(error)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTaskRequest {
+    owner: String,
+    repository: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_mode")]
+    mode: String,
+    #[serde(default = "default_merge_policy")]
+    merge_policy: String,
+    #[serde(default = "default_rework")]
+    max_rework: u8,
+}
+
+fn default_mode() -> String {
+    "single".into()
+}
+fn default_merge_policy() -> String {
+    "human_required".into()
+}
+fn default_rework() -> u8 {
+    2
+}
+
+async fn list_tasks(State(store): State<Store>) -> impl IntoResponse {
+    match store.tasks().await {
+        Ok(tasks) => (StatusCode::OK, Json(json!({"items": tasks}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_task(
+    State(store): State<Store>,
+    Json(request): Json<CreateTaskRequest>,
+) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_task(
+            &id,
+            &CreateTaskInput {
+                owner: &request.owner,
+                repository: &request.repository,
+                title: &request.title,
+                description: &request.description,
+                mode: &request.mode,
+                merge_policy: &request.merge_policy,
+                max_rework: request.max_rework,
+            },
+        )
+        .await
+    {
+        Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_run(State(store): State<Store>, Path(task_id): Path<String>) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    match store.create_run(&id, &task_id).await {
+        Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn list_runs(State(store): State<Store>) -> impl IntoResponse {
+    match store.runs().await {
+        Ok(runs) => (StatusCode::OK, Json(json!({"items": runs}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn get_run(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.run(&id).await {
+        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn run_events_json(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.run_events(&id).await {
+        Ok(events) => (StatusCode::OK, Json(json!({ "items": events }))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn run_events_stream(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match store.run_events(&id).await {
+        Ok(events) => {
+            let items = stream::iter(events.into_iter().map(|event| {
+                Ok::<Event, std::convert::Infallible>(
+                    Event::default()
+                        .json_data(event)
+                        .expect("event serialization"),
+                )
+            }));
+            Sse::new(items)
+                .keep_alive(KeepAlive::default())
+                .into_response()
+        }
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TransitionRequest {
+    state: RunState,
+    #[serde(default)]
+    message: String,
+}
+
+async fn transition_run(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<TransitionRequest>,
+) -> impl IntoResponse {
+    match store
+        .transition_run(&id, request.state, &request.message)
+        .await
+    {
+        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+fn store_error(error: StoreError) -> Response {
+    let status = match &error {
+        StoreError::NotFound => StatusCode::NOT_FOUND,
+        StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
+        StoreError::InvalidTransition(_) => StatusCode::CONFLICT,
+        StoreError::Database(_) | StoreError::InvalidMasterKey | StoreError::Encryption => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
 async fn index() -> Html<String> {

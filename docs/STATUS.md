@@ -1,5 +1,37 @@
 # Jewel 状态
 
+## 当前集成进度（持续更新）
+
+### 已实现
+
+- HTTP 服务现在将 Repository、Task、Run 和 RunEvent 持久化到 SQLite；Run 状态迁移复用 `jewel-core` 的唯一迁移表，并以事务方式追加事件。
+- 提供 Repository/Task/Run REST 入口、Run 事件回放入口和 SSE 事件流入口；非法迁移返回冲突错误而不是修改数据库。
+- 嵌入式 dashboard 已从模拟 Run 数据改为读取真实 API，支持创建仓库、创建 Task、启动 Run、查看 Run 列表和事件时间线，并保留移动端布局。
+- Git Smart HTTP 的基础 discovery、`git-upload-pack` 和 `git-receive-pack` 路由已接入，使用受限的系统 Git 子进程、bare 仓库路径校验和请求体上限。
+
+### 未实现
+
+- 当前 API 可通过 `JEWEL_API_TOKEN` 启用 Bearer 认证；Git Smart HTTP 尚未接入账号、受保护分支和并发合并策略；Git SSH、账号权限、PR、真实 Agent/Runner/部署适配仍未接入。
+
+### 已知问题
+
+- 当前 Task/Run API 是开发阶段的持久化垂直切片；未设置令牌时只应绑定可信回环/私有网络，状态推进入口尚未绑定用户身份、审计操作者或后台调度器。
+
+### 测试结果
+
+- 本次增量已通过：`cargo fmt --all -- --check`、`cargo build --workspace --offline`、`cargo test --workspace --offline`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`python -m pytest agent`、`docker compose config` 和 `git diff --check`。
+- HTTP 实际验收已通过：Bearer token 无凭证返回 401；带凭证可创建 Repository、Task、Run，迁移并回放 RunEvent，且 Smart HTTP discovery 返回 200。`cargo deny check` 当前仅因无法连接 RustSec advisory-db 网络失败，未发现本地依赖诊断结果。
+
+### 演示命令
+
+```sh
+docker compose up -d --build jewel
+curl -X POST http://127.0.0.1:3000/api/v1/repositories \
+  -H 'content-type: application/json' \
+  -d '{"owner":"acme","name":"api"}'
+curl http://127.0.0.1:3000/api/v1/repositories
+```
+
 ## M1 Forge 核心（已完成可验证核心）
 
 ### 已实现
@@ -11,7 +43,7 @@
 
 ### 未实现
 
-- Smart HTTP、SSH 全功能协议服务、Forge 持久化 CRUD 与外部平台同步。
+- Git SSH 全功能协议服务、Forge 持久化 CRUD 与外部平台同步。
 
 ## M0 工程脚手架（已完成）
 
@@ -105,7 +137,7 @@ cargo test -p jewel-actions
 
 ### 未实现
 
-- HTTP/SSE、数据库事务、真实 Agent/SSH/CI/部署适配、合并池和接管锁。
+- 数据库事务、真实 Agent/SSH/CI/部署适配、合并池和接管锁。
 
 ### 已知问题
 
@@ -130,11 +162,11 @@ cargo test -p jewel-orchestrator
 
 ### 未实现
 
-- React/Vite 开发源、完整原型页面、真实 API 状态管理、SSE/WebSocket、编辑器与 Playwright 验收。
+- React/Vite 开发源、完整原型页面、编辑器与 Playwright 验收；当前 dashboard 已连接 REST，Run 事件已有回放和 SSE 接口。
 
 ### 已知问题
 
-- 当前 `web/dist` 是可运行的离线壳，Task 按钮暂不创建后端 Task；完整 SPA 构建链在后续小步补齐。
+- 当前 `web/dist` 是可运行的无 Node 运行时壳，完整 SPA 构建链和编辑器仍待补齐。
 
 ### 测试结果
 
@@ -160,7 +192,7 @@ curl http://127.0.0.1:3000/healthz
 
 ### 未实现
 
-- Dockerfile、docker-compose、musl 发布物/SBOM、非 root 容器、完整 E2E、速率限制/CSRF、安全响应头和系统性密钥扫描。
+- musl 发布物/SBOM、完整 11 步产品 E2E、速率限制/CSRF、安全响应头和系统性密钥扫描。
 - 真实 M1–M6 API/SSH/Agent/Actions/部署连接和前端完整页面。
 
 ### 已知问题

@@ -15,9 +15,16 @@ pub enum GitError {
 pub fn bare_repo_path(data_dir: &Path, owner: &str, name: &str) -> Result<PathBuf, GitError> {
     if owner.is_empty()
         || name.is_empty()
-        || [owner, name]
-            .iter()
-            .any(|part| part.contains('/') || part.contains('\\') || part.contains(".."))
+        || [owner, name].iter().any(|part| {
+            part == &"."
+                || part == &".."
+                || part.contains('/')
+                || part.contains('\\')
+                || part.contains("..")
+                || part.chars().any(|character| {
+                    !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+                })
+        })
     {
         return Err(GitError::PathEscape);
     }

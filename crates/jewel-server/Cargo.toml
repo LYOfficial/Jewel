@@ -9,10 +9,15 @@ license.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+jewel-core = { path = "../jewel-core" }
+jewel-git = { path = "../jewel-git" }
 jewel-store = { path = "../jewel-store" }
 rust-embed.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
 tower-http.workspace = true
 tracing-subscriber.workspace = true
 tracing.workspace = true
+uuid.workspace = true

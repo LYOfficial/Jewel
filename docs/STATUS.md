@@ -185,6 +185,33 @@ cargo test -p jewel-git -p jewel-server
 cargo test -p jewel-gateway
 ```
 
+## M6 Web UI（真实 API 工作台壳增强）
+
+### 已实现
+
+- dashboard 继续读取真实 Repository、Task、Run 和 RunEvent API，不再使用原型模拟数据。
+- 增加 Run 详情的时间线、状态操作按钮、筛选、仓库深链接、服务器/模型/部署/管理/个人设置入口。
+- 增加移动端底部导航、状态语义色、深链接页面和 PWA manifest/service worker 壳。
+- 增加 `/manifest.webmanifest` 与 `/sw.js` 静态入口，并保留无 Node 运行时启动方式。
+
+### 未实现
+
+- 尚未接入完整 React/Vite 源码、文件编辑器、PR 审阅、服务器向导、真实 SSE 自动补事件和浏览器截图回归。
+
+### 已知问题
+
+- 未连接的页面会显示明确的未接入提示，不显示伪造的服务器、模型或部署记录。
+
+### 测试结果
+
+- `cargo test -p jewel-server`、Clippy、格式检查和静态资源 diff 检查通过。
+
+### 演示命令
+
+```sh
+cargo run -p jewel-server -- serve
+```
+
 ## M5 Run 编排（离线闭环已完成）
 
 ### 已实现

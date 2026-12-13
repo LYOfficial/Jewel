@@ -90,6 +90,8 @@ async fn serve() -> Result<()> {
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/readyz", get(|| async { Json(json!({"status":"ready"})) }))
         .route("/metrics", get(metrics))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/sw.js", get(service_worker))
         .route(
             "/api/v1/status",
             get(|| async {
@@ -835,6 +837,24 @@ async fn index() -> Html<String> {
             .map(|file| String::from_utf8_lossy(&file.data).into_owned())
             .unwrap_or_else(|| "<h1>Jewel</h1>".into()),
     )
+}
+
+async fn manifest() -> Response {
+    match WebAssets::get("manifest.webmanifest") {
+        Some(file) => (
+            [(header::CONTENT_TYPE, "application/manifest+json")],
+            file.data,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn service_worker() -> Response {
+    match WebAssets::get("sw.js") {
+        Some(file) => ([(header::CONTENT_TYPE, "text/javascript")], file.data).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn asset(Path(path): Path<String>) -> Response {

@@ -466,6 +466,32 @@ python -m pytest agent
 cargo test -p jewel-proxy
 ```
 
+## M11 OAuth 协议安全核心（本次增量）
+
+### 已实现
+
+- `jewel-core` 固定 GitHub 与 Gitee 的授权和令牌端点，区分登录最小权限与迁入升级权限。
+- 授权 URL 统一加入 PKCE S256、会话 state 和严格的 HTTPS/回环重定向校验，避免适配器自行拼接参数。
+- 增加 state 匹配校验和 URL 编码单测，登录流程不会默认申请仓库写权限。
+
+### 未实现
+
+- 尚未接入 OAuth 回调 HTTP 客户端、加密配置、令牌刷新、会话绑定和真实提供方 API。
+
+### 已知问题
+
+- 当前核心只生成和校验协议数据，调用方必须把 state 绑定到短期本地会话后再交换授权码。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo test -p jewel-core` 和 `cargo clippy -p jewel-core --all-targets -- -D warnings` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-core
+```
+
 ## M3 Actions 计划器（解析边界已增强）
 
 ### 已实现

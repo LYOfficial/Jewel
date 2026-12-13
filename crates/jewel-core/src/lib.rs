@@ -47,7 +47,147 @@ id_type!(DeploymentId);
 id_type!(IssueId);
 id_type!(PullRequestId);
 id_type!(ReviewId);
+id_type!(ExternalIdentityId);
+id_type!(ImportJobId);
+id_type!(ImportItemId);
 pub type Timestamp = JiffTimestamp;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExternalProvider {
+    Github,
+    Gitee,
+}
+
+impl ExternalProvider {
+    pub const fn host(self) -> &'static str {
+        match self {
+            Self::Github => "github.com",
+            Self::Gitee => "gitee.com",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExternalIdentity {
+    pub id: ExternalIdentityId,
+    pub user_id: UserId,
+    pub provider: ExternalProvider,
+    pub provider_user_id: String,
+    pub login: String,
+    pub verified_emails: Vec<String>,
+    pub linked_at: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportState {
+    Queued,
+    Running,
+    Paused,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ImportJob {
+    pub id: ImportJobId,
+    pub user_id: UserId,
+    pub provider: ExternalProvider,
+    pub state: ImportState,
+    pub cursor: Option<String>,
+    pub imported: u64,
+    pub skipped: u64,
+    pub failed: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ImportItem {
+    pub id: ImportItemId,
+    pub job_id: ImportJobId,
+    pub source_url: String,
+    pub target_owner: String,
+    pub target_name: String,
+    pub state: ImportState,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ImportValidationError {
+    #[error("source URL must use HTTPS")]
+    InsecureSource,
+    #[error("source host is not an allowed provider")]
+    SourceHostNotAllowed,
+    #[error("source URL contains credentials or a redirect target")]
+    SourceCredentials,
+    #[error("repository name is unsafe")]
+    UnsafeRepositoryName,
+}
+
+pub fn validate_import_source(
+    provider: ExternalProvider,
+    source_url: &str,
+) -> Result<(), ImportValidationError> {
+    let prefix = "https://";
+    let rest = source_url
+        .strip_prefix(prefix)
+        .ok_or(ImportValidationError::InsecureSource)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return Err(ImportValidationError::SourceCredentials);
+    }
+    if !authority.eq_ignore_ascii_case(provider.host()) {
+        return Err(ImportValidationError::SourceHostNotAllowed);
+    }
+    Ok(())
+}
+
+pub fn validate_import_repository_name(name: &str) -> Result<(), ImportValidationError> {
+    if name.is_empty()
+        || name.len() > 100
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains(['/', '\\', '\0'])
+        || !name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+    {
+        return Err(ImportValidationError::UnsafeRepositoryName);
+    }
+    Ok(())
+}
+
+pub fn mirror_clone_argv(
+    provider: ExternalProvider,
+    source_url: &str,
+    destination: &str,
+) -> Result<Vec<String>, ImportValidationError> {
+    validate_import_source(provider, source_url)?;
+    validate_import_repository_name(destination)?;
+    Ok(vec![
+        "git".into(),
+        "-c".into(),
+        "protocol.file.allow=never".into(),
+        "-c".into(),
+        "protocol.ext.allow=never".into(),
+        "-c".into(),
+        "transfer.fsckObjects=true".into(),
+        "clone".into(),
+        "--mirror".into(),
+        source_url.into(),
+        destination.into(),
+    ])
+}
+
+pub fn redact_import_text(value: &str, tokens: &[&str]) -> String {
+    let mut output = value.to_owned();
+    for token in tokens.iter().copied().filter(|token| !token.is_empty()) {
+        output = output.replace(token, "[REDACTED]");
+    }
+    output
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct User {
@@ -299,5 +439,28 @@ mod tests {
         assert!(!allows(Role::Developer, Permission::Merge));
         assert!(allows(Role::Maintainer, Permission::Merge));
         assert!(allows(Role::Owner, Permission::Admin));
+    }
+
+    #[test]
+    fn imports_are_limited_to_provider_hosts_and_safe_clone_flags() {
+        assert!(
+            validate_import_source(ExternalProvider::Github, "https://github.com/acme/api").is_ok()
+        );
+        assert!(
+            validate_import_source(ExternalProvider::Github, "https://gitee.com/acme/api").is_err()
+        );
+        let args = mirror_clone_argv(ExternalProvider::Gitee, "https://gitee.com/acme/api", "api")
+            .unwrap();
+        assert!(args.contains(&"protocol.file.allow=never".to_owned()));
+        assert!(args.contains(&"protocol.ext.allow=never".to_owned()));
+        assert!(validate_import_repository_name("../api").is_err());
+    }
+
+    #[test]
+    fn import_logs_redact_tokens() {
+        assert_eq!(
+            redact_import_text("Authorization: Bearer abc", &["abc"]),
+            "Authorization: Bearer [REDACTED]"
+        );
     }
 }

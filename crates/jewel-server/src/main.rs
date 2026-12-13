@@ -13,7 +13,7 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use jewel_core::RunState;
-use jewel_git::{bare_repo_path, init_bare};
+use jewel_git::{bare_repo_path, init_bare_with_branch, merge_bare_ref};
 use jewel_store::{
     CreatePullRequestInput, CreateReviewInput, CreateTaskInput, MasterKey, Store, StoreError,
 };
@@ -432,7 +432,12 @@ async fn create_repository(
     let repository_existed = bare_repo_path(data_dir, &request.owner, &request.name)
         .map(|path| path.is_dir())
         .unwrap_or(false);
-    let repository_path = match init_bare(data_dir, &request.owner, &request.name) {
+    let repository_path = match init_bare_with_branch(
+        data_dir,
+        &request.owner,
+        &request.name,
+        &request.default_branch,
+    ) {
         Ok(path) => path,
         Err(error) => {
             return (
@@ -613,6 +618,42 @@ async fn merge_pull_request(
     State(store): State<Store>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Ok(pull_request) = store.pull_request(&id).await {
+        let database_path = data_path();
+        let data_dir = database_path
+            .parent()
+            .unwrap_or_else(|| FsPath::new("data"));
+        if let Ok(repo_path) = bare_repo_path(
+            data_dir,
+            &pull_request.repository_owner,
+            &pull_request.repository_name,
+        ) {
+            let source_exists = std::process::Command::new("git")
+                .args([
+                    "show-ref",
+                    "--verify",
+                    &format!("refs/heads/{}", pull_request.source_branch),
+                ])
+                .current_dir(&repo_path)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            if repo_path.is_dir() && source_exists {
+                if let Err(error) = merge_bare_ref(
+                    &repo_path,
+                    &pull_request.source_branch,
+                    &pull_request.target_branch,
+                    &pull_request.title,
+                ) {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({"error": error.to_string()})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
     match store.merge_pull_request(&id).await {
         Ok(item) => (StatusCode::OK, Json(item)).into_response(),
         Err(error) => store_error(error),

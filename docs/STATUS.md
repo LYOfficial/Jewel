@@ -131,6 +131,60 @@ JEWEL_DATA_DIR=./data cargo run -p jewel-server -- doctor
 cargo test -p jewel-actions
 ```
 
+## M1 Git 合并边界（可验证核心增强）
+
+### 已实现
+
+- 新建 bare 仓库时设置请求的默认分支，避免 HEAD 仍指向 `master`。
+- 增加分支名校验、受保护分支拒绝和 Agent 只能推送 `agent/*` 的策略函数。
+- 增加 `git update-ref` compare-and-swap 更新和无工作目录的 `merge-tree`/`commit-tree` 原子合并路径。
+- PR 合并入口在源 ref 存在时执行真实 Git 合并，冲突返回 409，不再只修改数据库状态。
+
+### 未实现
+
+- Git SSH 服务、公钥账号映射、HTTP 接收包的真实用户权限和 pre-receive 钩子仍未接入。
+
+### 已知问题
+
+- 公开 API 当前仍使用实例级 Bearer token，尚未绑定本地用户或 Agent 账号。
+- 空仓库或缺少目标 ref 时，PR 仍由持久化审查门禁处理，真实合并会等待初始化提交。
+
+### 测试结果
+
+- `cargo test -p jewel-git -p jewel-server`、Clippy 和格式检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-git -p jewel-server
+```
+
+## M4 网关契约（短期令牌核心已实现）
+
+### 已实现
+
+- `ModelProfile` 增加服务端 base URL、加密密钥引用、作用域、harness 引用和适配状态字段。
+- `GatewayToken` 绑定 `run_id`、模型、过期时间和输入/输出累计预算，过期、串 Run、串模型和超预算请求会被拒绝。
+- 令牌随机值只作为短期凭据返回，模型档案不保存明文 API key。
+
+### 未实现
+
+- 尚未提供 OpenAI/Anthropic HTTP 代理、流式透传、真实用量记账或 Rust-Python 进程桥接。
+
+### 已知问题
+
+- 令牌吊销目前依赖 Run 生命周期外部删除，尚未接入持久化令牌黑名单。
+
+### 测试结果
+
+- `cargo test -p jewel-gateway`、Clippy 和格式检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-gateway
+```
+
 ## M5 Run 编排（离线闭环已完成）
 
 ### 已实现
@@ -219,4 +273,113 @@ cargo run -p jewel-server -- backup --output ./backup
 cargo run -p jewel-server -- restore --input ./backup
 docker compose up -d --build
 sh scripts/e2e-demo.sh
+```
+
+## M8 Harness 预适配（离线核心已实现）
+
+### 已实现
+
+- `agent/jewel_agent/harness.py` 定义版本化 HarnessProfile、规范事件、候选筛选、离线评测和 AdaptationReport。
+- 内置 `jewel-native` 等保守档案，支持 `apply_patch`、精确替换和文本工具编辑格式，档案可由 TOML 扩展。
+- 评测记录工具调用解析失败、编辑失败、提示注入抵抗、步数、token 和费用估算，并支持费用上限阻止自动选型。
+- 假夹具测试覆盖正确档案选型、TOML 加载、规范事件排序和提示注入数据边界。
+
+### 未实现
+
+- 尚未连接真实模型、Rust 网关 HTTP 端点或外部 ACP CLI。
+- 真实模型评测仍需管理员在确认费用后手动运行。
+
+### 已知问题
+
+- 本地 Python 3.10 只用于开发测试，正式包仍要求 Python 3.11 或更新版本。
+- 离线夹具只用于验证适配逻辑，不代表模型的通用能力排名。
+
+### 测试结果
+
+- `python -m pytest agent`：5 项通过。
+- `git diff --check`：通过。
+
+### 演示命令
+
+```sh
+python -m pytest agent
+```
+
+## M9/M10 安全边界（类型化核心已实现）
+
+### 已实现
+
+- `jewel-node` 增加枚举化 Docker 方法、受管资源判断、破坏性动作确认、日志密钥打码和回环端口校验。
+- `jewel-proxy` 增加 ASCII DNS 校验、允许后缀校验、已纳管服务器上游模型和 `X-Forwarded-*` 重写策略。
+- 新增 ADR 0008，明确不把 `docker.sock` 暴露给 Jewel，不接受任意 Docker 命令或任意代理 URL。
+
+### 未实现
+
+- 尚未连接真实 Docker Engine、Compose、russh direct-tcpip、ACME 或动态 TLS 服务。
+
+### 已知问题
+
+- 当前实现只提供可测试策略边界，不能单独完成容器管理或 HTTPS 代理。
+
+### 测试结果
+
+- `cargo test -p jewel-node -p jewel-proxy` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-node -p jewel-proxy
+```
+
+## M3 Actions 计划器（解析边界已增强）
+
+### 已实现
+
+- 工作流支持标准 `runs-on`（兼容旧的 `runs_on` 输入）、`needs` 拓扑排序和依赖循环检测。
+- 识别 `push`、`pull_request`、`workflow_dispatch`、`schedule`、`jewel.merged`、`jewel.run`，未知触发器和未知 action 明确报错。
+- 提供基础变更路径匹配和 registry/git-build/relay 传输策略选择函数。
+
+### 未实现
+
+- 尚未执行完整 Actions 语法、Forgejo ConnectRPC runner、Secrets 分级下发、真实节点部署或跨地域断点续传。
+
+### 已知问题
+
+- 路径匹配是离线 glob 子集，不宣称兼容全部 GitHub Actions 表达式。
+
+### 测试结果
+
+- `cargo test -p jewel-actions`、Clippy 和格式检查通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-actions
+```
+
+## M11 OAuth 与迁入边界（数据模型与校验已实现）
+
+### 已实现
+
+- `jewel-core` 增加外部身份、导入任务/条目状态和提供方固定主机校验。
+- 镜像克隆参数固定启用 `protocol.file.allow=never`、`protocol.ext.allow=never` 与 `transfer.fsckObjects=true`，令牌不进入命令参数。
+- `jewel-store` 预留 `external_identities`、`import_jobs`、`import_items` 表，可保存游标和失败计数以便恢复。
+- 增加仓库名校验和导入日志令牌打码测试。
+
+### 未实现
+
+- GitHub/Gitee OAuth 授权回调、仓库发现、API 分页、真实镜像克隆和 PR/Issue 迁入尚未接入。
+
+### 已知问题
+
+- 当前导入状态表还没有 REST 管理入口，也没有后台恢复 worker。
+
+### 测试结果
+
+- `cargo test -p jewel-core -p jewel-store` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-core -p jewel-store
 ```

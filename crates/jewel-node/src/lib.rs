@@ -93,6 +93,119 @@ pub enum PlanAction {
     AlreadyApplied,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DockerMethod {
+    Info,
+    Ps,
+    Inspect,
+    Logs,
+    Stats,
+    Start,
+    Stop,
+    Restart,
+    Kill,
+    Remove,
+    ImagesList,
+    ImagesPull,
+    ImagesTag,
+    ImagesRemove,
+    ImagesPrune,
+    VolumesList,
+    VolumesInspect,
+    VolumesUsage,
+    VolumesRemove,
+    NetworksList,
+    DiskUsage,
+}
+
+impl DockerMethod {
+    pub const fn is_destructive(self) -> bool {
+        matches!(
+            self,
+            Self::Stop
+                | Self::Restart
+                | Self::Kill
+                | Self::Remove
+                | Self::ImagesRemove
+                | Self::ImagesPrune
+                | Self::VolumesRemove
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DockerRequest {
+    pub method: DockerMethod,
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub managed: bool,
+    #[serde(default)]
+    pub confirmation: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockerPermission {
+    Read,
+    Operate,
+    Manage,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DockerPolicyError {
+    #[error("docker resource name is required")]
+    MissingResource,
+    #[error("docker resource name is unsafe")]
+    UnsafeResource,
+    #[error("destructive operation requires an explicitly managed resource")]
+    UnmanagedResource,
+    #[error("destructive operation requires administrator confirmation")]
+    ConfirmationRequired,
+}
+
+pub fn validate_docker_request(request: &DockerRequest) -> Result<(), DockerPolicyError> {
+    if request.method == DockerMethod::Info
+        || request.method == DockerMethod::Ps
+        || request.method == DockerMethod::ImagesList
+        || request.method == DockerMethod::VolumesList
+        || request.method == DockerMethod::NetworksList
+        || request.method == DockerMethod::DiskUsage
+    {
+        return Ok(());
+    }
+    let resource = request
+        .resource
+        .as_deref()
+        .ok_or(DockerPolicyError::MissingResource)?;
+    if resource.is_empty()
+        || resource.len() > 128
+        || resource.contains(['/', '\\', '\0'])
+        || resource == "."
+        || resource == ".."
+    {
+        return Err(DockerPolicyError::UnsafeResource);
+    }
+    if request.method.is_destructive() && !request.managed {
+        return Err(DockerPolicyError::UnmanagedResource);
+    }
+    if request.method.is_destructive() && request.confirmation.as_deref() != Some(resource) {
+        return Err(DockerPolicyError::ConfirmationRequired);
+    }
+    Ok(())
+}
+
+pub fn redact_log(value: &str, secrets: &[&str]) -> String {
+    let mut result = value.to_owned();
+    for secret in secrets.iter().copied().filter(|secret| !secret.is_empty()) {
+        result = result.replace(secret, "[REDACTED]");
+    }
+    result
+}
+
+pub fn validate_loopback_port(host: &str, port: u16) -> bool {
+    port != 0 && matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
 /// The caller persists the returned revision after successful application.
 /// Replaying the same plan is therefore a no-op, making retries safe.
 pub fn plan_action(plan: &DeploymentPlan, applied_revision: Option<&str>) -> PlanAction {
@@ -175,5 +288,40 @@ mod tests {
             ),
         ];
         assert_eq!(select_node(nodes), Some("a"));
+    }
+
+    #[test]
+    fn unmanaged_destructive_docker_action_is_rejected() {
+        let request = DockerRequest {
+            method: DockerMethod::Remove,
+            resource: Some("app".into()),
+            managed: false,
+            confirmation: Some("app".into()),
+        };
+        assert_eq!(
+            validate_docker_request(&request),
+            Err(DockerPolicyError::UnmanagedResource)
+        );
+    }
+
+    #[test]
+    fn destructive_action_requires_exact_confirmation() {
+        let request = DockerRequest {
+            method: DockerMethod::ImagesPrune,
+            resource: Some("old-image".into()),
+            managed: true,
+            confirmation: Some("other".into()),
+        };
+        assert_eq!(
+            validate_docker_request(&request),
+            Err(DockerPolicyError::ConfirmationRequired)
+        );
+    }
+
+    #[test]
+    fn logs_redact_registered_secrets() {
+        assert_eq!(redact_log("token=abc", &["abc"]), "token=[REDACTED]");
+        assert!(!validate_loopback_port("0.0.0.0", 8080));
+        assert!(validate_loopback_port("127.0.0.1", 8080));
     }
 }

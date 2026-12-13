@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[profile]
+id = "jewel-native"
+version = "1"
+families = ["*"]
+protocol = "chat-completions"
+edit_format = "apply_patch"
+native_tools = true
+parallel_tools = false
+max_context_chars = 64000
+result_limit_chars = 16000
+reliability_guidance = true

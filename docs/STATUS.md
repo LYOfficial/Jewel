@@ -724,6 +724,37 @@ docker compose up -d --build
 curl -I http://127.0.0.1:3000/logo.svg
 ```
 
+## 主页缓存修复与线上 E2E 验证
+
+### 已实现
+
+- 首页 HTML 响应增加 `Cache-Control: no-store`，前端图标和 Logo 更新不会被旧首页缓存覆盖。
+- 208 服务器已部署提交 `ab5f7fa`，继续使用 `33100` 端口和原有数据卷。
+
+### 未实现
+
+- 浏览器通知铃铛仍只有视觉入口，通知列表接口尚未接入。
+
+### 已知问题
+
+- 开启 `JEWEL_API_TOKEN` 时，E2E 脚本需要通过环境变量提供同一令牌。
+
+### 测试结果
+
+- 线上容器状态为 healthy，首页、`/logo.svg` 和 `/healthz` 均返回 200。
+- 线上首页返回 `Cache-Control: no-store`，渲染 HTML 含 26 个 SVG 图标。
+- 208 服务器隔离端口 `3301` 上执行 `scripts/e2e-demo.sh` 的 11 步演示全部通过。
+
+### 演示命令
+
+```sh
+JEWEL_API_TOKEN=<instance-token> \
+JEWEL_HTTP_BIND=127.0.0.1:3301 \
+JEWEL_E2E_URL=http://127.0.0.1:3301 \
+COMPOSE_PROJECT_NAME=jewel-e2e-verify \
+sh scripts/e2e-demo.sh
+```
+
 ## M2 jewel-node stdio RPC 垂直切片
 
 ### 已实现

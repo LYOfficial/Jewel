@@ -250,3 +250,29 @@ sh scripts/e2e-demo.sh
 ```sh
 python -m pytest agent
 ```
+
+## M9/M10 安全边界（类型化核心已实现）
+
+### 已实现
+
+- `jewel-node` 增加枚举化 Docker 方法、受管资源判断、破坏性动作确认、日志密钥打码和回环端口校验。
+- `jewel-proxy` 增加 ASCII DNS 校验、允许后缀校验、已纳管服务器上游模型和 `X-Forwarded-*` 重写策略。
+- 新增 ADR 0008，明确不把 `docker.sock` 暴露给 Jewel，不接受任意 Docker 命令或任意代理 URL。
+
+### 未实现
+
+- 尚未连接真实 Docker Engine、Compose、russh direct-tcpip、ACME 或动态 TLS 服务。
+
+### 已知问题
+
+- 当前实现只提供可测试策略边界，不能单独完成容器管理或 HTTPS 代理。
+
+### 测试结果
+
+- `cargo test -p jewel-node -p jewel-proxy` 通过。
+
+### 演示命令
+
+```sh
+cargo test -p jewel-node -p jewel-proxy
+```

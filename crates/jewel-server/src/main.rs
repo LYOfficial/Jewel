@@ -443,7 +443,7 @@ async fn create_repository(
             (StatusCode::CREATED, Json(RepositoryResponse { repository })).into_response()
         }
         Err(error) => {
-            if matches!(&error, StoreError::Conflict) && !repository_existed {
+            if !repository_existed {
                 let _ = std::fs::remove_dir_all(repository_path);
             }
             store_error(error)

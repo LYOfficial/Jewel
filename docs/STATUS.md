@@ -27,7 +27,7 @@
 ### 测试结果
 
 - 本次变更已通过 `cargo check --workspace --locked`、`cargo build --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check`、`web` 下 `npm run typecheck`、`npm run build` 和 `python -m pytest agent`。
-- 隔离公网验证实例 `127.0.0.1:33102` 已运行提交 `4d49a0d` 镜像；`/healthz`、`/readyz`、仓库列表、空仓库 tree 和 Git Smart HTTP 均返回成功，正式 `33100` 切换仍待完成。
+- 远端 `33100` 已切换到提交 `dba547a` 构建的镜像并复用原 SQLite/仓库卷；`/healthz`、`/readyz`、首页、仓库列表、非空仓库 tree/blob/commits/branches 和 Git Smart HTTP 均返回成功。
 
 ### 演示命令
 
@@ -1219,6 +1219,7 @@ printf '%s\n' '{"id":1,"method":"artifact.have","params":{"digests":["<sha256>"]
 - 线上容器状态为 healthy，首页、`/logo.svg` 和 `/healthz` 均返回 200。
 - 线上首页返回 `Cache-Control: no-store`，渲染 HTML 含 26 个 SVG 图标。
 - 208 服务器隔离端口 `3301` 上执行 `scripts/e2e-demo.sh` 的 11 步演示全部通过。
+- 线上 `33100` 使用临时真实 Git 客户端创建并推送提交 `4eacd8c`，网页 API 读取 tree/blob/commits/branches，随后 clone 校验了 `README.md` 与 `src/main.rs`。
 
 ### 演示命令
 

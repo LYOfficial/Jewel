@@ -30,9 +30,9 @@ use jewel_node::{
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateDeploymentInput, CreateExternalIdentityInput, CreateHarnessAdaptationReportInput,
-    CreateImportItemInput, CreateImportJobInput, CreateJobInput, CreateModelProfileInput,
-    CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput, CreateServerInput,
-    CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError,
+    CreateImportItemInput, CreateImportJobInput, CreateIssueInput, CreateJobInput,
+    CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput,
+    CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -193,6 +193,11 @@ async fn serve() -> Result<()> {
             get(repository_branches),
         )
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/issues",
+            get(list_issues).post(create_issue),
+        )
+        .route("/api/v1/issues/{id}", get(get_issue))
         .route(
             "/api/v1/pull-requests",
             get(list_pull_requests).post(create_pull_request),
@@ -1031,6 +1036,19 @@ struct CreateRepositoryRequest {
     visibility: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateIssueRequest {
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default = "default_issue_author")]
+    author: String,
+}
+
+fn default_issue_author() -> String {
+    "web-user".into()
+}
+
 fn default_branch() -> String {
     "main".into()
 }
@@ -1208,6 +1226,47 @@ async fn create_repository(
             }
             store_error(error)
         }
+    }
+}
+
+async fn list_issues(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+) -> impl IntoResponse {
+    match store.issues_for_repository(&owner, &repo).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_issue(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+    Json(request): Json<CreateIssueRequest>,
+) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_issue(
+            &id,
+            &CreateIssueInput {
+                owner: &owner,
+                repository: &repo,
+                title: &request.title,
+                body: &request.body,
+                author: &request.author,
+            },
+        )
+        .await
+    {
+        Ok(issue) => (StatusCode::CREATED, Json(issue)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn get_issue(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.issue(&id).await {
+        Ok(issue) => (StatusCode::OK, Json(issue)).into_response(),
+        Err(error) => store_error(error),
     }
 }
 

@@ -1,5 +1,39 @@
 # Jewel 状态
 
+## 2026-12-14 Issue 持久化与仓库交互
+
+### 已实现
+
+- Store 增加 Issue 持久化表、仓库范围查询、单条读取和字段校验；Issue 与 Repository 外键关联并保留状态、作者和更新时间。
+- Server 提供 `GET/POST /api/v1/repositories/{owner}/{repo}/issues` 与 `GET /api/v1/issues/{id}`，错误会返回明确 HTTP 状态。
+- 仓库 Issue 页面改为读取真实接口，支持创建 Issue、刷新列表、错误提示和空状态，不再使用原型模拟数据。
+
+### 未实现
+
+- Issue 编辑、关闭、评论、标签和指派尚未接入。
+- 在线编辑器、SSE 自动刷新和 Run 接管仍未接入持久化后端。
+
+### 已知问题
+
+- 当前创建 Issue 的作者默认使用 `web-user`；后续需将当前认证用户身份注入写入接口。
+- Dependabot alerts API 对当前环境返回 HTTP 401，无法读取具体安全告警。
+
+### 测试结果
+
+- `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace -- -D warnings`、`cargo fmt --check` 通过。
+- `npm run typecheck`、`npm run build`、`git diff --check` 通过。
+
+### 演示命令
+
+```sh
+curl -H "authorization: Bearer $JEWEL_API_TOKEN" \
+  http://127.0.0.1:3000/api/v1/repositories/acme/api/issues
+curl -X POST -H "authorization: Bearer $JEWEL_API_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"title":"Handle empty payload","body":"Add a regression test."}' \
+  http://127.0.0.1:3000/api/v1/repositories/acme/api/issues
+```
+
 ## 2026-12-14 Web 交互补齐与构建验证
 
 ### 已实现
@@ -11,7 +45,7 @@
 
 ### 未实现
 
-- Issue、在线编辑器、SSE 自动刷新和 Run 接管仍未接入持久化后端；Issue 入口会明确提示接口尚未接入。
+- 在线编辑器、SSE 自动刷新和 Run 接管仍未接入持久化后端。
 
 ### 已知问题
 
@@ -134,12 +168,12 @@ curl 'http://127.0.0.1:3000/api/v1/repositories/acme/api/commits?ref_name=main&l
 - 前端改为 Next.js + React + TypeScript + Tailwind CSS，并使用静态导出嵌入 Rust 单二进制。
 - 按 UI 原型落地工作台、Runs、Run 三栏详情、仓库内页、Pull Request 审校、服务器池、模型、部署、管理、个人设置、登录/安装和状态页。
 - 统一实现原型中的窄侧栏、状态语义色、渐变主按钮、深浅色主题、令牌连接弹层和移动端底部导航。
-- 页面数据通过现有 REST API 读取或写入，令牌保存在当前浏览器 localStorage；未接入的文件浏览和 Issue 区域显示明确空状态，不使用原型模拟数据。
+- 页面数据通过现有 REST API 读取或写入，令牌保存在当前浏览器 localStorage；未接入的编辑器区域显示明确空状态，不使用原型模拟数据。
 - Dockerfile 增加 Node 构建阶段，生成的 Next 静态资源由 Rust 的 `/_next/*` 嵌入路由提供。
 
 ### 未实现
 
-- 在线编辑器、Issue 持久化接口、真实 SSE 自动刷新和浏览器截图回归仍未接入；网页文件树/文本查看已接入 Git 浏览 API。
+- 在线编辑器、真实 SSE 自动刷新和浏览器截图回归仍未接入；Issue 持久化和网页文件树/文本查看已接入真实 API。
 
 ### 已知问题
 

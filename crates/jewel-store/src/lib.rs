@@ -123,6 +123,20 @@ pub struct PullRequestRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct IssueRecord {
+    pub id: String,
+    pub repository_id: String,
+    pub repository_owner: String,
+    pub repository_name: String,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub author: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct ReviewRecord {
     pub id: String,
     pub pull_request_id: String,
@@ -279,6 +293,15 @@ pub struct CreatePullRequestInput<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct CreateIssueInput<'a> {
+    pub owner: &'a str,
+    pub repository: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub author: &'a str,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateReviewInput<'a> {
     pub pull_request_id: &'a str,
     pub reviewer: &'a str,
@@ -399,6 +422,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS run_events (run_id TEXT NOT NULL REFERENCES runs(id), sequence INTEGER NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(run_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS pull_requests (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), reviewer TEXT NOT NULL, decision TEXT NOT NULL, body TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', author TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS external_identities (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, provider_user_id TEXT NOT NULL, login TEXT NOT NULL, verified_emails TEXT NOT NULL DEFAULT '[]', linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_user_id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, state TEXT NOT NULL, cursor TEXT, imported INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_items (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES import_jobs(id), source_url TEXT NOT NULL, target_owner TEXT NOT NULL, target_name TEXT NOT NULL, state TEXT NOT NULL, error TEXT, UNIQUE(job_id, source_url))").execute(&pool).await?;
@@ -997,6 +1021,59 @@ impl Store {
 
     pub async fn pull_requests(&self) -> Result<Vec<PullRequestRecord>, StoreError> {
         Ok(sqlx::query_as("SELECT p.id, p.repository_id, r.owner AS repository_owner, r.name AS repository_name, p.title, p.body, p.source_branch, p.target_branch, p.state, p.created_at, p.updated_at FROM pull_requests p JOIN repositories r ON r.id = p.repository_id ORDER BY p.created_at DESC")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn create_issue(
+        &self,
+        id: &str,
+        input: &CreateIssueInput<'_>,
+    ) -> Result<IssueRecord, StoreError> {
+        if input.title.trim().is_empty()
+            || input.title.len() > 200
+            || input.body.len() > 100_000
+            || input.author.trim().is_empty()
+            || input.author.len() > 200
+        {
+            return Err(StoreError::InvalidValue("issue fields".into()));
+        }
+        let repository_id: String =
+            sqlx::query_scalar("SELECT id FROM repositories WHERE owner = ? AND name = ?")
+                .bind(input.owner)
+                .bind(input.repository)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        sqlx::query(
+            "INSERT INTO issues (id, repository_id, title, body, author) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(repository_id)
+        .bind(input.title)
+        .bind(input.body)
+        .bind(input.author)
+        .execute(&self.pool)
+        .await?;
+        self.issue(id).await
+    }
+
+    pub async fn issue(&self, id: &str) -> Result<IssueRecord, StoreError> {
+        sqlx::query_as("SELECT i.id, i.repository_id, r.owner AS repository_owner, r.name AS repository_name, i.title, i.body, i.state, i.author, i.created_at, i.updated_at FROM issues i JOIN repositories r ON r.id = i.repository_id WHERE i.id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn issues_for_repository(
+        &self,
+        owner: &str,
+        repository: &str,
+    ) -> Result<Vec<IssueRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT i.id, i.repository_id, r.owner AS repository_owner, r.name AS repository_name, i.title, i.body, i.state, i.author, i.created_at, i.updated_at FROM issues i JOIN repositories r ON r.id = i.repository_id WHERE r.owner = ? AND r.name = ? ORDER BY i.created_at DESC")
+            .bind(owner)
+            .bind(repository)
             .fetch_all(&self.pool)
             .await?)
     }
@@ -1830,6 +1907,45 @@ mod tests {
         let merged = store.merge_pull_request(&pull_request.id).await.unwrap();
         assert_eq!(merged.state, "merged");
         assert_eq!(store.reviews(&pull_request.id).await.unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn issues_are_persisted_and_scoped_to_repository() {
+        let path = std::env::temp_dir().join(format!("jewel-issues-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let issue = store
+            .create_issue(
+                "issue-1",
+                &CreateIssueInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "Handle empty payload",
+                    body: "Add a regression test.",
+                    author: "maintainer",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(issue.state, "open");
+        assert_eq!(issue.repository_name, "api");
+        assert_eq!(
+            store.issue("issue-1").await.unwrap().title,
+            "Handle empty payload"
+        );
+        assert_eq!(
+            store
+                .issues_for_repository("acme", "api")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         drop(store);
         let _ = std::fs::remove_file(path);
     }

@@ -11,6 +11,7 @@ use axum::{
     routing::{any, get, post},
     Json, Router,
 };
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use jewel_actions::{
     build_job_plan, parse_deployment_config, parse_workflow, DeployCommandConfig, HealthCheckConfig,
@@ -25,16 +26,16 @@ use jewel_git::{
     GitError,
 };
 use jewel_node::{
-    DeployIdRequest, DeployPlanRequest, DeployRenewRequest, DeployStep, DeploymentPlan,
-    DockerRpcParams, HealthCheck, RpcRequest,
+    ArtifactGetChunkRequest, ArtifactPutChunkRequest, DeployIdRequest, DeployPlanRequest,
+    DeployRenewRequest, DeployStep, DeploymentPlan, DockerRpcParams, HealthCheck, RpcRequest,
 };
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
-    CreateDeploymentInput, CreateExternalIdentityInput, CreateHarnessAdaptationReportInput,
-    CreateImportItemInput, CreateImportJobInput, CreateIssueCommentInput, CreateIssueInput,
-    CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
-    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store,
-    StoreError, UpdateIssueInput,
+    CreateArtifactInput, CreateDeploymentInput, CreateExternalIdentityInput,
+    CreateHarnessAdaptationReportInput, CreateImportItemInput, CreateImportJobInput,
+    CreateIssueCommentInput, CreateIssueInput, CreateJobInput, CreateModelProfileInput,
+    CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput, CreateServerInput,
+    CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -254,6 +255,14 @@ async fn serve() -> Result<()> {
         .route("/api/v1/jobs/{id}/state", post(update_job_state))
         .route("/api/v1/jobs/{id}/cancel", post(cancel_job))
         .route("/api/v1/jobs/{id}/retry", post(retry_job))
+        .route(
+            "/api/v1/jobs/{id}/artifacts",
+            get(list_job_artifacts).post(upload_job_artifact),
+        )
+        .route(
+            "/api/v1/jobs/{id}/artifacts/{digest}",
+            get(download_job_artifact),
+        )
         .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/{id}/probe", post(probe_server))
@@ -2213,6 +2222,8 @@ struct JobExecutionRequest {
     cwd: Option<String>,
     #[serde(default)]
     env: HashMap<String, String>,
+    #[serde(default)]
+    step_env: Vec<HashMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2314,6 +2325,16 @@ async fn create_run_jobs(
                         .into_response()
                 }
             };
+            let step_env = match serde_json::to_string(&job.command_env) {
+                Ok(step_env) => step_env,
+                Err(error) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": error.to_string()})),
+                    )
+                        .into_response()
+                }
+            };
             let id = uuid::Uuid::now_v7().to_string();
             match store
                 .create_job(
@@ -2326,6 +2347,7 @@ async fn create_run_jobs(
                         matrix: &matrix,
                         commands: &commands,
                         env: &env,
+                        step_env: &step_env,
                         trust_level: &request.trust_level,
                         runner_server_id: request.runner_server_id.as_deref(),
                         max_attempts: 3,
@@ -2365,6 +2387,44 @@ struct JobLogsQuery {
     after: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct UploadJobArtifactRequest {
+    digest: String,
+    name: String,
+    total_size: u64,
+    #[serde(default = "default_artifact_media_type")]
+    media_type: String,
+    #[serde(default = "default_artifact_retention_days")]
+    retention_days: i64,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    complete: bool,
+    data: String,
+    #[serde(default)]
+    encoding: Option<String>,
+}
+
+fn default_artifact_media_type() -> String {
+    "application/octet-stream".into()
+}
+
+const fn default_artifact_retention_days() -> i64 {
+    30
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadJobArtifactQuery {
+    #[serde(default)]
+    offset: u64,
+    #[serde(default = "default_artifact_chunk_size")]
+    length: u64,
+}
+
+fn default_artifact_chunk_size() -> u64 {
+    4 * 1024 * 1024
+}
+
 async fn get_job_logs(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2374,6 +2434,212 @@ async fn get_job_logs(
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
     }
+}
+
+async fn list_job_artifacts(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match store.artifacts_for_job(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn upload_job_artifact(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<UploadJobArtifactRequest>,
+) -> impl IntoResponse {
+    let job = match store.job(&id).await {
+        Ok(job) => job,
+        Err(error) => return store_error(error),
+    };
+    match base64::engine::general_purpose::STANDARD.decode(request.data.as_bytes()) {
+        Ok(_) => {}
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    }
+    let total_size = match i64::try_from(request.total_size) {
+        Ok(size) => size,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "artifact is too large"})),
+            )
+                .into_response()
+        }
+    };
+    let artifact = match store
+        .create_artifact(&CreateArtifactInput {
+            digest: &request.digest,
+            size: total_size,
+            media_type: &request.media_type,
+            retention_days: request.retention_days,
+        })
+        .await
+    {
+        Ok(artifact) => artifact,
+        Err(error) => return store_error(error),
+    };
+    let server_id = match job.runner_server_id.as_deref() {
+        Some(server_id) => server_id,
+        None => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "job has no runner server"})),
+            )
+                .into_response()
+        }
+    };
+    let result = relay_artifact_chunk(
+        &store,
+        server_id,
+        ArtifactPutChunkRequest {
+            digest: request.digest.clone(),
+            offset: request.offset,
+            total_size: artifact.size as u64,
+            data: request.data,
+            encoding: request.encoding,
+            complete: request.complete,
+        },
+    )
+    .await;
+    match result {
+        Ok(value) => {
+            if request.complete {
+                if let Err(error) = store
+                    .bind_job_artifact(&id, &request.digest, &request.name)
+                    .await
+                {
+                    return store_error(error);
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"artifact": artifact, "transfer": value})),
+            )
+                .into_response()
+        }
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({"error": error}))).into_response(),
+    }
+}
+
+async fn download_job_artifact(
+    State(store): State<Store>,
+    Path((id, digest)): Path<(String, String)>,
+    Query(query): Query<DownloadJobArtifactQuery>,
+) -> impl IntoResponse {
+    let artifacts = match store.artifacts_for_job(&id).await {
+        Ok(items) => items,
+        Err(error) => return store_error(error),
+    };
+    let Some(artifact) = artifacts
+        .into_iter()
+        .find(|item| item.digest == digest.to_ascii_lowercase())
+    else {
+        return store_error(StoreError::NotFound);
+    };
+    let job = match store.job(&id).await {
+        Ok(job) => job,
+        Err(error) => return store_error(error),
+    };
+    let Some(server_id) = job.runner_server_id.as_deref() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "job has no runner server"})),
+        )
+            .into_response();
+    };
+    match relay_artifact_get_chunk(
+        &store,
+        server_id,
+        ArtifactGetChunkRequest {
+            digest: artifact.digest,
+            offset: query.offset,
+            length: query.length,
+        },
+    )
+    .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({"error": error}))).into_response(),
+    }
+}
+
+async fn node_session_for_server(store: &Store, server_id: &str) -> Result<NodeSession, String> {
+    let server = store
+        .server(server_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if server.role != "worker" || server.host_key_confirmed == 0 {
+        return Err("artifact relay requires a confirmed worker server".into());
+    }
+    let key_path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
+        .map(PathBuf::from)
+        .ok_or_else(|| "JEWEL_SSH_PRIVATE_KEY is not configured".to_owned())?;
+    let port = u16::try_from(server.port).map_err(|_| "invalid SSH port".to_owned())?;
+    NodeSession::connect(SshConnectOptions::with_default_timeout(
+        SshServer {
+            id: server.id,
+            host: server.host,
+            port,
+            user: server.user,
+            host_key_fingerprint: server.host_key_fingerprint,
+        },
+        key_path,
+    ))
+    .await
+    .map_err(|error| error.to_string())
+}
+
+async fn relay_artifact_chunk(
+    store: &Store,
+    server_id: &str,
+    request: ArtifactPutChunkRequest,
+) -> Result<serde_json::Value, String> {
+    let mut session = node_session_for_server(store, server_id).await?;
+    let response = session
+        .request(RpcRequest {
+            id: 1,
+            method: "artifact.put_chunk".into(),
+            params: serde_json::to_value(request).map_err(|error| error.to_string())?,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let _ = session.close().await;
+    response.result.ok_or_else(|| {
+        response
+            .error
+            .map_or_else(|| "artifact relay failed".into(), |error| error.message)
+    })
+}
+
+async fn relay_artifact_get_chunk(
+    store: &Store,
+    server_id: &str,
+    request: ArtifactGetChunkRequest,
+) -> Result<serde_json::Value, String> {
+    let mut session = node_session_for_server(store, server_id).await?;
+    let response = session
+        .request(RpcRequest {
+            id: 1,
+            method: "artifact.get_chunk".into(),
+            params: serde_json::to_value(request).map_err(|error| error.to_string())?,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let _ = session.close().await;
+    response.result.ok_or_else(|| {
+        response
+            .error
+            .map_or_else(|| "artifact relay failed".into(), |error| error.message)
+    })
 }
 
 async fn job_logs_stream(
@@ -2639,6 +2905,8 @@ async fn job_scheduler(store: Store) {
                 }
                 let env =
                     serde_json::from_str::<HashMap<String, String>>(&job.env).unwrap_or_default();
+                let step_env = serde_json::from_str::<Vec<HashMap<String, String>>>(&job.step_env)
+                    .unwrap_or_default();
                 if store.claim_job(&job.id).await.is_err() {
                     continue;
                 }
@@ -2647,6 +2915,7 @@ async fn job_scheduler(store: Store) {
                     argv: Vec::new(),
                     cwd: None,
                     env,
+                    step_env,
                 };
                 let execution_store = store.clone();
                 tokio::spawn(async move {
@@ -2674,7 +2943,7 @@ async fn execute_job_claimed(
         .map_err(|error| error.to_string())?;
     if server.role != "worker" || server.host_key_confirmed == 0 {
         let message = "runner must be a confirmed worker server".to_owned();
-        let _ = store.update_job_state(&id, "failed", Some(&message)).await;
+        let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
         return Err(message);
     }
     let key_path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
@@ -2683,7 +2952,7 @@ async fn execute_job_claimed(
     let key_path = match key_path {
         Ok(path) => path,
         Err(message) => {
-            let _ = store.update_job_state(&id, "failed", Some(&message)).await;
+            let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
             return Err(message);
         }
     };
@@ -2691,7 +2960,7 @@ async fn execute_job_claimed(
         Ok(port) => port,
         Err(_) => {
             let message = "invalid SSH port".to_owned();
-            let _ = store.update_job_state(&id, "failed", Some(&message)).await;
+            let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
             return Err(message);
         }
     };
@@ -2710,7 +2979,7 @@ async fn execute_job_claimed(
     for (index, argv) in commands.into_iter().enumerate() {
         if argv.is_empty() {
             let message = format!("job command {index} is empty");
-            let _ = store.update_job_state(&id, "failed", Some(&message)).await;
+            let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
             return Err(message);
         }
         let mut session = match NodeSession::connect(SshConnectOptions::with_default_timeout(
@@ -2728,7 +2997,7 @@ async fn execute_job_claimed(
             Ok(session) => session,
             Err(error) => {
                 let message = error.to_string();
-                let _ = store.update_job_state(&id, "failed", Some(&message)).await;
+                let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
                 return Err(message);
             }
         };
@@ -2736,6 +3005,15 @@ async fn execute_job_claimed(
             let _ = session.close().await;
             return Ok(());
         }
+        let mut step_env = request.env.clone();
+        if let Some(environment) = request.step_env.get(index) {
+            step_env.extend(environment.clone());
+        }
+        let secrets: Vec<String> = step_env
+            .values()
+            .filter(|value| value.len() >= 4)
+            .cloned()
+            .collect();
         let result = session
             .request(RpcRequest {
                 id: index as u64 + 1,
@@ -2743,7 +3021,7 @@ async fn execute_job_claimed(
                 params: json!({
                     "argv": argv,
                     "cwd": request.cwd,
-                    "env": if request.allow_secrets { request.env.clone() } else { HashMap::new() },
+                    "env": if request.allow_secrets { step_env } else { HashMap::new() },
                     "timeout_ms": 600_000_u64,
                 }),
             })
@@ -2754,13 +3032,9 @@ async fn execute_job_claimed(
                 if let Some(value) = response.result.as_ref() {
                     for (stream, key) in [("stdout", "stdout"), ("stderr", "stderr")] {
                         if let Some(content) = value.get(key).and_then(serde_json::Value::as_str) {
-                            let secrets: Vec<&str> = request
-                                .env
-                                .values()
-                                .filter(|value| value.len() >= 4)
-                                .map(String::as_str)
-                                .collect();
-                            let content = redact_import_text(content, &secrets);
+                            let secret_refs: Vec<&str> =
+                                secrets.iter().map(String::as_str).collect();
+                            let content = redact_import_text(content, &secret_refs);
                             if !content.is_empty() {
                                 store
                                     .append_job_log(&id, stream, &content)

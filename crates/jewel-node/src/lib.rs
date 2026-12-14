@@ -118,6 +118,27 @@ pub struct ArtifactPutChunkResponse {
     pub complete: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactGetChunkRequest {
+    pub digest: String,
+    pub offset: u64,
+    #[serde(default = "default_artifact_chunk_size")]
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactGetChunkResponse {
+    pub digest: String,
+    pub offset: u64,
+    pub total_size: u64,
+    pub data: String,
+    pub complete: bool,
+}
+
+const fn default_artifact_chunk_size() -> u64 {
+    4 * 1024 * 1024
+}
+
 const fn default_link_probe_timeout_ms() -> u64 {
     5_000
 }
@@ -443,6 +464,18 @@ pub async fn dispatch_request(
                 Err(error) => return invalid_params_response(id, error.to_string()),
             };
             artifact_put_chunk(params)
+                .map_err(NodeRequestError::Deployment)
+                .and_then(|result| {
+                    serde_json::to_value(result)
+                        .map_err(|error| NodeRequestError::Deployment(error.to_string()))
+                })
+        }
+        "artifact.get_chunk" => {
+            let params: ArtifactGetChunkRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            artifact_get_chunk(params)
                 .map_err(NodeRequestError::Deployment)
                 .and_then(|result| {
                     serde_json::to_value(result)
@@ -854,6 +887,34 @@ fn artifact_put_chunk(
         digest: request.digest.to_ascii_lowercase(),
         received,
         complete: request.complete,
+    })
+}
+
+fn artifact_get_chunk(
+    request: ArtifactGetChunkRequest,
+) -> Result<ArtifactGetChunkResponse, String> {
+    let path = artifact_path(&request.digest)?;
+    if request.length == 0 || request.length > 4 * 1024 * 1024 {
+        return Err("artifact chunk length must be between 1 and 4194304".into());
+    }
+    let mut file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+    let total_size = file.metadata().map_err(|error| error.to_string())?.len();
+    if request.offset > total_size {
+        return Err("artifact chunk offset exceeds artifact size".into());
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(request.offset))
+        .map_err(|error| error.to_string())?;
+    let mut data = vec![0; request.length.min(total_size - request.offset) as usize];
+    file.read_exact(&mut data)
+        .map_err(|error| error.to_string())?;
+    let complete = request.offset + data.len() as u64 == total_size;
+    Ok(ArtifactGetChunkResponse {
+        digest: request.digest.to_ascii_lowercase(),
+        offset: request.offset,
+        total_size,
+        data: BASE64.encode(data),
+        complete,
     })
 }
 

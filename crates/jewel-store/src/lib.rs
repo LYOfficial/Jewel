@@ -238,6 +238,7 @@ pub struct JobRecord {
     pub matrix: String,
     pub commands: String,
     pub env: String,
+    pub step_env: String,
     pub state: String,
     pub trust_level: String,
     pub runner_server_id: Option<String>,
@@ -255,6 +256,15 @@ pub struct JobLogRecord {
     pub sequence: i64,
     pub stream: String,
     pub content: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct ArtifactRecord {
+    pub digest: String,
+    pub size: i64,
+    pub media_type: String,
+    pub retention_until: String,
     pub created_at: String,
 }
 
@@ -410,9 +420,18 @@ pub struct CreateJobInput<'a> {
     pub matrix: &'a str,
     pub commands: &'a str,
     pub env: &'a str,
+    pub step_env: &'a str,
     pub trust_level: &'a str,
     pub runner_server_id: Option<&'a str>,
     pub max_attempts: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateArtifactInput<'a> {
+    pub digest: &'a str,
+    pub size: i64,
+    pub media_type: &'a str,
+    pub retention_days: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -501,8 +520,10 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS harness_adaptation_reports (id TEXT PRIMARY KEY, model_id TEXT NOT NULL REFERENCES model_profiles(id), selected_harness TEXT NOT NULL, status TEXT NOT NULL, score INTEGER NOT NULL, checks TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', commands TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1, heartbeat_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', commands TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}', step_env TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1, heartbeat_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_logs (job_id TEXT NOT NULL REFERENCES jobs(id), sequence INTEGER NOT NULL, stream TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, sequence))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS artifacts (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL, retention_until TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS job_artifacts (job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL REFERENCES artifacts(digest), name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, digest, name))").execute(&pool).await?;
         let job_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
                 .fetch_all(&pool)
@@ -519,6 +540,11 @@ impl Store {
         }
         if !job_columns.iter().any(|column| column == "env") {
             sqlx::query("ALTER TABLE jobs ADD COLUMN env TEXT NOT NULL DEFAULT '{}'")
+                .execute(&pool)
+                .await?;
+        }
+        if !job_columns.iter().any(|column| column == "step_env") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN step_env TEXT NOT NULL DEFAULT '[]'")
                 .execute(&pool)
                 .await?;
         }
@@ -1675,11 +1701,13 @@ impl Store {
             .map_err(|_| StoreError::InvalidValue("job commands".into()))?;
         serde_json::from_str::<std::collections::HashMap<String, String>>(input.env)
             .map_err(|_| StoreError::InvalidValue("job environment".into()))?;
+        serde_json::from_str::<Vec<std::collections::HashMap<String, String>>>(input.step_env)
+            .map_err(|_| StoreError::InvalidValue("job step environment".into()))?;
         if let Some(server_id) = input.runner_server_id {
             self.server(server_id).await?;
         }
         sqlx::query(
-            "INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, env, trust_level, runner_server_id, max_attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, trust_level, runner_server_id, max_attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(input.run_id)
@@ -1689,6 +1717,7 @@ impl Store {
         .bind(input.matrix)
         .bind(input.commands)
         .bind(input.env)
+        .bind(input.step_env)
         .bind(input.trust_level)
         .bind(input.runner_server_id)
         .bind(input.max_attempts)
@@ -1699,7 +1728,7 @@ impl Store {
 
     pub async fn job(&self, id: &str) -> Result<JobRecord, StoreError> {
         sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1709,7 +1738,7 @@ impl Store {
 
     pub async fn jobs_for_run(&self, run_id: &str) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE run_id = ? ORDER BY created_at, job_key",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE run_id = ? ORDER BY created_at, job_key",
         )
         .bind(run_id)
         .fetch_all(&self.pool)
@@ -1718,7 +1747,7 @@ impl Store {
 
     pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE state = 'queued' ORDER BY created_at, job_key LIMIT ?",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE state = 'queued' ORDER BY created_at, job_key LIMIT ?",
         )
         .bind(limit.clamp(1, 100))
         .fetch_all(&self.pool)
@@ -1731,7 +1760,7 @@ impl Store {
     pub async fn claim_job(&self, id: &str) -> Result<JobRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
         let current: JobRecord = sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&mut *transaction)
@@ -1934,6 +1963,67 @@ impl Store {
         .bind(after)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    pub async fn create_artifact(
+        &self,
+        input: &CreateArtifactInput<'_>,
+    ) -> Result<ArtifactRecord, StoreError> {
+        if input.digest.len() != 64
+            || !input.digest.chars().all(|value| value.is_ascii_hexdigit())
+            || input.size < 0
+            || input.size > 4_294_967_296
+            || input.media_type.trim().is_empty()
+            || input.media_type.len() > 255
+            || input.retention_days <= 0
+            || input.retention_days > 3_650
+        {
+            return Err(StoreError::InvalidValue("artifact metadata".into()));
+        }
+        sqlx::query("INSERT INTO artifacts (digest, size, media_type, retention_until) VALUES (?, ?, ?, datetime('now', ?)) ON CONFLICT(digest) DO UPDATE SET size = excluded.size, media_type = excluded.media_type, retention_until = excluded.retention_until")
+            .bind(input.digest.to_ascii_lowercase())
+            .bind(input.size)
+            .bind(input.media_type)
+            .bind(format!("+{} days", input.retention_days))
+            .execute(&self.pool)
+            .await?;
+        self.artifact(input.digest).await
+    }
+
+    pub async fn artifact(&self, digest: &str) -> Result<ArtifactRecord, StoreError> {
+        sqlx::query_as("SELECT digest, size, media_type, retention_until, created_at FROM artifacts WHERE digest = ?")
+            .bind(digest.to_ascii_lowercase())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn bind_job_artifact(
+        &self,
+        job_id: &str,
+        digest: &str,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        self.job(job_id).await?;
+        self.artifact(digest).await?;
+        if name.trim().is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) {
+            return Err(StoreError::InvalidValue("artifact name".into()));
+        }
+        sqlx::query("INSERT INTO job_artifacts (job_id, digest, name) VALUES (?, ?, ?) ON CONFLICT(job_id, digest, name) DO NOTHING")
+            .bind(job_id)
+            .bind(digest.to_ascii_lowercase())
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn artifacts_for_job(&self, job_id: &str) -> Result<Vec<ArtifactRecord>, StoreError> {
+        self.job(job_id).await?;
+        Ok(sqlx::query_as("SELECT a.digest, a.size, a.media_type, a.retention_until, a.created_at FROM artifacts a JOIN job_artifacts ja ON ja.digest = a.digest WHERE ja.job_id = ? ORDER BY ja.created_at")
+            .bind(job_id)
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     pub async fn update_job_state(
@@ -2718,6 +2808,7 @@ mod tests {
                     matrix: r#"{"os":"linux"}"#,
                     commands: r#"[["echo","build"]]"#,
                     env: r#"{}"#,
+                    step_env: r#"[]"#,
                     trust_level: "presubmit",
                     runner_server_id: None,
                     max_attempts: 3,
@@ -2736,6 +2827,7 @@ mod tests {
                     matrix: r#"{"os":"linux"}"#,
                     commands: r#"[["echo","test"]]"#,
                     env: r#"{}"#,
+                    step_env: r#"[]"#,
                     trust_level: "presubmit",
                     runner_server_id: None,
                     max_attempts: 3,
@@ -2832,6 +2924,7 @@ mod tests {
             matrix: "{}",
             commands: "[[\"echo\",\"ok\"]]",
             env: "{\"TOKEN\":\"secret\"}",
+            step_env: "[]",
             trust_level: "presubmit",
             runner_server_id: Some("worker-1"),
             max_attempts: 2,

@@ -10,10 +10,11 @@
 - 调度执行复用已确认 worker 的 SSH 节点执行与日志脱敏链路；显式执行接口改为 CAS 领取，避免重复执行。
 - 空 bare repository 的代码树 API 返回真实的空状态而不是错误；Git Smart HTTP 仍使用 `/git/{owner}/{repo}.git` canonical URL。
 - Job 现在持久化 workflow/job/step 环境变量，按 step 顺序在同一执行任务中运行全部 `run` 命令；失败尝试在预算内重新排队，取消状态不会被晚到的执行结果覆盖；同一 worker 同时只领取一个 Job。
+- Job 产物现在有 SQLite 元数据和 Job 绑定，提供分块上传、下载、保留期校验，并通过 worker 节点的 `artifact.put_chunk` / `artifact.get_chunk` RPC 传输；节点支持断点读取。
 
 ### 未实现
 
-- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量与资源容量调度、节点侧进程取消和 Job 产物上传下载 API。
+- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量与资源容量调度、节点侧进程取消和自动过期产物回收。
 
 ### 已知问题
 
@@ -22,7 +23,7 @@
 
 ### 测试结果
 
-- `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check` 和 `web` 下 `npm run typecheck`、`npm run build` 均通过。
+- 本次变更已通过 `cargo check --workspace --offline`、`cargo test --workspace --offline`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo fmt --all -- --check` 和 `web` 下 `npm run typecheck`；带 `--locked` 的完整门禁将在提交锁文件后复跑。
 - 隔离公网验证实例 `127.0.0.1:33102` 已运行提交 `4d49a0d` 镜像；`/healthz`、`/readyz`、仓库列表、空仓库 tree 和 Git Smart HTTP 均返回成功，正式 `33100` 切换仍待完成。
 
 ### 演示命令
@@ -48,7 +49,7 @@ git clone http://127.0.0.1:3000/git/<owner>/<repository>.git
 
 ### 未实现
 
-- Job 已由服务内后台调度循环接管，并支持重试、取消和孤儿心跳恢复；产物上传下载仍未接入。
+- Job 已由服务内后台调度循环接管，并支持重试、取消和孤儿心跳恢复；产物 API 已接入，自动过期回收仍待完成。
 
 ### 已知问题
 

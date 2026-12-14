@@ -10,11 +10,13 @@
 - 增加 reqwest rustls HTTP 客户端依赖，锁文件已更新。
 - Python `jewel-agent` 增加无第三方依赖的 `HttpModel`、受工作区路径约束的 `read/write/edit/glob/search/git` 工具和取消/墙钟预算检查；MockModel 仍用于离线确定性测试。
 - `jewel-agent run --task-file` 现在输出 NDJSON 事件并可写入脱敏的 `transcript.ndjson`、`tools.ndjson`、`plan.md`、`usage.json`、`manifest.json` checkpoint bundle。
+- Agent loop 会把允许工具的 JSON schema 传给兼容模型，并在工具调用后保留 assistant tool-call 与 tool result 的上下文关联。
 
 ### 未实现
 
 - 尚未将网关令牌持久化绑定到 Run，也未完成流式 SSE 透传、用量账单、速率限制和模型能力探测接口。
 - Agent 尚未由 `jewel-node` 启动并接收 NDJSON 事件，群组 worktree、真实 checkpoint ref、审校隔离和外部 ACP 适配仍未实现。
+- CLI 当前采用同步 HTTP；服务端取消信号尚未通过节点会话注入 Python 进程。
 
 ### 已知问题
 

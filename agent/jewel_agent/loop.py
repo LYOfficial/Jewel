@@ -61,6 +61,7 @@ def run_loop(
     max_steps: int = 16,
     cancelled: Callable[[], bool] | None = None,
     max_seconds: float | None = None,
+    tool_schemas: list[dict[str, Any]] | None = None,
 ) -> list[AgentEvent]:
     events = [AgentEvent(EventKind.RUN_STARTED, run_id, {"prompt": prompt})]; messages = [{"role": "user", "content": prompt}]
     started = time.monotonic()
@@ -70,7 +71,7 @@ def run_loop(
             return events
         if max_seconds is not None and time.monotonic() - started >= max_seconds:
             raise RuntimeError("agent wall-clock budget exhausted")
-        response = model.next(messages)
+        response = model.next(messages, tool_schemas)
         if "tool" in response:
             name = str(response["tool"]); policy.check(name, count)
             if name not in tools: raise LookupError(name)
@@ -78,7 +79,10 @@ def run_loop(
             if not isinstance(args, dict): raise TypeError("tool args must be an object")
             call_id = response.get("call_id")
             events.append(AgentEvent(EventKind.TOOL_REQUESTED, run_id, {"name": name, "args": args, "call_id": call_id})); result = tools[name](**args)
-            events.append(AgentEvent(EventKind.TOOL_RESULT, run_id, {"name": name, "result": result, "call_id": call_id})); messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, default=str)}); continue
+            events.append(AgentEvent(EventKind.TOOL_RESULT, run_id, {"name": name, "result": result, "call_id": call_id}));
+            if call_id:
+                messages.append({"role": "assistant", "tool_calls": [{"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]})
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, default=str)}); continue
         events.append(AgentEvent(EventKind.MESSAGE, run_id, {"text": str(response.get("text", ""))}))
         if response.get("done", True): events.append(AgentEvent(EventKind.RUN_FINISHED, run_id, {"steps": count + 1})); return events
     raise RuntimeError("agent loop step budget exhausted")

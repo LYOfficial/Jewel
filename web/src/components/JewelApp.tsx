@@ -14,6 +14,7 @@ type RunEvent = { sequence: number; state: string; message: string; created_at: 
 type RunTakeover = { id: string; run_id: string; holder: string; status: string; expires_at: string; acquired_at: string; returned_at?: string | null; note?: string | null; commit_id?: string | null; diff_summary?: string | null };
 type Job = { id: string; run_id: string; workflow_name: string; job_key: string; needs: string; matrix: string; state: string; trust_level: string; runner_server_id?: string | null; error?: string | null; created_at: string; started_at?: string | null; finished_at?: string | null };
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
+type JobArtifact = { digest: string; size: number; media_type: string; retention_until: string; created_at: string };
 type Server = { id: string; name: string; host: string; port: number; user: string; role: string; region: string; status: string; host_key_confirmed: number; host_key_fingerprint: string };
 type Model = { id: string; name: string; base_url: string; model: string; protocol: string; scope: string; harness: string; adaptation_status: string; api_key_last4: string };
 type AdaptationReport = { id: string; model_id: string; selected_harness: string; status: string; score: number; checks: string; created_at: string };
@@ -141,16 +142,23 @@ function RunsPage({ data, onNewTask, filter, setFilter }: { data: DataState; onN
 function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T,>(endpoint: string, options?: RequestInit) => Promise<T> }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [logs, setLogs] = useState<JobLog[]>([]);
+  const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
   useEffect(() => {
-    if (!selected) { setLogs([]); return; }
+    if (!selected) { setLogs([]); setArtifacts([]); return; }
     let cancelled = false;
     const load = async () => {
-      try { const result = await api<{ items: JobLog[] }>(`/api/v1/jobs/${encodeURIComponent(selected)}/logs`); if (!cancelled) setLogs(result.items); } catch { if (!cancelled) setLogs([]); }
+      try {
+        const [logResult, artifactResult] = await Promise.all([
+          api<{ items: JobLog[] }>(`/api/v1/jobs/${encodeURIComponent(selected)}/logs`),
+          api<{ items: JobArtifact[] }>(`/api/v1/jobs/${encodeURIComponent(selected)}/artifacts`),
+        ]);
+        if (!cancelled) { setLogs(logResult.items); setArtifacts(artifactResult.items); }
+      } catch { if (!cancelled) { setLogs([]); setArtifacts([]); } }
     };
     void load();
     return () => { cancelled = true; };
   }, [selected]);
-  return <div className="j-card mb-4"><CardHead icon="play" title="Workflow Jobs" link={jobs.length ? String(jobs.length) : undefined} /><div className="divide-y" style={{ borderColor: "var(--line2)" }}>{jobs.length ? jobs.map((job) => <div className="px-[18px] py-3" style={{ borderColor: "var(--line2)" }} key={job.id}><button className="flex w-full items-center gap-3 text-left" onClick={() => setSelected(selected === job.id ? null : job.id)}><IconBox kind={statusKind(job.state)}><Icon name={job.state === "succeeded" ? "check" : job.state === "failed" ? "alert" : "play"} size={16} /></IconBox><span className="min-w-0 flex-1"><b className="block truncate text-[13px]">{job.job_key}</b><small className="block truncate text-xs text-[var(--muted)]">{jobMeta(job)}</small></span><Chip value={job.state} pulse={["queued", "running"].includes(job.state)} /></button>{selected === job.id && <pre className="j-scrollbar mt-3 max-h-48 overflow-auto rounded-lg bg-[var(--term)] p-3 font-mono text-xs leading-6 text-[var(--term-text)]">{logs.length ? logs.map((log) => <div key={`${log.sequence}-${log.created_at}`}><span className="text-[#7d89a7]">{log.stream} </span>{log.content}</div>) : <span className="text-[#7d89a7]">暂无日志分段</span>}</pre>}</div>) : <Empty title="尚未生成 Workflow Job" detail="Run 绑定工作流后，矩阵实例和依赖状态会显示在这里。" />}</div></div>;
+  return <div className="j-card mb-4"><CardHead icon="play" title="Workflow Jobs" link={jobs.length ? String(jobs.length) : undefined} /><div className="divide-y" style={{ borderColor: "var(--line2)" }}>{jobs.length ? jobs.map((job) => <div className="px-[18px] py-3" style={{ borderColor: "var(--line2)" }} key={job.id}><button className="flex w-full items-center gap-3 text-left" onClick={() => setSelected(selected === job.id ? null : job.id)}><IconBox kind={statusKind(job.state)}><Icon name={job.state === "succeeded" ? "check" : job.state === "failed" ? "alert" : "play"} size={16} /></IconBox><span className="min-w-0 flex-1"><b className="block truncate text-[13px]">{job.job_key}</b><small className="block truncate text-xs text-[var(--muted)]">{jobMeta(job)}</small></span><Chip value={job.state} pulse={["queued", "running"].includes(job.state)} /></button>{selected === job.id && <><pre className="j-scrollbar mt-3 max-h-48 overflow-auto rounded-lg bg-[var(--term)] p-3 font-mono text-xs leading-6 text-[var(--term-text)]">{logs.length ? logs.map((log) => <div key={`${log.sequence}-${log.created_at}`}><span className="text-[#7d89a7]">{log.stream} </span>{log.content}</div>) : <span className="text-[#7d89a7]">暂无日志分段</span>}</pre><div className="mt-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: "var(--line2)" }}><b className="text-[var(--muted)]">产物</b>{artifacts.length ? <div className="mt-1 space-y-1">{artifacts.map((artifact) => <div className="flex flex-wrap gap-2" key={artifact.digest}><span className="font-mono">{artifact.digest.slice(0, 12)}…</span><span>{artifact.media_type}</span><span className="text-[var(--muted)]">{Math.ceil(artifact.size / 1024)} KiB · 保留至 {time(artifact.retention_until)}</span></div>)}</div> : <div className="mt-1 text-[var(--muted)]">暂无已绑定产物</div>}</div></>}</div>) : <Empty title="尚未生成 Workflow Job" detail="Run 绑定工作流后，矩阵实例和依赖状态会显示在这里。" />}</div></div>;
 }
 
 function RunDetailPage({ detail, data, api, onTransition, onTakeover, onReturnTakeover, onToken }: { detail: DetailState; data: DataState; api: <T,>(endpoint: string, options?: RequestInit) => Promise<T>; onTransition: (id: string, state: string) => void; onTakeover: (id: string) => void; onReturnTakeover: (id: string) => void; onToken: () => void }) {

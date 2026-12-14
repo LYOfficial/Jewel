@@ -1828,7 +1828,21 @@ mod tests {
         })
         .await;
         let result: ArtifactHaveResponse = serde_json::from_value(have.result.unwrap()).unwrap();
-        assert_eq!(result.digests, vec![digest]);
+        assert_eq!(result.digests, vec![digest.clone()]);
+        let chunk = dispatch_request(RpcRequest {
+            id: 14,
+            method: "artifact.get_chunk".into(),
+            params: serde_json::json!({
+                "digest": digest,
+                "offset": 0,
+                "length": content.len()
+            }),
+        })
+        .await;
+        let chunk: ArtifactGetChunkResponse =
+            serde_json::from_value(chunk.result.unwrap()).unwrap();
+        assert_eq!(BASE64.decode(chunk.data).unwrap(), content);
+        assert!(chunk.complete);
         let _ = std::fs::remove_dir_all(state_dir);
         std::env::remove_var("JEWEL_NODE_STATE_DIR");
     }

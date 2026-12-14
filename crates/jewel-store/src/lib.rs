@@ -2974,6 +2974,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn artifacts_are_retained_and_bound_to_jobs() {
+        let path = std::env::temp_dir().join(format!("jewel-artifact-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let task = store
+            .create_task(
+                "task-1",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "artifact",
+                    description: "artifact",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let run = store.create_run("run-1", &task.id).await.unwrap();
+        let job = store
+            .create_job(
+                "job-1",
+                &CreateJobInput {
+                    run_id: &run.id,
+                    workflow_name: "CI",
+                    job_key: "build",
+                    needs: "[]",
+                    matrix: "{}",
+                    commands: "[[\"echo\",\"ok\"]]",
+                    env: "{}",
+                    step_env: "[]",
+                    trust_level: "presubmit",
+                    runner_server_id: None,
+                    max_attempts: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        store
+            .create_artifact(&CreateArtifactInput {
+                digest,
+                size: 12,
+                media_type: "application/zip",
+                retention_days: 30,
+            })
+            .await
+            .unwrap();
+        store
+            .bind_job_artifact(&job.id, digest, "bundle.zip")
+            .await
+            .unwrap();
+        assert_eq!(store.artifacts_for_job(&job.id).await.unwrap().len(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn harness_adaptation_reports_update_model_selection() {
         let path = std::env::temp_dir().join(format!("jewel-harness-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await.unwrap();

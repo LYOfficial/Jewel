@@ -1,5 +1,33 @@
 # Jewel 状态
 
+## 2026-12-14 Pull Request 真实 Git diff
+
+### 已实现
+
+- `jewel-git` 增加受限的 source/target 分支 unified diff 读取，禁止 shell 拼接并限制返回体为 2 MiB。
+- Rust API 提供 `GET /api/v1/pull-requests/{id}/diff`，按 PR 绑定仓库和分支读取真实 bare Git 对象库；仓库不存在、分支不存在或 diff 超限时返回明确错误。
+- Pull Request 页面改为展示真实 Git diff，不再渲染原型模拟变更；审校决策使用持久化 `approve`/`request_changes` 值。
+
+### 未实现
+
+- diff 行级评论、在线编辑、Patch 应用和 blame 仍未接入。
+
+### 已知问题
+
+- diff 接口仅支持已存在的本地 bare 分支；尚未接入远程 CI 检查状态和多审校结果聚合。
+
+### 测试结果
+
+- `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过；Git 集成测试实际验证分支 diff 和大小门禁。
+- `npm run typecheck`、`npm run build`、`python -m pytest agent`、`docker compose config`、`git diff --check` 通过。
+- Docker daemon 当前不可连接，无法在本机运行 Compose 镜像和完整 E2E；GitHub Actions CI #62 已针对上一提交启动。
+
+### 演示命令
+
+```sh
+curl 'http://127.0.0.1:3000/api/v1/pull-requests/<id>/diff'
+```
+
 ## 2026-12-14 Git 浏览 API 与真实仓库页面
 
 ### 已实现

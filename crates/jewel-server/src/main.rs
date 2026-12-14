@@ -18,8 +18,8 @@ use jewel_core::{
     ExternalProvider, RunState,
 };
 use jewel_git::{
-    bare_repo_path, branches, commit_history, init_bare_with_branch, list_tree, merge_bare_ref,
-    read_blob,
+    bare_repo_path, branches, commit_history, diff_branches, init_bare_with_branch, list_tree,
+    merge_bare_ref, read_blob,
 };
 use jewel_node::{DockerRpcParams, RpcRequest};
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
@@ -193,6 +193,7 @@ async fn serve() -> Result<()> {
             get(list_pull_requests).post(create_pull_request),
         )
         .route("/api/v1/pull-requests/{id}", get(get_pull_request))
+        .route("/api/v1/pull-requests/{id}/diff", get(pull_request_diff))
         .route(
             "/api/v1/pull-requests/{id}/reviews",
             get(list_reviews).post(create_review),
@@ -1745,6 +1746,47 @@ async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> imp
     match store.reviews(&id).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
+    }
+}
+
+async fn pull_request_diff(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let pull_request = match store.pull_request(&id).await {
+        Ok(item) => item,
+        Err(error) => return store_error(error),
+    };
+    let database_path = data_path();
+    let data_dir = database_path
+        .parent()
+        .unwrap_or_else(|| FsPath::new("data"));
+    let repository_path = match bare_repo_path(
+        data_dir,
+        &pull_request.repository_owner,
+        &pull_request.repository_name,
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    match diff_branches(
+        &repository_path,
+        &pull_request.source_branch,
+        &pull_request.target_branch,
+        2 * 1024 * 1024,
+    ) {
+        Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
     }
 }
 

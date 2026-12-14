@@ -51,6 +51,13 @@ pub struct BranchSummary {
     pub object_id: String,
     pub subject: String,
 }
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DiffSummary {
+    pub source_branch: String,
+    pub target_branch: String,
+    pub patch: String,
+}
 pub fn bare_repo_path(data_dir: &Path, owner: &str, name: &str) -> Result<PathBuf, GitError> {
     if owner.is_empty()
         || name.is_empty()
@@ -224,6 +231,44 @@ pub fn merge_bare_ref(
     let new_oid = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
     update_ref_cas(repo, &target_ref, &new_oid, Some(&target))?;
     Ok(new_oid)
+}
+
+/// Produce a bounded unified diff between two branch heads in a bare repository.
+pub fn diff_branches(
+    repo: &Path,
+    source_branch: &str,
+    target_branch: &str,
+    max_bytes: usize,
+) -> Result<DiffSummary, GitError> {
+    validate_branch(source_branch)?;
+    validate_branch(target_branch)?;
+    let source_ref = format!("refs/heads/{source_branch}");
+    let target_ref = format!("refs/heads/{target_branch}");
+    let output = git_output(
+        repo,
+        "diff",
+        &[
+            "--no-ext-diff",
+            "--no-renames",
+            "--unified=3",
+            "--binary",
+            target_ref.as_str(),
+            source_ref.as_str(),
+            "--",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(GitError::NotFound);
+    }
+    if output.stdout.len() > max_bytes {
+        return Err(GitError::Operation("diff is too large to display".into()));
+    }
+    let patch = String::from_utf8(output.stdout).map_err(|_| GitError::NotText)?;
+    Ok(DiffSummary {
+        source_branch: source_branch.to_owned(),
+        target_branch: target_branch.to_owned(),
+        patch,
+    })
 }
 
 fn rev_parse(repo: &Path, reference: &str) -> Result<String, GitError> {
@@ -546,5 +591,80 @@ mod tests {
         assert!(list_tree(Path::new("/tmp/repo.git"), "main", "../secret").is_err());
         assert!(read_blob(Path::new("/tmp/repo.git"), "-c", "README.md", 1024).is_err());
         assert!(commit_history(Path::new("/tmp/repo.git"), "main", "src//lib.rs", 10).is_err());
+    }
+
+    #[test]
+    fn branch_diff_is_bounded_and_contains_real_changes() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("jewel-git-diff-{unique}"));
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let repo = root.join("repo.git");
+        assert!(Command::new("git")
+            .args(["init", "--bare", repo.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("git")
+            .args(["clone", repo.to_str().unwrap(), worktree.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        for args in [
+            vec!["config", "user.name", "Jewel Test"],
+            vec!["config", "user.email", "test@jewel.invalid"],
+        ] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&worktree)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        std::fs::write(worktree.join("README.md"), "before\n").unwrap();
+        for args in [
+            vec!["add", "."],
+            vec!["commit", "-m", "base"],
+            vec!["push", "origin", "HEAD:main"],
+        ] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&worktree)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        assert!(Command::new("git")
+            .args(["checkout", "-b", "agent/run-1"])
+            .current_dir(&worktree)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        std::fs::write(worktree.join("README.md"), "after\n").unwrap();
+        for args in [
+            vec!["add", "."],
+            vec!["commit", "-m", "change"],
+            vec!["push", "origin", "HEAD:agent/run-1"],
+        ] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&worktree)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        let diff = diff_branches(&repo, "agent/run-1", "main", 1024).unwrap();
+        assert!(diff.patch.contains("-before") && diff.patch.contains("+after"));
+        assert!(diff_branches(&repo, "agent/run-1", "main", 1).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

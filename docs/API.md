@@ -29,6 +29,7 @@ loopback/private network.
 | GET | `/api/v1/pull-requests` | List persisted Pull Requests |
 | POST | `/api/v1/pull-requests` | Create a Pull Request |
 | GET | `/api/v1/pull-requests/{id}` | Read a Pull Request |
+| GET | `/api/v1/pull-requests/{id}/diff` | Read the bounded Git diff between source and target branches |
 | GET | `/api/v1/pull-requests/{id}/reviews` | List Pull Request reviews |
 | POST | `/api/v1/pull-requests/{id}/reviews` | Submit a review |
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |

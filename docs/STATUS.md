@@ -755,6 +755,36 @@ COMPOSE_PROJECT_NAME=jewel-e2e-verify \
 sh scripts/e2e-demo.sh
 ```
 
+## M8 离线 Harness 预适配闭环
+
+### 已实现
+
+- 模型配置支持离线预适配入口，服务端对 Base URL、模型标识和协议执行确定性检查。
+- 预适配结果持久化到 SQLite，记录检查项、得分、选中 Harness、适配状态和时间。
+- 模型页面可以运行预适配并展开查看最近报告，后续 Run 读取更新后的 Harness 配置。
+- E2E 演示新增第 12 步，验证报告保存和 `jewel-native@1` 选择。
+
+### 未实现
+
+- 尚未向真实模型端点发送评测请求，外部 CLI/ACP Harness 适配器仍未接入。
+
+### 已知问题
+
+- 离线预适配只验证配置边界，不能证明供应商端点实际支持工具调用或指定编辑格式。
+
+### 测试结果
+
+- 新增 SQLite 持久化测试通过，HTTP 实测成功创建模型、运行预适配并读取报告。
+- `cargo fmt --check`、`cargo build --locked`、`cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings` 通过。
+- `npm run typecheck`、`npm run build` 通过。
+
+### 演示命令
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/v1/models/<model-id>/adapt
+curl http://127.0.0.1:3000/api/v1/models/<model-id>/adaptation-reports
+```
+
 ## M2 jewel-node stdio RPC 垂直切片
 
 ### 已实现

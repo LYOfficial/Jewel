@@ -84,6 +84,7 @@ echo "[4/11] bind a model profile without persisting its secret"
 model=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"name":"mock-model","base_url":"http://mock-llm:8080","model":"mock-agent","api_key":"demo-secret","harness":"jewel-native@1","adaptation_status":"unadapted"}' \
   "$BASE_URL/api/v1/models")
+model_id=$(printf '%s' "$model" | json_field '["id"]')
 printf '%s' "$model" | grep -q '"api_key_last4":"cret"'
 if printf '%s' "$model" | grep -q 'demo-secret'; then
   echo 'model secret leaked' >&2
@@ -175,4 +176,10 @@ api_curl --fail --silent -H 'accept: text/event-stream' "$BASE_URL/api/v1/runs/$
 api_curl --fail --silent "$BASE_URL/metrics" | grep -q '^jewel_up 1$'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
 api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"
+echo "[12/16] run offline Harness pre-adaptation and persist the report"
+adaptation=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
+  -d '{}' "$BASE_URL/api/v1/models/$model_id/adapt")
+printf '%s' "$adaptation" | grep -q '"selected_harness":"jewel-native@1"'
+printf '%s' "$adaptation" | grep -q '"status":"adapted"'
+api_curl --fail --silent "$BASE_URL/api/v1/models/$model_id/adaptation-reports" | grep -q 'jewel-native@1'
 echo "E2E demo passed"

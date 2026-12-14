@@ -20,10 +20,10 @@ use jewel_git::{bare_repo_path, init_bare_with_branch, merge_bare_ref};
 use jewel_node::RpcRequest;
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
-    CreateDeploymentInput, CreateExternalIdentityInput, CreateImportItemInput,
-    CreateImportJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
-    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store,
-    StoreError,
+    CreateDeploymentInput, CreateExternalIdentityInput, CreateHarnessAdaptationReportInput,
+    CreateImportItemInput, CreateImportJobInput, CreateModelProfileInput, CreateOrganizationInput,
+    CreatePullRequestInput, CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput,
+    MasterKey, Store, StoreError,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,11 @@ async fn serve() -> Result<()> {
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/{id}/probe", post(probe_server))
         .route("/api/v1/models", get(list_models).post(create_model))
+        .route("/api/v1/models/{id}/adapt", post(adapt_model))
+        .route(
+            "/api/v1/models/{id}/adaptation-reports",
+            get(list_adaptation_reports),
+        )
         .route(
             "/api/v1/deployments",
             get(list_deployments).post(create_deployment),
@@ -1099,6 +1104,95 @@ async fn create_model(
         .await
     {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn adapt_model(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    let model = match store.model_profile(&id).await {
+        Ok(model) => model,
+        Err(error) => return store_error(error),
+    };
+    let base_url_ok =
+        model.base_url.starts_with("http://") || model.base_url.starts_with("https://");
+    let model_name_ok = !model.model.trim().is_empty();
+    let protocol_ok = matches!(model.protocol.as_str(), "openai_compatible" | "anthropic");
+    let checks = json!([
+        {
+            "id": "base_url",
+            "passed": base_url_ok,
+            "message": if base_url_ok { "Base URL 使用受支持的 HTTP 协议" } else { "Base URL 必须使用 http 或 https" }
+        },
+        {
+            "id": "model_name",
+            "passed": model_name_ok,
+            "message": if model_name_ok { "模型标识已填写" } else { "模型标识为空" }
+        },
+        {
+            "id": "protocol",
+            "passed": protocol_ok,
+            "message": if protocol_ok { "协议属于已知适配器" } else { "协议暂不支持离线预适配" }
+        }
+    ]);
+    let score = [base_url_ok, model_name_ok, protocol_ok]
+        .into_iter()
+        .filter(|passed| *passed)
+        .count() as i64;
+    let selected_harness = if score == 3 {
+        "jewel-native@1"
+    } else if score == 2 {
+        "edit-apply-patch@1"
+    } else {
+        "minimal@1"
+    };
+    let status = if score == 3 {
+        "adapted"
+    } else {
+        "needs_retest"
+    };
+    let checks_text = match serde_json::to_string(&checks) {
+        Ok(value) => value,
+        Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
+    };
+    if let Err(error) = store
+        .update_model_adaptation(&id, selected_harness, status)
+        .await
+    {
+        return store_error(error);
+    }
+    let report_id = uuid::Uuid::now_v7().to_string();
+    let updated_model = match store.model_profile(&id).await {
+        Ok(model) => model,
+        Err(error) => return store_error(error),
+    };
+    match store
+        .create_harness_adaptation_report(
+            &report_id,
+            &CreateHarnessAdaptationReportInput {
+                model_id: &id,
+                selected_harness,
+                status,
+                score,
+                checks: &checks_text,
+            },
+        )
+        .await
+    {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(json!({"model": updated_model, "report": report})),
+        )
+            .into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn list_adaptation_reports(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match store.harness_adaptation_reports(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
     }
 }

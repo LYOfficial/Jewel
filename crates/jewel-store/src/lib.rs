@@ -145,6 +145,17 @@ pub struct ModelProfileRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct HarnessAdaptationReportRecord {
+    pub id: String,
+    pub model_id: String,
+    pub selected_harness: String,
+    pub status: String,
+    pub score: i64,
+    pub checks: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct RunChildRecord {
     pub id: String,
     pub run_id: String,
@@ -268,6 +279,15 @@ pub struct CreateModelProfileInput<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct CreateHarnessAdaptationReportInput<'a> {
+    pub model_id: &'a str,
+    pub selected_harness: &'a str,
+    pub status: &'a str,
+    pub score: i64,
+    pub checks: &'a str,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateDeploymentInput<'a> {
     pub run_id: &'a str,
     pub server_id: &'a str,
@@ -344,6 +364,7 @@ impl Store {
             .await?;
         }
         sqlx::query("CREATE TABLE IF NOT EXISTS model_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL, model TEXT NOT NULL, protocol TEXT NOT NULL, scope TEXT NOT NULL, harness TEXT NOT NULL, adaptation_status TEXT NOT NULL, api_key_last4 TEXT NOT NULL DEFAULT '')").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS harness_adaptation_reports (id TEXT PRIMARY KEY, model_id TEXT NOT NULL REFERENCES model_profiles(id), selected_harness TEXT NOT NULL, status TEXT NOT NULL, score INTEGER NOT NULL, checks TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         Ok(Self { pool })
@@ -1002,6 +1023,73 @@ impl Store {
             .await?)
     }
 
+    pub async fn update_model_adaptation(
+        &self,
+        id: &str,
+        harness: &str,
+        status: &str,
+    ) -> Result<ModelProfileRecord, StoreError> {
+        validate_harness_name(harness)?;
+        validate_name(status, "adaptation status")?;
+        let result = sqlx::query(
+            "UPDATE model_profiles SET harness = ?, adaptation_status = ? WHERE id = ?",
+        )
+        .bind(harness)
+        .bind(status)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.model_profile(id).await
+    }
+
+    pub async fn create_harness_adaptation_report(
+        &self,
+        id: &str,
+        input: &CreateHarnessAdaptationReportInput<'_>,
+    ) -> Result<HarnessAdaptationReportRecord, StoreError> {
+        self.model_profile(input.model_id).await?;
+        validate_harness_name(input.selected_harness)?;
+        validate_name(input.status, "adaptation status")?;
+        if input.score < 0 || input.checks.trim().is_empty() {
+            return Err(StoreError::InvalidValue("harness adaptation report".into()));
+        }
+        sqlx::query("INSERT INTO harness_adaptation_reports (id, model_id, selected_harness, status, score, checks) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(id)
+            .bind(input.model_id)
+            .bind(input.selected_harness)
+            .bind(input.status)
+            .bind(input.score)
+            .bind(input.checks)
+            .execute(&self.pool)
+            .await?;
+        self.harness_adaptation_report(id).await
+    }
+
+    pub async fn harness_adaptation_report(
+        &self,
+        id: &str,
+    ) -> Result<HarnessAdaptationReportRecord, StoreError> {
+        sqlx::query_as("SELECT id, model_id, selected_harness, status, score, checks, created_at FROM harness_adaptation_reports WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn harness_adaptation_reports(
+        &self,
+        model_id: &str,
+    ) -> Result<Vec<HarnessAdaptationReportRecord>, StoreError> {
+        self.model_profile(model_id).await?;
+        Ok(sqlx::query_as("SELECT id, model_id, selected_harness, status, score, checks, created_at FROM harness_adaptation_reports WHERE model_id = ? ORDER BY created_at DESC")
+            .bind(model_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     pub async fn create_deployment(
         &self,
         id: &str,
@@ -1163,6 +1251,20 @@ fn validate_name(value: &str, field: &str) -> Result<(), StoreError> {
         })
     {
         return Err(StoreError::InvalidValue(field.into()));
+    }
+    Ok(())
+}
+
+fn validate_harness_name(value: &str) -> Result<(), StoreError> {
+    if value.is_empty()
+        || value.len() > 100
+        || value == "."
+        || value == ".."
+        || value.chars().any(|character| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '@'))
+        })
+    {
+        return Err(StoreError::InvalidValue("harness".into()));
     }
     Ok(())
 }
@@ -1384,6 +1486,57 @@ mod tests {
                 .unwrap()
                 .state,
             "rolled_back"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn harness_adaptation_reports_update_model_selection() {
+        let path = std::env::temp_dir().join(format!("jewel-harness-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        let model = store
+            .create_model_profile(
+                "model-1",
+                &CreateModelProfileInput {
+                    name: "mock",
+                    base_url: "http://mock-llm:8080",
+                    model: "mock-agent",
+                    protocol: "openai_compatible",
+                    scope: "instance",
+                    harness: "minimal@1",
+                    adaptation_status: "unadapted",
+                    api_key_last4: "cret",
+                },
+            )
+            .await
+            .unwrap();
+        let updated = store
+            .update_model_adaptation(&model.id, "jewel-native@1", "adapted")
+            .await
+            .unwrap();
+        assert_eq!(updated.harness, "jewel-native@1");
+        let report = store
+            .create_harness_adaptation_report(
+                "report-1",
+                &CreateHarnessAdaptationReportInput {
+                    model_id: &model.id,
+                    selected_harness: &updated.harness,
+                    status: &updated.adaptation_status,
+                    score: 3,
+                    checks: "[{\"id\":\"protocol\",\"passed\":true}]",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.score, 3);
+        assert_eq!(
+            store
+                .harness_adaptation_reports(&model.id)
+                .await
+                .unwrap()
+                .len(),
+            1
         );
         drop(store);
         let _ = std::fs::remove_file(path);

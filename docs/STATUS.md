@@ -1,5 +1,39 @@
 # Jewel 状态
 
+## 2026-12-15 LLM 网关转发与模型密钥封装
+
+### 已实现
+
+- ModelProfile 的 API key 在 `JEWEL_MASTER_KEY` 存在时使用 XChaCha20-Poly1305 加密后落库，API 仅返回末四位；无主密钥时拒绝保存非空 key。
+- 新增 `POST /api/v1/models/{id}/chat`，校验 Run 绑定、消息/输出预算和 120 秒超时，将 OpenAI-compatible 请求转发到 `/v1/chat/completions`，并支持 Anthropic profile 的兼容请求体。
+- 网关转发只读取服务端密文并在内存中解封，响应原样返回状态码和 JSON；请求正文不写入日志或数据库。
+- 增加 reqwest rustls HTTP 客户端依赖，锁文件已更新。
+
+### 未实现
+
+- 尚未将网关令牌持久化绑定到 Run，也未完成流式 SSE 透传、用量账单、速率限制和模型能力探测接口。
+
+### 已知问题
+
+- Anthropic provider 的真实 header/endpoint 适配仍需专用协议实现；当前 endpoint 是受限的兼容请求转发。
+
+### 测试结果
+
+- 本次变更通过 `cargo check --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check`。
+- GitHub Actions 最新提交 `66eb787` 的 CI 在检查时仍为 `in_progress`；Dependabot alerts API 返回 HTTP 401，无法读取告警明细。
+
+### 演示命令
+
+```sh
+export JEWEL_MASTER_KEY="$(cargo run -q -p jewel-server -- gen-master-key)"
+curl -X POST -H 'content-type: application/json' \
+  -d '{"name":"local","base_url":"http://127.0.0.1:8080","model":"mock","api_key":"dev-key"}' \
+  http://127.0.0.1:3000/api/v1/models
+curl -X POST -H 'content-type: application/json' \
+  -d '{"run_id":"<run-id>","messages":[{"role":"user","content":"hello"}],"max_tokens":32}' \
+  http://127.0.0.1:3000/api/v1/models/<model-id>/chat
+```
+
 ## 2026-12-15 Job 标签与容量调度
 
 ### 已实现

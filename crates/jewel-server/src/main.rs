@@ -270,6 +270,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route("/api/v1/models", get(list_models).post(create_model))
         .route("/api/v1/models/{id}/adapt", post(adapt_model))
+        .route("/api/v1/models/{id}/chat", post(model_chat))
         .route(
             "/api/v1/models/{id}/adaptation-reports",
             get(list_adaptation_reports),
@@ -1859,6 +1860,10 @@ async fn create_model(
         .chars()
         .rev()
         .collect::<String>();
+    let api_key_ciphertext = match encrypt_model_key(&request.api_key) {
+        Ok(value) => value,
+        Err(error) => return store_error(error),
+    };
     match store
         .create_model_profile(
             &id,
@@ -1871,6 +1876,7 @@ async fn create_model(
                 harness: &request.harness,
                 adaptation_status: &request.adaptation_status,
                 api_key_last4: &last4,
+                api_key_ciphertext: &api_key_ciphertext,
             },
         )
         .await
@@ -1878,6 +1884,20 @@ async fn create_model(
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
+}
+
+fn configured_master_key() -> Result<MasterKey, StoreError> {
+    let value = std::env::var("JEWEL_MASTER_KEY").map_err(|_| StoreError::InvalidMasterKey)?;
+    MasterKey::from_base64(&value)
+}
+
+fn encrypt_model_key(value: &str) -> Result<String, StoreError> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    configured_master_key()
+        .and_then(|key| key.seal(value.as_bytes(), b"model-profile-api-key"))
+        .map(|ciphertext| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext))
 }
 
 async fn adapt_model(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
@@ -1956,6 +1976,143 @@ async fn adapt_model(State(store): State<Store>, Path(id): Path<String>) -> impl
         )
             .into_response(),
         Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelChatRequest {
+    run_id: String,
+    #[serde(default)]
+    messages: Vec<serde_json::Value>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+}
+
+async fn model_chat(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<ModelChatRequest>,
+) -> impl IntoResponse {
+    let profile = match store.model_profile(&id).await {
+        Ok(profile) => profile,
+        Err(error) => return store_error(error),
+    };
+    if request.run_id.trim().is_empty() || request.messages.len() > 128 {
+        return store_error(StoreError::InvalidValue("model chat request".into()));
+    }
+    let max_tokens = request.max_tokens.unwrap_or(256);
+    if max_tokens == 0 || max_tokens > 8192 {
+        return store_error(StoreError::InvalidValue("model chat token limit".into()));
+    }
+    let master_key = match configured_master_key() {
+        Ok(key) => key,
+        Err(error) => return store_error(error),
+    };
+    let ciphertext = match store.model_api_key_ciphertext(&id).await {
+        Ok(value) => value,
+        Err(error) => return store_error(error),
+    };
+    let api_key = if ciphertext.is_empty() {
+        String::new()
+    } else {
+        let bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(ciphertext) {
+            Ok(bytes) => bytes,
+            Err(_) => return store_error(StoreError::Encryption),
+        };
+        match master_key.open(&bytes, b"model-profile-api-key") {
+            Ok(value) => String::from_utf8(value)
+                .map_err(|_| StoreError::Encryption)
+                .unwrap_or_default(),
+            Err(error) => return store_error(error),
+        }
+    };
+    let token = match jewel_gateway::GatewayToken::issue(
+        &request.run_id,
+        &profile.model,
+        jiff::Timestamp::now().as_second(),
+        60,
+        1_000_000,
+        max_tokens,
+    ) {
+        Ok(token) => token,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let input_tokens = request
+        .messages
+        .iter()
+        .map(|message| {
+            serde_json::to_string(message)
+                .map(|value| value.len() as u32)
+                .unwrap_or(0)
+                / 4
+        })
+        .sum::<u32>();
+    let mut token = token;
+    if let Err(error) = token.authorize(
+        &request.run_id,
+        &profile.model,
+        jiff::Timestamp::now().as_second(),
+        jewel_gateway::TokenBudget {
+            input_tokens,
+            output_tokens: max_tokens,
+        },
+    ) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response();
+    }
+    let client = reqwest::Client::new();
+    let endpoint = format!(
+        "{}/v1/chat/completions",
+        profile.base_url.trim_end_matches('/')
+    );
+    let mut body = json!({
+        "model": profile.model,
+        "messages": request.messages,
+        "max_tokens": max_tokens,
+        "stream": false,
+    });
+    if profile.protocol == "anthropic" {
+        body = json!({
+            "model": profile.model,
+            "messages": request.messages,
+            "max_tokens": max_tokens,
+        });
+    }
+    let mut outbound = client.post(endpoint).json(&body);
+    if !api_key.is_empty() {
+        outbound = outbound.bearer_auth(api_key);
+    }
+    match timeout(Duration::from_secs(120), outbound.send()).await {
+        Ok(Ok(response)) => {
+            let status = response.status();
+            match response.json::<serde_json::Value>().await {
+                Ok(value) => (status, Json(value)).into_response(),
+                Err(error) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({"error": error.to_string()})),
+                )
+                    .into_response(),
+            }
+        }
+        Ok(Err(error)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"error": "model gateway timeout"})),
+        )
+            .into_response(),
     }
 }
 

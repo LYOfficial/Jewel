@@ -396,6 +396,7 @@ pub struct CreateModelProfileInput<'a> {
     pub harness: &'a str,
     pub adaptation_status: &'a str,
     pub api_key_last4: &'a str,
+    pub api_key_ciphertext: &'a str,
 }
 
 #[derive(Debug, Clone)]
@@ -532,7 +533,21 @@ impl Store {
                 .execute(&pool)
                 .await?;
         }
-        sqlx::query("CREATE TABLE IF NOT EXISTS model_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL, model TEXT NOT NULL, protocol TEXT NOT NULL, scope TEXT NOT NULL, harness TEXT NOT NULL, adaptation_status TEXT NOT NULL, api_key_last4 TEXT NOT NULL DEFAULT '')").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS model_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL, model TEXT NOT NULL, protocol TEXT NOT NULL, scope TEXT NOT NULL, harness TEXT NOT NULL, adaptation_status TEXT NOT NULL, api_key_last4 TEXT NOT NULL DEFAULT '', api_key_ciphertext TEXT NOT NULL DEFAULT '')").execute(&pool).await?;
+        let model_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('model_profiles')")
+                .fetch_all(&pool)
+                .await?;
+        if !model_columns
+            .iter()
+            .any(|column| column == "api_key_ciphertext")
+        {
+            sqlx::query(
+                "ALTER TABLE model_profiles ADD COLUMN api_key_ciphertext TEXT NOT NULL DEFAULT ''",
+            )
+            .execute(&pool)
+            .await?;
+        }
         sqlx::query("CREATE TABLE IF NOT EXISTS harness_adaptation_reports (id TEXT PRIMARY KEY, model_id TEXT NOT NULL REFERENCES model_profiles(id), selected_harness TEXT NOT NULL, status TEXT NOT NULL, score INTEGER NOT NULL, checks TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
@@ -1488,7 +1503,7 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("model profile fields".into()));
         }
-        sqlx::query("INSERT INTO model_profiles (id, name, base_url, model, protocol, scope, harness, adaptation_status, api_key_last4) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        sqlx::query("INSERT INTO model_profiles (id, name, base_url, model, protocol, scope, harness, adaptation_status, api_key_last4, api_key_ciphertext) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(id)
             .bind(input.name)
             .bind(input.base_url)
@@ -1498,6 +1513,7 @@ impl Store {
             .bind(input.harness)
             .bind(input.adaptation_status)
             .bind(input.api_key_last4)
+            .bind(input.api_key_ciphertext)
             .execute(&self.pool)
             .await
             .map_err(|error| match error {
@@ -1513,6 +1529,14 @@ impl Store {
 
     pub async fn model_profile(&self, id: &str) -> Result<ModelProfileRecord, StoreError> {
         sqlx::query_as("SELECT id, name, base_url, model, protocol, scope, harness, adaptation_status, api_key_last4 FROM model_profiles WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn model_api_key_ciphertext(&self, id: &str) -> Result<String, StoreError> {
+        sqlx::query_scalar("SELECT api_key_ciphertext FROM model_profiles WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -3381,6 +3405,7 @@ mod tests {
                     harness: "minimal@1",
                     adaptation_status: "unadapted",
                     api_key_last4: "cret",
+                    api_key_ciphertext: "",
                 },
             )
             .await

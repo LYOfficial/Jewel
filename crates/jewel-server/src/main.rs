@@ -17,7 +17,7 @@ use jewel_core::{
     ExternalProvider, RunState,
 };
 use jewel_git::{bare_repo_path, init_bare_with_branch, merge_bare_ref};
-use jewel_node::RpcRequest;
+use jewel_node::{DockerRpcParams, RpcRequest};
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateDeploymentInput, CreateExternalIdentityInput, CreateHarnessAdaptationReportInput,
@@ -162,6 +162,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/{id}/probe", post(probe_server))
+        .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route("/api/v1/models", get(list_models).post(create_model))
         .route("/api/v1/models/{id}/adapt", post(adapt_model))
         .route(
@@ -902,6 +903,41 @@ struct CreateServerRequest {
     host_key_fingerprint: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct DockerActionRequest {
+    method: String,
+    #[serde(flatten)]
+    params: DockerRpcParams,
+}
+
+fn normalize_docker_method(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "info" => "docker.info",
+        "ps" => "docker.ps",
+        "inspect" => "docker.inspect",
+        "logs" => "docker.logs",
+        "stats" => "docker.stats",
+        "start" => "docker.start",
+        "stop" => "docker.stop",
+        "restart" => "docker.restart",
+        "kill" => "docker.kill",
+        "rm" => "docker.rm",
+        "images.ls" => "docker.images.ls",
+        "images.pull" => "docker.images.pull",
+        "images.tag" => "docker.images.tag",
+        "images.rm" => "docker.images.rm",
+        "images.prune" => "docker.images.prune",
+        "exec" => "docker.exec",
+        "volumes.ls" => "docker.volumes.ls",
+        "volumes.inspect" => "docker.volumes.inspect",
+        "volumes.usage" => "docker.volumes.usage",
+        "volumes.rm" => "docker.volumes.rm",
+        "networks.ls" => "docker.networks.ls",
+        "df" => "docker.df",
+        _ => return None,
+    })
+}
+
 fn default_ssh_port() -> u16 {
     22
 }
@@ -1030,6 +1066,100 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
             )
                 .into_response()
         }
+    }
+}
+
+async fn server_docker(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<DockerActionRequest>,
+) -> impl IntoResponse {
+    let method = match normalize_docker_method(&request.method) {
+        Some(method) => method,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "unsupported docker method"})),
+            )
+                .into_response()
+        }
+    };
+    let server = match store.server(&id).await {
+        Ok(server) => server,
+        Err(error) => return store_error(error),
+    };
+    if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "host key fingerprint must be confirmed before docker actions"})),
+        )
+            .into_response();
+    }
+    let key_path = match std::env::var_os("JEWEL_SSH_PRIVATE_KEY") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
+            )
+                .into_response()
+        }
+    };
+    let port = match u16::try_from(server.port) {
+        Ok(port) => port,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "server SSH port is invalid"})),
+            )
+                .into_response()
+        }
+    };
+    let options = SshConnectOptions::with_default_timeout(
+        SshServer {
+            id: server.id.clone(),
+            host: server.host.clone(),
+            port,
+            user: server.user.clone(),
+            host_key_fingerprint: server.host_key_fingerprint.clone(),
+        },
+        key_path,
+    );
+    let mut session = match NodeSession::connect(options).await {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = store.update_server_status(&id, "offline").await;
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": error.to_string(), "status": "offline"})),
+            )
+                .into_response();
+        }
+    };
+    let node_response = session
+        .request(RpcRequest {
+            id: 2,
+            method: method.into(),
+            params: serde_json::to_value(request.params).unwrap_or_else(|_| json!({})),
+        })
+        .await;
+    let _ = session.close().await;
+    match node_response {
+        Ok(response) if response.error.is_none() => (
+            StatusCode::OK,
+            Json(json!({"server": server, "docker": response.result})),
+        )
+            .into_response(),
+        Ok(response) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": response.error, "status": "degraded"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": error.to_string(), "status": "degraded"})),
+        )
+            .into_response(),
     }
 }
 

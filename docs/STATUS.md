@@ -844,6 +844,38 @@ COMPOSE_PROJECT_NAME=jewel-e2e sh scripts/e2e-demo.sh
 curl -X POST http://127.0.0.1:3000/api/v1/servers/<server-id>/probe
 ```
 
+## M9 Docker 节点 RPC 第一阶段
+
+### 已实现
+
+- `jewel-node` 暴露类型化 `docker.*` NDJSON 方法，覆盖信息、容器、镜像、卷、网络和磁盘查询，以及受策略约束的启停、删除和清理动作。
+- 节点端继续使用固定 Docker 子命令和参数数组，不接受任意命令字符串；破坏性动作要求受管资源与精确确认。
+- Jewel 新增 `POST /api/v1/servers/{id}/docker`，经已确认的 SSH 主机和 `jewel-node` 转发 Docker 操作结果。
+- API 只接受白名单动作名，未确认主机指纹、未配置 SSH 私钥或未知动作会明确返回错误。
+
+### 未实现
+
+- Docker Engine API、Compose 管理项目、实时 stats 流、资源归属标签和卷备份尚未接入。
+- 服务器详情页的容器、镜像、卷和网络专用视图尚未接入，当前仍使用服务器池基础卡片。
+
+### 已知问题
+
+- 节点执行 Docker CLI 需要目标服务器用户拥有对应权限；该权限接近 root，添加服务器时仍需管理员自行审计。
+- 当前 RPC 返回有限大小的命令输出，日志打码和实时流式传输留给下一阶段。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo build --locked`、`cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings` 通过。
+- 新增 Docker RPC 方法映射、默认安全参数和现有资源策略单元测试。
+
+### 演示命令
+
+```sh
+printf '%s\n' '{"id":1,"method":"docker.ps","params":{}}' | ~/.jewel/bin/jewel-node
+curl -X POST http://127.0.0.1:3000/api/v1/servers/<server-id>/docker \\
+  -H 'content-type: application/json' -d '{"method":"ps"}'
+```
+
 ## M6 主页原型图标补齐
 
 ### 已实现

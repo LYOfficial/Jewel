@@ -21,7 +21,9 @@ use jewel_git::{
     bare_repo_path, branches, commit_history, diff_branches, init_bare_with_branch, list_tree,
     merge_bare_ref, read_blob,
 };
-use jewel_node::{DockerRpcParams, RpcRequest};
+use jewel_node::{
+    DeployIdRequest, DeployPlanRequest, DeployRenewRequest, DockerRpcParams, RpcRequest,
+};
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateDeploymentInput, CreateExternalIdentityInput, CreateHarnessAdaptationReportInput,
@@ -230,6 +232,13 @@ async fn serve() -> Result<()> {
             "/api/v1/deployments/{id}/state",
             post(update_deployment_state),
         )
+        .route("/api/v1/deployments/{id}/execute", post(execute_deployment))
+        .route(
+            "/api/v1/deployments/{id}/status",
+            post(deployment_node_status),
+        )
+        .route("/api/v1/deployments/{id}/cancel", post(cancel_deployment))
+        .route("/api/v1/deployments/{id}/renew", post(renew_deployment))
         .route("/git/{*path}", any(git_dispatch))
         .route("/_next/{*path}", get(next_asset))
         .route("/assets/{*path}", get(asset))
@@ -2083,6 +2092,240 @@ async fn create_deployment(
 #[derive(Debug, Deserialize)]
 struct DeploymentStateRequest {
     state: String,
+}
+
+async fn deployment_node_session(
+    store: &Store,
+    deployment_id: &str,
+) -> Result<
+    (
+        jewel_store::DeploymentRecord,
+        jewel_store::ServerRecord,
+        NodeSession,
+    ),
+    Response,
+> {
+    let deployment = store.deployment(deployment_id).await.map_err(store_error)?;
+    let server = store
+        .server(&deployment.server_id)
+        .await
+        .map_err(store_error)?;
+    if server.role != "deploy" {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "deployment target server must have the deploy role"})),
+        )
+            .into_response());
+    }
+    if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "host key fingerprint must be confirmed before deployment"})),
+        )
+            .into_response());
+    }
+    let key_path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
+            )
+                .into_response()
+        })?;
+    let port = u16::try_from(server.port).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "server SSH port is invalid"})),
+        )
+            .into_response()
+    })?;
+    let options = SshConnectOptions::with_default_timeout(
+        SshServer {
+            id: server.id.clone(),
+            host: server.host.clone(),
+            port,
+            user: server.user.clone(),
+            host_key_fingerprint: server.host_key_fingerprint.clone(),
+        },
+        key_path,
+    );
+    let session = NodeSession::connect(options).await.map_err(|error| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": error.to_string(), "status": "offline"})),
+        )
+            .into_response()
+    })?;
+    Ok((deployment, server, session))
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecuteDeploymentRequest {
+    plan: jewel_node::DeploymentPlan,
+    #[serde(default = "default_deployment_lease")]
+    lease_seconds: u64,
+}
+
+fn default_deployment_lease() -> u64 {
+    300
+}
+
+async fn execute_deployment(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<ExecuteDeploymentRequest>,
+) -> impl IntoResponse {
+    let (deployment, _server, mut session) = match deployment_node_session(&store, &id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if request.plan.revision != deployment.revision {
+        let _ = session.close().await;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "deployment plan revision does not match persisted deployment"})),
+        )
+            .into_response();
+    }
+    let response = session
+        .request(RpcRequest {
+            id: 1,
+            method: "deploy.plan".into(),
+            params: serde_json::to_value(DeployPlanRequest {
+                deployment_id: deployment.id.clone(),
+                plan: request.plan,
+                lease_seconds: request.lease_seconds,
+            })
+            .unwrap_or_else(|_| json!({})),
+        })
+        .await;
+    let _ = session.close().await;
+    match response {
+        Ok(response) if response.error.is_none() => {
+            let state = response
+                .result
+                .as_ref()
+                .and_then(|value| value.get("state"))
+                .and_then(serde_json::Value::as_str);
+            if let Some(state) = state {
+                let persisted_state = match state {
+                    "running" => "deploying",
+                    "succeeded" => "succeeded",
+                    "failed" | "lease_expired" => "failed",
+                    "cancelled" => "rolled_back",
+                    _ => "queued",
+                };
+                let _ = store.update_deployment_state(&id, persisted_state).await;
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"deployment": deployment, "node": response.result})),
+            )
+                .into_response()
+        }
+        Ok(response) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": response.error, "status": "degraded"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": error.to_string(), "status": "degraded"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn deployment_node_status(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    deployment_node_control(
+        &store,
+        &id,
+        "deploy.status",
+        DeployIdRequest {
+            deployment_id: id.clone(),
+        },
+    )
+    .await
+}
+
+async fn cancel_deployment(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    deployment_node_control(
+        &store,
+        &id,
+        "deploy.cancel",
+        DeployIdRequest {
+            deployment_id: id.clone(),
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+struct RenewDeploymentRequest {
+    #[serde(default = "default_deployment_lease")]
+    lease_seconds: u64,
+}
+
+async fn renew_deployment(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<RenewDeploymentRequest>,
+) -> impl IntoResponse {
+    deployment_node_control(
+        &store,
+        &id,
+        "deploy.renew",
+        DeployRenewRequest {
+            deployment_id: id.clone(),
+            lease_seconds: request.lease_seconds,
+        },
+    )
+    .await
+}
+
+async fn deployment_node_control<T: Serialize>(
+    store: &Store,
+    id: &str,
+    method: &str,
+    params: T,
+) -> Response {
+    let (deployment, _server, mut session) = match deployment_node_session(store, id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let response = session
+        .request(RpcRequest {
+            id: 1,
+            method: method.into(),
+            params: serde_json::to_value(params).unwrap_or_else(|_| json!({})),
+        })
+        .await;
+    let _ = session.close().await;
+    match response {
+        Ok(response) if response.error.is_none() => (
+            StatusCode::OK,
+            Json(json!({"deployment": deployment, "node": response.result})),
+        )
+            .into_response(),
+        Ok(response) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": response.error, "status": "degraded"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": error.to_string(), "status": "degraded"})),
+        )
+            .into_response(),
+    }
 }
 
 async fn update_deployment_state(

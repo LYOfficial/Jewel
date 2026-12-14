@@ -1,5 +1,37 @@
 # Jewel 状态
 
+## 2026-12-14 部署计划接入真实 jewel-node
+
+### 已实现
+
+- 部署 API 现在可通过已纳管且角色为 `deploy` 的服务器，经已验证 host key 的 SSH NDJSON 通道调用节点 `deploy.plan`。
+- `execute` 要求计划 revision 与持久化 Deployment revision 完全一致，并把节点 journal 状态映射回 Deployment 状态。
+- 增加 `status`、`cancel` 和 `renew` 控制入口，复用节点幂等 journal、取消和租约机制；未配置 SSH 私钥、目标角色错误或 host key 未确认时明确拒绝。
+
+### 未实现
+
+- 尚未从仓库 `.jewel/jewel.yml` 自动生成 compose/systemd/script 部署计划；当前 API 接收已校验的 typed `DeploymentPlan`。
+- 尚未实现后台调度队列、并发锁、健康检查编排、自动回滚后的真实部署回流。
+
+### 已知问题
+
+- 当前节点 `deploy.plan` 仍执行受限 argv 步骤，部署计划的来源和权限策略需要接入 Run 的受保护分支 postsubmit 门禁。
+- 远端节点必须预装 `~/.jewel/bin/jewel-node`，API 不会隐式上传或替换节点二进制。
+
+### 测试结果
+
+- `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过。
+- 远端 Docker 构建已通过（Next.js 静态导出与 Rust release 编译均成功）；旧线上端口 `33100` 占用导致隔离 Compose 实例尚未启动，需使用独立宿主端口重试。
+
+### 演示命令
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"plan":{"plan_id":"plan-1","revision":"<sha>","steps":[]},"lease_seconds":300}' \
+  http://127.0.0.1:3000/api/v1/deployments/<id>/execute
+curl -X POST http://127.0.0.1:3000/api/v1/deployments/<id>/status
+```
+
 ## 2026-12-14 Pull Request 真实 Git diff
 
 ### 已实现

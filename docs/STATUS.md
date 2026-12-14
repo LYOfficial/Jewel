@@ -1,5 +1,98 @@
 # Jewel 状态
 
+## 2026-12-14 部署配置生成、并发门禁与自动回滚
+
+### 已实现
+
+- 部署 API 现在可通过已纳管且角色为 `deploy` 的服务器，经已验证 host key 的 SSH NDJSON 通道调用节点 `deploy.plan`。
+- `execute` 要求计划 revision 与持久化 Deployment revision 完全一致，并把节点 journal 状态映射回 Deployment 状态。
+- 增加 `status`、`cancel` 和 `renew` 控制入口，复用节点幂等 journal、取消和租约机制；未配置 SSH 私钥、目标角色错误或 host key 未确认时明确拒绝。
+- `jewel-node` 部署计划增加 TCP、HTTP 和 argv command 三类健康检查；健康检查连续重试失败后执行预校验的 rollback steps，并将结果写入 journal（`rolled_back` 或 `rollback_failed`）。
+- `jewel-actions` 解析 `.jewel/jewel.yml` 的 `deploy` 段，生成 compose/systemd/script 的受限 argv 计划；Server 提供 `/deployments/{id}/plan` 转换接口。
+- Deployment 执行前以事务原子 claim 同一目标，已有 `deploying/verifying` 部署时返回冲突，避免步骤交错；回滚可配置独立健康检查。
+
+### 未实现
+
+- `/deployments/{id}/plan` 可从请求配置或 Deployment revision 对应的 bare Git `.jewel/jewel.yml` 生成计划，但尚未绑定受保护分支 postsubmit 门禁。
+- 尚未实现后台调度队列、自动回滚后的后续 Task 自动创建和真实部署回流。
+
+### 已知问题
+
+- 当前节点 `deploy.plan` 仍执行受限 argv 步骤，部署计划的来源和权限策略需要接入 Run 的受保护分支 postsubmit 门禁。
+- 远端节点必须预装 `~/.jewel/bin/jewel-node`，API 不会隐式上传或替换节点二进制。
+
+### 测试结果
+
+- `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过。
+- 节点集成测试覆盖健康检查失败、rollback step 成功和 `rolled_back` journal 结果。
+- Actions 单元测试覆盖 compose plan 生成与 shell-like 配置拒绝；Store 保留部署 claim 的原子并发门禁。
+- 远端 Docker 构建已通过（Next.js 静态导出与 Rust release 编译均成功）；旧线上端口 `33100` 占用导致隔离 Compose 实例尚未启动，需使用独立宿主端口重试。
+
+### 演示命令
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"plan":{"plan_id":"plan-1","revision":"<sha>","steps":[]},"lease_seconds":300}' \
+  http://127.0.0.1:3000/api/v1/deployments/<id>/execute
+curl -X POST http://127.0.0.1:3000/api/v1/deployments/<id>/status
+```
+
+## 2026-12-14 Pull Request 真实 Git diff
+
+### 已实现
+
+- `jewel-git` 增加受限的 source/target 分支 unified diff 读取，禁止 shell 拼接并限制返回体为 2 MiB。
+- Rust API 提供 `GET /api/v1/pull-requests/{id}/diff`，按 PR 绑定仓库和分支读取真实 bare Git 对象库；仓库不存在、分支不存在或 diff 超限时返回明确错误。
+- Pull Request 页面改为展示真实 Git diff，不再渲染原型模拟变更；审校决策使用持久化 `approve`/`request_changes` 值。
+
+### 未实现
+
+- diff 行级评论、在线编辑、Patch 应用和 blame 仍未接入。
+
+### 已知问题
+
+- diff 接口仅支持已存在的本地 bare 分支；尚未接入远程 CI 检查状态和多审校结果聚合。
+
+### 测试结果
+
+- `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过；Git 集成测试实际验证分支 diff 和大小门禁。
+- `npm run typecheck`、`npm run build`、`python -m pytest agent`、`docker compose config`、`git diff --check` 通过。
+- Docker daemon 当前不可连接，无法在本机运行 Compose 镜像和完整 E2E；GitHub Actions CI #62 已针对上一提交启动。
+
+### 演示命令
+
+```sh
+curl 'http://127.0.0.1:3000/api/v1/pull-requests/<id>/diff'
+```
+
+## 2026-12-14 Git 浏览 API 与真实仓库页面
+
+### 已实现
+
+- `jewel-git` 增加只读 bare 仓库浏览能力：提交树、UTF-8 文件内容、提交历史和分支头；所有 ref/path 均经过边界校验，文件读取限制为 1 MiB。
+- Rust API 提供 repository tree/blob/commits/branches 入口，数据直接来自 Git 对象库，不使用前端模拟文件列表。
+- 仓库页面的代码、提交和分支标签已连接这些 API；文件树可打开真实 blob，空仓库显示明确状态。
+
+### 未实现
+
+- diff/blame、在线编辑与提交仍未接入。
+
+### 已知问题
+
+- 当前 Git 浏览 API 返回 UTF-8 文本；二进制 blob 会显示为不可浏览，超大文本需使用 Git 客户端。
+
+### 测试结果
+
+- 本地 `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过；`jewel-git` 集成测试实际创建 bare 仓库、提交文件并验证树/blob/历史/分支读取。
+- 前端 `npm run typecheck`、`npm run build` 通过。
+
+### 演示命令
+
+```sh
+curl 'http://127.0.0.1:3000/api/v1/repositories/acme/api/tree?ref_name=main&path=src'
+curl 'http://127.0.0.1:3000/api/v1/repositories/acme/api/commits?ref_name=main&limit=20'
+```
+
 ## 2026-12-13 Next.js 前端迁移
 
 ### 已实现
@@ -12,7 +105,7 @@
 
 ### 未实现
 
-- 网页文件浏览、在线编辑器、Issue 持久化接口、真实 SSE 自动刷新和浏览器截图回归仍未接入。
+- 在线编辑器、Issue 持久化接口、真实 SSE 自动刷新和浏览器截图回归仍未接入；网页文件树/文本查看已接入 Git 浏览 API。
 
 ### 已知问题
 

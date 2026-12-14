@@ -12,13 +12,21 @@ use axum::{
     Json, Router,
 };
 use clap::{Parser, Subcommand};
-use jewel_actions::{build_job_plan, parse_workflow};
+use jewel_actions::{
+    build_job_plan, parse_deployment_config, parse_workflow, DeployCommandConfig, HealthCheckConfig,
+};
 use jewel_core::{
     mirror_clone_argv, redact_import_text, validate_import_repository_name, validate_import_source,
     ExternalProvider, RunState,
 };
-use jewel_git::{bare_repo_path, init_bare_with_branch, merge_bare_ref};
-use jewel_node::{DockerRpcParams, RpcRequest};
+use jewel_git::{
+    bare_repo_path, branches, commit_history, diff_branches, init_bare_with_branch, list_tree,
+    merge_bare_ref, read_blob,
+};
+use jewel_node::{
+    DeployIdRequest, DeployPlanRequest, DeployRenewRequest, DeployStep, DeploymentPlan,
+    DockerRpcParams, HealthCheck, RpcRequest,
+};
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateDeploymentInput, CreateExternalIdentityInput, CreateHarnessAdaptationReportInput,
@@ -168,12 +176,29 @@ async fn serve() -> Result<()> {
             "/api/v1/repositories",
             get(list_repositories).post(create_repository),
         )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/tree",
+            get(repository_tree),
+        )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/blob",
+            get(repository_blob),
+        )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/commits",
+            get(repository_commits),
+        )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/branches",
+            get(repository_branches),
+        )
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route(
             "/api/v1/pull-requests",
             get(list_pull_requests).post(create_pull_request),
         )
         .route("/api/v1/pull-requests/{id}", get(get_pull_request))
+        .route("/api/v1/pull-requests/{id}/diff", get(pull_request_diff))
         .route(
             "/api/v1/pull-requests/{id}/reviews",
             get(list_reviews).post(create_review),
@@ -210,6 +235,17 @@ async fn serve() -> Result<()> {
             "/api/v1/deployments/{id}/state",
             post(update_deployment_state),
         )
+        .route("/api/v1/deployments/{id}/execute", post(execute_deployment))
+        .route(
+            "/api/v1/deployments/{id}/plan",
+            post(generate_deployment_plan),
+        )
+        .route(
+            "/api/v1/deployments/{id}/status",
+            post(deployment_node_status),
+        )
+        .route("/api/v1/deployments/{id}/cancel", post(cancel_deployment))
+        .route("/api/v1/deployments/{id}/renew", post(renew_deployment))
         .route("/git/{*path}", any(git_dispatch))
         .route("/_next/{*path}", get(next_asset))
         .route("/assets/{*path}", get(asset))
@@ -1006,6 +1042,118 @@ struct RepositoryResponse {
     repository: jewel_store::RepositoryRecord,
 }
 
+#[derive(Debug, Deserialize)]
+struct GitBrowseQuery {
+    #[serde(default = "default_branch")]
+    ref_name: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default = "default_history_limit")]
+    limit: usize,
+}
+
+fn default_history_limit() -> usize {
+    20
+}
+
+fn browse_repository_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode> {
+    let database_path = data_path();
+    let data_dir = database_path
+        .parent()
+        .unwrap_or_else(|| FsPath::new("data"));
+    let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if path.is_dir() {
+        Ok(path)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+async fn repository_tree(
+    Path((owner, repo)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<GitBrowseQuery>,
+) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    match list_tree(&path, &query.ref_name, &query.path) {
+        Ok(items) => (
+            StatusCode::OK,
+            Json(json!({"items": items, "ref": query.ref_name, "path": query.path})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn repository_blob(
+    Path((owner, repo)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<GitBrowseQuery>,
+) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    match read_blob(&path, &query.ref_name, &query.path, 1024 * 1024) {
+        Ok(content) => (
+            StatusCode::OK,
+            Json(json!({"content": content, "ref": query.ref_name, "path": query.path})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn repository_commits(
+    Path((owner, repo)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<GitBrowseQuery>,
+) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    match commit_history(&path, &query.ref_name, &query.path, query.limit) {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn repository_branches(Path((owner, repo)): Path<(String, String)>) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    match branches(&path) {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 async fn list_repositories(State(store): State<Store>) -> impl IntoResponse {
     match store.repositories().await {
         Ok(repositories) => (StatusCode::OK, Json(json!({"items": repositories}))).into_response(),
@@ -1617,6 +1765,47 @@ async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> imp
     }
 }
 
+async fn pull_request_diff(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let pull_request = match store.pull_request(&id).await {
+        Ok(item) => item,
+        Err(error) => return store_error(error),
+    };
+    let database_path = data_path();
+    let data_dir = database_path
+        .parent()
+        .unwrap_or_else(|| FsPath::new("data"));
+    let repository_path = match bare_repo_path(
+        data_dir,
+        &pull_request.repository_owner,
+        &pull_request.repository_name,
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    match diff_branches(
+        &repository_path,
+        &pull_request.source_branch,
+        &pull_request.target_branch,
+        2 * 1024 * 1024,
+    ) {
+        Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct CreateReviewRequest {
     reviewer: String,
@@ -1910,6 +2099,398 @@ async fn create_deployment(
 #[derive(Debug, Deserialize)]
 struct DeploymentStateRequest {
     state: String,
+}
+
+async fn deployment_node_session(
+    store: &Store,
+    deployment_id: &str,
+) -> Result<
+    (
+        jewel_store::DeploymentRecord,
+        jewel_store::ServerRecord,
+        NodeSession,
+    ),
+    Response,
+> {
+    let deployment = store.deployment(deployment_id).await.map_err(store_error)?;
+    let server = store
+        .server(&deployment.server_id)
+        .await
+        .map_err(store_error)?;
+    if server.role != "deploy" {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "deployment target server must have the deploy role"})),
+        )
+            .into_response());
+    }
+    if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "host key fingerprint must be confirmed before deployment"})),
+        )
+            .into_response());
+    }
+    let key_path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
+            )
+                .into_response()
+        })?;
+    let port = u16::try_from(server.port).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "server SSH port is invalid"})),
+        )
+            .into_response()
+    })?;
+    let options = SshConnectOptions::with_default_timeout(
+        SshServer {
+            id: server.id.clone(),
+            host: server.host.clone(),
+            port,
+            user: server.user.clone(),
+            host_key_fingerprint: server.host_key_fingerprint.clone(),
+        },
+        key_path,
+    );
+    let session = NodeSession::connect(options).await.map_err(|error| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": error.to_string(), "status": "offline"})),
+        )
+            .into_response()
+    })?;
+    Ok((deployment, server, session))
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecuteDeploymentRequest {
+    plan: jewel_node::DeploymentPlan,
+    #[serde(default = "default_deployment_lease")]
+    lease_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateDeploymentPlanRequest {
+    #[serde(default)]
+    config: Option<String>,
+    #[serde(default)]
+    plan_id: Option<String>,
+}
+
+fn deployment_step(config: DeployCommandConfig) -> DeployStep {
+    DeployStep {
+        id: config.id,
+        command: config.command,
+        environment: config.environment,
+    }
+}
+
+fn deployment_health(config: Option<HealthCheckConfig>) -> Option<HealthCheck> {
+    config.map(|check| match check {
+        HealthCheckConfig::Tcp {
+            host,
+            port,
+            timeout_ms,
+        } => HealthCheck::Tcp {
+            host,
+            port,
+            timeout_ms,
+        },
+        HealthCheckConfig::Http {
+            host,
+            port,
+            path,
+            timeout_ms,
+            expected_status,
+        } => HealthCheck::Http {
+            host,
+            port,
+            path,
+            timeout_ms,
+            expected_status,
+        },
+        HealthCheckConfig::Command {
+            command,
+            timeout_ms,
+        } => HealthCheck::Command {
+            command,
+            timeout_ms,
+        },
+    })
+}
+
+async fn generate_deployment_plan(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<GenerateDeploymentPlanRequest>,
+) -> impl IntoResponse {
+    let deployment = match store.deployment(&id).await {
+        Ok(deployment) => deployment,
+        Err(error) => return store_error(error),
+    };
+    let config =
+        match request.config {
+            Some(config) => config,
+            None => {
+                let task = match store.task_for_run(&deployment.run_id).await {
+                    Ok(task) => task,
+                    Err(error) => return store_error(error),
+                };
+                let repository_path =
+                    match browse_repository_path(&task.repository_owner, &task.repository_name) {
+                        Ok(path) => path,
+                        Err(status) => {
+                            return (
+                                status,
+                                Json(json!({"error": "deployment repository not found"})),
+                            )
+                                .into_response()
+                        }
+                    };
+                match read_blob(
+                    &repository_path,
+                    &deployment.revision,
+                    ".jewel/jewel.yml",
+                    256 * 1024,
+                ) {
+                    Ok(config) => config,
+                    Err(error) => return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": format!("could not read .jewel/jewel.yml at revision: {error}")
+                        })),
+                    )
+                        .into_response(),
+                }
+            }
+        };
+    let generated = match parse_deployment_config(&config) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let plan = DeploymentPlan {
+        plan_id: request
+            .plan_id
+            .unwrap_or_else(|| format!("deployment-{}", deployment.id)),
+        revision: deployment.revision.clone(),
+        steps: generated.steps.into_iter().map(deployment_step).collect(),
+        rollback_steps: generated
+            .rollback_steps
+            .into_iter()
+            .map(deployment_step)
+            .collect(),
+        health_check: deployment_health(generated.health),
+        rollback_health_check: deployment_health(generated.rollback_health),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({"deployment": deployment, "plan": plan})),
+    )
+        .into_response()
+}
+
+fn default_deployment_lease() -> u64 {
+    300
+}
+
+async fn execute_deployment(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<ExecuteDeploymentRequest>,
+) -> impl IntoResponse {
+    let (deployment, _server, mut session) = match deployment_node_session(&store, &id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if request.plan.revision != deployment.revision {
+        let _ = session.close().await;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "deployment plan revision does not match persisted deployment"})),
+        )
+            .into_response();
+    }
+    if let Err(error) = store.claim_deployment(&id).await {
+        let _ = session.close().await;
+        let status = if matches!(error, StoreError::Conflict) {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return (status, Json(json!({"error": error.to_string()}))).into_response();
+    }
+    let response = session
+        .request(RpcRequest {
+            id: 1,
+            method: "deploy.plan".into(),
+            params: serde_json::to_value(DeployPlanRequest {
+                deployment_id: deployment.id.clone(),
+                plan: request.plan,
+                lease_seconds: request.lease_seconds,
+            })
+            .unwrap_or_else(|_| json!({})),
+        })
+        .await;
+    let _ = session.close().await;
+    match response {
+        Ok(response) if response.error.is_none() => {
+            let state = response
+                .result
+                .as_ref()
+                .and_then(|value| value.get("state"))
+                .and_then(serde_json::Value::as_str);
+            if let Some(state) = state {
+                let persisted_state = match state {
+                    "running" => "deploying",
+                    "succeeded" => "succeeded",
+                    "rolled_back" => "rolled_back",
+                    "rollback_failed" | "verify_failed" => "failed",
+                    "failed" | "lease_expired" => "failed",
+                    "cancelled" => "rolled_back",
+                    _ => "queued",
+                };
+                let _ = store.update_deployment_state(&id, persisted_state).await;
+            }
+            let deployment = store.deployment(&id).await.unwrap_or(deployment);
+            (
+                StatusCode::OK,
+                Json(json!({"deployment": deployment, "node": response.result})),
+            )
+                .into_response()
+        }
+        Ok(response) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": response.error, "status": "degraded"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": error.to_string(), "status": "degraded"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn deployment_node_status(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    deployment_node_control(
+        &store,
+        &id,
+        "deploy.status",
+        DeployIdRequest {
+            deployment_id: id.clone(),
+        },
+    )
+    .await
+}
+
+async fn cancel_deployment(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    deployment_node_control(
+        &store,
+        &id,
+        "deploy.cancel",
+        DeployIdRequest {
+            deployment_id: id.clone(),
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+struct RenewDeploymentRequest {
+    #[serde(default = "default_deployment_lease")]
+    lease_seconds: u64,
+}
+
+async fn renew_deployment(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<RenewDeploymentRequest>,
+) -> impl IntoResponse {
+    deployment_node_control(
+        &store,
+        &id,
+        "deploy.renew",
+        DeployRenewRequest {
+            deployment_id: id.clone(),
+            lease_seconds: request.lease_seconds,
+        },
+    )
+    .await
+}
+
+async fn deployment_node_control<T: Serialize>(
+    store: &Store,
+    id: &str,
+    method: &str,
+    params: T,
+) -> Response {
+    let (deployment, _server, mut session) = match deployment_node_session(store, id).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let response = session
+        .request(RpcRequest {
+            id: 1,
+            method: method.into(),
+            params: serde_json::to_value(params).unwrap_or_else(|_| json!({})),
+        })
+        .await;
+    let _ = session.close().await;
+    match response {
+        Ok(response) if response.error.is_none() => {
+            if let Some(state) = response
+                .result
+                .as_ref()
+                .and_then(|value| value.get("state"))
+                .and_then(serde_json::Value::as_str)
+            {
+                let persisted_state = match state {
+                    "running" => Some("deploying"),
+                    "succeeded" => Some("succeeded"),
+                    "failed" | "lease_expired" => Some("failed"),
+                    "cancelled" => Some("rolled_back"),
+                    _ => None,
+                };
+                if let Some(persisted_state) = persisted_state {
+                    let _ = store.update_deployment_state(id, persisted_state).await;
+                }
+            }
+            let deployment = store.deployment(id).await.unwrap_or(deployment);
+            (
+                StatusCode::OK,
+                Json(json!({"deployment": deployment, "node": response.result})),
+            )
+                .into_response()
+        }
+        Ok(response) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": response.error, "status": "degraded"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": error.to_string(), "status": "degraded"})),
+        )
+            .into_response(),
+    }
 }
 
 async fn update_deployment_state(

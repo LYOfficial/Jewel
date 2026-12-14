@@ -20,11 +20,16 @@ loopback/private network.
 | POST | `/api/v1/import-jobs/{id}/items/{item_id}/run` | Run a bounded, non-interactive mirror clone |
 | GET | `/api/v1/repositories` | List repositories |
 | POST | `/api/v1/repositories` | Create a repository record |
+| GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
+| GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a bounded UTF-8 blob |
+| GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
+| GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
 | GET | `/api/v1/tasks` | List Tasks |
 | POST | `/api/v1/tasks` | Create a Task |
 | GET | `/api/v1/pull-requests` | List persisted Pull Requests |
 | POST | `/api/v1/pull-requests` | Create a Pull Request |
 | GET | `/api/v1/pull-requests/{id}` | Read a Pull Request |
+| GET | `/api/v1/pull-requests/{id}/diff` | Read the bounded Git diff between source and target branches |
 | GET | `/api/v1/pull-requests/{id}/reviews` | List Pull Request reviews |
 | POST | `/api/v1/pull-requests/{id}/reviews` | Submit a review |
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
@@ -40,6 +45,11 @@ loopback/private network.
 | GET/POST | `/api/v1/models` | List or register a ModelProfile without storing an API key |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
+| POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node` |
+| POST | `/api/v1/deployments/{id}/plan` | Parse repository `.jewel/jewel.yml` deployment configuration into a typed node plan |
+| POST | `/api/v1/deployments/{id}/status` | Reconcile deployment state from the target node journal |
+| POST | `/api/v1/deployments/{id}/cancel` | Cancel a running node deployment |
+| POST | `/api/v1/deployments/{id}/renew` | Renew the node deployment lease |
 | GET | `/git/{owner}/{repo}[.git]/info/refs?service=git-upload-pack` | Git Smart HTTP advertisement |
 | POST | `/git/{owner}/{repo}[.git]/git-upload-pack` | Git Smart HTTP fetch transport |
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |

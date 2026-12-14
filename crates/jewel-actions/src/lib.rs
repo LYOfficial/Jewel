@@ -422,24 +422,283 @@ pub fn workflow_paths() -> [&'static str; 3] {
     [".jewel/workflows", ".gitea/workflows", ".github/workflows"]
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+/// Repository-local deployment configuration.  The parser intentionally keeps
+/// the repository file declarative: commands are argv arrays and the planner
+/// only emits a bounded set of node operations.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct JewelConfig {
+    #[serde(default)]
+    pub deploy: Option<DeployConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum DeployStrategy {
     Compose,
     Systemd,
     Script,
 }
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum HealthCheck {
-    Http,
-    Tcp,
-    Command,
-}
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct DeploymentSpec {
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct DeployConfig {
     pub strategy: DeployStrategy,
-    pub health_check: HealthCheck,
-    pub retries: u8,
-    pub stable_successes: u8,
+    #[serde(default)]
+    pub project_dir: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    #[serde(default)]
+    pub compose_file: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub commands: Vec<DeployCommandConfig>,
+    #[serde(default)]
+    pub rollback_commands: Vec<DeployCommandConfig>,
+    #[serde(default)]
+    pub health: Option<HealthCheckConfig>,
+    #[serde(default)]
+    pub rollback_health: Option<HealthCheckConfig>,
+    #[serde(default = "default_deploy_timeout_seconds")]
+    pub timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DeployCommandConfig {
+    pub id: String,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HealthCheckConfig {
+    Tcp {
+        host: String,
+        port: u16,
+        #[serde(default = "default_health_timeout_ms")]
+        timeout_ms: u64,
+    },
+    Http {
+        host: String,
+        port: u16,
+        path: String,
+        #[serde(default = "default_health_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default = "default_expected_status")]
+        expected_status: u16,
+    },
+    Command {
+        command: Vec<String>,
+        #[serde(default = "default_health_timeout_ms")]
+        timeout_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GeneratedDeploymentPlan {
+    pub strategy: DeployStrategy,
+    pub steps: Vec<DeployCommandConfig>,
+    pub rollback_steps: Vec<DeployCommandConfig>,
+    pub health: Option<HealthCheckConfig>,
+    pub rollback_health: Option<HealthCheckConfig>,
+    pub timeout_seconds: u64,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DeploymentConfigError {
+    #[error("deployment YAML is invalid: {0}")]
+    InvalidYaml(String),
+    #[error("deployment configuration is missing the deploy section")]
+    MissingDeploy,
+    #[error("deployment field is invalid: {0}")]
+    InvalidField(String),
+}
+
+const fn default_deploy_timeout_seconds() -> u64 {
+    1_800
+}
+
+const fn default_health_timeout_ms() -> u64 {
+    5_000
+}
+
+const fn default_expected_status() -> u16 {
+    200
+}
+
+pub fn parse_deployment_config(
+    source: &str,
+) -> Result<GeneratedDeploymentPlan, DeploymentConfigError> {
+    let config: JewelConfig = serde_yaml::from_str(source)
+        .map_err(|error| DeploymentConfigError::InvalidYaml(error.to_string()))?;
+    let deploy = config.deploy.ok_or(DeploymentConfigError::MissingDeploy)?;
+    generate_deployment_plan(deploy)
+}
+
+pub fn generate_deployment_plan(
+    config: DeployConfig,
+) -> Result<GeneratedDeploymentPlan, DeploymentConfigError> {
+    if config.timeout_seconds == 0 || config.timeout_seconds > 86_400 {
+        return Err(DeploymentConfigError::InvalidField(
+            "timeout_seconds must be between 1 and 86400".into(),
+        ));
+    }
+    validate_commands(&config.commands, "commands")?;
+    validate_commands(&config.rollback_commands, "rollback_commands")?;
+    let mut steps = Vec::new();
+    match config.strategy {
+        DeployStrategy::Compose => {
+            let project_dir = config
+                .project_dir
+                .as_deref()
+                .ok_or_else(|| missing_field("project_dir"))?;
+            let project_name = config
+                .project_name
+                .as_deref()
+                .ok_or_else(|| missing_field("project_name"))?;
+            validate_absolute_path(project_dir, "project_dir")?;
+            validate_identifier(project_name, "project_name")?;
+            let mut prefix = vec![
+                "docker".into(),
+                "compose".into(),
+                "--project-directory".into(),
+                project_dir.into(),
+                "--project-name".into(),
+                project_name.into(),
+            ];
+            if let Some(file) = config.compose_file.as_deref() {
+                validate_relative_path(file, "compose_file")?;
+                prefix.extend(["-f".into(), file.into()]);
+            }
+            steps.push(DeployCommandConfig {
+                id: "pull".into(),
+                command: [prefix.clone(), vec!["pull".into()]].concat(),
+                environment: BTreeMap::new(),
+            });
+            let mut up = prefix;
+            up.extend(["up".into(), "-d".into()]);
+            if config.service.is_none() {
+                up.push("--remove-orphans".into());
+            }
+            if let Some(service) = config.service.as_deref() {
+                validate_identifier(service, "service")?;
+                up.push(service.into());
+            }
+            steps.push(DeployCommandConfig {
+                id: "switch".into(),
+                command: up,
+                environment: BTreeMap::new(),
+            });
+        }
+        DeployStrategy::Systemd => {
+            let unit = config
+                .unit
+                .as_deref()
+                .ok_or_else(|| missing_field("unit"))?;
+            validate_identifier(unit, "unit")?;
+            steps.push(DeployCommandConfig {
+                id: "restart".into(),
+                command: vec!["systemctl".into(), "restart".into(), unit.into()],
+                environment: BTreeMap::new(),
+            });
+        }
+        DeployStrategy::Script => {
+            if config.commands.is_empty() {
+                return Err(DeploymentConfigError::InvalidField(
+                    "script strategy requires commands".into(),
+                ));
+            }
+        }
+    }
+    steps.extend(config.commands);
+    Ok(GeneratedDeploymentPlan {
+        strategy: config.strategy,
+        steps,
+        rollback_steps: config.rollback_commands,
+        health: config.health,
+        rollback_health: config.rollback_health,
+        timeout_seconds: config.timeout_seconds,
+    })
+}
+
+fn missing_field(field: &str) -> DeploymentConfigError {
+    DeploymentConfigError::InvalidField(format!("{field} is required"))
+}
+
+fn validate_identifier(value: &str, field: &str) -> Result<(), DeploymentConfigError> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+    {
+        return Err(DeploymentConfigError::InvalidField(format!(
+            "{field} contains unsafe characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_absolute_path(value: &str, field: &str) -> Result<(), DeploymentConfigError> {
+    if !value.starts_with('/') || value.contains(['\0', '\r', '\n']) {
+        return Err(DeploymentConfigError::InvalidField(format!(
+            "{field} must be an absolute POSIX path"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_relative_path(value: &str, field: &str) -> Result<(), DeploymentConfigError> {
+    if value.is_empty()
+        || value.starts_with('/')
+        || value.contains(['\0', '\r', '\n'])
+        || value
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(DeploymentConfigError::InvalidField(format!(
+            "{field} must be a safe relative path"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_commands(
+    commands: &[DeployCommandConfig],
+    field: &str,
+) -> Result<(), DeploymentConfigError> {
+    if commands.len() > 64 {
+        return Err(DeploymentConfigError::InvalidField(format!(
+            "{field} contains too many commands"
+        )));
+    }
+    for command in commands {
+        validate_identifier(&command.id, "command id")?;
+        if command.command.is_empty()
+            || command.command.len() > 64
+            || command
+                .command
+                .iter()
+                .any(|argument| argument.is_empty() || argument.contains('\0'))
+        {
+            return Err(DeploymentConfigError::InvalidField(format!(
+                "{field} contains an invalid argv command"
+            )));
+        }
+        if command
+            .environment
+            .keys()
+            .any(|key| key.is_empty() || key.contains(['=', '\0', '\r', '\n']))
+        {
+            return Err(DeploymentConfigError::InvalidField(format!(
+                "{field} contains an invalid environment key"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -549,5 +808,25 @@ mod tests {
             build_job_plan(&workflow),
             Err(WorkflowError::InvalidMatrixAxis { .. })
         ));
+    }
+
+    #[test]
+    fn generates_safe_compose_deployment_plan() {
+        let plan = parse_deployment_config(
+            "deploy:\n  strategy: compose\n  project_dir: /srv/acme\n  project_name: acme\n  health:\n    kind: http\n    host: 127.0.0.1\n    port: 8080\n    path: /healthz\n",
+        )
+        .unwrap();
+        assert_eq!(plan.steps[0].command[0], "docker");
+        assert_eq!(plan.steps[1].command.last().unwrap(), "--remove-orphans");
+        assert!(matches!(plan.health, Some(HealthCheckConfig::Http { .. })));
+    }
+
+    #[test]
+    fn rejects_shell_like_deployment_configuration() {
+        let error = parse_deployment_config(
+            "deploy:\n  strategy: compose\n  project_dir: /srv/acme\n  project_name: 'acme; rm -rf /'\n",
+        )
+        .unwrap_err();
+        assert!(matches!(error, DeploymentConfigError::InvalidField(_)));
     }
 }

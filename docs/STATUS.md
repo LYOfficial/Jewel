@@ -8,10 +8,12 @@
 - 新增 `POST /api/v1/models/{id}/chat`，校验 Run 绑定、消息/输出预算和 120 秒超时，将 OpenAI-compatible 请求转发到 `/v1/chat/completions`，并支持 Anthropic profile 的兼容请求体。
 - 网关转发只读取服务端密文并在内存中解封，响应原样返回状态码和 JSON；请求正文不写入日志或数据库。
 - 增加 reqwest rustls HTTP 客户端依赖，锁文件已更新。
+- Python `jewel-agent` 增加无第三方依赖的 `HttpModel`、受工作区路径约束的 `read/write/edit/glob/search/git` 工具和取消/墙钟预算检查；MockModel 仍用于离线确定性测试。
 
 ### 未实现
 
 - 尚未将网关令牌持久化绑定到 Run，也未完成流式 SSE 透传、用量账单、速率限制和模型能力探测接口。
+- Agent 尚未由 `jewel-node` 启动并接收 NDJSON 事件，群组 worktree、真实 checkpoint ref、审校隔离和外部 ACP 适配仍未实现。
 
 ### 已知问题
 
@@ -19,8 +21,8 @@
 
 ### 测试结果
 
-- 本次变更通过 `cargo check --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check`。
-- GitHub Actions 最新提交 `66eb787` 的 CI 在检查时仍为 `in_progress`；Dependabot alerts API 返回 HTTP 401，无法读取告警明细。
+- 本次变更通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 和 `python -m pytest agent`（8 passed）。
+- GitHub Actions 最新提交 `be937d8` 的 CI 在检查时仍为 `in_progress`；Dependabot alerts API 返回 HTTP 401，无法读取告警明细。
 
 ### 演示命令
 

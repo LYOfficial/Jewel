@@ -11,5 +11,6 @@ from .harness import (
     load_profiles,
     select_candidates,
 )
-from .loop import MockModel, run_loop
+from .loop import HttpModel, MockModel, run_loop
+from .tools import WorkspaceTools
 from .policy import ToolPolicy

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from jewel_agent.checkpoint import checkpoint
 from jewel_agent.loop import MockModel, run_loop
+from jewel_agent.loop import HttpModel
+from jewel_agent.tools import WorkspaceTools
 from jewel_agent.policy import ToolPolicy
 from jewel_agent.prompt import prompt_data
 def test_loop_emits_events():
@@ -10,3 +12,21 @@ def test_boundaries():
     assert prompt_data({"task": "x", "api_token": "bad", "repo": "r"}) == {"task": "x", "repo": "r"}
     state = checkpoint({"token": "secret", "nested": {"password": "p", "ok": 1}})
     assert state["token"] == "[REDACTED]" and state["nested"]["password"] == "[REDACTED]"
+
+
+def test_workspace_tools_confine_paths(tmp_path):
+    tools = WorkspaceTools(tmp_path)
+    tools.write("a.txt", "hello world")
+    assert tools.read("a.txt") == "hello world"
+    assert tools.edit("a.txt", "world", "jewel") == {"path": "a.txt", "replacements": 1}
+    try:
+        tools.read("../outside")
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("workspace escape was accepted")
+
+
+def test_http_model_builds_openai_request():
+    model = HttpModel("http://mock/", "demo", "token")
+    assert model.base_url == "http://mock"

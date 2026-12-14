@@ -1,5 +1,41 @@
 # Jewel 状态
 
+## 2026-12-15 后台 Job 调度与空仓库浏览修复
+
+### 已实现
+
+- Job 持久化执行命令、尝试次数、最大重试次数和调度心跳；服务启动后运行进程内后台调度循环。
+- 调度器按队列顺序原子领取 Job，校验所有矩阵依赖完成后再执行；无 worker 的 Job 保持 `queued`，不伪造执行结果。
+- 提供 Job 取消、重试接口；重试受最大尝试次数限制；心跳超时的孤儿 Job 自动重新排队，耗尽预算后标记失败。
+- 调度执行复用已确认 worker 的 SSH 节点执行与日志脱敏链路；显式执行接口改为 CAS 领取，避免重复执行。
+- 空 bare repository 的代码树 API 返回真实的空状态而不是错误；Git Smart HTTP 仍使用 `/git/{owner}/{repo}.git` canonical URL。
+
+### 未实现
+
+- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量调度、节点侧进程取消和服务端 artifact 上传下载。
+
+### 已知问题
+
+- 当前节点 RPC 一次返回完整 stdout/stderr；SSE 已持久化并可增量读取，但仍不是进程级实时分块回传。
+- 当前调度器按每个 Job 的首个命令执行；工作流多 step 顺序执行和 artifact 绑定仍需继续接入。
+
+### 测试结果
+
+- `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check` 和 `web` 下 `npm run typecheck`、`npm run build` 均通过。
+- 公网旧实例已确认 `/git/LYOfficial/test.git/info/refs?service=git-upload-pack` 返回 HTTP 200；旧镜像尚未包含本节修复。
+
+### 演示命令
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"workflow":"name: CI\non: workflow_dispatch\njobs:\n  build:\n    runs-on: linux\n    steps:\n      - run: echo ok"}' \
+  http://127.0.0.1:3000/api/v1/runs/<id>/jobs
+curl -X POST http://127.0.0.1:3000/api/v1/jobs/<id>/cancel
+curl -X POST -H 'content-type: application/json' -d '{}' \
+  http://127.0.0.1:3000/api/v1/jobs/<id>/retry
+git clone http://127.0.0.1:3000/git/<owner>/<repository>.git
+```
+
 ## 2026-12-14 Job 日志持久化与实时查看
 
 ### 已实现
@@ -11,7 +47,7 @@
 
 ### 未实现
 
-- Job 仍由 API 请求同步派发，尚未接入独立后台调度器、重试/超时清理和产物上传下载。
+- Job 已由服务内后台调度循环接管，并支持重试、取消和孤儿心跳恢复；产物上传下载仍未接入。
 
 ### 已知问题
 
@@ -72,7 +108,7 @@ curl -X POST -H 'content-type: application/json' \
 ### 未实现
 
 - Issue 标签、指派、里程碑和通知仍未接入。
-- Run 接管锁、后台 Job 调度队列、实时日志分段和产物上传仍未接入。
+- Run 接管锁和后台 Job 调度队列已在后续里程碑接入；实时节点日志分块和产物上传仍未接入。
 
 ## 2026-12-14 轻量在线编辑器
 

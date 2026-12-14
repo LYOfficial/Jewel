@@ -1,5 +1,33 @@
 # Jewel 状态
 
+## 2026-12-14 Job 日志持久化与实时查看
+
+### 已实现
+
+- Job 增加 SQLite `job_logs` 分段表，按 Job、序列号和 stdout/stderr/system 流保存日志片段。
+- `GET /api/v1/jobs/{id}/logs?after=N` 支持增量读取；`GET /api/v1/jobs/{id}/logs/stream` 通过 SSE 持续推送新增片段。
+- Job 执行完成后将节点 stdout/stderr 写入日志表，并按请求环境变量进行脱敏；单段日志限制为 1 MiB。
+- Run 详情页可展开 Workflow Job 查看已持久化日志，缺少真实日志时明确显示空状态。
+
+### 未实现
+
+- Job 仍由 API 请求同步派发，尚未接入独立后台调度器、重试/超时清理和产物上传下载。
+
+### 已知问题
+
+- 当前 `exec.spawn` 返回完整 stdout/stderr 后再落库，尚未实现节点侧实时分块回传；SSE 会在片段写入后实时可见。
+
+### 测试结果
+
+- 本地 `cargo fmt --check`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `npm run typecheck` 通过后，远端 Docker release 构建曾发现并修复 `request.env` 所有权错误；修复后的门禁与隔离构建待完成。
+
+### 演示命令
+
+```sh
+curl http://127.0.0.1:3000/api/v1/jobs/<id>/logs
+curl -N http://127.0.0.1:3000/api/v1/jobs/<id>/logs/stream
+```
+
 ## 2026-12-14 Run 人工接管锁
 
 ### 已实现

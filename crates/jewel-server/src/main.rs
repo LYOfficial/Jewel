@@ -2472,7 +2472,7 @@ async fn execute_job(
             params: json!({
                 "argv": request.argv,
                 "cwd": request.cwd,
-                "env": if request.allow_secrets { request.env } else { HashMap::new() },
+                "env": if request.allow_secrets { request.env.clone() } else { HashMap::new() },
                 "timeout_ms": 600_000_u64,
             }),
         })

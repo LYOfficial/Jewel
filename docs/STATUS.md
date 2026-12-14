@@ -1,5 +1,37 @@
 # Jewel 状态
 
+## 2026-12-14 Web 交互补齐与构建验证
+
+### 已实现
+
+- 顶部通知按钮接入可操作的通知中心弹层，展示待人工处理 Run、Run 总数和部署记录，并提供对应导航入口。
+- 移动端增加浮动新建 Task 按钮，沿用原型的底部导航和响应式布局。
+- 仓库页的克隆按钮展示当前仓库真实 Smart HTTP 地址；关注按钮提供可见的关注/已关注状态切换。
+- 统一扩展弹层类型边界，避免把非表单操作误传给资源创建 API；仓库页继续读取真实 Git tree/blob/commit/branch 数据。
+
+### 未实现
+
+- Issue、在线编辑器、SSE 自动刷新和 Run 接管仍未接入持久化后端；Issue 入口会明确提示接口尚未接入。
+
+### 已知问题
+
+- Dependabot alerts API 对当前环境返回 HTTP 401，无法读取具体安全告警；Actions 页面可确认最新 CI #69（commit `e54b4ed`）成功。
+
+### 测试结果
+
+- `npm run typecheck` 通过。
+- `npm run build` 通过，已更新 `web/dist` 静态产物。
+- `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace -- -D warnings`、`cargo fmt --check` 通过。
+- `git diff --check` 通过。
+
+### 演示命令
+
+```sh
+cd web
+npm run typecheck
+npm run build
+```
+
 ## 2026-12-14 部署配置生成、并发门禁与自动回滚
 
 ### 已实现

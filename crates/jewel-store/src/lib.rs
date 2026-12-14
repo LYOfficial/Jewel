@@ -1358,6 +1358,68 @@ impl Store {
         self.deployment(id).await
     }
 
+    /// Atomically claim a queued deployment.  A target server has one active
+    /// deployment at a time; later requests remain observable as queued and
+    /// can be retried after the active deployment reaches a terminal state.
+    pub async fn claim_deployment(&self, id: &str) -> Result<DeploymentRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let current: DeploymentRecord = sqlx::query_as(
+            "SELECT id, run_id, server_id, revision, state, health, rollback_revision, created_at, updated_at FROM deployments WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        if current.state != "queued" {
+            return Err(StoreError::InvalidTransition(format!(
+                "deployment cannot be claimed from {}",
+                current.state
+            )));
+        }
+        let active: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM deployments WHERE server_id = ? AND state IN ('deploying', 'verifying') AND id <> ? LIMIT 1",
+        )
+        .bind(&current.server_id)
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if active.is_some() {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query(
+            "UPDATE deployments SET state = 'deploying', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'queued'",
+        )
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        self.deployment(id).await
+    }
+
+    pub async fn append_run_event(
+        &self,
+        id: &str,
+        state: &str,
+        message: &str,
+    ) -> Result<(), StoreError> {
+        let sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM run_events WHERE run_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(sequence)
+        .bind(state)
+        .bind(message)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn create_job(
         &self,
         id: &str,

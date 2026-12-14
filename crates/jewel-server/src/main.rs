@@ -12,7 +12,9 @@ use axum::{
     Json, Router,
 };
 use clap::{Parser, Subcommand};
-use jewel_actions::{build_job_plan, parse_workflow};
+use jewel_actions::{
+    build_job_plan, parse_deployment_config, parse_workflow, DeployCommandConfig, HealthCheckConfig,
+};
 use jewel_core::{
     mirror_clone_argv, redact_import_text, validate_import_repository_name, validate_import_source,
     ExternalProvider, RunState,
@@ -22,7 +24,8 @@ use jewel_git::{
     merge_bare_ref, read_blob,
 };
 use jewel_node::{
-    DeployIdRequest, DeployPlanRequest, DeployRenewRequest, DockerRpcParams, RpcRequest,
+    DeployIdRequest, DeployPlanRequest, DeployRenewRequest, DeployStep, DeploymentPlan,
+    DockerRpcParams, HealthCheck, RpcRequest,
 };
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
@@ -233,6 +236,10 @@ async fn serve() -> Result<()> {
             post(update_deployment_state),
         )
         .route("/api/v1/deployments/{id}/execute", post(execute_deployment))
+        .route(
+            "/api/v1/deployments/{id}/plan",
+            post(generate_deployment_plan),
+        )
         .route(
             "/api/v1/deployments/{id}/status",
             post(deployment_node_status),
@@ -2168,6 +2175,95 @@ struct ExecuteDeploymentRequest {
     lease_seconds: u64,
 }
 
+#[derive(Debug, Deserialize)]
+struct GenerateDeploymentPlanRequest {
+    config: String,
+    #[serde(default)]
+    plan_id: Option<String>,
+}
+
+fn deployment_step(config: DeployCommandConfig) -> DeployStep {
+    DeployStep {
+        id: config.id,
+        command: config.command,
+        environment: config.environment,
+    }
+}
+
+fn deployment_health(config: Option<HealthCheckConfig>) -> Option<HealthCheck> {
+    config.map(|check| match check {
+        HealthCheckConfig::Tcp {
+            host,
+            port,
+            timeout_ms,
+        } => HealthCheck::Tcp {
+            host,
+            port,
+            timeout_ms,
+        },
+        HealthCheckConfig::Http {
+            host,
+            port,
+            path,
+            timeout_ms,
+            expected_status,
+        } => HealthCheck::Http {
+            host,
+            port,
+            path,
+            timeout_ms,
+            expected_status,
+        },
+        HealthCheckConfig::Command {
+            command,
+            timeout_ms,
+        } => HealthCheck::Command {
+            command,
+            timeout_ms,
+        },
+    })
+}
+
+async fn generate_deployment_plan(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<GenerateDeploymentPlanRequest>,
+) -> impl IntoResponse {
+    let deployment = match store.deployment(&id).await {
+        Ok(deployment) => deployment,
+        Err(error) => return store_error(error),
+    };
+    let generated = match parse_deployment_config(&request.config) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let plan = DeploymentPlan {
+        plan_id: request
+            .plan_id
+            .unwrap_or_else(|| format!("deployment-{}", deployment.id)),
+        revision: deployment.revision.clone(),
+        steps: generated.steps.into_iter().map(deployment_step).collect(),
+        rollback_steps: generated
+            .rollback_steps
+            .into_iter()
+            .map(deployment_step)
+            .collect(),
+        health_check: deployment_health(generated.health),
+        rollback_health_check: deployment_health(generated.rollback_health),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({"deployment": deployment, "plan": plan})),
+    )
+        .into_response()
+}
+
 fn default_deployment_lease() -> u64 {
     300
 }
@@ -2188,6 +2284,15 @@ async fn execute_deployment(
             Json(json!({"error": "deployment plan revision does not match persisted deployment"})),
         )
             .into_response();
+    }
+    if let Err(error) = store.claim_deployment(&id).await {
+        let _ = session.close().await;
+        let status = if matches!(error, StoreError::Conflict) {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return (status, Json(json!({"error": error.to_string()}))).into_response();
     }
     let response = session
         .request(RpcRequest {
@@ -2213,6 +2318,8 @@ async fn execute_deployment(
                 let persisted_state = match state {
                     "running" => "deploying",
                     "succeeded" => "succeeded",
+                    "rolled_back" => "rolled_back",
+                    "rollback_failed" | "verify_failed" => "failed",
                     "failed" | "lease_expired" => "failed",
                     "cancelled" => "rolled_back",
                     _ => "queued",

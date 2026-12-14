@@ -672,6 +672,8 @@ pub struct DeploymentPlan {
     pub rollback_steps: Vec<DeployStep>,
     #[serde(default)]
     pub health_check: Option<HealthCheck>,
+    #[serde(default)]
+    pub rollback_health_check: Option<HealthCheck>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -889,6 +891,9 @@ fn validate_deployment_plan(request: &DeployPlanRequest) -> Result<(), String> {
     if let Some(check) = &request.plan.health_check {
         validate_health_check(check)?;
     }
+    if let Some(check) = &request.plan.rollback_health_check {
+        validate_health_check(check)?;
+    }
     Ok(())
 }
 
@@ -1060,7 +1065,21 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
             write_deployment_journal(&path, &journal)?;
             match execute_rollback_steps(&request.plan.rollback_steps).await {
                 Ok(()) => {
-                    journal.state = "rolled_back".into();
+                    if let Some(rollback_check) = &request.plan.rollback_health_check {
+                        match run_health_check_with_retries(rollback_check).await {
+                            Ok(()) => journal.state = "rolled_back".into(),
+                            Err(rollback_health_error) => {
+                                journal.state = "rollback_failed".into();
+                                journal.last_error = Some(format!(
+                                    "{}; rollback health: {}",
+                                    journal.last_error.unwrap_or_default(),
+                                    rollback_health_error
+                                ));
+                            }
+                        }
+                    } else {
+                        journal.state = "rolled_back".into();
+                    }
                 }
                 Err(rollback_error) => {
                     journal.state = "rollback_failed".into();
@@ -1534,6 +1553,7 @@ mod tests {
             steps: vec![],
             rollback_steps: vec![],
             health_check: None,
+            rollback_health_check: None,
         };
         assert_eq!(plan_action(&plan, None), PlanAction::Apply);
         assert_eq!(plan_action(&plan, Some("r1")), PlanAction::AlreadyApplied);
@@ -1770,6 +1790,7 @@ mod tests {
                 }],
                 rollback_steps: vec![],
                 health_check: None,
+                rollback_health_check: None,
             },
             lease_seconds: 60,
         };
@@ -1791,6 +1812,7 @@ mod tests {
                 steps: Vec::new(),
                 rollback_steps: vec![],
                 health_check: None,
+                rollback_health_check: None,
             },
             lease_seconds: 60,
         })
@@ -1822,6 +1844,7 @@ mod tests {
                     }],
                     rollback_steps: vec![],
                     health_check: None,
+                    rollback_health_check: None,
                 },
                 lease_seconds: 60,
             })
@@ -1846,6 +1869,7 @@ mod tests {
                     }],
                     rollback_steps: vec![],
                     health_check: None,
+                    rollback_health_check: None,
                 },
                 lease_seconds: 60,
             })
@@ -1935,6 +1959,7 @@ mod tests {
                     command: command_that_exits(9),
                     timeout_ms: 100,
                 }),
+                rollback_health_check: None,
             },
             lease_seconds: 60,
         })

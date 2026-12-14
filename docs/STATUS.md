@@ -46,8 +46,8 @@ curl -X POST -H 'content-type: application/json' \
 
 ### 未实现
 
-- Issue 编辑、关闭、评论、标签和指派尚未接入。
-- 在线编辑器、SSE 自动刷新和 Run 接管仍未接入持久化后端。
+- Issue 标签和指派尚未接入。
+- 在线编辑器和 Run 接管仍未接入持久化后端。
 
 ### 已知问题
 
@@ -107,7 +107,7 @@ curl -N -H "authorization: Bearer $JEWEL_API_TOKEN" \
 
 ### 未实现
 
-- 在线编辑器、SSE 自动刷新和 Run 接管仍未接入持久化后端。
+- 在线编辑器和 Run 接管仍未接入持久化后端；SSE 自动刷新已接入 Run 详情页。
 
 ### 已知问题
 
@@ -235,7 +235,7 @@ curl 'http://127.0.0.1:3000/api/v1/repositories/acme/api/commits?ref_name=main&l
 
 ### 未实现
 
-- 在线编辑器、真实 SSE 自动刷新和浏览器截图回归仍未接入；Issue 持久化和网页文件树/文本查看已接入真实 API。
+- 在线编辑器和浏览器截图回归仍未接入；Issue 生命周期、SSE 自动刷新和网页文件树/文本查看已接入真实 API。
 
 ### 已知问题
 

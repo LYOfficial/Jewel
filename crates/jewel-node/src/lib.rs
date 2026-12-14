@@ -140,9 +140,9 @@ async fn start_exec_session(
     let stdout = Arc::new(Mutex::new(Vec::new()));
     let stderr = Arc::new(Mutex::new(Vec::new()));
     let status = Arc::new(Mutex::new(None));
-    if let Some(mut pipe) = stdout_pipe {
+    let stdout_task = if let Some(mut pipe) = stdout_pipe {
         let output = stdout.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let mut buffer = [0_u8; 16 * 1024];
             while let Ok(size) = pipe.read(&mut buffer).await {
                 if size == 0 {
@@ -154,11 +154,13 @@ async fn start_exec_session(
                     output.extend_from_slice(&buffer[..size.min(remaining)]);
                 }
             }
-        });
-    }
-    if let Some(mut pipe) = stderr_pipe {
+        }))
+    } else {
+        None
+    };
+    let stderr_task = if let Some(mut pipe) = stderr_pipe {
         let output = stderr.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let mut buffer = [0_u8; 16 * 1024];
             while let Ok(size) = pipe.read(&mut buffer).await {
                 if size == 0 {
@@ -170,8 +172,10 @@ async fn start_exec_session(
                     output.extend_from_slice(&buffer[..size.min(remaining)]);
                 }
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
     let mut child = child;
     let wait_status = status.clone();
     let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(30_000));
@@ -189,6 +193,12 @@ async fn start_exec_session(
                 -1
             }
         };
+        if let Some(task) = stdout_task {
+            let _ = task.await;
+        }
+        if let Some(task) = stderr_task {
+            let _ = task.await;
+        }
         *wait_status.lock().await = Some(code);
     });
     let session_id = format!("{}-{}", std::process::id(), next_session_id());
@@ -230,14 +240,20 @@ async fn poll_exec_session(request: ExecPollRequest) -> Result<ExecPollResponse,
     let stdout_next = stdout.len() as u64;
     let stderr_next = stderr.len() as u64;
     let status = *session.status.lock().await;
-    Ok(ExecPollResponse {
+    let response = ExecPollResponse {
         session_id: request.session_id,
         status,
         stdout: String::from_utf8_lossy(&stdout[stdout_after..]).into_owned(),
         stderr: String::from_utf8_lossy(&stderr[stderr_after..]).into_owned(),
         stdout_next,
         stderr_next,
-    })
+    };
+    drop(stdout);
+    drop(stderr);
+    if response.status.is_some() {
+        exec_sessions().lock().await.remove(&response.session_id);
+    }
+    Ok(response)
 }
 
 async fn cancel_exec_session(
@@ -247,8 +263,7 @@ async fn cancel_exec_session(
     let session = exec_sessions()
         .lock()
         .await
-        .get(&request.session_id)
-        .cloned()
+        .remove(&request.session_id)
         .ok_or_else(|| NodeRequestError::InvalidParams("unknown exec session".into()))?;
     let cancelled = session
         .cancel

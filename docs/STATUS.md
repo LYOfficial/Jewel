@@ -17,7 +17,7 @@
 
 ### 未实现
 
-- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量与资源容量调度。
+- 调度器已使用 SQLite `scheduler_leases` 实现多实例 leader lease；按标签/容量与资源容量调度仍未实现。
 
 ### 已知问题
 
@@ -26,7 +26,7 @@
 
 ### 测试结果
 
-- 本次变更已通过 `cargo check --workspace --locked`、`cargo build --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check`、`web` 下 `npm run typecheck`、`npm run build` 和 `python -m pytest agent`。
+- 本次变更已通过 `cargo check --workspace --locked`、`cargo build --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check`、`web` 下 `npm run typecheck`、`npm run build` 和 `python -m pytest agent`；新增 scheduler lease 独占/续租测试通过。
 - 远端 `33100` 已切换到提交 `dba547a` 构建的镜像并复用原 SQLite/仓库卷；`/healthz`、`/readyz`、首页、仓库列表、非空仓库 tree/blob/commits/branches 和 Git Smart HTTP 均返回成功。
 
 ### 演示命令

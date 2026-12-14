@@ -524,6 +524,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS job_logs (job_id TEXT NOT NULL REFERENCES jobs(id), sequence INTEGER NOT NULL, stream TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS artifacts (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL, retention_until TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_artifacts (job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL REFERENCES artifacts(digest), name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, digest, name))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS scheduler_leases (name TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at TEXT NOT NULL)").execute(&pool).await?;
         let job_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
                 .fetch_all(&pool)
@@ -2060,6 +2061,36 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    pub async fn acquire_scheduler_lease(
+        &self,
+        name: &str,
+        holder: &str,
+        lease_seconds: i64,
+    ) -> Result<bool, StoreError> {
+        if name.trim().is_empty()
+            || holder.trim().is_empty()
+            || lease_seconds <= 0
+            || lease_seconds > 86_400
+        {
+            return Err(StoreError::InvalidValue("scheduler lease".into()));
+        }
+        sqlx::query(
+            "INSERT INTO scheduler_leases (name, holder, expires_at) VALUES (?, ?, datetime('now', ?)) ON CONFLICT(name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at WHERE scheduler_leases.expires_at <= CURRENT_TIMESTAMP OR scheduler_leases.holder = excluded.holder",
+        )
+        .bind(name)
+        .bind(holder)
+        .bind(format!("+{lease_seconds} seconds"))
+        .execute(&self.pool)
+        .await?;
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT holder FROM scheduler_leases WHERE name = ? AND expires_at > CURRENT_TIMESTAMP",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(current.as_deref() == Some(holder))
+    }
+
     pub async fn update_job_state(
         &self,
         id: &str,
@@ -2491,6 +2522,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn scheduler_lease_is_exclusive_and_renewable() {
+        let path = std::env::temp_dir().join(format!("jewel-lease-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        assert!(store
+            .acquire_scheduler_lease("jobs", "holder-a", 30)
+            .await
+            .unwrap());
+        assert!(!store
+            .acquire_scheduler_lease("jobs", "holder-b", 30)
+            .await
+            .unwrap());
+        assert!(store
+            .acquire_scheduler_lease("jobs", "holder-a", 30)
+            .await
+            .unwrap());
+        sqlx::query(
+            "UPDATE scheduler_leases SET expires_at = datetime('now', '-1 second') WHERE name = 'jobs'",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(store
+            .acquire_scheduler_lease("jobs", "holder-b", 30)
+            .await
+            .unwrap());
         let _ = std::fs::remove_file(path);
     }
 

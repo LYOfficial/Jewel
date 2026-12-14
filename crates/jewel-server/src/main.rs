@@ -2904,8 +2904,17 @@ async fn execute_job(
 /// execution path as the explicit API. The dispatcher also requeues jobs whose
 /// heartbeat expired, making a process restart recoverable.
 async fn job_scheduler(store: Store) {
+    let holder = format!("{}-{}", std::process::id(), uuid::Uuid::now_v7());
     let mut artifact_cleanup_ticks = 0_u8;
     loop {
+        if !store
+            .acquire_scheduler_lease("jobs", &holder, 10)
+            .await
+            .unwrap_or(false)
+        {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
         let _ = store.recover_orphaned_jobs(120).await;
         artifact_cleanup_ticks = artifact_cleanup_ticks.saturating_add(1);
         if artifact_cleanup_ticks >= 30 {

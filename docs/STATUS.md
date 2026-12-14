@@ -7,6 +7,7 @@
 - Run 接管锁持久化到 SQLite，获取时原子检查活动锁、暂停 Agent 并记录事件；租约到期后可重新获取。
 - 归还接口校验锁持有者，持久化备注、提交 ID 和变更摘要，并将 Run 恢复到 `Working`、记录 Agent 继续执行事件。
 - Run 详情页读取接管状态并提供接管/归还入口，展示锁持有者和到期时间；接管期间暂停/取消操作被禁用。
+- 公网实例尚未替换为 `01b0a78` 镜像；部署前需完成远端构建、隔离验证和端口切换。
 
 ### 未实现
 
@@ -18,8 +19,8 @@
 
 ### 测试结果
 
-- `cargo fmt --check`、`cargo check --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `npm run typecheck` 通过。
-- GitHub Actions CI #76（commit `594751b`）通过。
+- `cargo fmt --check`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`npm run typecheck` 和 `npm run build` 通过。
+- GitHub Actions CI #77（commit `01b0a78`）通过；Dependabot alerts API 仍返回 HTTP 401，无法读取告警明细。
 
 ### 演示命令
 

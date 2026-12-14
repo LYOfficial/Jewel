@@ -756,6 +756,31 @@ printf '%s\n' '{"id":1,"method":"deploy.plan","params":{"deployment_id":"demo-1"
 printf '%s\n' '{"id":2,"method":"deploy.status","params":{"deployment_id":"demo-1"}}' | ~/.jewel/bin/jewel-node
 ```
 
+## M2 节点链路探测 RPC
+
+### 已实现
+
+- `jewel-node` 新增 `node.link_probe`，在部署节点本地对指定主机和端口执行带超时的 TCP 连接探测。
+- 返回可达性、毫秒级连接延迟和失败原因，不把链路失败误报为 RPC 崩溃；主机、端口和超时均经过边界校验。
+
+### 未实现
+
+- Jewel 服务端尚未把探测结果持久化到服务器链路指标，也未在部署策略选择和网页服务器详情中展示历史趋势。
+
+### 已知问题
+
+- 探测只测 TCP 建连，不代表 HTTP/TLS 应用层健康；应用层检查仍由部署流水线的健康检查负责。
+
+### 测试结果
+
+- `jewel-node` 单元测试覆盖可达端点、延迟返回和非法端口输入。
+
+### 演示命令
+
+```sh
+printf '%s\n' '{"id":1,"method":"node.link_probe","params":{"host":"127.0.0.1","port":3000,"timeout_ms":1000}}' | ~/.jewel/bin/jewel-node
+```
+
 ## 主页缓存修复与线上 E2E 验证
 
 ### 已实现

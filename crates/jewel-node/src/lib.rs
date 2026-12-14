@@ -8,7 +8,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +67,79 @@ pub struct NodeInfo {
 pub struct NodeHealth {
     pub status: String,
     pub pid: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkProbeRequest {
+    pub host: String,
+    pub port: u16,
+    #[serde(default = "default_link_probe_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkProbeResponse {
+    pub host: String,
+    pub port: u16,
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+const fn default_link_probe_timeout_ms() -> u64 {
+    5_000
+}
+
+fn validate_link_probe_request(request: &LinkProbeRequest) -> Result<(), NodeRequestError> {
+    if request.host.trim().is_empty() || request.host.contains('\0') {
+        return Err(NodeRequestError::InvalidParams(
+            "host must be non-empty and contain no NUL".into(),
+        ));
+    }
+    if request.port == 0 {
+        return Err(NodeRequestError::InvalidParams(
+            "port must be non-zero".into(),
+        ));
+    }
+    if request.timeout_ms == 0 || request.timeout_ms > 60_000 {
+        return Err(NodeRequestError::InvalidParams(
+            "timeout_ms must be between 1 and 60000".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn link_probe(request: LinkProbeRequest) -> Result<LinkProbeResponse, NodeRequestError> {
+    validate_link_probe_request(&request)?;
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_millis(request.timeout_ms),
+        tokio::net::TcpStream::connect((request.host.as_str(), request.port)),
+    )
+    .await;
+    match result {
+        Ok(Ok(_stream)) => Ok(LinkProbeResponse {
+            host: request.host,
+            port: request.port,
+            reachable: true,
+            latency_ms: Some(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+            error: None,
+        }),
+        Ok(Err(error)) => Ok(LinkProbeResponse {
+            host: request.host,
+            port: request.port,
+            reachable: false,
+            latency_ms: None,
+            error: Some(error.to_string()),
+        }),
+        Err(_) => Ok(LinkProbeResponse {
+            host: request.host,
+            port: request.port,
+            reachable: false,
+            latency_ms: None,
+            error: Some("link probe timed out".into()),
+        }),
+    }
 }
 
 #[derive(Debug, Error)]
@@ -190,6 +263,16 @@ pub async fn dispatch_request(
         .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
         "node.info" => serde_json::to_value(node_info().await)
             .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
+        "node.link_probe" => {
+            let params: LinkProbeRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            link_probe(params).await.and_then(|result| {
+                serde_json::to_value(result)
+                    .map_err(|error| NodeRequestError::InvalidParams(error.to_string()))
+            })
+        }
         "exec.spawn" => {
             let params: ExecSpawnRequest = match serde_json::from_value(request.params) {
                 Ok(params) => params,
@@ -1194,6 +1277,37 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(CommandExecutionError::Spawn(_))));
+    }
+
+    #[tokio::test]
+    async fn link_probe_reports_reachable_endpoint_and_rejects_invalid_input() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let response = dispatch_request(RpcRequest {
+            id: 9,
+            method: "node.link_probe".into(),
+            params: serde_json::json!({
+                "host": "127.0.0.1",
+                "port": port,
+                "timeout_ms": 1000
+            }),
+        })
+        .await;
+        let result: LinkProbeResponse = serde_json::from_value(response.result.unwrap()).unwrap();
+        assert!(result.reachable);
+        assert!(result.latency_ms.is_some());
+        assert_eq!(result.error, None);
+
+        let invalid = dispatch_request(RpcRequest {
+            id: 10,
+            method: "node.link_probe".into(),
+            params: serde_json::json!({"host": "127.0.0.1", "port": 0}),
+        })
+        .await;
+        assert_eq!(invalid.error.unwrap().code, -32000);
+        drop(listener);
     }
 
     #[allow(clippy::await_holding_lock)]

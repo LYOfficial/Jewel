@@ -354,7 +354,39 @@ export default function JewelApp() {
     return () => window.removeEventListener("hashchange", readRoute);
   }, [load, readRoute]);
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem("jewel_theme", theme); }, [theme]);
-  useEffect(() => { if (path.startsWith("/run/")) void loadRun(decodeURIComponent(path.slice(5))); else setDetail(null); if (path.startsWith("/pr/")) void loadPr(decodeURIComponent(path.slice(4))); else setPrDetail(null); }, [loadPr, loadRun, path]);
+  useEffect(() => {
+    if (path.startsWith("/run/")) {
+      const id = decodeURIComponent(path.slice(5));
+      void loadRun(id);
+      const controller = new AbortController();
+      void (async () => {
+        try {
+          const headers = new Headers({ accept: "text/event-stream" });
+          const currentToken = localStorage.getItem("jewel_token");
+          if (currentToken) headers.set("authorization", `Bearer ${currentToken}`);
+          const response = await fetch(`/api/v1/runs/${encodeURIComponent(id)}/events/stream`, { headers, signal: controller.signal });
+          if (!response.ok || !response.body) return;
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          while (!controller.signal.aborted) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            buffer += decoder.decode(chunk.value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() || "";
+            if (lines.some((line) => line.startsWith("data:"))) void loadRun(id);
+          }
+        } catch {
+          // The initial event list remains available if the stream disconnects.
+        }
+      })();
+      return () => controller.abort();
+    }
+    setDetail(null);
+    return undefined;
+  }, [loadRun, path]);
+  useEffect(() => { if (path.startsWith("/pr/")) void loadPr(decodeURIComponent(path.slice(4))); else setPrDetail(null); }, [loadPr, path]);
 
   const saveToken = () => { const next = tokenInput.trim(); localStorage.setItem("jewel_token", next); setToken(next); setModal(null); void load(); };
   const login = async (username: string, password: string) => {

@@ -47,9 +47,10 @@ use tokio::{
     io::AsyncWriteExt,
     net::TcpListener as TokioListener,
     process::Command as TokioCommand,
+    sync::mpsc,
     time::{timeout, Duration},
 };
-use tokio_stream as stream;
+use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 #[derive(RustEmbed)]
@@ -2733,21 +2734,37 @@ async fn run_events_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match store.run_events(&id).await {
-        Ok(events) => {
-            let items = stream::iter(events.into_iter().map(|event| {
-                Ok::<Event, std::convert::Infallible>(
-                    Event::default()
-                        .json_data(event)
-                        .expect("event serialization"),
-                )
-            }));
-            Sse::new(items)
-                .keep_alive(KeepAlive::default())
-                .into_response()
-        }
-        Err(error) => store_error(error),
+    if store.run(&id).await.is_err() {
+        return store_error(StoreError::NotFound);
     }
+    let (sender, receiver) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut sequence = 0;
+        loop {
+            match store.run_events(&id).await {
+                Ok(events) => {
+                    for event in events.into_iter().filter(|event| event.sequence > sequence) {
+                        sequence = event.sequence;
+                        let item = Event::default()
+                            .json_data(event)
+                            .expect("event serialization");
+                        if sender
+                            .send(Ok::<Event, std::convert::Infallible>(item))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => return,
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    Sse::new(ReceiverStream::new(receiver))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]

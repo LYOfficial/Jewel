@@ -2026,6 +2026,40 @@ impl Store {
             .await?)
     }
 
+    pub async fn expired_artifacts(&self) -> Result<Vec<ArtifactRecord>, StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT digest, size, media_type, retention_until, created_at FROM artifacts WHERE retention_until <= CURRENT_TIMESTAMP ORDER BY retention_until LIMIT 256",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn remove_expired_artifact(&self, digest: &str) -> Result<bool, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let expired = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM artifacts WHERE digest = ? AND retention_until <= CURRENT_TIMESTAMP",
+        )
+        .bind(digest.to_ascii_lowercase())
+        .fetch_one(&mut *transaction)
+        .await?;
+        if expired == 0 {
+            transaction.commit().await?;
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM job_artifacts WHERE digest = ?")
+            .bind(digest.to_ascii_lowercase())
+            .execute(&mut *transaction)
+            .await?;
+        let result = sqlx::query(
+            "DELETE FROM artifacts WHERE digest = ? AND retention_until <= CURRENT_TIMESTAMP",
+        )
+        .bind(digest.to_ascii_lowercase())
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn update_job_state(
         &self,
         id: &str,
@@ -3031,6 +3065,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.artifacts_for_job(&job.id).await.unwrap().len(), 1);
+        sqlx::query(
+            "UPDATE artifacts SET retention_until = datetime('now', '-1 day') WHERE digest = ?",
+        )
+        .bind(digest)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(store.expired_artifacts().await.unwrap().len(), 1);
+        assert!(store.remove_expired_artifact(digest).await.unwrap());
+        assert!(matches!(
+            store.artifact(digest).await,
+            Err(StoreError::NotFound)
+        ));
+        assert!(store.artifacts_for_job(&job.id).await.unwrap().is_empty());
         let _ = std::fs::remove_file(path);
     }
 

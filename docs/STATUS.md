@@ -13,10 +13,11 @@
 - Job 产物现在有 SQLite 元数据和 Job 绑定，提供分块上传、下载、保留期校验，并通过 worker 节点的 `artifact.put_chunk` / `artifact.get_chunk` RPC 传输；节点支持断点读取。
 - Run 详情的 Workflow Job 面板现在读取真实产物元数据，并明确显示摘要、类型、大小和保留截止时间；没有产物时显示空状态。
 - 节点执行支持持久的 `exec.start` / `exec.poll` / `exec.cancel` 会话；Job 按轮询间隔把 stdout/stderr 增量写入日志，并在取消时终止节点进程。
+- 产物过期回收已接入后台调度器：到期元数据会先在所有已确认 worker 上删除完整文件和未完成分块，远端全部成功后才删除 SQLite 元数据和 Job 绑定。
 
 ### 未实现
 
-- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量与资源容量调度和自动过期产物回收。
+- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量与资源容量调度。
 
 ### 已知问题
 
@@ -25,7 +26,7 @@
 
 ### 测试结果
 
-- 本次变更已通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check`、`web` 下 `npm run typecheck` 和 `python -m pytest agent`。
+- 本次变更已通过 `cargo check --workspace --locked`、`cargo build --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check`、`web` 下 `npm run typecheck`、`npm run build` 和 `python -m pytest agent`。
 - 隔离公网验证实例 `127.0.0.1:33102` 已运行提交 `4d49a0d` 镜像；`/healthz`、`/readyz`、仓库列表、空仓库 tree 和 Git Smart HTTP 均返回成功，正式 `33100` 切换仍待完成。
 
 ### 演示命令
@@ -51,11 +52,11 @@ git clone http://127.0.0.1:3000/git/<owner>/<repository>.git
 
 ### 未实现
 
-- Job 已由服务内后台调度循环接管，并支持重试、取消和孤儿心跳恢复；产物 API 已接入，自动过期回收仍待完成。
+ - Job 已由服务内后台调度循环接管，并支持重试、取消和孤儿心跳恢复；产物 API 已接入，自动过期回收由调度器执行。
 
 ### 已知问题
 
-- 当前 `exec.spawn` 返回完整 stdout/stderr 后再落库，尚未实现节点侧实时分块回传；SSE 会在片段写入后实时可见。
+- 节点执行会话通过 `exec.start` / `exec.poll` / `exec.cancel` 增量回传 stdout/stderr；SSE 会在片段写入后实时可见。
 
 ### 测试结果
 
@@ -1182,7 +1183,7 @@ printf '%s\n' '{"id":1,"method":"node.link_probe","params":{"host":"127.0.0.1","
 
 ### 未实现
 
-- Jewel 服务端尚未把 relay 传输与部署计划、预计耗时和跨地域策略选择串联，也未接入产物过期回收和权限审计。
+- Jewel 服务端已把 relay 传输接入 Job 产物上传/下载和过期回收；部署计划、预计耗时、跨地域策略选择和产物权限审计仍待补齐。
 
 ### 已知问题
 

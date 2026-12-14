@@ -358,6 +358,17 @@ pub struct ArtifactGetChunkResponse {
     pub complete: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactRemoveRequest {
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactRemoveResponse {
+    pub digest: String,
+    pub removed: bool,
+}
+
 const fn default_artifact_chunk_size() -> u64 {
     4 * 1024 * 1024
 }
@@ -699,6 +710,18 @@ pub async fn dispatch_request(
                 Err(error) => return invalid_params_response(id, error.to_string()),
             };
             artifact_get_chunk(params)
+                .map_err(NodeRequestError::Deployment)
+                .and_then(|result| {
+                    serde_json::to_value(result)
+                        .map_err(|error| NodeRequestError::Deployment(error.to_string()))
+                })
+        }
+        "artifact.remove" => {
+            let params: ArtifactRemoveRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            artifact_remove(params)
                 .map_err(NodeRequestError::Deployment)
                 .and_then(|result| {
                     serde_json::to_value(result)
@@ -1168,6 +1191,22 @@ fn artifact_get_chunk(
         total_size,
         data: BASE64.encode(data),
         complete,
+    })
+}
+
+fn artifact_remove(request: ArtifactRemoveRequest) -> Result<ArtifactRemoveResponse, String> {
+    let path = artifact_path(&request.digest)?;
+    let part_path = path.with_extension("part");
+    let removed = path.exists() || part_path.exists();
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+    }
+    if part_path.exists() {
+        std::fs::remove_file(part_path).map_err(|error| error.to_string())?;
+    }
+    Ok(ArtifactRemoveResponse {
+        digest: request.digest.to_ascii_lowercase(),
+        removed,
     })
 }
 
@@ -2141,6 +2180,24 @@ mod tests {
             serde_json::from_value(chunk.result.unwrap()).unwrap();
         assert_eq!(BASE64.decode(chunk.data).unwrap(), content);
         assert!(chunk.complete);
+        let removed = dispatch_request(RpcRequest {
+            id: 15,
+            method: "artifact.remove".into(),
+            params: serde_json::json!({"digest": digest}),
+        })
+        .await;
+        let removed: ArtifactRemoveResponse =
+            serde_json::from_value(removed.result.unwrap()).unwrap();
+        assert!(removed.removed);
+        let have_after_remove = dispatch_request(RpcRequest {
+            id: 16,
+            method: "artifact.have".into(),
+            params: serde_json::json!({"digests": [removed.digest]}),
+        })
+        .await;
+        let have_after_remove: ArtifactHaveResponse =
+            serde_json::from_value(have_after_remove.result.unwrap()).unwrap();
+        assert!(have_after_remove.digests.is_empty());
         let _ = std::fs::remove_dir_all(state_dir);
         std::env::remove_var("JEWEL_NODE_STATE_DIR");
     }

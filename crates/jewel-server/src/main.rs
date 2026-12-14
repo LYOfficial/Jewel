@@ -26,8 +26,9 @@ use jewel_git::{
     GitError,
 };
 use jewel_node::{
-    ArtifactGetChunkRequest, ArtifactPutChunkRequest, DeployIdRequest, DeployPlanRequest,
-    DeployRenewRequest, DeployStep, DeploymentPlan, DockerRpcParams, HealthCheck, RpcRequest,
+    ArtifactGetChunkRequest, ArtifactPutChunkRequest, ArtifactRemoveRequest, DeployIdRequest,
+    DeployPlanRequest, DeployRenewRequest, DeployStep, DeploymentPlan, DockerRpcParams,
+    HealthCheck, RpcRequest,
 };
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
@@ -2642,6 +2643,26 @@ async fn relay_artifact_get_chunk(
     })
 }
 
+async fn relay_artifact_remove(store: &Store, server_id: &str, digest: &str) -> Result<(), String> {
+    let mut session = node_session_for_server(store, server_id).await?;
+    let response = session
+        .request(RpcRequest {
+            id: 1,
+            method: "artifact.remove".into(),
+            params: serde_json::to_value(ArtifactRemoveRequest {
+                digest: digest.to_owned(),
+            })
+            .map_err(|error| error.to_string())?,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let _ = session.close().await;
+    if let Some(error) = response.error {
+        return Err(error.message);
+    }
+    Ok(())
+}
+
 async fn job_logs_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2883,8 +2904,14 @@ async fn execute_job(
 /// execution path as the explicit API. The dispatcher also requeues jobs whose
 /// heartbeat expired, making a process restart recoverable.
 async fn job_scheduler(store: Store) {
+    let mut artifact_cleanup_ticks = 0_u8;
     loop {
         let _ = store.recover_orphaned_jobs(120).await;
+        artifact_cleanup_ticks = artifact_cleanup_ticks.saturating_add(1);
+        if artifact_cleanup_ticks >= 30 {
+            artifact_cleanup_ticks = 0;
+            cleanup_expired_artifacts(&store).await;
+        }
         if let Ok(jobs) = store.queued_jobs(16).await {
             for job in jobs {
                 if job.runner_server_id.is_none() {
@@ -2924,6 +2951,58 @@ async fn job_scheduler(store: Store) {
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn cleanup_expired_artifacts(store: &Store) {
+    let expired = match store.expired_artifacts().await {
+        Ok(items) => items,
+        Err(error) => {
+            tracing::warn!(error = %error, "could not list expired artifacts");
+            return;
+        }
+    };
+    if expired.is_empty() {
+        return;
+    }
+    let servers = match store.servers().await {
+        Ok(items) => items
+            .into_iter()
+            .filter(|server| server.role == "worker" && server.host_key_confirmed != 0)
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            tracing::warn!(error = %error, "could not list artifact workers");
+            return;
+        }
+    };
+    if servers.is_empty() {
+        tracing::warn!("cannot collect expired artifacts without a confirmed worker");
+        return;
+    }
+    for artifact in expired {
+        let mut removed_everywhere = true;
+        for server in &servers {
+            if let Err(error) = relay_artifact_remove(store, &server.id, &artifact.digest).await {
+                removed_everywhere = false;
+                tracing::warn!(
+                    digest = %artifact.digest,
+                    server = %server.id,
+                    error = %error,
+                    "could not remove expired artifact from worker"
+                );
+            }
+        }
+        if removed_everywhere {
+            match store.remove_expired_artifact(&artifact.digest).await {
+                Ok(true) => tracing::info!(digest = %artifact.digest, "expired artifact collected"),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    digest = %artifact.digest,
+                    error = %error,
+                    "could not remove expired artifact metadata"
+                ),
+            }
+        }
     }
 }
 

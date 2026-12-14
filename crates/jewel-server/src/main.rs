@@ -105,10 +105,16 @@ async fn serve() -> Result<()> {
             .join("bootstrap-admin.txt");
         if !bootstrap_file.exists() {
             std::fs::write(
-                bootstrap_file,
+                &bootstrap_file,
                 format!("username=admin\npassword={password}\n"),
             )
             .context("write bootstrap administrator credentials")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(bootstrap_file, std::fs::Permissions::from_mode(0o600))
+                    .context("protect bootstrap administrator credentials")?;
+            }
         }
     }
     let app = Router::new()

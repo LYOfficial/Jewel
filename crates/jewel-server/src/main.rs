@@ -20,8 +20,9 @@ use jewel_core::{
     ExternalProvider, RunState,
 };
 use jewel_git::{
-    bare_repo_path, branches, commit_history, diff_branches, init_bare_with_branch, list_tree,
-    merge_bare_ref, read_blob,
+    bare_repo_path, branch_head, branches, commit_files_cas, commit_history, create_branch_cas,
+    diff_branches, init_bare_with_branch, list_tree, merge_bare_ref, read_blob, FileChange,
+    GitError,
 };
 use jewel_node::{
     DeployIdRequest, DeployPlanRequest, DeployRenewRequest, DeployStep, DeploymentPlan,
@@ -192,7 +193,11 @@ async fn serve() -> Result<()> {
         )
         .route(
             "/api/v1/repositories/{owner}/{repo}/branches",
-            get(repository_branches),
+            get(repository_branches).post(repository_branch),
+        )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/commit",
+            post(repository_commit),
         )
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route(
@@ -1092,6 +1097,33 @@ struct GitBrowseQuery {
     limit: usize,
 }
 
+#[derive(Debug, Deserialize)]
+struct RepositoryCommitRequest {
+    branch: String,
+    expected_head: String,
+    message: String,
+    #[serde(default = "default_issue_author")]
+    author: String,
+    #[serde(default)]
+    author_email: String,
+    changes: Vec<RepositoryFileChange>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepositoryFileChange {
+    path: String,
+    content: Option<String>,
+    #[serde(default)]
+    previous_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepositoryBranchRequest {
+    name: String,
+    #[serde(default = "default_branch")]
+    from_branch: String,
+}
+
 fn default_history_limit() -> usize {
     20
 }
@@ -1192,6 +1224,93 @@ async fn repository_branches(Path((owner, repo)): Path<(String, String)>) -> imp
         )
             .into_response(),
     }
+}
+
+async fn repository_branch(
+    Path((owner, repo)): Path<(String, String)>,
+    Json(request): Json<RepositoryBranchRequest>,
+) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    match create_branch_cas(
+        &path,
+        &request.name,
+        &format!("refs/heads/{}", request.from_branch),
+    ) {
+        Ok(branch) => (StatusCode::CREATED, Json(branch)).into_response(),
+        Err(error) => git_edit_error(error),
+    }
+}
+
+async fn repository_commit(
+    Path((owner, repo)): Path<(String, String)>,
+    Json(request): Json<RepositoryCommitRequest>,
+) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    if request.author_email.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"author_email is required"})),
+        )
+            .into_response();
+    }
+    let current_head = match branch_head(&path, &request.branch) {
+        Ok(head) => head,
+        Err(error) => return git_edit_error(error),
+    };
+    let changes: Vec<FileChange> = request
+        .changes
+        .into_iter()
+        .map(|change| FileChange {
+            path: change.path,
+            content: change.content,
+            previous_path: change.previous_path,
+        })
+        .collect();
+    match commit_files_cas(
+        &path,
+        &request.branch,
+        &request.expected_head,
+        &request.message,
+        &request.author,
+        &request.author_email,
+        &changes,
+    ) {
+        Ok(result) => (StatusCode::CREATED, Json(result)).into_response(),
+        Err(GitError::CasRejected) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "branch changed while editing",
+                "current_head": current_head,
+                "items": changes.iter().map(|change| json!({
+                    "path": change.path,
+                    "content": read_blob(&path, &current_head, &change.path, 4 * 1024 * 1024).ok(),
+                })).collect::<Vec<_>>(),
+            })),
+        )
+            .into_response(),
+        Err(error) => git_edit_error(error),
+    }
+}
+
+fn git_edit_error(error: GitError) -> Response {
+    let status = match error {
+        GitError::ProtectedBranch | GitError::AgentBranch => StatusCode::FORBIDDEN,
+        GitError::CasRejected => StatusCode::CONFLICT,
+        GitError::NotFound => StatusCode::NOT_FOUND,
+        GitError::InvalidPath | GitError::InvalidRef => StatusCode::BAD_REQUEST,
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
 async fn list_repositories(State(store): State<Store>) -> impl IntoResponse {

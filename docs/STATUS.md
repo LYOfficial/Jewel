@@ -11,7 +11,44 @@
 ### 未实现
 
 - Issue 标签、指派、里程碑和通知仍未接入。
-- 在线编辑器、Run 接管锁、后台 Job 调度队列、实时日志分段和产物上传仍未接入。
+- Run 接管锁、后台 Job 调度队列、实时日志分段和产物上传仍未接入。
+
+## 2026-12-14 轻量在线编辑器
+
+### 已实现
+
+- 仓库代码页支持从真实 bare Git 读取文件并进入编辑模式；在默认分支编辑时自动从当前 HEAD 创建 `web-user/<timestamp>` 编辑分支。
+- `POST /api/v1/repositories/{owner}/{repo}/branches` 支持从现有分支创建分支；`POST /api/v1/repositories/{owner}/{repo}/commit` 支持一次提交多个文件的创建、修改、删除和重命名。
+- 提交使用临时 index、`commit-tree` 和 compare-and-swap 更新 ref，不创建工作目录；基准 HEAD 过期返回 `409`，并携带当前 HEAD 及受影响文件的最新内容。
+- 在线编辑器保留真实分支选择、提交信息和失败反馈；受保护默认分支不会被网页直接更新。
+
+### 未实现
+
+- 当前编辑器仍是轻量 textarea，尚未接入 Monaco/CodeMirror 语法高亮、三方冲突选择器、查找替换和多标签页。
+- 当前作者仍使用 `web-user` 默认值；需要后续从认证会话注入真实用户和提交邮箱。
+- Run 接管期间复用同一 worktree 的锁、终端和归还摘要仍未接入。
+
+### 已知问题
+
+- 编辑分支命名使用时间戳，尚未提供分支命名输入和编辑提交后自动创建 PR 的按钮。
+- 文件内容提交上限为单文件 4 MiB；二进制文件暂不支持网页编辑。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo check --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- `npm run typecheck`、`npm run build`、`git diff --check` 通过；`web/dist` 已同步 Rust 内嵌静态资源。
+- GitHub Actions CI #75（commit `c694785`）通过；Dependabot alerts API 当前返回 HTTP 401，无法读取告警明细。
+
+### 演示命令
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"name":"web-user/editor","from_branch":"main"}' \
+  http://127.0.0.1:3000/api/v1/repositories/acme/api/branches
+curl -X POST -H 'content-type: application/json' \
+  -d '{"branch":"web-user/editor","expected_head":"<head>","message":"Update README","author":"web-user","author_email":"web-user@localhost","changes":[{"path":"README.md","content":"updated\n"}]}' \
+  http://127.0.0.1:3000/api/v1/repositories/acme/api/commit
+```
 
 ### 已知问题
 

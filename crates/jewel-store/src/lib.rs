@@ -1424,6 +1424,31 @@ impl Store {
                 current.state, state
             )));
         }
+        if current.state == "queued" && state == "running" {
+            let dependencies: Vec<String> = serde_json::from_str(&current.needs)
+                .map_err(|_| StoreError::InvalidValue("job dependencies".into()))?;
+            for dependency in dependencies {
+                let dependency_state: Option<String> =
+                    sqlx::query_scalar("SELECT state FROM jobs WHERE run_id = ? AND job_key = ?")
+                        .bind(&current.run_id)
+                        .bind(&dependency)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                match dependency_state.as_deref() {
+                    Some("succeeded") => {}
+                    Some(state) => {
+                        return Err(StoreError::InvalidTransition(format!(
+                            "job dependency {dependency} is {state}"
+                        )))
+                    }
+                    None => {
+                        return Err(StoreError::InvalidValue(format!(
+                            "job dependency {dependency} does not exist"
+                        )))
+                    }
+                }
+            }
+        }
         sqlx::query(
             "UPDATE jobs SET state = ?, error = ?, started_at = CASE WHEN ? = 'running' AND started_at IS NULL THEN CURRENT_TIMESTAMP ELSE started_at END, finished_at = CASE WHEN ? IN ('succeeded', 'failed', 'cancelled') THEN CURRENT_TIMESTAMP ELSE finished_at END WHERE id = ?",
         )
@@ -1829,9 +1854,24 @@ mod tests {
             .await
             .unwrap();
         let run = store.create_run("run-1", &task.id).await.unwrap();
+        let build = store
+            .create_job(
+                "job-build",
+                &CreateJobInput {
+                    run_id: &run.id,
+                    workflow_name: "CI",
+                    job_key: "build",
+                    needs: "[]",
+                    matrix: r#"{"os":"linux"}"#,
+                    trust_level: "presubmit",
+                    runner_server_id: None,
+                },
+            )
+            .await
+            .unwrap();
         let job = store
             .create_job(
-                "job-1",
+                "job-test",
                 &CreateJobInput {
                     run_id: &run.id,
                     workflow_name: "CI",
@@ -1845,6 +1885,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(job.state, "queued");
+        assert!(matches!(
+            store.update_job_state(&job.id, "running", None).await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert_eq!(
+            store
+                .update_job_state(&build.id, "running", None)
+                .await
+                .unwrap()
+                .state,
+            "running"
+        );
+        assert!(matches!(
+            store.update_job_state(&build.id, "queued", None).await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        store
+            .update_job_state(&build.id, "succeeded", None)
+            .await
+            .unwrap();
         assert_eq!(
             store
                 .update_job_state(&job.id, "running", None)
@@ -1853,17 +1913,13 @@ mod tests {
                 .state,
             "running"
         );
-        assert!(matches!(
-            store.update_job_state(&job.id, "queued", None).await,
-            Err(StoreError::InvalidTransition(_))
-        ));
         let finished = store
             .update_job_state(&job.id, "succeeded", None)
             .await
             .unwrap();
         assert!(finished.started_at.is_some());
         assert!(finished.finished_at.is_some());
-        assert_eq!(store.jobs_for_run(&run.id).await.unwrap().len(), 1);
+        assert_eq!(store.jobs_for_run(&run.id).await.unwrap().len(), 2);
         drop(store);
         let _ = std::fs::remove_file(path);
     }

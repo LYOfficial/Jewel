@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Persistent storage foundations used by Jewel.
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use argon2::{
+    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
+    Argon2,
+};
+use base64::{
+    engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD},
+    Engine,
+};
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
     XChaCha20Poly1305, XNonce,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
     SqlitePool,
@@ -50,6 +58,13 @@ pub struct UserRecord {
     pub display_name: String,
     pub kind: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthUserRecord {
+    pub user: UserRecord,
+    pub is_superadmin: bool,
+    pub must_change_password: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -337,6 +352,17 @@ impl Store {
             .await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'human', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        let user_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('users')")
+                .fetch_all(&pool)
+                .await?;
+        if !user_columns.iter().any(|column| column == "is_superadmin") {
+            sqlx::query("ALTER TABLE users ADD COLUMN is_superadmin INTEGER NOT NULL DEFAULT 0")
+                .execute(&pool)
+                .await?;
+        }
+        sqlx::query("CREATE TABLE IF NOT EXISTS auth_accounts (user_id TEXT PRIMARY KEY REFERENCES users(id), password_hash TEXT NOT NULL, must_change_password INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS auth_sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS organizations (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS organization_memberships (organization_id TEXT NOT NULL REFERENCES organizations(id), user_id TEXT NOT NULL REFERENCES users(id), role TEXT NOT NULL, PRIMARY KEY (organization_id, user_id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS repositories (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, default_branch TEXT NOT NULL, visibility TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(owner, name))").execute(&pool).await?;
@@ -431,6 +457,151 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    pub async fn user_by_username(&self, username: &str) -> Result<UserRecord, StoreError> {
+        sqlx::query_as(
+            "SELECT id, username, display_name, kind, created_at FROM users WHERE username = ?",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn ensure_bootstrap_admin(&self) -> Result<Option<String>, StoreError> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&self.pool)
+            .await?;
+        if count > 0 {
+            return Ok(None);
+        }
+        let password = random_token(24);
+        let password_hash = hash_password(&password)?;
+        let user_id = uuid::Uuid::now_v7().to_string();
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, kind, is_superadmin) VALUES (?, 'admin', 'Jewel Administrator', 'human', 1)",
+        )
+        .bind(&user_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO auth_accounts (user_id, password_hash, must_change_password) VALUES (?, ?, 1)",
+        )
+        .bind(&user_id)
+        .bind(password_hash)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(Some(password))
+    }
+
+    pub async fn authenticate_user(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<AuthUserRecord, StoreError> {
+        let row = sqlx::query_as::<_, (String, String, String, String, String, i64, String, i64)>(
+            "SELECT u.id, u.username, u.display_name, u.kind, u.created_at, u.is_superadmin, a.password_hash, a.must_change_password FROM users u JOIN auth_accounts a ON a.user_id = u.id WHERE u.username = ?",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::InvalidValue("invalid credentials".into()))?;
+        verify_password(&row.6, password)?;
+        Ok(AuthUserRecord {
+            user: UserRecord {
+                id: row.0,
+                username: row.1,
+                display_name: row.2,
+                kind: row.3,
+                created_at: row.4,
+            },
+            is_superadmin: row.5 != 0,
+            must_change_password: row.7 != 0,
+        })
+    }
+
+    pub async fn create_session(&self, user_id: &str) -> Result<String, StoreError> {
+        let token = random_token(32);
+        sqlx::query(
+            "INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, datetime('now', '+30 days'))",
+        )
+        .bind(hash_token(&token))
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(token)
+    }
+
+    pub async fn session_user(&self, token: &str) -> Result<Option<UserRecord>, StoreError> {
+        Ok(self
+            .session_auth_user(token)
+            .await?
+            .map(|record| record.user))
+    }
+
+    pub async fn session_auth_user(
+        &self,
+        token: &str,
+    ) -> Result<Option<AuthUserRecord>, StoreError> {
+        let row = sqlx::query_as::<_, (String, String, String, String, String, i64, i64)>(
+            "SELECT u.id, u.username, u.display_name, u.kind, u.created_at, u.is_superadmin, a.must_change_password FROM auth_sessions s JOIN users u ON u.id = s.user_id JOIN auth_accounts a ON a.user_id = u.id WHERE s.token_hash = ? AND s.expires_at > CURRENT_TIMESTAMP",
+        )
+        .bind(hash_token(token))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| AuthUserRecord {
+            user: UserRecord {
+                id: row.0,
+                username: row.1,
+                display_name: row.2,
+                kind: row.3,
+                created_at: row.4,
+            },
+            is_superadmin: row.5 != 0,
+            must_change_password: row.6 != 0,
+        }))
+    }
+
+    pub async fn update_credentials(
+        &self,
+        user_id: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<UserRecord, StoreError> {
+        validate_name(username, "username")?;
+        if password.chars().count() < 12 {
+            return Err(StoreError::InvalidValue(
+                "password must contain at least 12 characters".into(),
+            ));
+        }
+        let password_hash = hash_password(password)?;
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("UPDATE users SET username = ?, display_name = ? WHERE id = ?")
+            .bind(username)
+            .bind(username)
+            .bind(user_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(database)
+                    if database.message().to_ascii_lowercase().contains("unique") =>
+                {
+                    StoreError::Conflict
+                }
+                other => StoreError::Database(other),
+            })?;
+        sqlx::query(
+            "UPDATE auth_accounts SET password_hash = ?, must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+        )
+        .bind(password_hash)
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        self.user(user_id).await
     }
 
     pub async fn create_external_identity(
@@ -1255,6 +1426,32 @@ fn validate_name(value: &str, field: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn hash_password(password: &str) -> Result<String, StoreError> {
+    Argon2::default()
+        .hash_password(password.as_bytes())
+        .map(|hash| hash.to_string())
+        .map_err(|_| StoreError::InvalidValue("password hash failed".into()))
+}
+
+fn verify_password(password_hash: &str, password: &str) -> Result<(), StoreError> {
+    let parsed = PasswordHash::new(password_hash)
+        .map_err(|_| StoreError::InvalidValue("invalid credentials".into()))?;
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .map_err(|_| StoreError::InvalidValue("invalid credentials".into()))
+}
+
+fn hash_token(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    hex::encode(digest)
+}
+
+fn random_token(bytes: usize) -> String {
+    let mut value = vec![0_u8; bytes];
+    rand::thread_rng().fill_bytes(&mut value);
+    URL_SAFE_NO_PAD.encode(value)
+}
+
 fn validate_harness_name(value: &str) -> Result<(), StoreError> {
     if value.is_empty()
         || value.len() > 100
@@ -1605,6 +1802,36 @@ mod tests {
         assert_eq!(item.state, "failed");
         assert_eq!(item.error.as_deref(), Some("network unavailable"));
         assert_eq!(store.import_items(&job.id).await.unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_admin_login_session_and_password_change_work() {
+        let path = std::env::temp_dir().join(format!("jewel-auth-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        let password = store.ensure_bootstrap_admin().await.unwrap().unwrap();
+        assert!(password.len() >= 24);
+        let admin = store.authenticate_user("admin", &password).await.unwrap();
+        assert!(admin.is_superadmin);
+        assert!(admin.must_change_password);
+        let token = store.create_session(&admin.user.id).await.unwrap();
+        assert_eq!(
+            store.session_user(&token).await.unwrap().unwrap().username,
+            "admin"
+        );
+        let updated = store
+            .update_credentials(&admin.user.id, "owner", "a-long-password-123")
+            .await
+            .unwrap();
+        assert_eq!(updated.username, "owner");
+        assert!(
+            !store
+                .authenticate_user("owner", "a-long-password-123")
+                .await
+                .unwrap()
+                .must_change_password
+        );
         drop(store);
         let _ = std::fs::remove_file(path);
     }

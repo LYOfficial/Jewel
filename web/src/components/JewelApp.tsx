@@ -15,6 +15,7 @@ type PullRequest = { id: string; repository_id: string; repository_owner: string
 type Review = { id: string; pull_request_id: string; reviewer: string; decision: string; body: string; submitted_at: string };
 type Status = { name: string; status: string; version: string };
 type User = { id: string; username: string; display_name: string; kind: string; created_at: string };
+type AuthResult = { token: string; user: User; is_superadmin: boolean; must_change_password: boolean };
 
 type DataState = { status: Status | null; repositories: Repository[]; tasks: Task[]; runs: Run[]; servers: Server[]; models: Model[]; deployments: Deployment[]; pullRequests: PullRequest[]; users: User[] };
 type DetailState = { run: Run; events: RunEvent[] } | null;
@@ -169,9 +170,19 @@ function DeploymentsPage({ data }: { data: DataState }) { return <><PageHead tit
 
 function AdminPage({ data }: { data: DataState }) { return <><PageHead title="管理" description="审计、用户、组织和实例策略的管理入口。" /><div className="mb-4 grid grid-cols-4 gap-3.5 max-[820px]:grid-cols-2"><Metric icon="users" value={String(data.users.length)} label="用户" delta="持久化" /><Metric icon="book" value={String(data.repositories.length)} label="仓库" delta="实例" kind="ok" /><Metric icon="clock" value="—" label="今日用量" delta="待接入" kind="warn" /><Metric icon="shield" value="GPL" label="许可证" delta="v3-or-later" /></div><div className="grid grid-cols-2 gap-4 max-[820px]:grid-cols-1"><div className="j-card"><CardHead title="用户与组织" /><div className="p-[18px] text-sm">{data.users.length ? data.users.map((user) => <div className="flex items-center gap-3 border-b py-3 last:border-0" style={{ borderColor: "var(--line2)" }} key={user.id}><span className="grid h-8 w-8 place-items-center rounded-full bg-[var(--brand-soft)] text-[var(--brand)]"><Icon name="users" size={16} /></span><span className="flex-1"><b className="block">{user.display_name || user.username}</b><small className="text-xs text-[var(--muted)]">@{user.username} · {user.kind}</small></span></div>) : <Empty title="暂无用户记录" detail="用户 API 已预留，首次安装向导会创建管理员。" />}</div></div><div className="j-card"><CardHead title="全局策略" /><div className="space-y-4 p-[18px] text-sm"><div><b className="block">自动合并</b><span className="text-[var(--muted)]">默认关闭，策略值为 human_required。</span></div><div><b className="block">沙箱</b><span className="text-[var(--muted)]">默认 bubblewrap，无可用时降级 Docker。</span></div><div><b className="block">身份提供商</b><span className="text-[var(--muted)]">v1 使用本地账号和 OAuth，OIDC/LDAP 尚未启用。</span></div></div></div></div></>; }
 
-function SettingsPage({ theme, onTheme, onToken, tokenSet }: { theme: "light" | "dark"; onTheme: () => void; onToken: () => void; tokenSet: boolean }) { return <><PageHead title="个人设置" description="令牌、外观和通知设置保存在当前浏览器。" /><div className="grid grid-cols-[190px_minmax(0,1fr)] gap-4 max-[820px]:grid-cols-1"><div className="j-card p-2"><a className="block rounded-lg bg-[var(--brand-soft)] px-3 py-2 text-sm font-semibold text-[var(--brand)]">资料</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">令牌</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">SSH 公钥</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">通知</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">外观与语言</a></div><div className="space-y-4"><div className="j-card"><CardHead title="访问令牌" /><div className="flex items-center gap-3 p-[18px] text-sm"><span className={`h-2 w-2 rounded-full ${tokenSet ? "bg-[var(--ok)]" : "bg-[var(--bad)]"}`} /><span className="flex-1">{tokenSet ? "当前浏览器已设置 API 令牌" : "尚未设置 API 令牌"}</span><button className="j-btn j-btn-sm" onClick={onToken}>更新令牌</button></div></div><div className="j-card"><CardHead title="外观" /><div className="flex items-center gap-3 p-[18px] text-sm"><span className="flex-1">主题</span><button className="j-btn j-btn-sm" onClick={onTheme}>{theme === "dark" ? "深色" : "浅色"} · 切换</button></div></div></div></div></>; }
+function SettingsPage({ theme, onTheme, onToken, tokenSet, mustChangePassword, onChangePassword }: { theme: "light" | "dark"; onTheme: () => void; onToken: () => void; tokenSet: boolean; mustChangePassword: boolean; onChangePassword: (username: string, password: string) => void }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const submit = (event: FormEvent) => { event.preventDefault(); onChangePassword(username, password); };
+  return <><PageHead title="个人设置" description="令牌、外观和通知设置保存在当前浏览器。" />{mustChangePassword && <form className="j-card mb-4 border-2 p-5" style={{ borderColor: "var(--warn)" }} onSubmit={submit}><h2 className="text-lg font-bold">首次登录需要修改账号和密码</h2><p className="mt-1 text-sm text-[var(--muted)]">请设置新的管理员用户名和至少 12 位密码，完成后才能继续使用 Jewel。</p><div className="mt-4 grid grid-cols-2 gap-3 max-[620px]:grid-cols-1"><Field label="新用户名"><input className="j-input" required minLength={3} value={username} onChange={(event) => setUsername(event.target.value)} placeholder="例如 ly" /></Field><Field label="新密码"><input className="j-input" required minLength={12} type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="至少 12 位" /></Field></div><button className="j-btn j-btn-primary mt-4" type="submit">保存新凭据</button></form>}<div className="grid grid-cols-[190px_minmax(0,1fr)] gap-4 max-[820px]:grid-cols-1"><div className="j-card p-2"><a className="block rounded-lg bg-[var(--brand-soft)] px-3 py-2 text-sm font-semibold text-[var(--brand)]">资料</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">令牌</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">SSH 公钥</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">通知</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">外观与语言</a></div><div className="space-y-4"><div className="j-card"><CardHead title="访问令牌" /><div className="flex items-center gap-3 p-[18px] text-sm"><span className={`h-2 w-2 rounded-full ${tokenSet ? "bg-[var(--ok)]" : "bg-[var(--bad)]"}`} /><span className="flex-1">{tokenSet ? "当前浏览器已设置 API 令牌" : "尚未设置 API 令牌"}</span><button className="j-btn j-btn-sm" onClick={onToken}>更新令牌</button></div></div><div className="j-card"><CardHead title="外观" /><div className="flex items-center gap-3 p-[18px] text-sm"><span className="flex-1">主题</span><button className="j-btn j-btn-sm" onClick={onTheme}>{theme === "dark" ? "深色" : "浅色"} · 切换</button></div></div></div></div></>;
+}
 
-function LoginPage({ onToken }: { onToken: () => void }) { return <div className="j-card mx-auto mt-[12vh] max-w-[480px] p-8 text-center"><img src="/logo.svg" alt="Jewel" className="mx-auto mb-3 h-12 w-12 object-contain" /><h1 className="text-2xl font-bold">登录 Jewel</h1><p className="mt-1 text-sm text-[var(--muted)]">使用本地账号或已配置的 OAuth 提供商继续。</p><button className="j-btn j-btn-primary mt-6 w-full" onClick={onToken}>使用 API 令牌连接</button><p className="mt-4 text-xs text-[var(--muted)]">v1 不启用 OIDC/LDAP。令牌仅保存到当前浏览器。</p></div>; }
+function LoginPage({ onLogin, onToken, error }: { onLogin: (username: string, password: string) => void; onToken: () => void; error: string | null }) {
+  const [username, setUsername] = useState("admin");
+  const [password, setPassword] = useState("");
+  const submit = (event: FormEvent) => { event.preventDefault(); onLogin(username, password); };
+  return <form className="j-card mx-auto mt-[12vh] max-w-[480px] p-8" onSubmit={submit}><img src="/logo.svg" alt="Jewel" className="mx-auto mb-3 h-12 w-12 object-contain" /><h1 className="text-center text-2xl font-bold">登录 Jewel</h1><p className="mt-1 text-center text-sm text-[var(--muted)]">使用本地管理员账号登录，首次登录后必须修改凭据。</p>{error && <div className="mt-4 rounded-lg bg-[var(--bad-soft)] px-3 py-2 text-sm text-[var(--bad)]">{error}</div>}<div className="mt-5 space-y-3"><Field label="用户名"><input className="j-input" required value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" /></Field><Field label="密码"><input className="j-input" required type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" /></Field></div><button className="j-btn j-btn-primary mt-5 w-full" type="submit">登录</button><button className="j-btn mt-2 w-full" type="button" onClick={onToken}>使用部署令牌连接</button><p className="mt-4 text-center text-xs text-[var(--muted)]">令牌登录用于自动化脚本和维护操作。</p></form>;
+}
 function SetupPage({ onToken }: { onToken: () => void }) { return <div className="j-card mx-auto mt-12 max-w-[720px] p-6"><h1 className="text-2xl font-bold">首次安装</h1><p className="mt-1 text-sm text-[var(--muted)]">创建管理员并确认主密钥后，开始使用 Jewel。</p><div className="mt-6 grid grid-cols-3 gap-3 max-[820px]:grid-cols-1">{[["1", "创建管理员", "设置本地登录账号"], ["2", "保护主密钥", "主密钥只在服务端使用"], ["3", "连接 API", "用令牌打开工作台"]].map(([n, title, detail]) => <div className="rounded-xl border p-4" style={{ borderColor: "var(--line)" }} key={n}><b className="text-[var(--brand)]">{n}</b><h2 className="mt-2 font-semibold">{title}</h2><p className="mt-1 text-xs text-[var(--muted)]">{detail}</p></div>)}</div><button className="j-btn j-btn-primary mt-6" onClick={onToken}>开始配置</button></div>; }
 function StatesPage() { return <><PageHead title="状态组件" description="用于验证空、加载、403、出错、离线和沙箱降级状态。" /><div className="grid grid-cols-3 gap-4 max-[820px]:grid-cols-1">{[["空状态", "暂无数据", "创建第一个资源后会显示在这里。"], ["403", "没有访问权限", "请联系管理员授予仓库或服务器权限。"], ["离线", "API 暂时不可达", "检查服务状态和网络连接后重试。"]].map(([label, title, detail]) => <div className="j-card p-5" key={label}><span className="j-chip j-chip-warn">{label}</span><h2 className="mt-3 font-semibold">{title}</h2><p className="mt-1 text-sm text-[var(--muted)]">{detail}</p></div>)}</div></>; }
 
@@ -198,6 +209,7 @@ export default function JewelApp() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("");
   const [adaptationReports, setAdaptationReports] = useState<Record<string, AdaptationReport>>({});
+  const [mustChangePassword, setMustChangePassword] = useState(false);
 
   const readRoute = useCallback(() => {
     const raw = window.location.hash.slice(1).split("?")[0] || "/";
@@ -235,7 +247,12 @@ export default function JewelApp() {
       setApiError(null);
     } catch (error) {
       const message = error instanceof Error ? error.message : "API 请求失败";
-      setApiError(message.includes("authentication") || message.includes("401") ? "API 需要 Bearer 令牌，请设置部署时的访问令牌。" : message);
+      const authenticationError = message.includes("authentication") || message.includes("401");
+      const passwordChangeRequired = message.includes("password change required");
+      setMustChangePassword(passwordChangeRequired);
+      setApiError(authenticationError ? "请使用管理员账号登录，或使用部署令牌连接。" : passwordChangeRequired ? "请先修改首次登录凭据。" : message);
+      if (passwordChangeRequired && window.location.hash !== "#/settings") window.location.hash = "#/settings";
+      else if (authenticationError && window.location.hash !== "#/login") window.location.hash = "#/login";
     }
   }, [api]);
 
@@ -257,6 +274,18 @@ export default function JewelApp() {
   useEffect(() => { if (path.startsWith("/run/")) void loadRun(decodeURIComponent(path.slice(5))); else setDetail(null); if (path.startsWith("/pr/")) void loadPr(decodeURIComponent(path.slice(4))); else setPrDetail(null); }, [loadPr, loadRun, path]);
 
   const saveToken = () => { const next = tokenInput.trim(); localStorage.setItem("jewel_token", next); setToken(next); setModal(null); void load(); };
+  const login = async (username: string, password: string) => {
+    try {
+      const result = await api<AuthResult>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
+      localStorage.setItem("jewel_token", result.token); setToken(result.token); setTokenInput(result.token); setMustChangePassword(result.must_change_password); setApiError(null);
+      window.location.hash = result.must_change_password ? "#/settings" : "#/";
+      await load();
+    } catch (error) { setApiError(error instanceof Error ? error.message : "登录失败"); }
+  };
+  const changePassword = async (username: string, password: string) => {
+    try { await api("/api/v1/auth/change-password", { method: "POST", body: JSON.stringify({ username, password }) }); setMustChangePassword(false); setApiError(null); window.location.hash = "#/"; await load(); }
+    catch (error) { setApiError(error instanceof Error ? error.message : "修改凭据失败"); }
+  };
   const submit = async (type: "task" | "repo" | "server" | "model", payload: Record<string, string | number | boolean>) => {
     try {
       if (type === "task") { const [owner, repository] = String(payload.repository || "").split("/"); const task = await api<Task>("/api/v1/tasks", { method: "POST", body: JSON.stringify({ owner, repository, title: payload.title, description: payload.description, mode: "single", merge_policy: "human_required", max_rework: 2 }) }); await api(`/api/v1/tasks/${task.id}/runs`, { method: "POST", body: "{}" }); }
@@ -283,8 +312,8 @@ export default function JewelApp() {
   else if (path === "/models") content = <ModelsPage data={data} onAdd={() => setModal("model")} onAdapt={adaptModel} reports={adaptationReports} />;
   else if (path === "/deploys") content = <DeploymentsPage data={data} />;
   else if (path === "/admin") content = <AdminPage data={data} />;
-  else if (path === "/settings") content = <SettingsPage theme={theme} onTheme={() => setTheme(theme === "dark" ? "light" : "dark")} onToken={() => setModal("token")} tokenSet={Boolean(token)} />;
-  else if (path === "/login") content = <LoginPage onToken={() => setModal("token")} />;
+  else if (path === "/settings") content = <SettingsPage theme={theme} onTheme={() => setTheme(theme === "dark" ? "light" : "dark")} onToken={() => setModal("token")} tokenSet={Boolean(token)} mustChangePassword={mustChangePassword} onChangePassword={changePassword} />;
+  else if (path === "/login") content = <LoginPage onLogin={login} onToken={() => setModal("token")} error={apiError} />;
   else if (path === "/setup") content = <SetupPage onToken={() => setModal("token")} />;
   else if (path === "/states") content = <StatesPage />;
   else content = <Empty title="页面不存在" detail="请从左侧导航返回工作台。" action={<a className="j-btn j-btn-primary j-btn-sm" href="#/">返回工作台</a>} />;

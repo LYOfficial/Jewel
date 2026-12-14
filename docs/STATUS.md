@@ -844,6 +844,40 @@ COMPOSE_PROJECT_NAME=jewel-e2e sh scripts/e2e-demo.sh
 curl -X POST http://127.0.0.1:3000/api/v1/servers/<server-id>/probe
 ```
 
+## 认证与首次安装登录
+
+### 已实现
+
+- 首次启动在空数据库创建超级管理员 `admin`，随机生成一次性初始密码并写入数据目录的 `bootstrap-admin.txt`，不写入日志或响应。
+- 新增 Argon2 密码哈希、30 天会话令牌、登录和凭据修改 API；会话令牌只保存 SHA-256 摘要。
+- 首次登录返回强制改密状态，网页登录页引导管理员立即设置新的用户名和至少 12 位密码。
+- 兼容原有 `JEWEL_API_TOKEN`，自动化脚本和维护调用继续可用；登录会话也可作为 Bearer 令牌访问受保护 API。
+
+### 未实现
+
+- 尚未提供登出、密码找回、登录失败限速和多因素认证。
+- 普通用户的角色管理和细粒度会话撤销仍待后续权限里程碑。
+
+### 已知问题
+
+- 初始凭据文件由部署管理员通过服务器文件权限保护，完成首次登录后应手动删除该文件。
+- 当前静态部署令牌和用户会话并存，生产环境仍建议只开放 HTTPS 或内网访问。
+
+### 测试结果
+
+- 存储层测试覆盖首次创建、Argon2 登录、会话验证和强制改密。
+- 本地 HTTP 实测首次登录返回 `must_change_password=true`，改密后新用户名登录返回 `false`。
+- `npm run typecheck`、`npm run build` 通过。
+
+### 演示命令
+
+```sh
+cat /data/bootstrap-admin.txt
+curl -X POST http://127.0.0.1:3000/api/v1/auth/login \\
+  -H 'content-type: application/json' \\
+  -d '{"username":"admin","password":"<initial-password>"}'
+```
+
 ## M9 Docker 节点 RPC 第一阶段
 
 ### 已实现

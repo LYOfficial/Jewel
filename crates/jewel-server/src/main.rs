@@ -227,6 +227,14 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs/{id}/events", get(run_events_json))
         .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
         .route("/api/v1/runs/{id}/transition", post(transition_run))
+        .route(
+            "/api/v1/runs/{id}/takeover",
+            get(get_run_takeover).post(acquire_run_takeover),
+        )
+        .route(
+            "/api/v1/runs/{id}/takeover/return",
+            post(return_run_takeover),
+        )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route(
             "/api/v1/runs/{id}/jobs",
@@ -2967,6 +2975,76 @@ struct TransitionRequest {
     state: RunState,
     #[serde(default)]
     message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AcquireTakeoverRequest {
+    #[serde(default = "default_issue_author")]
+    holder: String,
+    #[serde(default = "default_takeover_lease")]
+    lease_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReturnTakeoverRequest {
+    #[serde(default = "default_issue_author")]
+    holder: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    commit_id: Option<String>,
+    #[serde(default)]
+    diff_summary: String,
+}
+
+fn default_takeover_lease() -> u64 {
+    1800
+}
+
+async fn get_run_takeover(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.run_takeover(&id).await {
+        Ok(takeover) => (StatusCode::OK, Json(json!({"takeover": takeover}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn acquire_run_takeover(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<AcquireTakeoverRequest>,
+) -> impl IntoResponse {
+    match store
+        .acquire_run_takeover(
+            &uuid::Uuid::now_v7().to_string(),
+            &id,
+            &request.holder,
+            request.lease_seconds,
+        )
+        .await
+    {
+        Ok(takeover) => (StatusCode::CREATED, Json(json!({"takeover": takeover}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn return_run_takeover(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<ReturnTakeoverRequest>,
+) -> impl IntoResponse {
+    match store
+        .return_run_takeover(
+            &id,
+            &request.holder,
+            &request.note,
+            request.commit_id.as_deref(),
+            &request.diff_summary,
+        )
+        .await
+    {
+        Ok(takeover) => (StatusCode::OK, Json(json!({"takeover": takeover}))).into_response(),
+        Err(error) => store_error(error),
+    }
 }
 
 async fn transition_run(

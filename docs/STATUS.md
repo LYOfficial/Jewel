@@ -1,5 +1,37 @@
 # Jewel 状态
 
+## 2026-12-14 Run 人工接管锁
+
+### 已实现
+
+- Run 接管锁持久化到 SQLite，获取时原子检查活动锁、暂停 Agent 并记录事件；租约到期后可重新获取。
+- 归还接口校验锁持有者，持久化备注、提交 ID 和变更摘要，并将 Run 恢复到 `Working`、记录 Agent 继续执行事件。
+- Run 详情页读取接管状态并提供接管/归还入口，展示锁持有者和到期时间；接管期间暂停/取消操作被禁用。
+
+### 未实现
+
+- 接管锁目前保护 Run 状态和 API 级工作区语义，尚未与真实 Agent worker、终端进程或文件系统 worktree 互斥绑定。
+
+### 已知问题
+
+- 当前网页作者仍使用 `web-user`，归还变更摘要由网页提交；认证身份和在线编辑提交关联仍需统一。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo check --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `npm run typecheck` 通过。
+- GitHub Actions CI #76（commit `594751b`）通过。
+
+### 演示命令
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"holder":"web-user","lease_seconds":1800}' \
+  http://127.0.0.1:3000/api/v1/runs/<id>/takeover
+curl -X POST -H 'content-type: application/json' \
+  -d '{"holder":"web-user","note":"reviewed","commit_id":"abc123","diff_summary":"README updated"}' \
+  http://127.0.0.1:3000/api/v1/runs/<id>/takeover/return
+```
+
 ## 2026-12-14 Issue 生命周期与公网部署
 
 ### 已实现

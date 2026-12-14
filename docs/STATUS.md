@@ -722,6 +722,119 @@ cargo test -p jewel-store -p jewel-server
 ```sh
 docker compose up -d --build
 curl -I http://127.0.0.1:3000/logo.svg
+
+## M3 Workflow Job 持久化与矩阵展开
+
+### 已实现
+
+- 工作流解析结果现在按依赖顺序展开为可持久化的 Job 实例。
+- 支持 strategy.matrix 与兼容的顶层 matrix，包含笛卡尔积、include、exclude，单个 Job 最多 256 个组合。
+- 新增 Run Job API，可创建、查询和推进 Job，记录信任级别、矩阵参数、运行节点、错误及起止时间。
+- Job 状态迁移限制为 queued → running → succeeded/failed/cancelled，非法迁移返回冲突。
+
+### 未实现
+
+- Job 目前完成计划、持久化和依赖门禁，尚未由调度器自动分配到 SSH 节点执行。
+- needs 依赖已保存到每个 Job 记录中，Job 启动时会检查所有前置实例已成功。
+
+### 已知问题
+
+- 工作流文件仍由 API 请求体提供，仓库内 .github/workflows 自动发现和提交触发器接入留待后续。
+- include 的合并规则采用确定性子集展开，复杂表达式和动态矩阵暂不支持。
+
+### 测试结果
+
+- cargo fmt --all
+- cargo test -p jewel-actions -p jewel-store --offline，7 + 9 项通过
+- cargo check -p jewel-server --offline 通过
+
+### 演示命令
+
+- POST /api/v1/runs/<run-id>/jobs，提交包含 strategy.matrix 的 workflow YAML。
+- GET /api/v1/runs/<run-id>/jobs，查看按依赖顺序生成的 Job 实例。
+```
+
+## M3 跨地域部署节点 journal 与租约 RPC
+
+### 已实现
+
+- `jewel-node` 新增 `deploy.plan`、`deploy.status`、`deploy.cancel` 和 `deploy.renew` 四个 NDJSON RPC 方法。
+- 部署计划使用固定参数数组执行，按步骤写入原子替换的 JSON journal，记录 revision、下一步骤、已完成步骤、失败原因和租约过期时间。
+- 重复提交相同 `deployment_id`、`plan_id` 和 revision 会返回已有 journal；同一 deployment ID 复用其他 revision 会被拒绝。
+- 部署 ID 和步骤 ID 仅允许安全字符，租约限制为 1 秒至 24 小时；运行中的租约过期会转为 `lease_expired`，已完成步骤不会重复执行。
+- journal 默认保存在 `JEWEL_NODE_STATE_DIR/deploys`，未配置时使用 `~/.jewel/deploys`，便于节点重启后查询状态。
+
+### 未实现
+
+- Jewel 服务端尚未把部署计划持久化到自身数据库，也未把 SSH 节点 journal 与网页部署中心串联成完整的实时编排流程。
+- 当前取消操作在正在执行的外部进程完成后生效，尚未提供远程进程信号和 SSE 进度流。
+
+### 已知问题
+
+- journal 文件依赖节点本地文件系统，跨节点复制和多副本一致性仍需后续存储设计。
+- 部署步骤输出只保留失败摘要，成功步骤的完整日志仍需接入受控日志存储。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo build --workspace --locked`、`cargo test -p jewel-node --locked`、`cargo check --workspace --locked` 和 `cargo clippy --workspace --all-targets --locked -- -D warnings` 通过。
+- 新增重复计划幂等、revision 冲突、非法 ID、失败步骤、取消、租约过期和续租单元测试，共 13 项 jewel-node 测试通过。
+
+### 演示命令
+
+```sh
+printf '%s\n' '{"id":1,"method":"deploy.plan","params":{"deployment_id":"demo-1","plan":{"plan_id":"plan-1","revision":"rev-1","steps":[]},"lease_seconds":300}}' | ~/.jewel/bin/jewel-node
+printf '%s\n' '{"id":2,"method":"deploy.status","params":{"deployment_id":"demo-1"}}' | ~/.jewel/bin/jewel-node
+```
+
+## M2 节点链路探测 RPC
+
+### 已实现
+
+- `jewel-node` 新增 `node.link_probe`，在部署节点本地对指定主机和端口执行带超时的 TCP 连接探测。
+- 返回可达性、毫秒级连接延迟和失败原因，不把链路失败误报为 RPC 崩溃；主机、端口和超时均经过边界校验。
+
+### 未实现
+
+- Jewel 服务端尚未把探测结果持久化到服务器链路指标，也未在部署策略选择和网页服务器详情中展示历史趋势。
+
+### 已知问题
+
+- 探测只测 TCP 建连，不代表 HTTP/TLS 应用层健康；应用层检查仍由部署流水线的健康检查负责。
+
+### 测试结果
+
+- `jewel-node` 单元测试覆盖可达端点、延迟返回和非法端口输入。
+
+### 演示命令
+
+```sh
+printf '%s\n' '{"id":1,"method":"node.link_probe","params":{"host":"127.0.0.1","port":3000,"timeout_ms":1000}}' | ~/.jewel/bin/jewel-node
+```
+
+## M3 relay 产物分块传输
+
+### 已实现
+
+- `jewel-node` 新增 `artifact.have` 和 `artifact.put_chunk`，使用 SHA-256 内容寻址目录保存产物。
+- 分块写入支持 offset、断点续传、最多 4 MiB 解码块、`identity`/`zstd` 编码和完成时摘要校验；校验通过后原子改名为最终产物。
+- 产物目录位于节点状态目录的 `artifacts/` 下，控制通道断开后已写入的分块可以继续使用。
+
+### 未实现
+
+- Jewel 服务端尚未把 relay 传输与部署计划、预计耗时和跨地域策略选择串联，也未接入产物过期回收和权限审计。
+
+### 已知问题
+
+- 当前分块元数据只通过文件长度推断已接收范围，未保存稀疏块 bitmap；调用方应按顺序上传分块，或在完成前重新发送缺失范围。
+
+### 测试结果
+
+- `jewel-node` 单元测试覆盖两段分块续传、最终 SHA-256 校验和 `artifact.have` 命中，共 15 项测试通过。
+
+### 演示命令
+
+```sh
+printf '%s\n' '{"id":1,"method":"artifact.have","params":{"digests":["<sha256>"]}}' | ~/.jewel/bin/jewel-node
 ```
 
 ## 主页缓存修复与线上 E2E 验证
@@ -936,4 +1049,33 @@ curl -X POST http://127.0.0.1:3000/api/v1/servers/<server-id>/docker \\
 ```sh
 docker compose up -d --build
 curl -I http://127.0.0.1:3000/logo.svg
+```
+
+## M6 Run 详情工作流任务展示
+
+### 已实现
+
+- Run 详情页读取 `GET /api/v1/runs/{id}/jobs`，展示工作流任务、矩阵实例、前置依赖、信任级别和任务状态。
+- 任务状态沿用原型的成功、进行中、告警和失败颜色语义，queued/running 状态显示动态提示。
+- 没有工作流任务时展示明确空状态，不使用前端模拟任务数据。
+
+### 未实现
+
+- Job 详情、实时状态推送、日志和任务手动重试尚未接入页面。
+
+### 已知问题
+
+- 当前页面使用一次性加载，Job 状态变化需要重新进入 Run 详情或刷新页面。
+
+### 测试结果
+
+- `npm run typecheck` 通过。
+- `npm run build` 通过，已重新生成 `web/dist` 静态资源。
+
+### 演示命令
+
+```sh
+cd web
+npm run typecheck
+npm run build
 ```

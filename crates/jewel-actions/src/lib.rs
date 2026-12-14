@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Offline-safe workflow parsing and deployment policy primitives.
 
-use serde::Deserialize;
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -23,6 +23,12 @@ pub struct Workflow {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct JobStrategy {
+    #[serde(default)]
+    pub matrix: Option<serde_yaml::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Job {
     pub needs: Option<Needs>,
     #[serde(rename = "runs-on", alias = "runs_on")]
@@ -31,6 +37,8 @@ pub struct Job {
     pub env: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub matrix: Option<serde_yaml::Value>,
+    #[serde(default)]
+    pub strategy: Option<JobStrategy>,
     #[serde(rename = "if", default)]
     pub condition: Option<String>,
 }
@@ -72,6 +80,28 @@ pub enum WorkflowError {
     DependencyCycle(String),
     #[error("job `{job}` depends on unknown job `{dependency}`")]
     UnknownDependency { job: String, dependency: String },
+    #[error("job {job} matrix must be a mapping")]
+    InvalidMatrix { job: String },
+    #[error("job {job} matrix axis {axis} must be a non-empty list of scalar values")]
+    InvalidMatrixAxis { job: String, axis: String },
+    #[error("job {job} matrix contains too many combinations")]
+    MatrixTooLarge { job: String },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct JobInstance {
+    pub key: String,
+    pub matrix: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WorkflowJobPlan {
+    pub job_name: String,
+    pub needs: Vec<String>,
+    pub runs_on: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub condition: Option<String>,
+    pub instances: Vec<JobInstance>,
 }
 
 pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
@@ -190,6 +220,172 @@ pub fn execution_order(workflow: &Workflow) -> Result<Vec<String>, WorkflowError
         visit(name, workflow, &mut visiting, &mut visited, &mut order)?;
     }
     Ok(order)
+}
+
+/// Expand a workflow into deterministic, persistable job instances.
+pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, WorkflowError> {
+    execution_order(workflow)?
+        .into_iter()
+        .map(|job_name| {
+            let job = &workflow.jobs[&job_name];
+            let needs = match job.needs.as_ref() {
+                Some(Needs::One(value)) => vec![value.clone()],
+                Some(Needs::Many(values)) => values.clone(),
+                None => Vec::new(),
+            };
+            Ok(WorkflowJobPlan {
+                job_name: job_name.clone(),
+                needs,
+                runs_on: job.runs_on.clone(),
+                env: job.env.clone().unwrap_or_default(),
+                condition: job.condition.clone(),
+                instances: expand_matrix(
+                    &job_name,
+                    job.strategy
+                        .as_ref()
+                        .and_then(|strategy| strategy.matrix.as_ref())
+                        .or(job.matrix.as_ref()),
+                )?,
+            })
+        })
+        .collect()
+}
+
+fn scalar_value(value: &serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::String(value) => Some(value.clone()),
+        serde_yaml::Value::Bool(value) => Some(value.to_string()),
+        serde_yaml::Value::Number(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn map_values(value: &serde_yaml::Value) -> Option<BTreeMap<String, String>> {
+    let serde_yaml::Value::Mapping(mapping) = value else {
+        return None;
+    };
+    mapping
+        .iter()
+        .map(|(key, value)| Some((key.as_str()?.to_owned(), scalar_value(value)?)))
+        .collect()
+}
+
+fn matrix_instance_key(job_name: &str, matrix: &BTreeMap<String, String>) -> String {
+    if matrix.is_empty() {
+        return job_name.to_owned();
+    }
+    let values = matrix
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{job_name}[{values}]")
+}
+
+fn expand_matrix(
+    job_name: &str,
+    matrix: Option<&serde_yaml::Value>,
+) -> Result<Vec<JobInstance>, WorkflowError> {
+    let Some(matrix) = matrix else {
+        return Ok(vec![JobInstance {
+            key: job_name.to_owned(),
+            matrix: BTreeMap::new(),
+        }]);
+    };
+    let serde_yaml::Value::Mapping(mapping) = matrix else {
+        return Err(WorkflowError::InvalidMatrix {
+            job: job_name.to_owned(),
+        });
+    };
+    let mut axes = BTreeMap::<String, Vec<String>>::new();
+    let mut include = Vec::<BTreeMap<String, String>>::new();
+    let mut exclude = Vec::<BTreeMap<String, String>>::new();
+    for (key, value) in mapping {
+        let Some(key) = key.as_str() else {
+            return Err(WorkflowError::InvalidMatrix {
+                job: job_name.to_owned(),
+            });
+        };
+        if key == "include" || key == "exclude" {
+            let serde_yaml::Value::Sequence(items) = value else {
+                return Err(WorkflowError::InvalidMatrix {
+                    job: job_name.to_owned(),
+                });
+            };
+            let target = if key == "include" {
+                &mut include
+            } else {
+                &mut exclude
+            };
+            for item in items {
+                let Some(item) = map_values(item) else {
+                    return Err(WorkflowError::InvalidMatrix {
+                        job: job_name.to_owned(),
+                    });
+                };
+                target.push(item);
+            }
+            continue;
+        }
+        let serde_yaml::Value::Sequence(values) = value else {
+            return Err(WorkflowError::InvalidMatrixAxis {
+                job: job_name.to_owned(),
+                axis: key.to_owned(),
+            });
+        };
+        let values = values.iter().map(scalar_value).collect::<Option<Vec<_>>>();
+        let Some(values) = values.filter(|values| !values.is_empty()) else {
+            return Err(WorkflowError::InvalidMatrixAxis {
+                job: job_name.to_owned(),
+                axis: key.to_owned(),
+            });
+        };
+        axes.insert(key.to_owned(), values);
+    }
+
+    let mut combinations = vec![BTreeMap::new()];
+    for (axis, values) in axes {
+        let mut next = Vec::new();
+        for current in &combinations {
+            for value in &values {
+                let mut item = current.clone();
+                item.insert(axis.clone(), value.clone());
+                next.push(item);
+                if next.len() > 256 {
+                    return Err(WorkflowError::MatrixTooLarge {
+                        job: job_name.to_owned(),
+                    });
+                }
+            }
+        }
+        combinations = next;
+    }
+    combinations.retain(|item| {
+        !exclude.iter().any(|excluded| {
+            excluded
+                .iter()
+                .all(|(key, value)| item.get(key) == Some(value))
+        })
+    });
+    for item in include {
+        if !combinations.iter().any(|current| current == &item) {
+            combinations.push(item);
+        }
+    }
+    if combinations.is_empty() {
+        return Err(WorkflowError::InvalidMatrix {
+            job: job_name.to_owned(),
+        });
+    }
+    let mut seen = BTreeSet::new();
+    Ok(combinations
+        .into_iter()
+        .map(|matrix| JobInstance {
+            key: matrix_instance_key(job_name, &matrix),
+            matrix,
+        })
+        .filter(|instance| seen.insert(instance.key.clone()))
+        .collect())
 }
 
 pub fn changed_paths_match(patterns: &[String], changed_paths: &[String]) -> bool {
@@ -312,5 +508,46 @@ mod tests {
             choose_transport(100 * 1024 * 1024, 300, 1000),
             TransportStrategy::Registry
         );
+    }
+
+    #[test]
+    fn expands_matrix_in_dependency_order() {
+        let workflow = parse_workflow(
+            "name: CI\non: pull_request\njobs:\n  test:\n    needs: build\n    strategy:\n      matrix:\n        rust: [stable, beta]\n    steps:\n      - run: cargo test\n  build:\n    steps:\n      - run: cargo build\n",
+        )
+        .unwrap();
+        let plan = build_job_plan(&workflow).unwrap();
+        assert_eq!(plan[0].job_name, "build");
+        assert_eq!(plan[1].job_name, "test");
+        assert_eq!(plan[1].instances.len(), 2);
+    }
+
+    #[test]
+    fn expands_legacy_matrix_and_applies_exclude_and_include() {
+        let workflow = parse_workflow(
+            "jobs:\n  test:\n    matrix:\n      os: [linux, windows]\n      rust: [stable, beta]\n      exclude:\n        - os: windows\n          rust: beta\n      include:\n        - os: macos\n          rust: stable\n    steps:\n      - run: true\n",
+        )
+        .unwrap();
+        let plan = build_job_plan(&workflow).unwrap();
+        let instances = &plan[0].instances;
+        assert_eq!(instances.len(), 4);
+        assert!(instances
+            .iter()
+            .any(|item| item.key == "test[os=macos,rust=stable]"));
+        assert!(!instances
+            .iter()
+            .any(|item| item.key == "test[os=windows,rust=beta]"));
+    }
+
+    #[test]
+    fn rejects_non_scalar_matrix_values() {
+        let workflow = parse_workflow(
+            "jobs:\n  test:\n    matrix:\n      os: [[linux]]\n    steps:\n      - run: true\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            build_job_plan(&workflow),
+            Err(WorkflowError::InvalidMatrixAxis { .. })
+        ));
     }
 }

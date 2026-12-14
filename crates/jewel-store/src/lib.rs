@@ -192,6 +192,23 @@ pub struct DeploymentRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct JobRecord {
+    pub id: String,
+    pub run_id: String,
+    pub workflow_name: String,
+    pub job_key: String,
+    pub needs: String,
+    pub matrix: String,
+    pub state: String,
+    pub trust_level: String,
+    pub runner_server_id: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct ExternalIdentityRecord {
     pub id: String,
     pub user_id: String,
@@ -312,6 +329,17 @@ pub struct CreateDeploymentInput<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct CreateJobInput<'a> {
+    pub run_id: &'a str,
+    pub workflow_name: &'a str,
+    pub job_key: &'a str,
+    pub needs: &'a str,
+    pub matrix: &'a str,
+    pub trust_level: &'a str,
+    pub runner_server_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateExternalIdentityInput<'a> {
     pub user_id: &'a str,
     pub provider: &'a str,
@@ -393,6 +421,16 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS harness_adaptation_reports (id TEXT PRIMARY KEY, model_id TEXT NOT NULL REFERENCES model_profiles(id), selected_harness TEXT NOT NULL, status TEXT NOT NULL, score INTEGER NOT NULL, checks TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
+        let job_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
+                .fetch_all(&pool)
+                .await?;
+        if !job_columns.iter().any(|column| column == "needs") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN needs TEXT NOT NULL DEFAULT '[]'")
+                .execute(&pool)
+                .await?;
+        }
         Ok(Self { pool })
     }
     pub fn pool(&self) -> &SqlitePool {
@@ -1320,6 +1358,119 @@ impl Store {
         self.deployment(id).await
     }
 
+    pub async fn create_job(
+        &self,
+        id: &str,
+        input: &CreateJobInput<'_>,
+    ) -> Result<JobRecord, StoreError> {
+        self.run(input.run_id).await?;
+        if input.workflow_name.trim().is_empty()
+            || input.job_key.trim().is_empty()
+            || !matches!(input.trust_level, "presubmit" | "postsubmit" | "periodic")
+        {
+            return Err(StoreError::InvalidValue("job fields".into()));
+        }
+        if let Some(server_id) = input.runner_server_id {
+            self.server(server_id).await?;
+        }
+        sqlx::query(
+            "INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, trust_level, runner_server_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(input.run_id)
+        .bind(input.workflow_name)
+        .bind(input.job_key)
+        .bind(input.needs)
+        .bind(input.matrix)
+        .bind(input.trust_level)
+        .bind(input.runner_server_id)
+        .execute(&self.pool)
+        .await?;
+        self.job(id).await
+    }
+
+    pub async fn job(&self, id: &str) -> Result<JobRecord, StoreError> {
+        sqlx::query_as(
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, state, trust_level, runner_server_id, error, created_at, started_at, finished_at FROM jobs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn jobs_for_run(&self, run_id: &str) -> Result<Vec<JobRecord>, StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, state, trust_level, runner_server_id, error, created_at, started_at, finished_at FROM jobs WHERE run_id = ? ORDER BY created_at, job_key",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn update_job_state(
+        &self,
+        id: &str,
+        state: &str,
+        error: Option<&str>,
+    ) -> Result<JobRecord, StoreError> {
+        if !matches!(
+            state,
+            "queued" | "running" | "succeeded" | "failed" | "cancelled"
+        ) {
+            return Err(StoreError::InvalidValue("job state".into()));
+        }
+        let current = self.job(id).await?;
+        let allowed = match (current.state.as_str(), state) {
+            (from, to) if from == to => true,
+            ("queued", "running" | "cancelled") => true,
+            ("running", "succeeded" | "failed" | "cancelled") => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(StoreError::InvalidTransition(format!(
+                "job cannot move from {} to {}",
+                current.state, state
+            )));
+        }
+        if current.state == "queued" && state == "running" {
+            let dependencies: Vec<String> = serde_json::from_str(&current.needs)
+                .map_err(|_| StoreError::InvalidValue("job dependencies".into()))?;
+            for dependency in dependencies {
+                let dependency_state: Option<String> =
+                    sqlx::query_scalar("SELECT state FROM jobs WHERE run_id = ? AND job_key = ?")
+                        .bind(&current.run_id)
+                        .bind(&dependency)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                match dependency_state.as_deref() {
+                    Some("succeeded") => {}
+                    Some(state) => {
+                        return Err(StoreError::InvalidTransition(format!(
+                            "job dependency {dependency} is {state}"
+                        )))
+                    }
+                    None => {
+                        return Err(StoreError::InvalidValue(format!(
+                            "job dependency {dependency} does not exist"
+                        )))
+                    }
+                }
+            }
+        }
+        sqlx::query(
+            "UPDATE jobs SET state = ?, error = ?, started_at = CASE WHEN ? = 'running' AND started_at IS NULL THEN CURRENT_TIMESTAMP ELSE started_at END, finished_at = CASE WHEN ? IN ('succeeded', 'failed', 'cancelled') THEN CURRENT_TIMESTAMP ELSE finished_at END WHERE id = ?",
+        )
+        .bind(state)
+        .bind(error)
+        .bind(state)
+        .bind(state)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.job(id).await
+    }
+
     pub async fn run(&self, id: &str) -> Result<RunRecord, StoreError> {
         sqlx::query_as("SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?")
             .bind(id).fetch_optional(&self.pool).await?.ok_or(StoreError::NotFound)
@@ -1684,6 +1835,100 @@ mod tests {
                 .state,
             "rolled_back"
         );
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn workflow_jobs_have_validated_lifecycle() {
+        let path = std::env::temp_dir().join(format!("jewel-jobs-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let task = store
+            .create_task(
+                "task-1",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "workflow",
+                    description: "persist jobs",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 2,
+                },
+            )
+            .await
+            .unwrap();
+        let run = store.create_run("run-1", &task.id).await.unwrap();
+        let build = store
+            .create_job(
+                "job-build",
+                &CreateJobInput {
+                    run_id: &run.id,
+                    workflow_name: "CI",
+                    job_key: "build",
+                    needs: "[]",
+                    matrix: r#"{"os":"linux"}"#,
+                    trust_level: "presubmit",
+                    runner_server_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let job = store
+            .create_job(
+                "job-test",
+                &CreateJobInput {
+                    run_id: &run.id,
+                    workflow_name: "CI",
+                    job_key: "test[os=linux]",
+                    needs: r#"["build"]"#,
+                    matrix: r#"{"os":"linux"}"#,
+                    trust_level: "presubmit",
+                    runner_server_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(job.state, "queued");
+        assert!(matches!(
+            store.update_job_state(&job.id, "running", None).await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert_eq!(
+            store
+                .update_job_state(&build.id, "running", None)
+                .await
+                .unwrap()
+                .state,
+            "running"
+        );
+        assert!(matches!(
+            store.update_job_state(&build.id, "queued", None).await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        store
+            .update_job_state(&build.id, "succeeded", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .update_job_state(&job.id, "running", None)
+                .await
+                .unwrap()
+                .state,
+            "running"
+        );
+        let finished = store
+            .update_job_state(&job.id, "succeeded", None)
+            .await
+            .unwrap();
+        assert!(finished.started_at.is_some());
+        assert!(finished.finished_at.is_some());
+        assert_eq!(store.jobs_for_run(&run.id).await.unwrap().len(), 2);
         drop(store);
         let _ = std::fs::remove_file(path);
     }

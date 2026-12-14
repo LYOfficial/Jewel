@@ -41,6 +41,7 @@ loopback/private network.
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
+| POST | `/api/v1/jobs/{id}/execute` | Execute a typed argv Job on its confirmed worker; secrets are denied outside postsubmit |
 | GET/POST | `/api/v1/servers` | List or register a server-pool entry |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile without storing an API key |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |

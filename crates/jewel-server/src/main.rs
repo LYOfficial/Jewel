@@ -218,6 +218,7 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/jobs/{id}", get(get_job))
         .route("/api/v1/jobs/{id}/state", post(update_job_state))
+        .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/{id}/probe", post(probe_server))
         .route("/api/v1/servers/{id}/docker", post(server_docker))
@@ -1923,6 +1924,18 @@ struct CreateRunJobsRequest {
     runner_server_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct JobExecutionRequest {
+    #[serde(default)]
+    allow_secrets: bool,
+    #[serde(default)]
+    argv: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+}
+
 fn default_job_trust_level() -> String {
     "presubmit".into()
 }
@@ -2049,6 +2062,152 @@ async fn update_job_state(
     {
         Ok(job) => (StatusCode::OK, Json(job)).into_response(),
         Err(error) => store_error(error),
+    }
+}
+
+async fn execute_job(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<JobExecutionRequest>,
+) -> impl IntoResponse {
+    let job = match store.job(&id).await {
+        Ok(job) => job,
+        Err(error) => return store_error(error),
+    };
+    if job.trust_level != "postsubmit" && request.allow_secrets {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "presubmit and periodic jobs cannot request secrets"})),
+        )
+            .into_response();
+    }
+    if request.argv.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "argv must contain a program"})),
+        )
+            .into_response();
+    }
+    let server_id = match job.runner_server_id.as_deref() {
+        Some(server_id) => server_id,
+        None => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "job has no runner server"})),
+            )
+                .into_response()
+        }
+    };
+    let server = match store.server(server_id).await {
+        Ok(server) => server,
+        Err(error) => return store_error(error),
+    };
+    if server.role != "worker" || server.host_key_confirmed == 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "runner must be a confirmed worker server"})),
+        )
+            .into_response();
+    }
+    let key_path = match std::env::var_os("JEWEL_SSH_PRIVATE_KEY") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
+            )
+                .into_response()
+        }
+    };
+    let port = match u16::try_from(server.port) {
+        Ok(port) => port,
+        Err(_) => return store_error(StoreError::InvalidValue("server SSH port".into())),
+    };
+    let options = SshConnectOptions::with_default_timeout(
+        SshServer {
+            id: server.id.clone(),
+            host: server.host,
+            port,
+            user: server.user,
+            host_key_fingerprint: server.host_key_fingerprint,
+        },
+        key_path,
+    );
+    let mut session = match NodeSession::connect(options).await {
+        Ok(session) => session,
+        Err(error) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    if let Err(error) = store.update_job_state(&id, "running", None).await {
+        let _ = session.close().await;
+        return store_error(error);
+    }
+    let result = session
+        .request(RpcRequest {
+            id: 1,
+            method: "exec.spawn".into(),
+            params: json!({
+                "argv": request.argv,
+                "cwd": request.cwd,
+                "env": if request.allow_secrets { request.env } else { HashMap::new() },
+                "timeout_ms": 600_000_u64,
+            }),
+        })
+        .await;
+    let _ = session.close().await;
+    match result {
+        Ok(response) if response.error.is_none() => {
+            let state = response
+                .result
+                .as_ref()
+                .and_then(|value| value.get("status"))
+                .and_then(serde_json::Value::as_i64)
+                .map_or(
+                    "failed",
+                    |status| if status == 0 { "succeeded" } else { "failed" },
+                );
+            let updated = store
+                .update_job_state(&id, state, None)
+                .await
+                .map_err(store_error);
+            match updated {
+                Ok(job) => (
+                    StatusCode::OK,
+                    Json(json!({"job": job, "result": response.result})),
+                )
+                    .into_response(),
+                Err(error) => error,
+            }
+        }
+        Ok(response) => {
+            let _ = store
+                .update_job_state(
+                    &id,
+                    "failed",
+                    response.error.as_ref().map(|error| error.message.as_str()),
+                )
+                .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": response.error, "status": "failed"})),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            let _ = store
+                .update_job_state(&id, "failed", Some(&error.to_string()))
+                .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": error.to_string(), "status": "failed"})),
+            )
+                .into_response()
+        }
     }
 }
 

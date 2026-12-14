@@ -10,11 +10,13 @@
 - `jewel-node` 部署计划增加 TCP、HTTP 和 argv command 三类健康检查；健康检查连续重试失败后执行预校验的 rollback steps，并将结果写入 journal（`rolled_back` 或 `rollback_failed`）。
 - `jewel-actions` 解析 `.jewel/jewel.yml` 的 `deploy` 段，生成 compose/systemd/script 的受限 argv 计划；Server 提供 `/deployments/{id}/plan` 转换接口。
 - Deployment 执行前以事务原子 claim 同一目标，已有 `deploying/verifying` 部署时返回冲突，避免步骤交错；回滚可配置独立健康检查。
+- Job 提供真实 `exec.spawn` 执行入口：仅连接已确认的 `worker` 节点，并拒绝 presubmit/periodic Job 请求 secrets。
 
 ### 未实现
 
 - `/deployments/{id}/plan` 可从请求配置或 Deployment revision 对应的 bare Git `.jewel/jewel.yml` 生成计划，但尚未绑定受保护分支 postsubmit 门禁。
 - 尚未实现后台调度队列、自动回滚后的后续 Task 自动创建和真实部署回流。
+- Job 目前由 API 同步派发，尚未实现后台队列、实时日志分段和产物上传。
 
 ### 已知问题
 

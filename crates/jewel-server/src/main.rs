@@ -20,8 +20,9 @@ use jewel_core::{
     ExternalProvider, RunState,
 };
 use jewel_git::{
-    bare_repo_path, branches, commit_history, diff_branches, init_bare_with_branch, list_tree,
-    merge_bare_ref, read_blob,
+    bare_repo_path, branch_head, branches, commit_files_cas, commit_history, create_branch_cas,
+    diff_branches, init_bare_with_branch, list_tree, merge_bare_ref, read_blob, FileChange,
+    GitError,
 };
 use jewel_node::{
     DeployIdRequest, DeployPlanRequest, DeployRenewRequest, DeployStep, DeploymentPlan,
@@ -30,9 +31,10 @@ use jewel_node::{
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateDeploymentInput, CreateExternalIdentityInput, CreateHarnessAdaptationReportInput,
-    CreateImportItemInput, CreateImportJobInput, CreateJobInput, CreateModelProfileInput,
-    CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput, CreateServerInput,
-    CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError,
+    CreateImportItemInput, CreateImportJobInput, CreateIssueCommentInput, CreateIssueInput,
+    CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
+    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store,
+    StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -47,9 +49,10 @@ use tokio::{
     io::AsyncWriteExt,
     net::TcpListener as TokioListener,
     process::Command as TokioCommand,
+    sync::mpsc,
     time::{timeout, Duration},
 };
-use tokio_stream as stream;
+use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 #[derive(RustEmbed)]
@@ -190,9 +193,22 @@ async fn serve() -> Result<()> {
         )
         .route(
             "/api/v1/repositories/{owner}/{repo}/branches",
-            get(repository_branches),
+            get(repository_branches).post(repository_branch),
+        )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/commit",
+            post(repository_commit),
         )
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/issues",
+            get(list_issues).post(create_issue),
+        )
+        .route("/api/v1/issues/{id}", get(get_issue).patch(update_issue))
+        .route(
+            "/api/v1/issues/{id}/comments",
+            get(list_issue_comments).post(create_issue_comment),
+        )
         .route(
             "/api/v1/pull-requests",
             get(list_pull_requests).post(create_pull_request),
@@ -211,6 +227,14 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs/{id}/events", get(run_events_json))
         .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
         .route("/api/v1/runs/{id}/transition", post(transition_run))
+        .route(
+            "/api/v1/runs/{id}/takeover",
+            get(get_run_takeover).post(acquire_run_takeover),
+        )
+        .route(
+            "/api/v1/runs/{id}/takeover/return",
+            post(return_run_takeover),
+        )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route(
             "/api/v1/runs/{id}/jobs",
@@ -218,6 +242,7 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/jobs/{id}", get(get_job))
         .route("/api/v1/jobs/{id}/state", post(update_job_state))
+        .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/{id}/probe", post(probe_server))
         .route("/api/v1/servers/{id}/docker", post(server_docker))
@@ -1030,6 +1055,34 @@ struct CreateRepositoryRequest {
     visibility: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateIssueRequest {
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default = "default_issue_author")]
+    author: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateIssueRequest {
+    title: String,
+    #[serde(default)]
+    body: String,
+    state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateIssueCommentRequest {
+    body: String,
+    #[serde(default = "default_issue_author")]
+    author: String,
+}
+
+fn default_issue_author() -> String {
+    "web-user".into()
+}
+
 fn default_branch() -> String {
     "main".into()
 }
@@ -1050,6 +1103,33 @@ struct GitBrowseQuery {
     path: String,
     #[serde(default = "default_history_limit")]
     limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepositoryCommitRequest {
+    branch: String,
+    expected_head: String,
+    message: String,
+    #[serde(default = "default_issue_author")]
+    author: String,
+    #[serde(default)]
+    author_email: String,
+    changes: Vec<RepositoryFileChange>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepositoryFileChange {
+    path: String,
+    content: Option<String>,
+    #[serde(default)]
+    previous_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepositoryBranchRequest {
+    name: String,
+    #[serde(default = "default_branch")]
+    from_branch: String,
 }
 
 fn default_history_limit() -> usize {
@@ -1154,6 +1234,93 @@ async fn repository_branches(Path((owner, repo)): Path<(String, String)>) -> imp
     }
 }
 
+async fn repository_branch(
+    Path((owner, repo)): Path<(String, String)>,
+    Json(request): Json<RepositoryBranchRequest>,
+) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    match create_branch_cas(
+        &path,
+        &request.name,
+        &format!("refs/heads/{}", request.from_branch),
+    ) {
+        Ok(branch) => (StatusCode::CREATED, Json(branch)).into_response(),
+        Err(error) => git_edit_error(error),
+    }
+}
+
+async fn repository_commit(
+    Path((owner, repo)): Path<(String, String)>,
+    Json(request): Json<RepositoryCommitRequest>,
+) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    if request.author_email.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"author_email is required"})),
+        )
+            .into_response();
+    }
+    let current_head = match branch_head(&path, &request.branch) {
+        Ok(head) => head,
+        Err(error) => return git_edit_error(error),
+    };
+    let changes: Vec<FileChange> = request
+        .changes
+        .into_iter()
+        .map(|change| FileChange {
+            path: change.path,
+            content: change.content,
+            previous_path: change.previous_path,
+        })
+        .collect();
+    match commit_files_cas(
+        &path,
+        &request.branch,
+        &request.expected_head,
+        &request.message,
+        &request.author,
+        &request.author_email,
+        &changes,
+    ) {
+        Ok(result) => (StatusCode::CREATED, Json(result)).into_response(),
+        Err(GitError::CasRejected) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "branch changed while editing",
+                "current_head": current_head,
+                "items": changes.iter().map(|change| json!({
+                    "path": change.path,
+                    "content": read_blob(&path, &current_head, &change.path, 4 * 1024 * 1024).ok(),
+                })).collect::<Vec<_>>(),
+            })),
+        )
+            .into_response(),
+        Err(error) => git_edit_error(error),
+    }
+}
+
+fn git_edit_error(error: GitError) -> Response {
+    let status = match error {
+        GitError::ProtectedBranch | GitError::AgentBranch => StatusCode::FORBIDDEN,
+        GitError::CasRejected => StatusCode::CONFLICT,
+        GitError::NotFound => StatusCode::NOT_FOUND,
+        GitError::InvalidPath | GitError::InvalidRef => StatusCode::BAD_REQUEST,
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    (status, Json(json!({"error": error.to_string()}))).into_response()
+}
+
 async fn list_repositories(State(store): State<Store>) -> impl IntoResponse {
     match store.repositories().await {
         Ok(repositories) => (StatusCode::OK, Json(json!({"items": repositories}))).into_response(),
@@ -1207,6 +1374,100 @@ async fn create_repository(
             }
             store_error(error)
         }
+    }
+}
+
+async fn list_issues(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+) -> impl IntoResponse {
+    match store.issues_for_repository(&owner, &repo).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_issue(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+    Json(request): Json<CreateIssueRequest>,
+) -> impl IntoResponse {
+    let id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_issue(
+            &id,
+            &CreateIssueInput {
+                owner: &owner,
+                repository: &repo,
+                title: &request.title,
+                body: &request.body,
+                author: &request.author,
+            },
+        )
+        .await
+    {
+        Ok(issue) => (StatusCode::CREATED, Json(issue)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn get_issue(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.issue(&id).await {
+        Ok(issue) => (StatusCode::OK, Json(issue)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn update_issue(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<UpdateIssueRequest>,
+) -> impl IntoResponse {
+    match store
+        .update_issue(
+            &id,
+            &UpdateIssueInput {
+                title: &request.title,
+                body: &request.body,
+                state: &request.state,
+            },
+        )
+        .await
+    {
+        Ok(issue) => (StatusCode::OK, Json(issue)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn list_issue_comments(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match store.issue_comments(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_issue_comment(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<CreateIssueCommentRequest>,
+) -> impl IntoResponse {
+    let comment_id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_issue_comment(
+            &comment_id,
+            &CreateIssueCommentInput {
+                issue_id: &id,
+                author: &request.author,
+                body: &request.body,
+            },
+        )
+        .await
+    {
+        Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
+        Err(error) => store_error(error),
     }
 }
 
@@ -1923,6 +2184,18 @@ struct CreateRunJobsRequest {
     runner_server_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct JobExecutionRequest {
+    #[serde(default)]
+    allow_secrets: bool,
+    #[serde(default)]
+    argv: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+}
+
 fn default_job_trust_level() -> String {
     "presubmit".into()
 }
@@ -2049,6 +2322,152 @@ async fn update_job_state(
     {
         Ok(job) => (StatusCode::OK, Json(job)).into_response(),
         Err(error) => store_error(error),
+    }
+}
+
+async fn execute_job(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<JobExecutionRequest>,
+) -> impl IntoResponse {
+    let job = match store.job(&id).await {
+        Ok(job) => job,
+        Err(error) => return store_error(error),
+    };
+    if job.trust_level != "postsubmit" && request.allow_secrets {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "presubmit and periodic jobs cannot request secrets"})),
+        )
+            .into_response();
+    }
+    if request.argv.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "argv must contain a program"})),
+        )
+            .into_response();
+    }
+    let server_id = match job.runner_server_id.as_deref() {
+        Some(server_id) => server_id,
+        None => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "job has no runner server"})),
+            )
+                .into_response()
+        }
+    };
+    let server = match store.server(server_id).await {
+        Ok(server) => server,
+        Err(error) => return store_error(error),
+    };
+    if server.role != "worker" || server.host_key_confirmed == 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "runner must be a confirmed worker server"})),
+        )
+            .into_response();
+    }
+    let key_path = match std::env::var_os("JEWEL_SSH_PRIVATE_KEY") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
+            )
+                .into_response()
+        }
+    };
+    let port = match u16::try_from(server.port) {
+        Ok(port) => port,
+        Err(_) => return store_error(StoreError::InvalidValue("server SSH port".into())),
+    };
+    let options = SshConnectOptions::with_default_timeout(
+        SshServer {
+            id: server.id.clone(),
+            host: server.host,
+            port,
+            user: server.user,
+            host_key_fingerprint: server.host_key_fingerprint,
+        },
+        key_path,
+    );
+    let mut session = match NodeSession::connect(options).await {
+        Ok(session) => session,
+        Err(error) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    if let Err(error) = store.update_job_state(&id, "running", None).await {
+        let _ = session.close().await;
+        return store_error(error);
+    }
+    let result = session
+        .request(RpcRequest {
+            id: 1,
+            method: "exec.spawn".into(),
+            params: json!({
+                "argv": request.argv,
+                "cwd": request.cwd,
+                "env": if request.allow_secrets { request.env } else { HashMap::new() },
+                "timeout_ms": 600_000_u64,
+            }),
+        })
+        .await;
+    let _ = session.close().await;
+    match result {
+        Ok(response) if response.error.is_none() => {
+            let state = response
+                .result
+                .as_ref()
+                .and_then(|value| value.get("status"))
+                .and_then(serde_json::Value::as_i64)
+                .map_or(
+                    "failed",
+                    |status| if status == 0 { "succeeded" } else { "failed" },
+                );
+            let updated = store
+                .update_job_state(&id, state, None)
+                .await
+                .map_err(store_error);
+            match updated {
+                Ok(job) => (
+                    StatusCode::OK,
+                    Json(json!({"job": job, "result": response.result})),
+                )
+                    .into_response(),
+                Err(error) => error,
+            }
+        }
+        Ok(response) => {
+            let _ = store
+                .update_job_state(
+                    &id,
+                    "failed",
+                    response.error.as_ref().map(|error| error.message.as_str()),
+                )
+                .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": response.error, "status": "failed"})),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            let _ = store
+                .update_job_state(&id, "failed", Some(&error.to_string()))
+                .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": error.to_string(), "status": "failed"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -2515,21 +2934,40 @@ async fn run_events_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match store.run_events(&id).await {
-        Ok(events) => {
-            let items = stream::iter(events.into_iter().map(|event| {
-                Ok::<Event, std::convert::Infallible>(
-                    Event::default()
-                        .json_data(event)
-                        .expect("event serialization"),
-                )
-            }));
-            Sse::new(items)
-                .keep_alive(KeepAlive::default())
-                .into_response()
-        }
-        Err(error) => store_error(error),
+    if store.run(&id).await.is_err() {
+        return store_error(StoreError::NotFound);
     }
+    let (sender, receiver) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut sequence = 0;
+        loop {
+            match store.run_events(&id).await {
+                Ok(events) => {
+                    for event in events {
+                        if event.sequence <= sequence {
+                            continue;
+                        }
+                        sequence = event.sequence;
+                        let item = Event::default()
+                            .json_data(event)
+                            .expect("event serialization");
+                        if sender
+                            .send(Ok::<Event, std::convert::Infallible>(item))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => return,
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    Sse::new(ReceiverStream::new(receiver))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2537,6 +2975,76 @@ struct TransitionRequest {
     state: RunState,
     #[serde(default)]
     message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AcquireTakeoverRequest {
+    #[serde(default = "default_issue_author")]
+    holder: String,
+    #[serde(default = "default_takeover_lease")]
+    lease_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReturnTakeoverRequest {
+    #[serde(default = "default_issue_author")]
+    holder: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    commit_id: Option<String>,
+    #[serde(default)]
+    diff_summary: String,
+}
+
+fn default_takeover_lease() -> u64 {
+    1800
+}
+
+async fn get_run_takeover(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.run_takeover(&id).await {
+        Ok(takeover) => (StatusCode::OK, Json(json!({"takeover": takeover}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn acquire_run_takeover(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<AcquireTakeoverRequest>,
+) -> impl IntoResponse {
+    match store
+        .acquire_run_takeover(
+            &uuid::Uuid::now_v7().to_string(),
+            &id,
+            &request.holder,
+            request.lease_seconds,
+        )
+        .await
+    {
+        Ok(takeover) => (StatusCode::CREATED, Json(json!({"takeover": takeover}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn return_run_takeover(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<ReturnTakeoverRequest>,
+) -> impl IntoResponse {
+    match store
+        .return_run_takeover(
+            &id,
+            &request.holder,
+            &request.note,
+            request.commit_id.as_deref(),
+            &request.diff_summary,
+        )
+        .await
+    {
+        Ok(takeover) => (StatusCode::OK, Json(json!({"takeover": takeover}))).into_response(),
+        Err(error) => store_error(error),
+    }
 }
 
 async fn transition_run(

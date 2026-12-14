@@ -58,6 +58,20 @@ pub struct DiffSummary {
     pub target_branch: String,
     pub patch: String,
 }
+
+#[derive(Debug, Clone)]
+pub struct FileChange {
+    pub path: String,
+    pub content: Option<String>,
+    pub previous_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CommitResult {
+    pub commit_id: String,
+    pub branch: String,
+    pub previous_head: String,
+}
 pub fn bare_repo_path(data_dir: &Path, owner: &str, name: &str) -> Result<PathBuf, GitError> {
     if owner.is_empty()
         || name.is_empty()
@@ -181,6 +195,115 @@ pub fn update_ref_cas(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ))
     }
+}
+
+/// Apply a batch of file changes to a branch without creating a worktree.
+///
+/// The temporary index is derived from the expected commit, then written as a
+/// tree and committed. The final ref update is compare-and-swap, so a stale
+/// browser editor cannot overwrite a newer push.
+pub fn commit_files_cas(
+    repo: &Path,
+    branch: &str,
+    expected_head: &str,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+    changes: &[FileChange],
+) -> Result<CommitResult, GitError> {
+    validate_branch(branch)?;
+    if expected_head.is_empty()
+        || message.trim().is_empty()
+        || author_name.trim().is_empty()
+        || author_email.trim().is_empty()
+        || changes.is_empty()
+    {
+        return Err(GitError::Operation("invalid commit input".into()));
+    }
+    validate_push_ref(&format!("refs/heads/{branch}"), false, &["main"])?;
+    let current_head = rev_parse(repo, &format!("refs/heads/{branch}"))?;
+    if current_head != expected_head {
+        return Err(GitError::CasRejected);
+    }
+    for change in changes {
+        validate_relative_path(&change.path)?;
+        if let Some(previous_path) = &change.previous_path {
+            validate_relative_path(previous_path)?;
+        }
+        if let Some(content) = &change.content {
+            if content.len() > 4 * 1024 * 1024 {
+                return Err(GitError::Operation("file is too large to commit".into()));
+            }
+        }
+    }
+    let index_path = std::env::temp_dir().join(format!("jewel-index-{}", uuid::Uuid::now_v7()));
+    let index = index_path.to_string_lossy().into_owned();
+    let result = (|| {
+        run_git(repo, &["read-tree", expected_head], Some((&index, "")))?;
+        for change in changes {
+            if let Some(previous_path) = &change.previous_path {
+                run_git(
+                    repo,
+                    &["update-index", "--remove", "--", previous_path],
+                    Some((&index, "")),
+                )?;
+            }
+            match &change.content {
+                Some(content) => {
+                    let blob = hash_blob(repo, content)?;
+                    let cache_info = format!("100644,{blob},{}", change.path);
+                    run_git(
+                        repo,
+                        &["update-index", "--add", "--cacheinfo", &cache_info],
+                        Some((&index, "")),
+                    )?;
+                }
+                None => {
+                    run_git(
+                        repo,
+                        &["update-index", "--remove", "--", &change.path],
+                        Some((&index, "")),
+                    )?;
+                }
+            }
+        }
+        let tree = run_git(repo, &["write-tree"], Some((&index, "")))?;
+        let commit = Command::new("git")
+            .args([
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                expected_head,
+                "-m",
+                message,
+            ])
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", author_name)
+            .env("GIT_AUTHOR_EMAIL", author_email)
+            .env("GIT_COMMITTER_NAME", author_name)
+            .env("GIT_COMMITTER_EMAIL", author_email)
+            .output()
+            .map_err(|error| GitError::Operation(error.to_string()))?;
+        if !commit.status.success() {
+            return Err(GitError::Operation(
+                String::from_utf8_lossy(&commit.stderr).trim().to_owned(),
+            ));
+        }
+        let commit_id = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
+        update_ref_cas(
+            repo,
+            &format!("refs/heads/{branch}"),
+            &commit_id,
+            Some(expected_head),
+        )?;
+        Ok(CommitResult {
+            commit_id,
+            branch: branch.to_owned(),
+            previous_head: expected_head.to_owned(),
+        })
+    })();
+    let _ = std::fs::remove_file(&index_path);
+    result
 }
 
 pub fn merge_bare_ref(
@@ -443,6 +566,42 @@ pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
     })
 }
 
+pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
+    validate_branch(branch)?;
+    rev_parse(repo, &format!("refs/heads/{branch}"))
+}
+
+pub fn create_branch_cas(
+    repo: &Path,
+    branch: &str,
+    from_head: &str,
+) -> Result<BranchSummary, GitError> {
+    validate_branch(branch)?;
+    if branch == "main" {
+        return Err(GitError::ProtectedBranch);
+    }
+    let head = rev_parse(repo, from_head)?;
+    let ref_name = format!("refs/heads/{branch}");
+    let output = Command::new("git")
+        .args(["update-ref", &ref_name, &head, ""])
+        .current_dir(repo)
+        .output()
+        .map_err(|error| GitError::Operation(error.to_string()))?;
+    if !output.status.success() {
+        return Err(
+            if String::from_utf8_lossy(&output.stderr).contains("cannot lock ref") {
+                GitError::CasRejected
+            } else {
+                GitError::Operation(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+            },
+        );
+    }
+    branches(repo)?
+        .into_iter()
+        .find(|item| item.name == branch)
+        .ok_or(GitError::NotFound)
+}
+
 fn git_output(repo: &Path, command: &str, args: &[&str]) -> Result<std::process::Output, GitError> {
     Command::new("git")
         .args([command])
@@ -450,6 +609,49 @@ fn git_output(repo: &Path, command: &str, args: &[&str]) -> Result<std::process:
         .current_dir(repo)
         .output()
         .map_err(|error| GitError::Operation(error.to_string()))
+}
+
+fn run_git(repo: &Path, args: &[&str], index: Option<(&str, &str)>) -> Result<String, GitError> {
+    let mut command = Command::new("git");
+    command.args(args).current_dir(repo);
+    if let Some((index_path, _)) = index {
+        command.env("GIT_INDEX_FILE", index_path);
+    }
+    let output = command
+        .output()
+        .map_err(|error| GitError::Operation(error.to_string()))?;
+    if !output.status.success() {
+        return Err(GitError::Operation(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn hash_blob(repo: &Path, content: &str) -> Result<String, GitError> {
+    let output = Command::new("git")
+        .args(["hash-object", "-w", "--stdin"])
+        .current_dir(repo)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin
+                    .write_all(content.as_bytes())
+                    .map_err(std::io::Error::other)?;
+            }
+            child.wait_with_output()
+        })
+        .map_err(|error| GitError::Operation(error.to_string()))?;
+    if !output.status.success() {
+        return Err(GitError::Operation(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn treeish(reference: &str, path: &str) -> Result<String, GitError> {
@@ -665,6 +867,80 @@ mod tests {
         let diff = diff_branches(&repo, "agent/run-1", "main", 1024).unwrap();
         assert!(diff.patch.contains("-before") && diff.patch.contains("+after"));
         assert!(diff_branches(&repo, "agent/run-1", "main", 1).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn editor_commit_updates_branch_and_rejects_stale_head() {
+        let unique = uuid::Uuid::now_v7().to_string();
+        let root = std::env::temp_dir().join(format!("jewel-editor-{unique}"));
+        let worktree = root.join("worktree");
+        let repo = root.join("repo.git");
+        std::fs::create_dir_all(&worktree).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--bare", repo.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("git")
+            .args(["clone", repo.to_str().unwrap(), worktree.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        std::fs::write(worktree.join("README.md"), "before\n").unwrap();
+        for args in [
+            vec!["config", "user.name", "Test User"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["add", "README.md"],
+            vec!["commit", "-m", "initial"],
+            vec!["push", "origin", "HEAD:main"],
+        ] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&worktree)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        let head = branch_head(&repo, "main").unwrap();
+        create_branch_cas(&repo, "agent/editor", "refs/heads/main").unwrap();
+        let result = commit_files_cas(
+            &repo,
+            "agent/editor",
+            &head,
+            "edit README",
+            "Web User",
+            "web@example.com",
+            &[FileChange {
+                path: "README.md".into(),
+                content: Some("after\n".into()),
+                previous_path: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            read_blob(&repo, &result.commit_id, "README.md", 1024).unwrap(),
+            "after\n"
+        );
+        assert!(matches!(
+            commit_files_cas(
+                &repo,
+                "agent/editor",
+                &head,
+                "stale",
+                "Web User",
+                "web@example.com",
+                &[FileChange {
+                    path: "README.md".into(),
+                    content: Some("stale\n".into()),
+                    previous_path: None,
+                }],
+            ),
+            Err(GitError::CasRejected)
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,5 +1,203 @@
 # Jewel 状态
 
+## 2026-12-14 Run 人工接管锁
+
+### 已实现
+
+- Run 接管锁持久化到 SQLite，获取时原子检查活动锁、暂停 Agent 并记录事件；租约到期后可重新获取。
+- 归还接口校验锁持有者，持久化备注、提交 ID 和变更摘要，并将 Run 恢复到 `Working`、记录 Agent 继续执行事件。
+- Run 详情页读取接管状态并提供接管/归还入口，展示锁持有者和到期时间；接管期间暂停/取消操作被禁用。
+- 公网实例尚未替换为 `01b0a78` 镜像；部署前需完成远端构建、隔离验证和端口切换。
+
+### 未实现
+
+- 接管锁目前保护 Run 状态和 API 级工作区语义，尚未与真实 Agent worker、终端进程或文件系统 worktree 互斥绑定。
+
+### 已知问题
+
+- 当前网页作者仍使用 `web-user`，归还变更摘要由网页提交；认证身份和在线编辑提交关联仍需统一。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`npm run typecheck` 和 `npm run build` 通过。
+- GitHub Actions CI #77（commit `01b0a78`）通过；Dependabot alerts API 仍返回 HTTP 401，无法读取告警明细。
+
+### 演示命令
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"holder":"web-user","lease_seconds":1800}' \
+  http://127.0.0.1:3000/api/v1/runs/<id>/takeover
+curl -X POST -H 'content-type: application/json' \
+  -d '{"holder":"web-user","note":"reviewed","commit_id":"abc123","diff_summary":"README updated"}' \
+  http://127.0.0.1:3000/api/v1/runs/<id>/takeover/return
+```
+
+## 2026-12-14 Issue 生命周期与公网部署
+
+### 已实现
+
+- Issue 支持持久化编辑标题、描述和 `open`/`closed` 状态，仓库页面提供选中详情、编辑、关闭/重新打开和刷新后的真实反馈。
+- Issue 支持评论列表与创建接口，仓库页面可以读取并提交持久化评论。
+- `jewel:271a34e` 已在远端完成隔离容器健康检查，并替换公网 Compose 实例；`33100` 映射到新容器，`/healthz`、`/readyz` 和首页返回成功。
+
+### 未实现
+
+- Issue 标签、指派、里程碑和通知仍未接入。
+- Run 接管锁、后台 Job 调度队列、实时日志分段和产物上传仍未接入。
+
+## 2026-12-14 轻量在线编辑器
+
+### 已实现
+
+- 仓库代码页支持从真实 bare Git 读取文件并进入编辑模式；在默认分支编辑时自动从当前 HEAD 创建 `web-user/<timestamp>` 编辑分支。
+- `POST /api/v1/repositories/{owner}/{repo}/branches` 支持从现有分支创建分支；`POST /api/v1/repositories/{owner}/{repo}/commit` 支持一次提交多个文件的创建、修改、删除和重命名。
+- 提交使用临时 index、`commit-tree` 和 compare-and-swap 更新 ref，不创建工作目录；基准 HEAD 过期返回 `409`，并携带当前 HEAD 及受影响文件的最新内容。
+- 在线编辑器保留真实分支选择、提交信息和失败反馈；受保护默认分支不会被网页直接更新。
+
+### 未实现
+
+- 当前编辑器仍是轻量 textarea，尚未接入 Monaco/CodeMirror 语法高亮、三方冲突选择器、查找替换和多标签页。
+- 当前作者仍使用 `web-user` 默认值；需要后续从认证会话注入真实用户和提交邮箱。
+- Run 接管期间复用同一 worktree 的锁、终端和归还摘要仍未接入。
+
+### 已知问题
+
+- 编辑分支命名使用时间戳，尚未提供分支命名输入和编辑提交后自动创建 PR 的按钮。
+- 文件内容提交上限为单文件 4 MiB；二进制文件暂不支持网页编辑。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo check --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- `npm run typecheck`、`npm run build`、`git diff --check` 通过；`web/dist` 已同步 Rust 内嵌静态资源。
+- GitHub Actions CI #75（commit `c694785`）通过；Dependabot alerts API 当前返回 HTTP 401，无法读取告警明细。
+
+### 演示命令
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"name":"web-user/editor","from_branch":"main"}' \
+  http://127.0.0.1:3000/api/v1/repositories/acme/api/branches
+curl -X POST -H 'content-type: application/json' \
+  -d '{"branch":"web-user/editor","expected_head":"<head>","message":"Update README","author":"web-user","author_email":"web-user@localhost","changes":[{"path":"README.md","content":"updated\n"}]}' \
+  http://127.0.0.1:3000/api/v1/repositories/acme/api/commit
+```
+
+### 已知问题
+
+- Issue 创建和评论作者仍使用 `web-user` 默认值；后续应从认证会话注入当前用户。
+- 公网实例当前通过 `JEWEL_HTTP_BIND=0.0.0.0:33100` 启动，远端部署目录保留用于回滚和后续运维。
+- Dependabot alerts API 对当前环境返回 HTTP 401，暂时无法读取 GitHub 安全告警明细；依赖更新仍由锁文件、CI `cargo audit`/`cargo deny` 和 npm lockfile 检查覆盖。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo check --workspace`、`cargo test --workspace`、`npm run typecheck`、`npm run build`、`git diff --check` 通过。
+- GitHub Actions CI #73（commit `271a34e`）通过；公网 `33100` 的 `/healthz`、`/readyz`、首页均返回 HTTP 200。
+
+### 演示命令
+
+```sh
+curl http://127.0.0.1:3000/api/v1/repositories/acme/api/issues
+curl -X PATCH -H 'content-type: application/json' \
+  -d '{"title":"Updated title","body":"Details","state":"closed"}' \
+  http://127.0.0.1:3000/api/v1/issues/<id>
+curl -X POST -H 'content-type: application/json' \
+  -d '{"body":"Confirmed fixed."}' \
+  http://127.0.0.1:3000/api/v1/issues/<id>/comments
+```
+
+## 2026-12-14 Issue 持久化与仓库交互
+
+### 已实现
+
+- Store 增加 Issue 持久化表、仓库范围查询、单条读取和字段校验；Issue 与 Repository 外键关联并保留状态、作者和更新时间。
+- Server 提供 `GET/POST /api/v1/repositories/{owner}/{repo}/issues` 与 `GET /api/v1/issues/{id}`，错误会返回明确 HTTP 状态。
+- 仓库 Issue 页面改为读取真实接口，支持创建 Issue、刷新列表、错误提示和空状态，不再使用原型模拟数据。
+
+### 未实现
+
+- Issue 标签和指派尚未接入。
+- 在线编辑器和 Run 接管仍未接入持久化后端。
+
+### 已知问题
+
+- 当前创建 Issue 的作者默认使用 `web-user`；后续需将当前认证用户身份注入写入接口。
+- Dependabot alerts API 对当前环境返回 HTTP 401，无法读取具体安全告警。
+
+### 测试结果
+
+- `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace -- -D warnings`、`cargo fmt --check` 通过。
+- `npm run typecheck`、`npm run build`、`git diff --check` 通过。
+
+### 演示命令
+
+```sh
+curl -H "authorization: Bearer $JEWEL_API_TOKEN" \
+  http://127.0.0.1:3000/api/v1/repositories/acme/api/issues
+curl -X POST -H "authorization: Bearer $JEWEL_API_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"title":"Handle empty payload","body":"Add a regression test."}' \
+  http://127.0.0.1:3000/api/v1/repositories/acme/api/issues
+```
+
+## 2026-12-14 Run 事件实时刷新
+
+### 已实现
+
+- Run 事件流接口在发送已有事件后保持连接，持续检查新增事件并以 SSE 推送；Run 不存在时返回 404。
+- Run 详情页在加载历史事件后建立带当前 Bearer 会话令牌的流式请求，收到事件即刷新 Run、事件和 Job 数据，离线断开时保留已有内容。
+
+### 未实现
+
+- Run 接管锁、人工编辑回交和实时日志/产物分段上传仍未接入。
+
+### 已知问题
+
+- 当前 SSE 以固定 2 秒间隔读取 SQLite 事件表；后台调度器接入后应改为数据库通知或内部广播，减少轮询。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo check --workspace`、`npm run typecheck` 通过；静态构建产物随后同步更新。
+
+### 演示命令
+
+```sh
+curl -N -H "authorization: Bearer $JEWEL_API_TOKEN" \
+  http://127.0.0.1:3000/api/v1/runs/<id>/events/stream
+```
+
+## 2026-12-14 Web 交互补齐与构建验证
+
+### 已实现
+
+- 顶部通知按钮接入可操作的通知中心弹层，展示待人工处理 Run、Run 总数和部署记录，并提供对应导航入口。
+- 移动端增加浮动新建 Task 按钮，沿用原型的底部导航和响应式布局。
+- 仓库页的克隆按钮展示当前仓库真实 Smart HTTP 地址；关注按钮提供可见的关注/已关注状态切换。
+- 统一扩展弹层类型边界，避免把非表单操作误传给资源创建 API；仓库页继续读取真实 Git tree/blob/commit/branch 数据。
+
+### 未实现
+
+- 在线编辑器和 Run 接管仍未接入持久化后端；SSE 自动刷新已接入 Run 详情页。
+
+### 已知问题
+
+- Dependabot alerts API 对当前环境返回 HTTP 401，无法读取具体安全告警；Actions 页面可确认最新 CI #69（commit `e54b4ed`）成功。
+
+### 测试结果
+
+- `npm run typecheck` 通过。
+- `npm run build` 通过，已更新 `web/dist` 静态产物。
+- `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace -- -D warnings`、`cargo fmt --check` 通过。
+- `git diff --check` 通过。
+
+### 演示命令
+
+```sh
+cd web
+npm run typecheck
+npm run build
+```
+
 ## 2026-12-14 部署配置生成、并发门禁与自动回滚
 
 ### 已实现
@@ -10,11 +208,13 @@
 - `jewel-node` 部署计划增加 TCP、HTTP 和 argv command 三类健康检查；健康检查连续重试失败后执行预校验的 rollback steps，并将结果写入 journal（`rolled_back` 或 `rollback_failed`）。
 - `jewel-actions` 解析 `.jewel/jewel.yml` 的 `deploy` 段，生成 compose/systemd/script 的受限 argv 计划；Server 提供 `/deployments/{id}/plan` 转换接口。
 - Deployment 执行前以事务原子 claim 同一目标，已有 `deploying/verifying` 部署时返回冲突，避免步骤交错；回滚可配置独立健康检查。
+- Job 提供真实 `exec.spawn` 执行入口：仅连接已确认的 `worker` 节点，并拒绝 presubmit/periodic Job 请求 secrets。
 
 ### 未实现
 
 - `/deployments/{id}/plan` 可从请求配置或 Deployment revision 对应的 bare Git `.jewel/jewel.yml` 生成计划，但尚未绑定受保护分支 postsubmit 门禁。
 - 尚未实现后台调度队列、自动回滚后的后续 Task 自动创建和真实部署回流。
+- Job 目前由 API 同步派发，尚未实现后台队列、实时日志分段和产物上传。
 
 ### 已知问题
 
@@ -100,12 +300,12 @@ curl 'http://127.0.0.1:3000/api/v1/repositories/acme/api/commits?ref_name=main&l
 - 前端改为 Next.js + React + TypeScript + Tailwind CSS，并使用静态导出嵌入 Rust 单二进制。
 - 按 UI 原型落地工作台、Runs、Run 三栏详情、仓库内页、Pull Request 审校、服务器池、模型、部署、管理、个人设置、登录/安装和状态页。
 - 统一实现原型中的窄侧栏、状态语义色、渐变主按钮、深浅色主题、令牌连接弹层和移动端底部导航。
-- 页面数据通过现有 REST API 读取或写入，令牌保存在当前浏览器 localStorage；未接入的文件浏览和 Issue 区域显示明确空状态，不使用原型模拟数据。
+- 页面数据通过现有 REST API 读取或写入，令牌保存在当前浏览器 localStorage；未接入的编辑器区域显示明确空状态，不使用原型模拟数据。
 - Dockerfile 增加 Node 构建阶段，生成的 Next 静态资源由 Rust 的 `/_next/*` 嵌入路由提供。
 
 ### 未实现
 
-- 在线编辑器、Issue 持久化接口、真实 SSE 自动刷新和浏览器截图回归仍未接入；网页文件树/文本查看已接入 Git 浏览 API。
+- 在线编辑器和浏览器截图回归仍未接入；Issue 生命周期、SSE 自动刷新和网页文件树/文本查看已接入真实 API。
 
 ### 已知问题
 

@@ -41,6 +41,8 @@ pub struct Job {
     pub strategy: Option<JobStrategy>,
     #[serde(rename = "if", default)]
     pub condition: Option<String>,
+    #[serde(default)]
+    pub secrets: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -112,6 +114,13 @@ pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
     }
     validate_triggers(workflow.triggers.as_ref())?;
     for (job_name, job) in &workflow.jobs {
+        if let Some(secrets) = &job.secrets {
+            if !matches!(secrets, serde_yaml::Value::Mapping(_)) {
+                return Err(WorkflowError::InvalidYaml(format!(
+                    "job `{job_name}` secrets must be a mapping"
+                )));
+            }
+        }
         if let Some(needs) = &job.needs {
             let dependencies: Vec<&str> = match needs {
                 Needs::One(name) => vec![name.as_str()],

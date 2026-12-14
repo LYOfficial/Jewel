@@ -45,7 +45,7 @@ rust-embed = "8.5"
 ssh-key = "=0.7.0-rc.13"
 sqlx = { version = "0.9", default-features = false, features = ["derive", "migrate", "runtime-tokio", "sqlite", "uuid"] }
 thiserror = "2.0"
-tokio = { version = "1.42", features = ["macros", "rt-multi-thread", "signal", "process", "net", "time"] }
+tokio = { version = "1.42", features = ["macros", "rt-multi-thread", "signal", "process", "net", "time", "sync"] }
 tokio-stream = "0.1"
 tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
 tracing = "0.1"

@@ -108,6 +108,20 @@ pub struct RunEventRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct RunTakeoverRecord {
+    pub id: String,
+    pub run_id: String,
+    pub holder: String,
+    pub status: String,
+    pub expires_at: String,
+    pub acquired_at: String,
+    pub returned_at: Option<String>,
+    pub note: Option<String>,
+    pub commit_id: Option<String>,
+    pub diff_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct PullRequestRecord {
     pub id: String,
     pub repository_id: String,
@@ -120,6 +134,29 @@ pub struct PullRequestRecord {
     pub state: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct IssueRecord {
+    pub id: String,
+    pub repository_id: String,
+    pub repository_owner: String,
+    pub repository_name: String,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub author: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct IssueCommentRecord {
+    pub id: String,
+    pub issue_id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -279,6 +316,29 @@ pub struct CreatePullRequestInput<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct CreateIssueInput<'a> {
+    pub owner: &'a str,
+    pub repository: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub author: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateIssueInput<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub state: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateIssueCommentInput<'a> {
+    pub issue_id: &'a str,
+    pub author: &'a str,
+    pub body: &'a str,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateReviewInput<'a> {
     pub pull_request_id: &'a str,
     pub reviewer: &'a str,
@@ -397,8 +457,12 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, description TEXT NOT NULL, mode TEXT NOT NULL, merge_policy TEXT NOT NULL, max_rework INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), state TEXT NOT NULL, rework_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_events (run_id TEXT NOT NULL REFERENCES runs(id), sequence INTEGER NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(run_id, sequence))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS run_takeovers (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), holder TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', expires_at TEXT NOT NULL, acquired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, returned_at TEXT, note TEXT, commit_id TEXT, diff_summary TEXT)").execute(&pool).await?;
+        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_run_takeovers_active ON run_takeovers(run_id) WHERE status = 'active'").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS pull_requests (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), reviewer TEXT NOT NULL, decision TEXT NOT NULL, body TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', author TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS issue_comments (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), author TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS external_identities (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, provider_user_id TEXT NOT NULL, login TEXT NOT NULL, verified_emails TEXT NOT NULL DEFAULT '[]', linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_user_id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, state TEXT NOT NULL, cursor TEXT, imported INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_items (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES import_jobs(id), source_url TEXT NOT NULL, target_owner TEXT NOT NULL, target_name TEXT NOT NULL, state TEXT NOT NULL, error TEXT, UNIQUE(job_id, source_url))").execute(&pool).await?;
@@ -1001,6 +1065,136 @@ impl Store {
             .await?)
     }
 
+    pub async fn create_issue(
+        &self,
+        id: &str,
+        input: &CreateIssueInput<'_>,
+    ) -> Result<IssueRecord, StoreError> {
+        if input.title.trim().is_empty()
+            || input.title.len() > 200
+            || input.body.len() > 100_000
+            || input.author.trim().is_empty()
+            || input.author.len() > 200
+        {
+            return Err(StoreError::InvalidValue("issue fields".into()));
+        }
+        let repository_id: String =
+            sqlx::query_scalar("SELECT id FROM repositories WHERE owner = ? AND name = ?")
+                .bind(input.owner)
+                .bind(input.repository)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        sqlx::query(
+            "INSERT INTO issues (id, repository_id, title, body, author) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(repository_id)
+        .bind(input.title)
+        .bind(input.body)
+        .bind(input.author)
+        .execute(&self.pool)
+        .await?;
+        self.issue(id).await
+    }
+
+    pub async fn issue(&self, id: &str) -> Result<IssueRecord, StoreError> {
+        sqlx::query_as("SELECT i.id, i.repository_id, r.owner AS repository_owner, r.name AS repository_name, i.title, i.body, i.state, i.author, i.created_at, i.updated_at FROM issues i JOIN repositories r ON r.id = i.repository_id WHERE i.id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn update_issue(
+        &self,
+        id: &str,
+        input: &UpdateIssueInput<'_>,
+    ) -> Result<IssueRecord, StoreError> {
+        if input.title.trim().is_empty()
+            || input.title.len() > 200
+            || input.body.len() > 100_000
+            || !matches!(input.state, "open" | "closed")
+        {
+            return Err(StoreError::InvalidValue("issue fields".into()));
+        }
+        let result = sqlx::query(
+            "UPDATE issues SET title = ?, body = ?, state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(input.title)
+        .bind(input.body)
+        .bind(input.state)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.issue(id).await
+    }
+
+    pub async fn create_issue_comment(
+        &self,
+        id: &str,
+        input: &CreateIssueCommentInput<'_>,
+    ) -> Result<IssueCommentRecord, StoreError> {
+        if input.author.trim().is_empty()
+            || input.author.len() > 200
+            || input.body.trim().is_empty()
+            || input.body.len() > 100_000
+        {
+            return Err(StoreError::InvalidValue("issue comment fields".into()));
+        }
+        sqlx::query_scalar::<_, String>("SELECT id FROM issues WHERE id = ?")
+            .bind(input.issue_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        sqlx::query("INSERT INTO issue_comments (id, issue_id, author, body) VALUES (?, ?, ?, ?)")
+            .bind(id)
+            .bind(input.issue_id)
+            .bind(input.author)
+            .bind(input.body)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query_as(
+            "SELECT id, issue_id, author, body, created_at FROM issue_comments WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn issue_comments(
+        &self,
+        issue_id: &str,
+    ) -> Result<Vec<IssueCommentRecord>, StoreError> {
+        sqlx::query_scalar::<_, String>("SELECT id FROM issues WHERE id = ?")
+            .bind(issue_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        Ok(sqlx::query_as(
+            "SELECT id, issue_id, author, body, created_at FROM issue_comments WHERE issue_id = ? ORDER BY created_at ASC, id ASC",
+        )
+        .bind(issue_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn issues_for_repository(
+        &self,
+        owner: &str,
+        repository: &str,
+    ) -> Result<Vec<IssueRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT i.id, i.repository_id, r.owner AS repository_owner, r.name AS repository_name, i.title, i.body, i.state, i.author, i.created_at, i.updated_at FROM issues i JOIN repositories r ON r.id = i.repository_id WHERE r.owner = ? AND r.name = ? ORDER BY i.created_at DESC")
+            .bind(owner)
+            .bind(repository)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     pub async fn create_review(
         &self,
         id: &str,
@@ -1559,6 +1753,171 @@ impl Store {
             .bind(id).fetch_all(&self.pool).await?)
     }
 
+    pub async fn run_takeover(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<RunTakeoverRecord>, StoreError> {
+        self.run(run_id).await?;
+        sqlx::query("UPDATE run_takeovers SET status = 'expired' WHERE run_id = ? AND status = 'active' AND expires_at <= CURRENT_TIMESTAMP")
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(sqlx::query_as(
+            "SELECT id, run_id, holder, status, expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? ORDER BY acquired_at DESC LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn acquire_run_takeover(
+        &self,
+        takeover_id: &str,
+        run_id: &str,
+        holder: &str,
+        lease_seconds: u64,
+    ) -> Result<RunTakeoverRecord, StoreError> {
+        if holder.trim().is_empty()
+            || holder.len() > 200
+            || lease_seconds == 0
+            || lease_seconds > 86_400
+        {
+            return Err(StoreError::InvalidValue("takeover lease or holder".into()));
+        }
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("UPDATE run_takeovers SET status = 'expired' WHERE run_id = ? AND status = 'active' AND expires_at <= CURRENT_TIMESTAMP")
+            .bind(run_id)
+            .execute(&mut *transaction)
+            .await?;
+        let current: RunRecord = sqlx::query_as(
+            "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        if matches!(
+            current.state.as_str(),
+            "Succeeded" | "RolledBack" | "Cancelled"
+        ) {
+            return Err(StoreError::InvalidTransition(
+                "terminal run cannot be taken over".into(),
+            ));
+        }
+        let active: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM run_takeovers WHERE run_id = ? AND status = 'active' AND expires_at > CURRENT_TIMESTAMP LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if active.is_some() {
+            return Err(StoreError::Conflict);
+        }
+        let current_state = parse_run_state(&current.state)?;
+        jewel_core::transition(current_state, jewel_core::RunState::Paused)
+            .map_err(|error| StoreError::InvalidTransition(error.to_string()))?;
+        let sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM run_events WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "UPDATE runs SET state = 'Paused', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(run_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, ?, 'Paused', ?)",
+        )
+        .bind(run_id)
+        .bind(sequence)
+        .bind(format!("agent paused for human takeover by {holder}"))
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("INSERT INTO run_takeovers (id, run_id, holder, expires_at) VALUES (?, ?, ?, datetime('now', '+' || ? || ' seconds'))")
+            .bind(takeover_id)
+            .bind(run_id)
+            .bind(holder)
+            .bind(i64::try_from(lease_seconds).map_err(|_| StoreError::InvalidValue("takeover lease".into()))?)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(database)
+                    if database.message().to_ascii_lowercase().contains("unique") => StoreError::Conflict,
+                other => StoreError::Database(other),
+            })?;
+        transaction.commit().await?;
+        self.run_takeover(run_id).await?.ok_or(StoreError::NotFound)
+    }
+
+    pub async fn return_run_takeover(
+        &self,
+        run_id: &str,
+        holder: &str,
+        note: &str,
+        commit_id: Option<&str>,
+        diff_summary: &str,
+    ) -> Result<RunTakeoverRecord, StoreError> {
+        if holder.trim().is_empty() || note.len() > 20_000 || diff_summary.len() > 20_000 {
+            return Err(StoreError::InvalidValue("takeover return fields".into()));
+        }
+        let mut transaction = self.pool.begin().await?;
+        let takeover: RunTakeoverRecord = sqlx::query_as(
+            "SELECT id, run_id, holder, status, expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? AND status = 'active' AND expires_at > CURRENT_TIMESTAMP LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        if takeover.holder != holder {
+            return Err(StoreError::Conflict);
+        }
+        let current: RunRecord = sqlx::query_as(
+            "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
+        )
+        .bind(run_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        jewel_core::transition(
+            parse_run_state(&current.state)?,
+            jewel_core::RunState::Working,
+        )
+        .map_err(|error| StoreError::InvalidTransition(error.to_string()))?;
+        let sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM run_events WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "UPDATE runs SET state = 'Working', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(run_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("UPDATE run_takeovers SET status = 'returned', returned_at = CURRENT_TIMESTAMP, note = ?, commit_id = ?, diff_summary = ? WHERE id = ? AND status = 'active'")
+            .bind(note)
+            .bind(commit_id)
+            .bind(diff_summary)
+            .bind(&takeover.id)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query(
+            "INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, ?, 'Working', ?)",
+        )
+        .bind(run_id)
+        .bind(sequence)
+        .bind(format!(
+            "human takeover returned; agent resumed with changes: {diff_summary}"
+        ))
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        self.run_takeover(run_id).await?.ok_or(StoreError::NotFound)
+    }
+
     pub async fn transition_run(
         &self,
         id: &str,
@@ -1573,6 +1932,15 @@ impl Store {
         .fetch_optional(&mut *transaction)
         .await?
         .ok_or(StoreError::NotFound)?;
+        let takeover_active: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM run_takeovers WHERE run_id = ? AND status = 'active' AND expires_at > CURRENT_TIMESTAMP LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if takeover_active.is_some() {
+            return Err(StoreError::Conflict);
+        }
         let current_state = parse_run_state(&current.state)?;
         jewel_core::transition(current_state, next)
             .map_err(|error| StoreError::InvalidTransition(error.to_string()))?;
@@ -1790,6 +2158,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_takeover_pauses_and_returns_with_a_summary() {
+        let path = std::env::temp_dir().join(format!("jewel-takeover-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let task = store
+            .create_task(
+                "task-1",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "takeover",
+                    description: "human edit",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 2,
+                },
+            )
+            .await
+            .unwrap();
+        let run = store.create_run("run-1", &task.id).await.unwrap();
+        let acquired = store
+            .acquire_run_takeover("takeover-1", &run.id, "alice", 600)
+            .await
+            .unwrap();
+        assert_eq!(acquired.status, "active");
+        assert_eq!(store.run(&run.id).await.unwrap().state, "Paused");
+        assert!(matches!(
+            store
+                .acquire_run_takeover("takeover-2", &run.id, "bob", 600)
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        let returned = store
+            .return_run_takeover(
+                &run.id,
+                "alice",
+                "reviewed",
+                Some("abc123"),
+                "README updated",
+            )
+            .await
+            .unwrap();
+        assert_eq!(returned.status, "returned");
+        assert_eq!(returned.note.as_deref(), Some("reviewed"));
+        assert_eq!(returned.commit_id.as_deref(), Some("abc123"));
+        assert_eq!(store.run(&run.id).await.unwrap().state, "Working");
+        let events = store.run_events(&run.id).await.unwrap();
+        assert_eq!(events.last().unwrap().state, "Working");
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn pull_request_merge_requires_an_approval() {
         let path = std::env::temp_dir().join(format!("jewel-pr-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await.unwrap();
@@ -1831,6 +2255,110 @@ mod tests {
         assert_eq!(merged.state, "merged");
         assert_eq!(store.reviews(&pull_request.id).await.unwrap().len(), 1);
         drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn issues_are_persisted_and_scoped_to_repository() {
+        let path = std::env::temp_dir().join(format!("jewel-issues-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let issue = store
+            .create_issue(
+                "issue-1",
+                &CreateIssueInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "Handle empty payload",
+                    body: "Add a regression test.",
+                    author: "maintainer",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(issue.state, "open");
+        assert_eq!(issue.repository_name, "api");
+        assert_eq!(
+            store.issue("issue-1").await.unwrap().title,
+            "Handle empty payload"
+        );
+        assert_eq!(
+            store
+                .issues_for_repository("acme", "api")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn issues_support_updates_state_and_comments() {
+        let path =
+            std::env::temp_dir().join(format!("jewel-issue-lifecycle-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let issue = store
+            .create_issue(
+                "issue-1",
+                &CreateIssueInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "Initial title",
+                    body: "Initial body",
+                    author: "alice",
+                },
+            )
+            .await
+            .unwrap();
+        let updated = store
+            .update_issue(
+                &issue.id,
+                &UpdateIssueInput {
+                    title: "Updated title",
+                    body: "Updated body",
+                    state: "closed",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.title, "Updated title");
+        assert_eq!(updated.state, "closed");
+        store
+            .create_issue_comment(
+                "comment-1",
+                &CreateIssueCommentInput {
+                    issue_id: &issue.id,
+                    author: "bob",
+                    body: "Confirmed fixed.",
+                },
+            )
+            .await
+            .unwrap();
+        let comments = store.issue_comments(&issue.id).await.unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].body, "Confirmed fixed.");
+        assert!(matches!(
+            store
+                .update_issue(
+                    &issue.id,
+                    &UpdateIssueInput {
+                        title: "Updated title",
+                        body: "Updated body",
+                        state: "invalid",
+                    },
+                )
+                .await,
+            Err(StoreError::InvalidValue(_))
+        ));
         let _ = std::fs::remove_file(path);
     }
 

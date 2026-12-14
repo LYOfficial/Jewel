@@ -12,6 +12,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest<T = serde_json::Value> {
@@ -257,6 +258,126 @@ async fn run_argv(
         stdout,
         stderr,
     })
+}
+
+async fn run_health_check(check: &HealthCheck) -> Result<(), String> {
+    match check {
+        HealthCheck::Tcp {
+            host,
+            port,
+            timeout_ms,
+        } => tokio::time::timeout(
+            Duration::from_millis(*timeout_ms),
+            tokio::net::TcpStream::connect((host.as_str(), *port)),
+        )
+        .await
+        .map_err(|_| "TCP health check timed out".to_owned())?
+        .map(|_| ())
+        .map_err(|error| format!("TCP health check failed: {error}")),
+        HealthCheck::Command {
+            command,
+            timeout_ms,
+        } => {
+            let output = run_argv(
+                command,
+                None,
+                &BTreeMap::new(),
+                Duration::from_millis(*timeout_ms),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if output.status == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "health command exited with status {}",
+                    output.status
+                ))
+            }
+        }
+        HealthCheck::Http {
+            host,
+            port,
+            path,
+            timeout_ms,
+            expected_status,
+        } => {
+            let mut stream = tokio::time::timeout(
+                Duration::from_millis(*timeout_ms),
+                tokio::net::TcpStream::connect((host.as_str(), *port)),
+            )
+            .await
+            .map_err(|_| "HTTP health check connection timed out".to_owned())?
+            .map_err(|error| format!("HTTP health check connection failed: {error}"))?;
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            tokio::time::timeout(
+                Duration::from_millis(*timeout_ms),
+                stream.write_all(request.as_bytes()),
+            )
+            .await
+            .map_err(|_| "HTTP health check write timed out".to_owned())?
+            .map_err(|error| format!("HTTP health check write failed: {error}"))?;
+            let mut response = Vec::new();
+            tokio::time::timeout(
+                Duration::from_millis(*timeout_ms),
+                stream.read_to_end(&mut response),
+            )
+            .await
+            .map_err(|_| "HTTP health check read timed out".to_owned())?
+            .map_err(|error| format!("HTTP health check read failed: {error}"))?;
+            let status = String::from_utf8_lossy(&response)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<u16>().ok());
+            if status == Some(*expected_status) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "HTTP health check expected {expected_status}, got {status:?}"
+                ))
+            }
+        }
+    }
+}
+
+async fn run_health_check_with_retries(check: &HealthCheck) -> Result<(), String> {
+    let mut last_error = String::from("health check failed");
+    for attempt in 0..3 {
+        match run_health_check(check).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = error;
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+async fn execute_rollback_steps(steps: &[DeployStep]) -> Result<(), String> {
+    for step in steps {
+        let output = run_argv(
+            &step.command,
+            None,
+            &step.environment,
+            Duration::from_millis(1_800_000),
+        )
+        .await
+        .map_err(|error| format!("rollback step {} failed to start: {error}", step.id))?;
+        if output.status != 0 {
+            return Err(format!(
+                "rollback step {} exited with status {}",
+                step.id, output.status
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn command_available(program: &str) -> bool {
@@ -547,6 +668,43 @@ pub struct DeploymentPlan {
     pub plan_id: String,
     pub revision: String,
     pub steps: Vec<DeployStep>,
+    #[serde(default)]
+    pub rollback_steps: Vec<DeployStep>,
+    #[serde(default)]
+    pub health_check: Option<HealthCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HealthCheck {
+    Tcp {
+        host: String,
+        port: u16,
+        #[serde(default = "default_health_timeout_ms")]
+        timeout_ms: u64,
+    },
+    Http {
+        host: String,
+        port: u16,
+        path: String,
+        #[serde(default = "default_health_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default = "default_expected_http_status")]
+        expected_status: u16,
+    },
+    Command {
+        command: Vec<String>,
+        #[serde(default = "default_health_timeout_ms")]
+        timeout_ms: u64,
+    },
+}
+
+const fn default_health_timeout_ms() -> u64 {
+    5_000
+}
+
+const fn default_expected_http_status() -> u16 {
+    200
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -714,28 +872,82 @@ fn validate_deployment_plan(request: &DeployPlanRequest) -> Result<(), String> {
     if request.plan.plan_id.is_empty() || request.plan.revision.is_empty() {
         return Err("plan_id and revision are required".into());
     }
-    if request.plan.steps.len() > 128 {
+    if request.plan.steps.len() > 128 || request.plan.rollback_steps.len() > 128 {
         return Err("deployment plan contains too many steps".into());
     }
     if request.lease_seconds == 0 || request.lease_seconds > 86_400 {
         return Err("lease_seconds must be between 1 and 86400".into());
     }
-    for step in &request.plan.steps {
-        if step.id.is_empty()
-            || step.id.len() > 128
-            || !step.id.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
-            })
-        {
-            return Err("deployment step id is unsafe".into());
+    for step in request
+        .plan
+        .steps
+        .iter()
+        .chain(request.plan.rollback_steps.iter())
+    {
+        validate_deploy_step(step)?;
+    }
+    if let Some(check) = &request.plan.health_check {
+        validate_health_check(check)?;
+    }
+    Ok(())
+}
+
+fn validate_deploy_step(step: &DeployStep) -> Result<(), String> {
+    if step.id.is_empty()
+        || step.id.len() > 128
+        || !step
+            .id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err("deployment step id is unsafe".into());
+    }
+    validate_exec_request(&ExecSpawnRequest {
+        argv: step.command.clone(),
+        cwd: None,
+        env: step.environment.clone(),
+        timeout_ms: Some(600_000),
+    })
+    .map_err(|error| error.to_string())
+}
+
+fn validate_health_check(check: &HealthCheck) -> Result<(), String> {
+    match check {
+        HealthCheck::Tcp {
+            host,
+            port,
+            timeout_ms,
         }
-        validate_exec_request(&ExecSpawnRequest {
-            argv: step.command.clone(),
-            cwd: None,
-            env: step.environment.clone(),
-            timeout_ms: Some(600_000),
-        })
-        .map_err(|error| error.to_string())?;
+        | HealthCheck::Http {
+            host,
+            port,
+            timeout_ms,
+            ..
+        } => {
+            if host.trim().is_empty() || host.contains(['\0', '\r', '\n']) || *port == 0 {
+                return Err("health check host and port are invalid".into());
+            }
+            if *timeout_ms == 0 || *timeout_ms > 60_000 {
+                return Err("health check timeout must be between 1 and 60000".into());
+            }
+        }
+        HealthCheck::Command {
+            command,
+            timeout_ms,
+        } => {
+            validate_exec_request(&ExecSpawnRequest {
+                argv: command.clone(),
+                cwd: None,
+                env: BTreeMap::new(),
+                timeout_ms: Some(*timeout_ms),
+            })
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    if let HealthCheck::Http { path, .. } = check {
+        if !path.starts_with('/') || path.contains(['\0', '\r', '\n', ' ']) {
+            return Err("HTTP health check path must be an absolute path".into());
+        }
     }
     Ok(())
 }
@@ -840,6 +1052,29 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
         journal.completed_steps.push(step.id.clone());
         journal.next_step = index + 1;
         write_deployment_journal(&path, &journal)?;
+    }
+    if let Some(check) = &request.plan.health_check {
+        if let Err(error) = run_health_check_with_retries(check).await {
+            journal.state = "verify_failed".into();
+            journal.last_error = Some(error);
+            write_deployment_journal(&path, &journal)?;
+            match execute_rollback_steps(&request.plan.rollback_steps).await {
+                Ok(()) => {
+                    journal.state = "rolled_back".into();
+                }
+                Err(rollback_error) => {
+                    journal.state = "rollback_failed".into();
+                    journal.last_error = Some(format!(
+                        "{}; rollback: {}",
+                        journal.last_error.unwrap_or_default(),
+                        rollback_error
+                    ));
+                }
+            }
+            journal.lease_expires_at = None;
+            write_deployment_journal(&path, &journal)?;
+            return serde_json::to_value(journal).map_err(|error| error.to_string());
+        }
     }
     journal.state = "succeeded".into();
     journal.lease_expires_at = None;
@@ -1297,6 +1532,8 @@ mod tests {
             plan_id: "p".into(),
             revision: "r1".into(),
             steps: vec![],
+            rollback_steps: vec![],
+            health_check: None,
         };
         assert_eq!(plan_action(&plan, None), PlanAction::Apply);
         assert_eq!(plan_action(&plan, Some("r1")), PlanAction::AlreadyApplied);
@@ -1531,6 +1768,8 @@ mod tests {
                     command: command_that_exits(0),
                     environment: BTreeMap::new(),
                 }],
+                rollback_steps: vec![],
+                health_check: None,
             },
             lease_seconds: 60,
         };
@@ -1550,6 +1789,8 @@ mod tests {
                 plan_id: conflicting.plan_id,
                 revision: conflicting.revision,
                 steps: Vec::new(),
+                rollback_steps: vec![],
+                health_check: None,
             },
             lease_seconds: 60,
         })
@@ -1579,6 +1820,8 @@ mod tests {
                         command: command_that_exits(7),
                         environment: BTreeMap::new(),
                     }],
+                    rollback_steps: vec![],
+                    health_check: None,
                 },
                 lease_seconds: 60,
             })
@@ -1601,6 +1844,8 @@ mod tests {
                         command: vec!["jewel-command-that-does-not-exist".into()],
                         environment: BTreeMap::new(),
                     }],
+                    rollback_steps: vec![],
+                    health_check: None,
                 },
                 lease_seconds: 60,
             })
@@ -1670,6 +1915,34 @@ mod tests {
         assert!(renewed
             .lease_expires_at
             .is_some_and(|expires_at| expires_at > now_epoch_seconds()));
+
+        let health = deploy_plan(DeployPlanRequest {
+            deployment_id: "deploy-health-rollback".into(),
+            plan: DeploymentPlan {
+                plan_id: "plan-health-rollback".into(),
+                revision: "revision-health-rollback".into(),
+                steps: vec![DeployStep {
+                    id: "switch".into(),
+                    command: command_that_exits(0),
+                    environment: BTreeMap::new(),
+                }],
+                rollback_steps: vec![DeployStep {
+                    id: "rollback".into(),
+                    command: command_that_exits(0),
+                    environment: BTreeMap::new(),
+                }],
+                health_check: Some(HealthCheck::Command {
+                    command: command_that_exits(9),
+                    timeout_ms: 100,
+                }),
+            },
+            lease_seconds: 60,
+        })
+        .await
+        .unwrap();
+        let health: DeploymentJournal = serde_json::from_value(health).unwrap();
+        assert_eq!(health.state, "rolled_back");
+        assert!(health.last_error.is_some());
 
         let _ = std::fs::remove_dir_all(state_dir);
         std::env::remove_var("JEWEL_NODE_STATE_DIR");

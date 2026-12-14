@@ -45,7 +45,7 @@ loopback/private network.
 | GET/POST | `/api/v1/models` | List or register a ModelProfile without storing an API key |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
-| POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan to the target `jewel-node` |
+| POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node` |
 | POST | `/api/v1/deployments/{id}/status` | Reconcile deployment state from the target node journal |
 | POST | `/api/v1/deployments/{id}/cancel` | Cancel a running node deployment |
 | POST | `/api/v1/deployments/{id}/renew` | Renew the node deployment lease |

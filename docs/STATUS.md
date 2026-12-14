@@ -1,17 +1,18 @@
 # Jewel 状态
 
-## 2026-12-14 部署计划接入真实 jewel-node
+## 2026-12-14 部署健康检查与自动回滚
 
 ### 已实现
 
 - 部署 API 现在可通过已纳管且角色为 `deploy` 的服务器，经已验证 host key 的 SSH NDJSON 通道调用节点 `deploy.plan`。
 - `execute` 要求计划 revision 与持久化 Deployment revision 完全一致，并把节点 journal 状态映射回 Deployment 状态。
 - 增加 `status`、`cancel` 和 `renew` 控制入口，复用节点幂等 journal、取消和租约机制；未配置 SSH 私钥、目标角色错误或 host key 未确认时明确拒绝。
+- `jewel-node` 部署计划增加 TCP、HTTP 和 argv command 三类健康检查；健康检查连续重试失败后执行预校验的 rollback steps，并将结果写入 journal（`rolled_back` 或 `rollback_failed`）。
 
 ### 未实现
 
 - 尚未从仓库 `.jewel/jewel.yml` 自动生成 compose/systemd/script 部署计划；当前 API 接收已校验的 typed `DeploymentPlan`。
-- 尚未实现后台调度队列、并发锁、健康检查编排、自动回滚后的真实部署回流。
+- 尚未实现后台调度队列、并发锁、自动回滚后的后续 Task 自动创建和真实部署回流。
 
 ### 已知问题
 
@@ -21,6 +22,7 @@
 ### 测试结果
 
 - `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过。
+- 节点集成测试覆盖健康检查失败、rollback step 成功和 `rolled_back` journal 结果。
 - 远端 Docker 构建已通过（Next.js 静态导出与 Rust release 编译均成功）；旧线上端口 `33100` 占用导致隔离 Compose 实例尚未启动，需使用独立宿主端口重试。
 
 ### 演示命令

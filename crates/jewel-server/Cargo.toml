@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+jewel-actions = { path = "../jewel-actions" }
 clap.workspace = true
 jewel-core = { path = "../jewel-core" }
 jewel-git = { path = "../jewel-git" }

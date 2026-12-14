@@ -722,6 +722,36 @@ cargo test -p jewel-store -p jewel-server
 ```sh
 docker compose up -d --build
 curl -I http://127.0.0.1:3000/logo.svg
+
+## M3 Workflow Job 持久化与矩阵展开
+
+### 已实现
+
+- 工作流解析结果现在按依赖顺序展开为可持久化的 Job 实例。
+- 支持 strategy.matrix 与兼容的顶层 matrix，包含笛卡尔积、include、exclude，单个 Job 最多 256 个组合。
+- 新增 Run Job API，可创建、查询和推进 Job，记录信任级别、矩阵参数、运行节点、错误及起止时间。
+- Job 状态迁移限制为 queued → running → succeeded/failed/cancelled，非法迁移返回冲突。
+
+### 未实现
+
+- Job 目前只完成计划和持久化，尚未由调度器自动分配到 SSH 节点执行。
+- needs 依赖已保存于解析计划中，尚未在 Job 状态层阻止前置 Job 未完成时启动。
+
+### 已知问题
+
+- 工作流文件仍由 API 请求体提供，仓库内 .github/workflows 自动发现和提交触发器接入留待后续。
+- include 的合并规则采用确定性子集展开，复杂表达式和动态矩阵暂不支持。
+
+### 测试结果
+
+- cargo fmt --all
+- cargo test -p jewel-actions -p jewel-store --offline，7 + 9 项通过
+- cargo check -p jewel-server --offline 通过
+
+### 演示命令
+
+- POST /api/v1/runs/<run-id>/jobs，提交包含 strategy.matrix 的 workflow YAML。
+- GET /api/v1/runs/<run-id>/jobs，查看按依赖顺序生成的 Job 实例。
 ```
 
 ## M3 跨地域部署节点 journal 与租约 RPC

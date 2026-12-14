@@ -1405,6 +1405,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "jewel-actions",
  "jewel-core",
  "jewel-git",
  "jewel-node",

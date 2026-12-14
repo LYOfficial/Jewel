@@ -12,6 +12,7 @@ use axum::{
     Json, Router,
 };
 use clap::{Parser, Subcommand};
+use jewel_actions::{build_job_plan, parse_workflow};
 use jewel_core::{
     mirror_clone_argv, redact_import_text, validate_import_repository_name, validate_import_source,
     ExternalProvider, RunState,
@@ -21,9 +22,9 @@ use jewel_node::{DockerRpcParams, RpcRequest};
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateDeploymentInput, CreateExternalIdentityInput, CreateHarnessAdaptationReportInput,
-    CreateImportItemInput, CreateImportJobInput, CreateModelProfileInput, CreateOrganizationInput,
-    CreatePullRequestInput, CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput,
-    MasterKey, Store, StoreError,
+    CreateImportItemInput, CreateImportJobInput, CreateJobInput, CreateModelProfileInput,
+    CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput, CreateServerInput,
+    CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -186,6 +187,12 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
         .route("/api/v1/runs/{id}/transition", post(transition_run))
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
+        .route(
+            "/api/v1/runs/{id}/jobs",
+            get(list_run_jobs).post(create_run_jobs),
+        )
+        .route("/api/v1/jobs/{id}", get(get_job))
+        .route("/api/v1/jobs/{id}/state", post(update_job_state))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/{id}/probe", post(probe_server))
         .route("/api/v1/servers/{id}/docker", post(server_docker))
@@ -1712,6 +1719,135 @@ async fn list_runs(State(store): State<Store>) -> impl IntoResponse {
 async fn get_run(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
     match store.run(&id).await {
         Ok(run) => (StatusCode::OK, Json(run)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateRunJobsRequest {
+    workflow: String,
+    #[serde(default)]
+    workflow_name: Option<String>,
+    #[serde(default = "default_job_trust_level")]
+    trust_level: String,
+    #[serde(default)]
+    runner_server_id: Option<String>,
+}
+
+fn default_job_trust_level() -> String {
+    "presubmit".into()
+}
+
+async fn list_run_jobs(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.jobs_for_run(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_run_jobs(
+    State(store): State<Store>,
+    Path(run_id): Path<String>,
+    Json(request): Json<CreateRunJobsRequest>,
+) -> impl IntoResponse {
+    let workflow = match parse_workflow(&request.workflow) {
+        Ok(workflow) => workflow,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let plan = match build_job_plan(&workflow) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    if !matches!(
+        request.trust_level.as_str(),
+        "presubmit" | "postsubmit" | "periodic"
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "trust_level must be presubmit, postsubmit, or periodic"})),
+        )
+            .into_response();
+    }
+    let workflow_name = request
+        .workflow_name
+        .or(workflow.name)
+        .unwrap_or_else(|| "workflow".into());
+    let mut created = Vec::new();
+    for job in plan {
+        for instance in job.instances {
+            let matrix = match serde_json::to_string(&instance.matrix) {
+                Ok(matrix) => matrix,
+                Err(error) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": error.to_string()})),
+                    )
+                        .into_response()
+                }
+            };
+            let id = uuid::Uuid::now_v7().to_string();
+            match store
+                .create_job(
+                    &id,
+                    &CreateJobInput {
+                        run_id: &run_id,
+                        workflow_name: &workflow_name,
+                        job_key: &instance.key,
+                        matrix: &matrix,
+                        trust_level: &request.trust_level,
+                        runner_server_id: request.runner_server_id.as_deref(),
+                    },
+                )
+                .await
+            {
+                Ok(job) => created.push(job),
+                Err(error) => return store_error(error),
+            }
+        }
+    }
+    (
+        StatusCode::CREATED,
+        Json(json!({"workflow": workflow_name, "items": created})),
+    )
+        .into_response()
+}
+
+async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.job(&id).await {
+        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JobStateRequest {
+    state: String,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+async fn update_job_state(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<JobStateRequest>,
+) -> impl IntoResponse {
+    match store
+        .update_job_state(&id, &request.state, request.error.as_deref())
+        .await
+    {
+        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
         Err(error) => store_error(error),
     }
 }

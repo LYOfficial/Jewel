@@ -17,13 +17,13 @@ use jewel_core::{
     ExternalProvider, RunState,
 };
 use jewel_git::{bare_repo_path, init_bare_with_branch, merge_bare_ref};
-use jewel_node::RpcRequest;
+use jewel_node::{DockerRpcParams, RpcRequest};
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
-    CreateDeploymentInput, CreateExternalIdentityInput, CreateImportItemInput,
-    CreateImportJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
-    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store,
-    StoreError,
+    CreateDeploymentInput, CreateExternalIdentityInput, CreateHarnessAdaptationReportInput,
+    CreateImportItemInput, CreateImportJobInput, CreateModelProfileInput, CreateOrganizationInput,
+    CreatePullRequestInput, CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput,
+    MasterKey, Store, StoreError,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,29 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    if let Some(password) = store
+        .ensure_bootstrap_admin()
+        .await
+        .context("ensure bootstrap administrator")?
+    {
+        let bootstrap_file = data_path()
+            .parent()
+            .unwrap_or_else(|| FsPath::new("data"))
+            .join("bootstrap-admin.txt");
+        if !bootstrap_file.exists() {
+            std::fs::write(
+                &bootstrap_file,
+                format!("username=admin\npassword={password}\n"),
+            )
+            .context("write bootstrap administrator credentials")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(bootstrap_file, std::fs::Permissions::from_mode(0o600))
+                    .context("protect bootstrap administrator credentials")?;
+            }
+        }
+    }
     let app = Router::new()
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/readyz", get(|| async { Json(json!({"status":"ready"})) }))
@@ -111,6 +134,9 @@ async fn serve() -> Result<()> {
                 }))
             }),
         )
+        .route("/api/v1/auth/status", get(auth_status))
+        .route("/api/v1/auth/login", post(auth_login))
+        .route("/api/v1/auth/change-password", post(auth_change_password))
         .route("/api/v1/audit", post(audit))
         .route("/api/v1/users", get(list_users).post(create_user))
         .route(
@@ -162,7 +188,13 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/{id}/probe", post(probe_server))
+        .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route("/api/v1/models", get(list_models).post(create_model))
+        .route("/api/v1/models/{id}/adapt", post(adapt_model))
+        .route(
+            "/api/v1/models/{id}/adaptation-reports",
+            get(list_adaptation_reports),
+        )
         .route(
             "/api/v1/deployments",
             get(list_deployments).post(create_deployment),
@@ -181,7 +213,10 @@ async fn serve() -> Result<()> {
             2 * 1024 * 1024,
         ))
         .layer(axum::middleware::from_fn(security_headers))
-        .layer(axum::middleware::from_fn(require_api_token))
+        .layer(axum::middleware::from_fn_with_state(
+            store.clone(),
+            require_api_token,
+        ))
         .with_state(store);
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port: u16 = std::env::var("JEWEL_HTTP_PORT")
@@ -196,10 +231,20 @@ async fn serve() -> Result<()> {
     Ok(())
 }
 
-async fn require_api_token(request: Request<Body>, next: axum::middleware::Next) -> Response {
+async fn require_api_token(
+    State(store): State<Store>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
     let protected =
         request.uri().path().starts_with("/api/") || request.uri().path().starts_with("/git/");
     if protected {
+        if matches!(
+            request.uri().path(),
+            "/api/v1/auth/status" | "/api/v1/auth/login"
+        ) {
+            return next.run(request).await;
+        }
         if let Ok(expected) = std::env::var("JEWEL_API_TOKEN") {
             if expected.is_empty() {
                 return next.run(request).await;
@@ -209,9 +254,28 @@ async fn require_api_token(request: Request<Body>, next: axum::middleware::Next)
                 .get(header::AUTHORIZATION)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("Bearer "));
-            if supplied
-                .is_none_or(|value| !constant_time_equal(value.as_bytes(), expected.as_bytes()))
+            let static_token_valid = supplied
+                .is_some_and(|value| constant_time_equal(value.as_bytes(), expected.as_bytes()));
+            let session_auth = if static_token_valid {
+                None
+            } else if let Some(value) = supplied {
+                store.session_auth_user(value).await.ok().flatten()
+            } else {
+                None
+            };
+            let session_token_valid = session_auth.is_some();
+            if session_auth
+                .as_ref()
+                .is_some_and(|user| user.must_change_password)
+                && request.uri().path() != "/api/v1/auth/change-password"
             {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "password change required" })),
+                )
+                    .into_response();
+            }
+            if !static_token_valid && !session_token_valid {
                 return (
                     StatusCode::UNAUTHORIZED,
                     [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -251,6 +315,113 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
         );
     }
     difference == 0
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthLoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthChangePasswordRequest {
+    username: String,
+    password: String,
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+}
+
+async fn auth_status(State(store): State<Store>) -> impl IntoResponse {
+    match store.users().await {
+        Ok(users) => Json(json!({
+            "setup_required": users.is_empty(),
+            "login_available": true
+        }))
+        .into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn auth_login(
+    State(store): State<Store>,
+    Json(request): Json<AuthLoginRequest>,
+) -> impl IntoResponse {
+    let user = match store
+        .authenticate_user(&request.username, &request.password)
+        .await
+    {
+        Ok(user) => user,
+        Err(_) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid credentials"})),
+            )
+                .into_response()
+        }
+    };
+    let token = match store.create_session(&user.user.id).await {
+        Ok(token) => token,
+        Err(error) => return store_error(error),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "token": token,
+            "user": user.user,
+            "is_superadmin": user.is_superadmin,
+            "must_change_password": user.must_change_password
+        })),
+    )
+        .into_response()
+}
+
+async fn auth_change_password(
+    State(store): State<Store>,
+    headers: HeaderMap,
+    Json(request): Json<AuthChangePasswordRequest>,
+) -> impl IntoResponse {
+    let token = match bearer_token(&headers) {
+        Some(token) => token,
+        None => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "session token required"})),
+            )
+                .into_response()
+        }
+    };
+    let user = match store.session_user(token).await {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "session expired"})),
+            )
+                .into_response()
+        }
+        Err(error) => return store_error(error),
+    };
+    match store
+        .update_credentials(&user.id, &request.username, &request.password)
+        .await
+    {
+        Ok(user) => (
+            StatusCode::OK,
+            Json(json!({"user": user, "must_change_password": false})),
+        )
+            .into_response(),
+        Err(StoreError::Conflict) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "username already exists"})),
+        )
+            .into_response(),
+        Err(error) => store_error(error),
+    }
 }
 
 async fn metrics() -> impl IntoResponse {
@@ -312,6 +483,10 @@ async fn create_user(
         .await
     {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(StoreError::Conflict) => match store.user_by_username(&request.username).await {
+            Ok(item) => (StatusCode::OK, Json(item)).into_response(),
+            Err(error) => store_error(error),
+        },
         Err(error) => store_error(error),
     }
 }
@@ -897,6 +1072,41 @@ struct CreateServerRequest {
     host_key_fingerprint: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct DockerActionRequest {
+    method: String,
+    #[serde(flatten)]
+    params: DockerRpcParams,
+}
+
+fn normalize_docker_method(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "info" => "docker.info",
+        "ps" => "docker.ps",
+        "inspect" => "docker.inspect",
+        "logs" => "docker.logs",
+        "stats" => "docker.stats",
+        "start" => "docker.start",
+        "stop" => "docker.stop",
+        "restart" => "docker.restart",
+        "kill" => "docker.kill",
+        "rm" => "docker.rm",
+        "images.ls" => "docker.images.ls",
+        "images.pull" => "docker.images.pull",
+        "images.tag" => "docker.images.tag",
+        "images.rm" => "docker.images.rm",
+        "images.prune" => "docker.images.prune",
+        "exec" => "docker.exec",
+        "volumes.ls" => "docker.volumes.ls",
+        "volumes.inspect" => "docker.volumes.inspect",
+        "volumes.usage" => "docker.volumes.usage",
+        "volumes.rm" => "docker.volumes.rm",
+        "networks.ls" => "docker.networks.ls",
+        "df" => "docker.df",
+        _ => return None,
+    })
+}
+
 fn default_ssh_port() -> u16 {
     22
 }
@@ -1028,6 +1238,100 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
     }
 }
 
+async fn server_docker(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<DockerActionRequest>,
+) -> impl IntoResponse {
+    let method = match normalize_docker_method(&request.method) {
+        Some(method) => method,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "unsupported docker method"})),
+            )
+                .into_response()
+        }
+    };
+    let server = match store.server(&id).await {
+        Ok(server) => server,
+        Err(error) => return store_error(error),
+    };
+    if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "host key fingerprint must be confirmed before docker actions"})),
+        )
+            .into_response();
+    }
+    let key_path = match std::env::var_os("JEWEL_SSH_PRIVATE_KEY") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
+            )
+                .into_response()
+        }
+    };
+    let port = match u16::try_from(server.port) {
+        Ok(port) => port,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "server SSH port is invalid"})),
+            )
+                .into_response()
+        }
+    };
+    let options = SshConnectOptions::with_default_timeout(
+        SshServer {
+            id: server.id.clone(),
+            host: server.host.clone(),
+            port,
+            user: server.user.clone(),
+            host_key_fingerprint: server.host_key_fingerprint.clone(),
+        },
+        key_path,
+    );
+    let mut session = match NodeSession::connect(options).await {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = store.update_server_status(&id, "offline").await;
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": error.to_string(), "status": "offline"})),
+            )
+                .into_response();
+        }
+    };
+    let node_response = session
+        .request(RpcRequest {
+            id: 2,
+            method: method.into(),
+            params: serde_json::to_value(request.params).unwrap_or_else(|_| json!({})),
+        })
+        .await;
+    let _ = session.close().await;
+    match node_response {
+        Ok(response) if response.error.is_none() => (
+            StatusCode::OK,
+            Json(json!({"server": server, "docker": response.result})),
+        )
+            .into_response(),
+        Ok(response) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": response.error, "status": "degraded"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": error.to_string(), "status": "degraded"})),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct CreateModelRequest {
     name: String,
@@ -1099,6 +1403,95 @@ async fn create_model(
         .await
     {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn adapt_model(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    let model = match store.model_profile(&id).await {
+        Ok(model) => model,
+        Err(error) => return store_error(error),
+    };
+    let base_url_ok =
+        model.base_url.starts_with("http://") || model.base_url.starts_with("https://");
+    let model_name_ok = !model.model.trim().is_empty();
+    let protocol_ok = matches!(model.protocol.as_str(), "openai_compatible" | "anthropic");
+    let checks = json!([
+        {
+            "id": "base_url",
+            "passed": base_url_ok,
+            "message": if base_url_ok { "Base URL 使用受支持的 HTTP 协议" } else { "Base URL 必须使用 http 或 https" }
+        },
+        {
+            "id": "model_name",
+            "passed": model_name_ok,
+            "message": if model_name_ok { "模型标识已填写" } else { "模型标识为空" }
+        },
+        {
+            "id": "protocol",
+            "passed": protocol_ok,
+            "message": if protocol_ok { "协议属于已知适配器" } else { "协议暂不支持离线预适配" }
+        }
+    ]);
+    let score = [base_url_ok, model_name_ok, protocol_ok]
+        .into_iter()
+        .filter(|passed| *passed)
+        .count() as i64;
+    let selected_harness = if score == 3 {
+        "jewel-native@1"
+    } else if score == 2 {
+        "edit-apply-patch@1"
+    } else {
+        "minimal@1"
+    };
+    let status = if score == 3 {
+        "adapted"
+    } else {
+        "needs_retest"
+    };
+    let checks_text = match serde_json::to_string(&checks) {
+        Ok(value) => value,
+        Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
+    };
+    if let Err(error) = store
+        .update_model_adaptation(&id, selected_harness, status)
+        .await
+    {
+        return store_error(error);
+    }
+    let report_id = uuid::Uuid::now_v7().to_string();
+    let updated_model = match store.model_profile(&id).await {
+        Ok(model) => model,
+        Err(error) => return store_error(error),
+    };
+    match store
+        .create_harness_adaptation_report(
+            &report_id,
+            &CreateHarnessAdaptationReportInput {
+                model_id: &id,
+                selected_harness,
+                status,
+                score,
+                checks: &checks_text,
+            },
+        )
+        .await
+    {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(json!({"model": updated_model, "report": report})),
+        )
+            .into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn list_adaptation_reports(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match store.harness_adaptation_reports(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
     }
 }

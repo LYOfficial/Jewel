@@ -77,6 +77,8 @@ pub enum NodeRequestError {
     UnsupportedMethod(String),
     #[error("command failed: {0}")]
     Command(#[from] CommandExecutionError),
+    #[error("docker policy rejected request: {0}")]
+    DockerPolicy(#[from] DockerPolicyError),
 }
 
 pub fn validate_exec_request(request: &ExecSpawnRequest) -> Result<(), NodeRequestError> {
@@ -222,6 +224,43 @@ pub async fn dispatch_request(
                 .map_err(NodeRequestError::from)
             }
         }
+        method if docker_method_name(method).is_some() => {
+            let docker_method = docker_method_name(method).expect("checked above");
+            let params: DockerRpcParams = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => {
+                    return RpcResponse {
+                        id,
+                        result: None,
+                        error: Some(RpcError {
+                            code: -32602,
+                            message: error.to_string(),
+                        }),
+                    }
+                }
+            };
+            let docker_request = DockerRequest {
+                method: docker_method,
+                resource: params.resource,
+                managed: params.managed,
+                confirmation: params.confirmation,
+            };
+            let command = match docker_command(&docker_request) {
+                Ok(command) => command,
+                Err(error) => return docker_policy_error_response(id, error),
+            };
+            execute_command(command, Duration::from_secs(60))
+                .await
+                .and_then(|output| {
+                    serde_json::to_value(DockerCommandResponse {
+                        status: output.status,
+                        stdout: output.stdout,
+                        stderr: output.stderr,
+                    })
+                    .map_err(|_| CommandExecutionError::InvalidUtf8)
+                })
+                .map_err(NodeRequestError::from)
+        }
         method => Err(NodeRequestError::UnsupportedMethod(method.into())),
     };
     match result {
@@ -242,6 +281,20 @@ pub async fn dispatch_request(
                 message: error.to_string(),
             }),
         },
+    }
+}
+
+fn docker_policy_error_response(
+    id: u64,
+    error: DockerPolicyError,
+) -> RpcResponse<serde_json::Value> {
+    RpcResponse {
+        id,
+        result: None,
+        error: Some(RpcError {
+            code: -32602,
+            message: error.to_string(),
+        }),
     }
 }
 
@@ -537,6 +590,51 @@ pub struct DockerRequest {
     pub confirmation: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DockerRpcParams {
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub managed: bool,
+    #[serde(default)]
+    pub confirmation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DockerCommandResponse {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn docker_method_name(method: &str) -> Option<DockerMethod> {
+    Some(match method {
+        "docker.info" => DockerMethod::Info,
+        "docker.ps" => DockerMethod::Ps,
+        "docker.inspect" => DockerMethod::Inspect,
+        "docker.logs" => DockerMethod::Logs,
+        "docker.stats" => DockerMethod::Stats,
+        "docker.start" => DockerMethod::Start,
+        "docker.stop" => DockerMethod::Stop,
+        "docker.restart" => DockerMethod::Restart,
+        "docker.kill" => DockerMethod::Kill,
+        "docker.rm" => DockerMethod::Remove,
+        "docker.images.ls" => DockerMethod::ImagesList,
+        "docker.images.pull" => DockerMethod::ImagesPull,
+        "docker.images.tag" => DockerMethod::ImagesTag,
+        "docker.images.rm" => DockerMethod::ImagesRemove,
+        "docker.images.prune" => DockerMethod::ImagesPrune,
+        "docker.exec" => DockerMethod::Exec,
+        "docker.volumes.ls" => DockerMethod::VolumesList,
+        "docker.volumes.inspect" => DockerMethod::VolumesInspect,
+        "docker.volumes.usage" => DockerMethod::VolumesUsage,
+        "docker.volumes.rm" => DockerMethod::VolumesRemove,
+        "docker.networks.ls" => DockerMethod::NetworksList,
+        "docker.df" => DockerMethod::DiskUsage,
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockerPermission {
     Read,
@@ -732,6 +830,22 @@ mod tests {
             command.args,
             vec!["--log-level=error", "logs", "--tail", "100", "--", "web"]
         );
+    }
+
+    #[test]
+    fn docker_rpc_methods_map_to_typed_operations() {
+        assert_eq!(docker_method_name("docker.ps"), Some(DockerMethod::Ps));
+        assert_eq!(
+            docker_method_name("docker.images.prune"),
+            Some(DockerMethod::ImagesPrune)
+        );
+        assert_eq!(docker_method_name("docker.shell"), None);
+    }
+
+    #[test]
+    fn docker_rpc_params_are_safe_by_default() {
+        let params: DockerRpcParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(params, DockerRpcParams::default());
     }
 
     #[test]

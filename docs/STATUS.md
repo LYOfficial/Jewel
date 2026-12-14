@@ -755,6 +755,36 @@ COMPOSE_PROJECT_NAME=jewel-e2e-verify \
 sh scripts/e2e-demo.sh
 ```
 
+## M8 离线 Harness 预适配闭环
+
+### 已实现
+
+- 模型配置支持离线预适配入口，服务端对 Base URL、模型标识和协议执行确定性检查。
+- 预适配结果持久化到 SQLite，记录检查项、得分、选中 Harness、适配状态和时间。
+- 模型页面可以运行预适配并展开查看最近报告，后续 Run 读取更新后的 Harness 配置。
+- E2E 演示新增第 12 步，验证报告保存和 `jewel-native@1` 选择。
+
+### 未实现
+
+- 尚未向真实模型端点发送评测请求，外部 CLI/ACP Harness 适配器仍未接入。
+
+### 已知问题
+
+- 离线预适配只验证配置边界，不能证明供应商端点实际支持工具调用或指定编辑格式。
+
+### 测试结果
+
+- 新增 SQLite 持久化测试通过，HTTP 实测成功创建模型、运行预适配并读取报告。
+- `cargo fmt --check`、`cargo build --locked`、`cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings` 通过。
+- `npm run typecheck`、`npm run build` 通过。
+
+### 演示命令
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/v1/models/<model-id>/adapt
+curl http://127.0.0.1:3000/api/v1/models/<model-id>/adaptation-reports
+```
+
 ## M2 jewel-node stdio RPC 垂直切片
 
 ### 已实现
@@ -812,6 +842,72 @@ COMPOSE_PROJECT_NAME=jewel-e2e sh scripts/e2e-demo.sh
 
 ```sh
 curl -X POST http://127.0.0.1:3000/api/v1/servers/<server-id>/probe
+```
+
+## 认证与首次安装登录
+
+### 已实现
+
+- 首次启动在空数据库创建超级管理员 `admin`，随机生成一次性初始密码并写入数据目录的 `bootstrap-admin.txt`，不写入日志或响应。
+- 新增 Argon2 密码哈希、30 天会话令牌、登录和凭据修改 API；会话令牌只保存 SHA-256 摘要。
+- 首次登录返回强制改密状态，网页登录页引导管理员立即设置新的用户名和至少 12 位密码。
+- 兼容原有 `JEWEL_API_TOKEN`，自动化脚本和维护调用继续可用；登录会话也可作为 Bearer 令牌访问受保护 API。
+
+### 未实现
+
+- 尚未提供登出、密码找回、登录失败限速和多因素认证。
+- 普通用户的角色管理和细粒度会话撤销仍待后续权限里程碑。
+
+### 已知问题
+
+- 初始凭据文件由部署管理员通过服务器文件权限保护，完成首次登录后应手动删除该文件。
+- 当前静态部署令牌和用户会话并存，生产环境仍建议只开放 HTTPS 或内网访问。
+
+### 测试结果
+
+- 存储层测试覆盖首次创建、Argon2 登录、会话验证和强制改密。
+- 本地 HTTP 实测首次登录返回 `must_change_password=true`，改密后新用户名登录返回 `false`。
+- `npm run typecheck`、`npm run build` 通过。
+
+### 演示命令
+
+```sh
+cat /data/bootstrap-admin.txt
+curl -X POST http://127.0.0.1:3000/api/v1/auth/login \\
+  -H 'content-type: application/json' \\
+  -d '{"username":"admin","password":"<initial-password>"}'
+```
+
+## M9 Docker 节点 RPC 第一阶段
+
+### 已实现
+
+- `jewel-node` 暴露类型化 `docker.*` NDJSON 方法，覆盖信息、容器、镜像、卷、网络和磁盘查询，以及受策略约束的启停、删除和清理动作。
+- 节点端继续使用固定 Docker 子命令和参数数组，不接受任意命令字符串；破坏性动作要求受管资源与精确确认。
+- Jewel 新增 `POST /api/v1/servers/{id}/docker`，经已确认的 SSH 主机和 `jewel-node` 转发 Docker 操作结果。
+- API 只接受白名单动作名，未确认主机指纹、未配置 SSH 私钥或未知动作会明确返回错误。
+
+### 未实现
+
+- Docker Engine API、Compose 管理项目、实时 stats 流、资源归属标签和卷备份尚未接入。
+- 服务器详情页的容器、镜像、卷和网络专用视图尚未接入，当前仍使用服务器池基础卡片。
+
+### 已知问题
+
+- 节点执行 Docker CLI 需要目标服务器用户拥有对应权限；该权限接近 root，添加服务器时仍需管理员自行审计。
+- 当前 RPC 返回有限大小的命令输出，日志打码和实时流式传输留给下一阶段。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo build --locked`、`cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings` 通过。
+- 新增 Docker RPC 方法映射、默认安全参数和现有资源策略单元测试。
+
+### 演示命令
+
+```sh
+printf '%s\n' '{"id":1,"method":"docker.ps","params":{}}' | ~/.jewel/bin/jewel-node
+curl -X POST http://127.0.0.1:3000/api/v1/servers/<server-id>/docker \\
+  -H 'content-type: application/json' -d '{"method":"ps"}'
 ```
 
 ## M6 主页原型图标补齐

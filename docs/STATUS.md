@@ -60,7 +60,7 @@ git clone http://127.0.0.1:3000/git/<owner>/<repository>.git
 
 ### 测试结果
 
-- 本地 `cargo fmt --check`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `npm run typecheck` 通过后，远端 Docker release 构建曾发现并修复 `request.env` 所有权错误；修复后的门禁与隔离构建待完成。
+- `cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo build --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`npm run typecheck`、`npm run build` 和 `python -m pytest agent` 均通过。
 
 ### 演示命令
 
@@ -76,7 +76,7 @@ curl -N http://127.0.0.1:3000/api/v1/jobs/<id>/logs/stream
 - Run 接管锁持久化到 SQLite，获取时原子检查活动锁、暂停 Agent 并记录事件；租约到期后可重新获取。
 - 归还接口校验锁持有者，持久化备注、提交 ID 和变更摘要，并将 Run 恢复到 `Working`、记录 Agent 继续执行事件。
 - Run 详情页读取接管状态并提供接管/归还入口，展示锁持有者和到期时间；接管期间暂停/取消操作被禁用。
-- 公网实例尚未替换为 `01b0a78` 镜像；部署前需完成远端构建、隔离验证和端口切换。
+- 公网实例已持续通过 `33100` 提供服务；最新镜像切换记录见顶部状态和部署验证记录。
 
 ### 未实现
 
@@ -283,7 +283,7 @@ npm run build
 
 - `/deployments/{id}/plan` 可从请求配置或 Deployment revision 对应的 bare Git `.jewel/jewel.yml` 生成计划，但尚未绑定受保护分支 postsubmit 门禁。
 - 尚未实现后台调度队列、自动回滚后的后续 Task 自动创建和真实部署回流。
-- Job 目前由 API 同步派发，尚未实现后台队列、实时日志分段和产物上传。
+- Job 已由后台队列调度，支持实时日志分段、取消和产物上传；仍未实现自动回滚后的后续 Task 自动创建和真实部署回流。
 
 ### 已知问题
 

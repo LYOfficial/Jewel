@@ -92,6 +92,21 @@ pub struct ExecCancelResponse {
     pub cancelled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentStartRequest {
+    pub task_file: String,
+    pub workspace: String,
+    #[serde(default)]
+    pub python: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentStartResponse {
+    pub session_id: String,
+}
+
 struct ExecSession {
     cancel: Mutex<Option<oneshot::Sender<()>>>,
     stdout: Arc<Mutex<Vec<u8>>>,
@@ -483,6 +498,28 @@ pub fn validate_exec_request(request: &ExecSpawnRequest) -> Result<(), NodeReque
     Ok(())
 }
 
+fn validate_agent_start_request(request: &AgentStartRequest) -> Result<(), NodeRequestError> {
+    if request.task_file.trim().is_empty()
+        || request.workspace.trim().is_empty()
+        || !Path::new(&request.task_file).is_absolute()
+        || !Path::new(&request.workspace).is_absolute()
+        || request.task_file.contains('\0')
+        || request.workspace.contains('\0')
+    {
+        return Err(NodeRequestError::InvalidParams(
+            "agent task_file and workspace must be absolute paths".into(),
+        ));
+    }
+    if let Some(python) = request.python.as_deref() {
+        if python.is_empty() || python.contains(['/', '\\', '\0']) {
+            return Err(NodeRequestError::InvalidParams(
+                "invalid agent python executable".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn run_argv(
     argv: &[String],
     cwd: Option<&str>,
@@ -773,6 +810,37 @@ pub async fn dispatch_request(
                 serde_json::to_value(result)
                     .map_err(|error| NodeRequestError::InvalidParams(error.to_string()))
             })
+        }
+        "agent.start" => {
+            let params: AgentStartRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            if let Err(error) = validate_agent_start_request(&params) {
+                Err(error)
+            } else {
+                let python = params.python.unwrap_or_else(|| "python3".into());
+                start_exec_session(ExecSpawnRequest {
+                    argv: vec![
+                        python,
+                        "-m".into(),
+                        "jewel_agent.cli".into(),
+                        "run".into(),
+                        "--task-file".into(),
+                        params.task_file,
+                    ],
+                    cwd: Some(params.workspace),
+                    env: BTreeMap::new(),
+                    timeout_ms: params.timeout_ms,
+                })
+                .await
+                .and_then(|result| {
+                    serde_json::to_value(AgentStartResponse {
+                        session_id: result.session_id,
+                    })
+                    .map_err(|error| NodeRequestError::InvalidParams(error.to_string()))
+                })
+            }
         }
         "exec.poll" => {
             let params: ExecPollRequest = match serde_json::from_value(request.params) {

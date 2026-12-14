@@ -20,22 +20,28 @@ class MockModel:
 class HttpModel:
     """Synchronous OpenAI-compatible model client for the worker process."""
 
-    def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 120.0) -> None:
+    def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 120.0, gateway_token: str = "") -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
+        self.gateway_token = gateway_token
 
     def next(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> Mapping[str, Any]:
         body: dict[str, Any] = {"model": self.model, "messages": messages, "stream": False}
+        if self.gateway_token:
+            body["gateway_token"] = self.gateway_token
         if tools:
             body["tools"] = tools
         payload = json.dumps(body).encode()
         headers = {"content-type": "application/json"}
         if self.api_key:
             headers["authorization"] = f"Bearer {self.api_key}"
+        if self.gateway_token:
+            headers["x-jewel-gateway-token"] = self.gateway_token
+        endpoint = self.base_url if self.base_url.endswith("/chat") else f"{self.base_url}/v1/chat/completions"
         request = urlrequest.Request(
-            f"{self.base_url}/v1/chat/completions", payload, headers, method="POST"
+            endpoint, payload, headers, method="POST"
         )
         with urlrequest.urlopen(request, timeout=self.timeout) as response:
             value = json.load(response)

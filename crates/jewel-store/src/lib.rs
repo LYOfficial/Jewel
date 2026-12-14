@@ -199,6 +199,31 @@ pub struct ModelProfileRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct GatewayTokenRecord {
+    pub id: String,
+    pub model_id: String,
+    pub run_id: String,
+    pub expires_at: String,
+    pub input_budget: i64,
+    pub output_budget: i64,
+    pub used_input: i64,
+    pub used_output: i64,
+    pub requests_per_minute: i64,
+    pub request_count: i64,
+    pub revoked: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct GatewayUsageSummary {
+    pub run_id: String,
+    pub model_id: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub requests: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct HarnessAdaptationReportRecord {
     pub id: String,
     pub model_id: String,
@@ -400,6 +425,16 @@ pub struct CreateModelProfileInput<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct IssueGatewayTokenInput<'a> {
+    pub model_id: &'a str,
+    pub run_id: &'a str,
+    pub ttl_seconds: i64,
+    pub input_budget: i64,
+    pub output_budget: i64,
+    pub requests_per_minute: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateHarnessAdaptationReportInput<'a> {
     pub model_id: &'a str,
     pub selected_harness: &'a str,
@@ -557,6 +592,8 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS job_artifacts (job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL REFERENCES artifacts(digest), name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, digest, name))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS scheduler_leases (name TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, expires_at TEXT NOT NULL)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS gateway_tokens (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, model_id TEXT NOT NULL REFERENCES model_profiles(id), run_id TEXT NOT NULL REFERENCES runs(id), expires_at TEXT NOT NULL, input_budget INTEGER NOT NULL, output_budget INTEGER NOT NULL, used_input INTEGER NOT NULL DEFAULT 0, used_output INTEGER NOT NULL DEFAULT 0, requests_per_minute INTEGER NOT NULL DEFAULT 60, request_count INTEGER NOT NULL DEFAULT 0, window_started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS gateway_usage (id TEXT PRIMARY KEY, token_id TEXT NOT NULL REFERENCES gateway_tokens(id) ON DELETE CASCADE, run_id TEXT NOT NULL, model_id TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         let job_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
                 .fetch_all(&pool)
@@ -1991,6 +2028,136 @@ impl Store {
         Ok(found.is_some())
     }
 
+    pub async fn gateway_token_is_valid(&self, token: &str) -> Result<bool, StoreError> {
+        if token.is_empty() {
+            return Ok(false);
+        }
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM gateway_tokens WHERE token_hash = ? AND expires_at > CURRENT_TIMESTAMP AND revoked = 0",
+        )
+        .bind(hash_token(token))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    pub async fn issue_gateway_token(
+        &self,
+        token_id: &str,
+        token: &str,
+        input: &IssueGatewayTokenInput<'_>,
+    ) -> Result<GatewayTokenRecord, StoreError> {
+        self.run(input.run_id).await?;
+        self.model_profile(input.model_id).await?;
+        if token_id.trim().is_empty()
+            || token.is_empty()
+            || !(1..=86_400).contains(&input.ttl_seconds)
+            || input.input_budget <= 0
+            || input.output_budget <= 0
+            || !(1..=10_000).contains(&input.requests_per_minute)
+        {
+            return Err(StoreError::InvalidValue("gateway token limits".into()));
+        }
+        sqlx::query("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute) VALUES (?, ?, ?, ?, datetime('now', ?), ?, ?, ?)")
+            .bind(token_id)
+            .bind(hash_token(token))
+            .bind(input.model_id)
+            .bind(input.run_id)
+            .bind(format!("+{} seconds", input.ttl_seconds))
+            .bind(input.input_budget)
+            .bind(input.output_budget)
+            .bind(input.requests_per_minute)
+            .execute(&self.pool)
+            .await?;
+        self.gateway_token(token_id).await
+    }
+
+    pub async fn gateway_token(&self, id: &str) -> Result<GatewayTokenRecord, StoreError> {
+        sqlx::query_as("SELECT id, model_id, run_id, expires_at, input_budget, output_budget, used_input, used_output, requests_per_minute, request_count, revoked, created_at FROM gateway_tokens WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn authorize_gateway_token(
+        &self,
+        token: &str,
+        run_id: &str,
+        model_id: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+    ) -> Result<GatewayTokenRecord, StoreError> {
+        if token.is_empty()
+            || run_id.is_empty()
+            || model_id.is_empty()
+            || input_tokens < 0
+            || output_tokens < 0
+        {
+            return Err(StoreError::InvalidValue("gateway authorization".into()));
+        }
+        let mut transaction = self.pool.begin().await?;
+        let current: GatewayTokenRecord = sqlx::query_as("SELECT id, model_id, run_id, expires_at, input_budget, output_budget, used_input, used_output, requests_per_minute, request_count, revoked, created_at FROM gateway_tokens WHERE token_hash = ? AND expires_at > CURRENT_TIMESTAMP AND revoked = 0")
+            .bind(hash_token(token))
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if current.run_id != run_id || current.model_id != model_id {
+            return Err(StoreError::InvalidValue("gateway token scope".into()));
+        }
+        if current.used_input + input_tokens > current.input_budget
+            || current.used_output + output_tokens > current.output_budget
+        {
+            return Err(StoreError::Conflict);
+        }
+        let requests: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM gateway_usage WHERE token_id = ? AND created_at >= datetime('now', '-60 seconds')")
+            .bind(current.id.as_str())
+            .fetch_one(&mut *transaction)
+            .await?;
+        if requests >= current.requests_per_minute {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query("UPDATE gateway_tokens SET used_input = used_input + ?, used_output = used_output + ?, request_count = request_count + 1 WHERE id = ?")
+            .bind(input_tokens)
+            .bind(output_tokens)
+            .bind(current.id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("INSERT INTO gateway_usage (id, token_id, run_id, model_id, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(uuid::Uuid::now_v7().to_string())
+            .bind(current.id.as_str())
+            .bind(run_id)
+            .bind(model_id)
+            .bind(input_tokens)
+            .bind(output_tokens)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        self.gateway_token(&current.id).await
+    }
+
+    pub async fn revoke_gateway_token(&self, id: &str) -> Result<(), StoreError> {
+        let result = sqlx::query("UPDATE gateway_tokens SET revoked = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub async fn gateway_usage(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<GatewayUsageSummary>, StoreError> {
+        self.run(run_id).await?;
+        Ok(sqlx::query_as("SELECT run_id, model_id, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, COUNT(*) AS requests FROM gateway_usage WHERE run_id = ? GROUP BY run_id, model_id ORDER BY model_id")
+            .bind(run_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     pub async fn finish_job_attempt(
         &self,
         id: &str,
@@ -3311,6 +3478,96 @@ mod tests {
             .await
             .unwrap());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn gateway_tokens_persist_scope_budget_usage_and_revocation() {
+        let path =
+            std::env::temp_dir().join(format!("jewel-gateway-token-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let task = store
+            .create_task(
+                "task-1",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "task",
+                    description: "desc",
+                    mode: "single",
+                    merge_policy: "auto",
+                    max_rework: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let run = store.create_run("run-1", &task.id).await.unwrap();
+        let model = store
+            .create_model_profile(
+                "model-1",
+                &CreateModelProfileInput {
+                    name: "mock",
+                    base_url: "http://127.0.0.1:1",
+                    model: "mock",
+                    protocol: "openai_compatible",
+                    scope: "instance",
+                    harness: "jewel-native@1",
+                    adaptation_status: "unadapted",
+                    api_key_last4: "",
+                    api_key_ciphertext: "",
+                },
+            )
+            .await
+            .unwrap();
+        let token = issue_gateway_token_for_test(&store, &model.id, &run.id).await;
+        let used = store
+            .authorize_gateway_token(&token, &run.id, &model.id, 10, 5)
+            .await
+            .unwrap();
+        assert_eq!(used.used_input, 10);
+        assert!(store
+            .authorize_gateway_token(&token, "other-run", &model.id, 1, 1)
+            .await
+            .is_err());
+        let usage = store.gateway_usage(&run.id).await.unwrap();
+        assert_eq!(usage[0].input_tokens, 10);
+        store
+            .revoke_gateway_token(&token_id_for_test(&store, &token).await)
+            .await
+            .unwrap();
+        assert!(store
+            .authorize_gateway_token(&token, &run.id, &model.id, 1, 1)
+            .await
+            .is_err());
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    async fn issue_gateway_token_for_test(store: &Store, model_id: &str, run_id: &str) -> String {
+        let token = "test-gateway-token";
+        store
+            .issue_gateway_token(
+                "token-1",
+                token,
+                &IssueGatewayTokenInput {
+                    model_id,
+                    run_id,
+                    ttl_seconds: 900,
+                    input_budget: 100,
+                    output_budget: 100,
+                    requests_per_minute: 10,
+                },
+            )
+            .await
+            .unwrap();
+        token.into()
+    }
+
+    async fn token_id_for_test(_store: &Store, _token: &str) -> String {
+        "token-1".into()
     }
 
     #[tokio::test]

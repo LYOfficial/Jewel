@@ -275,7 +275,13 @@ async fn serve() -> Result<()> {
         .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route("/api/v1/models", get(list_models).post(create_model))
         .route("/api/v1/models/{id}/adapt", post(adapt_model))
+        .route("/api/v1/models/{id}/tokens", post(issue_model_token))
+        .route(
+            "/api/v1/models/{id}/tokens/{token_id}/revoke",
+            post(revoke_model_token),
+        )
         .route("/api/v1/models/{id}/chat", post(model_chat))
+        .route("/api/v1/models/{id}/usage", get(model_usage))
         .route(
             "/api/v1/models/{id}/adaptation-reports",
             get(list_adaptation_reports),
@@ -1988,16 +1994,110 @@ async fn adapt_model(State(store): State<Store>, Path(id): Path<String>) -> impl
 struct ModelChatRequest {
     run_id: String,
     #[serde(default)]
+    gateway_token: String,
+    #[serde(default)]
     messages: Vec<serde_json::Value>,
     #[serde(default)]
     max_tokens: Option<u32>,
+    #[serde(default)]
+    stream: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct IssueModelTokenRequest {
+    run_id: String,
+    #[serde(default = "default_gateway_ttl")]
+    ttl_seconds: i64,
+    #[serde(default = "default_gateway_input_budget")]
+    input_budget: i64,
+    #[serde(default = "default_gateway_output_budget")]
+    output_budget: i64,
+    #[serde(default = "default_gateway_rpm")]
+    requests_per_minute: i64,
+}
+
+fn default_gateway_ttl() -> i64 {
+    900
+}
+fn default_gateway_input_budget() -> i64 {
+    100_000
+}
+fn default_gateway_output_budget() -> i64 {
+    16_000
+}
+fn default_gateway_rpm() -> i64 {
+    60
+}
+
+async fn issue_model_token(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<IssueModelTokenRequest>,
+) -> impl IntoResponse {
+    let profile = match store.model_profile(&id).await {
+        Ok(profile) => profile,
+        Err(error) => return store_error(error),
+    };
+    if let Err(error) = store.run(&request.run_id).await {
+        return store_error(error);
+    }
+    let issued = match jewel_gateway::GatewayToken::issue(
+        &request.run_id,
+        &profile.model,
+        jiff::Timestamp::now().as_second(),
+        request.ttl_seconds,
+        u32::try_from(request.input_budget).unwrap_or(0),
+        u32::try_from(request.output_budget).unwrap_or(0),
+    ) {
+        Ok(token) => token,
+        Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
+    };
+    let token_id = uuid::Uuid::now_v7().to_string();
+    match store
+        .issue_gateway_token(
+            &token_id,
+            &issued.value,
+            &jewel_store::IssueGatewayTokenInput {
+                model_id: &id,
+                run_id: &request.run_id,
+                ttl_seconds: request.ttl_seconds,
+                input_budget: request.input_budget,
+                output_budget: request.output_budget,
+                requests_per_minute: request.requests_per_minute,
+            },
+        )
+        .await
+    {
+        Ok(record) => (
+            StatusCode::CREATED,
+            Json(json!({"token": issued.value, "token_id": record.id, "expires_at": record.expires_at, "model": profile.model})),
+        ).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn revoke_model_token(
+    State(store): State<Store>,
+    Path((_model_id, token_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    match store.revoke_gateway_token(&token_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn model_usage(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.gateway_usage(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
 }
 
 async fn model_chat(
     State(store): State<Store>,
     Path(id): Path<String>,
     Json(request): Json<ModelChatRequest>,
-) -> impl IntoResponse {
+) -> Response {
     let profile = match store.model_profile(&id).await {
         Ok(profile) => profile,
         Err(error) => return store_error(error),
@@ -2034,23 +2134,6 @@ async fn model_chat(
             Err(error) => return store_error(error),
         }
     };
-    let token = match jewel_gateway::GatewayToken::issue(
-        &request.run_id,
-        &profile.model,
-        jiff::Timestamp::now().as_second(),
-        60,
-        1_000_000,
-        max_tokens,
-    ) {
-        Ok(token) => token,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
-        }
-    };
     let input_tokens = request
         .messages
         .iter()
@@ -2061,21 +2144,31 @@ async fn model_chat(
                 / 4
         })
         .sum::<u32>();
-    let mut token = token;
-    if let Err(error) = token.authorize(
-        &request.run_id,
-        &profile.model,
-        jiff::Timestamp::now().as_second(),
-        jewel_gateway::TokenBudget {
-            input_tokens,
-            output_tokens: max_tokens,
-        },
-    ) {
+    if request.gateway_token.trim().is_empty() {
         return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"error": error.to_string()})),
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "gateway token required"})),
         )
             .into_response();
+    }
+    if let Err(error) = store
+        .authorize_gateway_token(
+            &request.gateway_token,
+            &request.run_id,
+            &id,
+            i64::from(input_tokens),
+            i64::from(max_tokens),
+        )
+        .await
+    {
+        let status = if matches!(error, StoreError::Conflict) {
+            StatusCode::TOO_MANY_REQUESTS
+        } else if matches!(error, StoreError::NotFound) {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return (status, Json(json!({"error": error.to_string()}))).into_response();
     }
     let client = reqwest::Client::new();
     let (endpoint, body) = if profile.protocol == "anthropic" {
@@ -2097,7 +2190,7 @@ async fn model_chat(
                 "model": profile.model,
                 "messages": request.messages,
                 "max_tokens": max_tokens,
-                "stream": false,
+                "stream": request.stream,
             }),
         )
     };
@@ -2111,6 +2204,20 @@ async fn model_chat(
         outbound = outbound.bearer_auth(api_key);
     }
     match timeout(Duration::from_secs(120), outbound.send()).await {
+        Ok(Ok(response)) if request.stream => {
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::from_stream(response.bytes_stream()))
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        }
         Ok(Ok(response)) => {
             let status = response.status();
             match response.json::<serde_json::Value>().await {

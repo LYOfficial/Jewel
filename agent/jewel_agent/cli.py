@@ -36,7 +36,7 @@ def main() -> int:
     mapping = tools.as_mapping()
     allowed = [name for name in task.get("allowed_tools", list(mapping)) if name in mapping]
     policy = ToolPolicy.from_names(allowed, int(task.get("max_tool_calls", 16)))
-    model: Any = MockModel(task["mock_responses"]) if task.get("mock_responses") is not None else HttpModel(str(task["model_url"]), str(task.get("model", "")), str(task.get("gateway_token", "")))
+    model: Any = MockModel(task["mock_responses"]) if task.get("mock_responses") is not None else HttpModel(str(task["model_url"]), str(task.get("model", "")), gateway_token=str(task.get("gateway_token", "")))
     events = run_loop(run_id, model, policy, mapping, str(task.get("prompt", task.get("task", ""))), int(task.get("max_steps", 16)), max_seconds=task.get("max_seconds"), tool_schemas=_schemas(allowed))
     for event in events:
         print(event.to_json(), flush=True)

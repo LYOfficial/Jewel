@@ -1,5 +1,40 @@
 # Jewel 状态
 
+## 2026-12-15 持久化网关令牌与节点 Agent 启动
+
+### 已实现
+
+- Gateway token 现在持久化到 SQLite，按 Run、ModelProfile 绑定，支持过期、撤销、输入/输出 token 预算、每分钟请求限制和用量汇总；新增签发、撤销、聊天用量 API。
+- 模型聊天必须使用短期 gateway token；服务端在转发前原子记账并执行作用域、预算和速率门禁，响应流可按 SSE/字节流透传。
+- `jewel-node` 增加受路径约束的 `agent.start` RPC，使用真实 Python `jewel_agent` 进程和已有增量 exec 会话回传 stdout/stderr，可被 `exec.cancel` 取消并受墙钟超时约束。
+- Python Agent HTTP 客户端支持 Jewel gateway token，并保留 MockModel 离线测试路径。
+
+### 未实现
+
+- Server 的 Run 调度器尚未自动准备 worktree、签发令牌、写入 task file 并调用 `agent.start`；当前 `agent.start` 已可由节点会话直接使用。
+- Agent NDJSON 尚未被服务端解析为结构化 Run 事件、Checkpoint bundle 尚未自动 append 到 `refs/jewel/runs/<run_id>`；审校模型、合并池和真实群组 worktree 仍未接入。
+
+### 已知问题
+
+- 网关目前采用请求前按预算记账，供应商返回失败时不会自动冲销；模型协议的 Anthropic 请求仍沿用现有专用 endpoint，流式响应按原始字节转发。
+- 本机 Docker daemon 不可用，因此 Compose 全量演示尚未在本机执行；公网实例尚未切换本次提交。
+
+### 测试结果
+
+- `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 和 `python -m pytest agent`（9 passed）通过。
+- GitHub Actions CI（commit `e89b925`）已完成并成功；Dependabot alerts API 在当前环境仍返回 HTTP 401，无法读取告警明细。
+
+### 演示命令
+
+```sh
+TOKEN=$(curl -sS -X POST -H 'content-type: application/json' \
+  -d '{"run_id":"<run-id>","ttl_seconds":900,"input_budget":10000,"output_budget":2000}' \
+  http://127.0.0.1:3000/api/v1/models/<model-id>/tokens | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+curl -N -X POST -H 'content-type: application/json' \
+  -d '{"run_id":"<run-id>","gateway_token":"'"$TOKEN"'","stream":true,"messages":[{"role":"user","content":"hello"}]}' \
+  http://127.0.0.1:3000/api/v1/models/<model-id>/chat
+```
+
 ## 2026-12-15 LLM 网关转发与模型密钥封装
 
 ### 已实现

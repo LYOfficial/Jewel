@@ -2784,6 +2784,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn jobs_enforce_worker_serialization_and_retry_budget() {
+        let path =
+            std::env::temp_dir().join(format!("jewel-job-policy-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let task = store
+            .create_task(
+                "task-1",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "jobs",
+                    description: "policy",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let run = store.create_run("run-1", &task.id).await.unwrap();
+        store
+            .create_server(
+                "worker-1",
+                &CreateServerInput {
+                    name: "worker",
+                    host: "127.0.0.1",
+                    port: 22,
+                    user: "jewel",
+                    role: "worker",
+                    region: "test",
+                    host_key_confirmed: true,
+                    host_key_fingerprint: "SHA256:test",
+                },
+            )
+            .await
+            .unwrap();
+        let first_input = CreateJobInput {
+            run_id: &run.id,
+            workflow_name: "CI",
+            job_key: "first",
+            needs: "[]",
+            matrix: "{}",
+            commands: "[[\"echo\",\"ok\"]]",
+            env: "{\"TOKEN\":\"secret\"}",
+            trust_level: "presubmit",
+            runner_server_id: Some("worker-1"),
+            max_attempts: 2,
+        };
+        let second_input = CreateJobInput {
+            job_key: "second",
+            ..first_input
+        };
+        let first = store.create_job("job-1", &first_input).await.unwrap();
+        let second = store.create_job("job-2", &second_input).await.unwrap();
+        assert_eq!(store.claim_job(&first.id).await.unwrap().attempts, 1);
+        assert!(matches!(
+            store.claim_job(&second.id).await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(
+            store
+                .finish_job_attempt(&first.id, false, Some("failed"))
+                .await
+                .unwrap()
+                .state,
+            "queued"
+        );
+        assert_eq!(store.claim_job(&second.id).await.unwrap().attempts, 1);
+        assert_eq!(
+            store
+                .finish_job_attempt(&second.id, true, None)
+                .await
+                .unwrap()
+                .state,
+            "succeeded"
+        );
+        assert_eq!(store.claim_job(&first.id).await.unwrap().attempts, 2);
+        assert_eq!(
+            store
+                .finish_job_attempt(&first.id, false, Some("failed twice"))
+                .await
+                .unwrap()
+                .state,
+            "failed"
+        );
+        assert!(matches!(
+            store.retry_job(&first.id).await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn harness_adaptation_reports_update_model_selection() {
         let path = std::env::temp_dir().join(format!("jewel-harness-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await.unwrap();

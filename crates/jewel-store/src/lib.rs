@@ -246,6 +246,15 @@ pub struct JobRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct JobLogRecord {
+    pub job_id: String,
+    pub sequence: i64,
+    pub stream: String,
+    pub content: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct ExternalIdentityRecord {
     pub id: String,
     pub user_id: String,
@@ -486,6 +495,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS job_logs (job_id TEXT NOT NULL REFERENCES jobs(id), sequence INTEGER NOT NULL, stream TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, sequence))").execute(&pool).await?;
         let job_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
                 .fetch_all(&pool)
@@ -1660,6 +1670,58 @@ impl Store {
             "SELECT id, run_id, workflow_name, job_key, needs, matrix, state, trust_level, runner_server_id, error, created_at, started_at, finished_at FROM jobs WHERE run_id = ? ORDER BY created_at, job_key",
         )
         .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn append_job_log(
+        &self,
+        job_id: &str,
+        stream: &str,
+        content: &str,
+    ) -> Result<JobLogRecord, StoreError> {
+        if !matches!(stream, "stdout" | "stderr" | "system") || content.len() > 1_048_576 {
+            return Err(StoreError::InvalidValue("job log segment".into()));
+        }
+        self.job(job_id).await?;
+        let sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM job_logs WHERE job_id = ?",
+        )
+        .bind(job_id)
+        .fetch_one(&self.pool)
+        .await?;
+        sqlx::query("INSERT INTO job_logs (job_id, sequence, stream, content) VALUES (?, ?, ?, ?)")
+            .bind(job_id)
+            .bind(sequence)
+            .bind(stream)
+            .bind(content)
+            .execute(&self.pool)
+            .await?;
+        self.job_log(job_id, sequence).await
+    }
+
+    pub async fn job_log(&self, job_id: &str, sequence: i64) -> Result<JobLogRecord, StoreError> {
+        sqlx::query_as(
+            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id = ? AND sequence = ?",
+        )
+        .bind(job_id)
+        .bind(sequence)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn job_logs(
+        &self,
+        job_id: &str,
+        after: i64,
+    ) -> Result<Vec<JobLogRecord>, StoreError> {
+        self.job(job_id).await?;
+        Ok(sqlx::query_as(
+            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id = ? AND sequence > ? ORDER BY sequence",
+        )
+        .bind(job_id)
+        .bind(after)
         .fetch_all(&self.pool)
         .await?)
     }

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use axum::{
     body::{to_bytes, Body},
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -241,6 +241,8 @@ async fn serve() -> Result<()> {
             get(list_run_jobs).post(create_run_jobs),
         )
         .route("/api/v1/jobs/{id}", get(get_job))
+        .route("/api/v1/jobs/{id}/logs", get(get_job_logs))
+        .route("/api/v1/jobs/{id}/logs/stream", get(job_logs_stream))
         .route("/api/v1/jobs/{id}/state", post(update_job_state))
         .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route("/api/v1/servers", get(list_servers).post(create_server))
@@ -2311,6 +2313,62 @@ struct JobStateRequest {
     error: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct JobLogsQuery {
+    #[serde(default)]
+    after: Option<i64>,
+}
+
+async fn get_job_logs(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Query(query): Query<JobLogsQuery>,
+) -> impl IntoResponse {
+    match store.job_logs(&id, query.after.unwrap_or(-1).max(-1)).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn job_logs_stream(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Query(query): Query<JobLogsQuery>,
+) -> impl IntoResponse {
+    if store.job(&id).await.is_err() {
+        return store_error(StoreError::NotFound);
+    }
+    let (sender, receiver) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut sequence = query.after.unwrap_or(-1).max(-1);
+        loop {
+            match store.job_logs(&id, sequence).await {
+                Ok(items) => {
+                    for item in items {
+                        sequence = item.sequence;
+                        let event = match Event::default().json_data(item) {
+                            Ok(event) => event,
+                            Err(_) => return,
+                        };
+                        if sender
+                            .send(Ok::<Event, std::convert::Infallible>(event))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => return,
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    Sse::new(ReceiverStream::new(receiver))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
 async fn update_job_state(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2422,6 +2480,24 @@ async fn execute_job(
     let _ = session.close().await;
     match result {
         Ok(response) if response.error.is_none() => {
+            let result = response.result.clone();
+            if let Some(result_value) = result.as_ref() {
+                for (stream, key) in [("stdout", "stdout"), ("stderr", "stderr")] {
+                    if let Some(content) = result_value.get(key).and_then(serde_json::Value::as_str)
+                    {
+                        let secrets: Vec<&str> = request
+                            .env
+                            .values()
+                            .filter(|value| value.len() >= 4)
+                            .map(String::as_str)
+                            .collect();
+                        let content = redact_import_text(content, &secrets);
+                        if !content.is_empty() {
+                            let _ = store.append_job_log(&id, stream, &content).await;
+                        }
+                    }
+                }
+            }
             let state = response
                 .result
                 .as_ref()
@@ -2436,11 +2512,9 @@ async fn execute_job(
                 .await
                 .map_err(store_error);
             match updated {
-                Ok(job) => (
-                    StatusCode::OK,
-                    Json(json!({"job": job, "result": response.result})),
-                )
-                    .into_response(),
+                Ok(job) => {
+                    (StatusCode::OK, Json(json!({"job": job, "result": result}))).into_response()
+                }
                 Err(error) => error,
             }
         }

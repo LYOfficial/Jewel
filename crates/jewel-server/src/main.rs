@@ -1997,6 +1997,9 @@ async fn model_chat(
         Ok(profile) => profile,
         Err(error) => return store_error(error),
     };
+    if let Err(error) = store.run(&request.run_id).await {
+        return store_error(error);
+    }
     if request.run_id.trim().is_empty() || request.messages.len() > 128 {
         return store_error(StoreError::InvalidValue("model chat request".into()));
     }
@@ -2070,25 +2073,36 @@ async fn model_chat(
             .into_response();
     }
     let client = reqwest::Client::new();
-    let endpoint = format!(
-        "{}/v1/chat/completions",
-        profile.base_url.trim_end_matches('/')
-    );
-    let mut body = json!({
-        "model": profile.model,
-        "messages": request.messages,
-        "max_tokens": max_tokens,
-        "stream": false,
-    });
-    if profile.protocol == "anthropic" {
-        body = json!({
-            "model": profile.model,
-            "messages": request.messages,
-            "max_tokens": max_tokens,
-        });
-    }
+    let (endpoint, body) = if profile.protocol == "anthropic" {
+        (
+            format!("{}/v1/messages", profile.base_url.trim_end_matches('/')),
+            json!({
+                "model": profile.model,
+                "messages": request.messages,
+                "max_tokens": max_tokens,
+            }),
+        )
+    } else {
+        (
+            format!(
+                "{}/v1/chat/completions",
+                profile.base_url.trim_end_matches('/')
+            ),
+            json!({
+                "model": profile.model,
+                "messages": request.messages,
+                "max_tokens": max_tokens,
+                "stream": false,
+            }),
+        )
+    };
     let mut outbound = client.post(endpoint).json(&body);
-    if !api_key.is_empty() {
+    if profile.protocol == "anthropic" {
+        if !api_key.is_empty() {
+            outbound = outbound.header("x-api-key", api_key);
+        }
+        outbound = outbound.header("anthropic-version", "2023-06-01");
+    } else if !api_key.is_empty() {
         outbound = outbound.bearer_auth(api_key);
     }
     match timeout(Duration::from_secs(120), outbound.send()).await {

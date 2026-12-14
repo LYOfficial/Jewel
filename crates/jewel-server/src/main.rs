@@ -3017,7 +3017,7 @@ async fn execute_job_claimed(
         let result = session
             .request(RpcRequest {
                 id: index as u64 + 1,
-                method: "exec.spawn".into(),
+                method: "exec.start".into(),
                 params: json!({
                     "argv": argv,
                     "cwd": request.cwd,
@@ -3026,49 +3026,103 @@ async fn execute_job_claimed(
                 }),
             })
             .await;
-        let _ = session.close().await;
-        match result {
-            Ok(response) if response.error.is_none() => {
-                if let Some(value) = response.result.as_ref() {
-                    for (stream, key) in [("stdout", "stdout"), ("stderr", "stderr")] {
-                        if let Some(content) = value.get(key).and_then(serde_json::Value::as_str) {
-                            let secret_refs: Vec<&str> =
-                                secrets.iter().map(String::as_str).collect();
-                            let content = redact_import_text(content, &secret_refs);
-                            if !content.is_empty() {
-                                store
-                                    .append_job_log(&id, stream, &content)
-                                    .await
-                                    .map_err(|error| error.to_string())?;
-                            }
-                        }
-                    }
-                }
-                let status = response
-                    .result
-                    .as_ref()
-                    .and_then(|value| value.get("status"))
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(-1);
-                if status != 0 {
-                    let message = format!("job command {index} exited with status {status}");
+        let session_id = match result {
+            Ok(response) if response.error.is_none() => response
+                .result
+                .as_ref()
+                .and_then(|value| value.get("session_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| "node did not return an exec session".to_owned()),
+            Ok(response) => Err(response
+                .error
+                .map(|error| error.message)
+                .unwrap_or_else(|| "node execution failed".into())),
+            Err(error) => Err(error.to_string()),
+        };
+        let session_id = match session_id {
+            Ok(session_id) => session_id,
+            Err(message) => {
+                let _ = session.close().await;
+                let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
+                return Err(message);
+            }
+        };
+        let mut stdout_after = 0_u64;
+        let mut stderr_after = 0_u64;
+        loop {
+            if store.job_is_cancelled(&id).await.unwrap_or(false) {
+                let _ = session
+                    .request(RpcRequest {
+                        id: index as u64 + 10_000,
+                        method: "exec.cancel".into(),
+                        params: json!({"session_id": &session_id}),
+                    })
+                    .await;
+                let _ = session.close().await;
+                return Ok(());
+            }
+            let response = session
+                .request(RpcRequest {
+                    id: index as u64 + 20_000,
+                    method: "exec.poll".into(),
+                    params: json!({
+                        "session_id": &session_id,
+                        "stdout_after": stdout_after,
+                        "stderr_after": stderr_after,
+                    }),
+                })
+                .await;
+            let response = match response {
+                Ok(response) if response.error.is_none() => response,
+                Ok(response) => {
+                    let message = response
+                        .error
+                        .map(|error| error.message)
+                        .unwrap_or_else(|| "node execution poll failed".into());
+                    let _ = session.close().await;
                     let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
                     return Err(message);
                 }
+                Err(error) => {
+                    let message = error.to_string();
+                    let _ = session.close().await;
+                    let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
+                    return Err(message);
+                }
+            };
+            if let Some(value) = response.result.as_ref() {
+                let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                for (stream, key) in [("stdout", "stdout"), ("stderr", "stderr")] {
+                    if let Some(content) = value.get(key).and_then(serde_json::Value::as_str) {
+                        let content = redact_import_text(content, &secret_refs);
+                        if !content.is_empty() {
+                            store
+                                .append_job_log(&id, stream, &content)
+                                .await
+                                .map_err(|error| error.to_string())?;
+                        }
+                    }
+                }
+                stdout_after = value
+                    .get("stdout_next")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(stdout_after);
+                stderr_after = value
+                    .get("stderr_next")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(stderr_after);
+                if let Some(status) = value.get("status").and_then(serde_json::Value::as_i64) {
+                    let _ = session.close().await;
+                    if status != 0 {
+                        let message = format!("job command {index} exited with status {status}");
+                        let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
+                        return Err(message);
+                    }
+                    break;
+                }
             }
-            Ok(response) => {
-                let message = response
-                    .error
-                    .map(|error| error.message)
-                    .unwrap_or_else(|| "node execution failed".into());
-                let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
-                return Err(message);
-            }
-            Err(error) => {
-                let message = error.to_string();
-                let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
-                return Err(message);
-            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
     store

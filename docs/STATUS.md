@@ -12,19 +12,20 @@
 - Job 现在持久化 workflow/job/step 环境变量，按 step 顺序在同一执行任务中运行全部 `run` 命令；失败尝试在预算内重新排队，取消状态不会被晚到的执行结果覆盖；同一 worker 同时只领取一个 Job。
 - Job 产物现在有 SQLite 元数据和 Job 绑定，提供分块上传、下载、保留期校验，并通过 worker 节点的 `artifact.put_chunk` / `artifact.get_chunk` RPC 传输；节点支持断点读取。
 - Run 详情的 Workflow Job 面板现在读取真实产物元数据，并明确显示摘要、类型、大小和保留截止时间；没有产物时显示空状态。
+- 节点执行支持持久的 `exec.start` / `exec.poll` / `exec.cancel` 会话；Job 按轮询间隔把 stdout/stderr 增量写入日志，并在取消时终止节点进程。
 
 ### 未实现
 
-- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量与资源容量调度、节点侧进程取消和自动过期产物回收。
+- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量与资源容量调度和自动过期产物回收。
 
 ### 已知问题
 
-- 当前节点 RPC 一次返回完整 stdout/stderr；SSE 已持久化并可增量读取，但仍不是进程级实时分块回传。
-- 当前节点 RPC 一次返回一个 step 的完整 stdout/stderr，尚未实现进程级实时分块回传；工作流 `uses: actions/checkout` 仅进入计划，尚未在 worker 上执行 checkout。
+- 节点 stdout/stderr 以增量轮询方式回传；SSE 已持久化并可增量读取，尚未实现 SSH 通道上的服务端主动推送。
+- 工作流 `uses: actions/checkout` 仅进入计划，尚未在 worker 上执行 checkout。
 
 ### 测试结果
 
-- 本次变更已通过 `cargo check --workspace --offline`、`cargo test --workspace --offline`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo fmt --all -- --check` 和 `web` 下 `npm run typecheck`；带 `--locked` 的完整门禁将在提交锁文件后复跑。
+- 本次变更已通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check`、`web` 下 `npm run typecheck` 和 `python -m pytest agent`。
 - 隔离公网验证实例 `127.0.0.1:33102` 已运行提交 `4d49a0d` 镜像；`/healthz`、`/readyz`、仓库列表、空仓库 tree 和 Git Smart HTTP 均返回成功，正式 `33100` 切换仍待完成。
 
 ### 演示命令

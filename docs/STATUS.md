@@ -9,20 +9,21 @@
 - 提供 Job 取消、重试接口；重试受最大尝试次数限制；心跳超时的孤儿 Job 自动重新排队，耗尽预算后标记失败。
 - 调度执行复用已确认 worker 的 SSH 节点执行与日志脱敏链路；显式执行接口改为 CAS 领取，避免重复执行。
 - 空 bare repository 的代码树 API 返回真实的空状态而不是错误；Git Smart HTTP 仍使用 `/git/{owner}/{repo}.git` canonical URL。
+- Job 现在持久化 workflow/job/step 环境变量，按 step 顺序在同一执行任务中运行全部 `run` 命令；失败尝试在预算内重新排队，取消状态不会被晚到的执行结果覆盖；同一 worker 同时只领取一个 Job。
 
 ### 未实现
 
-- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量调度、节点侧进程取消和服务端 artifact 上传下载。
+- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量与资源容量调度、节点侧进程取消和 Job 产物上传下载 API。
 
 ### 已知问题
 
 - 当前节点 RPC 一次返回完整 stdout/stderr；SSE 已持久化并可增量读取，但仍不是进程级实时分块回传。
-- 当前调度器按每个 Job 的首个命令执行；工作流多 step 顺序执行和 artifact 绑定仍需继续接入。
+- 当前节点 RPC 一次返回一个 step 的完整 stdout/stderr，尚未实现进程级实时分块回传；工作流 `uses: actions/checkout` 仅进入计划，尚未在 worker 上执行 checkout。
 
 ### 测试结果
 
 - `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check` 和 `web` 下 `npm run typecheck`、`npm run build` 均通过。
-- 公网旧实例已确认 `/git/LYOfficial/test.git/info/refs?service=git-upload-pack` 返回 HTTP 200；旧镜像尚未包含本节修复。
+- 隔离公网验证实例 `127.0.0.1:33102` 已运行提交 `4d49a0d` 镜像；`/healthz`、`/readyz`、仓库列表、空仓库 tree 和 Git Smart HTTP 均返回成功，正式 `33100` 切换仍待完成。
 
 ### 演示命令
 

@@ -237,6 +237,7 @@ pub struct JobRecord {
     pub needs: String,
     pub matrix: String,
     pub commands: String,
+    pub env: String,
     pub state: String,
     pub trust_level: String,
     pub runner_server_id: Option<String>,
@@ -408,6 +409,7 @@ pub struct CreateJobInput<'a> {
     pub needs: &'a str,
     pub matrix: &'a str,
     pub commands: &'a str,
+    pub env: &'a str,
     pub trust_level: &'a str,
     pub runner_server_id: Option<&'a str>,
     pub max_attempts: i64,
@@ -499,7 +501,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS harness_adaptation_reports (id TEXT PRIMARY KEY, model_id TEXT NOT NULL REFERENCES model_profiles(id), selected_harness TEXT NOT NULL, status TEXT NOT NULL, score INTEGER NOT NULL, checks TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', commands TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1, heartbeat_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', commands TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1, heartbeat_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_logs (job_id TEXT NOT NULL REFERENCES jobs(id), sequence INTEGER NOT NULL, stream TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, sequence))").execute(&pool).await?;
         let job_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
@@ -512,6 +514,11 @@ impl Store {
         }
         if !job_columns.iter().any(|column| column == "commands") {
             sqlx::query("ALTER TABLE jobs ADD COLUMN commands TEXT NOT NULL DEFAULT '[]'")
+                .execute(&pool)
+                .await?;
+        }
+        if !job_columns.iter().any(|column| column == "env") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN env TEXT NOT NULL DEFAULT '{}'")
                 .execute(&pool)
                 .await?;
         }
@@ -1666,11 +1673,13 @@ impl Store {
         }
         serde_json::from_str::<Vec<Vec<String>>>(input.commands)
             .map_err(|_| StoreError::InvalidValue("job commands".into()))?;
+        serde_json::from_str::<std::collections::HashMap<String, String>>(input.env)
+            .map_err(|_| StoreError::InvalidValue("job environment".into()))?;
         if let Some(server_id) = input.runner_server_id {
             self.server(server_id).await?;
         }
         sqlx::query(
-            "INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, trust_level, runner_server_id, max_attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, env, trust_level, runner_server_id, max_attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(input.run_id)
@@ -1679,6 +1688,7 @@ impl Store {
         .bind(input.needs)
         .bind(input.matrix)
         .bind(input.commands)
+        .bind(input.env)
         .bind(input.trust_level)
         .bind(input.runner_server_id)
         .bind(input.max_attempts)
@@ -1689,7 +1699,7 @@ impl Store {
 
     pub async fn job(&self, id: &str) -> Result<JobRecord, StoreError> {
         sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1699,7 +1709,7 @@ impl Store {
 
     pub async fn jobs_for_run(&self, run_id: &str) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE run_id = ? ORDER BY created_at, job_key",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE run_id = ? ORDER BY created_at, job_key",
         )
         .bind(run_id)
         .fetch_all(&self.pool)
@@ -1708,7 +1718,7 @@ impl Store {
 
     pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE state = 'queued' ORDER BY created_at, job_key LIMIT ?",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE state = 'queued' ORDER BY created_at, job_key LIMIT ?",
         )
         .bind(limit.clamp(1, 100))
         .fetch_all(&self.pool)
@@ -1721,7 +1731,7 @@ impl Store {
     pub async fn claim_job(&self, id: &str) -> Result<JobRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
         let current: JobRecord = sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&mut *transaction)
@@ -1734,6 +1744,18 @@ impl Store {
             return Err(StoreError::InvalidTransition(
                 "job retry budget exhausted".into(),
             ));
+        }
+        if let Some(server_id) = current.runner_server_id.as_deref() {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jobs WHERE runner_server_id = ? AND state = 'running' AND id <> ?",
+            )
+            .bind(server_id)
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if active > 0 {
+                return Err(StoreError::Conflict);
+            }
         }
         let dependencies: Vec<String> = serde_json::from_str(&current.needs)
             .map_err(|_| StoreError::InvalidValue("job dependencies".into()))?;
@@ -1778,6 +1800,39 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn job_is_cancelled(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self.job(id).await?.state == "cancelled")
+    }
+
+    pub async fn finish_job_attempt(
+        &self,
+        id: &str,
+        success: bool,
+        error: Option<&str>,
+    ) -> Result<JobRecord, StoreError> {
+        let current = self.job(id).await?;
+        if current.state == "cancelled" {
+            return Ok(current);
+        }
+        let state = if success {
+            "succeeded"
+        } else if current.attempts < current.max_attempts {
+            "queued"
+        } else {
+            "failed"
+        };
+        sqlx::query(
+            "UPDATE jobs SET state = ?, error = ?, heartbeat_at = NULL, finished_at = CASE WHEN ? IN ('succeeded', 'failed') THEN CURRENT_TIMESTAMP ELSE NULL END WHERE id = ? AND state = 'running'",
+        )
+        .bind(state)
+        .bind(error)
+        .bind(state)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.job(id).await
     }
 
     pub async fn cancel_job(&self, id: &str) -> Result<JobRecord, StoreError> {
@@ -2662,6 +2717,7 @@ mod tests {
                     needs: "[]",
                     matrix: r#"{"os":"linux"}"#,
                     commands: r#"[["echo","build"]]"#,
+                    env: r#"{}"#,
                     trust_level: "presubmit",
                     runner_server_id: None,
                     max_attempts: 3,
@@ -2679,6 +2735,7 @@ mod tests {
                     needs: r#"["build"]"#,
                     matrix: r#"{"os":"linux"}"#,
                     commands: r#"[["echo","test"]]"#,
+                    env: r#"{}"#,
                     trust_level: "presubmit",
                     runner_server_id: None,
                     max_attempts: 3,

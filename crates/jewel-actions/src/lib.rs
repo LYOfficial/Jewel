@@ -19,6 +19,8 @@ pub struct Workflow {
     pub triggers: Option<serde_yaml::Value>,
     pub jobs: BTreeMap<String, Job>,
     #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
     pub permissions: Option<serde_yaml::Value>,
 }
 
@@ -243,11 +245,16 @@ pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, Workf
                 Some(Needs::Many(values)) => values.clone(),
                 None => Vec::new(),
             };
+            let mut env = workflow.env.clone();
+            env.extend(job.env.clone().unwrap_or_default());
+            for step in &job.steps {
+                env.extend(step.env.clone().unwrap_or_default());
+            }
             Ok(WorkflowJobPlan {
                 job_name: job_name.clone(),
                 needs,
                 runs_on: job.runs_on.clone(),
-                env: job.env.clone().unwrap_or_default(),
+                env,
                 condition: job.condition.clone(),
                 commands: job
                     .steps

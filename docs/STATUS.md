@@ -1050,3 +1050,32 @@ curl -X POST http://127.0.0.1:3000/api/v1/servers/<server-id>/docker \\
 docker compose up -d --build
 curl -I http://127.0.0.1:3000/logo.svg
 ```
+
+## M6 Run 详情工作流任务展示
+
+### 已实现
+
+- Run 详情页读取 `GET /api/v1/runs/{id}/jobs`，展示工作流任务、矩阵实例、前置依赖、信任级别和任务状态。
+- 任务状态沿用原型的成功、进行中、告警和失败颜色语义，queued/running 状态显示动态提示。
+- 没有工作流任务时展示明确空状态，不使用前端模拟任务数据。
+
+### 未实现
+
+- Job 详情、实时状态推送、日志和任务手动重试尚未接入页面。
+
+### 已知问题
+
+- 当前页面使用一次性加载，Job 状态变化需要重新进入 Run 详情或刷新页面。
+
+### 测试结果
+
+- `npm run typecheck` 通过。
+- `npm run build` 通过，已重新生成 `web/dist` 静态资源。
+
+### 演示命令
+
+```sh
+cd web
+npm run typecheck
+npm run build
+```

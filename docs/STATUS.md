@@ -13,7 +13,7 @@
 
 ### 未实现
 
-- `/deployments/{id}/plan` 当前接收配置文本，尚未自动从 bare Git revision 读取 `.jewel/jewel.yml`，也尚未绑定受保护分支 postsubmit 门禁。
+- `/deployments/{id}/plan` 可从请求配置或 Deployment revision 对应的 bare Git `.jewel/jewel.yml` 生成计划，但尚未绑定受保护分支 postsubmit 门禁。
 - 尚未实现后台调度队列、自动回滚后的后续 Task 自动创建和真实部署回流。
 
 ### 已知问题

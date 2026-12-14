@@ -2177,7 +2177,8 @@ struct ExecuteDeploymentRequest {
 
 #[derive(Debug, Deserialize)]
 struct GenerateDeploymentPlanRequest {
-    config: String,
+    #[serde(default)]
+    config: Option<String>,
     #[serde(default)]
     plan_id: Option<String>,
 }
@@ -2233,7 +2234,43 @@ async fn generate_deployment_plan(
         Ok(deployment) => deployment,
         Err(error) => return store_error(error),
     };
-    let generated = match parse_deployment_config(&request.config) {
+    let config =
+        match request.config {
+            Some(config) => config,
+            None => {
+                let task = match store.task_for_run(&deployment.run_id).await {
+                    Ok(task) => task,
+                    Err(error) => return store_error(error),
+                };
+                let repository_path =
+                    match browse_repository_path(&task.repository_owner, &task.repository_name) {
+                        Ok(path) => path,
+                        Err(status) => {
+                            return (
+                                status,
+                                Json(json!({"error": "deployment repository not found"})),
+                            )
+                                .into_response()
+                        }
+                    };
+                match read_blob(
+                    &repository_path,
+                    &deployment.revision,
+                    ".jewel/jewel.yml",
+                    256 * 1024,
+                ) {
+                    Ok(config) => config,
+                    Err(error) => return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": format!("could not read .jewel/jewel.yml at revision: {error}")
+                        })),
+                    )
+                        .into_response(),
+                }
+            }
+        };
+    let generated = match parse_deployment_config(&config) {
         Ok(plan) => plan,
         Err(error) => {
             return (

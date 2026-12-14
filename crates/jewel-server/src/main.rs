@@ -358,6 +358,10 @@ async fn require_api_token(
                 .get(header::AUTHORIZATION)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("Bearer "));
+            let gateway_token = request
+                .headers()
+                .get("x-jewel-gateway-token")
+                .and_then(|value| value.to_str().ok());
             let static_token_valid = supplied
                 .is_some_and(|value| constant_time_equal(value.as_bytes(), expected.as_bytes()));
             let session_auth = if static_token_valid {
@@ -397,7 +401,19 @@ async fn require_api_token(
                 )
                     .into_response();
             }
-            if !static_token_valid && !session_token_valid && !git_token_valid {
+            let gateway_token_valid = if request.uri().path().ends_with("/chat") {
+                match gateway_token {
+                    Some(token) => store.gateway_token_is_valid(token).await.unwrap_or(false),
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if !static_token_valid
+                && !session_token_valid
+                && !git_token_valid
+                && !gateway_token_valid
+            {
                 return (
                     StatusCode::UNAUTHORIZED,
                     [(header::WWW_AUTHENTICATE, "Bearer")],

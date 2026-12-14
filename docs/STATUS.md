@@ -1,5 +1,41 @@
 # Jewel 状态
 
+## 2026-12-14 Issue 生命周期与公网部署
+
+### 已实现
+
+- Issue 支持持久化编辑标题、描述和 `open`/`closed` 状态，仓库页面提供选中详情、编辑、关闭/重新打开和刷新后的真实反馈。
+- Issue 支持评论列表与创建接口，仓库页面可以读取并提交持久化评论。
+- `jewel:271a34e` 已在远端完成隔离容器健康检查，并替换公网 Compose 实例；`33100` 映射到新容器，`/healthz`、`/readyz` 和首页返回成功。
+
+### 未实现
+
+- Issue 标签、指派、里程碑和通知仍未接入。
+- 在线编辑器、Run 接管锁、后台 Job 调度队列、实时日志分段和产物上传仍未接入。
+
+### 已知问题
+
+- Issue 创建和评论作者仍使用 `web-user` 默认值；后续应从认证会话注入当前用户。
+- 公网实例当前通过 `JEWEL_HTTP_BIND=0.0.0.0:33100` 启动，远端部署目录保留用于回滚和后续运维。
+- Dependabot alerts API 对当前环境返回 HTTP 401，暂时无法读取 GitHub 安全告警明细；依赖更新仍由锁文件、CI `cargo audit`/`cargo deny` 和 npm lockfile 检查覆盖。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo check --workspace`、`cargo test --workspace`、`npm run typecheck`、`npm run build`、`git diff --check` 通过。
+- GitHub Actions CI #73（commit `271a34e`）通过；公网 `33100` 的 `/healthz`、`/readyz`、首页均返回 HTTP 200。
+
+### 演示命令
+
+```sh
+curl http://127.0.0.1:3000/api/v1/repositories/acme/api/issues
+curl -X PATCH -H 'content-type: application/json' \
+  -d '{"title":"Updated title","body":"Details","state":"closed"}' \
+  http://127.0.0.1:3000/api/v1/issues/<id>
+curl -X POST -H 'content-type: application/json' \
+  -d '{"body":"Confirmed fixed."}' \
+  http://127.0.0.1:3000/api/v1/issues/<id>/comments
+```
+
 ## 2026-12-14 Issue 持久化与仓库交互
 
 ### 已实现

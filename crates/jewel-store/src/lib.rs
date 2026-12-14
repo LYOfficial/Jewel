@@ -137,6 +137,15 @@ pub struct IssueRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct IssueCommentRecord {
+    pub id: String,
+    pub issue_id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct ReviewRecord {
     pub id: String,
     pub pull_request_id: String,
@@ -302,6 +311,20 @@ pub struct CreateIssueInput<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct UpdateIssueInput<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub state: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateIssueCommentInput<'a> {
+    pub issue_id: &'a str,
+    pub author: &'a str,
+    pub body: &'a str,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateReviewInput<'a> {
     pub pull_request_id: &'a str,
     pub reviewer: &'a str,
@@ -423,6 +446,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS pull_requests (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), reviewer TEXT NOT NULL, decision TEXT NOT NULL, body TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', author TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS issue_comments (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), author TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS external_identities (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, provider_user_id TEXT NOT NULL, login TEXT NOT NULL, verified_emails TEXT NOT NULL DEFAULT '[]', linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_user_id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, state TEXT NOT NULL, cursor TEXT, imported INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_items (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES import_jobs(id), source_url TEXT NOT NULL, target_owner TEXT NOT NULL, target_name TEXT NOT NULL, state TEXT NOT NULL, error TEXT, UNIQUE(job_id, source_url))").execute(&pool).await?;
@@ -1064,6 +1088,83 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?
             .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn update_issue(
+        &self,
+        id: &str,
+        input: &UpdateIssueInput<'_>,
+    ) -> Result<IssueRecord, StoreError> {
+        if input.title.trim().is_empty()
+            || input.title.len() > 200
+            || input.body.len() > 100_000
+            || !matches!(input.state, "open" | "closed")
+        {
+            return Err(StoreError::InvalidValue("issue fields".into()));
+        }
+        let result = sqlx::query(
+            "UPDATE issues SET title = ?, body = ?, state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(input.title)
+        .bind(input.body)
+        .bind(input.state)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.issue(id).await
+    }
+
+    pub async fn create_issue_comment(
+        &self,
+        id: &str,
+        input: &CreateIssueCommentInput<'_>,
+    ) -> Result<IssueCommentRecord, StoreError> {
+        if input.author.trim().is_empty()
+            || input.author.len() > 200
+            || input.body.trim().is_empty()
+            || input.body.len() > 100_000
+        {
+            return Err(StoreError::InvalidValue("issue comment fields".into()));
+        }
+        sqlx::query_scalar::<_, String>("SELECT id FROM issues WHERE id = ?")
+            .bind(input.issue_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        sqlx::query("INSERT INTO issue_comments (id, issue_id, author, body) VALUES (?, ?, ?, ?)")
+            .bind(id)
+            .bind(input.issue_id)
+            .bind(input.author)
+            .bind(input.body)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query_as(
+            "SELECT id, issue_id, author, body, created_at FROM issue_comments WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn issue_comments(
+        &self,
+        issue_id: &str,
+    ) -> Result<Vec<IssueCommentRecord>, StoreError> {
+        sqlx::query_scalar::<_, String>("SELECT id FROM issues WHERE id = ?")
+            .bind(issue_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        Ok(sqlx::query_as(
+            "SELECT id, issue_id, author, body, created_at FROM issue_comments WHERE issue_id = ? ORDER BY created_at ASC, id ASC",
+        )
+        .bind(issue_id)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn issues_for_repository(
@@ -1947,6 +2048,71 @@ mod tests {
             1
         );
         drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn issues_support_updates_state_and_comments() {
+        let path =
+            std::env::temp_dir().join(format!("jewel-issue-lifecycle-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let issue = store
+            .create_issue(
+                "issue-1",
+                &CreateIssueInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "Initial title",
+                    body: "Initial body",
+                    author: "alice",
+                },
+            )
+            .await
+            .unwrap();
+        let updated = store
+            .update_issue(
+                &issue.id,
+                &UpdateIssueInput {
+                    title: "Updated title",
+                    body: "Updated body",
+                    state: "closed",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.title, "Updated title");
+        assert_eq!(updated.state, "closed");
+        store
+            .create_issue_comment(
+                "comment-1",
+                &CreateIssueCommentInput {
+                    issue_id: &issue.id,
+                    author: "bob",
+                    body: "Confirmed fixed.",
+                },
+            )
+            .await
+            .unwrap();
+        let comments = store.issue_comments(&issue.id).await.unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].body, "Confirmed fixed.");
+        assert!(matches!(
+            store
+                .update_issue(
+                    &issue.id,
+                    &UpdateIssueInput {
+                        title: "Updated title",
+                        body: "Updated body",
+                        state: "invalid",
+                    },
+                )
+                .await,
+            Err(StoreError::InvalidValue(_))
+        ));
         let _ = std::fs::remove_file(path);
     }
 

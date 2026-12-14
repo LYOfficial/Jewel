@@ -30,9 +30,10 @@ use jewel_node::{
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateDeploymentInput, CreateExternalIdentityInput, CreateHarnessAdaptationReportInput,
-    CreateImportItemInput, CreateImportJobInput, CreateIssueInput, CreateJobInput,
-    CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput,
-    CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError,
+    CreateImportItemInput, CreateImportJobInput, CreateIssueCommentInput, CreateIssueInput,
+    CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
+    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store,
+    StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -198,7 +199,11 @@ async fn serve() -> Result<()> {
             "/api/v1/repositories/{owner}/{repo}/issues",
             get(list_issues).post(create_issue),
         )
-        .route("/api/v1/issues/{id}", get(get_issue))
+        .route("/api/v1/issues/{id}", get(get_issue).patch(update_issue))
+        .route(
+            "/api/v1/issues/{id}/comments",
+            get(list_issue_comments).post(create_issue_comment),
+        )
         .route(
             "/api/v1/pull-requests",
             get(list_pull_requests).post(create_pull_request),
@@ -1046,6 +1051,21 @@ struct CreateIssueRequest {
     author: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateIssueRequest {
+    title: String,
+    #[serde(default)]
+    body: String,
+    state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateIssueCommentRequest {
+    body: String,
+    #[serde(default = "default_issue_author")]
+    author: String,
+}
+
 fn default_issue_author() -> String {
     "web-user".into()
 }
@@ -1267,6 +1287,59 @@ async fn create_issue(
 async fn get_issue(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
     match store.issue(&id).await {
         Ok(issue) => (StatusCode::OK, Json(issue)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn update_issue(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<UpdateIssueRequest>,
+) -> impl IntoResponse {
+    match store
+        .update_issue(
+            &id,
+            &UpdateIssueInput {
+                title: &request.title,
+                body: &request.body,
+                state: &request.state,
+            },
+        )
+        .await
+    {
+        Ok(issue) => (StatusCode::OK, Json(issue)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn list_issue_comments(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match store.issue_comments(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn create_issue_comment(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<CreateIssueCommentRequest>,
+) -> impl IntoResponse {
+    let comment_id = uuid::Uuid::now_v7().to_string();
+    match store
+        .create_issue_comment(
+            &comment_id,
+            &CreateIssueCommentInput {
+                issue_id: &id,
+                author: &request.author,
+                body: &request.body,
+            },
+        )
+        .await
+    {
+        Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
         Err(error) => store_error(error),
     }
 }

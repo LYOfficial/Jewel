@@ -7,8 +7,8 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,6 +79,8 @@ pub enum NodeRequestError {
     Command(#[from] CommandExecutionError),
     #[error("docker policy rejected request: {0}")]
     DockerPolicy(#[from] DockerPolicyError),
+    #[error("deployment request failed: {0}")]
+    Deployment(String),
 }
 
 pub fn validate_exec_request(request: &ExecSpawnRequest) -> Result<(), NodeRequestError> {
@@ -261,6 +263,51 @@ pub async fn dispatch_request(
                 })
                 .map_err(NodeRequestError::from)
         }
+        "deploy.plan" => {
+            let params: DeployPlanRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            deploy_plan(params)
+                .await
+                .map_err(NodeRequestError::Deployment)
+        }
+        "deploy.status" => {
+            let params: DeployIdRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            deploy_status(&params.deployment_id)
+                .map_err(NodeRequestError::Deployment)
+                .and_then(|status| {
+                    serde_json::to_value(status)
+                        .map_err(|error| NodeRequestError::Deployment(error.to_string()))
+                })
+        }
+        "deploy.cancel" => {
+            let params: DeployIdRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            deploy_cancel(&params.deployment_id)
+                .map_err(NodeRequestError::Deployment)
+                .and_then(|status| {
+                    serde_json::to_value(status)
+                        .map_err(|error| NodeRequestError::Deployment(error.to_string()))
+                })
+        }
+        "deploy.renew" => {
+            let params: DeployRenewRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            deploy_renew(&params.deployment_id, params.lease_seconds)
+                .map_err(NodeRequestError::Deployment)
+                .and_then(|status| {
+                    serde_json::to_value(status)
+                        .map_err(|error| NodeRequestError::Deployment(error.to_string()))
+                })
+        }
         method => Err(NodeRequestError::UnsupportedMethod(method.into())),
     };
     match result {
@@ -281,6 +328,17 @@ pub async fn dispatch_request(
                 message: error.to_string(),
             }),
         },
+    }
+}
+
+fn invalid_params_response(id: u64, message: String) -> RpcResponse<serde_json::Value> {
+    RpcResponse {
+        id,
+        result: None,
+        error: Some(RpcError {
+            code: -32602,
+            message,
+        }),
     }
 }
 
@@ -351,6 +409,241 @@ pub struct DeploymentPlan {
     pub plan_id: String,
     pub revision: String,
     pub steps: Vec<DeployStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeployPlanRequest {
+    pub deployment_id: String,
+    pub plan: DeploymentPlan,
+    #[serde(default = "default_lease_seconds")]
+    pub lease_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeployIdRequest {
+    pub deployment_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeployRenewRequest {
+    pub deployment_id: String,
+    #[serde(default = "default_lease_seconds")]
+    pub lease_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeploymentJournal {
+    pub deployment_id: String,
+    pub plan_id: String,
+    pub revision: String,
+    pub state: String,
+    pub next_step: usize,
+    pub completed_steps: Vec<String>,
+    pub last_error: Option<String>,
+    pub lease_expires_at: Option<u64>,
+}
+
+const fn default_lease_seconds() -> u64 {
+    300
+}
+
+fn deployment_state_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("JEWEL_NODE_STATE_DIR") {
+        return PathBuf::from(path).join("deploys");
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".jewel")
+        .join("deploys")
+}
+
+fn deployment_path(deployment_id: &str) -> Result<PathBuf, String> {
+    if deployment_id.is_empty()
+        || deployment_id.len() > 128
+        || !deployment_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err("deployment_id is unsafe".into());
+    }
+    Ok(deployment_state_dir().join(format!("{deployment_id}.json")))
+}
+
+fn validate_deployment_plan(request: &DeployPlanRequest) -> Result<(), String> {
+    deployment_path(&request.deployment_id)?;
+    if request.plan.plan_id.is_empty() || request.plan.revision.is_empty() {
+        return Err("plan_id and revision are required".into());
+    }
+    if request.plan.steps.len() > 128 {
+        return Err("deployment plan contains too many steps".into());
+    }
+    if request.lease_seconds == 0 || request.lease_seconds > 86_400 {
+        return Err("lease_seconds must be between 1 and 86400".into());
+    }
+    for step in &request.plan.steps {
+        if step.id.is_empty()
+            || step.id.len() > 128
+            || !step.id.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            return Err("deployment step id is unsafe".into());
+        }
+        validate_exec_request(&ExecSpawnRequest {
+            argv: step.command.clone(),
+            cwd: None,
+            env: step.environment.clone(),
+            timeout_ms: Some(600_000),
+        })
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn now_epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+fn write_deployment_journal(path: &Path, journal: &DeploymentJournal) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "deployment journal has no parent".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temporary = path.with_extension("json.tmp");
+    let encoded = serde_json::to_vec_pretty(journal).map_err(|error| error.to_string())?;
+    std::fs::write(&temporary, encoded).map_err(|error| error.to_string())?;
+    std::fs::rename(temporary, path).map_err(|error| error.to_string())
+}
+
+fn read_deployment_journal(deployment_id: &str) -> Result<DeploymentJournal, String> {
+    let path = deployment_path(deployment_id)?;
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
+fn refresh_lease(journal: &mut DeploymentJournal) {
+    if journal.state == "running"
+        && journal
+            .lease_expires_at
+            .is_some_and(|expires_at| expires_at <= now_epoch_seconds())
+    {
+        journal.state = "lease_expired".into();
+        journal.last_error = Some("deployment lease expired".into());
+    }
+}
+
+async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, String> {
+    validate_deployment_plan(&request)?;
+    let path = deployment_path(&request.deployment_id)?;
+    if path.exists() {
+        let existing = read_deployment_journal(&request.deployment_id)?;
+        if existing.plan_id != request.plan.plan_id || existing.revision != request.plan.revision {
+            return Err("deployment_id already belongs to another plan".into());
+        }
+        return serde_json::to_value(existing).map_err(|error| error.to_string());
+    }
+    let mut journal = DeploymentJournal {
+        deployment_id: request.deployment_id.clone(),
+        plan_id: request.plan.plan_id.clone(),
+        revision: request.plan.revision.clone(),
+        state: "running".into(),
+        next_step: 0,
+        completed_steps: Vec::new(),
+        last_error: None,
+        lease_expires_at: Some(now_epoch_seconds().saturating_add(request.lease_seconds)),
+    };
+    write_deployment_journal(&path, &journal)?;
+    for (index, step) in request.plan.steps.iter().enumerate() {
+        refresh_lease(&mut journal);
+        if journal.state != "running" {
+            write_deployment_journal(&path, &journal)?;
+            return serde_json::to_value(journal).map_err(|error| error.to_string());
+        }
+        journal.next_step = index;
+        write_deployment_journal(&path, &journal)?;
+        let output = match run_argv(
+            &step.command,
+            None,
+            &step.environment,
+            Duration::from_millis(1_800_000),
+        )
+        .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                journal.state = "failed".into();
+                journal.last_error = Some(error.to_string());
+                write_deployment_journal(&path, &journal)?;
+                return serde_json::to_value(journal).map_err(|error| error.to_string());
+            }
+        };
+        let mut persisted = read_deployment_journal(&request.deployment_id)?;
+        refresh_lease(&mut persisted);
+        if persisted.state != "running" {
+            write_deployment_journal(&path, &persisted)?;
+            return serde_json::to_value(persisted).map_err(|error| error.to_string());
+        }
+        journal = persisted;
+        if output.status != 0 {
+            journal.state = "failed".into();
+            journal.last_error = Some(if output.stderr.is_empty() {
+                format!("step {} exited with status {}", step.id, output.status)
+            } else {
+                redact_log(&output.stderr, &[])
+            });
+            write_deployment_journal(&path, &journal)?;
+            return serde_json::to_value(journal).map_err(|error| error.to_string());
+        }
+        journal.completed_steps.push(step.id.clone());
+        journal.next_step = index + 1;
+        write_deployment_journal(&path, &journal)?;
+    }
+    journal.state = "succeeded".into();
+    journal.lease_expires_at = None;
+    write_deployment_journal(&path, &journal)?;
+    serde_json::to_value(journal).map_err(|error| error.to_string())
+}
+
+fn deploy_status(deployment_id: &str) -> Result<DeploymentJournal, String> {
+    let path = deployment_path(deployment_id)?;
+    if !path.exists() {
+        return Err("deployment journal not found".into());
+    }
+    let mut journal = read_deployment_journal(deployment_id)?;
+    let previous_state = journal.state.clone();
+    refresh_lease(&mut journal);
+    if journal.state != previous_state {
+        write_deployment_journal(&path, &journal)?;
+    }
+    Ok(journal)
+}
+
+fn deploy_cancel(deployment_id: &str) -> Result<DeploymentJournal, String> {
+    let path = deployment_path(deployment_id)?;
+    let mut journal = read_deployment_journal(deployment_id)?;
+    if journal.state == "running" {
+        journal.state = "cancelled".into();
+        journal.lease_expires_at = None;
+        write_deployment_journal(&path, &journal)?;
+    }
+    Ok(journal)
+}
+
+fn deploy_renew(deployment_id: &str, lease_seconds: u64) -> Result<DeploymentJournal, String> {
+    if lease_seconds == 0 || lease_seconds > 86_400 {
+        return Err("lease_seconds must be between 1 and 86400".into());
+    }
+    let path = deployment_path(deployment_id)?;
+    let mut journal = read_deployment_journal(deployment_id)?;
+    if journal.state == "running" {
+        journal.lease_expires_at = Some(now_epoch_seconds().saturating_add(lease_seconds));
+        write_deployment_journal(&path, &journal)?;
+    }
+    Ok(journal)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -729,6 +1022,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static DEPLOYMENT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn deployment_test_state_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "jewel-node-deploy-{name}-{}-{}",
+            std::process::id(),
+            now_epoch_seconds()
+        ))
+    }
+
+    fn command_that_exits(status: i32) -> Vec<String> {
+        if cfg!(windows) {
+            vec!["cmd".into(), "/C".into(), format!("exit {status}")]
+        } else {
+            vec!["sh".into(), "-c".into(), format!("exit {status}")]
+        }
+    }
     #[test]
     fn ndjson_round_trip_is_one_line() {
         let request = RpcRequest {
@@ -882,5 +1194,165 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(CommandExecutionError::Spawn(_))));
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn deployment_journal_is_idempotent_and_rejects_revision_reuse() {
+        let _guard = DEPLOYMENT_TEST_LOCK.lock().unwrap();
+        let state_dir = deployment_test_state_dir("idempotent");
+        std::env::set_var("JEWEL_NODE_STATE_DIR", &state_dir);
+        let request = DeployPlanRequest {
+            deployment_id: "deploy-idempotent".into(),
+            plan: DeploymentPlan {
+                plan_id: "plan-1".into(),
+                revision: "revision-1".into(),
+                steps: vec![DeployStep {
+                    id: "prepare".into(),
+                    command: command_that_exits(0),
+                    environment: BTreeMap::new(),
+                }],
+            },
+            lease_seconds: 60,
+        };
+        let first: DeploymentJournal =
+            serde_json::from_value(deploy_plan(request.clone()).await.unwrap()).unwrap();
+        let second: DeploymentJournal =
+            serde_json::from_value(deploy_plan(request).await.unwrap()).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.state, "succeeded");
+        assert_eq!(first.completed_steps, vec!["prepare"]);
+
+        let mut conflicting = first.clone();
+        conflicting.revision = "revision-2".into();
+        let conflict = deploy_plan(DeployPlanRequest {
+            deployment_id: conflicting.deployment_id,
+            plan: DeploymentPlan {
+                plan_id: conflicting.plan_id,
+                revision: conflicting.revision,
+                steps: Vec::new(),
+            },
+            lease_seconds: 60,
+        })
+        .await;
+        assert!(conflict
+            .unwrap_err()
+            .contains("already belongs to another plan"));
+        assert!(deployment_path("unsafe/id").is_err());
+        let _ = std::fs::remove_dir_all(state_dir);
+        std::env::remove_var("JEWEL_NODE_STATE_DIR");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn deployment_journal_records_failures_and_supports_cancel_and_renew() {
+        let _guard = DEPLOYMENT_TEST_LOCK.lock().unwrap();
+        let state_dir = deployment_test_state_dir("lifecycle");
+        std::env::set_var("JEWEL_NODE_STATE_DIR", &state_dir);
+        let failed: DeploymentJournal = serde_json::from_value(
+            deploy_plan(DeployPlanRequest {
+                deployment_id: "deploy-failed".into(),
+                plan: DeploymentPlan {
+                    plan_id: "plan-failed".into(),
+                    revision: "revision-failed".into(),
+                    steps: vec![DeployStep {
+                        id: "build".into(),
+                        command: command_that_exits(7),
+                        environment: BTreeMap::new(),
+                    }],
+                },
+                lease_seconds: 60,
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(failed.state, "failed");
+        assert_eq!(failed.next_step, 0);
+        assert!(failed.last_error.is_some());
+
+        let spawn_failed: DeploymentJournal = serde_json::from_value(
+            deploy_plan(DeployPlanRequest {
+                deployment_id: "deploy-spawn-failed".into(),
+                plan: DeploymentPlan {
+                    plan_id: "plan-spawn-failed".into(),
+                    revision: "revision-spawn-failed".into(),
+                    steps: vec![DeployStep {
+                        id: "start".into(),
+                        command: vec!["jewel-command-that-does-not-exist".into()],
+                        environment: BTreeMap::new(),
+                    }],
+                },
+                lease_seconds: 60,
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(spawn_failed.state, "failed");
+        assert!(spawn_failed
+            .last_error
+            .is_some_and(|error| error.contains("could not start")));
+
+        let cancelled_path = deployment_path("deploy-cancelled").unwrap();
+        write_deployment_journal(
+            &cancelled_path,
+            &DeploymentJournal {
+                deployment_id: "deploy-cancelled".into(),
+                plan_id: "plan-cancelled".into(),
+                revision: "revision-cancelled".into(),
+                state: "running".into(),
+                next_step: 0,
+                completed_steps: Vec::new(),
+                last_error: None,
+                lease_expires_at: Some(now_epoch_seconds().saturating_add(1)),
+            },
+        )
+        .unwrap();
+        let cancelled = deploy_cancel("deploy-cancelled").unwrap();
+        assert_eq!(cancelled.state, "cancelled");
+        assert!(cancelled.lease_expires_at.is_none());
+
+        let expired_path = deployment_path("deploy-expired").unwrap();
+        write_deployment_journal(
+            &expired_path,
+            &DeploymentJournal {
+                deployment_id: "deploy-expired".into(),
+                plan_id: "plan-expired".into(),
+                revision: "revision-expired".into(),
+                state: "running".into(),
+                next_step: 1,
+                completed_steps: vec!["prepare".into()],
+                last_error: None,
+                lease_expires_at: Some(now_epoch_seconds().saturating_sub(1)),
+            },
+        )
+        .unwrap();
+        let expired = deploy_status("deploy-expired").unwrap();
+        assert_eq!(expired.state, "lease_expired");
+        assert!(expired.last_error.is_some());
+        let renew_path = deployment_path("deploy-renew").unwrap();
+        write_deployment_journal(
+            &renew_path,
+            &DeploymentJournal {
+                deployment_id: "deploy-renew".into(),
+                plan_id: "plan-renew".into(),
+                revision: "revision-renew".into(),
+                state: "running".into(),
+                next_step: 1,
+                completed_steps: vec!["prepare".into()],
+                last_error: None,
+                lease_expires_at: Some(now_epoch_seconds().saturating_add(1)),
+            },
+        )
+        .unwrap();
+        let renewed = deploy_renew("deploy-renew", 120).unwrap();
+        assert_eq!(renewed.state, "running");
+        assert!(renewed
+            .lease_expires_at
+            .is_some_and(|expires_at| expires_at > now_epoch_seconds()));
+
+        let _ = std::fs::remove_dir_all(state_dir);
+        std::env::remove_var("JEWEL_NODE_STATE_DIR");
     }
 }

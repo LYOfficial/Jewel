@@ -724,6 +724,38 @@ docker compose up -d --build
 curl -I http://127.0.0.1:3000/logo.svg
 ```
 
+## M3 跨地域部署节点 journal 与租约 RPC
+
+### 已实现
+
+- `jewel-node` 新增 `deploy.plan`、`deploy.status`、`deploy.cancel` 和 `deploy.renew` 四个 NDJSON RPC 方法。
+- 部署计划使用固定参数数组执行，按步骤写入原子替换的 JSON journal，记录 revision、下一步骤、已完成步骤、失败原因和租约过期时间。
+- 重复提交相同 `deployment_id`、`plan_id` 和 revision 会返回已有 journal；同一 deployment ID 复用其他 revision 会被拒绝。
+- 部署 ID 和步骤 ID 仅允许安全字符，租约限制为 1 秒至 24 小时；运行中的租约过期会转为 `lease_expired`，已完成步骤不会重复执行。
+- journal 默认保存在 `JEWEL_NODE_STATE_DIR/deploys`，未配置时使用 `~/.jewel/deploys`，便于节点重启后查询状态。
+
+### 未实现
+
+- Jewel 服务端尚未把部署计划持久化到自身数据库，也未把 SSH 节点 journal 与网页部署中心串联成完整的实时编排流程。
+- 当前取消操作在正在执行的外部进程完成后生效，尚未提供远程进程信号和 SSE 进度流。
+
+### 已知问题
+
+- journal 文件依赖节点本地文件系统，跨节点复制和多副本一致性仍需后续存储设计。
+- 部署步骤输出只保留失败摘要，成功步骤的完整日志仍需接入受控日志存储。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo build --workspace --locked`、`cargo test -p jewel-node --locked`、`cargo check --workspace --locked` 和 `cargo clippy --workspace --all-targets --locked -- -D warnings` 通过。
+- 新增重复计划幂等、revision 冲突、非法 ID、失败步骤、取消、租约过期和续租单元测试，共 13 项 jewel-node 测试通过。
+
+### 演示命令
+
+```sh
+printf '%s\n' '{"id":1,"method":"deploy.plan","params":{"deployment_id":"demo-1","plan":{"plan_id":"plan-1","revision":"rev-1","steps":[]},"lease_seconds":300}}' | ~/.jewel/bin/jewel-node
+printf '%s\n' '{"id":2,"method":"deploy.status","params":{"deployment_id":"demo-1"}}' | ~/.jewel/bin/jewel-node
+```
+
 ## 主页缓存修复与线上 E2E 验证
 
 ### 已实现

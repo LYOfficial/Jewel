@@ -1,5 +1,37 @@
 # Jewel 状态
 
+## 2026-12-15 Job 标签与容量调度
+
+### 已实现
+
+- Worker 服务器持久化 `labels` 与并发 `capacity`，旧数据库启动时自动补齐字段。
+- Workflow 的 `runs-on` 会转为 Job 所需标签；Job API 也支持显式 `labels` 覆盖，保留显式 `runner_server_id` 兼容路径。
+- 后台调度器为未绑定 worker 的 queued Job 在同一 SQLite 事务中选择 ready/online、host key 已确认、满足全部标签且未超容量的最低负载 worker；无匹配 worker 时保持 queued。
+- 选择与容量约束有持久化测试，覆盖标签匹配、自动绑定和既有显式 worker 串行化。
+
+### 未实现
+
+- 当前容量是每个 Job 一个并发槽；CPU、内存、GPU 等细粒度资源与跨地域亲和策略尚未实现。
+
+### 已知问题
+
+- `runs-on` 当前按单个标签处理；矩阵/复杂表达式和 region 偏好尚未进入 workflow 语法。
+
+### 测试结果
+
+- 本次变更通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check`。
+
+### 演示命令
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"name":"worker-a","host":"127.0.0.1","user":"jewel","role":"worker","region":"jp","host_key_confirmed":true,"host_key_fingerprint":"SHA256:test","labels":["linux","arm64"],"capacity":2}' \
+  http://127.0.0.1:3000/api/v1/servers
+curl -X POST -H 'content-type: application/json' \
+  -d '{"workflow":"name: CI\non: workflow_dispatch\njobs:\n  build:\n    runs-on: linux\n    steps:\n      - run: echo ok"}' \
+  http://127.0.0.1:3000/api/v1/runs/<id>/jobs
+```
+
 ## 2026-12-15 后台 Job 调度与空仓库浏览修复
 
 ### 已实现
@@ -17,7 +49,7 @@
 
 ### 未实现
 
-- 调度器已使用 SQLite `scheduler_leases` 实现多实例 leader lease；按标签/容量与资源容量调度仍未实现。
+- 调度器已使用 SQLite `scheduler_leases` 实现多实例 leader lease，并会为未指定 worker 的 Job 按标签、ready 状态和容量选择当前负载最低的 worker；跨地域亲和与更细粒度资源容量仍未实现。
 
 ### 已知问题
 

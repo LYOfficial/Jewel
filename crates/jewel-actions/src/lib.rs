@@ -105,6 +105,7 @@ pub struct WorkflowJobPlan {
     pub job_name: String,
     pub needs: Vec<String>,
     pub runs_on: Option<String>,
+    pub required_labels: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub command_env: Vec<BTreeMap<String, String>>,
     pub condition: Option<String>,
@@ -289,6 +290,11 @@ pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, Workf
                 job_name: job_name.clone(),
                 needs,
                 runs_on: job.runs_on.clone(),
+                required_labels: job
+                    .runs_on
+                    .as_ref()
+                    .map(|label| vec![label.clone()])
+                    .unwrap_or_default(),
                 env,
                 command_env,
                 condition: job.condition.clone(),

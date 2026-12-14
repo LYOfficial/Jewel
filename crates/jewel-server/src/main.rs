@@ -1533,6 +1533,10 @@ struct CreateServerRequest {
     host_key_confirmed: bool,
     #[serde(default)]
     host_key_fingerprint: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default = "default_server_capacity")]
+    capacity: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1578,6 +1582,10 @@ fn default_server_role() -> String {
     "worker".into()
 }
 
+fn default_server_capacity() -> i64 {
+    1
+}
+
 async fn list_servers(State(store): State<Store>) -> impl IntoResponse {
     match store.servers().await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
@@ -1602,6 +1610,8 @@ async fn create_server(
                 region: &request.region,
                 host_key_confirmed: request.host_key_confirmed,
                 host_key_fingerprint: &request.host_key_fingerprint,
+                labels: &serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into()),
+                capacity: request.capacity,
             },
         )
         .await
@@ -2229,6 +2239,8 @@ struct CreateRunJobsRequest {
     trust_level: String,
     #[serde(default)]
     runner_server_id: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2367,6 +2379,12 @@ async fn create_run_jobs(
                         commands: &commands,
                         env: &env,
                         step_env: &step_env,
+                        required_labels: &serde_json::to_string(if request.labels.is_empty() {
+                            &job.required_labels
+                        } else {
+                            &request.labels
+                        })
+                        .unwrap_or_else(|_| "[]".into()),
                         trust_level: &request.trust_level,
                         runner_server_id: request.runner_server_id.as_deref(),
                         max_attempts: 3,
@@ -2942,9 +2960,14 @@ async fn job_scheduler(store: Store) {
         }
         if let Ok(jobs) = store.queued_jobs(16).await {
             for job in jobs {
-                if job.runner_server_id.is_none() {
-                    continue;
-                }
+                let job = match if job.runner_server_id.is_none() {
+                    store.assign_job_worker(&job.id).await
+                } else {
+                    Ok(Some(job))
+                } {
+                    Ok(Some(job)) => job,
+                    Ok(None) | Err(_) => continue,
+                };
                 let commands: Vec<Vec<String>> =
                     match serde_json::from_str::<Vec<Vec<String>>>(&job.commands) {
                         Ok(commands) if !commands.is_empty() => commands,

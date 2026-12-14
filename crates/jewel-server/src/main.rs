@@ -1787,6 +1787,16 @@ async fn create_run_jobs(
     let mut created = Vec::new();
     for job in plan {
         for instance in job.instances {
+            let needs = match serde_json::to_string(&job.needs) {
+                Ok(needs) => needs,
+                Err(error) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": error.to_string()})),
+                    )
+                        .into_response()
+                }
+            };
             let matrix = match serde_json::to_string(&instance.matrix) {
                 Ok(matrix) => matrix,
                 Err(error) => {
@@ -1805,6 +1815,7 @@ async fn create_run_jobs(
                         run_id: &run_id,
                         workflow_name: &workflow_name,
                         job_key: &instance.key,
+                        needs: &needs,
                         matrix: &matrix,
                         trust_level: &request.trust_level,
                         runner_server_id: request.runner_server_id.as_deref(),

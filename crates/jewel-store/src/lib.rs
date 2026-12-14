@@ -197,6 +197,7 @@ pub struct JobRecord {
     pub run_id: String,
     pub workflow_name: String,
     pub job_key: String,
+    pub needs: String,
     pub matrix: String,
     pub state: String,
     pub trust_level: String,
@@ -332,6 +333,7 @@ pub struct CreateJobInput<'a> {
     pub run_id: &'a str,
     pub workflow_name: &'a str,
     pub job_key: &'a str,
+    pub needs: &'a str,
     pub matrix: &'a str,
     pub trust_level: &'a str,
     pub runner_server_id: Option<&'a str>,
@@ -419,7 +421,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS harness_adaptation_reports (id TEXT PRIMARY KEY, model_id TEXT NOT NULL REFERENCES model_profiles(id), selected_harness TEXT NOT NULL, status TEXT NOT NULL, score INTEGER NOT NULL, checks TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, matrix TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
         Ok(Self { pool })
     }
     pub fn pool(&self) -> &SqlitePool {
@@ -1363,12 +1365,13 @@ impl Store {
             self.server(server_id).await?;
         }
         sqlx::query(
-            "INSERT INTO jobs (id, run_id, workflow_name, job_key, matrix, trust_level, runner_server_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, trust_level, runner_server_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(input.run_id)
         .bind(input.workflow_name)
         .bind(input.job_key)
+        .bind(input.needs)
         .bind(input.matrix)
         .bind(input.trust_level)
         .bind(input.runner_server_id)
@@ -1379,7 +1382,7 @@ impl Store {
 
     pub async fn job(&self, id: &str) -> Result<JobRecord, StoreError> {
         sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, matrix, state, trust_level, runner_server_id, error, created_at, started_at, finished_at FROM jobs WHERE id = ?",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, state, trust_level, runner_server_id, error, created_at, started_at, finished_at FROM jobs WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1389,7 +1392,7 @@ impl Store {
 
     pub async fn jobs_for_run(&self, run_id: &str) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, matrix, state, trust_level, runner_server_id, error, created_at, started_at, finished_at FROM jobs WHERE run_id = ? ORDER BY created_at, job_key",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, state, trust_level, runner_server_id, error, created_at, started_at, finished_at FROM jobs WHERE run_id = ? ORDER BY created_at, job_key",
         )
         .bind(run_id)
         .fetch_all(&self.pool)
@@ -1833,6 +1836,7 @@ mod tests {
                     run_id: &run.id,
                     workflow_name: "CI",
                     job_key: "test[os=linux]",
+                    needs: r#"["build"]"#,
                     matrix: r#"{"os":"linux"}"#,
                     trust_level: "presubmit",
                     runner_server_id: None,

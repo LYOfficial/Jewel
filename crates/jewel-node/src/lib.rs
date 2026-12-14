@@ -4,7 +4,9 @@
 //! The protocol stays typed and shell-free.  Process execution is exposed as
 //! a bounded adapter so SSH and server lifecycle code can add their own RPC.
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -84,6 +86,35 @@ pub struct LinkProbeResponse {
     pub reachable: bool,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactHaveRequest {
+    pub digests: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactHaveResponse {
+    pub digests: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactPutChunkRequest {
+    pub digest: String,
+    pub offset: u64,
+    pub total_size: u64,
+    pub data: String,
+    #[serde(default)]
+    pub encoding: Option<String>,
+    #[serde(default)]
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactPutChunkResponse {
+    pub digest: String,
+    pub received: u64,
+    pub complete: bool,
 }
 
 const fn default_link_probe_timeout_ms() -> u64 {
@@ -272,6 +303,30 @@ pub async fn dispatch_request(
                 serde_json::to_value(result)
                     .map_err(|error| NodeRequestError::InvalidParams(error.to_string()))
             })
+        }
+        "artifact.have" => {
+            let params: ArtifactHaveRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            artifact_have(params)
+                .map_err(NodeRequestError::Deployment)
+                .and_then(|result| {
+                    serde_json::to_value(result)
+                        .map_err(|error| NodeRequestError::Deployment(error.to_string()))
+                })
+        }
+        "artifact.put_chunk" => {
+            let params: ArtifactPutChunkRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            artifact_put_chunk(params)
+                .map_err(NodeRequestError::Deployment)
+                .and_then(|result| {
+                    serde_json::to_value(result)
+                        .map_err(|error| NodeRequestError::Deployment(error.to_string()))
+                })
         }
         "exec.spawn" => {
             let params: ExecSpawnRequest = match serde_json::from_value(request.params) {
@@ -539,6 +594,107 @@ fn deployment_state_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".jewel")
         .join("deploys")
+}
+
+fn node_state_root() -> PathBuf {
+    deployment_state_dir()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn artifact_path(digest: &str) -> Result<PathBuf, String> {
+    if digest.len() != 64
+        || !digest
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err("artifact digest must be a 64-character hexadecimal SHA-256".into());
+    }
+    Ok(node_state_root()
+        .join("artifacts")
+        .join(digest.to_ascii_lowercase()))
+}
+
+fn artifact_have(request: ArtifactHaveRequest) -> Result<ArtifactHaveResponse, String> {
+    if request.digests.len() > 1024 {
+        return Err("artifact.have accepts at most 1024 digests".into());
+    }
+    let mut digests = Vec::new();
+    for digest in request.digests {
+        let path = artifact_path(&digest)?;
+        if path.is_file() {
+            digests.push(digest.to_ascii_lowercase());
+        }
+    }
+    Ok(ArtifactHaveResponse { digests })
+}
+
+fn artifact_put_chunk(
+    request: ArtifactPutChunkRequest,
+) -> Result<ArtifactPutChunkResponse, String> {
+    let final_path = artifact_path(&request.digest)?;
+    if request.total_size == 0 || request.total_size > 4 * 1024 * 1024 * 1024 {
+        return Err("total_size must be between 1 and 4294967296".into());
+    }
+    if request.offset > request.total_size {
+        return Err("artifact chunk offset exceeds total_size".into());
+    }
+    let encoded = BASE64
+        .decode(request.data.as_bytes())
+        .map_err(|error| format!("artifact chunk is not valid base64: {error}"))?;
+    let data = match request.encoding.as_deref().unwrap_or("identity") {
+        "identity" => encoded,
+        "zstd" => zstd::decode_all(encoded.as_slice())
+            .map_err(|error| format!("artifact zstd chunk could not be decoded: {error}"))?,
+        encoding => return Err(format!("unsupported artifact encoding `{encoding}`")),
+    };
+    if data.is_empty() || data.len() > 4 * 1024 * 1024 {
+        return Err("artifact chunk must contain between 1 and 4194304 decoded bytes".into());
+    }
+    let end = request
+        .offset
+        .checked_add(data.len() as u64)
+        .ok_or_else(|| "artifact chunk size overflow".to_owned())?;
+    if end > request.total_size {
+        return Err("artifact chunk exceeds total_size".into());
+    }
+    let artifact_dir = final_path
+        .parent()
+        .ok_or_else(|| "artifact path has no parent".to_owned())?;
+    std::fs::create_dir_all(artifact_dir).map_err(|error| error.to_string())?;
+    let part_path = final_path.with_extension("part");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&part_path)
+        .map_err(|error| error.to_string())?;
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(request.offset))
+        .map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut file, &data).map_err(|error| error.to_string())?;
+    file.sync_data().map_err(|error| error.to_string())?;
+    let received = file.metadata().map_err(|error| error.to_string())?.len();
+    if request.complete {
+        if received != request.total_size {
+            return Err(format!(
+                "artifact is incomplete: received {received} bytes, expected {}",
+                request.total_size
+            ));
+        }
+        let bytes = std::fs::read(&part_path).map_err(|error| error.to_string())?;
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if actual != request.digest.to_ascii_lowercase() {
+            return Err("artifact digest does not match content".into());
+        }
+        std::fs::rename(&part_path, &final_path).map_err(|error| error.to_string())?;
+    }
+    Ok(ArtifactPutChunkResponse {
+        digest: request.digest.to_ascii_lowercase(),
+        received,
+        complete: request.complete,
+    })
 }
 
 fn deployment_path(deployment_id: &str) -> Result<PathBuf, String> {
@@ -1308,6 +1464,55 @@ mod tests {
         .await;
         assert_eq!(invalid.error.unwrap().code, -32000);
         drop(listener);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn artifact_chunks_resume_verify_and_report_existing_digest() {
+        let _guard = DEPLOYMENT_TEST_LOCK.lock().unwrap();
+        let state_dir = deployment_test_state_dir("artifacts");
+        std::env::set_var("JEWEL_NODE_STATE_DIR", &state_dir);
+        let content = b"hello artifact relay";
+        let digest = hex::encode(Sha256::digest(content));
+        let first = dispatch_request(RpcRequest {
+            id: 11,
+            method: "artifact.put_chunk".into(),
+            params: serde_json::json!({
+                "digest": digest.clone(),
+                "offset": 0,
+                "total_size": content.len(),
+                "data": BASE64.encode(&content[..6]),
+                "complete": false
+            }),
+        })
+        .await;
+        assert!(first.error.is_none());
+        let second = dispatch_request(RpcRequest {
+            id: 12,
+            method: "artifact.put_chunk".into(),
+            params: serde_json::json!({
+                "digest": digest.clone(),
+                "offset": 6,
+                "total_size": content.len(),
+                "data": BASE64.encode(&content[6..]),
+                "complete": true
+            }),
+        })
+        .await;
+        let result: ArtifactPutChunkResponse =
+            serde_json::from_value(second.result.unwrap()).unwrap();
+        assert_eq!(result.received, content.len() as u64);
+        assert!(result.complete);
+        let have = dispatch_request(RpcRequest {
+            id: 13,
+            method: "artifact.have".into(),
+            params: serde_json::json!({"digests": [digest]}),
+        })
+        .await;
+        let result: ArtifactHaveResponse = serde_json::from_value(have.result.unwrap()).unwrap();
+        assert_eq!(result.digests, vec![digest]);
+        let _ = std::fs::remove_dir_all(state_dir);
+        std::env::remove_var("JEWEL_NODE_STATE_DIR");
     }
 
     #[allow(clippy::await_holding_lock)]

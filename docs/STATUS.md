@@ -781,6 +781,32 @@ printf '%s\n' '{"id":2,"method":"deploy.status","params":{"deployment_id":"demo-
 printf '%s\n' '{"id":1,"method":"node.link_probe","params":{"host":"127.0.0.1","port":3000,"timeout_ms":1000}}' | ~/.jewel/bin/jewel-node
 ```
 
+## M3 relay 产物分块传输
+
+### 已实现
+
+- `jewel-node` 新增 `artifact.have` 和 `artifact.put_chunk`，使用 SHA-256 内容寻址目录保存产物。
+- 分块写入支持 offset、断点续传、最多 4 MiB 解码块、`identity`/`zstd` 编码和完成时摘要校验；校验通过后原子改名为最终产物。
+- 产物目录位于节点状态目录的 `artifacts/` 下，控制通道断开后已写入的分块可以继续使用。
+
+### 未实现
+
+- Jewel 服务端尚未把 relay 传输与部署计划、预计耗时和跨地域策略选择串联，也未接入产物过期回收和权限审计。
+
+### 已知问题
+
+- 当前分块元数据只通过文件长度推断已接收范围，未保存稀疏块 bitmap；调用方应按顺序上传分块，或在完成前重新发送缺失范围。
+
+### 测试结果
+
+- `jewel-node` 单元测试覆盖两段分块续传、最终 SHA-256 校验和 `artifact.have` 命中，共 15 项测试通过。
+
+### 演示命令
+
+```sh
+printf '%s\n' '{"id":1,"method":"artifact.have","params":{"digests":["<sha256>"]}}' | ~/.jewel/bin/jewel-node
+```
+
 ## 主页缓存修复与线上 E2E 验证
 
 ### 已实现

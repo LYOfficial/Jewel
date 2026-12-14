@@ -7,5 +7,7 @@ version = "0.1.0"
 description = "Offline Jewel agent runtime primitives"
 requires-python = ">=3.11"
 license = {text = "GPL-3.0-or-later"}
+[project.scripts]
+jewel-agent = "jewel_agent.cli:main"
 [tool.pytest.ini_options]
 pythonpath = ["."]

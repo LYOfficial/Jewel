@@ -14,7 +14,7 @@ from .events import AgentEvent, EventKind
 from .policy import ToolPolicy
 class MockModel:
     def __init__(self, responses: list[Mapping[str, Any]]): self.responses = list(responses)
-    def next(self, _messages: list[dict[str, Any]]) -> Mapping[str, Any]: return self.responses.pop(0) if self.responses else {"text": "done", "done": True}
+    def next(self, _messages: list[dict[str, Any]], _tools: list[dict[str, Any]] | None = None) -> Mapping[str, Any]: return self.responses.pop(0) if self.responses else {"text": "done", "done": True}
 
 
 class HttpModel:
@@ -26,8 +26,11 @@ class HttpModel:
         self.api_key = api_key
         self.timeout = timeout
 
-    def next(self, messages: list[dict[str, Any]]) -> Mapping[str, Any]:
-        payload = json.dumps({"model": self.model, "messages": messages, "stream": False}).encode()
+    def next(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> Mapping[str, Any]:
+        body: dict[str, Any] = {"model": self.model, "messages": messages, "stream": False}
+        if tools:
+            body["tools"] = tools
+        payload = json.dumps(body).encode()
         headers = {"content-type": "application/json"}
         if self.api_key:
             headers["authorization"] = f"Bearer {self.api_key}"
@@ -73,8 +76,9 @@ def run_loop(
             if name not in tools: raise LookupError(name)
             args = response.get("args", {})
             if not isinstance(args, dict): raise TypeError("tool args must be an object")
-            events.append(AgentEvent(EventKind.TOOL_REQUESTED, run_id, {"name": name, "args": args})); result = tools[name](**args)
-            events.append(AgentEvent(EventKind.TOOL_RESULT, run_id, {"name": name, "result": result})); messages.append({"role": "tool", "content": json.dumps(result, default=str)}); continue
+            call_id = response.get("call_id")
+            events.append(AgentEvent(EventKind.TOOL_REQUESTED, run_id, {"name": name, "args": args, "call_id": call_id})); result = tools[name](**args)
+            events.append(AgentEvent(EventKind.TOOL_RESULT, run_id, {"name": name, "result": result, "call_id": call_id})); messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, default=str)}); continue
         events.append(AgentEvent(EventKind.MESSAGE, run_id, {"text": str(response.get("text", ""))}))
         if response.get("done", True): events.append(AgentEvent(EventKind.RUN_FINISHED, run_id, {"steps": count + 1})); return events
     raise RuntimeError("agent loop step budget exhausted")

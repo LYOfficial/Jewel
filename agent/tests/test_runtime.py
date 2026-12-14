@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-from jewel_agent.checkpoint import checkpoint
+from jewel_agent.checkpoint import checkpoint, write_checkpoint
 from jewel_agent.loop import MockModel, run_loop
 from jewel_agent.loop import HttpModel
 from jewel_agent.tools import WorkspaceTools
@@ -30,3 +30,9 @@ def test_workspace_tools_confine_paths(tmp_path):
 def test_http_model_builds_openai_request():
     model = HttpModel("http://mock/", "demo", "token")
     assert model.base_url == "http://mock"
+
+
+def test_checkpoint_bundle_is_redacted(tmp_path):
+    root = write_checkpoint(tmp_path / "checkpoint", {"token": "secret", "transcript": [{"api_key": "x"}]})
+    assert "secret" not in (root / "manifest.json").read_text()
+    assert "[REDACTED]" in (root / "transcript.ndjson").read_text()

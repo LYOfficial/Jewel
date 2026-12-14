@@ -9,6 +9,7 @@
 - 网关转发只读取服务端密文并在内存中解封，响应原样返回状态码和 JSON；请求正文不写入日志或数据库。
 - 增加 reqwest rustls HTTP 客户端依赖，锁文件已更新。
 - Python `jewel-agent` 增加无第三方依赖的 `HttpModel`、受工作区路径约束的 `read/write/edit/glob/search/git` 工具和取消/墙钟预算检查；MockModel 仍用于离线确定性测试。
+- `jewel-agent run --task-file` 现在输出 NDJSON 事件并可写入脱敏的 `transcript.ndjson`、`tools.ndjson`、`plan.md`、`usage.json`、`manifest.json` checkpoint bundle。
 
 ### 未实现
 
@@ -21,7 +22,7 @@
 
 ### 测试结果
 
-- 本次变更通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 和 `python -m pytest agent`（8 passed）。
+- 本次变更通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 和 `python -m pytest agent`（9 passed）。
 - GitHub Actions 最新提交 `be937d8` 的 CI 在检查时仍为 `in_progress`；Dependabot alerts API 返回 HTTP 401，无法读取告警明细。
 
 ### 演示命令

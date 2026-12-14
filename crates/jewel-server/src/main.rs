@@ -2219,6 +2219,7 @@ async fn execute_deployment(
                 };
                 let _ = store.update_deployment_state(&id, persisted_state).await;
             }
+            let deployment = store.deployment(&id).await.unwrap_or(deployment);
             (
                 StatusCode::OK,
                 Json(json!({"deployment": deployment, "node": response.result})),
@@ -2310,11 +2311,31 @@ async fn deployment_node_control<T: Serialize>(
         .await;
     let _ = session.close().await;
     match response {
-        Ok(response) if response.error.is_none() => (
-            StatusCode::OK,
-            Json(json!({"deployment": deployment, "node": response.result})),
-        )
-            .into_response(),
+        Ok(response) if response.error.is_none() => {
+            if let Some(state) = response
+                .result
+                .as_ref()
+                .and_then(|value| value.get("state"))
+                .and_then(serde_json::Value::as_str)
+            {
+                let persisted_state = match state {
+                    "running" => Some("deploying"),
+                    "succeeded" => Some("succeeded"),
+                    "failed" | "lease_expired" => Some("failed"),
+                    "cancelled" => Some("rolled_back"),
+                    _ => None,
+                };
+                if let Some(persisted_state) = persisted_state {
+                    let _ = store.update_deployment_state(id, persisted_state).await;
+                }
+            }
+            let deployment = store.deployment(id).await.unwrap_or(deployment);
+            (
+                StatusCode::OK,
+                Json(json!({"deployment": deployment, "node": response.result})),
+            )
+                .into_response()
+        }
         Ok(response) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"error": response.error, "status": "degraded"})),

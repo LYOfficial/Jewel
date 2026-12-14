@@ -356,6 +356,24 @@ async fn require_api_token(
                 None
             };
             let session_token_valid = session_auth.is_some();
+            let git_token_valid = if request.uri().path().starts_with("/git/")
+                && !static_token_valid
+                && !session_token_valid
+            {
+                let parts: Vec<&str> = request.uri().path()[5..].split('/').collect();
+                match (supplied, parts.first(), parts.get(1)) {
+                    (Some(token), Some(owner), Some(repository)) => {
+                        let repository = repository.trim_end_matches(".git");
+                        store
+                            .job_git_token_allows(token, owner, repository)
+                            .await
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
             if session_auth
                 .as_ref()
                 .is_some_and(|user| user.must_change_password)
@@ -367,7 +385,7 @@ async fn require_api_token(
                 )
                     .into_response();
             }
-            if !static_token_valid && !session_token_valid {
+            if !static_token_valid && !session_token_valid && !git_token_valid {
                 return (
                     StatusCode::UNAUTHORIZED,
                     [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -2337,7 +2355,7 @@ async fn create_run_jobs(
                 }
             };
             let id = uuid::Uuid::now_v7().to_string();
-            match store
+            let job = match store
                 .create_job(
                     &id,
                     &CreateJobInput {
@@ -2356,9 +2374,10 @@ async fn create_run_jobs(
                 )
                 .await
             {
-                Ok(job) => created.push(job),
+                Ok(job) => job,
                 Err(error) => return store_error(error),
-            }
+            };
+            created.push(job);
         }
     }
     (
@@ -3064,7 +3083,93 @@ async fn execute_job_claimed(
         }
     });
     let _heartbeat_guard = AbortOnDrop(heartbeat_task);
+    let task = store
+        .task_for_run(&job.run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let public_base = std::env::var("JEWEL_PUBLIC_BASE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:3000".into())
+        .trim_end_matches('/')
+        .to_owned();
+    let clone_url = format!(
+        "{public_base}/git/{}/{}.git",
+        task.repository_owner, task.repository_name
+    );
+    let checkout_token = if !request.allow_secrets {
+        store
+            .issue_job_git_token(&id, 600)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        String::new()
+    };
+    let checkout_root = format!("/tmp/jewel-jobs/{id}");
+    let mut working_cwd = request.cwd.clone();
+    let mut planned = Vec::new();
+    let mut step_index = 0_usize;
     for (index, argv) in commands.into_iter().enumerate() {
+        if argv.first().map(String::as_str) == Some("__jewel_checkout__") {
+            let reference = argv.get(1).cloned().unwrap_or_default();
+            let relative_path = argv.get(2).cloned().unwrap_or_default();
+            let checkout_path = if relative_path.is_empty() {
+                "repo".to_owned()
+            } else {
+                let path = FsPath::new(&relative_path);
+                if path.is_absolute()
+                    || path
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir))
+                {
+                    let message =
+                        "actions/checkout path must be relative and stay inside the job workspace";
+                    let _ = store.finish_job_attempt(&id, false, Some(message)).await;
+                    return Err(message.to_owned());
+                }
+                relative_path
+            };
+            let repo_dir = format!("{checkout_root}/{checkout_path}");
+            let parent = FsPath::new(&repo_dir)
+                .parent()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| checkout_root.clone());
+            planned.push((
+                index,
+                vec!["mkdir".into(), "-p".into(), parent],
+                None,
+                request.env.clone(),
+            ));
+            let mut clone = vec!["git".into(), "clone".into(), "--single-branch".into()];
+            if !reference.is_empty() {
+                clone.extend(["--branch".into(), reference]);
+            }
+            clone.extend([clone_url.clone(), repo_dir.clone()]);
+            planned.push((
+                index,
+                clone,
+                Some(checkout_root.clone()),
+                request
+                    .step_env
+                    .get(step_index)
+                    .cloned()
+                    .unwrap_or_else(|| request.env.clone()),
+            ));
+            working_cwd = Some(repo_dir);
+            step_index += 1;
+        } else {
+            planned.push((
+                index,
+                argv,
+                working_cwd.clone(),
+                request
+                    .step_env
+                    .get(step_index)
+                    .cloned()
+                    .unwrap_or_else(|| request.env.clone()),
+            ));
+            step_index += 1;
+        }
+    }
+    for (index, argv, command_cwd, planned_env) in planned {
         if argv.is_empty() {
             let message = format!("job command {index} is empty");
             let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
@@ -3093,23 +3198,40 @@ async fn execute_job_claimed(
             let _ = session.close().await;
             return Ok(());
         }
-        let mut step_env = request.env.clone();
-        if let Some(environment) = request.step_env.get(index) {
-            step_env.extend(environment.clone());
-        }
+        let step_env = planned_env;
         let secrets: Vec<String> = step_env
             .values()
             .filter(|value| value.len() >= 4)
             .cloned()
             .collect();
+        // Checkout deliberately does not receive JEWEL_API_TOKEN or any other
+        // platform credential.  A private repository therefore needs an
+        // explicitly configured public/read-only Git transport for workers;
+        // never turn the service bearer token into a job secret.
+        let mut command_env = if request.allow_secrets {
+            step_env
+        } else {
+            HashMap::new()
+        };
+        if argv.first().map(String::as_str) == Some("git")
+            && argv.get(1).map(String::as_str) == Some("clone")
+            && !checkout_token.is_empty()
+        {
+            command_env.insert("GIT_CONFIG_COUNT".into(), "1".into());
+            command_env.insert("GIT_CONFIG_KEY_0".into(), "http.extraHeader".into());
+            command_env.insert(
+                "GIT_CONFIG_VALUE_0".into(),
+                format!("Authorization: Bearer {checkout_token}"),
+            );
+        }
         let result = session
             .request(RpcRequest {
                 id: index as u64 + 1,
                 method: "exec.start".into(),
                 params: json!({
                     "argv": argv,
-                    "cwd": request.cwd,
-                    "env": if request.allow_secrets { step_env } else { HashMap::new() },
+                    "cwd": command_cwd,
+                    "env": command_env,
                     "timeout_ms": 600_000_u64,
                 }),
             })

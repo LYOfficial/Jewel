@@ -22,7 +22,7 @@
 ### 已知问题
 
 - 节点 stdout/stderr 以增量轮询方式回传；SSE 已持久化并可增量读取，尚未实现 SSH 通道上的服务端主动推送。
-- 工作流 `uses: actions/checkout` 仅进入计划，尚未在 worker 上执行 checkout。
+- `actions/checkout` 已在 workflow 计划中保留为受约束的内部步骤，并由 worker 在 `/tmp/jewel-jobs/<job-id>` 创建临时 clone、切换后续命令工作目录；checkout 使用绑定 Job、仓库范围、600 秒过期的短期只读 Git token，不注入服务 bearer token。
 
 ### 测试结果
 

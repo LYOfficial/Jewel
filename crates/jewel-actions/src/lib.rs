@@ -90,6 +90,8 @@ pub enum WorkflowError {
     InvalidMatrixAxis { job: String, axis: String },
     #[error("job {job} matrix contains too many combinations")]
     MatrixTooLarge { job: String },
+    #[error("job `{0}` contains more than one actions/checkout step")]
+    MultipleCheckout(String),
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -248,16 +250,41 @@ pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, Workf
             };
             let mut env = workflow.env.clone();
             env.extend(job.env.clone().unwrap_or_default());
-            let command_env = job
-                .steps
-                .iter()
-                .filter_map(|step| {
-                    step.run.as_ref()?;
-                    let mut step_env = env.clone();
-                    step_env.extend(step.env.clone().unwrap_or_default());
-                    Some(step_env)
-                })
-                .collect();
+            let mut commands = Vec::new();
+            let mut command_env = Vec::new();
+            let mut checkout_seen = false;
+            for step in &job.steps {
+                let mut step_env = env.clone();
+                step_env.extend(step.env.clone().unwrap_or_default());
+                if let Some(action) = &step.uses {
+                    if checkout_seen {
+                        return Err(WorkflowError::MultipleCheckout(job_name.clone()));
+                    }
+                    checkout_seen = true;
+                    let (reference, path) = step
+                        .with
+                        .as_ref()
+                        .map(|inputs| {
+                            (
+                                inputs.get("ref").and_then(scalar_value).unwrap_or_default(),
+                                inputs
+                                    .get("path")
+                                    .and_then(scalar_value)
+                                    .unwrap_or_default(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    debug_assert!(
+                        action == "actions/checkout" || action.starts_with("actions/checkout@")
+                    );
+                    commands.push(vec!["__jewel_checkout__".into(), reference, path]);
+                    command_env.push(step_env.clone());
+                }
+                if let Some(command) = &step.run {
+                    commands.push(vec!["sh".into(), "-c".into(), command.clone()]);
+                    command_env.push(step_env);
+                }
+            }
             Ok(WorkflowJobPlan {
                 job_name: job_name.clone(),
                 needs,
@@ -265,15 +292,7 @@ pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, Workf
                 env,
                 command_env,
                 condition: job.condition.clone(),
-                commands: job
-                    .steps
-                    .iter()
-                    .filter_map(|step| {
-                        step.run
-                            .as_ref()
-                            .map(|command| vec!["sh".to_owned(), "-c".to_owned(), command.clone()])
-                    })
-                    .collect(),
+                commands,
                 instances: expand_matrix(
                     &job_name,
                     job.strategy
@@ -764,6 +783,21 @@ mod tests {
     fn parses_run_and_checkout_steps() {
         let workflow = parse_workflow("name: CI\non: push\njobs:\n  test:\n    runs_on: linux\n    steps:\n      - uses: actions/checkout@v4\n      - run: cargo test\n").unwrap();
         assert_eq!(workflow.jobs["test"].steps.len(), 2);
+        let plan = build_job_plan(&workflow).unwrap();
+        assert_eq!(plan[0].commands[0][0], "__jewel_checkout__");
+        assert_eq!(plan[0].commands[1][0], "sh");
+    }
+
+    #[test]
+    fn rejects_checkout_path_escape_and_duplicate_checkout() {
+        let workflow = parse_workflow(
+            "jobs:\n  test:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          path: ../outside\n      - uses: actions/checkout@v4\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            build_job_plan(&workflow),
+            Err(WorkflowError::MultipleCheckout(_))
+        ));
     }
     #[test]
     fn rejects_unknown_actions_instead_of_ignoring_them() {

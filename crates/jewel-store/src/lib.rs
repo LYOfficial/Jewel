@@ -525,6 +525,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS artifacts (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL, retention_until TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_artifacts (job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL REFERENCES artifacts(digest), name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, digest, name))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS scheduler_leases (name TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at TEXT NOT NULL)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS job_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, expires_at TEXT NOT NULL)").execute(&pool).await?;
         let job_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
                 .fetch_all(&pool)
@@ -1836,6 +1837,47 @@ impl Store {
         Ok(self.job(id).await?.state == "cancelled")
     }
 
+    pub async fn issue_job_git_token(
+        &self,
+        job_id: &str,
+        ttl_seconds: i64,
+    ) -> Result<String, StoreError> {
+        self.job(job_id).await?;
+        if !(1..=3600).contains(&ttl_seconds) {
+            return Err(StoreError::InvalidValue("job token lifetime".into()));
+        }
+        let token = random_token(32);
+        sqlx::query(
+            "INSERT INTO job_tokens (token_hash, job_id, expires_at) VALUES (?, ?, datetime('now', ?))",
+        )
+        .bind(hash_token(&token))
+        .bind(job_id)
+        .bind(format!("+{ttl_seconds} seconds"))
+        .execute(&self.pool)
+        .await?;
+        Ok(token)
+    }
+
+    pub async fn job_git_token_allows(
+        &self,
+        token: &str,
+        owner: &str,
+        repository: &str,
+    ) -> Result<bool, StoreError> {
+        if token.is_empty() || owner.is_empty() || repository.is_empty() {
+            return Ok(false);
+        }
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM job_tokens jt JOIN jobs j ON j.id = jt.job_id JOIN runs ru ON ru.id = j.run_id JOIN tasks t ON t.id = ru.task_id JOIN repositories r ON r.id = t.repository_id WHERE jt.token_hash = ? AND jt.expires_at > CURRENT_TIMESTAMP AND j.state IN ('queued', 'running') AND r.owner = ? AND r.name = ?",
+        )
+        .bind(hash_token(token))
+        .bind(owner)
+        .bind(repository)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
     pub async fn finish_job_attempt(
         &self,
         id: &str,
@@ -3064,6 +3106,67 @@ mod tests {
             store.retry_job(&first.id).await,
             Err(StoreError::InvalidTransition(_))
         ));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn job_git_token_is_scoped_and_expires() {
+        let path =
+            std::env::temp_dir().join(format!("jewel-job-token-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let task = store
+            .create_task(
+                "task-1",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "checkout",
+                    description: "checkout",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let run = store.create_run("run-1", &task.id).await.unwrap();
+        let job = store
+            .create_job(
+                "job-1",
+                &CreateJobInput {
+                    run_id: &run.id,
+                    workflow_name: "CI",
+                    job_key: "build",
+                    needs: "[]",
+                    matrix: "{}",
+                    commands: "[[\"echo\",\"ok\"]]",
+                    env: "{}",
+                    step_env: "[]",
+                    trust_level: "presubmit",
+                    runner_server_id: None,
+                    max_attempts: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let token = store.issue_job_git_token(&job.id, 60).await.unwrap();
+        assert!(store
+            .job_git_token_allows(&token, "acme", "api")
+            .await
+            .unwrap());
+        assert!(!store
+            .job_git_token_allows(&token, "acme", "other")
+            .await
+            .unwrap());
+        store.cancel_job(&job.id).await.unwrap();
+        assert!(!store
+            .job_git_token_allows(&token, "acme", "api")
+            .await
+            .unwrap());
         let _ = std::fs::remove_file(path);
     }
 

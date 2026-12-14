@@ -1,5 +1,37 @@
 # Jewel 状态
 
+## 2026-12-15 Job 标签与容量调度
+
+### 已实现
+
+- Worker 服务器持久化 `labels` 与并发 `capacity`，旧数据库启动时自动补齐字段。
+- Workflow 的 `runs-on` 会转为 Job 所需标签；Job API 也支持显式 `labels` 覆盖，保留显式 `runner_server_id` 兼容路径。
+- 后台调度器为未绑定 worker 的 queued Job 在同一 SQLite 事务中选择 ready/online、host key 已确认、满足全部标签且未超容量的最低负载 worker；无匹配 worker 时保持 queued。
+- 选择与容量约束有持久化测试，覆盖标签匹配、自动绑定和既有显式 worker 串行化。
+
+### 未实现
+
+- 当前容量是每个 Job 一个并发槽；CPU、内存、GPU 等细粒度资源与跨地域亲和策略尚未实现。
+
+### 已知问题
+
+- `runs-on` 当前按单个标签处理；矩阵/复杂表达式和 region 偏好尚未进入 workflow 语法。
+
+### 测试结果
+
+- 本次变更通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check`。
+
+### 演示命令
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"name":"worker-a","host":"127.0.0.1","user":"jewel","role":"worker","region":"jp","host_key_confirmed":true,"host_key_fingerprint":"SHA256:test","labels":["linux","arm64"],"capacity":2}' \
+  http://127.0.0.1:3000/api/v1/servers
+curl -X POST -H 'content-type: application/json' \
+  -d '{"workflow":"name: CI\non: workflow_dispatch\njobs:\n  build:\n    runs-on: linux\n    steps:\n      - run: echo ok"}' \
+  http://127.0.0.1:3000/api/v1/runs/<id>/jobs
+```
+
 ## 2026-12-15 后台 Job 调度与空仓库浏览修复
 
 ### 已实现
@@ -12,20 +44,22 @@
 - Job 现在持久化 workflow/job/step 环境变量，按 step 顺序在同一执行任务中运行全部 `run` 命令；失败尝试在预算内重新排队，取消状态不会被晚到的执行结果覆盖；同一 worker 同时只领取一个 Job。
 - Job 产物现在有 SQLite 元数据和 Job 绑定，提供分块上传、下载、保留期校验，并通过 worker 节点的 `artifact.put_chunk` / `artifact.get_chunk` RPC 传输；节点支持断点读取。
 - Run 详情的 Workflow Job 面板现在读取真实产物元数据，并明确显示摘要、类型、大小和保留截止时间；没有产物时显示空状态。
+- 节点执行支持持久的 `exec.start` / `exec.poll` / `exec.cancel` 会话；Job 按轮询间隔把 stdout/stderr 增量写入日志，并在取消时终止节点进程。
+- 产物过期回收已接入后台调度器：到期元数据会先在所有已确认 worker 上删除完整文件和未完成分块，远端全部成功后才删除 SQLite 元数据和 Job 绑定。
 
 ### 未实现
 
-- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量与资源容量调度、节点侧进程取消和自动过期产物回收。
+- 调度器已使用 SQLite `scheduler_leases` 实现多实例 leader lease，并会为未指定 worker 的 Job 按标签、ready 状态和容量选择当前负载最低的 worker；跨地域亲和与更细粒度资源容量仍未实现。
 
 ### 已知问题
 
-- 当前节点 RPC 一次返回完整 stdout/stderr；SSE 已持久化并可增量读取，但仍不是进程级实时分块回传。
-- 当前节点 RPC 一次返回一个 step 的完整 stdout/stderr，尚未实现进程级实时分块回传；工作流 `uses: actions/checkout` 仅进入计划，尚未在 worker 上执行 checkout。
+- 节点 stdout/stderr 以增量轮询方式回传；SSE 已持久化并可增量读取，尚未实现 SSH 通道上的服务端主动推送。
+- `actions/checkout` 已在 workflow 计划中保留为受约束的内部步骤，并由 worker 在 `/tmp/jewel-jobs/<job-id>` 创建临时 clone、切换后续命令工作目录；checkout 使用绑定 Job、仓库范围、600 秒过期的短期只读 Git token，不注入服务 bearer token。
 
 ### 测试结果
 
-- 本次变更已通过 `cargo check --workspace --offline`、`cargo test --workspace --offline`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo fmt --all -- --check` 和 `web` 下 `npm run typecheck`；带 `--locked` 的完整门禁将在提交锁文件后复跑。
-- 隔离公网验证实例 `127.0.0.1:33102` 已运行提交 `4d49a0d` 镜像；`/healthz`、`/readyz`、仓库列表、空仓库 tree 和 Git Smart HTTP 均返回成功，正式 `33100` 切换仍待完成。
+- 本次变更已通过 `cargo check --workspace --locked`、`cargo build --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check`、`web` 下 `npm run typecheck`、`npm run build` 和 `python -m pytest agent`；新增 scheduler lease 独占/续租测试通过。
+- 远端 `33100` 已切换到提交 `dba547a` 构建的镜像并复用原 SQLite/仓库卷；`/healthz`、`/readyz`、首页、仓库列表、非空仓库 tree/blob/commits/branches 和 Git Smart HTTP 均返回成功。
 
 ### 演示命令
 
@@ -50,15 +84,15 @@ git clone http://127.0.0.1:3000/git/<owner>/<repository>.git
 
 ### 未实现
 
-- Job 已由服务内后台调度循环接管，并支持重试、取消和孤儿心跳恢复；产物 API 已接入，自动过期回收仍待完成。
+ - Job 已由服务内后台调度循环接管，并支持重试、取消和孤儿心跳恢复；产物 API 已接入，自动过期回收由调度器执行。
 
 ### 已知问题
 
-- 当前 `exec.spawn` 返回完整 stdout/stderr 后再落库，尚未实现节点侧实时分块回传；SSE 会在片段写入后实时可见。
+- 节点执行会话通过 `exec.start` / `exec.poll` / `exec.cancel` 增量回传 stdout/stderr；SSE 会在片段写入后实时可见。
 
 ### 测试结果
 
-- 本地 `cargo fmt --check`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `npm run typecheck` 通过后，远端 Docker release 构建曾发现并修复 `request.env` 所有权错误；修复后的门禁与隔离构建待完成。
+- `cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo build --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`npm run typecheck`、`npm run build` 和 `python -m pytest agent` 均通过。
 
 ### 演示命令
 
@@ -74,7 +108,7 @@ curl -N http://127.0.0.1:3000/api/v1/jobs/<id>/logs/stream
 - Run 接管锁持久化到 SQLite，获取时原子检查活动锁、暂停 Agent 并记录事件；租约到期后可重新获取。
 - 归还接口校验锁持有者，持久化备注、提交 ID 和变更摘要，并将 Run 恢复到 `Working`、记录 Agent 继续执行事件。
 - Run 详情页读取接管状态并提供接管/归还入口，展示锁持有者和到期时间；接管期间暂停/取消操作被禁用。
-- 公网实例尚未替换为 `01b0a78` 镜像；部署前需完成远端构建、隔离验证和端口切换。
+- 公网实例已持续通过 `33100` 提供服务；最新镜像切换记录见顶部状态和部署验证记录。
 
 ### 未实现
 
@@ -281,7 +315,7 @@ npm run build
 
 - `/deployments/{id}/plan` 可从请求配置或 Deployment revision 对应的 bare Git `.jewel/jewel.yml` 生成计划，但尚未绑定受保护分支 postsubmit 门禁。
 - 尚未实现后台调度队列、自动回滚后的后续 Task 自动创建和真实部署回流。
-- Job 目前由 API 同步派发，尚未实现后台队列、实时日志分段和产物上传。
+- Job 已由后台队列调度，支持实时日志分段、取消和产物上传；仍未实现自动回滚后的后续 Task 自动创建和真实部署回流。
 
 ### 已知问题
 
@@ -1181,7 +1215,7 @@ printf '%s\n' '{"id":1,"method":"node.link_probe","params":{"host":"127.0.0.1","
 
 ### 未实现
 
-- Jewel 服务端尚未把 relay 传输与部署计划、预计耗时和跨地域策略选择串联，也未接入产物过期回收和权限审计。
+- Jewel 服务端已把 relay 传输接入 Job 产物上传/下载和过期回收；部署计划、预计耗时、跨地域策略选择和产物权限审计仍待补齐。
 
 ### 已知问题
 
@@ -1217,6 +1251,7 @@ printf '%s\n' '{"id":1,"method":"artifact.have","params":{"digests":["<sha256>"]
 - 线上容器状态为 healthy，首页、`/logo.svg` 和 `/healthz` 均返回 200。
 - 线上首页返回 `Cache-Control: no-store`，渲染 HTML 含 26 个 SVG 图标。
 - 208 服务器隔离端口 `3301` 上执行 `scripts/e2e-demo.sh` 的 11 步演示全部通过。
+- 线上 `33100` 使用临时真实 Git 客户端创建并推送提交 `4eacd8c`，网页 API 读取 tree/blob/commits/branches，随后 clone 校验了 `README.md` 与 `src/main.rs`。
 
 ### 演示命令
 

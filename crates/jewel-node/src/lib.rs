@@ -7,12 +7,14 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{oneshot, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest<T = serde_json::Value> {
@@ -53,6 +55,227 @@ pub struct ExecSpawnResponse {
     pub status: i32,
     pub stdout: String,
     pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecStartResponse {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecPollRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub stdout_after: u64,
+    #[serde(default)]
+    pub stderr_after: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecPollResponse {
+    pub session_id: String,
+    pub status: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_next: u64,
+    pub stderr_next: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecCancelRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecCancelResponse {
+    pub session_id: String,
+    pub cancelled: bool,
+}
+
+struct ExecSession {
+    cancel: Mutex<Option<oneshot::Sender<()>>>,
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    status: Arc<Mutex<Option<i32>>>,
+}
+
+fn exec_sessions() -> &'static Mutex<HashMap<String, Arc<ExecSession>>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<ExecSession>>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn validate_session_id(session_id: &str) -> Result<(), NodeRequestError> {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || !session_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(NodeRequestError::InvalidParams(
+            "invalid exec session_id".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn start_exec_session(
+    request: ExecSpawnRequest,
+) -> Result<ExecStartResponse, NodeRequestError> {
+    validate_exec_request(&request)?;
+    let mut command = tokio::process::Command::new(&request.argv[0]);
+    command
+        .args(&request.argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .envs(&request.env);
+    if let Some(cwd) = request.cwd.as_deref() {
+        command.current_dir(cwd);
+    }
+    let mut child = command.spawn().map_err(CommandExecutionError::Spawn)?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (cancel_sender, mut cancel_receiver) = oneshot::channel();
+    let stdout = Arc::new(Mutex::new(Vec::new()));
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let status = Arc::new(Mutex::new(None));
+    let stdout_task = if let Some(mut pipe) = stdout_pipe {
+        let output = stdout.clone();
+        Some(tokio::spawn(async move {
+            let mut buffer = [0_u8; 16 * 1024];
+            while let Ok(size) = pipe.read(&mut buffer).await {
+                if size == 0 {
+                    break;
+                }
+                let mut output = output.lock().await;
+                if output.len() < 16 * 1024 * 1024 {
+                    let remaining = 16 * 1024 * 1024 - output.len();
+                    output.extend_from_slice(&buffer[..size.min(remaining)]);
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    let stderr_task = if let Some(mut pipe) = stderr_pipe {
+        let output = stderr.clone();
+        Some(tokio::spawn(async move {
+            let mut buffer = [0_u8; 16 * 1024];
+            while let Ok(size) = pipe.read(&mut buffer).await {
+                if size == 0 {
+                    break;
+                }
+                let mut output = output.lock().await;
+                if output.len() < 16 * 1024 * 1024 {
+                    let remaining = 16 * 1024 * 1024 - output.len();
+                    output.extend_from_slice(&buffer[..size.min(remaining)]);
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    let mut child = child;
+    let wait_status = status.clone();
+    let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(30_000));
+    tokio::spawn(async move {
+        let code = tokio::select! {
+            result = child.wait() => result.ok().and_then(|value| value.code()).unwrap_or(-1),
+            _ = tokio::time::sleep(timeout) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                -1
+            }
+            _ = &mut cancel_receiver => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                -1
+            }
+        };
+        if let Some(task) = stdout_task {
+            let _ = task.await;
+        }
+        if let Some(task) = stderr_task {
+            let _ = task.await;
+        }
+        *wait_status.lock().await = Some(code);
+    });
+    let session_id = format!("{}-{}", std::process::id(), next_session_id());
+    exec_sessions().lock().await.insert(
+        session_id.clone(),
+        Arc::new(ExecSession {
+            cancel: Mutex::new(Some(cancel_sender)),
+            stdout,
+            stderr,
+            status,
+        }),
+    );
+    Ok(ExecStartResponse { session_id })
+}
+
+fn next_session_id() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+async fn poll_exec_session(request: ExecPollRequest) -> Result<ExecPollResponse, NodeRequestError> {
+    validate_session_id(&request.session_id)?;
+    let session = exec_sessions()
+        .lock()
+        .await
+        .get(&request.session_id)
+        .cloned()
+        .ok_or_else(|| NodeRequestError::InvalidParams("unknown exec session".into()))?;
+    let stdout = session.stdout.lock().await;
+    let stderr = session.stderr.lock().await;
+    let stdout_after = usize::try_from(request.stdout_after)
+        .map_err(|_| NodeRequestError::InvalidParams("stdout_after is too large".into()))?
+        .min(stdout.len());
+    let stderr_after = usize::try_from(request.stderr_after)
+        .map_err(|_| NodeRequestError::InvalidParams("stderr_after is too large".into()))?
+        .min(stderr.len());
+    let stdout_next = stdout.len() as u64;
+    let stderr_next = stderr.len() as u64;
+    let status = *session.status.lock().await;
+    let response = ExecPollResponse {
+        session_id: request.session_id,
+        status,
+        stdout: String::from_utf8_lossy(&stdout[stdout_after..]).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr[stderr_after..]).into_owned(),
+        stdout_next,
+        stderr_next,
+    };
+    drop(stdout);
+    drop(stderr);
+    if response.status.is_some() {
+        exec_sessions().lock().await.remove(&response.session_id);
+    }
+    Ok(response)
+}
+
+async fn cancel_exec_session(
+    request: ExecCancelRequest,
+) -> Result<ExecCancelResponse, NodeRequestError> {
+    validate_session_id(&request.session_id)?;
+    let session = exec_sessions()
+        .lock()
+        .await
+        .remove(&request.session_id)
+        .ok_or_else(|| NodeRequestError::InvalidParams("unknown exec session".into()))?;
+    let cancelled = session
+        .cancel
+        .lock()
+        .await
+        .take()
+        .map(|sender| sender.send(()).is_ok())
+        .unwrap_or(false);
+    Ok(ExecCancelResponse {
+        session_id: request.session_id,
+        cancelled,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,6 +356,17 @@ pub struct ArtifactGetChunkResponse {
     pub total_size: u64,
     pub data: String,
     pub complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactRemoveRequest {
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactRemoveResponse {
+    pub digest: String,
+    pub removed: bool,
 }
 
 const fn default_artifact_chunk_size() -> u64 {
@@ -482,6 +716,18 @@ pub async fn dispatch_request(
                         .map_err(|error| NodeRequestError::Deployment(error.to_string()))
                 })
         }
+        "artifact.remove" => {
+            let params: ArtifactRemoveRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            artifact_remove(params)
+                .map_err(NodeRequestError::Deployment)
+                .and_then(|result| {
+                    serde_json::to_value(result)
+                        .map_err(|error| NodeRequestError::Deployment(error.to_string()))
+                })
+        }
         "exec.spawn" => {
             let params: ExecSpawnRequest = match serde_json::from_value(request.params) {
                 Ok(params) => params,
@@ -517,6 +763,36 @@ pub async fn dispatch_request(
                 })
                 .map_err(NodeRequestError::from)
             }
+        }
+        "exec.start" => {
+            let params: ExecSpawnRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            start_exec_session(params).await.and_then(|result| {
+                serde_json::to_value(result)
+                    .map_err(|error| NodeRequestError::InvalidParams(error.to_string()))
+            })
+        }
+        "exec.poll" => {
+            let params: ExecPollRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            poll_exec_session(params).await.and_then(|result| {
+                serde_json::to_value(result)
+                    .map_err(|error| NodeRequestError::InvalidParams(error.to_string()))
+            })
+        }
+        "exec.cancel" => {
+            let params: ExecCancelRequest = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            cancel_exec_session(params).await.and_then(|result| {
+                serde_json::to_value(result)
+                    .map_err(|error| NodeRequestError::InvalidParams(error.to_string()))
+            })
         }
         method if docker_method_name(method).is_some() => {
             let docker_method = docker_method_name(method).expect("checked above");
@@ -915,6 +1191,22 @@ fn artifact_get_chunk(
         total_size,
         data: BASE64.encode(data),
         complete,
+    })
+}
+
+fn artifact_remove(request: ArtifactRemoveRequest) -> Result<ArtifactRemoveResponse, String> {
+    let path = artifact_path(&request.digest)?;
+    let part_path = path.with_extension("part");
+    let removed = path.exists() || part_path.exists();
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+    }
+    if part_path.exists() {
+        std::fs::remove_file(part_path).map_err(|error| error.to_string())?;
+    }
+    Ok(ArtifactRemoveResponse {
+        digest: request.digest.to_ascii_lowercase(),
+        removed,
     })
 }
 
@@ -1784,6 +2076,51 @@ mod tests {
         drop(listener);
     }
 
+    #[tokio::test]
+    async fn exec_session_streams_output_and_can_be_cancelled() {
+        #[cfg(windows)]
+        let argv = vec![
+            "cmd".to_owned(),
+            "/C".to_owned(),
+            "<nul set /p =first & ping 127.0.0.1 -n 20 >nul & <nul set /p =second".to_owned(),
+        ];
+        #[cfg(not(windows))]
+        let argv = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "printf first; sleep 5; printf second".to_owned(),
+        ];
+        let started = dispatch_request(RpcRequest {
+            id: 20,
+            method: "exec.start".into(),
+            params: serde_json::json!({
+                "argv": argv,
+                "timeout_ms": 30_000
+            }),
+        })
+        .await;
+        let start: ExecStartResponse = serde_json::from_value(started.result.unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let polled = dispatch_request(RpcRequest {
+            id: 21,
+            method: "exec.poll".into(),
+            params: serde_json::json!({"session_id": start.session_id, "stdout_after": 0}),
+        })
+        .await;
+        let poll: ExecPollResponse = serde_json::from_value(polled.result.unwrap()).unwrap();
+        assert!(poll.stdout.starts_with("first"));
+        assert!(poll.status.is_none());
+        let cancelled = dispatch_request(RpcRequest {
+            id: 22,
+            method: "exec.cancel".into(),
+            params: serde_json::json!({"session_id": poll.session_id}),
+        })
+        .await;
+        let cancelled: ExecCancelResponse =
+            serde_json::from_value(cancelled.result.unwrap()).unwrap();
+        assert!(cancelled.cancelled);
+    }
+
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn artifact_chunks_resume_verify_and_report_existing_digest() {
@@ -1843,6 +2180,24 @@ mod tests {
             serde_json::from_value(chunk.result.unwrap()).unwrap();
         assert_eq!(BASE64.decode(chunk.data).unwrap(), content);
         assert!(chunk.complete);
+        let removed = dispatch_request(RpcRequest {
+            id: 15,
+            method: "artifact.remove".into(),
+            params: serde_json::json!({"digest": digest}),
+        })
+        .await;
+        let removed: ArtifactRemoveResponse =
+            serde_json::from_value(removed.result.unwrap()).unwrap();
+        assert!(removed.removed);
+        let have_after_remove = dispatch_request(RpcRequest {
+            id: 16,
+            method: "artifact.have".into(),
+            params: serde_json::json!({"digests": [removed.digest]}),
+        })
+        .await;
+        let have_after_remove: ArtifactHaveResponse =
+            serde_json::from_value(have_after_remove.result.unwrap()).unwrap();
+        assert!(have_after_remove.digests.is_empty());
         let _ = std::fs::remove_dir_all(state_dir);
         std::env::remove_var("JEWEL_NODE_STATE_DIR");
     }

@@ -26,8 +26,9 @@ use jewel_git::{
     GitError,
 };
 use jewel_node::{
-    ArtifactGetChunkRequest, ArtifactPutChunkRequest, DeployIdRequest, DeployPlanRequest,
-    DeployRenewRequest, DeployStep, DeploymentPlan, DockerRpcParams, HealthCheck, RpcRequest,
+    ArtifactGetChunkRequest, ArtifactPutChunkRequest, ArtifactRemoveRequest, DeployIdRequest,
+    DeployPlanRequest, DeployRenewRequest, DeployStep, DeploymentPlan, DockerRpcParams,
+    HealthCheck, RpcRequest,
 };
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
@@ -355,6 +356,24 @@ async fn require_api_token(
                 None
             };
             let session_token_valid = session_auth.is_some();
+            let git_token_valid = if request.uri().path().starts_with("/git/")
+                && !static_token_valid
+                && !session_token_valid
+            {
+                let parts: Vec<&str> = request.uri().path()[5..].split('/').collect();
+                match (supplied, parts.first(), parts.get(1)) {
+                    (Some(token), Some(owner), Some(repository)) => {
+                        let repository = repository.trim_end_matches(".git");
+                        store
+                            .job_git_token_allows(token, owner, repository)
+                            .await
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
             if session_auth
                 .as_ref()
                 .is_some_and(|user| user.must_change_password)
@@ -366,7 +385,7 @@ async fn require_api_token(
                 )
                     .into_response();
             }
-            if !static_token_valid && !session_token_valid {
+            if !static_token_valid && !session_token_valid && !git_token_valid {
                 return (
                     StatusCode::UNAUTHORIZED,
                     [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -1514,6 +1533,10 @@ struct CreateServerRequest {
     host_key_confirmed: bool,
     #[serde(default)]
     host_key_fingerprint: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default = "default_server_capacity")]
+    capacity: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1559,6 +1582,10 @@ fn default_server_role() -> String {
     "worker".into()
 }
 
+fn default_server_capacity() -> i64 {
+    1
+}
+
 async fn list_servers(State(store): State<Store>) -> impl IntoResponse {
     match store.servers().await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
@@ -1583,6 +1610,8 @@ async fn create_server(
                 region: &request.region,
                 host_key_confirmed: request.host_key_confirmed,
                 host_key_fingerprint: &request.host_key_fingerprint,
+                labels: &serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into()),
+                capacity: request.capacity,
             },
         )
         .await
@@ -2210,6 +2239,8 @@ struct CreateRunJobsRequest {
     trust_level: String,
     #[serde(default)]
     runner_server_id: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2336,7 +2367,7 @@ async fn create_run_jobs(
                 }
             };
             let id = uuid::Uuid::now_v7().to_string();
-            match store
+            let job = match store
                 .create_job(
                     &id,
                     &CreateJobInput {
@@ -2348,6 +2379,12 @@ async fn create_run_jobs(
                         commands: &commands,
                         env: &env,
                         step_env: &step_env,
+                        required_labels: &serde_json::to_string(if request.labels.is_empty() {
+                            &job.required_labels
+                        } else {
+                            &request.labels
+                        })
+                        .unwrap_or_else(|_| "[]".into()),
                         trust_level: &request.trust_level,
                         runner_server_id: request.runner_server_id.as_deref(),
                         max_attempts: 3,
@@ -2355,9 +2392,10 @@ async fn create_run_jobs(
                 )
                 .await
             {
-                Ok(job) => created.push(job),
+                Ok(job) => job,
                 Err(error) => return store_error(error),
-            }
+            };
+            created.push(job);
         }
     }
     (
@@ -2642,6 +2680,26 @@ async fn relay_artifact_get_chunk(
     })
 }
 
+async fn relay_artifact_remove(store: &Store, server_id: &str, digest: &str) -> Result<(), String> {
+    let mut session = node_session_for_server(store, server_id).await?;
+    let response = session
+        .request(RpcRequest {
+            id: 1,
+            method: "artifact.remove".into(),
+            params: serde_json::to_value(ArtifactRemoveRequest {
+                digest: digest.to_owned(),
+            })
+            .map_err(|error| error.to_string())?,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let _ = session.close().await;
+    if let Some(error) = response.error {
+        return Err(error.message);
+    }
+    Ok(())
+}
+
 async fn job_logs_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2883,13 +2941,33 @@ async fn execute_job(
 /// execution path as the explicit API. The dispatcher also requeues jobs whose
 /// heartbeat expired, making a process restart recoverable.
 async fn job_scheduler(store: Store) {
+    let holder = format!("{}-{}", std::process::id(), uuid::Uuid::now_v7());
+    let mut artifact_cleanup_ticks = 0_u8;
     loop {
+        if !store
+            .acquire_scheduler_lease("jobs", &holder, 10)
+            .await
+            .unwrap_or(false)
+        {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
         let _ = store.recover_orphaned_jobs(120).await;
+        artifact_cleanup_ticks = artifact_cleanup_ticks.saturating_add(1);
+        if artifact_cleanup_ticks >= 30 {
+            artifact_cleanup_ticks = 0;
+            cleanup_expired_artifacts(&store).await;
+        }
         if let Ok(jobs) = store.queued_jobs(16).await {
             for job in jobs {
-                if job.runner_server_id.is_none() {
-                    continue;
-                }
+                let job = match if job.runner_server_id.is_none() {
+                    store.assign_job_worker(&job.id).await
+                } else {
+                    Ok(Some(job))
+                } {
+                    Ok(Some(job)) => job,
+                    Ok(None) | Err(_) => continue,
+                };
                 let commands: Vec<Vec<String>> =
                     match serde_json::from_str::<Vec<Vec<String>>>(&job.commands) {
                         Ok(commands) if !commands.is_empty() => commands,
@@ -2924,6 +3002,58 @@ async fn job_scheduler(store: Store) {
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn cleanup_expired_artifacts(store: &Store) {
+    let expired = match store.expired_artifacts().await {
+        Ok(items) => items,
+        Err(error) => {
+            tracing::warn!(error = %error, "could not list expired artifacts");
+            return;
+        }
+    };
+    if expired.is_empty() {
+        return;
+    }
+    let servers = match store.servers().await {
+        Ok(items) => items
+            .into_iter()
+            .filter(|server| server.role == "worker" && server.host_key_confirmed != 0)
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            tracing::warn!(error = %error, "could not list artifact workers");
+            return;
+        }
+    };
+    if servers.is_empty() {
+        tracing::warn!("cannot collect expired artifacts without a confirmed worker");
+        return;
+    }
+    for artifact in expired {
+        let mut removed_everywhere = true;
+        for server in &servers {
+            if let Err(error) = relay_artifact_remove(store, &server.id, &artifact.digest).await {
+                removed_everywhere = false;
+                tracing::warn!(
+                    digest = %artifact.digest,
+                    server = %server.id,
+                    error = %error,
+                    "could not remove expired artifact from worker"
+                );
+            }
+        }
+        if removed_everywhere {
+            match store.remove_expired_artifact(&artifact.digest).await {
+                Ok(true) => tracing::info!(digest = %artifact.digest, "expired artifact collected"),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    digest = %artifact.digest,
+                    error = %error,
+                    "could not remove expired artifact metadata"
+                ),
+            }
+        }
     }
 }
 
@@ -2976,7 +3106,93 @@ async fn execute_job_claimed(
         }
     });
     let _heartbeat_guard = AbortOnDrop(heartbeat_task);
+    let task = store
+        .task_for_run(&job.run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let public_base = std::env::var("JEWEL_PUBLIC_BASE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:3000".into())
+        .trim_end_matches('/')
+        .to_owned();
+    let clone_url = format!(
+        "{public_base}/git/{}/{}.git",
+        task.repository_owner, task.repository_name
+    );
+    let checkout_token = if !request.allow_secrets {
+        store
+            .issue_job_git_token(&id, 600)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        String::new()
+    };
+    let checkout_root = format!("/tmp/jewel-jobs/{id}");
+    let mut working_cwd = request.cwd.clone();
+    let mut planned = Vec::new();
+    let mut step_index = 0_usize;
     for (index, argv) in commands.into_iter().enumerate() {
+        if argv.first().map(String::as_str) == Some("__jewel_checkout__") {
+            let reference = argv.get(1).cloned().unwrap_or_default();
+            let relative_path = argv.get(2).cloned().unwrap_or_default();
+            let checkout_path = if relative_path.is_empty() {
+                "repo".to_owned()
+            } else {
+                let path = FsPath::new(&relative_path);
+                if path.is_absolute()
+                    || path
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir))
+                {
+                    let message =
+                        "actions/checkout path must be relative and stay inside the job workspace";
+                    let _ = store.finish_job_attempt(&id, false, Some(message)).await;
+                    return Err(message.to_owned());
+                }
+                relative_path
+            };
+            let repo_dir = format!("{checkout_root}/{checkout_path}");
+            let parent = FsPath::new(&repo_dir)
+                .parent()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| checkout_root.clone());
+            planned.push((
+                index,
+                vec!["mkdir".into(), "-p".into(), parent],
+                None,
+                request.env.clone(),
+            ));
+            let mut clone = vec!["git".into(), "clone".into(), "--single-branch".into()];
+            if !reference.is_empty() {
+                clone.extend(["--branch".into(), reference]);
+            }
+            clone.extend([clone_url.clone(), repo_dir.clone()]);
+            planned.push((
+                index,
+                clone,
+                Some(checkout_root.clone()),
+                request
+                    .step_env
+                    .get(step_index)
+                    .cloned()
+                    .unwrap_or_else(|| request.env.clone()),
+            ));
+            working_cwd = Some(repo_dir);
+            step_index += 1;
+        } else {
+            planned.push((
+                index,
+                argv,
+                working_cwd.clone(),
+                request
+                    .step_env
+                    .get(step_index)
+                    .cloned()
+                    .unwrap_or_else(|| request.env.clone()),
+            ));
+            step_index += 1;
+        }
+    }
+    for (index, argv, command_cwd, planned_env) in planned {
         if argv.is_empty() {
             let message = format!("job command {index} is empty");
             let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
@@ -3005,70 +3221,141 @@ async fn execute_job_claimed(
             let _ = session.close().await;
             return Ok(());
         }
-        let mut step_env = request.env.clone();
-        if let Some(environment) = request.step_env.get(index) {
-            step_env.extend(environment.clone());
-        }
+        let step_env = planned_env;
         let secrets: Vec<String> = step_env
             .values()
             .filter(|value| value.len() >= 4)
             .cloned()
             .collect();
+        // Checkout deliberately does not receive JEWEL_API_TOKEN or any other
+        // platform credential.  A private repository therefore needs an
+        // explicitly configured public/read-only Git transport for workers;
+        // never turn the service bearer token into a job secret.
+        let mut command_env = if request.allow_secrets {
+            step_env
+        } else {
+            HashMap::new()
+        };
+        if argv.first().map(String::as_str) == Some("git")
+            && argv.get(1).map(String::as_str) == Some("clone")
+            && !checkout_token.is_empty()
+        {
+            command_env.insert("GIT_CONFIG_COUNT".into(), "1".into());
+            command_env.insert("GIT_CONFIG_KEY_0".into(), "http.extraHeader".into());
+            command_env.insert(
+                "GIT_CONFIG_VALUE_0".into(),
+                format!("Authorization: Bearer {checkout_token}"),
+            );
+        }
         let result = session
             .request(RpcRequest {
                 id: index as u64 + 1,
-                method: "exec.spawn".into(),
+                method: "exec.start".into(),
                 params: json!({
                     "argv": argv,
-                    "cwd": request.cwd,
-                    "env": if request.allow_secrets { step_env } else { HashMap::new() },
+                    "cwd": command_cwd,
+                    "env": command_env,
                     "timeout_ms": 600_000_u64,
                 }),
             })
             .await;
-        let _ = session.close().await;
-        match result {
-            Ok(response) if response.error.is_none() => {
-                if let Some(value) = response.result.as_ref() {
-                    for (stream, key) in [("stdout", "stdout"), ("stderr", "stderr")] {
-                        if let Some(content) = value.get(key).and_then(serde_json::Value::as_str) {
-                            let secret_refs: Vec<&str> =
-                                secrets.iter().map(String::as_str).collect();
-                            let content = redact_import_text(content, &secret_refs);
-                            if !content.is_empty() {
-                                store
-                                    .append_job_log(&id, stream, &content)
-                                    .await
-                                    .map_err(|error| error.to_string())?;
-                            }
-                        }
-                    }
-                }
-                let status = response
-                    .result
-                    .as_ref()
-                    .and_then(|value| value.get("status"))
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(-1);
-                if status != 0 {
-                    let message = format!("job command {index} exited with status {status}");
+        let session_id = match result {
+            Ok(response) if response.error.is_none() => response
+                .result
+                .as_ref()
+                .and_then(|value| value.get("session_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| "node did not return an exec session".to_owned()),
+            Ok(response) => Err(response
+                .error
+                .map(|error| error.message)
+                .unwrap_or_else(|| "node execution failed".into())),
+            Err(error) => Err(error.to_string()),
+        };
+        let session_id = match session_id {
+            Ok(session_id) => session_id,
+            Err(message) => {
+                let _ = session.close().await;
+                let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
+                return Err(message);
+            }
+        };
+        let mut stdout_after = 0_u64;
+        let mut stderr_after = 0_u64;
+        loop {
+            if store.job_is_cancelled(&id).await.unwrap_or(false) {
+                let _ = session
+                    .request(RpcRequest {
+                        id: index as u64 + 10_000,
+                        method: "exec.cancel".into(),
+                        params: json!({"session_id": &session_id}),
+                    })
+                    .await;
+                let _ = session.close().await;
+                return Ok(());
+            }
+            let response = session
+                .request(RpcRequest {
+                    id: index as u64 + 20_000,
+                    method: "exec.poll".into(),
+                    params: json!({
+                        "session_id": &session_id,
+                        "stdout_after": stdout_after,
+                        "stderr_after": stderr_after,
+                    }),
+                })
+                .await;
+            let response = match response {
+                Ok(response) if response.error.is_none() => response,
+                Ok(response) => {
+                    let message = response
+                        .error
+                        .map(|error| error.message)
+                        .unwrap_or_else(|| "node execution poll failed".into());
+                    let _ = session.close().await;
                     let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
                     return Err(message);
                 }
+                Err(error) => {
+                    let message = error.to_string();
+                    let _ = session.close().await;
+                    let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
+                    return Err(message);
+                }
+            };
+            if let Some(value) = response.result.as_ref() {
+                let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                for (stream, key) in [("stdout", "stdout"), ("stderr", "stderr")] {
+                    if let Some(content) = value.get(key).and_then(serde_json::Value::as_str) {
+                        let content = redact_import_text(content, &secret_refs);
+                        if !content.is_empty() {
+                            store
+                                .append_job_log(&id, stream, &content)
+                                .await
+                                .map_err(|error| error.to_string())?;
+                        }
+                    }
+                }
+                stdout_after = value
+                    .get("stdout_next")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(stdout_after);
+                stderr_after = value
+                    .get("stderr_next")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(stderr_after);
+                if let Some(status) = value.get("status").and_then(serde_json::Value::as_i64) {
+                    let _ = session.close().await;
+                    if status != 0 {
+                        let message = format!("job command {index} exited with status {status}");
+                        let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
+                        return Err(message);
+                    }
+                    break;
+                }
             }
-            Ok(response) => {
-                let message = response
-                    .error
-                    .map(|error| error.message)
-                    .unwrap_or_else(|| "node execution failed".into());
-                let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
-                return Err(message);
-            }
-            Err(error) => {
-                let message = error.to_string();
-                let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
-                return Err(message);
-            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
     store

@@ -17,7 +17,10 @@ use jewel_core::{
     mirror_clone_argv, redact_import_text, validate_import_repository_name, validate_import_source,
     ExternalProvider, RunState,
 };
-use jewel_git::{bare_repo_path, init_bare_with_branch, merge_bare_ref};
+use jewel_git::{
+    bare_repo_path, branches, commit_history, init_bare_with_branch, list_tree, merge_bare_ref,
+    read_blob,
+};
 use jewel_node::{DockerRpcParams, RpcRequest};
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
@@ -167,6 +170,22 @@ async fn serve() -> Result<()> {
         .route(
             "/api/v1/repositories",
             get(list_repositories).post(create_repository),
+        )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/tree",
+            get(repository_tree),
+        )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/blob",
+            get(repository_blob),
+        )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/commits",
+            get(repository_commits),
+        )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/branches",
+            get(repository_branches),
         )
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route(
@@ -1004,6 +1023,118 @@ fn default_visibility() -> String {
 #[derive(Debug, Serialize)]
 struct RepositoryResponse {
     repository: jewel_store::RepositoryRecord,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitBrowseQuery {
+    #[serde(default = "default_branch")]
+    ref_name: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default = "default_history_limit")]
+    limit: usize,
+}
+
+fn default_history_limit() -> usize {
+    20
+}
+
+fn browse_repository_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode> {
+    let database_path = data_path();
+    let data_dir = database_path
+        .parent()
+        .unwrap_or_else(|| FsPath::new("data"));
+    let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if path.is_dir() {
+        Ok(path)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+async fn repository_tree(
+    Path((owner, repo)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<GitBrowseQuery>,
+) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    match list_tree(&path, &query.ref_name, &query.path) {
+        Ok(items) => (
+            StatusCode::OK,
+            Json(json!({"items": items, "ref": query.ref_name, "path": query.path})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn repository_blob(
+    Path((owner, repo)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<GitBrowseQuery>,
+) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    match read_blob(&path, &query.ref_name, &query.path, 1024 * 1024) {
+        Ok(content) => (
+            StatusCode::OK,
+            Json(json!({"content": content, "ref": query.ref_name, "path": query.path})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn repository_commits(
+    Path((owner, repo)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<GitBrowseQuery>,
+) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    match commit_history(&path, &query.ref_name, &query.path, query.limit) {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn repository_branches(Path((owner, repo)): Path<(String, String)>) -> impl IntoResponse {
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    match branches(&path) {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_repositories(State(store): State<Store>) -> impl IntoResponse {

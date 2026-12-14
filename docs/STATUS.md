@@ -1,5 +1,33 @@
 # Jewel 状态
 
+## 2026-12-14 Git 浏览 API 与真实仓库页面
+
+### 已实现
+
+- `jewel-git` 增加只读 bare 仓库浏览能力：提交树、UTF-8 文件内容、提交历史和分支头；所有 ref/path 均经过边界校验，文件读取限制为 1 MiB。
+- Rust API 提供 repository tree/blob/commits/branches 入口，数据直接来自 Git 对象库，不使用前端模拟文件列表。
+- 仓库页面的代码、提交和分支标签已连接这些 API；文件树可打开真实 blob，空仓库显示明确状态。
+
+### 未实现
+
+- diff/blame、在线编辑与提交仍未接入。
+
+### 已知问题
+
+- 当前 Git 浏览 API 返回 UTF-8 文本；二进制 blob 会显示为不可浏览，超大文本需使用 Git 客户端。
+
+### 测试结果
+
+- 本地 `cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过；`jewel-git` 集成测试实际创建 bare 仓库、提交文件并验证树/blob/历史/分支读取。
+- 前端 `npm run typecheck`、`npm run build` 通过。
+
+### 演示命令
+
+```sh
+curl 'http://127.0.0.1:3000/api/v1/repositories/acme/api/tree?ref_name=main&path=src'
+curl 'http://127.0.0.1:3000/api/v1/repositories/acme/api/commits?ref_name=main&limit=20'
+```
+
 ## 2026-12-13 Next.js 前端迁移
 
 ### 已实现
@@ -12,7 +40,7 @@
 
 ### 未实现
 
-- 网页文件浏览、在线编辑器、Issue 持久化接口、真实 SSE 自动刷新和浏览器截图回归仍未接入。
+- 在线编辑器、Issue 持久化接口、真实 SSE 自动刷新和浏览器截图回归仍未接入；网页文件树/文本查看已接入 Git 浏览 API。
 
 ### 已知问题
 

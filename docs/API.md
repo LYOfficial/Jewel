@@ -20,6 +20,10 @@ loopback/private network.
 | POST | `/api/v1/import-jobs/{id}/items/{item_id}/run` | Run a bounded, non-interactive mirror clone |
 | GET | `/api/v1/repositories` | List repositories |
 | POST | `/api/v1/repositories` | Create a repository record |
+| GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
+| GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a bounded UTF-8 blob |
+| GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
+| GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
 | GET | `/api/v1/tasks` | List Tasks |
 | POST | `/api/v1/tasks` | Create a Task |
 | GET | `/api/v1/pull-requests` | List persisted Pull Requests |

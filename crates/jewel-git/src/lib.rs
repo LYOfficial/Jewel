@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Safe foundations for bare Git repository management.
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
@@ -21,6 +22,34 @@ pub enum GitError {
     MergeConflict(String),
     #[error("compare-and-swap update rejected")]
     CasRejected,
+    #[error("invalid repository path")]
+    InvalidPath,
+    #[error("object is not a text blob")]
+    NotText,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub name: String,
+    pub kind: String,
+    pub mode: String,
+    pub object_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CommitSummary {
+    pub id: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub authored_at: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BranchSummary {
+    pub name: String,
+    pub object_id: String,
+    pub subject: String,
 }
 pub fn bare_repo_path(data_dir: &Path, owner: &str, name: &str) -> Result<PathBuf, GitError> {
     if owner.is_empty()
@@ -252,6 +281,177 @@ pub fn receive_pack(
         .spawn()
         .map_err(|e| GitError::Operation(e.to_string()))
 }
+
+/// List the immediate entries of a committed tree without creating a worktree.
+pub fn list_tree(repo: &Path, reference: &str, path: &str) -> Result<Vec<TreeEntry>, GitError> {
+    let treeish = treeish(reference, path)?;
+    let output = git_output(repo, "ls-tree", &["-z", treeish.as_str()])?;
+    if !output.status.success() {
+        return Err(GitError::NotFound);
+    }
+    let mut entries = Vec::new();
+    for record in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let text = String::from_utf8(record.to_vec())
+            .map_err(|_| GitError::Operation("invalid git tree output".into()))?;
+        let (metadata, name) = text
+            .split_once('\t')
+            .ok_or_else(|| GitError::Operation("invalid git tree entry".into()))?;
+        let mut fields = metadata.split_whitespace();
+        let mode = fields
+            .next()
+            .ok_or_else(|| GitError::Operation("invalid git tree mode".into()))?;
+        let kind = fields
+            .next()
+            .ok_or_else(|| GitError::Operation("invalid git tree type".into()))?;
+        let object_id = fields
+            .next()
+            .ok_or_else(|| GitError::Operation("invalid git tree object".into()))?;
+        entries.push(TreeEntry {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            mode: mode.to_owned(),
+            object_id: object_id.to_owned(),
+        });
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(entries)
+}
+
+/// Read a UTF-8 blob from a committed tree with a bounded response size.
+pub fn read_blob(
+    repo: &Path,
+    reference: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<String, GitError> {
+    let treeish = treeish(reference, path)?;
+    let kind = git_output(repo, "cat-file", &["-t", treeish.as_str()])?;
+    if !kind.status.success() || String::from_utf8_lossy(&kind.stdout).trim() != "blob" {
+        return Err(GitError::NotText);
+    }
+    let output = git_output(repo, "cat-file", &["-p", treeish.as_str()])?;
+    if !output.status.success() {
+        return Err(GitError::NotFound);
+    }
+    if output.stdout.len() > max_bytes {
+        return Err(GitError::Operation("file is too large to display".into()));
+    }
+    String::from_utf8(output.stdout).map_err(|_| GitError::NotText)
+}
+
+pub fn commit_history(
+    repo: &Path,
+    reference: &str,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<CommitSummary>, GitError> {
+    validate_reference(reference)?;
+    validate_relative_path(path)?;
+    let limit = limit.clamp(1, 100);
+    let format_string = "--format=%H%x09%an%x09%ae%x09%aI%x09%s".to_owned();
+    let limit_arg = format!("-n{limit}");
+    let mut args = vec![format_string.as_str(), limit_arg.as_str(), reference];
+    if !path.is_empty() {
+        args.extend(["--", path]);
+    }
+    let output = git_output(repo, "log", &args)?;
+    if !output.status.success() {
+        return Err(GitError::NotFound);
+    }
+    parse_lines(&output.stdout, |line| {
+        let fields: Vec<_> = line.splitn(5, '\t').collect();
+        if fields.len() != 5 {
+            return Err(GitError::Operation("invalid git log output".into()));
+        }
+        Ok(CommitSummary {
+            id: fields[0].into(),
+            author_name: fields[1].into(),
+            author_email: fields[2].into(),
+            authored_at: fields[3].into(),
+            subject: fields[4].into(),
+        })
+    })
+}
+
+pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
+    let format = "--format=%(refname:short) %(objectname) %(subject)";
+    let output = git_output(repo, "for-each-ref", &[format, "refs/heads"])?;
+    if !output.status.success() {
+        return Err(GitError::Operation(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    parse_lines(&output.stdout, |line| {
+        let fields: Vec<_> = line.splitn(3, ' ').collect();
+        if fields.len() != 3 {
+            return Err(GitError::Operation("invalid git branch output".into()));
+        }
+        Ok(BranchSummary {
+            name: fields[0].into(),
+            object_id: fields[1].into(),
+            subject: fields[2].into(),
+        })
+    })
+}
+
+fn git_output(repo: &Path, command: &str, args: &[&str]) -> Result<std::process::Output, GitError> {
+    Command::new("git")
+        .args([command])
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .map_err(|error| GitError::Operation(error.to_string()))
+}
+
+fn treeish(reference: &str, path: &str) -> Result<String, GitError> {
+    validate_reference(reference)?;
+    validate_relative_path(path)?;
+    if path.is_empty() {
+        Ok(reference.to_owned())
+    } else {
+        Ok(format!("{reference}:{path}"))
+    }
+}
+
+fn validate_reference(reference: &str) -> Result<(), GitError> {
+    if reference.is_empty()
+        || reference.contains(['\0', ' ', '\n', '\r', '\t'])
+        || reference.starts_with('-')
+    {
+        return Err(GitError::InvalidRef);
+    }
+    Ok(())
+}
+
+fn validate_relative_path(path: &str) -> Result<(), GitError> {
+    if path.is_empty() {
+        return Ok(());
+    }
+    if path.starts_with('/')
+        || path.contains(['\\', '\0'])
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(GitError::InvalidPath);
+    }
+    Ok(())
+}
+
+fn parse_lines<T>(
+    bytes: &[u8],
+    parser: impl Fn(&str) -> Result<T, GitError>,
+) -> Result<Vec<T>, GitError> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(parser)
+        .collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +474,77 @@ mod tests {
         assert!(validate_push_ref("refs/heads/agent/run-1", true, &["main"]).is_ok());
         assert!(validate_push_ref("refs/heads/main", true, &["main"]).is_err());
         assert!(validate_branch("bad..name").is_err());
+    }
+
+    #[test]
+    fn browsing_reads_tree_blob_history_and_branches() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("jewel-git-{unique}"));
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let repo = root.join("repo.git");
+        let init = Command::new("git")
+            .args(["init", "--bare", repo.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+
+        let clone = Command::new("git")
+            .args(["clone", repo.to_str().unwrap(), worktree.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(clone.status.success());
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("README.md"), "hello\n").unwrap();
+        std::fs::write(
+            worktree.join("src/lib.rs"),
+            "pub fn answer() -> u8 { 42 }\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["config", "user.name", "Jewel Test"],
+            vec!["config", "user.email", "test@jewel.invalid"],
+            vec!["add", "."],
+            vec!["commit", "-m", "initial commit"],
+            vec!["push", "origin", "HEAD:main"],
+        ] {
+            let result = Command::new("git")
+                .args(args)
+                .current_dir(&worktree)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+
+        let entries = list_tree(&repo, "main", "").unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["README.md", "src"]
+        );
+        assert_eq!(list_tree(&repo, "main", "src").unwrap()[0].name, "lib.rs");
+        assert_eq!(
+            read_blob(&repo, "main", "README.md", 1024).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(commit_history(&repo, "main", "", 10).unwrap().len(), 1);
+        assert_eq!(branches(&repo).unwrap()[0].name, "main");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn browsing_rejects_unsafe_paths_and_refs() {
+        assert!(list_tree(Path::new("/tmp/repo.git"), "main", "../secret").is_err());
+        assert!(read_blob(Path::new("/tmp/repo.git"), "-c", "README.md", 1024).is_err());
+        assert!(commit_history(Path::new("/tmp/repo.git"), "main", "src//lib.rs", 10).is_err());
     }
 }

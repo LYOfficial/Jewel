@@ -8,14 +8,17 @@
 - 新增 `POST /api/v1/models/{id}/chat`，校验 Run 绑定、消息/输出预算和 120 秒超时，将 OpenAI-compatible 请求转发到 `/v1/chat/completions`，并支持 Anthropic profile 的兼容请求体。
 - 网关转发只读取服务端密文并在内存中解封，响应原样返回状态码和 JSON；请求正文不写入日志或数据库。
 - 增加 reqwest rustls HTTP 客户端依赖，锁文件已更新。
+- `deny.toml` 已允许 `CDLA-Permissive-2.0`，解决 `webpki-roots` 导致的 CI 许可证检查失败；本地 `cargo deny check` 已通过（仅保留重复依赖 warning）。
 - Python `jewel-agent` 增加无第三方依赖的 `HttpModel`、受工作区路径约束的 `read/write/edit/glob/search/git` 工具和取消/墙钟预算检查；MockModel 仍用于离线确定性测试。
 - `jewel-agent run --task-file` 现在输出 NDJSON 事件并可写入脱敏的 `transcript.ndjson`、`tools.ndjson`、`plan.md`、`usage.json`、`manifest.json` checkpoint bundle。
 - Agent loop 会把允许工具的 JSON schema 传给兼容模型，并在工具调用后保留 assistant tool-call 与 tool result 的上下文关联。
+- Checkpoint 已使用 bare Git 的 `refs/jewel/runs/<run_id>` append-only ref：提交链通过 parent 关联，ref 更新使用 CAS；新增 checkpoint 写入与历史读取 API。
 
 ### 未实现
 
 - 尚未将网关令牌持久化绑定到 Run，也未完成流式 SSE 透传、用量账单、速率限制和模型能力探测接口。
 - Agent 尚未由 `jewel-node` 启动并接收 NDJSON 事件，群组 worktree、真实 checkpoint ref、审校隔离和外部 ACP 适配仍未实现。
+- Checkpoint API 当前由服务端直接写入仓库，尚未由 Agent 提交生命周期自动触发，也未上传 Python bundle 的完整文件集。
 - CLI 当前采用同步 HTTP；服务端取消信号尚未通过节点会话注入 Python 进程。
 
 ### 已知问题
@@ -24,8 +27,8 @@
 
 ### 测试结果
 
-- 本次变更通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 和 `python -m pytest agent`（9 passed）。
-- GitHub Actions 最新提交 `be937d8` 的 CI 在检查时仍为 `in_progress`；Dependabot alerts API 返回 HTTP 401，无法读取告警明细。
+- 本次变更通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 和 `python -m pytest agent`（9 passed）；`cargo deny check` 通过（重复依赖仅 warning）。
+- GitHub Actions 旧提交 `e85f831` 因上述许可证白名单失败；修复提交 `ba5a4f4` 的新 CI 正在运行。Dependabot alerts API 返回 HTTP 401，无法读取告警明细。
 
 ### 演示命令
 

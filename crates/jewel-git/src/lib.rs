@@ -26,6 +26,8 @@ pub enum GitError {
     InvalidPath,
     #[error("object is not a text blob")]
     NotText,
+    #[error("invalid checkpoint input: {0}")]
+    InvalidValue(String),
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -71,6 +73,13 @@ pub struct CommitResult {
     pub commit_id: String,
     pub branch: String,
     pub previous_head: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CheckpointResult {
+    pub ref_name: String,
+    pub commit_id: String,
+    pub previous_commit: Option<String>,
 }
 pub fn bare_repo_path(data_dir: &Path, owner: &str, name: &str) -> Result<PathBuf, GitError> {
     if owner.is_empty()
@@ -174,7 +183,9 @@ pub fn update_ref_cas(
     new_oid: &str,
     expected_old: Option<&str>,
 ) -> Result<(), GitError> {
-    if !ref_name.starts_with("refs/heads/") {
+    if !(ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/jewel/runs/"))
+        || ref_name.contains(['\0', ' ', '\n', '\r', '\t'])
+    {
         return Err(GitError::InvalidRef);
     }
     let mut command = Command::new("git");
@@ -195,6 +206,102 @@ pub fn update_ref_cas(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ))
     }
+}
+
+/// Append a redacted Agent checkpoint to a private, non-business ref.
+///
+/// The checkpoint ref is deliberately separate from `refs/heads/*`. Each
+/// commit has the previous checkpoint as its parent and the final ref update
+/// uses CAS, so concurrent writers cannot silently rewrite the chain.
+pub fn append_checkpoint(
+    repo: &Path,
+    run_id: &str,
+    files: &[FileChange],
+    message: &str,
+    expected_old: Option<&str>,
+) -> Result<CheckpointResult, GitError> {
+    if run_id.is_empty()
+        || run_id.len() > 128
+        || !run_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        || files.is_empty()
+        || message.trim().is_empty()
+    {
+        return Err(GitError::InvalidValue("invalid checkpoint input".into()));
+    }
+    let ref_name = format!("refs/jewel/runs/{run_id}");
+    let current = rev_parse(repo, &ref_name).ok();
+    if current.as_deref() != expected_old {
+        return Err(GitError::CasRejected);
+    }
+    if let Some(expected_old) = expected_old {
+        if current.as_deref() != Some(expected_old) {
+            return Err(GitError::CasRejected);
+        }
+    }
+    for file in files {
+        validate_relative_path(&file.path)?;
+        if file.content.is_none() || file.path.len() > 256 {
+            return Err(GitError::InvalidPath);
+        }
+        if file
+            .content
+            .as_ref()
+            .is_some_and(|content| content.len() > 4 * 1024 * 1024)
+        {
+            return Err(GitError::Operation("checkpoint file is too large".into()));
+        }
+    }
+    let index_path =
+        std::env::temp_dir().join(format!("jewel-checkpoint-{}", uuid::Uuid::now_v7()));
+    let index = index_path.to_string_lossy().into_owned();
+    let result = (|| {
+        if let Some(parent) = current.as_deref() {
+            run_git(repo, &["read-tree", parent], Some((&index, "")))?;
+        } else {
+            run_git(repo, &["read-tree", "--empty"], Some((&index, "")))?;
+        }
+        for file in files {
+            let content = file.content.as_deref().ok_or(GitError::InvalidPath)?;
+            let blob = hash_blob(repo, content)?;
+            let cache_info = format!("100644,{blob},{}", file.path);
+            run_git(
+                repo,
+                &["update-index", "--add", "--cacheinfo", &cache_info],
+                Some((&index, "")),
+            )?;
+        }
+        let tree = run_git(repo, &["write-tree"], Some((&index, "")))?;
+        let mut args = vec!["commit-tree", tree.trim()];
+        if let Some(parent) = current.as_deref() {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-m", message]);
+        let commit = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Jewel Agent")
+            .env("GIT_AUTHOR_EMAIL", "agent@localhost")
+            .env("GIT_COMMITTER_NAME", "Jewel Agent")
+            .env("GIT_COMMITTER_EMAIL", "agent@localhost")
+            .output()
+            .map_err(|error| GitError::Operation(error.to_string()))?;
+        if !commit.status.success() {
+            return Err(GitError::Operation(
+                String::from_utf8_lossy(&commit.stderr).trim().to_owned(),
+            ));
+        }
+        let commit_id = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
+        update_ref_cas(repo, &ref_name, &commit_id, current.as_deref())?;
+        Ok(CheckpointResult {
+            ref_name,
+            commit_id,
+            previous_commit: current,
+        })
+    })();
+    let _ = std::fs::remove_file(index_path);
+    result
 }
 
 /// Apply a batch of file changes to a branch without creating a worktree.
@@ -571,6 +678,32 @@ pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
     rev_parse(repo, &format!("refs/heads/{branch}"))
 }
 
+pub fn checkpoint_head(repo: &Path, run_id: &str) -> Result<String, GitError> {
+    validate_checkpoint_run_id(run_id)?;
+    rev_parse(repo, &format!("refs/jewel/runs/{run_id}"))
+}
+
+pub fn checkpoint_history(
+    repo: &Path,
+    run_id: &str,
+    limit: usize,
+) -> Result<Vec<CommitSummary>, GitError> {
+    validate_checkpoint_run_id(run_id)?;
+    commit_history(repo, &format!("refs/jewel/runs/{run_id}"), "", limit)
+}
+
+fn validate_checkpoint_run_id(run_id: &str) -> Result<(), GitError> {
+    if run_id.is_empty()
+        || run_id.len() > 128
+        || !run_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(GitError::InvalidRef);
+    }
+    Ok(())
+}
+
 pub fn create_branch_cas(
     repo: &Path,
     branch: &str,
@@ -721,6 +854,65 @@ mod tests {
         assert!(validate_push_ref("refs/heads/agent/run-1", true, &["main"]).is_ok());
         assert!(validate_push_ref("refs/heads/main", true, &["main"]).is_err());
         assert!(validate_branch("bad..name").is_err());
+    }
+
+    #[test]
+    fn checkpoint_ref_is_append_only_and_cas_protected() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("jewel-checkpoint-{unique}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = root.join("repo.git");
+        assert!(Command::new("git")
+            .args(["init", "--bare", repo.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let first = append_checkpoint(
+            &repo,
+            "run-1",
+            &[FileChange {
+                path: "transcript.ndjson".into(),
+                content: Some("{\"text\":\"safe\"}\n".into()),
+                previous_path: None,
+            }],
+            "checkpoint 1",
+            None,
+        )
+        .unwrap();
+        assert!(append_checkpoint(
+            &repo,
+            "run-1",
+            &[FileChange {
+                path: "plan.md".into(),
+                content: Some("plan".into()),
+                previous_path: None,
+            }],
+            "stale checkpoint",
+            None,
+        )
+        .is_err());
+        let second = append_checkpoint(
+            &repo,
+            "run-1",
+            &[FileChange {
+                path: "plan.md".into(),
+                content: Some("plan".into()),
+                previous_path: None,
+            }],
+            "checkpoint 2",
+            Some(&first.commit_id),
+        )
+        .unwrap();
+        assert_eq!(
+            second.previous_commit.as_deref(),
+            Some(first.commit_id.as_str())
+        );
+        assert_eq!(second.ref_name, "refs/jewel/runs/run-1");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

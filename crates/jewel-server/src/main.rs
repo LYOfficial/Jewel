@@ -21,9 +21,9 @@ use jewel_core::{
     ExternalProvider, RunState,
 };
 use jewel_git::{
-    bare_repo_path, branch_head, branches, commit_files_cas, commit_history, create_branch_cas,
-    diff_branches, init_bare_with_branch, list_tree, merge_bare_ref, read_blob, FileChange,
-    GitError,
+    append_checkpoint, bare_repo_path, branch_head, branches, checkpoint_head, checkpoint_history,
+    commit_files_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
+    list_tree, merge_bare_ref, read_blob, FileChange, GitError,
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, ArtifactRemoveRequest, DeployIdRequest,
@@ -236,6 +236,11 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/events", get(run_events_json))
         .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
+        .route("/api/v1/runs/{id}/checkpoints", post(append_run_checkpoint))
+        .route(
+            "/api/v1/runs/{id}/checkpoints/history",
+            get(list_run_checkpoints),
+        )
         .route("/api/v1/runs/{id}/transition", post(transition_run))
         .route(
             "/api/v1/runs/{id}/takeover",
@@ -4044,6 +4049,102 @@ struct TransitionRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct CheckpointFileRequest {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AppendCheckpointRequest {
+    files: Vec<CheckpointFileRequest>,
+    message: String,
+    #[serde(default)]
+    expected_commit: Option<String>,
+}
+
+async fn append_run_checkpoint(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<AppendCheckpointRequest>,
+) -> impl IntoResponse {
+    if request.files.is_empty() || request.files.len() > 16 {
+        return git_edit_error(GitError::InvalidValue("checkpoint files".into()));
+    }
+    let task = match store.task_for_run(&id).await {
+        Ok(task) => task,
+        Err(error) => return store_error(error),
+    };
+    let repository = match bare_repo_path(
+        data_path().parent().unwrap_or_else(|| FsPath::new("data")),
+        &task.repository_owner,
+        &task.repository_name,
+    ) {
+        Ok(path) => path,
+        Err(error) => return git_edit_error(error),
+    };
+    let files = request
+        .files
+        .into_iter()
+        .map(|file| FileChange {
+            path: file.path,
+            content: Some(file.content),
+            previous_path: None,
+        })
+        .collect::<Vec<_>>();
+    let result = match append_checkpoint(
+        &repository,
+        &id,
+        &files,
+        &request.message,
+        request.expected_commit.as_deref(),
+    ) {
+        Ok(result) => result,
+        Err(error) => return git_edit_error(error),
+    };
+    if let Err(error) = store
+        .append_run_event(
+            &id,
+            "Working",
+            &format!("checkpoint appended: {}", result.commit_id),
+        )
+        .await
+    {
+        return store_error(error);
+    }
+    (StatusCode::CREATED, Json(result)).into_response()
+}
+
+async fn list_run_checkpoints(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Query(query): Query<LimitQuery>,
+) -> impl IntoResponse {
+    let task = match store.task_for_run(&id).await {
+        Ok(task) => task,
+        Err(error) => return store_error(error),
+    };
+    let repository = match bare_repo_path(
+        data_path().parent().unwrap_or_else(|| FsPath::new("data")),
+        &task.repository_owner,
+        &task.repository_name,
+    ) {
+        Ok(path) => path,
+        Err(error) => return git_edit_error(error),
+    };
+    let head = match checkpoint_head(&repository, &id) {
+        Ok(head) => head,
+        Err(GitError::NotFound) => {
+            return (StatusCode::OK, Json(json!({"head": null, "items": []}))).into_response()
+        }
+        Err(error) => return git_edit_error(error),
+    };
+    match checkpoint_history(&repository, &id, query.limit.unwrap_or(50) as usize) {
+        Ok(items) => (StatusCode::OK, Json(json!({"head": head, "items": items}))).into_response(),
+        Err(error) => git_edit_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct AcquireTakeoverRequest {
     #[serde(default = "default_issue_author")]
     holder: String,
@@ -4061,6 +4162,11 @@ struct ReturnTakeoverRequest {
     commit_id: Option<String>,
     #[serde(default)]
     diff_summary: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LimitQuery {
+    limit: Option<u64>,
 }
 
 fn default_takeover_lease() -> u64 {

@@ -2743,7 +2743,10 @@ async fn run_events_stream(
         loop {
             match store.run_events(&id).await {
                 Ok(events) => {
-                    for event in events.into_iter().filter(|event| event.sequence > sequence) {
+                    for event in events {
+                        if event.sequence <= sequence {
+                            continue;
+                        }
                         sequence = event.sequence;
                         let item = Event::default()
                             .json_data(event)

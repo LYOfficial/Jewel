@@ -34,6 +34,32 @@ curl -X POST -H "authorization: Bearer $JEWEL_API_TOKEN" \
   http://127.0.0.1:3000/api/v1/repositories/acme/api/issues
 ```
 
+## 2026-12-14 Run 事件实时刷新
+
+### 已实现
+
+- Run 事件流接口在发送已有事件后保持连接，持续检查新增事件并以 SSE 推送；Run 不存在时返回 404。
+- Run 详情页在加载历史事件后建立带当前 Bearer 会话令牌的流式请求，收到事件即刷新 Run、事件和 Job 数据，离线断开时保留已有内容。
+
+### 未实现
+
+- Run 接管锁、人工编辑回交和实时日志/产物分段上传仍未接入。
+
+### 已知问题
+
+- 当前 SSE 以固定 2 秒间隔读取 SQLite 事件表；后台调度器接入后应改为数据库通知或内部广播，减少轮询。
+
+### 测试结果
+
+- `cargo fmt --check`、`cargo check --workspace`、`npm run typecheck` 通过；静态构建产物随后同步更新。
+
+### 演示命令
+
+```sh
+curl -N -H "authorization: Bearer $JEWEL_API_TOKEN" \
+  http://127.0.0.1:3000/api/v1/runs/<id>/events/stream
+```
+
 ## 2026-12-14 Web 交互补齐与构建验证
 
 ### 已实现

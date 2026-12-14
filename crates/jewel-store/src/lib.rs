@@ -422,6 +422,15 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
+        let job_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
+                .fetch_all(&pool)
+                .await?;
+        if !job_columns.iter().any(|column| column == "needs") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN needs TEXT NOT NULL DEFAULT '[]'")
+                .execute(&pool)
+                .await?;
+        }
         Ok(Self { pool })
     }
     pub fn pool(&self) -> &SqlitePool {

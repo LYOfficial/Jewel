@@ -1,5 +1,72 @@
 # Jewel 状态
 
+## 2026-12-15 后台 Job 调度与空仓库浏览修复
+
+### 已实现
+
+- Job 持久化执行命令、尝试次数、最大重试次数和调度心跳；服务启动后运行进程内后台调度循环。
+- 调度器按队列顺序原子领取 Job，校验所有矩阵依赖完成后再执行；无 worker 的 Job 保持 `queued`，不伪造执行结果。
+- 提供 Job 取消、重试接口；重试受最大尝试次数限制；心跳超时的孤儿 Job 自动重新排队，耗尽预算后标记失败。
+- 调度执行复用已确认 worker 的 SSH 节点执行与日志脱敏链路；显式执行接口改为 CAS 领取，避免重复执行。
+- 空 bare repository 的代码树 API 返回真实的空状态而不是错误；Git Smart HTTP 仍使用 `/git/{owner}/{repo}.git` canonical URL。
+- Job 现在持久化 workflow/job/step 环境变量，按 step 顺序在同一执行任务中运行全部 `run` 命令；失败尝试在预算内重新排队，取消状态不会被晚到的执行结果覆盖；同一 worker 同时只领取一个 Job。
+- Job 产物现在有 SQLite 元数据和 Job 绑定，提供分块上传、下载、保留期校验，并通过 worker 节点的 `artifact.put_chunk` / `artifact.get_chunk` RPC 传输；节点支持断点读取。
+- Run 详情的 Workflow Job 面板现在读取真实产物元数据，并明确显示摘要、类型、大小和保留截止时间；没有产物时显示空状态。
+
+### 未实现
+
+- 当前调度器仍是单进程内循环，尚未实现多实例 leader lease、按标签/容量与资源容量调度、节点侧进程取消和自动过期产物回收。
+
+### 已知问题
+
+- 当前节点 RPC 一次返回完整 stdout/stderr；SSE 已持久化并可增量读取，但仍不是进程级实时分块回传。
+- 当前节点 RPC 一次返回一个 step 的完整 stdout/stderr，尚未实现进程级实时分块回传；工作流 `uses: actions/checkout` 仅进入计划，尚未在 worker 上执行 checkout。
+
+### 测试结果
+
+- 本次变更已通过 `cargo check --workspace --offline`、`cargo test --workspace --offline`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo fmt --all -- --check` 和 `web` 下 `npm run typecheck`；带 `--locked` 的完整门禁将在提交锁文件后复跑。
+- 隔离公网验证实例 `127.0.0.1:33102` 已运行提交 `4d49a0d` 镜像；`/healthz`、`/readyz`、仓库列表、空仓库 tree 和 Git Smart HTTP 均返回成功，正式 `33100` 切换仍待完成。
+
+### 演示命令
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"workflow":"name: CI\non: workflow_dispatch\njobs:\n  build:\n    runs-on: linux\n    steps:\n      - run: echo ok"}' \
+  http://127.0.0.1:3000/api/v1/runs/<id>/jobs
+curl -X POST http://127.0.0.1:3000/api/v1/jobs/<id>/cancel
+curl -X POST -H 'content-type: application/json' -d '{}' \
+  http://127.0.0.1:3000/api/v1/jobs/<id>/retry
+git clone http://127.0.0.1:3000/git/<owner>/<repository>.git
+```
+
+## 2026-12-14 Job 日志持久化与实时查看
+
+### 已实现
+
+- Job 增加 SQLite `job_logs` 分段表，按 Job、序列号和 stdout/stderr/system 流保存日志片段。
+- `GET /api/v1/jobs/{id}/logs?after=N` 支持增量读取；`GET /api/v1/jobs/{id}/logs/stream` 通过 SSE 持续推送新增片段。
+- Job 执行完成后将节点 stdout/stderr 写入日志表，并按请求环境变量进行脱敏；单段日志限制为 1 MiB。
+- Run 详情页可展开 Workflow Job 查看已持久化日志，缺少真实日志时明确显示空状态。
+
+### 未实现
+
+- Job 已由服务内后台调度循环接管，并支持重试、取消和孤儿心跳恢复；产物 API 已接入，自动过期回收仍待完成。
+
+### 已知问题
+
+- 当前 `exec.spawn` 返回完整 stdout/stderr 后再落库，尚未实现节点侧实时分块回传；SSE 会在片段写入后实时可见。
+
+### 测试结果
+
+- 本地 `cargo fmt --check`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `npm run typecheck` 通过后，远端 Docker release 构建曾发现并修复 `request.env` 所有权错误；修复后的门禁与隔离构建待完成。
+
+### 演示命令
+
+```sh
+curl http://127.0.0.1:3000/api/v1/jobs/<id>/logs
+curl -N http://127.0.0.1:3000/api/v1/jobs/<id>/logs/stream
+```
+
 ## 2026-12-14 Run 人工接管锁
 
 ### 已实现
@@ -44,7 +111,7 @@ curl -X POST -H 'content-type: application/json' \
 ### 未实现
 
 - Issue 标签、指派、里程碑和通知仍未接入。
-- Run 接管锁、后台 Job 调度队列、实时日志分段和产物上传仍未接入。
+- Run 接管锁和后台 Job 调度队列已在后续里程碑接入；实时节点日志分块和产物上传仍未接入。
 
 ## 2026-12-14 轻量在线编辑器
 

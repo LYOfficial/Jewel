@@ -236,13 +236,36 @@ pub struct JobRecord {
     pub job_key: String,
     pub needs: String,
     pub matrix: String,
+    pub commands: String,
+    pub env: String,
+    pub step_env: String,
     pub state: String,
     pub trust_level: String,
     pub runner_server_id: Option<String>,
     pub error: Option<String>,
+    pub attempts: i64,
+    pub max_attempts: i64,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct JobLogRecord {
+    pub job_id: String,
+    pub sequence: i64,
+    pub stream: String,
+    pub content: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct ArtifactRecord {
+    pub digest: String,
+    pub size: i64,
+    pub media_type: String,
+    pub retention_until: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -395,8 +418,20 @@ pub struct CreateJobInput<'a> {
     pub job_key: &'a str,
     pub needs: &'a str,
     pub matrix: &'a str,
+    pub commands: &'a str,
+    pub env: &'a str,
+    pub step_env: &'a str,
     pub trust_level: &'a str,
     pub runner_server_id: Option<&'a str>,
+    pub max_attempts: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateArtifactInput<'a> {
+    pub digest: &'a str,
+    pub size: i64,
+    pub media_type: &'a str,
+    pub retention_days: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -485,13 +520,46 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS harness_adaptation_reports (id TEXT PRIMARY KEY, model_id TEXT NOT NULL REFERENCES model_profiles(id), selected_harness TEXT NOT NULL, status TEXT NOT NULL, score INTEGER NOT NULL, checks TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', commands TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}', step_env TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1, heartbeat_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS job_logs (job_id TEXT NOT NULL REFERENCES jobs(id), sequence INTEGER NOT NULL, stream TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, sequence))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS artifacts (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL, retention_until TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS job_artifacts (job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL REFERENCES artifacts(digest), name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, digest, name))").execute(&pool).await?;
         let job_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
                 .fetch_all(&pool)
                 .await?;
         if !job_columns.iter().any(|column| column == "needs") {
             sqlx::query("ALTER TABLE jobs ADD COLUMN needs TEXT NOT NULL DEFAULT '[]'")
+                .execute(&pool)
+                .await?;
+        }
+        if !job_columns.iter().any(|column| column == "commands") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN commands TEXT NOT NULL DEFAULT '[]'")
+                .execute(&pool)
+                .await?;
+        }
+        if !job_columns.iter().any(|column| column == "env") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN env TEXT NOT NULL DEFAULT '{}'")
+                .execute(&pool)
+                .await?;
+        }
+        if !job_columns.iter().any(|column| column == "step_env") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN step_env TEXT NOT NULL DEFAULT '[]'")
+                .execute(&pool)
+                .await?;
+        }
+        if !job_columns.iter().any(|column| column == "attempts") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+                .execute(&pool)
+                .await?;
+        }
+        if !job_columns.iter().any(|column| column == "max_attempts") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 1")
+                .execute(&pool)
+                .await?;
+        }
+        if !job_columns.iter().any(|column| column == "heartbeat_at") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN heartbeat_at TEXT")
                 .execute(&pool)
                 .await?;
         }
@@ -1626,11 +1694,20 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("job fields".into()));
         }
+        if input.commands.trim().is_empty() || input.max_attempts == 0 || input.max_attempts > 10 {
+            return Err(StoreError::InvalidValue("job execution policy".into()));
+        }
+        serde_json::from_str::<Vec<Vec<String>>>(input.commands)
+            .map_err(|_| StoreError::InvalidValue("job commands".into()))?;
+        serde_json::from_str::<std::collections::HashMap<String, String>>(input.env)
+            .map_err(|_| StoreError::InvalidValue("job environment".into()))?;
+        serde_json::from_str::<Vec<std::collections::HashMap<String, String>>>(input.step_env)
+            .map_err(|_| StoreError::InvalidValue("job step environment".into()))?;
         if let Some(server_id) = input.runner_server_id {
             self.server(server_id).await?;
         }
         sqlx::query(
-            "INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, trust_level, runner_server_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, trust_level, runner_server_id, max_attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(input.run_id)
@@ -1638,8 +1715,12 @@ impl Store {
         .bind(input.job_key)
         .bind(input.needs)
         .bind(input.matrix)
+        .bind(input.commands)
+        .bind(input.env)
+        .bind(input.step_env)
         .bind(input.trust_level)
         .bind(input.runner_server_id)
+        .bind(input.max_attempts)
         .execute(&self.pool)
         .await?;
         self.job(id).await
@@ -1647,7 +1728,7 @@ impl Store {
 
     pub async fn job(&self, id: &str) -> Result<JobRecord, StoreError> {
         sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, needs, matrix, state, trust_level, runner_server_id, error, created_at, started_at, finished_at FROM jobs WHERE id = ?",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1657,11 +1738,292 @@ impl Store {
 
     pub async fn jobs_for_run(&self, run_id: &str) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT id, run_id, workflow_name, job_key, needs, matrix, state, trust_level, runner_server_id, error, created_at, started_at, finished_at FROM jobs WHERE run_id = ? ORDER BY created_at, job_key",
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE run_id = ? ORDER BY created_at, job_key",
         )
         .bind(run_id)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE state = 'queued' ORDER BY created_at, job_key LIMIT ?",
+        )
+        .bind(limit.clamp(1, 100))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Atomically claim a queued job for a dispatcher. Dependencies are checked
+    /// in the same transaction as the state change so two workers cannot run the
+    /// same job or bypass a failed prerequisite.
+    pub async fn claim_job(&self, id: &str) -> Result<JobRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let current: JobRecord = sqlx::query_as(
+            "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        if current.state != "queued" {
+            return Err(StoreError::Conflict);
+        }
+        if current.attempts >= current.max_attempts {
+            return Err(StoreError::InvalidTransition(
+                "job retry budget exhausted".into(),
+            ));
+        }
+        if let Some(server_id) = current.runner_server_id.as_deref() {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jobs WHERE runner_server_id = ? AND state = 'running' AND id <> ?",
+            )
+            .bind(server_id)
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if active > 0 {
+                return Err(StoreError::Conflict);
+            }
+        }
+        let dependencies: Vec<String> = serde_json::from_str(&current.needs)
+            .map_err(|_| StoreError::InvalidValue("job dependencies".into()))?;
+        for dependency in dependencies {
+            let dependency_total: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jobs WHERE run_id = ? AND (job_key = ? OR job_key LIKE ?)",
+            )
+            .bind(&current.run_id)
+            .bind(&dependency)
+            .bind(format!("{dependency}[%"))
+            .fetch_one(&mut *transaction)
+            .await?;
+            let dependency_succeeded: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jobs WHERE run_id = ? AND (job_key = ? OR job_key LIKE ?) AND state = 'succeeded'",
+            )
+            .bind(&current.run_id)
+            .bind(&dependency)
+            .bind(format!("{dependency}[%"))
+            .fetch_one(&mut *transaction)
+            .await?;
+            if dependency_total == 0 || dependency_succeeded != dependency_total {
+                return Err(StoreError::InvalidTransition(format!(
+                    "job dependency {dependency} is not fully succeeded"
+                )));
+            }
+        }
+        sqlx::query(
+            "UPDATE jobs SET state = 'running', attempts = attempts + 1, error = NULL, started_at = COALESCE(started_at, CURRENT_TIMESTAMP), heartbeat_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'queued'",
+        )
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        self.job(id).await
+    }
+
+    pub async fn heartbeat_job(&self, id: &str) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE jobs SET heartbeat_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'running'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn job_is_cancelled(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self.job(id).await?.state == "cancelled")
+    }
+
+    pub async fn finish_job_attempt(
+        &self,
+        id: &str,
+        success: bool,
+        error: Option<&str>,
+    ) -> Result<JobRecord, StoreError> {
+        let current = self.job(id).await?;
+        if current.state == "cancelled" {
+            return Ok(current);
+        }
+        let state = if success {
+            "succeeded"
+        } else if current.attempts < current.max_attempts {
+            "queued"
+        } else {
+            "failed"
+        };
+        sqlx::query(
+            "UPDATE jobs SET state = ?, error = ?, heartbeat_at = NULL, finished_at = CASE WHEN ? IN ('succeeded', 'failed') THEN CURRENT_TIMESTAMP ELSE NULL END WHERE id = ? AND state = 'running'",
+        )
+        .bind(state)
+        .bind(error)
+        .bind(state)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.job(id).await
+    }
+
+    pub async fn cancel_job(&self, id: &str) -> Result<JobRecord, StoreError> {
+        let current = self.job(id).await?;
+        if !matches!(current.state.as_str(), "queued" | "running") {
+            return Err(StoreError::InvalidTransition(format!(
+                "job cannot be cancelled from {}",
+                current.state
+            )));
+        }
+        sqlx::query(
+            "UPDATE jobs SET state = 'cancelled', error = 'cancelled by operator', finished_at = CURRENT_TIMESTAMP, heartbeat_at = NULL WHERE id = ? AND state IN ('queued', 'running')",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.job(id).await
+    }
+
+    pub async fn retry_job(&self, id: &str) -> Result<JobRecord, StoreError> {
+        let current = self.job(id).await?;
+        if !matches!(current.state.as_str(), "failed" | "cancelled") {
+            return Err(StoreError::InvalidTransition(format!(
+                "job cannot be retried from {}",
+                current.state
+            )));
+        }
+        if current.attempts >= current.max_attempts {
+            return Err(StoreError::InvalidTransition(
+                "job retry budget exhausted".into(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE jobs SET state = 'queued', error = NULL, finished_at = NULL, heartbeat_at = NULL WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.job(id).await
+    }
+
+    pub async fn recover_orphaned_jobs(&self, older_than_seconds: i64) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "UPDATE jobs SET state = CASE WHEN attempts < max_attempts THEN 'queued' ELSE 'failed' END, error = 'dispatcher heartbeat expired', finished_at = CASE WHEN attempts >= max_attempts THEN CURRENT_TIMESTAMP ELSE NULL END, heartbeat_at = NULL WHERE state = 'running' AND heartbeat_at < datetime('now', ?)",
+        )
+        .bind(format!("-{} seconds", older_than_seconds.max(1)))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn append_job_log(
+        &self,
+        job_id: &str,
+        stream: &str,
+        content: &str,
+    ) -> Result<JobLogRecord, StoreError> {
+        if !matches!(stream, "stdout" | "stderr" | "system") || content.len() > 1_048_576 {
+            return Err(StoreError::InvalidValue("job log segment".into()));
+        }
+        self.job(job_id).await?;
+        let sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM job_logs WHERE job_id = ?",
+        )
+        .bind(job_id)
+        .fetch_one(&self.pool)
+        .await?;
+        sqlx::query("INSERT INTO job_logs (job_id, sequence, stream, content) VALUES (?, ?, ?, ?)")
+            .bind(job_id)
+            .bind(sequence)
+            .bind(stream)
+            .bind(content)
+            .execute(&self.pool)
+            .await?;
+        self.job_log(job_id, sequence).await
+    }
+
+    pub async fn job_log(&self, job_id: &str, sequence: i64) -> Result<JobLogRecord, StoreError> {
+        sqlx::query_as(
+            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id = ? AND sequence = ?",
+        )
+        .bind(job_id)
+        .bind(sequence)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn job_logs(
+        &self,
+        job_id: &str,
+        after: i64,
+    ) -> Result<Vec<JobLogRecord>, StoreError> {
+        self.job(job_id).await?;
+        Ok(sqlx::query_as(
+            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id = ? AND sequence > ? ORDER BY sequence",
+        )
+        .bind(job_id)
+        .bind(after)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn create_artifact(
+        &self,
+        input: &CreateArtifactInput<'_>,
+    ) -> Result<ArtifactRecord, StoreError> {
+        if input.digest.len() != 64
+            || !input.digest.chars().all(|value| value.is_ascii_hexdigit())
+            || input.size < 0
+            || input.size > 4_294_967_296
+            || input.media_type.trim().is_empty()
+            || input.media_type.len() > 255
+            || input.retention_days <= 0
+            || input.retention_days > 3_650
+        {
+            return Err(StoreError::InvalidValue("artifact metadata".into()));
+        }
+        sqlx::query("INSERT INTO artifacts (digest, size, media_type, retention_until) VALUES (?, ?, ?, datetime('now', ?)) ON CONFLICT(digest) DO UPDATE SET size = excluded.size, media_type = excluded.media_type, retention_until = excluded.retention_until")
+            .bind(input.digest.to_ascii_lowercase())
+            .bind(input.size)
+            .bind(input.media_type)
+            .bind(format!("+{} days", input.retention_days))
+            .execute(&self.pool)
+            .await?;
+        self.artifact(input.digest).await
+    }
+
+    pub async fn artifact(&self, digest: &str) -> Result<ArtifactRecord, StoreError> {
+        sqlx::query_as("SELECT digest, size, media_type, retention_until, created_at FROM artifacts WHERE digest = ?")
+            .bind(digest.to_ascii_lowercase())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn bind_job_artifact(
+        &self,
+        job_id: &str,
+        digest: &str,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        self.job(job_id).await?;
+        self.artifact(digest).await?;
+        if name.trim().is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) {
+            return Err(StoreError::InvalidValue("artifact name".into()));
+        }
+        sqlx::query("INSERT INTO job_artifacts (job_id, digest, name) VALUES (?, ?, ?) ON CONFLICT(job_id, digest, name) DO NOTHING")
+            .bind(job_id)
+            .bind(digest.to_ascii_lowercase())
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn artifacts_for_job(&self, job_id: &str) -> Result<Vec<ArtifactRecord>, StoreError> {
+        self.job(job_id).await?;
+        Ok(sqlx::query_as("SELECT a.digest, a.size, a.media_type, a.retention_until, a.created_at FROM artifacts a JOIN job_artifacts ja ON ja.digest = a.digest WHERE ja.job_id = ? ORDER BY ja.created_at")
+            .bind(job_id)
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     pub async fn update_job_state(
@@ -1677,9 +2039,15 @@ impl Store {
             return Err(StoreError::InvalidValue("job state".into()));
         }
         let current = self.job(id).await?;
+        if current.state == "cancelled" && state != "cancelled" {
+            return Ok(current);
+        }
+        if current.state == "queued" && state == "running" {
+            return self.claim_job(id).await;
+        }
         let allowed = match (current.state.as_str(), state) {
             (from, to) if from == to => true,
-            ("queued", "running" | "cancelled") => true,
+            ("queued", "cancelled") => true,
             ("running", "succeeded" | "failed" | "cancelled") => true,
             _ => false,
         };
@@ -1689,36 +2057,12 @@ impl Store {
                 current.state, state
             )));
         }
-        if current.state == "queued" && state == "running" {
-            let dependencies: Vec<String> = serde_json::from_str(&current.needs)
-                .map_err(|_| StoreError::InvalidValue("job dependencies".into()))?;
-            for dependency in dependencies {
-                let dependency_state: Option<String> =
-                    sqlx::query_scalar("SELECT state FROM jobs WHERE run_id = ? AND job_key = ?")
-                        .bind(&current.run_id)
-                        .bind(&dependency)
-                        .fetch_optional(&self.pool)
-                        .await?;
-                match dependency_state.as_deref() {
-                    Some("succeeded") => {}
-                    Some(state) => {
-                        return Err(StoreError::InvalidTransition(format!(
-                            "job dependency {dependency} is {state}"
-                        )))
-                    }
-                    None => {
-                        return Err(StoreError::InvalidValue(format!(
-                            "job dependency {dependency} does not exist"
-                        )))
-                    }
-                }
-            }
-        }
         sqlx::query(
-            "UPDATE jobs SET state = ?, error = ?, started_at = CASE WHEN ? = 'running' AND started_at IS NULL THEN CURRENT_TIMESTAMP ELSE started_at END, finished_at = CASE WHEN ? IN ('succeeded', 'failed', 'cancelled') THEN CURRENT_TIMESTAMP ELSE finished_at END WHERE id = ?",
+            "UPDATE jobs SET state = ?, error = ?, heartbeat_at = CASE WHEN ? = 'running' THEN CURRENT_TIMESTAMP ELSE NULL END, started_at = CASE WHEN ? = 'running' AND started_at IS NULL THEN CURRENT_TIMESTAMP ELSE started_at END, finished_at = CASE WHEN ? IN ('succeeded', 'failed', 'cancelled') THEN CURRENT_TIMESTAMP ELSE finished_at END WHERE id = ?",
         )
         .bind(state)
         .bind(error)
+        .bind(state)
         .bind(state)
         .bind(state)
         .bind(id)
@@ -2462,8 +2806,12 @@ mod tests {
                     job_key: "build",
                     needs: "[]",
                     matrix: r#"{"os":"linux"}"#,
+                    commands: r#"[["echo","build"]]"#,
+                    env: r#"{}"#,
+                    step_env: r#"[]"#,
                     trust_level: "presubmit",
                     runner_server_id: None,
+                    max_attempts: 3,
                 },
             )
             .await
@@ -2477,8 +2825,12 @@ mod tests {
                     job_key: "test[os=linux]",
                     needs: r#"["build"]"#,
                     matrix: r#"{"os":"linux"}"#,
+                    commands: r#"[["echo","test"]]"#,
+                    env: r#"{}"#,
+                    step_env: r#"[]"#,
                     trust_level: "presubmit",
                     runner_server_id: None,
+                    max_attempts: 3,
                 },
             )
             .await
@@ -2520,6 +2872,165 @@ mod tests {
         assert!(finished.finished_at.is_some());
         assert_eq!(store.jobs_for_run(&run.id).await.unwrap().len(), 2);
         drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn jobs_enforce_worker_serialization_and_retry_budget() {
+        let path =
+            std::env::temp_dir().join(format!("jewel-job-policy-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let task = store
+            .create_task(
+                "task-1",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "jobs",
+                    description: "policy",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let run = store.create_run("run-1", &task.id).await.unwrap();
+        store
+            .create_server(
+                "worker-1",
+                &CreateServerInput {
+                    name: "worker",
+                    host: "127.0.0.1",
+                    port: 22,
+                    user: "jewel",
+                    role: "worker",
+                    region: "test",
+                    host_key_confirmed: true,
+                    host_key_fingerprint: "SHA256:test",
+                },
+            )
+            .await
+            .unwrap();
+        let first_input = CreateJobInput {
+            run_id: &run.id,
+            workflow_name: "CI",
+            job_key: "first",
+            needs: "[]",
+            matrix: "{}",
+            commands: "[[\"echo\",\"ok\"]]",
+            env: "{\"TOKEN\":\"secret\"}",
+            step_env: "[]",
+            trust_level: "presubmit",
+            runner_server_id: Some("worker-1"),
+            max_attempts: 2,
+        };
+        let second_input = CreateJobInput {
+            job_key: "second",
+            ..first_input
+        };
+        let first = store.create_job("job-1", &first_input).await.unwrap();
+        let second = store.create_job("job-2", &second_input).await.unwrap();
+        assert_eq!(store.claim_job(&first.id).await.unwrap().attempts, 1);
+        assert!(matches!(
+            store.claim_job(&second.id).await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(
+            store
+                .finish_job_attempt(&first.id, false, Some("failed"))
+                .await
+                .unwrap()
+                .state,
+            "queued"
+        );
+        assert_eq!(store.claim_job(&second.id).await.unwrap().attempts, 1);
+        assert_eq!(
+            store
+                .finish_job_attempt(&second.id, true, None)
+                .await
+                .unwrap()
+                .state,
+            "succeeded"
+        );
+        assert_eq!(store.claim_job(&first.id).await.unwrap().attempts, 2);
+        assert_eq!(
+            store
+                .finish_job_attempt(&first.id, false, Some("failed twice"))
+                .await
+                .unwrap()
+                .state,
+            "failed"
+        );
+        assert!(matches!(
+            store.retry_job(&first.id).await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn artifacts_are_retained_and_bound_to_jobs() {
+        let path = std::env::temp_dir().join(format!("jewel-artifact-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let task = store
+            .create_task(
+                "task-1",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "artifact",
+                    description: "artifact",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let run = store.create_run("run-1", &task.id).await.unwrap();
+        let job = store
+            .create_job(
+                "job-1",
+                &CreateJobInput {
+                    run_id: &run.id,
+                    workflow_name: "CI",
+                    job_key: "build",
+                    needs: "[]",
+                    matrix: "{}",
+                    commands: "[[\"echo\",\"ok\"]]",
+                    env: "{}",
+                    step_env: "[]",
+                    trust_level: "presubmit",
+                    runner_server_id: None,
+                    max_attempts: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        store
+            .create_artifact(&CreateArtifactInput {
+                digest,
+                size: 12,
+                media_type: "application/zip",
+                retention_days: 30,
+            })
+            .await
+            .unwrap();
+        store
+            .bind_job_artifact(&job.id, digest, "bundle.zip")
+            .await
+            .unwrap();
+        assert_eq!(store.artifacts_for_job(&job.id).await.unwrap().len(), 1);
         let _ = std::fs::remove_file(path);
     }
 

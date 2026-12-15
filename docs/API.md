@@ -236,6 +236,8 @@ For a PR from `agent/<run_id>` into the same repository's default branch, a `req
 
 Run events and Job logs use their persisted `sequence` as the SSE `id`, starting at `0`. Use `?after=N` for an exclusive cursor. On reconnect a nonempty `Last-Event-ID` header takes precedence over `after` and must be a nonnegative integer. The server drains historical pages before waiting for new records.
 
+The web client advances only after delivering complete, contiguous records. It ignores repeated records, reconnects from the last delivered sequence on gaps, truncation or 45 seconds without data or keep-alives, and retries after 1–30 seconds or immediately when connectivity returns. HTTP 400/401/403/404 stop the subscription. Import progress uses snapshots numbered from 1, not a persisted history of intermediate states.
+
 New `run.created` and `run.transition` audit rows reference the exact event (including its reason) by `run_id` and `sequence`. The server records the authenticated user ID, `api-token` for static automation or `system` for background schedulers. Treat the message as user content, not proof of who performed the action. `pull_request.reviewed` records the review ID, decision and revision pair; `pull_request.merged` records the merge actor separately from the approver. Existing rows without attribution remain historical.
 
 ### Managed releases

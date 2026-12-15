@@ -26,7 +26,7 @@ import {
   useState,
 } from "react";
 import { Icon, type IconName } from "./Icon";
-import { subscribe } from "./replay";
+import { subscribe, type ReplayState } from "./replay";
 import { RunPanels, type RunTab } from "./RunPanels";
 import { collectTools } from "./toolHistory";
 import type { Anchor, DiffFile, Review } from "./ReviewDiff";
@@ -241,6 +241,7 @@ type DataState = {
 type DetailState = {
   run: Run;
   events: RunEvent[];
+  stream?: ReplayState;
   jobs: Job[];
   takeover: RunTakeover | null;
   refreshError?: Error;
@@ -1020,14 +1021,23 @@ function RunsPage({
   );
 }
 
+function StreamNotice({ state }: { state?: ReplayState }) {
+  const { tr } = useLanguage();
+  if (!state || state === "live") return null;
+  return (
+    <p role="status" className="mt-3 text-sm text-[var(--warn)]">
+      {tr(state === "retrying" ? "streamRetrying" : "streamStopped")}
+    </p>
+  );
+}
+
 function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, options?: RequestInit) => Promise<T> }) {
   const { tr, term, time, diagnostic } = useLanguage();
   const [selected, setSelected] = useState<string | null>(null);
   const [logs, setLogs] = useState<JobLog[]>([]);
+  const [stream, setStream] = useState<ReplayState>();
   const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
   useEffect(() => {
-    setLogs([]);
-    setArtifacts([]);
     if (!selected) return;
     const url = `/api/v1/jobs/${encodeURIComponent(selected)}`;
     const controller = new AbortController();
@@ -1036,7 +1046,12 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
         if (!controller.signal.aborted) setArtifacts(items);
       })
       .catch(() => {});
-    const stop = subscribe<JobLog>(`${url}/logs/stream`, -1, (rows) => setLogs((current) => current.concat(rows)));
+    const stop = subscribe<JobLog>(
+      `${url}/logs/stream`,
+      -1,
+      (rows) => setLogs((current) => current.concat(rows)),
+      setStream,
+    );
     return () => {
       controller.abort();
       stop();
@@ -1051,7 +1066,12 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
             <div className="px-[18px] py-3" style={{ borderColor: "var(--line2)" }} key={job.id}>
               <button
                 className="flex w-full items-center gap-3 text-left"
-                onClick={() => setSelected(selected === job.id ? null : job.id)}
+                onClick={() => {
+                  setLogs([]);
+                  setArtifacts([]);
+                  setStream(undefined);
+                  setSelected(selected === job.id ? null : job.id);
+                }}
               >
                 <IconBox kind={statusKind(job.state)}>
                   <Icon
@@ -1070,6 +1090,7 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
               )}
               {selected === job.id && (
                 <>
+                  <StreamNotice state={stream} />
                   {logs.length ? (
                     <VirtualLog
                       rows={logs}
@@ -1081,9 +1102,9 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
                         </>
                       )}
                     />
-                  ) : (
+                  ) : stream === "live" ? (
                     <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>
-                  )}
+                  ) : null}
                   <div className="mt-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: "var(--line2)" }}>
                     <b className="text-[var(--muted)]">{tr("artifacts")}</b>
                     {artifacts.length ? (
@@ -1738,6 +1759,7 @@ function RunDetailPage({
             )}
           </div>
         </div>
+        <StreamNotice state={detail.stream} />
         {detail.refreshError && (
           <p role="alert" className="mt-3 text-sm text-[var(--warn)]">
             {tr("refreshFailedShowingThePreviousResultAnd")}
@@ -5084,6 +5106,7 @@ function Application() {
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [loaded, setLoaded] = useState(false);
   const [detailError, setDetailError] = useFeedback();
+  const [runRetry, retryRun] = useState(0);
   const [formError, setFormError] = useFeedback();
   const [saving, setSaving] = useState(false);
   const loadVersion = useRef(0);
@@ -5301,6 +5324,7 @@ function Application() {
     if (token && data.status && path.startsWith("/run/")) {
       const id = decodeURIComponent(path.slice(5));
       setDetail(null);
+      setDetailError("");
       const controller = new AbortController();
       const { signal } = controller;
       const url = `/api/v1/runs/${encodeURIComponent(id)}`;
@@ -5308,30 +5332,49 @@ function Application() {
       let refresh: number | undefined;
       void (async () => {
         try {
+          const initial = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
           const [{ items }, run, jobs, takeover] = await Promise.all([
-            api<{ items: RunEvent[] }>(`${url}/events`, { signal }),
-            api<Run>(url, { signal }),
-            api<{ items: Job[] }>(`${url}/jobs`, { signal }),
-            api<{ takeover: RunTakeover | null }>(`${url}/takeover`, { signal }),
+            api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }),
+            api<Run>(url, { signal: initial }),
+            api<{ items: Job[] }>(`${url}/jobs`, { signal: initial }),
+            api<{ takeover: RunTakeover | null }>(`${url}/takeover`, { signal: initial }),
           ]);
           if (signal.aborted) return;
+          if (
+            !Array.isArray(items) ||
+            !items.length ||
+            items.some((item, i) => item?.sequence !== i) ||
+            run.id !== id ||
+            !Array.isArray(jobs.items) ||
+            !("takeover" in takeover)
+          )
+            throw new ApiError("Failed to fetch", 0);
           setDetail({ run, events: items, jobs: jobs.items, takeover: takeover.takeover });
-          stop = subscribe<RunEvent>(`${url}/events/stream`, items.at(-1)?.sequence ?? -1, (rows) => {
-            setDetail((current) =>
-              current?.run.id === id ? { ...current, events: current.events.concat(rows) } : current,
-            );
-            if (refresh === undefined)
-              refresh = window.setTimeout(() => {
-                refresh = undefined;
-                void loadRun(id, signal);
-              }, 250);
-          });
+          stop = subscribe<RunEvent>(
+            `${url}/events/stream`,
+            items.at(-1)?.sequence ?? -1,
+            (rows) => {
+              setDetail((current) =>
+                current?.run.id === id ? { ...current, events: current.events.concat(rows) } : current,
+              );
+              if (refresh === undefined)
+                refresh = window.setTimeout(() => {
+                  refresh = undefined;
+                  void loadRun(id, signal);
+                }, 250);
+            },
+            (stream) => {
+              setDetail((current) =>
+                current?.run.id === id && current.stream !== stream ? { ...current, stream } : current,
+              );
+            },
+          );
         } catch (error) {
           if (!signal.aborted) setDetailError(asError(error));
         }
       })();
       const timer = window.setInterval(() => {
-        if (!document.hidden) void loadRun(id, signal);
+        if (stop && !document.hidden) void loadRun(id, signal);
       }, 10000);
       return () => {
         window.clearInterval(timer);
@@ -5342,7 +5385,7 @@ function Application() {
     }
     setDetail(null);
     return undefined;
-  }, [api, loadRun, path, token, !!data.status]);
+  }, [api, loadRun, path, token, !!data.status, runRetry]);
   useEffect(() => {
     if (token && data.status && path.startsWith("/pr/")) void loadPr(decodeURIComponent(path.slice(4)));
     else setPrDetail(null);
@@ -5642,7 +5685,15 @@ function Application() {
     content = <RunsPage data={data} onNewTask={() => setModal("task")} filter={filter} setFilter={setFilter} />;
   else if (path.startsWith("/run/"))
     content = detailError ? (
-      <Empty title={tr("cannotLoadRun")} detail={detailError} />
+      <Empty
+        title={tr("cannotLoadRun")}
+        detail={detailError}
+        action={
+          <button className="j-btn" onClick={() => retryRun((n) => n + 1)}>
+            {tr("retry")}
+          </button>
+        }
+      />
     ) : !detail || detail.run.id !== decodeURIComponent(path.slice(5)) ? (
       <PageSkeleton />
     ) : (

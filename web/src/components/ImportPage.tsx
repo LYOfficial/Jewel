@@ -2,7 +2,7 @@
 import { asError, useFeedback, useLanguage } from "../i18n";
 import { type Origin, attribution } from "./attribution";
 import { useEffect, useState } from "react";
-import { subscribe } from "./replay";
+import { subscribe, type ReplayState } from "./replay";
 
 type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Note = Origin & { kind: string; body: string; created_at: string; detail: string };
@@ -153,6 +153,7 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
   const [collision, setCollision] = useState("skip");
   const [preview, setPreview] = useState<Preview>();
   const [report, setReport] = useState<Report>();
+  const [stream, setStream] = useState<ReplayState>();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
@@ -178,14 +179,20 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
           void refresh();
           return;
         }
-        stop = subscribe<Job & { sequence: number }>(path + "/events", -1, (rows) => {
-          const job = rows.at(-1)!;
-          setReport((old) => (old ? { ...old, job } : old));
-          if (!active(job)) {
-            stop?.();
-            void load();
-          }
-        });
+        // Import progress is a snapshot stream numbered from one.
+        stop = subscribe<Job & { sequence: number }>(
+          path + "/events",
+          0,
+          (rows) => {
+            const job = rows.at(-1)!;
+            setReport((old) => (old ? { ...old, job } : old));
+            if (!active(job)) {
+              stop?.();
+              void load();
+            }
+          },
+          setStream,
+        );
       } catch (e) {
         if (!ignore) setError(asError(e));
       }
@@ -252,6 +259,11 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
           ))}
         </ol>
         {step < 4 && <p className="hidden p-4 max-[700px]:block">{tr("continueSetupOnDesktopYouCanView")}</p>}
+        {stream && stream !== "live" && (
+          <p role="status" className="px-4 pt-3 text-[var(--warn)]">
+            {tr(stream === "retrying" ? "streamRetrying" : "streamStopped")}
+          </p>
+        )}
         {error && (
           <p role="alert" className="p-4 text-[var(--bad)]">
             {error}

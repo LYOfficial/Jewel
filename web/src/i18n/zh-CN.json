@@ -355,6 +355,8 @@
   "automaticMergingRequiresSeparateCodingAndReview": "自动合并需要不同的工作和审校模型。请修改仓库绑定后重新创建任务。",
   "retry": "重试",
   "pageLoadFailed": "页面加载失败，请检查网络后刷新页面。",
+  "streamRetrying": "实时更新中断，正在从上次进度重连…",
+  "streamStopped": "实时更新已停止，请刷新页面确认访问权限。",
   "automaticMergingConfirmed": "自动合并已确认 ·",
   "onHold": "先挂起",
   "queueAutomatically": "自动入队",

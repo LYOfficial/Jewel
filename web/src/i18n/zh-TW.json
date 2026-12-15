@@ -355,6 +355,8 @@
   "automaticMergingRequiresSeparateCodingAndReview": "自動合併需要不同的工作和審校模型。請修改倉庫綁定後重新建立任務。",
   "retry": "重試",
   "pageLoadFailed": "頁面載入失敗，請檢查網路後重新整理頁面。",
+  "streamRetrying": "即時更新中斷，正在從上次進度重新連線…",
+  "streamStopped": "即時更新已停止，請重新整理頁面確認存取權限。",
   "automaticMergingConfirmed": "自動合併已確認 ·",
   "onHold": "先掛起",
   "queueAutomatically": "自動入隊",

@@ -138,6 +138,87 @@ def check_legacy_job(page, directory, admin):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     assert api('jobs/legacy', token=admin)['state'] == 'failed'
     print('Scheduler retired legacy job; mobile recovery diagnostics in all three languages OK')
+    check_reconnect(page, directory, admin, run)
+
+
+def check_reconnect(page, directory, admin, run):
+    api = fixture['api']
+    base = api.__globals__['base'] + '/api/v1/'
+    path = f'runs/{run}/events'
+    events = base + path
+    logs = base + 'jobs/legacy/logs/stream'
+    m = messages['zh-CN']
+    page.route(events, lambda r: r.fulfill(status=503, json={'error': 'Failed to fetch'}), times=1)
+    page.reload()
+    expect(page.get_by_text(m['cannotLoadRun'], exact=True)).to_be_visible()
+    with page.expect_request(events + '/stream') as initial:
+        page.get_by_role('button', name=m['retry'], exact=True).click()
+    last = api(path, token=admin)['items'][-1]['sequence']
+    assert initial.value.headers['last-event-id'] == str(last)
+    button = page.get_by_role('button').filter(has_text='check')
+    run_log = page.locator('.j-run-panels [role=region]')
+    expect(run_log.locator(f'[data-sequence="{last}"]')).to_have_count(1)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        first, = db.execute("SELECT coalesce(max(sequence),-1)+1 FROM job_logs WHERE job_id='legacy'").fetchone()
+        for i in range(4):
+            db.execute("INSERT INTO job_logs(job_id,sequence,stream,content) VALUES('legacy',?,'stdout',?)",
+                       (first+i, f'fragment-{i}'))
+    rows = api('jobs/legacy/logs', token=admin)['items']
+
+    def frame(row):
+        return f"id: {row['sequence']}\r\ndata: {json.dumps(row)}\r\n\r\n"
+
+    cursors = []
+
+    def interrupt(route):
+        cursors.append(route.request.headers.get('last-event-id'))
+        if len(cursors) == 1:
+            # Duplicate the last complete row, then close the socket halfway through the next.
+            body = ''.join(map(frame, rows[:first+1])) + frame(rows[first]) + frame(rows[first+1])[:24]
+        elif len(cursors) == 2:
+            body = frame(rows[first+2])  # Do not let a missing frame advance the cursor.
+        else:
+            return route.continue_()
+        route.fulfill(content_type='text/event-stream', body=body)
+
+    page.route(logs, interrupt)
+    button.click()
+    notice = page.get_by_text(m['streamRetrying'], exact=True)
+    expect(notice).to_be_visible()
+    expect(page.get_by_text('fragment-3', exact=False)).to_be_visible(timeout=10000)
+    assert cursors == [None, str(first), str(first)], cursors
+    job_log = page.locator('[role=region]').filter(has_text='fragment-0')
+    for i in range(4):
+        expect(job_log.locator(f'[data-sequence="{first+i}"]')).to_have_count(1)
+    page.unroute(logs, interrupt)
+    try:
+        page.context.set_offline(True)
+        expect(notice).to_have_count(2)
+        for lang, labels in messages.items():
+            page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+            expect(page.get_by_text(labels['streamRetrying'], exact=True)).to_have_count(2)
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            for i in range(3):
+                db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Created',?)",
+                           (run, last+1+i, f'offline-event-{i}'))
+                db.execute("INSERT INTO job_logs(job_id,sequence,stream,content) VALUES('legacy',?,'stdout',?)",
+                           (first+4+i, f'offline-log-{i}'))
+        expect(job_log).not_to_contain_text('offline-log')
+    finally:
+        with page.expect_request(events + '/stream') as resumed, page.expect_request(logs) as resumed_job:
+            page.context.set_offline(False)
+    assert resumed.value.headers['last-event-id'] == str(last)
+    assert resumed_job.value.headers['last-event-id'] == str(first+3)
+    expect(notice).to_have_count(0)
+    for i in range(3):
+        expect(run_log.locator(f'[data-sequence="{last+i+1}"]')).to_have_count(1)
+        expect(job_log.locator(f'[data-sequence="{first+i+4}"]')).to_have_count(1)
+    button.click()
+    page.route(logs, lambda r: r.fulfill(status=403), times=1)
+    button.click()
+    expect(page.get_by_text(m['streamStopped'], exact=True)).to_be_visible()
+    expect(job_log).to_have_count(0)
+    print('Run initial retry, truncated and skipped frames, offline Run/Job resume, deduplication and 403 stop OK')
 
 
 def check_run_panels(page, directory, admin):

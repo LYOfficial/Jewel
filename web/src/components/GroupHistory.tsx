@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { useLanguage } from "../i18n";
+import { Icon } from "./Icon";
+import type { Tool } from "./toolHistory";
+
+type Role = "coder" | "tester";
+type Usage = { input_tokens: number; output_tokens: number };
+export type GroupEventData = {
+  coder?: { brief: string };
+  tester?: { brief: string };
+  role?: string;
+  base?: string;
+  harness?: string;
+  summary?: string;
+  tests?: string[];
+  risks?: string[];
+  changed_files?: string[];
+  patch_ref?: string;
+  paths?: string[];
+  usage?: Usage;
+};
+
+type Props = {
+  events: { sequence: number; info: { kind: string; data?: GroupEventData } }[];
+  tools: Tool[];
+  members?: { role: Role; state: string }[];
+  statusKind: (state: string) => string;
+  select: (sequence: number, role: string) => void;
+};
+
+function counts(usage?: Usage) {
+  if (usage && [usage.input_tokens, usage.output_tokens].every((n) => Number.isSafeInteger(n) && n >= 0)) return usage;
+}
+
+export function GroupHistory({ events, tools, members, statusKind, select }: Props) {
+  const { tr, term } = useLanguage();
+  const first = events[0]?.sequence;
+  const data = (kind: string, role?: string) =>
+    events.find((e) => e.info.kind === kind && (!role || e.info.data?.role === role))?.info.data;
+  const plan = data("group.plan");
+  const conflict = data("group.conflict")?.paths;
+  const total = counts(data("run.finished")?.usage);
+  const roles = ["planner", "coder", "tester"] as const;
+  return (
+    <div className="j-group-history p-2.5 text-[13px] [overflow-wrap:anywhere]">
+      {roles.map((role) => {
+        const planner = role === "planner";
+        const state = members?.find((m) => m.role === role)?.state;
+        const start = data("child.started", role);
+        const report = data("child.finished", role);
+        const brief = planner ? undefined : plan?.[role]?.brief;
+        const calls = tools.filter(
+          (t) => t.sequence >= first && typeof t.call_id === "string" && t.call_id.startsWith(`${role}:`),
+        );
+        const usage = counts(report?.usage);
+        return (
+          <details key={role} data-role={role}>
+            <summary>
+              <span className={`j-chip j-chip-${state ? statusKind(state) : "run"}`}>
+                <Icon name={planner ? "sparkle" : "bot"} size={16} />
+              </span>
+              <span className="min-w-0 flex-1">
+                <strong>{term(role)}</strong>
+                {state && <span className="j-muted ml-2 text-xs">{term(state)}</span>}
+                <span className="j-muted block truncate text-xs" data-brief={!!brief}>
+                  {planner ? tr("planAndCombine") : (brief ?? tr("waitingForSubtasks"))}
+                </span>
+              </span>
+              <Icon name="chevron" size={14} />
+            </summary>
+            <div className="space-y-2 px-2 pb-3">
+              {brief && <p className="whitespace-pre-wrap">{brief}</p>}
+              {start?.harness && <p className="j-muted text-xs">Harness · {start.harness}</p>}
+              {report?.summary && report.summary !== brief && <p className="whitespace-pre-wrap">{report.summary}</p>}
+              {usage && (
+                <p className="text-xs font-semibold text-[var(--brand)]">
+                  {tr("roleUsage", usage.input_tokens, usage.output_tokens)}
+                </p>
+              )}
+              {start?.base && report?.patch_ref && (
+                <p className="j-muted text-xs">
+                  {tr("worktreePatch")}
+                  <code className="mt-0.5 block" title={`${start.base} → ${report.patch_ref}`}>
+                    {start.base.slice(0, 8)} → {report.patch_ref.slice(0, 8)}
+                  </code>
+                </p>
+              )}
+              {!!report?.changed_files?.length && (
+                <div>
+                  <b>{tr("changedFiles")}</b>
+                  {report.changed_files.map((path) => (
+                    <code key={path} className="block text-xs">
+                      {path}
+                    </code>
+                  ))}
+                </div>
+              )}
+              {!!report?.tests?.length && (
+                <div>
+                  <b>{tr("reportedTests")}</b>
+                  {report.tests.map((item, i) => (
+                    <p key={i}>{item}</p>
+                  ))}
+                </div>
+              )}
+              {!!report?.risks?.length && (
+                <div className="text-[var(--warn)]">
+                  <b>{tr("reportedRisks")}</b>
+                  {report.risks.map((item, i) => (
+                    <p key={i}>{item}</p>
+                  ))}
+                </div>
+              )}
+              <div className="grid gap-0.5">
+                <b>
+                  {tr("toolHistory")} · {calls.length}
+                </b>
+                {calls.map((t) => (
+                  <button key={t.sequence} onClick={() => select(t.sequence, role)}>
+                    <span>
+                      #{t.sequence} · {term(t.name)}
+                    </span>
+                    {typeof t.args?.path === "string" && <code className="block">{t.args.path}</code>}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </details>
+        );
+      })}
+      {total && (
+        <p className="j-muted border-t border-[var(--line2)] px-2 pt-2 text-xs">
+          {tr("groupUsage", total.input_tokens, total.output_tokens)}
+        </p>
+      )}
+      {!!conflict?.length && (
+        <p className="p-2 text-[var(--bad)]">
+          {tr("patchConflictsNeedAttention")}
+          {conflict.join(tr("listSeparator"))}
+        </p>
+      )}
+    </div>
+  );
+}

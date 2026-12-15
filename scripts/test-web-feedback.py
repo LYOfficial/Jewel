@@ -5,8 +5,10 @@ import os
 import runpy
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -361,6 +363,101 @@ def check_run_panels(page, directory, admin):
     print('Run panels: pointer, keyboard, preferences, drawer, trilingual phone, 5000 events/lines, seek and SSE follow OK')
 
 
+def check_group_history(page, directory, admin):
+    sys.path.insert(0, str(ROOT / 'agent'))
+    from jewel_agent.cli import _schemas
+    from jewel_agent.group import git, run_group
+    from jewel_agent.loop import MockModel
+
+    api = fixture['api']
+    task = api('tasks', dict(owner='admin', repository='jobs', title='并行完善服务状态检查', mode='group'), admin, 201)
+    run = api(f"tasks/{task['id']}/runs", {}, admin, 201)['id']
+    root = directory / 'group'
+    root.mkdir()
+    git(root, 'init', '-b', 'main')
+    git(root, 'commit', '--allow-empty', '-m', 'base')
+    base = git(root, 'rev-parse', 'HEAD')
+    paths = {'coder': 'health.py', 'tester': 'test_health.py'}
+    briefs = {'coder': '实现服务健康检查', 'tester': '补充服务健康检查的单元测试'}
+    code = {'coder': 'def ready(): return True\n', 'tester': 'from health import ready\ndef test_ready(): assert ready()\n'}
+
+    def call(name, tokens=1, **args):
+        return dict(tool=name, args=args, usage=dict(input_tokens=tokens, output_tokens=2))
+
+    def model(*args, gateway_token, **kwargs):
+        role = gateway_token
+        return MockModel([call('write', 10 if role == 'coder' else 20, path=paths[role], content=code[role]),
+                          call('report', summary=briefs[role], risks=['check dependencies'] if role == 'coder' else [],
+                               tests=['test_ready'] if role == 'tester' else [])])
+
+    planner = MockModel([call('delegate', role=r, brief=briefs[r], files_hint=[p]) for r, p in paths.items()])
+    events = []
+    with patch('jewel_agent.group.HttpModel', model):
+        run_group(dict(run_id=run, prompt=task['title'], harness='jewel-native@1', tester_harness='jewel-native@1',
+                       model_url='local', model='fixture', gateway_token='planner', child_tokens={r: r for r in paths}),
+                  root, planner, _schemas, events.append)
+    reports = {e.data['role']: e.data for e in events if e.kind.value == 'child.finished'}
+    assert all(git(root, 'show', reports[r]['patch_ref'] + ':' + p) == code[r].strip() for r, p in paths.items())
+    # Replay the real parallel transcript and two Git worktrees in the disposable UI fixture.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE runs SET state='Working' WHERE id=?", (run,))
+        db.execute("UPDATE run_children SET state='Succeeded' WHERE run_id=?", (run,))
+        db.executemany("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Working',?)",
+                       [(run, i, e.to_json()) for i, e in enumerate(events, 1)])
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.goto(api.__globals__['base'] + '/#/run/' + run)
+    page.reload()
+    tree = page.locator('.j-group-history')
+    expect(tree.locator('details')).to_have_count(3)
+    expect(tree).to_contain_text(messages['zh-CN']['groupUsage'].format(34, 12))
+    expect(tree.locator('[data-role=planner] button')).to_have_count(2)
+    for role, width, tokens in [('coder', 1440, 11), ('tester', 390, 21)]:
+        if width == 390:
+            page.set_viewport_size(dict(width=390, height=844))
+            page.locator('.j-run-toggle').first.click()
+        child = tree.locator(f'details[data-role={role}]')
+        child.locator('summary').click()
+        expect(child.locator('button')).to_have_count(2)
+        expect(child).to_contain_text(f"{base[:8]} → {reports[role]['patch_ref'][:8]}")
+        expect(child).to_contain_text('check dependencies' if role == 'coder' else 'test_ready')
+        for lang, m in messages.items():
+            page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+            expect(child.get_by_text(m['roleUsage'].format(tokens, 4))).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        child.evaluate('e => e.scrollIntoView({block:"center"})')
+        if os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'group-{width}.png')
+        child.get_by_role('button').filter(has_text=paths[role]).click()
+        expect(page.locator('.j-run-code')).to_contain_text(code[role].splitlines()[0])
+        expect(page.get_by_role('switch')).not_to_be_checked()
+        seq = next(i for i, e in enumerate(events, 1) if e.kind.value == 'tool.requested'
+                   and e.data['name'] == 'write' and e.data['call_id'].startswith(role + ':'))
+        expect(page.locator(f'.j-run-body [data-sequence="{seq}"]')).to_be_in_viewport()
+        filters = page.locator('.j-group-filter')
+        expect(filters.locator('[aria-pressed=true]')).to_have_text(messages['zh-CN']['terms'][role])
+        expect(page.locator('.j-run-tools option')).to_have_count(2)
+        page.locator('.j-run-tabs').get_by_role('button', name=messages['zh-CN']['logs'], exact=True).click()
+        log = page.locator('.j-run-panels [role=region]')
+        expect(log).to_contain_text(role + ':')
+        expect(log).not_to_contain_text(('tester' if role == 'coder' else 'coder') + ':')
+        filters.locator('button').nth(1).click()
+        expect(log).to_contain_text('planner:')
+        expect(log).not_to_contain_text(role + ':')
+        expect(page.get_by_role('switch')).to_be_checked()
+        filters.locator('button').first.click()
+        page.locator('.j-run-tabs').get_by_role('button', name=messages['zh-CN']['live'], exact=True).click()
+        expect(page.locator('.j-run-tools option')).to_have_count(6)
+        if width == 1440:
+            child.locator('summary').click()
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE run_children SET state='Rework' WHERE run_id=?", (run,))
+        db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Rework','rework')",
+                   (run, len(events)+1))
+    expect(tree.locator('button')).to_have_count(0)
+    expect(tree).not_to_contain_text('check dependencies')
+    print('Parallel group: real worktree patches, isolated tools, usage, trilingual phone and rework reset OK')
+
+
 def check_review(page, directory, admin):
     api = fixture['api']
     base = api.__globals__['base']
@@ -568,6 +665,7 @@ if __name__ == '__main__':
             exercise(page, fixture['api'].__globals__['base'], password)
             check_legacy_job(page, directory, admin)
             check_run_panels(page, directory, admin)
+            check_group_history(page, directory, admin)
             check_review(page, directory, admin)
             check_lazy_routes(page)
             check_logout(page, admin)

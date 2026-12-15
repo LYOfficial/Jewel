@@ -29,6 +29,7 @@ import { Icon, type IconName } from "./Icon";
 import { subscribe, type ReplayState } from "./replay";
 import { RunPanels, type RunTab } from "./RunPanels";
 import { collectTools } from "./toolHistory";
+import type { GroupEventData } from "./GroupHistory";
 import type { Anchor, DiffFile, Review } from "./ReviewDiff";
 import { PersonalKeys } from "./PersonalKeys";
 import { ProbeHistory } from "./ProbeHistory";
@@ -41,6 +42,7 @@ const VirtualLog = lazy(() =>
   import("./VirtualLog").then((m) => ({ default: m.VirtualLog })),
 ) as typeof import("./VirtualLog").VirtualLog;
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
+const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
 const ReviewBody = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewBody })));
 const HarnessPanel = lazy(() => import("./HarnessPanel").then((m) => ({ default: m.HarnessPanel })));
@@ -1164,13 +1166,7 @@ type Activity = {
   pull_request_id?: string;
   source_oid?: string;
   checkpoint?: string;
-  data?: {
-    coder?: { brief: string };
-    tester?: { brief: string };
-    role?: string;
-    summary?: string;
-    changed_files?: string[];
-    paths?: string[];
+  data?: GroupEventData & {
     name?: string;
     call_id?: string;
     args?: { path?: string; content?: string };
@@ -1215,15 +1211,17 @@ function RunActivity({
   const [tab, setTab] = useState<RunTab>(initialCheckpoint ? "checkpointsTab" : "live");
   const [follow, setFollow] = useState(true);
   const [selected, setSelected] = useState<number>();
+  const [roleFilter, setRoleFilter] = useState("");
   const [checkpoint, setCheckpoint] = useState(initialCheckpoint);
   const [filename, setFilename] = useState("plan.md");
   const [jump, setJump] = useState<{ index: number }>();
   const [side, setSide] = useState<"timeline" | "info">();
   const panel = useRef<HTMLDivElement>(null);
   function replayFrom(position: { index: number }) {
+    setRoleFilter("");
     setSelected(
       activity.slice(0, position.index + 1).findLast((e) => e.info.kind === "tool.requested")?.sequence ??
-        tools[0]?.sequence,
+        allTools[0]?.sequence,
     );
     setFollow(false);
     setSide(undefined);
@@ -1239,10 +1237,18 @@ function RunActivity({
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
   const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
   const group = task?.mode === "group";
+  // Tool calls do not change child states. Avoid unmounting open reports on each log append.
+  const groupRevision = group
+    ? activity.findLast(
+        (e, i) =>
+          e.state !== activity[i - 1]?.state ||
+          ["child.started", "child.finished", "agent.published"].includes(e.info.kind),
+      )?.sequence
+    : undefined;
   const children = useResource<{ items: { role: "coder" | "tester"; state: string }[] }>(
     api,
     group ? `${base}/children` : undefined,
-    events.at(-1)?.sequence,
+    groupRevision,
   );
   const attempt = group
     ? activity.slice(
@@ -1254,8 +1260,6 @@ function RunActivity({
         ),
       )
     : [];
-  const plan = attempt.find((e) => e.info.kind === "group.plan")?.info.data;
-  const conflict = attempt.find((e) => e.info.kind === "group.conflict")?.info.data?.paths;
   const published = activity.findLast((e) => e.info.kind === "agent.published")?.info;
   const pr =
     published?.pull_request_id ??
@@ -1276,7 +1280,31 @@ function RunActivity({
     pr && tab === "changes" ? `/api/v1/pull-requests/${encodeURIComponent(pr)}/diff` : undefined,
     `${published?.source_oid}:${run.state}`,
   );
-  const tools = useMemo(() => collectTools(activity), [activity]);
+  const allTools = useMemo(() => collectTools(activity), [activity]);
+  const first = attempt[0]?.sequence ?? 0;
+  const tools = roleFilter
+    ? allTools.filter(
+        (t) => t.sequence >= first && typeof t.call_id === "string" && t.call_id.startsWith(`${roleFilter}:`),
+      )
+    : allTools;
+  // Keep persisted sequence numbers for links. The virtual list uses indices local to the role.
+  const logRows = useMemo(
+    () =>
+      roleFilter
+        ? activity.filter(({ sequence, info: { kind, data } }) => {
+            if (sequence < first) return false;
+            if (kind === "tool.requested" || kind === "tool.result")
+              return typeof data?.call_id === "string" && data.call_id.startsWith(`${roleFilter}:`);
+            return data?.role === roleFilter || (roleFilter === "planner" && kind === "group.plan");
+          })
+        : activity,
+    [activity, first, roleFilter],
+  );
+  const logJump = useMemo(() => {
+    if (!jump || !roleFilter) return jump;
+    const index = logRows.findIndex((row) => row.sequence === jump.index);
+    return index < 0 ? undefined : { index };
+  }, [jump, roleFilter, logRows]);
   const tool = follow ? tools.at(-1) : tools.find((e) => e.sequence === selected);
   const args = tool?.args;
   function changeFollow(enabled: boolean) {
@@ -1289,58 +1317,72 @@ function RunActivity({
   const failure =
     tab === "changes" ? diff.error : tab === "checkpointsTab" ? (history.error ?? replay.error) : undefined;
   const timelinePanel = (
-    <section className="j-card">
-      <CardHead title={tr("taskTimeline")} icon="clock" />
-      <div className="max-h-[520px] space-y-3 overflow-auto p-4 text-[13px]">
-        {task?.description && <p className="whitespace-pre-wrap">{task.description}</p>}
-        {group && (
-          <div className="space-y-3 border-b border-[var(--line)] pb-3 [overflow-wrap:anywhere]">
-            <b>{tr("groupPlan")}</b>
-            {children.error && <p role="alert">{children.error}</p>}
-            {children.value?.items.map((child) => {
-              const report = attempt.find((e) => e.info.kind === "child.finished" && e.info.data?.role === child.role)
-                ?.info.data;
-              return (
-                <div key={child.role} className="space-y-1">
-                  <div className="flex flex-wrap items-center justify-between gap-1">
-                    <strong>{term(child.role)}</strong>
-                    <Chip value={child.state} />
-                  </div>
-                  <p>{plan?.[child.role]?.brief ?? tr("waitingForSubtasks")}</p>
-                  {report && (
-                    <p className="j-muted">
-                      {report.summary}
-                      <br />
-                      {report.changed_files?.join(" · ")}
-                    </p>
-                  )}
-                </div>
-              );
-            })}
-            {conflict?.length && (
-              <p className="text-[var(--bad)]">
-                {tr("patchConflictsNeedAttention")}
-                {conflict.join(tr("listSeparator"))}
-              </p>
-            )}
-          </div>
-        )}
-        {timeline.map((e) => (
-          <button
-            key={e.sequence}
-            className="j-run-event"
-            title={tr("replayStage", term(e.state))}
-            onClick={() => replayFrom({ index: activity.indexOf(e) })}
-          >
-            <Chip value={e.state} />
-            <small className="text-[var(--muted)]">{time(e.created_at)}</small>
-          </button>
-        ))}
-      </div>
-    </section>
+    <>
+      <section className="j-card">
+        <CardHead title={tr("taskTimeline")} icon="clock" />
+        <div className={`${group ? "max-h-60" : "max-h-[520px]"} space-y-3 overflow-auto p-4 text-[13px]`}>
+          {task?.description && <p className="whitespace-pre-wrap">{task.description}</p>}
+          {timeline.map((e) => (
+            <button
+              key={e.sequence}
+              className="j-run-event"
+              title={tr("replayStage", term(e.state))}
+              onClick={() => replayFrom({ index: activity.indexOf(e) })}
+            >
+              <Chip value={e.state} />
+              <small className="text-[var(--muted)]">{time(e.created_at)}</small>
+            </button>
+          ))}
+        </div>
+      </section>
+      {group && (
+        <section className="j-card mt-4">
+          <CardHead title={tr("groupPlan")} icon="users" />
+          {children.error && (
+            <p role="alert" className="p-3 text-sm text-[var(--bad)]">
+              {children.error}
+            </p>
+          )}
+          <Suspense fallback={<div aria-busy="true" className="h-40 bg-[var(--bg2)] motion-safe:animate-pulse" />}>
+            <GroupHistory
+              key={attempt[0]?.sequence}
+              events={attempt}
+              tools={allTools}
+              members={children.value?.items}
+              statusKind={statusKind}
+              select={(sequence, role) => {
+                setRoleFilter(role);
+                setSide(undefined);
+                setTab("live");
+                setSelected(sequence);
+                setFollow(false);
+                setJump({ index: sequence });
+              }}
+            />
+          </Suspense>
+        </section>
+      )}
+    </>
   );
   const activityPanel = (
     <>
+      {group && ["live", "logs"].includes(tab) && (
+        <div className="j-group-filter" role="group" aria-label={tr("role")}>
+          {["", "planner", "coder", "tester"].map((role) => (
+            <button
+              key={role}
+              aria-pressed={roleFilter === role}
+              onClick={() => {
+                if (role === roleFilter) return;
+                setRoleFilter(role);
+                changeFollow(true);
+              }}
+            >
+              {role ? term(role) : tr("all")}
+            </button>
+          ))}
+        </div>
+      )}
       {["live", "logs"].includes(tab) && (
         <div className="flex items-center justify-between gap-2 border-b border-[var(--line2)] px-4">
           <span className="flex min-w-0 items-center gap-2 text-xs font-semibold">
@@ -1369,6 +1411,7 @@ function RunActivity({
             select={(seq) => {
               setSelected(seq);
               setFollow(false);
+              setJump({ index: seq });
             }}
           />
         ) : tools.length ? (
@@ -1383,11 +1426,11 @@ function RunActivity({
         ))}
       {["live", "logs"].includes(tab) && (
         <VirtualLog
-          key={tab}
-          rows={activity}
+          key={`${tab}:${roleFilter}`}
+          rows={logRows}
           follow={follow}
           onBrowse={() => changeFollow(false)}
-          jump={tab === "logs" ? jump : undefined}
+          jump={logJump}
           height={tab === "live" ? "h-44" : "h-[420px]"}
           render={(e) => (
             <>

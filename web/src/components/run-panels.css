@@ -89,6 +89,81 @@
 .j-run-event small {
   font-variant-numeric: tabular-nums;
 }
+.j-group-history summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 6px;
+  min-height: 48px;
+  cursor: pointer;
+  list-style: none;
+  border-radius: 9px;
+}
+.j-group-history summary::-webkit-details-marker {
+  display: none;
+}
+.j-group-history details + details {
+  margin-left: 14px;
+  padding-left: 5px;
+  border-left: 1px solid var(--line);
+}
+.j-group-history summary > svg {
+  color: var(--muted);
+}
+.j-group-history [open] summary > svg {
+  transform: rotate(90deg);
+}
+.j-group-history [open] [data-brief="true"] {
+  display: none;
+}
+.j-group-history .j-chip {
+  padding: 7px;
+  border-radius: 9px;
+  height: 30px;
+}
+.j-group-history :is(summary, button) {
+  scroll-margin-block: 76px 132px;
+}
+.j-group-filter {
+  display: flex;
+  gap: 3px;
+  margin: 10px 12px 0;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg2);
+}
+.j-group-filter button {
+  flex: 1 1 0;
+  min-height: 32px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 8px;
+  color: var(--muted);
+}
+.j-group-filter button[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--brand);
+}
+@media (width < 820px), (pointer: coarse) {
+  .j-group-filter button {
+    min-height: 44px;
+  }
+}
+.j-group-history summary:hover,
+.j-group-history button:hover {
+  background: var(--bg2);
+}
+.j-group-history button {
+  text-align: left;
+  padding: 5px;
+  border-radius: 8px;
+  min-height: 44px;
+  color: var(--brand);
+  font-size: 12px;
+}
+.j-group-history button code {
+  color: var(--muted);
+}
 .j-run-body [role="region"]:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: -2px;

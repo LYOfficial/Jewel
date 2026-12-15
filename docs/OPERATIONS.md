@@ -474,6 +474,28 @@ before increasing it (maximum 63,072,000 seconds). Before retiring HTTPS,
 set it to 0 and continue serving valid TLS so returning clients can clear
 their cached policy. Jewel never adds `includeSubDomains` or `preload`.
 
+## Interrupted Agent publications
+
+Before publishing a native Agent attempt, Jewel reserves its PR ID, base,
+previous checkpoint and prepared commit pair in `publication_intents`.
+The Git transaction updates `agent/<run>`, `refs/jewel/runs/<run>` and a
+private `refs/jewel/publications/<attempt>` receipt together. Successful
+receipts stay in the bare repository. Include all private refs in backups.
+
+`serve` checks pending attempts before listening. The scheduler checks them
+after 30 seconds, or on revocation. Recovery never reruns the Agent or
+publishes the patch again. It verifies the receipt, both parents and both
+histories, then records the original publication and queues any configured
+reviewer in one SQLite transaction. A rework keeps the same PR. An unpublished
+attempt goes to `NeedsHuman`. Check `agent.publication_resolved` in the audit
+log for the attempt, commit IDs, `published` and `recovered` flags.
+
+If startup reports `reconcile interrupted agent publications`, preserve
+the data directory and keep the service stopped. Compare the named attempt
+with its intent, receipt and both Git histories. Restore a consistent backup
+if necessary. Never delete intents, move refs or fabricate receipts to bypass
+reconciliation. This protocol cannot reconstruct pre-upgrade interruptions.
+
 ## Interrupted PR merges
 
 Before publication, Jewel saves a `merge_intents` row in SQLite. Each attempt

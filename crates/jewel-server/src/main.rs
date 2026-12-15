@@ -147,6 +147,9 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    agents::reconcile(&store, true)
+        .await
+        .context("reconcile interrupted agent publications")?;
     merge_pool::reconcile(&store, true)
         .await
         .context("reconcile interrupted PR merges")?;

@@ -197,6 +197,8 @@ Use the enclosing Run event's `sequence` (not its position in the checkpoint tra
 
 `agent.assigned` identifies the attempt. Native events include tool calls and results. The server verifies the live transcript against the checkpoint, updates `agent/<run_id>` and `refs/jewel/runs/<run_id>` in one Git transaction and emits `checkpoint.appended` and `agent.published` (PR ID and source SHA). A human `request_changes` automatically schedules another attempt on the same branch and PR, subject to the Task budget. A merge conflict on a dispatched Run goes to `NeedsHuman`.
 
+Run controls, takeover and new release bindings are unavailable while a native publication is pending. If publication is interrupted, wait for [reconciliation](OPERATIONS.md#interrupted-agent-publications) and read the Run and PR again. The recorded source and checkpoint identify the published pair even if a branch later advances. A recovered attempt does not create a second PR or a duplicate reviewer request.
+
 Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
 Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. A direct `Queued` request cannot restart a stopped dispatch. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. After `Merged` only deployment may advance the Run; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.

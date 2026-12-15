@@ -218,9 +218,11 @@ confirm_pool() {
 test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"confirm":true,"command":["true"]}' "$BASE_URL/api/v1/runs/$run_id/auto-merge")" = 403
 confirm_pool "$run_id"
 echo "[6/16] dispatch the Agent on the worker and verify branch and PR publication"
+python3 scripts/test-publication.py arm "$run_id"
 dispatch "$run_id"
 guide coder
 echo "[7/16] wait for independent reviewer rejection, rework and approval"
+python3 scripts/test-publication.py recover "$run_id"
 published=$(wait_review 2)
 check_guidance coder
 python3 - "$run_api" "$base" <<'PY'

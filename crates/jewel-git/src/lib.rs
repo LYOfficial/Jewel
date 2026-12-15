@@ -435,16 +435,106 @@ pub fn commit_edit_cas(
 pub struct AgentPublication {
     repo: PathBuf,
     business_command: String,
+    base: String,
     revision: String,
     checkpoint: CheckpointResult,
 }
 
 impl AgentPublication {
-    pub fn publish(self) -> Result<(String, String), GitError> {
-        self.checkpoint
-            .publish(&self.repo, &self.business_command)?;
-        Ok((self.revision, self.checkpoint.commit_id))
+    pub fn revision(&self) -> &str {
+        &self.revision
     }
+
+    pub fn checkpoint(&self) -> &CheckpointResult {
+        &self.checkpoint
+    }
+
+    /// The receipt is armed only by the live publisher under the SQLite writer
+    /// lock. A surviving update-ref cannot commit after recovery removes it.
+    pub fn publish(&self, attempt: &str) -> Result<(), GitError> {
+        let receipt = publication_ref(attempt)?;
+        run_git(&self.repo, &["update-ref", &receipt, &self.base, ""], None)?;
+        let command = format!(
+            "{}\nupdate {receipt} {} {}",
+            self.business_command, self.revision, self.base
+        );
+        self.checkpoint.publish(&self.repo, &command)
+    }
+}
+
+fn publication_ref(attempt: &str) -> Result<String, GitError> {
+    validate_checkpoint_run_id(attempt)?;
+    Ok(format!("refs/jewel/publications/{attempt}"))
+}
+
+fn optional_ref(repo: &Path, name: &str) -> Result<Option<String>, GitError> {
+    let out = git_output(repo, "show-ref", &["--verify", "--hash", "--quiet", name])?;
+    match out.status.code() {
+        Some(1) => Ok(None),
+        Some(0) => rev_parse(repo, name).map(Some),
+        _ => Err(GitError::InvalidRef),
+    }
+}
+
+/// Never publish from recovery. Both linear histories must agree with the
+/// attempt receipt, including when either ref has since advanced.
+pub fn reconcile_publication(
+    repo: &Path,
+    attempt: &str,
+    run: &str,
+    base: &str,
+    revision: &str,
+    previous: Option<&str>,
+    checkpoint: &str,
+) -> Result<bool, GitError> {
+    validate_checkpoint_run_id(run)?;
+    for oid in [base, revision, checkpoint].into_iter().chain(previous) {
+        check_oid(oid)?;
+    }
+    let receipt = publication_ref(attempt)?;
+    let published = match optional_ref(repo, &receipt)?.as_deref() {
+        Some(oid) if oid == revision => true,
+        Some(oid) if oid == base => {
+            run_git(repo, &["update-ref", "-d", &receipt, base], None)?;
+            false
+        }
+        None => false,
+        _ => return Err(GitError::CasRejected),
+    };
+    for (name, expected, parent) in [
+        (format!("refs/heads/agent/{run}"), revision, Some(base)),
+        (format!("refs/jewel/runs/{run}"), checkpoint, previous),
+    ] {
+        let head = optional_ref(repo, &name)?;
+        if !published && (head.is_none() || head.as_deref() == parent) {
+            continue;
+        }
+        let head = head.ok_or(GitError::CasRejected)?;
+        let actual = run_git(
+            repo,
+            &[
+                "--no-replace-objects",
+                "show",
+                "-s",
+                "--format=%P",
+                expected,
+                "--",
+            ],
+            None,
+        )?;
+        if actual.trim() != parent.unwrap_or_default() {
+            return Err(GitError::CasRejected);
+        }
+        let contains = git_output(
+            repo,
+            "--no-replace-objects",
+            &["merge-base", "--is-ancestor", expected, &head],
+        )?;
+        if contains.status.code() != Some(if published { 0 } else { 1 }) {
+            return Err(GitError::CasRejected);
+        }
+    }
+    Ok(published)
 }
 
 pub fn prepare_agent_publication(
@@ -498,6 +588,7 @@ pub fn prepare_agent_publication(
     Ok(AgentPublication {
         repo: repo.into(),
         business_command,
+        base: base.into(),
         revision,
         checkpoint,
     })
@@ -754,13 +845,7 @@ fn disarm_merge(repo: &Path, attempt: &str, target: &str) -> Result<(), GitError
 }
 
 fn merge_receipt(repo: &Path, attempt: &str) -> Result<Option<String>, GitError> {
-    let name = receipt_ref(attempt)?;
-    let out = git_output(repo, "show-ref", &["--verify", "--hash", "--quiet", &name])?;
-    match out.status.code() {
-        Some(1) => Ok(None),
-        Some(0) => rev_parse(repo, &name).map(Some),
-        _ => Err(GitError::InvalidRef),
-    }
+    optional_ref(repo, &receipt_ref(attempt)?)
 }
 
 /// Resolve only an exact publication. A partial ref transaction or a rewritten
@@ -1513,26 +1598,93 @@ mod tests {
             .unwrap()
         };
         let late = prepare(business, None, "late");
-        let (source, snapshot) = prepare(business, None, "v1").publish().unwrap();
-        assert!(matches!(late.publish(), Err(GitError::CasRejected)));
+        let inspect = |p: &AgentPublication, id: &str| {
+            reconcile_publication(
+                &repo,
+                id,
+                "run-2",
+                &p.base,
+                p.revision(),
+                p.checkpoint().previous_commit.as_deref(),
+                &p.checkpoint().commit_id,
+            )
+        };
+        let receipt = publication_ref("interrupted").unwrap();
+        run_git(&repo, &["update-ref", &receipt, business, ""], None).unwrap();
+        assert!(!inspect(&late, "interrupted").unwrap());
+        let command = format!(
+            "{}\nupdate {receipt} {} {business}",
+            late.business_command, late.revision
+        );
+        assert!(late.checkpoint.publish(&repo, &command).is_err());
+        let initial = prepare(business, None, "v1");
+        initial.publish("initial").unwrap();
+        let (source, snapshot) = (
+            initial.revision.clone(),
+            initial.checkpoint.commit_id.clone(),
+        );
+        assert!(inspect(&initial, "initial").unwrap());
+        assert!(inspect(&initial, "missing").is_err());
+        assert!(matches!(late.publish("late"), Err(GitError::CasRejected)));
+        assert!(!inspect(&late, "late").unwrap());
         assert_eq!(
             read_blob(&repo, &snapshot, "plan.md", 1024).unwrap(),
             source
         );
         let stale = prepare(&source, Some(first.commit_id), "stale");
-        assert!(matches!(stale.publish(), Err(GitError::CasRejected)));
+        assert!(matches!(
+            stale.publish("old-snapshot"),
+            Err(GitError::CasRejected)
+        ));
+        assert!(!inspect(&stale, "old-snapshot").unwrap());
         assert_eq!(branch_head(&repo, "agent/run-2").unwrap(), source);
         let stale = prepare(business, Some(snapshot.clone()), "stale");
-        assert!(matches!(stale.publish(), Err(GitError::CasRejected)));
+        assert!(matches!(
+            stale.publish("old-base"),
+            Err(GitError::CasRejected)
+        ));
+        assert!(!inspect(&stale, "old-base").unwrap());
         assert_eq!(checkpoint_head(&repo, "run-2").unwrap(), snapshot);
-        let (revision, new_snapshot) = prepare(&source, Some(snapshot.clone()), "v2")
-            .publish()
-            .unwrap();
+        let retry = prepare(&source, Some(snapshot.clone()), "v2");
+        retry.publish("retry").unwrap();
+        assert!(inspect(&retry, "retry").unwrap());
+        assert!(inspect(&initial, "initial").unwrap());
+        let (revision, new_snapshot) = (&retry.revision, &retry.checkpoint.commit_id);
         assert_eq!(rev_parse(&repo, &format!("{revision}^1")).unwrap(), source);
         assert_eq!(
             rev_parse(&repo, &format!("{new_snapshot}^1")).unwrap(),
             snapshot
         );
+        run_git(
+            &repo,
+            &[
+                "update-ref",
+                "refs/jewel/runs/run-2",
+                &snapshot,
+                new_snapshot,
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(inspect(&retry, "retry").is_err());
+        run_git(
+            &repo,
+            &[
+                "update-ref",
+                "refs/jewel/runs/run-2",
+                new_snapshot,
+                &snapshot,
+            ],
+            None,
+        )
+        .unwrap();
+        run_git(
+            &repo,
+            &["update-ref", "refs/heads/agent/run-2", &source, revision],
+            None,
+        )
+        .unwrap();
+        assert!(inspect(&retry, "retry").is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

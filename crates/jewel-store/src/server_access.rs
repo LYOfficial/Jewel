@@ -293,6 +293,11 @@ impl Store {
             .bind(user)
             .execute(&mut *tx)
             .await?;
+            // A completed Git transaction still needs its PR. A pending one
+            // must never be allowed to start, even after an immediate re-grant.
+            sqlx::query("UPDATE publication_intents SET revoked=1 WHERE run_id IN (
+                SELECT run_id FROM agent_dispatch WHERE worker=? AND delegated_by=? AND phase='publishing')")
+                .bind(server).bind(user).execute(&mut *tx).await?;
             let active: Vec<String> = sqlx::query_scalar(
                 "SELECT run_id FROM agent_dispatch WHERE worker=? AND delegated_by=? AND phase='running'",
             ).bind(server).bind(user).fetch_all(&mut *tx).await?;

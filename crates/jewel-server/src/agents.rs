@@ -80,6 +80,41 @@ pub(super) async fn guide(
     }
 }
 
+fn inspect_publication(
+    attempt: &str,
+    intent: &jewel_store::PublicationIntent,
+) -> Result<bool, StoreError> {
+    let repo = browse_repository_path(&intent.owner, &intent.repository)
+        .map_err(|_| StoreError::NotFound)?;
+    jewel_git::reconcile_publication(
+        &repo,
+        attempt,
+        &intent.run_id,
+        &intent.base,
+        &intent.revision,
+        intent.previous.as_deref(),
+        &intent.checkpoint,
+    )
+    .map_err(|e| StoreError::InvalidTransition(e.to_string()))
+}
+
+pub(super) async fn reconcile(store: &Store, startup: bool) -> Result<()> {
+    for attempt in store.pending_publications(startup).await? {
+        let result = store
+            .resolve_publication(&attempt, true, |intent| {
+                inspect_publication(&attempt, intent)
+            })
+            .await
+            .with_context(|| format!("agent publication {attempt}"));
+        if startup {
+            result?;
+        } else if let Err(error) = result {
+            tracing::warn!(publication_attempt=%attempt,%error,"cannot reconcile agent publication");
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn scheduler(store: Store) {
     let holder = uuid::Uuid::now_v7().to_string();
     loop {
@@ -89,6 +124,10 @@ pub(super) async fn scheduler(store: Store) {
             .await
             .unwrap_or(false)
         {
+            continue;
+        }
+        if let Err(error) = reconcile(&store, false).await {
+            tracing::warn!(%error,"agent publication recovery failed");
             continue;
         }
         if let Err(error) = store.recover_agents().await {
@@ -751,6 +790,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     } = output?;
     let harness = model.harness.clone();
     let run_id = run.clone();
+    let checkout = base.clone();
     let (publication, redactions) = tokio::task::spawn_blocking(move || {
         let mut redactions = 0;
         let publication = jewel_git::prepare_agent_publication(
@@ -788,11 +828,34 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
         Ok::<_, GitError>((publication, redactions))
     })
     .await??;
+    let snapshot = publication.checkpoint();
     store
-        .publish_agent(claim, move || {
-            let (revision, checkpoint) = publication.publish().map_err(|_| StoreError::Conflict)?;
-            Ok((revision, checkpoint, redactions))
+        .prepare_publication(
+            claim,
+            &checkout,
+            snapshot.previous_commit.as_deref(),
+            publication.revision(),
+            &snapshot.commit_id,
+            redactions,
+        )
+        .await?;
+    let attempt = &claim.attempt;
+    let published = store
+        .resolve_publication(attempt, false, |intent| {
+            if intent.revision != publication.revision()
+                || intent.checkpoint != snapshot.commit_id
+                || intent.run_id != *run
+                || intent.base != checkout
+                || intent.previous != snapshot.previous_commit
+            {
+                return Err(StoreError::Conflict);
+            }
+            match publication.publish(attempt) {
+                Ok(()) => Ok(true),
+                Err(_) => inspect_publication(attempt, intent),
+            }
         })
         .await?;
+    ensure!(published, "agent publication rejected");
     Ok(())
 }

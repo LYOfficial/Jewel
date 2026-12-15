@@ -18,7 +18,7 @@ def compose(service, *args, data=None, expected=0):
 
 def rpc(method, params, disconnect=False, interrupted=False):
     command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-               '-o', 'UserKnownHostsFile=/tmp/demo_known_hosts', '-i', '/data/demo_ed25519',
+               '-o', 'UserKnownHostsFile=/data/demo_known_hosts', '-i', '/data/demo_ed25519',
                'jewel@sshd-deploy', '.jewel/bin/jewel-node']
     if disconnect:
         command = ['timeout', '2', *command]
@@ -36,7 +36,8 @@ def rpc(method, params, disconnect=False, interrupted=False):
 
 def main(good, broken):
     key = compose('sshd-deploy', 'cat', '/etc/ssh/ssh_host_ed25519_key.pub')
-    compose('jewel', 'sh', '-ec', 'umask 077; cat > /tmp/demo_known_hosts', data='sshd-deploy ' + key)
+    # Pin once in the disposable project volume: the controller restarts before Compose checks.
+    compose('jewel', 'sh', '-ec', 'umask 077; cat > /data/demo_known_hosts', data='sshd-deploy ' + key)
     restore = ['python3', '/usr/local/bin/demo-release', 'restore']
     healthy = dict(kind='http', host='127.0.0.1', port=8080, path='/healthz', timeout_ms=2000)
     for case in ('command', 'disconnect', 'cancel', 'renew', 'rollback_health'):

@@ -485,7 +485,7 @@ after restore, check the original key and snapshot together. Do not generate
 a replacement key to recover previously encrypted data.
 
 `/metrics` exposes instance-wide Prometheus aggregates without resource IDs.
-Except for the histogram, samples come from a single SQLite read snapshot.
+Except for the gateway histogram and proxy counters, samples come from a single SQLite read snapshot.
 
 - `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total` count
   records, not attempts. `jewel_runs_queued`, `jewel_jobs_queued` and
@@ -503,6 +503,13 @@ Except for the histogram, samples come from a single SQLite read snapshot.
   headers, transport failure or timeout, excluding local authorization, model
   probes and body streaming. The histogram resets on process restart. Example
   p95: `histogram_quantile(0.95, sum by (le) (rate(jewel_gateway_response_headers_seconds_bucket[5m])))`.
+- `jewel_proxy_requests_total` and `jewel_proxy_5xx_total` count responses for
+  matched routes since process start. These include redirects, application
+  responses and proxy errors. Unknown hosts, ACME challenges and TLS handshake
+  failures are excluded. No domain labels are exposed. Administrators can see
+  per-domain counters and P95 on **Domains and certificates**. Duration starts
+  at route selection and includes request body ingestion through response
+  headers, excluding subsequent downloads and WebSocket traffic.
 
 ## SSH archive delivery
 

@@ -18,6 +18,9 @@ type Route = {
   expires: number | null;
   last_error: string | null;
   retry_at: number;
+  upstream_rtt_us: number | null;
+  probed_at: string | null;
+  traffic: { requests: number; errors_5xx: number; samples: number; p95_us: number | null } | null;
 };
 type Config =
   | { enabled: false }
@@ -33,7 +36,8 @@ function status(r: Route, tr: Translator["tr"]) {
 }
 
 export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; name: string }[] }) {
-  const { tr, locale, diagnostic } = useLanguage();
+  const { tr, locale, diagnostic, time } = useLanguage();
+  const ms = (us: number) => (us / 1000).toLocaleString(locale, { maximumFractionDigits: 3 });
   const date = (t: number) => new Date(t * 1000).toLocaleString(locale, { hour12: false });
   const [data, setData] = useState<Config>();
   const [refresh, setRefresh] = useState(0);
@@ -346,6 +350,20 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                 <p className="break-all">
                   {server(r.server_id)} · 127.0.0.1:{r.port}
                 </p>
+                {r.upstream_rtt_us != null && r.probed_at && (
+                  <p className="text-[var(--muted)]">{tr("upstreamProbe", time(r.probed_at), ms(r.upstream_rtt_us))}</p>
+                )}
+                {r.traffic && (
+                  <div className="flex flex-wrap gap-x-5 gap-y-1 tabular-nums">
+                    <span>{tr("routeRequests", r.traffic.requests.toLocaleString(locale))}</span>
+                    <span className={r.traffic.errors_5xx ? "text-[var(--bad)]" : ""}>
+                      {tr("routeFailures", r.traffic.errors_5xx.toLocaleString(locale))}
+                    </span>
+                    {r.traffic.p95_us != null && (
+                      <span>{tr("routeLatency", ms(r.traffic.p95_us), r.traffic.samples)}</span>
+                    )}
+                  </div>
+                )}
                 <p className="text-[var(--muted)]">
                   {r.source === "custom"
                     ? tr("customCertificate")

@@ -206,6 +206,7 @@ impl Manager {
             let ssh = enrollment::options(&self.store, &s).await?;
             sites.push(Site {
                 hostname: r.hostname,
+                generation: r.generation,
                 port,
                 ssh,
                 certificate,
@@ -317,6 +318,13 @@ impl Manager {
     }
 }
 
+pub(super) fn totals(control: &Control) -> jewel_proxy::Totals {
+    control
+        .as_ref()
+        .map(|manager| manager.engine.totals())
+        .unwrap_or_default()
+}
+
 pub(super) async fn list(
     State(store): State<Store>,
     headers: HeaderMap,
@@ -340,12 +348,14 @@ pub(super) async fn list(
         .iter()
         .map(|r| {
             let mut v = json!(r);
-            v["active"] = json!(
-                r.enabled
-                    && r.current
-                    && manager.allowed(&r.hostname, r.port as u16)
-                    && manager.certificate(r).is_ok()
-            );
+            let traffic = manager.engine.traffic(&r.hostname, &r.generation);
+            v["active"] = json!(r.enabled && r.current && traffic.is_some());
+            v["traffic"] = json!(traffic.map(|t| json!({
+                "requests": t.totals.requests,
+                "errors_5xx": t.totals.errors_5xx,
+                "samples": t.samples,
+                "p95_us": t.p95_us,
+            })));
             v
         })
         .collect::<Vec<_>>();

@@ -69,6 +69,8 @@ pub struct ProxyRoute {
     pub deployment_id: String,
     pub server_id: String,
     pub current: bool,
+    pub upstream_rtt_us: Option<i64>,
+    pub probed_at: Option<String>,
     pub port: i64,
     pub source: String,
     pub enabled: bool,
@@ -92,7 +94,15 @@ impl ProxyRoute {
 
 impl Store {
     pub async fn proxy_routes(&self) -> Result<Vec<ProxyRoute>, StoreError> {
-        Ok(sqlx::query_as("SELECT p.*,d.server_id, c.id IS NOT NULL AS current FROM proxy_hosts p JOIN deployments d ON d.id=p.deployment_id LEFT JOIN current_proxy_targets c ON c.id=d.id ORDER BY p.hostname").fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as(
+            "SELECT p.*,d.server_id, c.id IS NOT NULL AS current,
+            json_extract(s.last_probe,'$.link.rtt_us') AS upstream_rtt_us,s.probed_at
+            FROM proxy_hosts p JOIN deployments d ON d.id=p.deployment_id
+            LEFT JOIN server_probes s ON s.server_id=d.server_id
+            LEFT JOIN current_proxy_targets c ON c.id=d.id ORDER BY p.hostname",
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn proxy_targets(&self) -> Result<Vec<super::DeploymentRecord>, StoreError> {

@@ -4,7 +4,9 @@ use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 mod runtime;
+mod traffic;
 pub use runtime::{Certificate, Engine, Site};
+pub use traffic::{Totals, Traffic};
 
 pub trait ProxyEngine {
     fn name(&self) -> &'static str;

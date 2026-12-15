@@ -341,6 +341,8 @@ async fn authenticate(
     let config = Arc::new(client::Config {
         inactivity_timeout: (!persistent).then_some(options.connect_timeout),
         keepalive_interval: persistent.then_some(Duration::from_secs(15)),
+        // Multiple short HTTP exchanges share this SSH transport.
+        nodelay: persistent,
         ..Default::default()
     });
     let address = (options.server.host.as_str(), options.server.port);

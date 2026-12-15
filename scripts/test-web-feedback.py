@@ -39,10 +39,13 @@ def exercise(page, base, password):
     pending = []
     host = 'fixture.example'
     route = dict(hostname=host, enabled=True, current=True, active=True, source='none',
+                 traffic=dict(requests=317, errors_5xx=1, samples=256, p95_us=2450),
+                 upstream_rtt_us=560, probed_at='2026-12-15 11:12:13',
                  server_id='fixture', generation='1', port=8080)
     url = base + '/api/v1/proxy'
     page.route(url, lambda r: r.fulfill(json=dict(enabled=True, targets=[], suffixes=[], acme=False, items=[route])))
     page.route(url + '/' + host, lambda r: pending.append(r))
+    page.set_viewport_size(dict(width=375, height=812))
     page.goto(base + '/#/servers/proxy')
     for status in (409, 200):
         action = page.get_by_role('button', name=messages['zh-TW']['disable'], exact=True)
@@ -56,6 +59,9 @@ def exercise(page, base, password):
             text = (m['actionCompleted'].format(host, m['disable']) if status == 200
                     else m['theDomainIsTakenOrDeploymentStatus'])
             expect(page.get_by_text(text, exact=True)).to_be_visible()
+            for key, args in [('routeRequests', (317,)), ('routeFailures', (1,)), ('routeLatency', (2.45, 256))]:
+                expect(page.get_by_text(m[key].format(*args), exact=True)).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         picker.select_option('zh-TW')
         expect(action).to_be_enabled()
     assert calls.count(url + '/' + host) == 2 and calls.count(base + '/api/v1/bootstrap') == 1

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! HTTP ingress is deliberately separate from the forge API router.
-use crate::{validate_hostname, ProxyEngine};
+use crate::{traffic::Window, validate_hostname, ProxyEngine, Totals, Traffic};
 use anyhow::{ensure, Result};
 use axum::{
     body::{to_bytes, Body},
@@ -64,6 +64,7 @@ impl Certificate {
 
 pub struct Site {
     pub hostname: String,
+    pub generation: String,
     pub ssh: SshConnectOptions,
     pub port: u16,
     pub certificate: Option<Certificate>,
@@ -88,15 +89,23 @@ impl Backend {
     }
 }
 
+struct Route {
+    generation: String,
+    backend: Arc<Backend>,
+    tls: bool,
+    window: Arc<Window>,
+}
+
 #[derive(Default)]
 struct Snapshot {
-    routes: HashMap<String, (Arc<Backend>, bool)>,
+    routes: HashMap<String, Arc<Route>>,
     tls: Option<TlsAcceptor>,
 }
 
 #[derive(Default)]
 pub struct Engine {
     snapshot: RwLock<Snapshot>,
+    totals: std::sync::Mutex<Totals>,
     challenges: RwLock<HashMap<String, (String, String)>>,
 }
 
@@ -107,6 +116,15 @@ impl ProxyEngine for Engine {
 }
 
 impl Engine {
+    pub fn totals(&self) -> Totals {
+        *self.totals.lock().unwrap()
+    }
+
+    pub fn traffic(&self, host: &str, generation: &str) -> Option<Traffic> {
+        let route = self.snapshot.read().unwrap().routes.get(host)?.clone();
+        (route.generation == generation).then(|| route.window.snapshot())
+    }
+
     pub fn replace(&self, sites: Vec<Site>) -> Result<()> {
         let mut next = Snapshot::default();
         let mut resolver = ResolvesServerCertUsingSni::new();
@@ -126,7 +144,7 @@ impl Engine {
                 .routes
                 .values()
                 .chain(previous.routes.values())
-                .map(|(b, _)| b)
+                .map(|route| &route.backend)
                 .find(|b| b.ssh.same_target(&site.ssh) && b.port == site.port)
                 .cloned()
                 .unwrap_or_else(|| {
@@ -137,8 +155,24 @@ impl Engine {
                         permits: Arc::new(Semaphore::new(16)),
                     })
                 });
+            let window = previous
+                .routes
+                .get(&host)
+                .filter(|r| {
+                    r.generation == site.generation
+                        && r.tls == tls
+                        && Arc::ptr_eq(&r.backend, &backend)
+                })
+                .map(|r| r.window.clone())
+                .unwrap_or_default();
+            let route = Route {
+                generation: site.generation,
+                backend,
+                tls,
+                window,
+            };
             ensure!(
-                next.routes.insert(host, (backend, tls)).is_none(),
+                next.routes.insert(host, Arc::new(route)).is_none(),
                 "duplicate route"
             );
         }
@@ -171,6 +205,11 @@ impl Engine {
         loop {
             let permit = limit.clone().acquire_owned().await.unwrap();
             let (socket, peer) = listener.accept().await?;
+            // Headers and small streaming frames can be separate writes. Avoid
+            // waiting for a delayed ACK before flushing the next frame.
+            if socket.set_nodelay(true).is_err() {
+                tracing::warn!("Could not disable proxy TCP coalescing");
+            }
             let engine = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
@@ -224,7 +263,7 @@ impl Engine {
 
     async fn handle(
         &self,
-        mut req: Request<Incoming>,
+        req: Request<Incoming>,
         peer: SocketAddr,
         sni: Option<&str>,
     ) -> Result<Response, StatusCode> {
@@ -244,7 +283,7 @@ impl Engine {
                 .ok_or(StatusCode::NOT_FOUND)?;
             return Ok(answer.clone().into_response());
         }
-        let (backend, tls) = self
+        let route = self
             .snapshot
             .read()
             .unwrap()
@@ -252,6 +291,33 @@ impl Engine {
             .get(&host)
             .cloned()
             .ok_or(StatusCode::NOT_FOUND)?;
+        let start = Instant::now();
+        let result = Self::forward(req, peer, sni, &host, &route).await;
+        let status = match &result {
+            Ok(res) => res.status(),
+            Err(status) => *status,
+        };
+        let elapsed = start.elapsed();
+        let failed = status.is_server_error();
+        self.totals.lock().unwrap().observe(failed);
+        route.window.observe(failed, elapsed);
+        tracing::info!(
+            status = status.as_u16(),
+            elapsed_us = elapsed.as_micros() as u64,
+            "proxy response"
+        );
+        result
+    }
+
+    async fn forward(
+        mut req: Request<Incoming>,
+        peer: SocketAddr,
+        sni: Option<&str>,
+        host: &str,
+        route: &Route,
+    ) -> Result<Response, StatusCode> {
+        let tls = route.tls;
+        let backend = &route.backend;
         if tls && sni.is_none() {
             let target = format!(
                 "https://{host}{}",
@@ -269,7 +335,6 @@ impl Engine {
             .clone()
             .try_acquire_owned()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let start = Instant::now();
         let upgrade = if req.method() == Method::GET && is_websocket(req.headers()) {
             Some(hyper::upgrade::on(&mut req))
         } else {
@@ -294,7 +359,7 @@ impl Engine {
         strip(&mut parts.headers, upgrade.is_some());
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.headers.remove(header::EXPECT);
-        let host_value = HeaderValue::from_str(&host).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let host_value = HeaderValue::from_str(host).map_err(|_| StatusCode::BAD_REQUEST)?;
         parts.headers.insert(header::HOST, host_value.clone());
         parts.headers.insert("x-forwarded-host", host_value);
         parts.headers.insert(
@@ -348,11 +413,6 @@ impl Engine {
             });
         }
         strip(res.headers_mut(), switched);
-        tracing::info!(
-            status = res.status().as_u16(),
-            elapsed_ms = start.elapsed().as_millis() as u64,
-            "proxy response"
-        );
         Ok(res.map(Body::new))
     }
 }

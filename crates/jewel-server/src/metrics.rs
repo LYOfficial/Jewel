@@ -59,11 +59,15 @@ pub(super) async fn ready(State(store): State<Store>) -> Response {
         .into_response()
 }
 
-pub(super) async fn scrape(State(store): State<Store>) -> Response {
+pub(super) async fn scrape(
+    State(store): State<Store>,
+    axum::Extension(control): axum::Extension<proxy::Control>,
+) -> Response {
     let Ok(s) = store.activity_counts().await else {
         return (StatusCode::SERVICE_UNAVAILABLE, "jewel_up 0\n").into_response();
     };
     let mut out = String::new();
+    let traffic = proxy::totals(&control);
     for (name, kind, value) in [
         ("up", "gauge", 1),
         ("runs_total", "counter", s.runs),
@@ -79,6 +83,8 @@ pub(super) async fn scrape(State(store): State<Store>) -> Response {
         ("gateway_requests_total", "counter", s.requests),
         ("gateway_input_tokens", "gauge", s.input_tokens),
         ("gateway_output_tokens", "gauge", s.output_tokens),
+        ("proxy_requests_total", "counter", traffic.requests as i64),
+        ("proxy_5xx_total", "counter", traffic.errors_5xx as i64),
     ] {
         writeln!(out, "# TYPE jewel_{name} {kind}\njewel_{name} {value}").unwrap();
     }

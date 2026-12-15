@@ -127,7 +127,9 @@ The ordinary API request limit remains 2 MiB.
 
 ### Domains and certificates
 
-All three endpoints require a superadmin session after password rotation. The list returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. `current` refers to the deployment; `active` reports route eligibility, not upstream health. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+All three endpoints require a superadmin session after password rotation. The list returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. `current` refers to the deployment; `active` requires the current enabled generation to be loaded by the proxy, not a successful upstream request. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+
+`upstream_rtt_us` and `probed_at` (UTC) refer to the last successful server check and may be null. `traffic` is null without a matching loaded route. Otherwise `requests` and `errors_5xx` count responses for this activation. `p95_us` is the nearest-rank 95th percentile of the latest `samples` response header times (up to 256), null before the first response. Replacing another domain or renewing the certificate preserves the window. Unloading the route, changing generation or upstream, or restarting Jewel resets it.
 
 POST `{"hostname":"api.apps.example.org","port":8080,"deployment_id":"…","source":"acme-http01"}` to `/api/v1/proxy`. For `custom`, also send the PEM `chain` and `private_key` over a secure connection (combined limit 128 KiB). For HTTP use `none`. The source must match the declared TLS mode. A successful approval returns `{"ok":true}`; poll the list for asynchronous issuance. A declaration mismatch returns 403; conflicting approvals, deployments or DNS records return 409.
 

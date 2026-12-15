@@ -824,15 +824,18 @@ impl Store {
         guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
         // Rank only eligible workers. The region is a preference, never a requirement.
-        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v6 AS SELECT j.id,
+        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v7 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
                 AND (dep.job_key=need.value OR instr(dep.job_key, need.value || '[')=1)
                 GROUP BY need.key HAVING COUNT(dep.id)=0 OR COUNT(dep.id)<>COUNT(*) FILTER(WHERE dep.state='succeeded')) AS blocked,
             (SELECT s.id FROM servers s LEFT JOIN jobs active ON active.runner_server_id=s.id AND active.state='running'
+                LEFT JOIN server_probes probe ON probe.server_id=s.id
                 LEFT JOIN run_releases b ON b.run_id=j.run_id
                 LEFT JOIN servers target ON target.id=b.server_id
                 WHERE s.role='worker' AND s.status='ready' AND s.host_key_confirmed=1
+                AND json_type(probe.last_probe,'$.node.job_sandbox')='integer'
+                AND json_extract(probe.last_probe,'$.node.job_sandbox')=1
                 AND (j.auto_assign=1 OR j.runner_server_id=s.id)
                 AND (j.delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers a WHERE a.user_id=j.delegated_by AND a.run_id=j.run_id AND a.server_id=s.id AND a.can_use))
                 AND NOT EXISTS (SELECT 1 FROM json_each(j.required_labels) required
@@ -2640,7 +2643,7 @@ impl Store {
     // Filter before LIMIT: an unavailable label or blocked dependency must not stall other jobs.
     pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT j.* FROM jobs j JOIN job_dispatch_v6 d ON d.id=j.id
+            "SELECT j.* FROM jobs j JOIN job_dispatch_v7 d ON d.id=j.id
              WHERE NOT d.blocked AND d.worker IS NOT NULL ORDER BY j.created_at,j.rowid LIMIT ?",
         )
         .bind(limit.clamp(1, 100))
@@ -2670,7 +2673,7 @@ impl Store {
             ));
         }
         let (blocked, worker): (bool, Option<String>) =
-            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v6 WHERE id=?")
+            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v7 WHERE id=?")
                 .bind(id)
                 .fetch_one(&mut *transaction)
                 .await?;
@@ -4525,7 +4528,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    async fn ready_worker(store: &Store, name: &str, capacity: i64) {
+    async fn unprobed_worker(store: &Store, name: &str, capacity: i64) {
         store
             .create_server(
                 name,
@@ -4547,13 +4550,30 @@ mod tests {
         store.update_server_status(name, "ready").await.unwrap();
     }
 
+    async fn isolated_worker(store: &Store, name: &str) {
+        let node = serde_json::json!({"job_sandbox": 1});
+        store
+            .record_server_probe(
+                &store.server(name).await.unwrap(),
+                None,
+                Ok((&node, &serde_json::Value::Null)),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn ready_worker(store: &Store, name: &str, capacity: i64) {
+        unprobed_worker(store, name, capacity).await;
+        isolated_worker(store, name).await;
+    }
+
     #[tokio::test]
     async fn scheduled_probes_require_managed_verified_hosts_and_keep_bounded_history(
     ) -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-history-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await?;
         for id in ["managed", "legacy", "unverified", "untested"] {
-            ready_worker(&store, id, 1).await;
+            unprobed_worker(&store, id, 1).await;
             if id != "untested" {
                 store
                     .record_server_probe(
@@ -4626,8 +4646,8 @@ mod tests {
     ) -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-probe-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await?;
-        ready_worker(&store, "a", 1).await;
-        ready_worker(&store, "b", 1).await;
+        unprobed_worker(&store, "a", 1).await;
+        unprobed_worker(&store, "b", 1).await;
         let node = serde_json::json!({"os":"linux","arch":"aarch64","git":true});
         let link = serde_json::json!({"rtt_us":181,"bytes_per_second":80521});
         let a = store.server("a").await?;
@@ -6546,6 +6566,35 @@ mod tests {
             .update_server_status(&worker.id, "ready")
             .await
             .unwrap();
+        assert!(store.queued_jobs(10).await.unwrap().is_empty());
+        assert!(store.claim_job(&first.id).await.is_err());
+        let legacy = serde_json::json!({"bubblewrap":true,"user_namespace":true});
+        store
+            .record_server_probe(
+                &store.server(&worker.id).await.unwrap(),
+                None,
+                Ok((&legacy, &serde_json::Value::Null)),
+            )
+            .await
+            .unwrap();
+        assert!(store.claim_job(&first.id).await.is_err());
+        assert_eq!(store.job(&first.id).await.unwrap().attempts, 0);
+        for trust_level in ["periodic", "postsubmit"] {
+            store
+                .create_job(
+                    trust_level,
+                    &CreateJobInput {
+                        trust_level,
+                        job_key: trust_level,
+                        ..first_input
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(store.claim_job(trust_level).await.is_err());
+            store.cancel_job(trust_level).await.unwrap();
+        }
+        isolated_worker(&store, &worker.id).await;
         assert!(store.claim_job(&blocked.id).await.is_err());
         assert_eq!(store.queued_jobs(1).await.unwrap()[0].id, first.id);
         assert_eq!(store.claim_job(&first.id).await.unwrap().attempts, 1);

@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Offline workflow commands. The SSH channel owns the bind source; an RPC
+//! caller may select a subdirectory, never a different host directory.
+use super::{
+    dispatch_request, invalid_params_response, spawn_session, validate_exec_request,
+    ExecSpawnRequest, NodeRequestError, RpcRequest, RpcResponse,
+};
+use serde::Deserialize;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::process::Command;
+
+pub(super) struct Attempt {
+    root: PathBuf,
+    number: u64,
+    fresh: bool,
+    session: Option<String>,
+}
+
+impl Attempt {
+    pub(super) fn new(root: PathBuf, number: u64) -> Self {
+        Self {
+            root,
+            number,
+            fresh: true,
+            session: None,
+        }
+    }
+
+    pub(super) async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
+        let id = request.id;
+        let invalid = || invalid_params_response(id, "invalid sandbox operation".into());
+        if let Some(session) = &self.session {
+            if !matches!(request.method.as_str(), "exec.poll" | "exec.cancel")
+                || request.params["session_id"].as_str() != Some(session)
+            {
+                return invalid();
+            }
+            let response = dispatch_request(request).await;
+            if response
+                .result
+                .as_ref()
+                .is_some_and(|r| r["status"].is_i64() || r["stopped"] == true)
+            {
+                self.session = None;
+            }
+            return response;
+        }
+        let (command, timeout) = match request.method.as_str() {
+            "sandbox.checkout" if self.fresh => {
+                self.fresh = false;
+                let Some(git) = serde_json::from_value::<Checkout>(request.params)
+                    .ok()
+                    .and_then(|input| input.command(&self.root))
+                else {
+                    return invalid();
+                };
+                (git, 600_000)
+            }
+            "sandbox.start" => {
+                self.fresh = false;
+                let Ok(mut input) = serde_json::from_value::<ExecSpawnRequest>(request.params)
+                else {
+                    return invalid();
+                };
+                input
+                    .env
+                    .insert("JEWEL_JOB_ATTEMPT".into(), self.number.to_string());
+                let Ok(cmd) = command(&self.root, &input) else {
+                    return invalid();
+                };
+                (cmd, input.timeout_ms.unwrap_or(30_000))
+            }
+            _ => return invalid(),
+        };
+        match spawn_session(command, None, timeout).await {
+            Ok(session) => {
+                self.session = Some(session.session_id.clone());
+                RpcResponse {
+                    id,
+                    result: Some(serde_json::json!(session)),
+                    error: None,
+                }
+            }
+            Err(_) => invalid_params_response(id, "sandbox launch failed".into()),
+        }
+    }
+
+    pub(super) async fn stop(&mut self) {
+        if let Some(session_id) = self.session.take() {
+            let _ = super::cancel_exec_session(super::ExecCancelRequest { session_id }).await;
+        }
+    }
+}
+
+// Exactly one network operation, before any workflow process. The node builds
+// the command and resolves the destination in a freshly created directory.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkout {
+    url: String,
+    token: String,
+    reference: String,
+    path: String,
+    merge: bool,
+}
+
+impl Checkout {
+    fn command(self, root: &Path) -> Option<Command> {
+        let url = reqwest::Url::parse(&self.url).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || self.token.is_empty()
+            || self.token.contains(['\r', '\n', '\0'])
+            || self.path.contains(['\\', ':', '\0'])
+            || self.path.split('/').any(|s| matches!(s, "" | "." | ".."))
+            || !root.is_dir()
+            || root.is_symlink()
+            || root.read_dir().ok()?.next().is_some()
+        {
+            return None;
+        }
+        let dest = root.join(self.path);
+        std::fs::create_dir_all(dest.parent()?).ok()?;
+        let mut git = Command::new("/usr/bin/git");
+        git.env_clear()
+            .current_dir(root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", format!("http.{}.extraHeader", self.url))
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Bearer {}", self.token),
+            )
+            .args([
+                "-c",
+                "http.followRedirects=false",
+                "clone",
+                "--template=",
+                "--no-checkout",
+            ]);
+        if !self.merge {
+            git.arg("--single-branch");
+        }
+        if !self.reference.is_empty() {
+            git.arg(format!("--branch={}", self.reference));
+        }
+        git.arg("--").arg(self.url).arg(dest);
+        Some(git)
+    }
+}
+
+pub(super) fn command(
+    root: &Path,
+    request: &ExecSpawnRequest,
+) -> Result<Command, NodeRequestError> {
+    validate_exec_request(request)?;
+    let invalid = || NodeRequestError::InvalidParams("invalid sandbox workspace".into());
+    let cwd = Path::new(request.cwd.as_deref().ok_or_else(invalid)?);
+    let relative = cwd.strip_prefix(root).map_err(|_| invalid())?;
+    if !root.is_absolute()
+        || root.is_symlink()
+        || !root.is_dir()
+        || relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(invalid());
+    }
+    // Only bwrap resolves the inner cwd, after switching roots. No workflow
+    // variable (including loader options) is inherited by a host process.
+    let mut cmd = Command::new("/usr/bin/prlimit");
+    cmd.env_clear().current_dir("/").args([
+        "--nproc=256:256",
+        "--as=2147483648:2147483648",
+        "--fsize=268435456:268435456",
+        "--core=0:0",
+        "--nofile=1024:1024",
+        "--",
+        "/usr/bin/bwrap",
+        "--unshare-user",
+        "--uid",
+        "65534",
+        "--gid",
+        "65534",
+        "--unshare-pid",
+        "--unshare-net",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--cap-drop",
+        "ALL",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+    ]);
+    for directory in [
+        "/usr/bin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/bin",
+        "/lib",
+        "/lib64",
+    ] {
+        cmd.args(["--ro-bind-try", directory, directory]);
+    }
+    cmd.args([
+        "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp", "--bind",
+    ])
+    .arg(root)
+    .args(["/work", "--chdir"])
+    .arg(Path::new("/work").join(relative))
+    .args([
+        "--remount-ro",
+        "/",
+        "--",
+        "/usr/bin/env",
+        "-i",
+        "--",
+        "PATH=/usr/bin:/bin",
+        "HOME=/tmp",
+        "LANG=C.UTF-8",
+    ]);
+    for (key, value) in &request.env {
+        if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(NodeRequestError::InvalidParams(
+                "invalid sandbox variable".into(),
+            ));
+        }
+        cmd.arg(format!("{key}={value}"));
+    }
+    if request.argv[0].contains('=') {
+        return Err(NodeRequestError::InvalidParams(
+            "invalid sandbox program".into(),
+        ));
+    }
+    cmd.args(&request.argv);
+    Ok(cmd)
+}
+
+pub(super) async fn probe() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let Ok(root) = tempfile::tempdir_in(super::node_state_root()) else {
+        return false;
+    };
+    let request = ExecSpawnRequest {
+        argv: vec!["/bin/sh".into(), "-ec".into(),
+            r#"test "$(id -u)" = 65534 && test "$PWD" = /work && test ! -e /home && test ! -e /proc && test ! -e /run && test ! -w / && echo ok > probe"#.into()],
+        cwd: Some(root.path().to_string_lossy().into_owned()),
+        env: Default::default(),
+        timeout_ms: Some(2000),
+    };
+    let Ok(mut cmd) = command(root.path(), &request) else {
+        return false;
+    };
+    let output = cmd.kill_on_drop(true).output();
+    tokio::time::timeout(Duration::from_secs(2), output)
+        .await
+        .is_ok_and(|r| r.is_ok_and(|o| o.status.success()))
+        && std::fs::read(root.path().join("probe")).is_ok_and(|v| v == b"ok\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sandbox_channel_refuses_host_commands_and_late_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let mut attempt = Attempt::new(root.path().to_owned(), 1);
+        for method in [
+            "exec.start",
+            "exec.spawn",
+            "workspace.open",
+            "agent.start",
+            "sandbox.start",
+            "sandbox.checkout",
+        ] {
+            let result = attempt
+                .dispatch(RpcRequest {
+                    id: 1,
+                    method: method.into(),
+                    params: serde_json::json!({"argv":["true"]}),
+                })
+                .await;
+            assert!(result.error.is_some());
+        }
+        assert!(!attempt.fresh);
+        assert!(attempt.session.is_none());
+        let checkout = |path: &str| Checkout {
+            url: "https://example.org/git/org/repo.git".into(),
+            reference: "main".into(),
+            token: "test".into(),
+            path: path.into(),
+            merge: false,
+        };
+        for path in ["/other", "../other", "a/../b", "a\\b", "a//b", "."] {
+            assert!(checkout(path).command(root.path()).is_none());
+        }
+        let git = checkout("nested/repo").command(root.path()).unwrap();
+        assert!(git.as_std().get_args().any(|a| a == "--no-checkout"));
+        assert!(checkout("repo").command(root.path()).is_none());
+    }
+
+    #[test]
+    fn only_the_attempt_is_bound_and_workflow_env_is_inside_the_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let mut request = ExecSpawnRequest {
+            argv: vec!["sh".into(), "-c".into(), "echo hello".into()],
+            cwd: None,
+            env: [("LD_LIBRARY_PATH".into(), "fixture".into())].into(),
+            timeout_ms: None,
+        };
+        for cwd in [
+            root.path().join("../other"),
+            root.path().parent().unwrap().join("other"),
+        ] {
+            request.cwd = Some(cwd.to_string_lossy().into_owned());
+            assert!(command(root.path(), &request).is_err());
+        }
+        request.cwd = Some(root.path().join("repo").to_string_lossy().into_owned());
+        let cmd = command(root.path(), &request).unwrap();
+        let arguments = cmd
+            .as_std()
+            .get_args()
+            .map(|s| s.to_string_lossy())
+            .collect::<Vec<_>>();
+        assert!(arguments.ends_with(&[
+            "LD_LIBRARY_PATH=fixture".into(),
+            "sh".into(),
+            "-c".into(),
+            "echo hello".into()
+        ]));
+        assert_eq!(cmd.as_std().get_envs().count(), 0);
+        assert_eq!(arguments.iter().filter(|a| *a == "--bind").count(), 1);
+    }
+}

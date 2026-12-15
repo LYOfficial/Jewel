@@ -59,13 +59,19 @@ secrets. The offline OAuth and import fixtures check their own credentials.
   and repository visibility. The deployment credential remains instance-wide.
   Both transports hide `refs/jewel/` and block direct changes to an initialized
   default branch and `main`. Hidden refs are not an object confidentiality boundary.
-* Agent tool policy, prompt data filtering, checkpoint redaction, host-key
-  confirmation, and bubblewrap-before-Docker selection are explicit policies.
+* Agent tool policy, prompt data filtering, checkpoint redaction and host-key
+  confirmation are separate from workflow job isolation. Treat Agent and
+  deployment commands as running with the SSH account's privileges.
+* All workflow jobs require a successful offline Bubblewrap probe and repeat it
+  before setup. A dedicated SSH channel accepts one optional no-checkout clone
+  into a fresh directory before any job step. Subsequent commands use separate
+  user, PID, network, IPC and UTS namespaces, a read-only runtime, a private
+  temporary filesystem and the attempt directory. Resource limits apply per
+  process or user, not as an aggregate memory or disk quota per attempt.
 * Grants are per host and human account, denied by default. Grant changes and
   audit entries commit together. Delegated execution requires a personal repository
   and is checked again at dispatch and before starting a release. Grants control
-  scheduling, not OS isolation: jobs and deployments can run repository commands
-  as the SSH account. Only delegate to people trusted with that account and
+  scheduling, not OS isolation. Only delegate to people trusted with that account and
   its files, network and socket privileges. Use separate hosts for different
   trust domains. A server manager can grant these rights to others.
 * Keep deployment nodes separate from job workers. Only the deployment node
@@ -112,7 +118,7 @@ Follow the data across four boundaries:
 | Repository text, generated patches or tool output instruct the reviewer to approve | The reviewer gets bounded evidence in a new context, no worker tools and a schema-checked verdict. Auto-merge requires distinct profiles, prior administrator confirmation and a pinned check. `scripts/e2e-demo.sh` includes untrusted repository instructions, rework and a changed base. | Two profiles can share a provider or make the same mistake. Keep human approval for changes to workflows, tests, deployment policy and privileged paths. A scripted provider tests orchestration, not model resistance. |
 | A Harness fixture or model output changes what a benchmark is allowed to do | `adaptation.rs` uses fixed cases, attempt-local requests, independent usage accounting and bounded trials. The worker uses temporary fixtures rather than a user's repository. | A worker can lie about tool outcomes. Treat a score as routing advice, never as approval to publish or execute a repository. |
 | A client pushes protected refs or an approval outlives its diff | Both Git transports enforce branch restrictions. Reviews bind both object IDs; publication checks both refs. New PR merges save an intent and private Git receipt for [reconciliation](OPERATIONS.md#interrupted-pr-merges). | Git and SQLite are separate stores. Conflicting evidence, legacy merges and interrupted Agent branch publications need manual inspection. Do not infer approval from a branch name or PR text. |
-| A PR job reads a production credential | Presubmit and periodic jobs cannot request secret injection. Managed checkout uses a temporary read credential for the clone step. Postsubmit is a separate trust decision. The demo checks checkout environment cleanup and split log redaction. | Repository commands may read files and inherited environment on the worker. Do not place secrets in workflow text, job variables, the worker account or a co-resident deployment. Log masking does not protect against intentional disclosure. |
+| A PR job reads a production credential | No job trust label permits secret injection. Only the node's managed clone receives a temporary read grant. The grant is revoked before checkout and workflow commands start with a clean environment inside the sandbox. | Keep secrets out of workflow text, job variables, read-only runtime directories and co-resident deployments. Log masking does not protect against intentional disclosure. |
 | An SSH account or worker is compromised | Enrollment pins the host key and creates a distinct key per server. Delegation is checked at dispatch and during execution; `scripts/test-server-access.py` covers revocation. | Treat all work and output from that host as affected. Stop dispatch, revoke grants and the matching remote key, retire the host and revalidate outputs on a clean worker. Revoking a grant cannot undo a running process's external effects. |
 | A model request runs beyond its authorization | The gateway checks the Run, model, expiry, revocation, rolling request count and input/output reservations in a transaction. `scripts/test-agent-gateway.py` checks cancellation and usage. | An already sent request may still be billed. Token limits are not currency ceilings. Monitor provider usage and rotate provider keys at the provider if exposed. |
 | A deployment command changes another service or opens an application port | Deployment bindings pin the configuration digest. Compose preflight checks the expanded model, including overrides, before executing it. `scripts/test-deploy-recovery.py` exercises rejection and replay. | Docker control normally implies host root. Arbitrary scripts and network drivers are not covered by Compose lint. Separate deployment accounts and hosts, restrict ingress independently and verify actual publication after changes. |
@@ -129,5 +135,5 @@ boundaries when adding a new transport, authority, secret store or executor.
 ## Threats still requiring implementation
 
 Fine-grained repository and Run permissions across all APIs, general request rate limits,
-OS-level isolation of untrusted jobs and Agents, workspace secret scanning,
+aggregate job quotas, OS-level isolation of Agents, workspace secret scanning,
 deployment-time listener auditing and OAuth scope upgrades remain incomplete.

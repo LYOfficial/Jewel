@@ -112,10 +112,14 @@ register_node() {
   fi
   test "$(printf '%s' "$probe" | json_field '["server"]["status"]')" = ready
   test "$(printf '%s' "$probe" | json_field '["node"]["git"]')" = True
+  if [ "$1" = worker ]; then
+    test "$(printf '%s' "$probe" | json_field '["node"]["job_sandbox"]')" = 1 || fail "${LINENO:-1}"
+  fi
   printf '%s' "$probe" | python3 -c 'import json,sys; link=json.load(sys.stdin)["link"]; assert link["rtt_us"]>0 and link["bytes_per_second"]>0,link'
   printf '%s\n' "$id"
 }
 worker_id=$(register_node worker worker-a)
+docker compose exec -T --user jewel -e HOME=/home/jewel sshd-worker python3 -I - < scripts/test-job-sandbox.py
 deploy_id=$(register_node deploy deploy-b)
 test "$worker_id" != "$deploy_id"
 
@@ -333,7 +337,7 @@ for index in 0 1 2; do
 out="".join(x["content"] for x in json.load(sys.stdin)["items"])
 tokens=["first-check-passed","second-check-passed","both-checks-passed"]
 assert [k for k in tokens if k in out]==[tokens[int(sys.argv[1])]],out
-if sys.argv[1]!="2": assert sys.argv[2] in out,out' "$index" "$source"
+if sys.argv[1]!="2": assert sys.argv[2] in out and "sandbox-verified" in out,out' "$index" "$source"
 done
 check_matrix_results() {
   api_curl -fsS "$pr_api/checks" | python3 -c 'import json,sys
@@ -342,7 +346,7 @@ assert [v["source_oid"],v["target_oid"]]==sys.argv[1:]
 assert len(checks)==3 and all(c["state"]=="succeeded" and c["finished_at"] for c in checks),checks' "$source" "$base"
 }
 check_matrix_results
-echo 'Repository CI: distinct matrix commands on SSH, pinned revision, conditional steps and dependent report OK'
+echo 'Repository CI: distinct matrix commands on SSH, pinned revision, offline sandbox, conditional steps and dependent report OK'
 # The second PR starts before the version field exists. Its required command
 # can only pass after a fresh review and a checkout containing both changes.
 docs_task=$(api_curl -fsS -H 'content-type: application/json' \
@@ -481,9 +485,9 @@ jobs:
           test "$(git rev-parse HEAD)" = REVISION
           test -z "${GIT_CONFIG_VALUE_0:-}${JEWEL_API_TOKEN:-}"
           test ! -e dirty
-          case "$PWD" in
-            *-1-*/repo) touch dirty; echo retrying; exit 1 ;;
-          esac
+          test "$PWD" = /work/repo
+          if test "$JEWEL_JOB_ATTEMPT" = 1; then touch dirty; echo retrying; exit 1; fi
+          test "$JEWEL_JOB_ATTEMPT" = 2
           printf 'mask-'; sleep 1; printf 'example'
           python3 test_health.py
         env:

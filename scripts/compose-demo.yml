@@ -29,23 +29,28 @@ services:
     environment:
       PEBBLE_VA_NOSLEEP: '1'
       PEBBLE_WFE_NONCEREJECT: '0'
-  sshd-worker: &ssh
+  sshd-worker:
+    <<: &ssh
+      image: jewel:demo-node
+      environment:
+        DEMO_AUTHORIZED_KEY: ${DEMO_AUTHORIZED_KEY:-}
+      healthcheck:
+        test: ["CMD-SHELL", "test -s /run/sshd.pid && kill -0 $$(cat /run/sshd.pid)"]
+        interval: 1s
+        retries: 20
+    # Nested unprivileged namespaces in the disposable worker only. No host
+    # mounts, Docker socket, published ports or deployment credentials.
+    security_opt: [seccomp=unconfined, apparmor=unconfined]
+    pids_limit: 512
+    mem_limit: 2g
     build:
       context: .
       dockerfile: scripts/Dockerfile.demo-node
-    image: jewel:demo-node
-    environment:
-      DEMO_AUTHORIZED_KEY: ${DEMO_AUTHORIZED_KEY:-}
-    healthcheck:
-      test: ["CMD-SHELL", "test -s /run/sshd.pid && kill -0 $$(cat /run/sshd.pid)"]
-      interval: 1s
-      retries: 20
   sshd-deploy:
     <<: *ssh
     networks:
       default:
         aliases: [wrong.app.test]
-    build: !reset null
     volumes:
       - demo-engine:/var/run/jewel-engine
   bench-nginx:

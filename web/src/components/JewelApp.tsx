@@ -101,6 +101,7 @@ type Probe = {
     docker: boolean;
     podman: boolean;
     bubblewrap: boolean;
+    job_sandbox?: number;
   };
   link: { rtt_us: number; bytes_per_second: number } | null;
 };
@@ -2210,6 +2211,13 @@ function RunDetailPage({
         api={api}
         models={models}
       />
+      {jobs.some((job) => job.state === "queued") &&
+        !workers.some((s) => s.status === "ready" && s.last_probe?.node.job_sandbox === 1) && (
+          <p role="status" className="flex items-start gap-2 text-sm text-[var(--muted)]">
+            <Icon name="alert" size={16} />
+            {tr("waitingForSandbox")}
+          </p>
+        )}
       <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} />
       {editing && (
         <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
@@ -4061,6 +4069,7 @@ function ServerCard({
                     ["Docker", result.node.docker],
                     ["Podman", result.node.podman],
                     ["Bubblewrap", result.node.bubblewrap],
+                    [tr("nodeSandbox"), result.node.job_sandbox === 1],
                     [tr("nodeUserNamespace"), result.node.user_namespace],
                     [tr("nodeSystemdUser"), result.node.systemd_user],
                   ] as const

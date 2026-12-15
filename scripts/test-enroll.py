@@ -102,6 +102,8 @@ def main(base, role, name, fingerprint):
     info = probe['node']
     assert info['os'] == 'linux' and info['arch'] == compose(host, 'uname', '-m').strip()
     assert info['agent_runtime'] is True
+    if role == 'worker':
+        assert info['job_sandbox'] == 1, 'worker failed the offline sandbox probe'
     compose(host, 'python3', '-I', '-c', 'import importlib.util; assert importlib.util.find_spec("jewel_agent") is None')
     assert info['parallelism'] >= 1 and info['memory_total_bytes'] > 0 and info['disk_available_bytes'] > 0
     assert all(isinstance(info[k], bool) for k in ('user_namespace', 'systemd_user', 'bubblewrap'))

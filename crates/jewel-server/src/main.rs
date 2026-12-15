@@ -3396,14 +3396,10 @@ async fn execute_job(
         Err(error) => return store_error(error),
         Ok(false) => (),
     }
-    let job = match store.job(&id).await {
-        Ok(job) => job,
-        Err(error) => return store_error(error),
-    };
-    if job.trust_level != "postsubmit" && request.allow_secrets {
+    if request.allow_secrets {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({"error": "presubmit and periodic jobs cannot request secrets"})),
+            Json(json!({"error": "manual jobs cannot request secrets"})),
         )
             .into_response();
     }
@@ -3414,10 +3410,15 @@ async fn execute_job(
         )
             .into_response();
     }
-    request.step_env.clear();
-    if !request.allow_secrets {
-        request.env.clear();
+    if request.cwd.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"manual jobs use the attempt workspace"})),
+        )
+            .into_response();
     }
+    request.step_env.clear();
+    request.env.clear();
     let job = match store.claim_job(&id).await {
         Ok(job) => job,
         Err(StoreError::Conflict) => {
@@ -3477,7 +3478,7 @@ async fn job_scheduler(store: Store) {
                     continue;
                 };
                 let execution = JobExecutionRequest {
-                    allow_secrets: job.trust_level == "postsubmit",
+                    allow_secrets: false,
                     argv: Vec::new(),
                     cwd: None,
                     env,
@@ -3669,89 +3670,55 @@ async fn run_job_steps(
     let checkout_root = session
         .request(RpcRequest {
             id: 0,
-            method: "workspace.open".into(),
+            method: "sandbox.open".into(),
             params: json!({"job_id":id,"attempt":attempt}),
         })
         .await
         .map_err(|e| e.to_string())?
         .result
         .and_then(|v| v["path"].as_str().map(str::to_owned))
-        .ok_or("worker workspace unavailable")?;
-    let mut working_cwd = Some(request.cwd.clone().unwrap_or_else(|| checkout_root.clone()));
+        .ok_or("job sandbox unavailable")?;
+    let mut working_cwd = checkout_root.clone();
     let mut planned = Vec::new();
     for (index, argv) in commands.into_iter().enumerate() {
         if argv.first().map(String::as_str) == Some("__jewel_checkout__") {
+            // Older persisted plans may predate the first-active-step rule.
+            if index != 0 {
+                return Err("checkout must be the first active step".into());
+            }
             let reference = argv.get(1).cloned().unwrap_or_default();
             let relative_path = argv.get(2).cloned().unwrap_or_default();
             let checkout_path = if relative_path.is_empty() {
                 "repo".to_owned()
             } else {
-                let path = FsPath::new(&relative_path);
-                if path.is_absolute()
-                    || path
-                        .components()
-                        .any(|component| matches!(component, std::path::Component::ParentDir))
-                {
-                    let message =
-                        "actions/checkout path must be relative and stay inside the job workspace";
-                    return Err(message.to_owned());
-                }
                 relative_path
             };
-            let repo_dir = format!("{checkout_root}/{checkout_path}");
-            let parent = FsPath::new(&repo_dir)
-                .parent()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| checkout_root.clone());
-            planned.push((
-                index,
-                vec!["mkdir".into(), "-p".into(), parent],
-                None,
-                false,
-                HashMap::new(),
-            ));
-            let mut clone = vec!["git".into(), "clone".into()];
-            // A merge check also needs the new target tip, even when it is not
-            // an ancestor of the Agent branch. Ordinary checkouts stay narrow.
-            if argv.get(3).map(String::as_str) != Some("merge") {
-                clone.push("--single-branch".into());
+            working_cwd = format!("{checkout_root}/{checkout_path}");
+            let mode = argv.get(3).map(String::as_str);
+            planned.push((index, "sandbox.checkout", json!({
+                "url":clone_url, "reference":reference, "path":checkout_path, "merge":mode==Some("merge")
+            })));
+            // Pinned and merge plans already include their exact checkout.
+            if !matches!(mode, Some("pinned" | "merge")) {
+                planned.push((index, "sandbox.start", json!({
+                    "argv":["git","reset","--hard","HEAD"], "cwd":working_cwd,"timeout_ms":600_000
+                })));
             }
-            // The branch may have advanced since dispatch. Only materialize the
-            // requested commit, after the temporary clone grant has been revoked.
-            if argv.get(3).is_some_and(|mode| mode == "pinned") {
-                clone.push("--no-checkout".into());
-            }
-            if !reference.is_empty() {
-                clone.extend(["--branch".into(), reference]);
-            }
-            clone.extend(["--".into(), clone_url.clone(), repo_dir.clone()]);
-            planned.push((
-                index,
-                clone,
-                Some(checkout_root.clone()),
-                true,
-                HashMap::new(),
-            ));
-            working_cwd = Some(repo_dir);
         } else {
+            if argv.is_empty() {
+                return Err(format!("job command {index} is empty"));
+            }
             planned.push((
                 index,
-                argv,
-                working_cwd.clone(),
-                false,
-                request
-                    .step_env
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| request.env.clone()),
+                "sandbox.start",
+                json!({
+                    "argv":argv, "cwd":working_cwd, "timeout_ms":600_000,
+                    "env":request.step_env.get(index).unwrap_or(&request.env)
+                }),
             ));
         }
     }
-    for (index, argv, command_cwd, checkout, planned_env) in planned {
-        if argv.is_empty() {
-            let message = format!("job command {index} is empty");
-            return Err(message);
-        }
+    for (index, method, mut params) in planned {
         if !store
             .job_attempt_active(id, attempt)
             .await
@@ -3759,22 +3726,12 @@ async fn run_job_steps(
         {
             return Err("job attempt no longer active".into());
         }
-        let mut command_env = planned_env;
-        let checkout_token = if checkout {
+        let checkout_token = if method == "sandbox.checkout" {
             let token = store
                 .issue_job_git_token(id, attempt, 600)
                 .await
                 .map_err(|error| error.to_string())?;
-            command_env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
-            command_env.insert("GIT_CONFIG_COUNT".into(), "1".into());
-            command_env.insert(
-                "GIT_CONFIG_KEY_0".into(),
-                format!("http.{clone_url}.extraHeader"),
-            );
-            command_env.insert(
-                "GIT_CONFIG_VALUE_0".into(),
-                format!("Authorization: Bearer {token}"),
-            );
+            params["token"] = json!(token);
             Some(token)
         } else {
             None
@@ -3793,13 +3750,8 @@ async fn run_job_steps(
         let result = session
             .request(RpcRequest {
                 id: index as u64 + 1,
-                method: "exec.start".into(),
-                params: json!({
-                    "argv": argv,
-                    "cwd": command_cwd,
-                    "env": command_env,
-                    "timeout_ms": 600_000_u64,
-                }),
+                method: method.into(),
+                params,
             })
             .await;
         let session_id = match result {

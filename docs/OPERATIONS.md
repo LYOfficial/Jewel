@@ -437,6 +437,16 @@ a dash indicates an old probe or node, and a failed check means Python or
 temporary storage needs attention. A ready SSH connection alone does not
 establish that the worker can run the agent.
 
+For **workflow jobs**, install `bubblewrap` and `util-linux` on a Linux worker
+with unprivileged user namespaces, `/usr/bin/git` and a non-root SSH account.
+Update `jewel-node`, probe the worker and check **Offline job sandbox** before
+dispatching jobs. The basic Bubblewrap badge alone does not qualify. Workers
+with old probes or unsupported kernels cannot claim jobs, including required
+merge checks. Use a compatible dedicated worker; the demo's outer container
+settings for nested namespaces are not a production host configuration.
+Steps cannot install dependencies from the network. Only the attempt directory
+persists across steps. No Docker socket, home directory or `/proc` is mounted.
+
 Server details show the last **successful** measurement and its timestamp,
 even when the server is currently offline. CPU parallelism is the estimate
 available to the node process. Linux memory is `/proc/meminfo` `MemTotal`,

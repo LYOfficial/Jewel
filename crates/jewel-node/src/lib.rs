@@ -20,6 +20,7 @@ use tokio::sync::{oneshot, watch, Mutex};
 mod compose;
 mod engine;
 mod runtime;
+mod sandbox;
 mod workspace;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,8 +213,19 @@ async fn start_session(
 ) -> Result<ExecStartResponse, NodeRequestError> {
     validate_exec_request(&request)?;
     let mut command = tokio::process::Command::new(&request.argv[0]);
+    command.args(&request.argv[1..]).envs(&request.env);
+    if let Some(cwd) = request.cwd.as_deref() {
+        command.current_dir(cwd);
+    }
+    spawn_session(command, task, request.timeout_ms.unwrap_or(30_000)).await
+}
+
+async fn spawn_session(
+    mut command: tokio::process::Command,
+    task: Option<Vec<u8>>,
+    timeout_ms: u64,
+) -> Result<ExecStartResponse, NodeRequestError> {
     command
-        .args(&request.argv[1..])
         .stdin(if task.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -221,11 +233,7 @@ async fn start_session(
         })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .envs(&request.env);
-    if let Some(cwd) = request.cwd.as_deref() {
-        command.current_dir(cwd);
-    }
+        .kill_on_drop(true);
     let (mut child, mut group) = CommandGroup::spawn(&mut command)?;
     if let Some(input) = task {
         let mut pipe = child
@@ -251,7 +259,7 @@ async fn start_session(
     let (finished, status) = watch::channel(None);
     let stdout_task = tokio::spawn(drain_exec_output(stdout_pipe, stdout.clone()));
     let stderr_task = tokio::spawn(drain_exec_output(stderr_pipe, stderr.clone()));
-    let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(30_000));
+    let timeout = Duration::from_millis(timeout_ms);
     tokio::spawn(async move {
         let exited = tokio::select! {
             result = child.wait() => Some(result),
@@ -399,6 +407,8 @@ pub struct NodeInfo {
     pub agent_runtime: Option<bool>,
     pub git: bool,
     pub bubblewrap: bool,
+    #[serde(default)]
+    pub job_sandbox: u8,
     pub docker: bool,
     pub docker_rootless: Option<bool>,
     #[serde(default)]
@@ -812,7 +822,16 @@ fn memory_total(meminfo: &str) -> Option<u64> {
 
 pub async fn node_info() -> NodeInfo {
     // A version string alone says nothing about kernel/container restrictions.
-    let (docker_rootless, git, podman, bubblewrap, user_namespace, systemd_user, agent_runtime) = tokio::join!(
+    let (
+        docker_rootless,
+        git,
+        podman,
+        bubblewrap,
+        user_namespace,
+        systemd_user,
+        agent_runtime,
+        sandbox,
+    ) = tokio::join!(
         engine::probe(),
         probe_command(&["git", "--version"]),
         probe_command(&["podman", "--version"]),
@@ -835,6 +854,7 @@ pub async fn node_info() -> NodeInfo {
         probe_command(&["unshare", "--user", "--map-root-user", "/usr/bin/true"]),
         probe_command(&["systemctl", "--user", "show", "--property=Version"]),
         runtime::Runtime::available(),
+        sandbox::probe(),
     );
     NodeInfo {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -851,6 +871,7 @@ pub async fn node_info() -> NodeInfo {
         agent_runtime: Some(agent_runtime),
         git,
         bubblewrap,
+        job_sandbox: u8::from(sandbox),
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
@@ -865,11 +886,18 @@ pub async fn node_info() -> NodeInfo {
 #[derive(Default)]
 pub struct NodeConnection {
     workspace: Option<PathBuf>,
+    sandbox: Option<sandbox::Attempt>,
     runtime: Option<runtime::Runtime>,
     handoff: workspace::Handoff,
 }
 
 impl NodeConnection {
+    pub async fn shutdown(&mut self) {
+        if let Some(attempt) = &mut self.sandbox {
+            attempt.stop().await;
+        }
+    }
+
     // Only return regular text files named by completed edit/write calls. Do not
     // accept absolute paths, follow a link or walk the entire checkout.
     fn edited_files(&self, paths: &[serde_json::Value]) -> Option<BTreeMap<String, String>> {
@@ -940,6 +968,9 @@ impl NodeConnection {
     }
 
     pub async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
+        if let Some(attempt) = &mut self.sandbox {
+            return attempt.dispatch(request).await;
+        }
         if matches!(
             request.method.as_str(),
             "workspace.attach" | "workspace.file" | "workspace.list"
@@ -1078,17 +1109,26 @@ impl NodeConnection {
                 error: None,
             };
         }
-        if request.method != "workspace.open" {
+        if request.method == "sandbox.open" {
+            if !sandbox::probe().await {
+                return invalid_params_response(request.id, "job sandbox unavailable".into());
+            }
+        } else if request.method != "workspace.open" {
             return dispatch_request(request).await;
         }
         let job = request.params["job_id"].as_str().unwrap_or_default();
         let attempt = request.params["attempt"].as_u64().unwrap_or_default();
         match self.open_workspace(&node_state_root(), job, attempt) {
-            Ok(path) => RpcResponse {
-                id: request.id,
-                result: Some(serde_json::json!({"path":path})),
-                error: None,
-            },
+            Ok(path) => {
+                if request.method == "sandbox.open" {
+                    self.sandbox = Some(sandbox::Attempt::new(path.clone(), attempt));
+                }
+                RpcResponse {
+                    id: request.id,
+                    result: Some(serde_json::json!({"path":path})),
+                    error: None,
+                }
+            }
             Err(error) => invalid_params_response(request.id, error),
         }
     }

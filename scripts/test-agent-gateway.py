@@ -183,6 +183,10 @@ def exercise(directory, provider, node, base):
     steps: [{run: echo should-not-start}]
 '''
     expect_error(409, jobs, dict(workflow=conflict))
+    expect_error(400, jobs, dict(workflow='jobs: {bad: {steps: [{run: echo setup}, {uses: actions/checkout}]}}'))
+    manual = f"jobs/{job['id']}/execute"
+    expect_error(403, manual, dict(argv=['true'], allow_secrets=True))
+    expect_error(400, manual, dict(argv=['true'], cwd='/tmp'))
     too_many = conflict.replace('[alpha, beta]', str(list(range(256)))).replace('  build:', '  package:')
     expect_error(400, jobs, dict(workflow=too_many))
     assert api(jobs)['items'] == [job]
@@ -361,7 +365,7 @@ def exercise(directory, provider, node, base):
     normal, isolated, report = api(jobs, dict(workflow=skipped))['items']
     assert isolated['state'] == 'queued' and json.loads(isolated['required_labels']) == ['linux']
     assert json.loads(isolated['step_env'])[-1] == {'FLAG': '-I', 'MODE': 'isolated'}
-    assert 'first-check-passed' not in isolated['commands'] and 'exit 1' not in isolated['commands']
+    assert 'first-check-passed' not in isolated['commands'] and 'unexpected-disabled-step' not in isolated['commands']
     assert 'second-check-passed' in isolated['commands']
     for item in (normal, report):
         assert item['state'] == 'skipped' and item['finished_at'] and not item['started_at'] and not item['attempts']

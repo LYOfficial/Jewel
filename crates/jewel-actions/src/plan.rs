@@ -196,6 +196,9 @@ pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, Workf
                 let argv = if let Some(script) = &step.run {
                     vec!["sh".into(), "-c".into(), ctx.expand(script, true)?]
                 } else {
+                    if run_step && !commands.is_empty() {
+                        return Err(ctx.invalid("checkout must be the first active step"));
+                    }
                     let mut input = |key: &str| {
                         let raw = step
                             .with
@@ -310,6 +313,16 @@ jobs:
             .iter()
             .filter(|j| j.skipped)
             .all(|j| j.commands.is_empty() && j.command_env.is_empty()));
+    }
+
+    #[test]
+    fn checkout_never_runs_after_a_script_in_any_active_row() {
+        let yaml = "jobs:\n  a:\n    matrix: {n: [1, 2]}\n    steps:\n      - if: matrix.n == 2\n        run: echo setup\n      - uses: actions/checkout\n";
+        assert!(plan(yaml)
+            .unwrap_err()
+            .to_string()
+            .contains("first active step"));
+        assert!(plan(&yaml.replace("== 2", "== 3")).is_ok());
     }
 
     #[test]

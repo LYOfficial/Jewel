@@ -774,6 +774,7 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
         links.first.click()
     expect(page).to_have_url(base + '/' + link)
     expect(page.locator('button[aria-expanded=true]').filter(has_text='verify[')).to_contain_text(ci)
+    expect(page.get_by_text(m['waitingForSandbox'], exact=True)).to_be_visible()
     page.go_back()
     expect(links).to_have_count(3)
     api(permissions, grant(alice), admin)

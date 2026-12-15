@@ -1,6 +1,56 @@
 # Jewel 状态
 
+## 2026-12-15 M7 · SQLite 回环压测
+
+- **已实现**：空数据目录启动、空闲 RSS、100 个并发 Git HTTP 克隆与内容核对、20 个并发创建及排队、一万条真实事件 JSON 和 SSE 回放逐项比对。
+- **测试结果**：`82fa715` Linux 容器（4 CPU 限额、2 GiB、临时内存盘、断网、单轮）代理开/关启动 143.3/127.8 ms，空闲 RSS 18.38/17.91 MB。256 KiB 克隆 100/100，p95 1660.6 ms；排队 20/20，p95 78.6 ms；回放 JSON 154.4 ms、SSE 228.7 ms，内容与顺序一致。
+- **未实现与已知问题**：不含模型执行、外部网络和物理磁盘延迟；尚未比较 PostgreSQL，单轮数据仅为基线。
+- **演示命令**：Linux 上 `cargo build --release --locked -p jewel-server` 后 `python3 scripts/bench-forge.py`。
+
+## 2026-12-15 M7 · 全流程回归与明文检查
+
+- **已实现**：独立 Compose 验收工作流、临时演示环境已知密钥检查，覆盖服务日志、SQLite/WAL、工作机与部署机临时状态及 Docker 登录残留。
+- **测试结果**：`956c343` 的 Web、Agent、Rust CI 均通过；该版本加扫描脚本在 Linux 单轮输出 `No plaintext demo keys: 54 API responses, 13 log rows, 7 checkpoints`、`E2E demo passed (16/16)`。
+- **未实现与已知问题**：只覆盖已知夹具值及部分私钥格式；新工作流仍待 GitHub 托管环境验证。尚未测试真实镜像仓库凭据。
+- **演示命令**：`JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`。
+
+## 2026-12-15 M1 · Git SSH 与分支保护
+
+- **已实现**：可选 Git SSH 监听，个人 Ed25519 公钥登记、移除与审计，仓库克隆窗口显示地址及主机指纹。SSH 和 Smart HTTP 对人类账号按仓库归属、组织角色、可见性授权；允许首次推送初始化，之后保护默认分支和 `main`，隐藏内部引用。网页编辑也检查自定义默认分支。
+- **未实现**：个人访问令牌、全 API 逐仓权限与 webhook。**已知问题**：SSH 仅接受 Ed25519，每个连接一个 Git 命令；移除公钥不打断已启动的传输。HTTP 仍有限制请求体大小的全局中间件。
+- **测试结果**：工作区 build、102 项测试、Clippy、fmt 通过。原生 OpenSSH 与 Git 客户端实测未知、重复和撤销公钥、重启、3 MiB 随机内容 SSH 推送、两种协议克隆与主题分支推送、隐藏引用、强推拒绝与 `trunk` 在线编辑保护。Chromium 在 375/987/1507px 验证地址、指纹、输入检查、公钥登记、重载和移除。Web 构建、类型检查、Prettier 和 npm 审计通过。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `python scripts/test-git-ssh.py`，配置见[运维手册](OPERATIONS.md#git-over-ssh)。
+
+## 2026-12-15 M7 · 首次完整 16 项验收
+
+- **已实现与测试结果**：`82fa715` 在隔离 Linux Compose 单轮输出 `E2E demo passed (16/16)`。第 15 项对两家离线供应商保留签名和 SHA，验证迁入恢复及无调度副作用；第 16 项在 18 次路由变更中通过 200 次 HTTPS 请求。33100 已备份升级至该版本，`/readyz` 返回 `ready`，原登录、3 个仓库、模型、管理和六步迁入页经浏览器确认。`82fa715` 与 `91b309e` 的 GitHub Actions 均成功。
+- **未实现与已知问题**：演示使用脚本模型、供应商夹具与 Pebble；尚未验证真实第三方应用回调和真实模型全程派发。公网测试实例仍使用 HTTP。
+- **演示命令**：`JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`。
+
+## 2026-12-15 M7 · 停机备份、恢复与升级预检
+
+- **已实现**：服务、迁移、备份和恢复共用数据目录互斥锁。备份以 SQLite `VACUUM INTO` 纳入已提交 WAL，保留 bare Git、内部引用与空仓库。v2 清单记录 SHA-256，恢复到空目录并校验数据库、外键和 Git 连通性，激活中断时阻止启动。`migrate` 先在临时副本执行升级。
+- **未实现**：跨节点产物和部署日志备份、在线快照。**已知问题**：v1 清单无摘要，外部写入者需另行停止；主密钥、SSH 密钥与环境配置需分别保管。
+- **测试结果**：工作区 build、101 项测试、Clippy、fmt、OAuth 与双协议 Gateway 通过。临时实例强制结束后完整备份、删除测试数据、拒绝损坏的 SQLite 与 Git 文件、恢复后重启与 Run 历史逐条核对通过。验证活动实例拒绝备份、非空目录拒绝恢复，备份不含初始密码文件、主密钥或自动化令牌。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `python scripts/test-backup.py`，见[备份和升级](OPERATIONS.md#backup-and-restore)。
+
+## 2026-12-15 M11 · 一次性迁入和历史归属
+
+- **已实现**：GitHub/Gitee PAT 发现、组织诊断、只读复制确认、目标与重名预览、私有迁入、队列与取消、分页恢复、Git 分支和标签校验、历史 PR/Issue 与讨论归档、动态归属及未迁移项报告。第 15 项已接入 Compose 演示；用同一镜像的二进制在断网容器内执行破坏性重启测试。
+- **未实现**：OAuth 仓库升级授权、Gitee 令牌刷新、头像缓存、标签与里程碑、失败项单独重试及多仓并行。**已知问题**：真实组织策略未实测，Gitee 不含独立审阅状态；仅统计迁入时默认分支，LFS 对象不迁移。私有是目标可见性设置，实例内尚缺完整的逐仓权限隔离。
+- **测试结果**：Rust 工作区构建、101 项测试、Clippy、fmt、双协议 Gateway、OAuth、Web 类型、Prettier 和构建通过，npm 审计 0。离线 TLS 和 Smart HTTP 测试核对四个仓库的分支、注解标签、签名、合并历史、原编号、OAuth 绑定前后归属、403/429、强停恢复、幂等、无调度副作用及明文检查。Chromium 验证六步向导、取消、SSE、重载、归档与 375/987/1507px。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `python scripts/test-import.py`。网页 **仓库 → 迁入仓库**，见[运维说明](OPERATIONS.md#one-time-repository-imports)。
+
+## 2026-12-15 M11 · 已关联账号的 GitHub/Gitee 登录
+
+- **已实现**：管理员配置与凭据加密、登录与绑定分离、原标签页和会话绑定、单次 state、S256、稳定 ID、已验证邮箱与 GitHub noreply 别名、解绑和审计。旧的自报身份接口已移除，旧数据不授予登录权限。
+- **未实现**：开放注册、头像缓存、迁入授权、仓库发现与历史迁入。**已知问题**：待完成授权仅在单进程内保存，重启需重新发起；Gitee 未明确验证的邮箱不归属。尚未使用真实 OAuth 应用实测。
+- **测试结果**：构建、Rust 101 项测试、Clippy、fmt、Gateway、Web 类型和构建通过，npm 审计 0。离线 TLS 夹具验证两家提供方的 PKCE、会话、同名异 ID、轮换、解绑、SQLite/WAL 和日志明文检查。Chromium 实测配置、关联、登录、解绑、停用及 375/987/1507px 布局。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `python scripts/test-oauth.py`（需 OpenSSL）。网页 `#/admin`、`#/settings`、`#/login`，见[运维说明](OPERATIONS.md#github-and-gitee-sign-in)。
+
 ## 2026-12-15 受管域名、SSH 上游和 HTTPS
+
+- **复验**：200 次 HTTPS 长连接请求跨 18 次路由更新通过。Chromium 实测审批、证书字段、签发与到期、启停、刷新、重复拒绝、删除及三种宽度。`69265c9` CI 成功；33100 备份升级后 `/readyz` 正常，原登录、模型与域名关闭引导可用。
 
 - **已实现**：独立的可选 HTTP/HTTPS 监听、域名后缀与地址核对、部署声明和管理员审批、SSH 回环上游、热更新、Web 域名管理、自定义 PEM、ACME HTTP-01、加密持久化与续期退避。同仓同配置成功发布继承审批；跨仓或配置变更须先删除审批。
 - **未实现**：DNS-01、细分权限、路径与访问策略、域名验证触发回滚、请求速率和指标、整机性能验收。第 15 步 OAuth 迁入尚缺。**已知问题**：每台部署机仅最后一次成功发布可供审批，DNS 仅在审批时检查，端口占用依赖部署机可信。模拟 CA 不代表公网签发。

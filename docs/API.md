@@ -2,7 +2,8 @@
 
 `/api/*` and `/git/*` require authentication even when `JEWEL_API_TOKEN` is
 unset. Use `Authorization: Bearer <session>` after `POST /api/v1/auth/login`
-and the initial password change. `GET /api/v1/auth/status` and login are public.
+and the initial password change. `GET /api/v1/auth/status`, password login,
+OAuth provider listing and the OAuth login handshake are public.
 `JEWEL_API_TOKEN` enables a separate automation credential. PR decisions require
 a human session. Job credentials are limited to their repository's Git fetches;
 gateway credentials apply only to the model chat endpoint for the bound Run.
@@ -12,16 +13,28 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/healthz` | Process health JSON |
 | GET | `/readyz` | Storage-ready JSON |
 | GET | `/metrics` | Public Prometheus text: `jewel_up`, `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total`. Counts persisted records in one SQLite snapshot; retries are part of one Job. Returns 503 if the snapshot fails. |
-| GET | `/api/v1/status` | Build and development status |
+| GET | `/api/v1/status` | Build status and `git_ssh`: `null` or `{port,fingerprint}` |
+| GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |
+| POST | `/api/v1/git-keys` | `{title,public_key}` with a single OpenSSH Ed25519 public key. Returns 201, or 409 for duplicate fingerprint or 32-key limit. |
+| POST | `/api/v1/git-keys/{id}/remove` | Remove own key (204); unknown or other user's key returns 404. |
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Initial password changes must be completed first. |
 | POST | `/api/v1/audit` | Append a JSON audit event |
 | GET/POST | `/api/v1/users` | List or create local user records |
-| GET/POST | `/api/v1/external-identities` | List or record a verified GitHub/Gitee identity link |
+| GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
+| GET | `/api/v1/admin/oauth` | Superadmin: callback addresses and client IDs |
+| POST | `/api/v1/admin/oauth/{provider}` | Superadmin: `{enabled:true,client_id,client_secret}` or `{enabled:false}` to discard credentials |
+| POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` (no Authorization) or `link` (local session). Navigate to `url`, keep `browser` in the initiating tab only. |
+| POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links. Returns a Jewel session token for login or `token:null` for a link. |
+| GET | `/api/v1/external-identities` | Current user's verified links and alias counts. No user-supplied identity assertions. |
+| POST | `/api/v1/external-identities/{provider}/unlink` | Remove own link and aliases while preserving a login method |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
-| GET/POST | `/api/v1/import-jobs` | List or create resumable import jobs |
-| GET/POST | `/api/v1/import-jobs/{id}` | Read or update an import job state and cursor |
-| GET/POST | `/api/v1/import-jobs/{id}/items` | List or queue validated source repositories |
-| POST | `/api/v1/import-jobs/{id}/items/{item_id}/run` | Run a bounded, non-interactive mirror clone |
+| POST | `/api/v1/import-jobs/discover` | `{provider,pat}` → accessible sources, destination owners and organization diagnostics |
+| POST | `/api/v1/import-jobs/preview` | `{access:{provider,pat},repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail` |
+| GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id}`, 409 for changed plans |
+| GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions |
+| GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |
+| POST | `/api/v1/import-jobs/{id}/cancel` | Stop unpublished work and discard the job credential |
+| GET | `/api/v1/pull-requests/{id}/history` | Archived comments, inline notes and provider reviews, separate from Jewel review decisions |
 | GET | `/api/v1/repositories` | List repositories |
 | POST | `/api/v1/repositories` | Create a repository record |
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
@@ -164,5 +177,5 @@ The target receives a Git tar archive (up to 64 MiB) under its node state direct
 
 The controller reconnects with `deploy.reconcile` using the deployment ID, plan ID and revision. A missing journal is fenced against delayed delivery and reported as failure. This requires an upgraded node. The node checks the lease during commands and health checks, and refuses to extend expired leases. A deployment step failure or interruption can trigger rollback even before verification. The journal's `failure_phase` distinguishes `deploy` from `verify`. A standalone `cancel` can return `cancelling`; use `status` to observe `rolling_back`, `rolled_back` or failure. Only configure rollback steps that are safe after a partially executed deployment.
 
-Git-over-SSH transport, fine-grained repository permissions and complete per-user
+Fine-grained repository permissions across all API endpoints and complete per-user
 audit attribution remain pending.

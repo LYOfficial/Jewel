@@ -24,10 +24,15 @@ use thiserror::Error;
 
 mod adaptation;
 mod agents;
+mod git_access;
+pub mod imports;
 pub use agents::AgentClaim;
+pub use git_access::GitKey;
 mod merge_pool;
 pub use merge_pool::Candidate;
 mod models;
+mod oauth;
+pub use oauth::{OAuthClient, ProviderProfile};
 mod proxy;
 pub use models::ModelSelection;
 pub use proxy::ProxyRoute;
@@ -138,6 +143,9 @@ pub struct RunTakeoverRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct PullRequestRecord {
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub origin: imports::Origin,
     pub id: String,
     pub repository_id: String,
     pub repository_owner: String,
@@ -153,6 +161,9 @@ pub struct PullRequestRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct IssueRecord {
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub origin: imports::Origin,
     pub id: String,
     pub repository_id: String,
     pub repository_owner: String,
@@ -167,6 +178,9 @@ pub struct IssueRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct IssueCommentRecord {
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub origin: imports::Origin,
     pub id: String,
     pub issue_id: String,
     pub author: String,
@@ -675,6 +689,9 @@ impl Store {
         reviewer::migrate(&pool).await?;
         merge_pool::migrate(&pool).await?;
         proxy::migrate(&pool).await?;
+        oauth::migrate(&pool).await?;
+        imports::migrate(&pool).await?;
+        git_access::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v4 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
@@ -713,11 +730,48 @@ impl Store {
         Ok(())
     }
 
-    /// Flush the WAL before an operator copies the database for a backup.
-    pub async fn checkpoint(&self) -> Result<(), StoreError> {
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&self.pool)
+    /// Read an existing database without applying migrations. SQLite includes
+    /// committed WAL frames in the snapshot, even after an unclean shutdown.
+    pub async fn offline_snapshot(
+        path: &Path,
+        output: Option<&Path>,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        use sqlx::{Connection, SqliteConnection};
+        let options = SqliteConnectOptions::new().filename(path).read_only(true);
+        let mut db = SqliteConnection::connect_with(&options).await?;
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check(1)")
+            .fetch_one(&mut db)
             .await?;
+        if integrity != "ok"
+            || sqlx::query("PRAGMA foreign_key_check")
+                .fetch_optional(&mut db)
+                .await?
+                .is_some()
+        {
+            return Err(StoreError::InvalidValue(
+                "database integrity check failed".into(),
+            ));
+        }
+        let repos = sqlx::query_as("SELECT owner,name FROM repositories ORDER BY owner,name")
+            .fetch_all(&mut db)
+            .await?;
+        if let Some(out) = output {
+            let dest = out
+                .to_str()
+                .ok_or_else(|| StoreError::InvalidValue("backup path must be UTF-8".into()))?;
+            sqlx::query("VACUUM INTO ?")
+                .bind(dest)
+                .execute(&mut db)
+                .await?;
+        }
+        db.close().await?;
+        Ok(repos)
+    }
+
+    pub async fn preflight_migrations(path: &Path) -> Result<(), StoreError> {
+        let staged = Self::connect(path).await?;
+        staged.pool.close().await;
+        Self::offline_snapshot(path, None).await?;
         Ok(())
     }
 
@@ -1266,7 +1320,7 @@ impl Store {
     }
 
     pub async fn pull_request(&self, id: &str) -> Result<PullRequestRecord, StoreError> {
-        sqlx::query_as("SELECT p.id, p.repository_id, r.owner AS repository_owner, r.name AS repository_name, p.title, p.body, p.source_branch, p.target_branch, p.state, p.created_at, p.updated_at FROM pull_requests p JOIN repositories r ON r.id = p.repository_id WHERE p.id = ?")
+        sqlx::query_as("SELECT * FROM forge_pulls WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -1274,9 +1328,11 @@ impl Store {
     }
 
     pub async fn pull_requests(&self) -> Result<Vec<PullRequestRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT p.id, p.repository_id, r.owner AS repository_owner, r.name AS repository_name, p.title, p.body, p.source_branch, p.target_branch, p.state, p.created_at, p.updated_at FROM pull_requests p JOIN repositories r ON r.id = p.repository_id ORDER BY p.created_at DESC")
-            .fetch_all(&self.pool)
-            .await?)
+        Ok(
+            sqlx::query_as("SELECT * FROM forge_pulls ORDER BY created_at DESC")
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     pub async fn create_issue(
@@ -1313,7 +1369,7 @@ impl Store {
     }
 
     pub async fn issue(&self, id: &str) -> Result<IssueRecord, StoreError> {
-        sqlx::query_as("SELECT i.id, i.repository_id, r.owner AS repository_owner, r.name AS repository_name, i.title, i.body, i.state, i.author, i.created_at, i.updated_at FROM issues i JOIN repositories r ON r.id = i.repository_id WHERE i.id = ?")
+        sqlx::query_as("SELECT * FROM forge_issues WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -1333,7 +1389,7 @@ impl Store {
             return Err(StoreError::InvalidValue("issue fields".into()));
         }
         let result = sqlx::query(
-            "UPDATE issues SET title = ?, body = ?, state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "UPDATE issues SET title = ?, body = ?, state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND id NOT IN (SELECT local_id FROM import_origins)",
         )
         .bind(input.title)
         .bind(input.body)
@@ -1371,13 +1427,11 @@ impl Store {
             .bind(input.body)
             .execute(&self.pool)
             .await?;
-        sqlx::query_as(
-            "SELECT id, issue_id, author, body, created_at FROM issue_comments WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(StoreError::NotFound)
+        sqlx::query_as("SELECT * FROM forge_comments WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
     }
 
     pub async fn issue_comments(
@@ -1390,7 +1444,7 @@ impl Store {
             .await?
             .ok_or(StoreError::NotFound)?;
         Ok(sqlx::query_as(
-            "SELECT id, issue_id, author, body, created_at FROM issue_comments WHERE issue_id = ? ORDER BY created_at ASC, id ASC",
+            "SELECT * FROM forge_comments WHERE issue_id = ? ORDER BY created_at ASC, id ASC",
         )
         .bind(issue_id)
         .fetch_all(&self.pool)
@@ -1402,7 +1456,7 @@ impl Store {
         owner: &str,
         repository: &str,
     ) -> Result<Vec<IssueRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT i.id, i.repository_id, r.owner AS repository_owner, r.name AS repository_name, i.title, i.body, i.state, i.author, i.created_at, i.updated_at FROM issues i JOIN repositories r ON r.id = i.repository_id WHERE r.owner = ? AND r.name = ? ORDER BY i.created_at DESC")
+        Ok(sqlx::query_as("SELECT * FROM forge_issues WHERE repository_owner = ? AND repository_name = ? ORDER BY created_at DESC")
             .bind(owner)
             .bind(repository)
             .fetch_all(&self.pool)
@@ -1428,7 +1482,7 @@ impl Store {
             ));
         }
         let mut transaction = self.pool.begin().await?;
-        let result = sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) SELECT ?, id, ?, ?, ? FROM pull_requests WHERE id = ? AND state = 'open'")
+        let result = sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) SELECT ?, id, ?, ?, ? FROM pull_requests WHERE id = ? AND state = 'open' AND id NOT IN (SELECT local_id FROM import_origins)")
             .bind(id)
             .bind(&user.username)
             .bind(input.decision)
@@ -1525,7 +1579,7 @@ impl Store {
     ) -> Result<PullRequestRecord, StoreError> {
         // Serialize review changes with the final Git CAS, including across server instances.
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let state: String = sqlx::query_scalar("SELECT state FROM pull_requests WHERE id = ?")
+        let state: String = sqlx::query_scalar("SELECT state FROM pull_requests WHERE id = ? AND id NOT IN (SELECT local_id FROM import_origins)")
             .bind(id)
             .fetch_optional(&mut *transaction)
             .await?

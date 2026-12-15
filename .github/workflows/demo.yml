@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Compose acceptance
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '*.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compose-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check Compose and Linux traffic shaping
+        run: |
+          docker compose version
+          docker compose -f docker-compose.yml -f scripts/compose-demo.yml --profile demo config --quiet
+          sudo modprobe sch_netem
+      - name: Run all 16 scenarios and check for plaintext fixture keys
+        env:
+          JEWEL_HTTP_BIND: 127.0.0.1:33134
+          JEWEL_E2E_URL: http://127.0.0.1:33134
+          JEWEL_E2E_NETEM: '1'
+        run: sh scripts/e2e-demo.sh

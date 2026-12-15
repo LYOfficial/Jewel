@@ -12,6 +12,92 @@ The container runs as UID 10001, drops Linux capabilities, uses a read-only
 root filesystem, and writes only to the `/data` volume. It does not mount
 `docker.sock`.
 
+For the isolated 16-scenario acceptance suite use a disposable Linux Docker
+host with Compose, `sch_netem`, Git, curl and Python 3. Run
+`JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
+This builds images, runs a privileged nested demo Engine, checks the temporary
+project for fixture key leakage, then removes its volumes. The Compose acceptance
+workflow runs this suite for code pushes to main and on manual dispatch.
+
+## Git over SSH
+
+Git SSH is off by default. Use a dedicated persistent OpenSSH host key,
+distinct from the worker login key. For example, create it once as the
+container user in the existing volume:
+
+```sh
+docker compose run --rm --no-deps --entrypoint ssh-keygen jewel -q -t ed25519 -N '' -f /data/git_host_ed25519
+docker compose run --rm --no-deps --entrypoint ssh-keygen jewel -lf /data/git_host_ed25519.pub
+```
+
+Keep the key in a separate secure backup. Add a Compose override and recreate
+the service. This example publishes only to the local machine:
+
+```yaml
+services:
+  jewel:
+    ports: ["127.0.0.1:2222:2222"]
+    environment:
+      JEWEL_GIT_SSH_BIND: 0.0.0.0:2222
+      JEWEL_GIT_SSH_HOST_KEY: /data/git_host_ed25519
+      JEWEL_GIT_SSH_PUBLIC_PORT: 2222
+```
+
+Register your **public** key in **个人设置 → SSH 公钥**, then use the SSH URL
+under **克隆**, e.g. `git clone ssh://git@127.0.0.1:2222/admin/demo.git`.
+Compare the server fingerprint with the `ssh-keygen` output before connecting.
+The UI uses the browser hostname and the advertised port (defaults to the bound
+port). Only `git` with Ed25519 authentication is supported. The first push can
+initialize the default branch. Push subsequent work to a topic branch and open
+a PR. An SSH transfer is limited to ten minutes and a 1 GiB input pack. Run
+`python scripts/test-git-ssh.py` after a debug build to exercise both protocols.
+
+## GitHub and Gitee sign-in
+
+Configure `JEWEL_MASTER_KEY` and set `JEWEL_PUBLIC_BASE_URL` to the exact HTTPS
+origin used by browsers (HTTP is allowed on `127.0.0.1` and `[::1]` for local
+testing). Use **管理 → 第三方登录** to copy `/oauth/github/callback` or
+`/oauth/gitee/callback` with that origin, register an OAuth app, then save its
+client ID and secret. Forward callback requests to Jewel without logging query
+strings. The callback must return to the initiating tab within ten minutes.
+
+Both providers start disabled. Sign in locally and use **个人设置 → 关联账号**
+first. Login does not create accounts or grant repository scopes. Changing the
+client credentials or restarting Jewel discards outstanding authorizations.
+Disabling a provider deletes its client credentials but preserves links.
+The offline test uses a temporary local CONNECT fixture and private CA scoped
+to forge requests (`JEWEL_FORGE_PROXY` and `JEWEL_FORGE_CA`); leave both unset
+in production.
+
+## One-time repository imports
+
+Set `JEWEL_MASTER_KEY`, install Git and use HTTPS. In **仓库 → 迁入仓库**
+select GitHub or Gitee and supply a scoped PAT with read access to the desired
+repositories, organization membership, issues and pull requests. Authorize
+the token for SAML SSO where required. Sign-in scopes are independent of this
+operation. Use the personal namespace or an existing organization you manage.
+Inspect the private destination names and size estimate before confirming.
+Read-only sources require separate confirmation; `JEWEL_IMPORT_READONLY=0`
+disables copying them. Progress and reports reopen from `#/imports`.
+
+The single server processes one job at a time, up to 20 repositories per job.
+`JEWEL_IMPORT_MAX_MIB` (1024) limits the declared and staged Git size;
+`JEWEL_IMPORT_BATCH_MIB` (4096) limits the batch estimate. `JEWEL_IMPORT_TIMEOUT`
+(3600 seconds) includes queue time. Reserve additional disk for pack expansion
+and SQLite. History pages are capped at 4 MiB each and 32 MiB per repository.
+On restart, completed repositories and cached pages are reused; an incomplete
+Git transfer restarts. Cancellation keeps published repositories. For a retry,
+submit a fresh preview with **跳过** to skip existing destinations.
+
+The report counts commits reachable from the imported default branch by raw
+author email. A unique verified alias or supported GitHub noreply alias maps
+them to the current account. This is not GitHub's contribution calendar.
+PR and Issue authors use stable provider IDs. LFS objects, Wiki, Release and
+the other resources listed in the report are excluded. Offline test:
+`cargo build --workspace --locked` then `python scripts/test-import.py`
+(Python 3.10+, Git with SSH signing, OpenSSL and ssh-keygen). The Compose
+demo runs this in a disposable networkless container with its own data.
+
 ## Deployment-node containers
 
 Install the matching `jewel-node` on the deployment target and probe it from
@@ -78,16 +164,44 @@ Requests are limited to 2 MiB and 16 concurrent requests per upstream. A 502 ind
 
 ## Backup and restore
 
-Stop the service before restoring. Backups contain `jewel.db`, bare repositories
-under `repos/`, and a manifest. The master key is deliberately excluded and
-must be backed up separately.
+Use a maintenance window. Stop the server and any external writers before
+backup, migration or restore. These commands and `serve` take an exclusive
+data-directory lock. v2 backups contain a consistent SQLite snapshot (including
+committed WAL records and configuration stored in the database), all bare Git
+repositories including internal refs, and a SHA-256 manifest. Keep the master
+key, SSH keys, Compose overrides and environment separately. Worker-side
+artifacts and deployment journals are on the nodes and need their own backups.
+Protect the snapshot as private data; checksums detect damage, not forgery.
 
 ```sh
-docker compose exec jewel jewel backup --output /data/backups/latest
-docker compose down
-docker run --rm -v jewel_jewel-data:/data -v "$PWD/backup:/backup" jewel:local \
-  restore --input /backup
+docker compose stop jewel
+docker compose run --rm --no-deps jewel backup --output /data/backups/pre-upgrade
+docker compose cp jewel:/data/backups/pre-upgrade ./pre-upgrade
+# Preserve a copy off-host; retain the previous image tag and the old volume.
+docker compose build jewel
+docker compose run --rm --no-deps jewel migrate
+docker compose up -d --no-build jewel
+docker compose exec jewel jewel doctor
 ```
+
+The explicit `migrate` command tests migrations on a snapshot before applying
+them to the source. Allow space for an extra database. To roll back, stop the
+new instance and use the previous image with the pre-upgrade snapshot. Restore
+requires an empty target volume and verifies files, SQLite integrity and Git
+connectivity before activation. v1 backups lack checksums. For a local Docker
+installation with a fresh named volume and a readable snapshot:
+
+```sh
+docker volume create jewel-restored
+docker run --rm -v jewel-restored:/data -v "$PWD/pre-upgrade:/backup:ro" \
+  jewel:local restore --input /backup
+```
+
+Point the Compose `jewel-data` volume at the restored external volume and supply
+the original master key before starting. If activation was interrupted the
+`.restore-in-progress` marker blocks startup; keep that volume for diagnosis
+and repeat the restore on a fresh one. Run `python scripts/test-backup.py`
+after a local debug build to exercise crash recovery and a full restore.
 
 ## Diagnostics
 

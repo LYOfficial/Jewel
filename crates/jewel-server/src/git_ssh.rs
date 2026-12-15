@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Personal Git keys and the optional, Git-only SSH listener.
+use super::*;
+use anyhow::ensure;
+use russh::{
+    keys::{self, Algorithm, HashAlg, PublicKey},
+    server::{self, Auth, Msg, Session, VerifiedPublicKey},
+    Channel, ChannelId, MethodKind, MethodSet,
+};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::Semaphore;
+
+fn fingerprint(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string()
+}
+
+async fn human(store: &Store, headers: &HeaderMap) -> Result<String, Response> {
+    match store
+        .session_auth_user(bearer_token(headers).unwrap_or_default())
+        .await
+    {
+        Ok(Some(auth)) if !auth.must_change_password && auth.user.kind == "human" => {
+            Ok(auth.user.id)
+        }
+        Err(error) => Err(store_error(error)),
+        _ => Err(StatusCode::FORBIDDEN.into_response()),
+    }
+}
+
+pub async fn list(
+    State(store): State<Store>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Response> {
+    let user = human(&store, &headers).await?;
+    let items = store.git_keys(&user).await.map_err(store_error)?;
+    Ok(Json(json!({"items":items})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddKey {
+    title: String,
+    public_key: String,
+}
+
+pub async fn add(
+    State(store): State<Store>,
+    headers: HeaderMap,
+    Json(input): Json<AddKey>,
+) -> Result<StatusCode, Response> {
+    let user = human(&store, &headers).await?;
+    let title = input.title.trim();
+    let text = input.public_key.trim();
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"请填写名称和一行 OpenSSH Ed25519 公钥"})),
+        )
+            .into_response()
+    };
+    if title.is_empty()
+        || title.chars().count() > 80
+        || title.chars().any(char::is_control)
+        || text.len() > 4096
+        || text.contains(['\r', '\n'])
+    {
+        return Err(invalid());
+    }
+    let key = PublicKey::from_openssh(text).map_err(|_| invalid())?;
+    if key.algorithm() != Algorithm::Ed25519 {
+        return Err(invalid());
+    }
+    store
+        .add_git_key(&user, title, &fingerprint(&key))
+        .await
+        .map_err(|err| match err {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"公钥已登记或已达到 32 把上限"})),
+            )
+                .into_response(),
+            _ => store_error(err),
+        })?;
+    Ok(StatusCode::CREATED)
+}
+
+pub async fn remove(
+    State(store): State<Store>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Response> {
+    let user = human(&store, &headers).await?;
+    store
+        .remove_git_key(&user, &id)
+        .await
+        .map_err(store_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub fn default_ref(repo: &FsPath) -> Result<String> {
+    let head = std::fs::read_to_string(repo.join("HEAD"))?;
+    let branch = head
+        .trim_end()
+        .strip_prefix("ref: refs/heads/")
+        .context("expected symbolic HEAD")?;
+    jewel_git::validate_branch(branch)?;
+    Ok(format!("refs/heads/{branch}"))
+}
+
+// Don't let an idle first push block unrelated repositories. The data root
+// is exclusively locked by the server, so this reservation is process-local.
+static SEEDING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+pub struct Seed(PathBuf);
+impl Drop for Seed {
+    fn drop(&mut self) {
+        SEEDING.lock().unwrap().remove(&self.0);
+    }
+}
+
+// Share receive policy across SSH and Smart HTTP. Recheck at RPC time, not
+// just when advertising. A freshly initialized branch can be seeded once.
+pub async fn pack(repo: &FsPath, command: &str) -> Result<(TokioCommand, Option<Seed>)> {
+    let mut guard = None;
+    let mut git = TokioCommand::new("git");
+    git.args([
+        "-c",
+        "transfer.hideRefs=refs/jewel/",
+        "-c",
+        "receive.fsckObjects=true",
+        "-c",
+        "receive.maxInputSize=1g",
+    ]);
+    if command == "receive-pack" {
+        let head = default_ref(repo)?;
+        if head != "refs/heads/main" {
+            git.args(["-c", "receive.hideRefs=refs/heads/main"]);
+        }
+        let exists = || async {
+            let output = TokioCommand::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["show-ref", "--verify", "--quiet", &head])
+                .kill_on_drop(true)
+                .status()
+                .await?;
+            ensure!(matches!(output.code(), Some(0 | 1)), "cannot read HEAD");
+            Ok::<bool, anyhow::Error>(output.success())
+        };
+        if !exists().await? {
+            let path = repo.canonicalize()?;
+            ensure!(
+                SEEDING.lock().unwrap().insert(path.clone()),
+                "repository initialization in progress"
+            );
+            let lock = Seed(path);
+            if !exists().await? {
+                guard = Some(lock);
+            }
+        }
+        if guard.is_none() {
+            git.arg("-c").arg(format!("receive.hideRefs={head}"));
+        }
+    }
+    git.arg(command).kill_on_drop(true);
+    Ok((git, guard))
+}
+
+#[derive(Clone, Serialize)]
+pub struct Endpoint {
+    port: u16,
+    fingerprint: String,
+}
+
+pub async fn start(store: Store) -> Result<Option<Endpoint>> {
+    let Some(bind) = std::env::var_os("JEWEL_GIT_SSH_BIND") else {
+        return Ok(None);
+    };
+    let path = std::env::var_os("JEWEL_GIT_SSH_HOST_KEY")
+        .context("set JEWEL_GIT_SSH_HOST_KEY for Git SSH")?;
+    let host = keys::load_secret_key(PathBuf::from(path), None).context("load Git SSH host key")?;
+    let listener = TokioListener::bind(bind.to_str().context("invalid Git SSH address")?)
+        .await
+        .context("bind Git SSH")?;
+    let endpoint = Endpoint {
+        port: std::env::var("JEWEL_GIT_SSH_PUBLIC_PORT")
+            .map_or(Ok(listener.local_addr()?.port()), |p| p.parse())?,
+        fingerprint: fingerprint(host.public_key()),
+    };
+    ensure!(endpoint.port != 0, "invalid Git SSH public port");
+    let config = Arc::new(server::Config {
+        keys: vec![host],
+        methods: MethodSet::from([MethodKind::PublicKey].as_slice()),
+        max_auth_attempts: 4,
+        inactivity_timeout: Some(Duration::from_secs(90)),
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        nodelay: true,
+        ..Default::default()
+    });
+    tracing::info!(port=endpoint.port, fingerprint=%endpoint.fingerprint,"Git SSH ready");
+    tokio::spawn(async move {
+        let slots = Arc::new(Semaphore::new(64));
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                continue;
+            };
+            let client = Client {
+                store: store.clone(),
+                identity: None,
+                channel: None,
+                task: None,
+                v2: false,
+            };
+            let config = config.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                if let Ok(Ok((_handle, session))) = timeout(
+                    Duration::from_secs(10),
+                    server::start_stream(config, socket, client),
+                )
+                .await
+                {
+                    let _ = timeout(Duration::from_secs(660), session).await;
+                }
+            });
+        }
+    });
+    Ok(Some(endpoint))
+}
+
+struct Client {
+    store: Store,
+    identity: Option<(String, String)>,
+    channel: Option<Channel<Msg>>,
+    task: Option<AbortOnDrop>,
+    v2: bool,
+}
+
+fn parse(data: &[u8]) -> Option<(&'static str, &str, &str)> {
+    let (cmd, path) = std::str::from_utf8(data).ok()?.split_once(' ')?;
+    let cmd = match cmd {
+        "git-upload-pack" => "upload-pack",
+        "git-receive-pack" => "receive-pack",
+        _ => return None,
+    };
+    let path = path
+        .strip_prefix('\'')?
+        .strip_suffix('\'')?
+        .strip_suffix(".git")?;
+    let (owner, name) = path.strip_prefix('/').unwrap_or(path).split_once('/')?;
+    bare_repo_path(FsPath::new(""), owner, name).ok()?;
+    Some((cmd, owner, name))
+}
+
+impl server::Handler for Client {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == "git" && key.algorithm == &Algorithm::Ed25519 {
+            let fp = fingerprint(key.public_key);
+            if let Ok(Some(id)) = self.store.git_key_owner(&fp).await {
+                self.identity = Some((id, fp));
+                return Ok(Auth::Accept);
+            }
+        }
+        Ok(Auth::reject())
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if self.identity.is_some() && self.channel.is_none() && self.task.is_none() {
+            self.channel = Some(channel);
+            reply.accept().await;
+        }
+        Ok(())
+    }
+
+    async fn env_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name == "GIT_PROTOCOL"
+            && value == "version=2"
+            && self.channel.as_ref().is_some_and(|c| c.id() == id)
+        {
+            self.v2 = true;
+            session.channel_success(id)
+        } else {
+            session.channel_failure(id)
+        }
+    }
+
+    async fn shell_request(
+        &mut self,
+        id: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(id)
+    }
+
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let Some((cmd, owner, name)) = parse(data) else {
+            return session.channel_failure(id);
+        };
+        let Some((user, fp)) = &self.identity else {
+            return session.channel_failure(id);
+        };
+        if self.store.git_key_owner(fp).await.ok().flatten().as_ref() != Some(user)
+            || !self
+                .store
+                .git_access(user, owner, name, cmd == "receive-pack")
+                .await
+                .unwrap_or(false)
+        {
+            return session.channel_failure(id);
+        }
+        let Ok(repo) = browse_repository_path(owner, name) else {
+            return session.channel_failure(id);
+        };
+        let Some(channel) = self.channel.take().filter(|c| c.id() == id) else {
+            return session.channel_failure(id);
+        };
+        session.channel_success(id)?;
+        let v2 = self.v2;
+        self.task = Some(AbortOnDrop(tokio::spawn(async move {
+            let (mut rx, tx) = channel.split();
+            let work = async {
+                let (mut process, _guard) = pack(&repo, cmd).await?;
+                if v2 {
+                    process.env("GIT_PROTOCOL", "version=2");
+                }
+                let mut child = process
+                    .arg("--")
+                    .arg(repo)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                let mut stdin = child.stdin.take().unwrap();
+                let mut stdout = child.stdout.take().unwrap();
+                let mut writer = tx.make_writer();
+                let send = async move { tokio::io::copy(&mut rx.make_reader(), &mut stdin).await };
+                let receive = async {
+                    tokio::io::copy(&mut stdout, &mut writer).await?;
+                    writer.flush().await?;
+                    child.wait().await
+                };
+                tokio::pin!(receive);
+                let status = tokio::select! {
+                    done=&mut receive => done?,
+                    sent=send => {sent?;receive.await?}
+                };
+                Ok::<_, anyhow::Error>(status.success())
+            };
+            let success = matches!(timeout(Duration::from_secs(600), work).await, Ok(Ok(true)));
+            let _ = tx.eof().await;
+            let _ = tx.exit_status(u32::from(!success)).await;
+            let _ = tx.close().await;
+        })));
+        Ok(())
+    }
+}

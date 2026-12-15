@@ -1,11 +1,36 @@
 # Security model and current hardening
 
+The disposable Compose acceptance run checks its own generated credentials and
+fixture markers in API responses, joined job logs, checkpoints, service logs,
+SQLite/WAL and node user/temporary files. It also checks for persistent Docker
+login files. These checks cover known values and key formats, not arbitrary
+secrets. The offline OAuth and import fixtures check their own credentials.
+
 ## Boundaries
 
-* Model credentials, ACME accounts and proxy certificate material are encrypted
+* Model credentials, OAuth client secrets, ACME accounts and proxy certificate material are encrypted
   with the store master key. The API omits secrets from read responses.
-* Git and remote command boundaries use validated paths and argv arrays rather
-  than shell strings.
+* OAuth sign-in requires a previously linked provider ID. Neither email nor
+  login name authorizes access. Old caller-supplied identity records cannot
+  authenticate. Single-use state binds provider, client generation, tab and
+  (for linking) local session. Login access tokens are discarded after profile
+  retrieval. A verified email is an attribution hint, not a login credential.
+* Import jobs require an authenticated user. A queued PAT is encrypted with
+  the job ID as associated data and discarded at termination. Git receives
+  the credential through a child-only environment and `GIT_ASKPASS`, not
+  argv, remote configuration or a URL. Same-UID processes on the server are
+  trusted. Fetch allows HTTPS to the fixed forge only, disables redirects,
+  global credential helpers and hooks, and never checks out imported code.
+  Archived reviews are not Jewel approvals. Review imported code before
+  binding models or arranging execution on workers.
+* The optional Git SSH listener accepts signed Ed25519 authentication as `git`.
+  It stores unique SHA-256 fingerprints, audits changes, and rechecks key ownership
+  and repository access before starting a single Git command. Removal does not
+  interrupt a transfer already in progress. No shell or forwarding is provided.
+  Git SSH and human Smart HTTP sessions use personal ownership, organization roles
+  and repository visibility. The deployment credential remains instance-wide.
+  Both transports hide `refs/jewel/` and block direct changes to an initialized
+  default branch and `main`. Hidden refs are not an object confidentiality boundary.
 * Agent tool policy, prompt data filtering, checkpoint redaction, host-key
   confirmation, and bubblewrap-before-Docker selection are explicit policies.
 * Keep deployment nodes separate from job workers. Only the deployment node
@@ -23,6 +48,6 @@
 
 ## Threats still requiring implementation
 
-Fine-grained repository and Run permissions, Git over SSH, request rate limits,
+Fine-grained repository and Run permissions across all APIs, request rate limits,
 OS-level isolation of untrusted jobs and Agents, workspace secret scanning,
-deployment-time listener auditing and OAuth import isolation remain incomplete.
+deployment-time listener auditing and OAuth scope upgrades remain incomplete.

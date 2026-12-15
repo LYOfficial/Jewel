@@ -6,6 +6,8 @@ import { subscribe } from "./replay";
 import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
 import { ProxyPanel } from "./ProxyPanel";
+import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
+import { ImportPage, HistoricalPull, type Origin, attribution } from "./ImportPage";
 
 type Repository = {
   id: string;
@@ -100,7 +102,7 @@ type Deployment = {
   created_at: string;
   updated_at: string;
 };
-type PullRequest = {
+type PullRequest = Origin & {
   id: string;
   repository_id: string;
   repository_owner: string;
@@ -113,7 +115,7 @@ type PullRequest = {
   created_at: string;
   updated_at: string;
 };
-type Issue = {
+type Issue = Origin & {
   id: string;
   repository_id: string;
   repository_owner: string;
@@ -125,7 +127,7 @@ type Issue = {
   created_at: string;
   updated_at: string;
 };
-type IssueComment = { id: string; issue_id: string; author: string; body: string; created_at: string };
+type IssueComment = Origin & { id: string; issue_id: string; author: string; body: string; created_at: string };
 type DiffSummary = {
   source_branch: string;
   target_branch: string;
@@ -143,7 +145,7 @@ type Review = {
   source_oid: string | null;
   target_oid: string | null;
 };
-type Status = { name: string; status: string; version: string };
+type Status = { name: string; status: string; version: string; git_ssh?: { port: number; fingerprint: string } | null };
 type User = { id: string; username: string; display_name: string; kind: string; created_at: string };
 type AuthResult = { token: string; user: User; is_superadmin: boolean; must_change_password: boolean };
 type FormModalName = "task" | "repo" | "server" | "model";
@@ -438,13 +440,14 @@ function Layout({
   const [menu, setMenu] = useState(false);
   useEffect(() => setMenu(false), [path]);
   const avatar = Array.from(username)[0]?.toUpperCase() || "J";
-  const active = path.startsWith("/r/")
-    ? "/repos"
-    : path.startsWith("/run")
-      ? "/runs"
-      : path.startsWith("/pr")
-        ? "/repos"
-        : path;
+  const active =
+    path.startsWith("/r/") || path.startsWith("/imports")
+      ? "/repos"
+      : path.startsWith("/run")
+        ? "/runs"
+        : path.startsWith("/pr")
+          ? "/repos"
+          : path;
   return (
     <div className="grid min-h-screen grid-cols-[88px_minmax(0,1fr)] bg-[var(--bg)] max-[820px]:block">
       <aside
@@ -1599,10 +1602,17 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
         title="仓库"
         description="代码、Issue、Pull Request 和 Agent 运行都围绕仓库组织。"
         action={
-          <button className="j-btn j-btn-primary" onClick={onNewRepo}>
-            <Icon name="plus" size={16} />
-            新建仓库
-          </button>
+          <div className="flex flex-wrap gap-2">
+            {data.identity && (
+              <a className="j-btn" href="#/imports">
+                迁入仓库
+              </a>
+            )}
+            <button className="j-btn j-btn-primary" onClick={onNewRepo}>
+              <Icon name="plus" size={16} />
+              新建仓库
+            </button>
+          </div>
         }
       />
       <div className="j-card">
@@ -1730,7 +1740,7 @@ function RepositoryPage({
       ) : tab === "settings" ? (
         <RepoSettings repo={repo} data={data} api={api} />
       ) : tab === "issues" ? (
-        <IssuesPage api={api} owner={owner} name={name} author={data.identity?.user.username} />
+        <IssuesPage api={api} owner={owner} name={name} />
       ) : tab === "commits" ? (
         <RepositoryCommits api={api} owner={owner} name={name} defaultBranch={repo.default_branch} />
       ) : tab === "branches" ? (
@@ -2250,7 +2260,8 @@ function RepositoryCommits({
             >
               <b className="block text-sm">{item.subject}</b>
               <small className="font-mono text-xs text-[var(--muted)]">
-                {item.id.slice(0, 12)} · {item.author_name} &lt;{item.author_email}&gt; · {time(item.authored_at)}
+                {item.id.slice(0, 12)} · {item.author_name} &lt;
+                {item.author_email}&gt; · {time(item.authored_at)}
               </small>
             </div>
           ))
@@ -2317,7 +2328,11 @@ function PullRequestList({ data, owner, name }: { data: DataState; owner: string
               <Icon name="pr" size={18} />
             </IconBox>
             <span className="min-w-0 flex-1">
-              <b className="block truncate">{pr.title}</b>
+              <b className="block truncate">
+                {pr.original_number && `#${pr.original_number} · `}
+                {pr.title}
+              </b>
+              {pr.source_provider && <small className="block text-[var(--muted)]">{attribution(pr)}</small>}
               <small className="text-xs text-[var(--muted)]">
                 {pr.source_branch} → {pr.target_branch} · {time(pr.updated_at)}
               </small>
@@ -2335,9 +2350,7 @@ function IssuesPage({
   api,
   owner,
   name,
-  author,
 }: {
-  author?: string;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
   owner: string;
   name: string;
@@ -2388,7 +2401,7 @@ function IssuesPage({
     try {
       const issued = await api<Issue>(base, {
         method: "POST",
-        body: JSON.stringify({ title: draftTitle, body: draftBody, author }),
+        body: JSON.stringify({ title: draftTitle, body: draftBody }),
       });
       setDraftTitle("");
       setDraftBody("");
@@ -2436,7 +2449,7 @@ function IssuesPage({
     try {
       await api<IssueComment>(`/api/v1/issues/${encodeURIComponent(selected.id)}/comments`, {
         method: "POST",
-        body: JSON.stringify({ body: comment, author }),
+        body: JSON.stringify({ body: comment }),
       });
       setComment("");
       loadComments(selected);
@@ -2472,11 +2485,14 @@ function IssuesPage({
               >
                 <div className="flex items-center gap-2">
                   <Chip value={issue.state} />
-                  <b>{issue.title}</b>
+                  <b className="min-w-0 break-words">
+                    {issue.original_number && `#${issue.original_number} · `}
+                    {issue.title}
+                  </b>
                   <span className="ml-auto text-xs text-[var(--muted)]">{time(issue.created_at)}</span>
                 </div>
                 <p className="mt-2 line-clamp-2 text-sm text-[var(--muted)]">{issue.body || "无描述"}</p>
-                <small className="mt-2 block text-xs text-[var(--faint)]">由 {issue.author} 创建</small>
+                <small className="mt-2 block text-xs text-[var(--faint)]">由 {attribution(issue)} 创建</small>
               </button>
             ))
           ) : (
@@ -2493,14 +2509,20 @@ function IssuesPage({
                 <Chip value={selected.state} />
                 <small className="ml-2 text-xs text-[var(--muted)]">{time(selected.updated_at)}</small>
               </div>
-              <div className="flex gap-2">
-                <button className="j-btn j-btn-sm" onClick={() => setEditing((value) => !value)}>
-                  {editing ? "取消编辑" : "编辑"}
-                </button>
-                <button className="j-btn j-btn-sm" onClick={toggleState}>
-                  {selected.state === "open" ? "关闭 Issue" : "重新打开"}
-                </button>
-              </div>
+              {selected.source_provider ? (
+                <a className="j-btn j-btn-sm" href={selected.source_url} target="_blank" rel="noreferrer">
+                  查看原文
+                </a>
+              ) : (
+                <div className="flex gap-2">
+                  <button className="j-btn j-btn-sm" onClick={() => setEditing((value) => !value)}>
+                    {editing ? "取消编辑" : "编辑"}
+                  </button>
+                  <button className="j-btn j-btn-sm" onClick={toggleState}>
+                    {selected.state === "open" ? "关闭 Issue" : "重新打开"}
+                  </button>
+                </div>
+              )}
             </div>
             <div className="space-y-3 p-[18px]">
               <h2 className="text-lg font-bold">
@@ -2528,7 +2550,7 @@ function IssuesPage({
                 <h3 className="text-sm font-semibold">评论 · {comments.length}</h3>
                 {comments.map((item) => (
                   <div className="mt-2 rounded-lg bg-[var(--bg2)] p-3 text-sm" key={item.id}>
-                    <b>{item.author}</b>
+                    <b>{attribution(item)}</b>
                     <small className="ml-2 text-xs text-[var(--muted)]">{time(item.created_at)}</small>
                     <p className="mt-1 whitespace-pre-wrap text-[var(--muted)]">{item.body}</p>
                   </div>
@@ -2751,7 +2773,7 @@ function PullRequestPage({
 }) {
   const [diff, setDiff] = useState<DiffSummary | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
-  const pullRequestId = detail?.pullRequest.id;
+  const pullRequestId = detail?.pullRequest.source_provider ? undefined : detail?.pullRequest.id;
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const [comment, setComment] = useState("");
@@ -2784,6 +2806,7 @@ function PullRequestPage({
   }, [api, pullRequestId, revision, open, candidate?.source_oid, candidate?.target_oid]);
   if (!detail) return <Empty title="Pull Request 不存在" detail="请从仓库的 Pull Request 列表选择有效记录。" />;
   const { pullRequest: pr, reviews } = detail;
+  if (pr.source_provider) return <HistoricalPull api={api} pr={pr} key={pr.id} />;
   const current = (r: Review) => !!diff && r.source_oid === diff.source_oid && r.target_oid === diff.target_oid;
   const decide = async (decision: string, command?: string) => {
     if (!diff || busy) return;
@@ -2882,7 +2905,10 @@ function PullRequestPage({
                   </p>
                   {candidate && (
                     <>
-                      <p>必需测试：{candidate.job_state ? <Chip value={candidate.job_state} /> : "尚未安排"}</p>
+                      <p>
+                        必需测试：
+                        {candidate.job_state ? <Chip value={candidate.job_state} /> : "尚未安排"}
+                      </p>
                       {candidate.job_id && (
                         <p className="font-mono text-xs">
                           Job {shortId(candidate.job_id)} · tree {candidate.tree_oid && shortId(candidate.tree_oid)}
@@ -3089,7 +3115,8 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
       {expanded && (
         <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs">
           <p>
-            并发容量：{server.capacity} · 标签：{server.labels === "[]" ? "无" : server.labels}
+            并发容量：{server.capacity} · 标签：
+            {server.labels === "[]" ? "无" : server.labels}
           </p>
           <p>主机指纹：{server.host_key_fingerprint || "未设置"}</p>
           {result && (
@@ -3324,7 +3351,7 @@ function DeploymentsPage({ data }: { data: DataState }) {
   );
 }
 
-function AdminPage({ data }: { data: DataState }) {
+function AdminPage({ data, api }: { data: DataState; api: Api }) {
   return (
     <>
       <PageHead title="管理" description={`Jewel ${data.status?.version} · 当前实例的用户和组织`} />
@@ -3376,11 +3403,139 @@ function AdminPage({ data }: { data: DataState }) {
           </div>
         </div>
       </div>
+      {data.identity?.is_superadmin && <OAuthAdmin api={api} />}
     </>
   );
 }
 
+type GitKey = { id: string; title: string; fingerprint: string; created_at: string };
+
+function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
+  const [keys, setKeys] = useState<GitKey[]>([]);
+  const [adding, setAdding] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const endpoint = "/api/v1/git-keys";
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      const response = await api<{ items: GitKey[] }>(endpoint, { signal });
+      if (!signal?.aborted) setKeys(response.items);
+    },
+    [api],
+  );
+  useEffect(() => {
+    const controller = new AbortController();
+    load(controller.signal).catch((e) => {
+      if (!controller.signal.aborted) setError(e.message);
+    });
+    return () => controller.abort();
+  }, [load]);
+  async function change(key?: GitKey, form?: FormData) {
+    if (key && !confirm(`移除“${key.title}”？使用这把公钥的新连接将无法访问仓库。`)) return;
+    const public_key = String(form?.get("public_key") ?? "").trim();
+    if (form && !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(public_key)) {
+      setError("请粘贴以 ssh-ed25519 开头的一行公钥，切勿填写私钥。");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await api(key ? `${endpoint}/${key.id}/remove` : endpoint, {
+        method: "POST",
+        body: form ? JSON.stringify({ title: form.get("title"), public_key }) : undefined,
+      });
+      setAdding(false);
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="j-card min-w-0">
+      <CardHead title="SSH 公钥" />
+      <div className="space-y-3 p-[18px] text-sm">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="flex-1 text-[var(--muted)]">
+            {enabled ? "使用 Ed25519 公钥克隆和推送仓库。" : "此实例尚未启用 Git SSH，可先登记公钥。"}
+          </span>
+          {!adding && (
+            <button
+              className="j-btn j-btn-sm"
+              disabled={busy}
+              onClick={() => {
+                setError("");
+                setAdding(true);
+              }}
+            >
+              添加公钥
+            </button>
+          )}
+        </div>
+        {keys.map((key) => (
+          <div className="flex items-center gap-3 border-t border-[var(--line2)] pt-3" key={key.id}>
+            <div className="min-w-0 flex-1 break-all">
+              <b>{key.title}</b>
+              <div className="mt-1 font-mono text-xs text-[var(--muted)]">{key.fingerprint}</div>
+            </div>
+            <button className="j-btn j-btn-sm" disabled={busy} onClick={() => void change(key)}>
+              移除
+            </button>
+          </div>
+        ))}
+        {adding && (
+          <form
+            className="space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void change(undefined, new FormData(event.currentTarget));
+            }}
+          >
+            <Field label="公钥名称">
+              <input name="title" className="j-input" required maxLength={80} placeholder="例如：工作电脑" />
+            </Field>
+            <Field label="Ed25519 公钥">
+              <textarea
+                name="public_key"
+                className="j-input font-mono text-xs"
+                rows={3}
+                required
+                maxLength={4096}
+                placeholder="ssh-ed25519 AAAA…"
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                className="j-btn j-btn-sm"
+                disabled={busy}
+                onClick={() => {
+                  setAdding(false);
+                  setError("");
+                }}
+              >
+                取消
+              </button>
+              <button className="j-btn j-btn-sm j-btn-primary" disabled={busy}>
+                保存公钥
+              </button>
+            </div>
+          </form>
+        )}
+        {error && (
+          <p role="alert" className="text-[var(--bad)]">
+            {error}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function SettingsPage({
+  api,
+  sshEnabled,
   theme,
   onTheme,
   onToken,
@@ -3388,6 +3543,8 @@ function SettingsPage({
   mustChangePassword,
   onChangePassword,
 }: {
+  api?: Api;
+  sshEnabled: boolean;
   theme: "light" | "dark";
   onTheme: () => void;
   onToken: () => void;
@@ -3462,6 +3619,8 @@ function SettingsPage({
               </button>
             </div>
           </div>
+          {api && !mustChangePassword && <OAuthButtons api={api} link />}
+          {api && !mustChangePassword && <GitKeys api={api} enabled={sshEnabled} />}
           <div className="j-card">
             <CardHead title="外观" />
             <div className="flex items-center gap-3 p-[18px] text-sm">
@@ -3478,10 +3637,12 @@ function SettingsPage({
 }
 
 function LoginPage({
+  api,
   onLogin,
   onToken,
   error,
 }: {
+  api: Api;
   onLogin: (username: string, password: string) => void;
   onToken: () => void;
   error: string | null;
@@ -3522,6 +3683,7 @@ function LoginPage({
       <button className="j-btn j-btn-primary mt-5 w-full" type="submit">
         登录
       </button>
+      <OAuthButtons api={api} />
       <button className="j-btn mt-2 w-full" type="button" onClick={onToken}>
         使用部署令牌连接
       </button>
@@ -3644,6 +3806,7 @@ function UtilityModal({
       ? `/git/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}.git`
       : "/git/<owner>/<repository>.git";
   const cloneUrl = typeof window === "undefined" ? clonePath : `${window.location.origin}${clonePath}`;
+  const ssh = data.status?.git_ssh;
   const title = type === "clone" ? "克隆仓库" : "通知中心";
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
@@ -3659,12 +3822,10 @@ function UtilityModal({
         </div>
         {type === "clone" ? (
           <div className="space-y-4 p-6">
-            <p className="text-sm text-[var(--muted)]">
-              使用 Git Smart HTTP 访问仓库。实际仓库路径会按当前仓库页生成。
-            </p>
+            <p className="text-sm text-[var(--muted)]">推送首个提交后，请通过拉取请求更新默认分支。</p>
             <div>
               <label className="mb-1.5 block text-xs font-semibold text-[var(--muted)]">
-                Git 克隆地址
+                Git Smart HTTP
                 <input
                   className="j-input mt-2 font-mono text-xs"
                   readOnly
@@ -3673,7 +3834,24 @@ function UtilityModal({
                 />
               </label>
             </div>
-            <p className="text-xs text-[var(--faint)]">需要认证时，请使用已配置的 Jewel API 令牌作为凭据。</p>
+            <p className="text-xs text-[var(--faint)]">HTTP 请求需携带 Jewel Bearer 令牌。</p>
+            {ssh && owner && repository && (
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-[var(--muted)]">
+                  Git SSH
+                  <input
+                    readOnly
+                    className="j-input mt-2 font-mono text-xs"
+                    value={`ssh://git@${location.hostname}:${ssh.port}/${owner}/${repository}.git`}
+                    onFocus={(e) => e.target.select()}
+                  />
+                </label>
+                <p className="break-all text-xs text-[var(--muted)]">主机指纹：{ssh.fingerprint}</p>
+                <a href="#/settings" className="text-xs text-[var(--brand)]">
+                  管理 SSH 公钥
+                </a>
+              </div>
+            )}
           </div>
         ) : (
           <div className="p-6">
@@ -4282,12 +4460,19 @@ export default function JewelApp() {
     const storedTheme = localStorage.getItem("jewel_theme");
     setToken(storedToken);
     if (storedTheme === "dark") setTheme("dark");
+    const finish = finishOAuth(api);
     readRoute();
     window.addEventListener("hashchange", readRoute);
-    if (storedToken) void load();
+    if (finish)
+      void finish.catch(async (e) => {
+        if (storedToken) await load();
+        setApiError(e instanceof Error ? e.message : "授权失败");
+        setLoaded(true);
+      });
+    else if (storedToken) void load();
     else setLoaded(true);
     return () => window.removeEventListener("hashchange", readRoute);
-  }, [load, readRoute]);
+  }, [api, load, readRoute]);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("jewel_theme", theme);
@@ -4530,13 +4715,15 @@ export default function JewelApp() {
   if (!token)
     return (
       <main className="px-4">
-        <LoginPage onLogin={login} onToken={() => setModal("token")} error={apiError} />
+        <LoginPage api={api} onLogin={login} onToken={() => setModal("token")} error={apiError} />
         {tokenDialog}
       </main>
     );
   const username = data.identity?.user.username || "API 令牌";
   const settings = (
     <SettingsPage
+      api={data.identity ? api : undefined}
+      sshEnabled={!!data.status?.git_ssh}
       theme={theme}
       onTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
       onToken={() => setModal("token")}
@@ -4588,6 +4775,8 @@ export default function JewelApp() {
       />
     );
   else if (path === "/repos") content = <RepositoriesPage data={data} onNewRepo={() => setModal("repo")} />;
+  else if (path === "/imports" || path.startsWith("/imports/"))
+    content = <ImportPage key={path} api={api} id={path.split("/")[2]} refresh={load} />;
   else if (path.startsWith("/r/"))
     content = (
       <RepositoryPage
@@ -4641,7 +4830,7 @@ export default function JewelApp() {
       <ModelsPage api={api} data={data} setup={path.split("/")[2]} onAdd={() => setModal("model")} reload={load} />
     );
   else if (path === "/deploys") content = <DeploymentsPage data={data} />;
-  else if (path === "/admin") content = <AdminPage data={data} />;
+  else if (path === "/admin") content = <AdminPage api={api} data={data} />;
   else if (path === "/settings" || path === "/login") content = settings;
   else if (path === "/setup") content = <SetupPage onToken={() => setModal("token")} />;
   else if (path === "/states") content = <StatesPage />;

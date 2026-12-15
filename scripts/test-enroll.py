@@ -27,6 +27,11 @@ def main(base, role, name, fingerprint):
             response = error
         with response:
             result = json.load(response)
+            if response.status == 422 and result.get('error') == 'node_incompatible':
+                logs = subprocess.check_output(['docker', 'compose', 'logs', '--tail', '30', 'jewel'], text=True)
+                for stage in ('platform', 'digest', 'startup'):
+                    if f'node {stage} check failed' in logs:
+                        print(f'{role} node {stage} check failed', file=sys.stderr)
             assert response.status == expected, (role, response.status, result.get('error'))
             assert 'login' not in result and 'password' not in result and 'private_key' not in result
             return result

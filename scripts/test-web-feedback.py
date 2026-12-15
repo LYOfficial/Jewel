@@ -197,6 +197,14 @@ def check_review(page, directory, admin):
     diff = api(path + '/diff', token=admin)
     assert (diff['source_oid'], diff['target_oid']) == (source, target)
     assert diff['merge_oid'] == git('--git-dir=' + str(repo), 'rev-parse', 'main')
+    actor = api('auth/me', token=admin)['identity']['user']['id']
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        actions = [json.loads(row[0]) for row in db.execute(
+            'SELECT event FROM audit_log WHERE event LIKE ? ORDER BY id', ('%' + pr + '%',))]
+        review, merge = [a for a in actions if a.get('event') in ('pull_request.reviewed', 'pull_request.merged')]
+        assert review['decision'] == 'approve' and review['actor'] == merge['actor'] == actor
+        assert (review['source_oid'], review['target_oid'], merge['merge_oid']) == (source, target, diff['merge_oid'])
+        assert 'approved revision' not in json.dumps(actions)
     print('Mobile review, signed-in pinned checkpoint, merge and historical diff after branch deletion OK')
 
 

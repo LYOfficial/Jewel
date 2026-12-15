@@ -157,6 +157,25 @@ def exercise(directory, admin, password, browser):
     assert api(path, token=user)['can_control'] is True
     api(path + '/transition', dict(state='Working', message='start'), user, 403)
     api(path + '/takeover', dict(holder='bob', lease_seconds=60), user, 403)
+    audit_user = api('auth/me', token=admin)['identity']['user']['id']
+    extra = api('tasks/' + task + '/runs', {}, user, 201)['id']
+    transitions = 'runs/' + extra + '/transition'
+    api(transitions, dict(state='Queued', message='queued by automation'), static)
+    api(transitions, dict(state='Paused', message='inspect before running', actor=alice), admin)
+    api(transitions, dict(state='Paused', message='duplicate'), admin, 409)
+    api('audit', dict(event='run.transition', actor=alice, run_id=extra, sequence=3), static, 202)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        rows = db.execute('''WITH records AS (SELECT CASE WHEN json_valid(event) THEN event END AS e FROM audit_log)
+            SELECT e->>'$.actor', e->>'$.event', r.message FROM records LEFT JOIN run_events r
+            ON r.run_id=e->>'$.run_id' AND r.sequence=e->>'$.sequence'
+            WHERE e->>'$.run_id'=? AND e->>'$.event' IN ('run.created','run.transition')
+            ORDER BY r.sequence''', (extra,)).fetchall()
+        assert rows == [(alice, 'run.created', 'run created'), ('api-token', 'run.transition', 'queued by automation'),
+                        (audit_user, 'run.transition', 'inspect before running')], rows
+        submitted = json.loads(db.execute('SELECT event FROM audit_log WHERE event LIKE ? ORDER BY id DESC LIMIT 1',
+                                          ('%client.submitted%',)).fetchone()[0])
+        assert submitted['actor'] == 'api-token' and submitted['payload']['run_id'] == extra
+    print('Run audit actor, reason replay, rejected transition and external audit isolation OK')
     page.get_by_role('button', name=m['revokeServer']).click()
     expect(page.get_by_role('button', name=m['revokeServer'])).to_have_count(0)
     for suffix in ('', '/logs', '/logs/stream', '/artifacts'):

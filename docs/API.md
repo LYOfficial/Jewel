@@ -23,7 +23,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/auth/change-password` | `{username,password}` with current session. Members retain their username. On success, other sessions are revoked. Password work at capacity: 429 and `Retry-After`. |
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Available during initial password rotation. |
 | POST | `/api/v1/admin/members` | Superadmin session: `{username}` creates a personal login. Returns 201 `{user,initial_password}` once, with `Cache-Control: no-store`. Occupied namespace: 409. |
-| POST | `/api/v1/audit` | Append a JSON audit event |
+| POST | `/api/v1/audit` | Append a `client.submitted` event; the supplied JSON is nested under `payload` |
 | GET/POST | `/api/v1/users` | List or create local user records |
 | GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
 | GET | `/api/v1/admin/oauth` | Superadmin: callback addresses and client IDs |
@@ -203,6 +203,8 @@ For a PR from `agent/<run_id>` into the same repository's default branch, a `req
 ### Event replay
 
 Run events and Job logs use their persisted `sequence` as the SSE `id`, starting at `0`. Use `?after=N` for an exclusive cursor. On reconnect a nonempty `Last-Event-ID` header takes precedence over `after` and must be a nonnegative integer. The server drains historical pages before waiting for new records.
+
+New `run.created` and `run.transition` audit rows reference the exact event (including its reason) by `run_id` and `sequence`. The server records the authenticated user ID, `api-token` for static automation or `system` for background schedulers. Treat the message as user content, not proof of who performed the action. `pull_request.reviewed` records the review ID, decision and revision pair; `pull_request.merged` records the merge actor separately from the approver. Existing rows without attribution remain historical.
 
 ### Managed releases
 

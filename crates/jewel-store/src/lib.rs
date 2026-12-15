@@ -562,6 +562,24 @@ pub struct Store {
     pool: SqlitePool,
     password_workers: std::sync::Arc<tokio::sync::Semaphore>,
 }
+
+// Scope attribution to the authenticated request future. The connection pool
+// is shared, and schedulers run in separate tasks without a request identity.
+tokio::task_local! { static REQUEST_ACTOR: String; }
+
+pub async fn with_request_actor<T>(
+    actor: String,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    REQUEST_ACTOR.scope(actor, request).await
+}
+
+fn audit_actor() -> String {
+    REQUEST_ACTOR
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| "system".into())
+}
+
 impl Store {
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::new()
@@ -1712,6 +1730,15 @@ impl Store {
         sqlx::query("INSERT INTO review_revisions (review_id, reviewer_id, source_oid, target_oid) VALUES (?, ?, ?, ?)")
             .bind(id).bind(&user.id).bind(input.source_oid).bind(input.target_oid)
             .execute(&mut *transaction).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(
+                serde_json::json!({"event":"pull_request.reviewed", "actor":user.id,
+                "review_id":id, "pull_request_id":input.pull_request_id, "decision":input.decision,
+                "source_oid":input.source_oid, "target_oid":input.target_oid})
+                .to_string(),
+            )
+            .execute(&mut *transaction)
+            .await?;
         if input.decision == "request_changes" {
             if let Some(run) = Self::pr_run(&mut transaction, input.pull_request_id).await? {
                 if run.state == "Reviewing" {
@@ -1920,7 +1947,7 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
-            .bind(serde_json::json!({"event":"pull_request.merged", "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid}).to_string())
+            .bind(serde_json::json!({"event":"pull_request.merged", "actor":audit_actor(), "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid}).to_string())
             .execute(&mut *transaction).await?;
         transaction.commit().await?;
         self.pull_request(id).await
@@ -1945,6 +1972,14 @@ impl Store {
             .await?;
         sqlx::query("INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, 0, 'Created', 'run created')")
             .bind(id).execute(&mut *transaction).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(
+                serde_json::json!({"event":"run.created", "actor":audit_actor(), "run_id":id,
+                "task_id":task_id,"sequence":0})
+                .to_string(),
+            )
+            .execute(&mut *transaction)
+            .await?;
         models::snapshot(
             &mut transaction,
             id,
@@ -3314,6 +3349,8 @@ impl Store {
         };
         let message = if exhausted {
             serde_json::json!({"kind":"rework_limit_exceeded", "reason":message}).to_string()
+        } else if message.trim().is_empty() {
+            serde_json::json!({"kind":"ui.transition", "state":next}).to_string()
         } else {
             message.to_owned()
         };
@@ -3356,8 +3393,9 @@ impl Store {
         .bind(message)
         .execute(&mut *transaction)
         .await?;
+        // Keep the reason once, in the event identified by (run_id, sequence).
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
-            .bind(serde_json::json!({"event":"run.transition", "run_id":id, "sequence":sequence, "from":current.state, "to":state}).to_string())
+            .bind(serde_json::json!({"event":"run.transition", "actor":audit_actor(), "run_id":id, "sequence":sequence, "from":current.state, "to":state}).to_string())
             .execute(&mut *transaction).await?;
         if matches!(
             state.as_str(),
@@ -3610,7 +3648,7 @@ mod tests {
         .fetch_one(store.pool())
         .await
         .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
         store
             .transition_run("run-1", jewel_core::RunState::Cancelled, "stop")
             .await

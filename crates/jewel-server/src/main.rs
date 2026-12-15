@@ -551,9 +551,16 @@ async fn require_api_token(
             {
                 return store_error(error);
             }
-            if let Some(auth) = session_auth {
+            let actor = if let Some(auth) = session_auth {
+                let id = auth.user.id.clone();
                 request.extensions_mut().insert(auth);
-            }
+                id
+            } else if static_token_valid {
+                "api-token".to_owned()
+            } else {
+                "service".to_owned()
+            };
+            return jewel_store::with_request_actor(actor, next.run(request)).await;
         }
     }
     next.run(request).await
@@ -752,9 +759,12 @@ async fn auth_change_password(
 
 async fn audit(
     axum::extract::State(store): axum::extract::State<Store>,
+    auth: server_access::Session,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    match store.append_audit(&body.to_string()).await {
+    let actor = auth.as_ref().map_or("api-token", |u| u.user.id.as_str());
+    let event = json!({"event":"client.submitted", "actor":actor, "payload":body});
+    match store.append_audit(&event.to_string()).await {
         Ok(()) => (StatusCode::ACCEPTED, Json(json!({"accepted":true}))),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -471,6 +471,38 @@ assert values["jewel_jobs_total"]=="3" and values["jewel_deployments_total"]=="2
 print("Persisted activity totals:",values)'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
 api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"
+echo 'Check that conflicts and missing child patches never publish a partial group result'
+for scenario in 'conflicting changes' 'missing patch'; do
+  failed_task=$(api_curl -fsS -H 'content-type: application/json' \
+    -d '{"owner":"acme","repository":"e2e-api","title":"Parallel task","description":"'"$scenario"'","mode":"group"}' \
+    "$BASE_URL/api/v1/tasks" | json_field '["id"]')
+  failed_run=$(api_curl -fsS -H 'content-type: application/json' -d '{"tester_harness":"jewel-native@1"}' \
+    "$BASE_URL/api/v1/tasks/$failed_task/runs" | json_field '["id"]')
+  dispatch "$failed_run"
+  i=0
+  until [ "$(api_curl -fsS "$run_api" | json_field '["state"]')" = NeedsHuman ]; do
+    i=$((i+1))
+    [ "$i" -lt 60 ] || { api_curl -fsS "$run_api/events" >&2; exit 1; }
+    sleep 1
+  done
+  api_curl -fsS "$run_api/events" | python3 -c 'import json,sys
+events=[json.loads(e["message"]) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
+kinds=[e["kind"] for e in events if "kind" in e]
+assert kinds.count("child.started")==2 and "error" in kinds,kinds
+assert not {"agent.published","checkpoint.appended","run.finished"}.intersection(kinds),kinds
+paths=[e["data"]["paths"] for e in events if e.get("kind")=="group.conflict"]
+if sys.argv[1]=="conflicting changes":
+    assert paths==[["contract.py"]] and kinds.count("child.finished")==2,(paths,kinds)
+else:
+    assert not paths and kinds.count("child.finished")==1,kinds
+print("Group",sys.argv[1],"-> NeedsHuman, no publication",paths)' "$scenario"
+  api_curl -fsS "$run_api/children" | python3 -c 'import json,sys
+assert {c["role"]:c["state"] for c in json.load(sys.stdin)["items"]}==dict(coder="NeedsHuman",tester="NeedsHuman")'
+  refs=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git for-each-ref --format='%(refname)' \
+    "refs/heads/agent/$failed_run" "refs/jewel/runs/$failed_run")
+  test -z "$refs"
+  docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
+done
 echo "[12/16] benchmark pinned Harness candidates against the scripted HTTP provider"
 bench_api="$BASE_URL/api/v1/models/$model_id"
 bench_plan=$(curl -fsS -H "Authorization: Bearer $session" "$bench_api/adapt")

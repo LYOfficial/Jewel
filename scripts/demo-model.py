@@ -50,18 +50,28 @@ def respond(messages):
         if len(messages) == 2:
             return call('delegate', role='coder', brief='Add contract.py with VERSION = 1.', files_hint=['contract.py'])
         assert json.loads(last['content'])['untrusted_data'] == {'assigned': 'coder'}
+        if 'conflicting changes' in prompt:
+            return call('delegate', role='tester', brief='Set VERSION to 2 in contract.py.', files_hint=['contract.py'])
+        if 'missing patch' in prompt:
+            return call('delegate', role='tester', brief='Report without a patch.', files_hint=[])
         return call('delegate', role='tester', brief='Check contract.VERSION equals 1 in test_contract.py.', files_hint=['test_contract.py'])
     if prompt.startswith('Role: '):
         coder = prompt.startswith('Role: coder.')
-        assert 'Parallel task' not in prompt and ('test_contract.py' in prompt) != coder
+        assert 'Parallel task' not in prompt
+        conflict = not coder and 'Set VERSION to 2' in prompt
         if len(messages) == 2:
             # Sequential child loops cannot pass this rendezvous.
             parallel.wait()
             if coder:
                 return call('write', path='contract.py', content='VERSION = 1\n')
+            if conflict:
+                return call('write', path='contract.py', content='VERSION = 2\n')
+            if 'Report without a patch.' in prompt:
+                return call('report', summary='No edits made', risks=[], tests=[])
+            assert 'test_contract.py' in prompt
             return call('write', path='test_contract.py', content='from contract import VERSION\nassert VERSION == 1\n')
         path = json.loads(last['content'])['untrusted_data']
-        assert path == ('contract.py' if coder else 'test_contract.py')
+        assert path == ('contract.py' if coder or conflict else 'test_contract.py')
         return call('report', summary='Added ' + path, risks=[], tests=[])
     if last["role"] == "user" and len(messages) == 2:
         return call("read", path="health.py")

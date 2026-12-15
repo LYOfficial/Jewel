@@ -47,6 +47,8 @@ pub use ssh_keys::PersonalKey;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("password_service_busy")]
+    PasswordBusy,
     #[error("server_access_denied")]
     Forbidden,
     #[error("database error: {0}")]
@@ -556,6 +558,7 @@ pub struct CreateImportItemInput<'a> {
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    password_workers: std::sync::Arc<tokio::sync::Semaphore>,
 }
 impl Store {
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -763,7 +766,10 @@ impl Store {
             FROM jobs j WHERE j.state='queued' AND j.attempts<j.max_attempts").execute(&pool).await?;
         sqlx::query("CREATE TRIGGER IF NOT EXISTS end_job_checkout AFTER UPDATE OF state ON jobs WHEN NEW.state <> 'running' BEGIN DELETE FROM job_tokens WHERE job_id=NEW.id; END").execute(&pool).await?;
         sqlx::query("DELETE FROM job_tokens WHERE expires_at <= CURRENT_TIMESTAMP OR job_id IN (SELECT id FROM jobs WHERE state <> 'running')").execute(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            password_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        })
     }
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
@@ -957,7 +963,7 @@ impl Store {
             return Ok(None);
         }
         let password = random_token(24);
-        let password_hash = hash_password(&password)?;
+        let password_hash = self.password_work(&password, hash_password).await?;
         let user_id = uuid::Uuid::now_v7().to_string();
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
@@ -977,42 +983,96 @@ impl Store {
         Ok(Some(password))
     }
 
-    pub async fn authenticate_user(
+    // Keep memory-hard work off the HTTP executor. The worker owns its slot
+    // until it finishes, even if the requesting client disconnects.
+    async fn password_work<T: Send + 'static>(
+        &self,
+        password: &str,
+        work: impl FnOnce(&str) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let slot = self
+            .password_workers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StoreError::PasswordBusy)?;
+        let password = password.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            work(&password)
+        })
+        .await
+        .map_err(|_| StoreError::PasswordBusy)?
+    }
+
+    pub async fn password_login(
         &self,
         username: &str,
         password: &str,
-    ) -> Result<AuthUserRecord, StoreError> {
+    ) -> Result<(AuthUserRecord, String), StoreError> {
         let row = sqlx::query_as::<_, (String, String, String, String, String, i64, String, i64)>(
             "SELECT u.id, u.username, u.display_name, u.kind, u.created_at, u.is_superadmin, a.password_hash, a.must_change_password FROM users u JOIN auth_accounts a ON a.user_id = u.id WHERE u.username = ?",
         )
         .bind(username)
         .fetch_optional(&self.pool)
-        .await?
-        .ok_or(StoreError::InvalidValue("invalid credentials".into()))?;
-        verify_password(&row.6, password)?;
-        Ok(AuthUserRecord {
-            user: UserRecord {
-                id: row.0,
-                username: row.1,
-                display_name: row.2,
-                kind: row.3,
-                created_at: row.4,
+        .await?;
+        let Some(row) = row else {
+            // Match the Argon2 cost for unknown accounts, without storing a hash.
+            self.password_work(password, hash_password).await?;
+            return Err(StoreError::InvalidValue("invalid credentials".into()));
+        };
+        let hash = row.6;
+        let verified = self
+            .password_work(password, move |password| {
+                verify_password(&hash, password)?;
+                Ok(hash)
+            })
+            .await?;
+        let token = self.issue_password_session(&row.0, &verified).await?;
+        Ok((
+            AuthUserRecord {
+                user: UserRecord {
+                    id: row.0,
+                    username: row.1,
+                    display_name: row.2,
+                    kind: row.3,
+                    created_at: row.4,
+                },
+                is_superadmin: row.5 != 0,
+                must_change_password: row.7 != 0,
             },
-            is_superadmin: row.5 != 0,
-            must_change_password: row.7 != 0,
-        })
+            token,
+        ))
     }
 
-    pub async fn create_session(&self, user_id: &str) -> Result<String, StoreError> {
+    async fn issue_password_session(
+        &self,
+        user_id: &str,
+        verified: &str,
+    ) -> Result<String, StoreError> {
+        // A concurrent password change must either revoke this session or
+        // prevent its creation. Never hold a write lock during verification.
         let token = random_token(32);
-        sqlx::query(
-            "INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, datetime('now', '+30 days'))",
+        let result = sqlx::query(
+            "INSERT INTO auth_sessions (token_hash, user_id, expires_at)
+             SELECT ?, user_id, datetime('now', '+30 days') FROM auth_accounts WHERE user_id=? AND password_hash=?",
         )
         .bind(hash_token(&token))
         .bind(user_id)
+        .bind(verified)
         .execute(&self.pool)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::InvalidValue("invalid credentials".into()));
+        }
         Ok(token)
+    }
+
+    pub async fn revoke_session(&self, token: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(hash_token(token))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn session_user(&self, token: &str) -> Result<Option<UserRecord>, StoreError> {
@@ -1068,7 +1128,7 @@ impl Store {
                 "password must contain at least 12 characters".into(),
             ));
         }
-        let password_hash = hash_password(password)?;
+        let password_hash = self.password_work(password, hash_password).await?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (is_superadmin OR username=?))",
@@ -1083,12 +1143,12 @@ impl Store {
         if let Some(token) = session {
             let current = hash_token(token);
             if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE user_id=? AND token_hash=? AND expires_at>CURRENT_TIMESTAMP)").bind(user_id).bind(&current).fetch_one(&mut *transaction).await? {return Err(StoreError::Forbidden);}
-            sqlx::query("DELETE FROM auth_sessions WHERE user_id=? AND token_hash<>?")
-                .bind(user_id)
-                .bind(current)
-                .execute(&mut *transaction)
-                .await?;
         }
+        sqlx::query("DELETE FROM auth_sessions WHERE user_id=? AND token_hash IS NOT ?")
+            .bind(user_id)
+            .bind(session.map(hash_token))
+            .execute(&mut *transaction)
+            .await?;
         sqlx::query("UPDATE users SET username = ?, display_name = ? WHERE id = ?")
             .bind(username)
             .bind(username)
@@ -5542,10 +5602,13 @@ mod tests {
         let store = Store::connect(&path).await.unwrap();
         let password = store.ensure_bootstrap_admin().await.unwrap().unwrap();
         assert!(password.len() >= 24);
-        let admin = store.authenticate_user("admin", &password).await.unwrap();
+        let (admin, token) = store.password_login("admin", &password).await.unwrap();
         assert!(admin.is_superadmin);
         assert!(admin.must_change_password);
-        let token = store.create_session(&admin.user.id).await.unwrap();
+        let old_hash: String = sqlx::query_scalar("SELECT password_hash FROM auth_accounts")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
         assert_eq!(
             store.session_user(&token).await.unwrap().unwrap().username,
             "admin"
@@ -5555,13 +5618,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated.username, "owner");
-        assert!(
-            !store
-                .authenticate_user("owner", "a-long-password-123")
-                .await
-                .unwrap()
-                .must_change_password
-        );
+        assert!(store.session_user(&token).await.unwrap().is_none());
+        assert!(store
+            .issue_password_session(&admin.user.id, &old_hash)
+            .await
+            .is_err());
+        let (owner, token) = store
+            .password_login("owner", "a-long-password-123")
+            .await
+            .unwrap();
+        assert!(!owner.must_change_password);
+        store.revoke_session(&token).await.unwrap();
+        assert!(store.session_user(&token).await.unwrap().is_none());
         drop(store);
         let _ = std::fs::remove_file(path);
     }

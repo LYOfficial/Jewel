@@ -100,6 +100,13 @@ def api(path, data=None, token=None, status=200):
     with response:
         raw = response.read()
         assert response.status == status, (path, response.status, status)
+        if path.startswith('auth/'):
+            assert 'no-store' in response.headers['Cache-Control']
+            assert response.headers['X-Frame-Options'] == 'DENY'
+            assert response.headers['X-Content-Type-Options'] == 'nosniff'
+            assert not response.headers.get('Set-Cookie')
+        if status == 429:
+            assert 1 <= int(response.headers['Retry-After']) <= 60
         assert SECRET.encode() not in raw and ACCESS.encode() not in raw
         if path in ('oauth/start', 'oauth/finish') and status == 200:
             assert response.headers['Cache-Control'] == 'no-store'
@@ -215,6 +222,30 @@ def instance(handler=Provider):
         print('No fixture OAuth secrets in SQLite, WAL or server output')
 
 
+def check_session_controls(admin):
+    api('auth/logout', {}, STATIC, 403)
+    for site in ('same-site', 'cross-site'):
+        request = Request(base + '/api/v1/auth/logout', b'',
+                          {'Authorization': 'Bearer ' + admin, 'Sec-Fetch-Site': site})
+        try:
+            with urlopen(request, timeout=5):
+                raise AssertionError('Unexpected cross-origin write')
+        except HTTPError as denied:
+            assert denied.code == 403 and json.load(denied)['error'] == 'cross_origin_write'
+    assert api('auth/me', token=admin)['identity']['is_superadmin']
+    initial = api('admin/members', dict(username='fixture'), admin, 201)['initial_password']
+    account = dict(username='fixture', password=initial)
+    session = api('auth/login', account)['token']
+    api('auth/logout', {}, session, 204)
+    api('auth/me', token=session, status=401)
+    # Exercise the window on a disposable local account, with a single fixed invalid input.
+    rejected = dict(username='fixture', password='incorrect')
+    for _ in range(5):
+        assert api('auth/login', rejected, status=401)['error'] == 'invalid credentials'
+    assert api('auth/login', account, status=429)['error'] == 'login_rate_limited'
+    print('Cross-origin write policy, initial sign-out, login cooldown and no-store headers OK')
+
+
 def check_shell_cache(admin):
     with urlopen(Request(base + '/', headers={'Accept-Encoding': 'gzip'}), timeout=5) as first:
         tag = first.headers['ETag']
@@ -263,4 +294,5 @@ if __name__ == '__main__':
     with instance() as (directory, admin, _):
         check_shell_cache(admin)
         exercise(directory, admin)
+        check_session_controls(admin)
         check_service_log(directory)

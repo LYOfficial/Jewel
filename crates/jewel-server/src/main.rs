@@ -62,6 +62,7 @@ mod git_http;
 mod git_ssh;
 mod imports;
 mod logging;
+mod login;
 mod merge_pool;
 mod metrics;
 mod model_probe;
@@ -193,7 +194,11 @@ async fn serve() -> Result<()> {
             get(enrollment::list_keys).post(enrollment::save_key),
         )
         .route("/api/v1/ssh-keys/{id}/remove", post(enrollment::remove_key))
-        .route("/api/v1/auth/login", post(auth_login))
+        .route(
+            "/api/v1/auth/login",
+            post(login::sign_in).layer(axum::Extension(login::Attempts::default())),
+        )
+        .route("/api/v1/auth/logout", post(login::sign_out))
         .route("/api/v1/auth/change-password", post(auth_change_password))
         .route("/api/v1/audit", post(audit))
         .route("/api/v1/users", get(list_users).post(create_user))
@@ -394,11 +399,11 @@ async fn serve() -> Result<()> {
         .layer(axum::Extension(proxy))
         .layer(axum::Extension(oauth::Flows::default()))
         .layer(CorsLayer::new())
-        .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn_with_state(
             store.clone(),
             require_api_token,
         ))
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn(logging::access))
         .with_state(store.clone());
     let scheduler_store = store.clone();
@@ -486,7 +491,7 @@ async fn require_api_token(
                 .is_some_and(|user| user.must_change_password)
                 && !matches!(
                     request.uri().path(),
-                    "/api/v1/auth/change-password" | "/api/v1/auth/me"
+                    "/api/v1/auth/change-password" | "/api/v1/auth/me" | "/api/v1/auth/logout"
                 )
             {
                 return (
@@ -540,8 +545,29 @@ async fn require_api_token(
 }
 
 async fn security_headers(request: Request<Body>, next: axum::middleware::Next) -> Response {
-    let mut response = next.run(request).await;
+    let path = request.uri().path();
+    let sensitive = path.starts_with("/api/") || path.starts_with("/git/");
+    let mut response = if sensitive
+        && !request.method().is_safe()
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .is_some_and(|site| site != "same-origin")
+    {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"cross_origin_write"})),
+        )
+            .into_response()
+    } else {
+        next.run(request).await
+    };
     let headers = response.headers_mut();
+    if sensitive {
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
+    }
     headers.insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
@@ -551,7 +577,7 @@ async fn security_headers(request: Request<Body>, next: axum::middleware::Next) 
     headers.insert(
         "content-security-policy",
         HeaderValue::from_static(
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         ),
     );
     response
@@ -568,13 +594,7 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-#[derive(Debug, Deserialize)]
-struct AuthLoginRequest {
-    username: String,
-    password: String,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct AuthChangePasswordRequest {
     username: String,
     password: String,
@@ -669,39 +689,6 @@ async fn bootstrap(
         }
         Err(error) => store_error(error),
     }
-}
-
-async fn auth_login(
-    State(store): State<Store>,
-    Json(request): Json<AuthLoginRequest>,
-) -> impl IntoResponse {
-    let user = match store
-        .authenticate_user(&request.username, &request.password)
-        .await
-    {
-        Ok(user) => user,
-        Err(_) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "invalid credentials"})),
-            )
-                .into_response()
-        }
-    };
-    let token = match store.create_session(&user.user.id).await {
-        Ok(token) => token,
-        Err(error) => return store_error(error),
-    };
-    (
-        StatusCode::OK,
-        Json(json!({
-            "token": token,
-            "user": user.user,
-            "is_superadmin": user.is_superadmin,
-            "must_change_password": user.must_change_password
-        })),
-    )
-        .into_response()
 }
 
 async fn auth_change_password(
@@ -4489,6 +4476,9 @@ async fn run_workflow(
 
 fn store_error(error: StoreError) -> Response {
     let status = match &error {
+        StoreError::PasswordBusy => {
+            return login::limited(Duration::from_secs(1), "password_service_busy")
+        }
         StoreError::Forbidden => StatusCode::FORBIDDEN,
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,

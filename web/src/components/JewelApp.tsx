@@ -3907,6 +3907,20 @@ function SettingsPage({
   const { tr } = useLanguage();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [signingOut, setSigningOut] = useState(false);
+  const signOut = async () => {
+    const current = localStorage.getItem("jewel_token");
+    setSigningOut(true);
+    try {
+      if (api && current) await api("/api/v1/auth/logout", { method: "POST", signal: AbortSignal.timeout(5000) });
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) sessionStorage.setItem("jewel_logout_pending", "1");
+    } finally {
+      if (localStorage.getItem("jewel_token") === current) localStorage.removeItem("jewel_token");
+      location.hash = "/login";
+      location.reload();
+    }
+  };
   const submit = (event: FormEvent) => {
     event.preventDefault();
     onChangePassword(member ? account : username, password);
@@ -3954,14 +3968,7 @@ function SettingsPage({
       <div className="grid grid-cols-[190px_minmax(0,1fr)] gap-4 max-[820px]:grid-cols-1">
         <div className="j-card space-y-3 p-4 text-sm">
           <b>{mustChangePassword ? tr("firstSignIn") : account}</b>
-          <button
-            className="j-btn j-btn-sm w-full"
-            onClick={() => {
-              localStorage.removeItem("jewel_token");
-              location.hash = "/login";
-              location.reload();
-            }}
-          >
+          <button className="j-btn j-btn-sm w-full" disabled={signingOut} onClick={signOut}>
             {tr("signOutOfThisBrowser")}
           </button>
         </div>
@@ -4952,7 +4959,13 @@ function Application() {
         setLoaded(true);
       });
     else if (storedToken) void load();
-    else setLoaded(true);
+    else {
+      if (sessionStorage.getItem("jewel_logout_pending")) {
+        sessionStorage.removeItem("jewel_logout_pending");
+        setApiError("logoutUnconfirmed");
+      }
+      setLoaded(true);
+    }
     return () => {
       window.removeEventListener("storage", changed);
       window.removeEventListener("hashchange", readRoute);

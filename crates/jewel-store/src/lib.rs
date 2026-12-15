@@ -5141,9 +5141,33 @@ mod tests {
                 .await
                 .is_err());
             for kind in ["child.started", "child.finished"] {
-                let event = serde_json::json!({"kind":kind,"data":{"role":role}}).to_string();
-                store.agent_event(&claim, &event).await?;
-                assert!(store.agent_event(&claim, &event).await.is_err());
+                let event =
+                    serde_json::json!({"kind":kind,"data":{"role":role,"patch_ref":"revision"}})
+                        .to_string();
+                let diff =
+                    serde_json::json!({"role":role,"source_oid":"revision","patch":"+child"});
+                let wrong = serde_json::json!({"role":role,"source_oid":"stale"});
+                assert!(store
+                    .agent_event_with_diff(&claim, &event, Some(&wrong))
+                    .await
+                    .is_err());
+                let snapshot = (kind == "child.finished").then_some(&diff);
+                store
+                    .agent_event_with_diff(&claim, &event, snapshot)
+                    .await?;
+                let events = store.run_events("g").await?;
+                let last = events.last().unwrap();
+                assert_eq!(last.message, event);
+                assert!(store
+                    .agent_event_with_diff(&claim, &event, snapshot)
+                    .await
+                    .is_err());
+                assert!(store.child_diff("g", last.sequence + 1).await.is_err());
+                assert!(store.child_diff("other", last.sequence).await.is_err());
+                assert_eq!(
+                    store.child_diff("g", last.sequence).await.ok(),
+                    snapshot.map(ToString::to_string)
+                );
             }
         }
         store

@@ -395,6 +395,8 @@ def exercise(directory, admin, password, browser):
     api('servers/' + worker + '/docker', dict(method='info'), manager, 403)
     api('servers/' + worker + '/install-node', dict(confirm=False), manager, 400)
     api(path + '/dispatch', {}, user, 403)
+    api(path + '/children/diff/0', token=manager, status=403)
+    api(path + '/children/diff/0', token=user, status=404)
     api(permissions, grant(alice), manager)
     api(history, token=user, status=403)
     print('Cross-account repository, model, run and manager boundaries OK')

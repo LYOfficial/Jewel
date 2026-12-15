@@ -26,13 +26,14 @@ type Props = {
   members?: { role: Role; state: string }[];
   statusKind: (state: string) => string;
   select: (sequence: number, role: string) => void;
+  showPatch: (sequence: number) => void;
 };
 
 function counts(usage?: Usage) {
   if (usage && [usage.input_tokens, usage.output_tokens].every((n) => Number.isSafeInteger(n) && n >= 0)) return usage;
 }
 
-export function GroupHistory({ events, tools, members, statusKind, select }: Props) {
+export function GroupHistory({ events, tools, members, statusKind, select, showPatch }: Props) {
   const { tr, term } = useLanguage();
   const first = events[0]?.sequence;
   const data = (kind: string, role?: string) =>
@@ -47,7 +48,8 @@ export function GroupHistory({ events, tools, members, statusKind, select }: Pro
         const planner = role === "planner";
         const state = members?.find((m) => m.role === role)?.state;
         const start = data("child.started", role);
-        const report = data("child.finished", role);
+        const finished = events.find((e) => e.info.kind === "child.finished" && e.info.data?.role === role);
+        const report = finished?.info.data;
         const brief = planner ? undefined : plan?.[role]?.brief;
         const calls = tools.filter(
           (t) => t.sequence >= first && typeof t.call_id === "string" && t.call_id.startsWith(`${role}:`),
@@ -77,13 +79,16 @@ export function GroupHistory({ events, tools, members, statusKind, select }: Pro
                   {tr("roleUsage", usage.input_tokens, usage.output_tokens)}
                 </p>
               )}
-              {start?.base && report?.patch_ref && (
-                <p className="j-muted text-xs">
+              {finished && start?.base && report?.patch_ref && (
+                <div className="j-muted text-xs">
                   {tr("worktreePatch")}
                   <code className="mt-0.5 block" title={`${start.base} → ${report.patch_ref}`}>
                     {start.base.slice(0, 8)} → {report.patch_ref.slice(0, 8)}
                   </code>
-                </p>
+                  <button className="font-semibold" onClick={() => showPatch(finished.sequence)}>
+                    {tr("viewChildPatch")}
+                  </button>
+                </div>
               )}
               {!!report?.changed_files?.length && (
                 <div>

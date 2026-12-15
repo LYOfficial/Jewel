@@ -300,6 +300,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs/{id}/models", get(run_models))
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route(
+            "/api/v1/runs/{id}/children/diff/{sequence}",
+            get(run_child_diff),
+        )
+        .route(
             "/api/v1/runs/{id}/release",
             get(releases::get).post(releases::bind),
         )
@@ -2641,6 +2645,23 @@ async fn create_run(
         .await
     {
         Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn run_child_diff(
+    State(store): State<Store>,
+    Path((id, sequence)): Path<(String, i64)>,
+) -> Response {
+    match store.child_diff(&id, sequence).await {
+        Ok(diff) => (
+            [
+                (header::CACHE_CONTROL, "private, no-store"),
+                (header::CONTENT_TYPE, "application/json"),
+            ],
+            diff,
+        )
+            .into_response(),
         Err(error) => store_error(error),
     }
 }

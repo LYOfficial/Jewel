@@ -468,6 +468,46 @@ test "$(git -C "$demo_dir" rev-parse FETCH_HEAD)" = "$(printf '%s' "$group_chang
 git -C "$demo_dir" show FETCH_HEAD:contract.py | grep -qx 'VERSION = 1'
 git -C "$demo_dir" show FETCH_HEAD:test_contract.py | grep -qx 'assert VERSION == 1'
 docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
+check_child_diffs() {
+  python3 - "$run_api" "$1" <<'PY'
+import json, os, sys
+from urllib.request import Request, urlopen
+
+def get(suffix):
+    req = Request(sys.argv[1] + suffix, headers={'Authorization': 'Bearer ' + os.environ['JEWEL_API_TOKEN']})
+    with urlopen(req, timeout=10) as response:
+        if suffix != '/events':
+            assert response.headers['Cache-Control'] == 'private, no-store'
+        return json.load(response)['items'] if suffix == '/events' else json.load(response)
+
+scenario = sys.argv[2]
+bases, patches = {}, {}
+for row in get('/events'):
+    if not row['message'].startswith('{'):
+        continue
+    event = json.loads(row['message'])
+    if event.get('kind') == 'child.started':
+        bases[event['data']['role']] = event['data']['base']
+    elif event.get('kind') == 'child.finished':
+        data = event['data']
+        role = data['role']
+        assert 'patch' not in data
+        diff = get('/children/diff/' + str(row['sequence']))
+        assert (diff['role'],diff['source_oid'],diff['target_oid']) == (role,data['patch_ref'],bases[role])
+        assert [f['path'] for f in diff['files']] == data['changed_files']
+        assert diff['files'][0]['start'] == 0 and diff['files'][0]['deletions'] == 0
+        patches[role] = [s for s in diff['patch'].splitlines() if s.startswith('+') and not s.startswith('+++')]
+        assert len(patches[role]) == diff['files'][0]['additions']
+expected = {'coder': ['+VERSION = 1']}
+if scenario == 'combined':
+    expected['tester'] = ['+from contract import VERSION', '+assert VERSION == 1']
+elif scenario == 'conflicting changes':
+    expected['tester'] = ['+VERSION = 2']
+assert patches == expected, patches
+print('Isolated child diffs after workspace cleanup:', scenario, 'OK')
+PY
+}
+check_child_diffs combined
 
 echo "Replay events, SSE, metrics, and persisted records"
 api_curl --fail --silent "$BASE_URL/api/v1/runs/$run_id/events" | grep -q 'Succeeded'
@@ -513,6 +553,7 @@ assert {c["role"]:c["state"] for c in json.load(sys.stdin)["items"]}==dict(coder
     "refs/heads/agent/$failed_run" "refs/jewel/runs/$failed_run")
   test -z "$refs"
   docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
+  check_child_diffs "$scenario"
 done
 echo "[12/16] benchmark pinned Harness candidates against the scripted HTTP provider"
 bench_api="$BASE_URL/api/v1/models/$model_id"

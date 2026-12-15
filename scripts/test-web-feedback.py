@@ -404,6 +404,17 @@ def check_group_history(page, directory, admin):
         db.execute("UPDATE run_children SET state='Succeeded' WHERE run_id=?", (run,))
         db.executemany("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Working',?)",
                        [(run, i, e.to_json()) for i, e in enumerate(events, 1)])
+        snapshots = {}
+        for i, event in enumerate(events, 1):
+            if event.kind.value != 'child.finished':
+                continue
+            role = event.data['role']
+            revision = event.data['patch_ref']
+            diff = git(root, 'diff', '--no-color', base, revision) + '\n'
+            files = [dict(path=paths[role], start=0, additions=len(code[role].splitlines()), deletions=0, binary=False)]
+            snapshot = dict(role=role, source_oid=revision, target_oid=base, files=files, patch=diff)
+            db.execute('INSERT INTO child_diffs VALUES(?,?,?)', (run, i, json.dumps(snapshot)))
+            snapshots[role] = api.__globals__['base'] + f'/api/v1/runs/{run}/children/diff/{i}'
     page.set_viewport_size(dict(width=1440, height=900))
     page.goto(api.__globals__['base'] + '/#/run/' + run)
     page.reload()
@@ -417,7 +428,7 @@ def check_group_history(page, directory, admin):
             page.locator('.j-run-toggle').first.click()
         child = tree.locator(f'details[data-role={role}]')
         child.locator('summary').click()
-        expect(child.locator('button')).to_have_count(2)
+        expect(child.locator('button')).to_have_count(3)
         expect(child).to_contain_text(f"{base[:8]} → {reports[role]['patch_ref'][:8]}")
         expect(child).to_contain_text('check dependencies' if role == 'coder' else 'test_ready')
         for lang, m in messages.items():
@@ -427,6 +438,37 @@ def check_group_history(page, directory, admin):
         child.evaluate('e => e.scrollIntoView({block:"center"})')
         if os.getenv('JEWEL_UI_SCREENSHOTS'):
             page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'group-{width}.png')
+        m = messages['zh-CN']
+        if role == 'coder':
+            page.route(snapshots[role], lambda route: route.fulfill(status=503, json={}), times=1)
+        child.get_by_role('button', name=m['viewChildPatch']).click()
+        body = page.locator('.j-run-body')
+        expect(body.locator('.j-group-filter [aria-pressed=true]')).to_be_focused()
+        assert page.locator('.j-run-tabs').bounding_box()['y'] >= 62
+        if role == 'coder':
+            body.get_by_role('button', name=m['retry'], exact=True).click()
+        files = body.locator('.j-diff-file')
+        expect(files).to_have_count(1)
+        expect(files).to_contain_text(code[role].splitlines()[-1])
+        expect(body).to_contain_text(f"{base[:8]} → {reports[role]['patch_ref'][:8]}")
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'child-diff-{width}.png')
+        other = 'tester' if role == 'coder' else 'coder'
+        other_button = body.get_by_role('button', name=m['terms'][other], exact=True)
+        page.route(snapshots[other], lambda route: route.fulfill(status=404, json={}), times=1)
+        other_button.click()
+        expect(body.get_by_role('alert')).to_have_text(m['childPatchUnavailable'])
+        expect(files).to_have_count(0)
+        body.get_by_role('button', name=m['combinedChanges']).click()
+        expect(body).to_contain_text(m['noLinkedPullRequest'])
+        with page.expect_response(snapshots[other]) as result:
+            other_button.click()
+        assert result.value.headers['cache-control'] == 'private, no-store'
+        expect(files).to_contain_text(code[other].splitlines()[-1])
+        expect(files).not_to_contain_text(code[role].splitlines()[-1])
+        if width == 390:
+            page.locator('.j-run-toggle').first.click()
         child.get_by_role('button').filter(has_text=paths[role]).click()
         expect(page.locator('.j-run-code')).to_contain_text(code[role].splitlines()[0])
         expect(page.get_by_role('switch')).not_to_be_checked()
@@ -455,6 +497,9 @@ def check_group_history(page, directory, admin):
                    (run, len(events)+1))
     expect(tree.locator('button')).to_have_count(0)
     expect(tree).not_to_contain_text('check dependencies')
+    page.locator('.j-run-tabs').get_by_role('button', name=m['changes'], exact=True).click()
+    expect(body).to_contain_text(m['noLinkedPullRequest'])
+    expect(files).to_have_count(0)
     print('Parallel group: real worktree patches, isolated tools, usage, trilingual phone and rework reset OK')
 
 

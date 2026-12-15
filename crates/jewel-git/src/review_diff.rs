@@ -81,6 +81,52 @@ fn too_large() -> GitError {
     GitError::Operation("diff is too large to display".into())
 }
 
+/// Decode the worker's `git show --format=%H%x00%P --raw -z --patch`.
+/// Only a direct, single-parent child of this checkout may supply evidence.
+pub fn child_diff<'a>(
+    text: &'a str,
+    base: &str,
+    revision: &str,
+    paths: &[String],
+) -> Option<(Vec<DiffFile>, &'a str)> {
+    let (commit, rest) = text.split_once('\0')?;
+    let (parents, diff) = rest.split_once("\0\n")?;
+    if base == revision
+        || !super::full_oid(base)
+        || !super::full_oid(revision)
+        || base.len() != revision.len()
+        || commit != revision
+        || parents != base
+        || !(1..=16).contains(&paths.len())
+    {
+        return None;
+    }
+    let (raw, patch) = diff.split_once("\0\0")?;
+    let mut entries = raw.split('\0');
+    for path in paths {
+        let fields: Vec<_> = entries.next()?.split_ascii_whitespace().collect();
+        if !matches!(
+            fields.as_slice(),
+            [":000000", "100644", _, _, "A"]
+                | [":100644" | ":100755", "100644" | "100755", _, _, "M"]
+        ) || entries.next()? != path
+        {
+            return None;
+        }
+    }
+    if entries.next().is_some()
+        || patch.contains('\0')
+        || !patch.ends_with('\n')
+        || patch
+            .lines()
+            .any(|l| l.starts_with("Binary files ") || l == "GIT binary patch")
+    {
+        return None;
+    }
+    let files = index(raw, patch).ok()?;
+    Some((files, patch))
+}
+
 fn index(raw: &str, patch: &str) -> Result<Vec<DiffFile>, GitError> {
     let mut records = raw.split('\0');
     let mut files = Vec::new();

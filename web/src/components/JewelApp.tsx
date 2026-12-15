@@ -1278,6 +1278,8 @@ function RunActivity({
   const [follow, setFollow] = useState(true);
   const [selected, setSelected] = useState<number>();
   const [roleFilter, setRoleFilter] = useState("");
+  const [patchSequence, setPatchSequence] = useState<number>();
+  const [diffRetry, setDiffRetry] = useState(0);
   const [checkpoint, setCheckpoint] = useState(initialCheckpoint);
   const [filename, setFilename] = useState("plan.md");
   const [jump, setJump] = useState<{ index: number }>();
@@ -1341,10 +1343,17 @@ function RunActivity({
     api,
     commit && tab === "checkpointsTab" ? `${base}/checkpoints/${encodeURIComponent(commit)}` : undefined,
   );
-  const diff = useResource<DiffSummary>(
+  const contributions = attempt.filter((e) => e.info.kind === "child.finished" && e.info.data?.patch_ref);
+  const contribution = contributions.find((e) => e.sequence === patchSequence);
+  const diffUrl = contribution
+    ? `${base}/children/diff/${contribution.sequence}`
+    : pr
+      ? `/api/v1/pull-requests/${encodeURIComponent(pr)}/diff`
+      : undefined;
+  const diff = useResource<Pick<DiffSummary, "files" | "patch" | "source_oid" | "target_oid">>(
     api,
-    pr && tab === "changes" ? `/api/v1/pull-requests/${encodeURIComponent(pr)}/diff` : undefined,
-    `${published?.source_oid}:${run.state}`,
+    tab === "changes" ? diffUrl : undefined,
+    contribution ? diffRetry : `${published?.source_oid}:${run.state}:${diffRetry}`,
   );
   const allTools = useMemo(() => collectTools(activity), [activity]);
   const first = attempt[0]?.sequence ?? 0;
@@ -1416,6 +1425,17 @@ function RunActivity({
               tools={allTools}
               members={children.value?.items}
               statusKind={statusKind}
+              showPatch={(sequence) => {
+                setSide(undefined);
+                setTab("changes");
+                setPatchSequence(sequence);
+                requestAnimationFrame(() => {
+                  panel.current?.scrollIntoView({ block: "start" });
+                  panel.current
+                    ?.querySelector<HTMLButtonElement>(".j-group-filter [aria-pressed=true]")
+                    ?.focus({ preventScroll: true });
+                });
+              }}
               select={(sequence, role) => {
                 setRoleFilter(role);
                 setSide(undefined);
@@ -1463,9 +1483,45 @@ function RunActivity({
           </label>
         </div>
       )}
+      {tab === "changes" && contributions.length > 0 && (
+        <>
+          <div className="j-group-filter" role="group" aria-label={tr("changes")}>
+            <button aria-pressed={!contribution} onClick={() => setPatchSequence(undefined)}>
+              {tr("combinedChanges")}
+            </button>
+            {["coder", "tester"].map((role) => {
+              const entry = contributions.find((e) => e.info.data?.role === role);
+              return (
+                entry && (
+                  <button
+                    key={role}
+                    aria-pressed={entry === contribution}
+                    onClick={() => setPatchSequence(entry.sequence)}
+                  >
+                    {term(role)}
+                  </button>
+                )
+              );
+            })}
+          </div>
+          {contribution && diff.value && (
+            <p className="j-muted px-4 pt-3 text-xs">
+              {tr("worktreePatch")} ·{" "}
+              <code title={`${diff.value.target_oid} → ${diff.value.source_oid}`}>
+                {diff.value.target_oid.slice(0, 8)} → {diff.value.source_oid.slice(0, 8)}
+              </code>
+            </p>
+          )}
+        </>
+      )}
       {failure && (
         <p role="alert" className="p-4 text-sm text-[var(--bad)]">
-          {failure}
+          {tab === "changes" && contribution && diff.status === 404 ? tr("childPatchUnavailable") : failure}
+          {tab === "changes" && diff.status !== 404 && (
+            <button className="j-btn ml-2" onClick={() => setDiffRetry((n) => n + 1)}>
+              {tr("retry")}
+            </button>
+          )}
         </p>
       )}
       {tab === "live" &&
@@ -1513,7 +1569,7 @@ function RunActivity({
       )}
       {tab === "changes" &&
         !failure &&
-        (!pr ? (
+        (!diffUrl ? (
           <Empty title={tr("noLinkedPullRequest")} />
         ) : diff.value ? (
           <Suspense fallback={<p className="j-muted p-4 text-sm">{tr("loadingDiff")}</p>}>

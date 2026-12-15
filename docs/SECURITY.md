@@ -22,6 +22,20 @@ secrets. The offline OAuth and import fixtures check their own credentials.
 
 ## Boundaries
 
+* Human sign-in returns a bearer token. Only its hash is persisted by Jewel;
+  the Web client keeps the token in origin-local storage and sends it explicitly.
+  No authentication cookies are issued or accepted. Do not serve untrusted
+  scripts or applications on the forge origin. Cross-origin CORS access is not
+  granted. API and Git writes with Fetch Metadata require `same-origin`;
+  non-browser clients without this header still need normal authentication.
+  Sign-out revokes the current session. Password changes revoke other sessions,
+  including concurrent logins verified against the previous password.
+* The password login window is local to one process. It permits five pending
+  or failed attempts per exact username and 60 in total over 60 seconds.
+  Success clears the account window; restart clears all windows. Two Argon2
+  operations may run concurrently, including password changes. A full pool
+  returns 429. The application does not infer client addresses from forwarding
+  headers. Enforce per-client limits at the trusted reverse proxy as well.
 * Model credentials, OAuth client secrets, ACME accounts and proxy certificate material are encrypted
   with the store master key. The API omits secrets from read responses.
 * OAuth sign-in requires a previously linked provider ID. Neither email nor
@@ -69,6 +83,6 @@ secrets. The offline OAuth and import fixtures check their own credentials.
 
 ## Threats still requiring implementation
 
-Fine-grained repository and Run permissions across all APIs, request rate limits,
+Fine-grained repository and Run permissions across all APIs, general request rate limits,
 OS-level isolation of untrusted jobs and Agents, workspace secret scanning,
 deployment-time listener auditing and OAuth scope upgrades remain incomplete.

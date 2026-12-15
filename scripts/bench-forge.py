@@ -129,7 +129,9 @@ def benchmark(root, proxy):
         port = sock.getsockname()[1]
     base = f'http://127.0.0.1:{port}'
     env = {k: v for k, v in os.environ.items() if not k.startswith('JEWEL_')}
-    env.update(JEWEL_DATA_DIR=str(root), JEWEL_HTTP_HOST='127.0.0.1', JEWEL_HTTP_PORT=str(port),
+    config = root / 'fixture.toml'
+    config.write_text('')
+    env.update(JEWEL_CONFIG=str(config), JEWEL_DATA_DIR=str(root), JEWEL_HTTP_HOST='127.0.0.1', JEWEL_HTTP_PORT=str(port),
                JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(), JEWEL_PUBLIC_BASE_URL=base,
                JEWEL_PROXY_ENABLED=str(int(proxy)), JEWEL_PROXY_SUFFIXES='app.test',
                JEWEL_PROXY_HTTP='127.0.0.1:0', JEWEL_PROXY_HTTPS='127.0.0.1:0')

@@ -100,6 +100,13 @@ def api(path, data=None, token=None, status=200):
     with response:
         raw = response.read()
         assert response.status == status, (path, response.status, status)
+        if path.startswith('auth/'):
+            assert 'no-store' in response.headers['Cache-Control']
+            assert response.headers['X-Frame-Options'] == 'DENY'
+            assert response.headers['X-Content-Type-Options'] == 'nosniff'
+            assert not response.headers.get('Set-Cookie')
+        if status == 429:
+            assert 1 <= int(response.headers['Retry-After']) <= 60
         assert SECRET.encode() not in raw and ACCESS.encode() not in raw
         if path in ('oauth/start', 'oauth/finish') and status == 200:
             assert response.headers['Cache-Control'] == 'no-store'
@@ -154,7 +161,7 @@ def exercise(directory, admin):
 
 
 @contextmanager
-def instance(handler=Provider):
+def instance(handler=Provider, *, git_host_key=None):
     global base
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), handler) as provider:
         directory = Path(temp)
@@ -174,10 +181,15 @@ def instance(handler=Provider):
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         base = f'http://127.0.0.1:{port}'
-        env = dict(os.environ, JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
+        config = directory / 'fixture.toml'
+        config.write_text('')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('JEWEL_')}
+        env.update(JEWEL_CONFIG=str(config), JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
                    JEWEL_PUBLIC_BASE_URL=base, JEWEL_HTTP_HOST='127.0.0.1', JEWEL_HTTP_PORT=str(port),
                    JEWEL_FORGE_CA=str(ca), JEWEL_FORGE_PROXY=f'127.0.0.1:{provider.server_port}',
                    JEWEL_DATA_DIR=temp, JEWEL_API_TOKEN=STATIC, JEWEL_PROXY_ENABLED='0')
+        if git_host_key is not None:
+            env.update(JEWEL_GIT_SSH_BIND='127.0.0.1:0', JEWEL_GIT_SSH_HOST_KEY=str(git_host_key))
         with (directory / 'server.log').open('wb') as log:
             server = None
             def restart():
@@ -213,6 +225,30 @@ def instance(handler=Provider):
             data = path.read_bytes()
             assert not any(v.encode() in data for v in (SECRET, ACCESS, admin, password)), path.name
         print('No fixture OAuth secrets in SQLite, WAL or server output')
+
+
+def check_session_controls(admin):
+    api('auth/logout', {}, STATIC, 403)
+    for site in ('same-site', 'cross-site'):
+        request = Request(base + '/api/v1/auth/logout', b'',
+                          {'Authorization': 'Bearer ' + admin, 'Sec-Fetch-Site': site})
+        try:
+            with urlopen(request, timeout=5):
+                raise AssertionError('Unexpected cross-origin write')
+        except HTTPError as denied:
+            assert denied.code == 403 and json.load(denied)['error'] == 'cross_origin_write'
+    assert api('auth/me', token=admin)['identity']['is_superadmin']
+    initial = api('admin/members', dict(username='fixture'), admin, 201)['initial_password']
+    account = dict(username='fixture', password=initial)
+    session = api('auth/login', account)['token']
+    api('auth/logout', {}, session, 204)
+    api('auth/me', token=session, status=401)
+    # Exercise the window on a disposable local account, with a single fixed invalid input.
+    rejected = dict(username='fixture', password='incorrect')
+    for _ in range(5):
+        assert api('auth/login', rejected, status=401)['error'] == 'invalid credentials'
+    assert api('auth/login', account, status=429)['error'] == 'login_rate_limited'
+    print('Cross-origin write policy, initial sign-out, login cooldown and no-store headers OK')
 
 
 def check_shell_cache(admin):
@@ -263,4 +299,5 @@ if __name__ == '__main__':
     with instance() as (directory, admin, _):
         check_shell_cache(admin)
         exercise(directory, admin)
+        check_session_controls(admin)
         check_service_log(directory)

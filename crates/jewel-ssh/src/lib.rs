@@ -387,7 +387,7 @@ async fn authenticate(
 }
 
 mod enrollment;
-pub use enrollment::{host_identity, install_node, Enrollment, Login};
+pub use enrollment::{host_identity, Enrollment, Login, NodeArch, NodeInstaller};
 
 impl NodeSession {
     pub async fn forward_loopback(&mut self, local: u16) -> Result<u16, SshClientError> {

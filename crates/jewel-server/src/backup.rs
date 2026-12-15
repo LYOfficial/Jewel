@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Offline snapshots: a single writer lock covers both SQLite and bare Git.
-use super::{bare_repo_path, data_path, ensure_data_dir, Store};
+use super::{bare_repo_path, config, data_path, ensure_data_dir, Store};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,6 +13,7 @@ use std::{
 };
 
 const LOCK: &str = ".jewel.lock";
+const CONFIG: &str = "jewel.restored.toml";
 pub(super) const RESTORE: &str = ".restore-in-progress";
 
 pub fn lock_data() -> Result<File> {
@@ -163,12 +164,16 @@ pub async fn create(output: &Path) -> Result<()> {
     let snapshot = stage.0.join("jewel.db");
     let repos = Store::offline_snapshot(&db, Some(&snapshot)).await?;
     let mut sha256 = BTreeMap::from([("jewel.db".to_owned(), hash(&snapshot)?)]);
+    let settings = config::snapshot()?;
+    config::check_snapshot(&settings)?;
+    fs::write(stage.0.join(CONFIG), settings)?;
+    sha256.insert(CONFIG.into(), hash(&stage.0.join(CONFIG))?);
     if repositories {
         copy_tree(root, &stage.0, Path::new("repos"), &mut sha256)?;
     }
     verify_repos(&stage.0, &repos)?;
     let manifest = Manifest {
-        format: 2,
+        format: 3,
         database: "jewel.db".into(),
         repositories,
         sha256,
@@ -203,7 +208,7 @@ pub async fn restore(input: &Path) -> Result<()> {
     );
     let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(
-        matches!(manifest.format, 1 | 2)
+        matches!(manifest.format, 1..=3)
             && manifest.database == "jewel.db"
             && manifest.repositories == input.join("repos").try_exists()?,
         "unrecognized or incomplete backup"
@@ -214,20 +219,34 @@ pub async fn restore(input: &Path) -> Result<()> {
     if manifest.repositories {
         copy_tree(input, &stage.0, Path::new("repos"), &mut files)?;
     }
-    if manifest.format == 2 {
+    if manifest.format == 3 {
+        ensure!(
+            fs::symlink_metadata(input.join(CONFIG))?.is_file(),
+            "invalid configuration snapshot"
+        );
+        copy_tree(input, &stage.0, Path::new(CONFIG), &mut files)?;
+    }
+    if manifest.format >= 2 {
         ensure!(files == manifest.sha256, "backup checksum mismatch");
     } else {
         eprintln!("legacy v1 snapshot has no checksums; checking SQLite and Git integrity");
+    }
+    if manifest.format == 3 {
+        config::check_snapshot(&fs::read_to_string(stage.0.join(CONFIG))?)?;
     }
     let snapshot = stage.0.join("jewel.db");
     let repos = Store::offline_snapshot(&snapshot, None).await?;
     verify_repos(&stage.0, &repos)?;
     Store::preflight_migrations(&snapshot).await?;
-    // Fail closed across the two renames, including after an abrupt exit.
+    // Fail closed across the activation renames, including after an abrupt exit.
     let marker = root.join(RESTORE);
     File::create_new(&marker)?.sync_all()?;
     if manifest.repositories {
         fs::rename(stage.0.join("repos"), root.join("repos"))?;
+    }
+    // Keep the old host's listeners and paths inert until an operator reviews them.
+    if manifest.format == 3 {
+        fs::rename(stage.0.join(CONFIG), root.join(CONFIG))?;
     }
     fs::rename(snapshot, db)?;
     fs::remove_file(marker)?;
@@ -235,5 +254,8 @@ pub async fn restore(input: &Path) -> Result<()> {
         "restored {} repositories; supply the original master key before startup",
         repos.len()
     );
+    if manifest.format == 3 {
+        println!("review {CONFIG} in the data directory; it is not activated automatically");
+    }
     Ok(())
 }

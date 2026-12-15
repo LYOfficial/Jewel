@@ -82,9 +82,19 @@ def main(base, role, name, fingerprint):
     post(install, dict(confirm=True), 403, os.environ['JEWEL_API_TOKEN'])
     post(install, dict(confirm=False), 400)
     compose(host, 'test', '!', '-e', node)
+    request = Request(base + '/api/v1/servers' + install, b'{"confirm":true,"arch":"aarch64"}',
+                      {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
+    try:
+        with urlopen(request, timeout=10):
+            raise AssertionError('Client-selected architecture should be rejected')
+    except HTTPError as exc:
+        assert exc.code == 422
+        exc.close()
+    compose(host, 'test', '!', '-e', node)
     probe = post(install, dict(confirm=True), 200)
     assert probe['server']['status'] == 'ready' and probe['node']['version'] and probe['node']['git']
     info = probe['node']
+    assert info['os'] == 'linux' and info['arch'] == compose(host, 'uname', '-m').strip()
     assert info['agent_runtime'] is True
     compose(host, 'python3', '-I', '-c', 'import importlib.util; assert importlib.util.find_spec("jewel_agent") is None')
     assert info['parallelism'] >= 1 and info['memory_total_bytes'] > 0 and info['disk_available_bytes'] > 0
@@ -99,6 +109,18 @@ def main(base, role, name, fingerprint):
     post(install, dict(confirm=True), 409)
     assert compose(host, 'stat', '-c', '%i', node) == inode
     assert compose(host, 'sha256sum', node).split()[0] == expected
+    if role == 'worker':
+        # Interrupt the node only in the disposable container; retain the
+        # successful snapshot until the manual check in e2e-demo recovers it.
+        compose(host, 'chmod', '600', node)
+        try:
+            failed = post('/' + result['id'] + '/probe', {}, 502)
+            assert failed['status'] == 'degraded'
+            with urlopen(Request(base + '/api/v1/bootstrap', headers={'Authorization': 'Bearer ' + token}), timeout=5) as r:
+                row = next(row for row in json.load(r)['servers'] if row['id'] == result['id'])
+                assert row['status'] == 'degraded' and row['last_probe'] == probe['server']['last_probe']
+        finally:
+            compose(host, 'chmod', '700', node)
     print(role, 'SSH login, dedicated key, non-root node installation, digest and overwrite refusal OK', file=sys.stderr)
     print(json.dumps(result))
 

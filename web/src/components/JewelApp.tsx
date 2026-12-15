@@ -20,6 +20,7 @@ import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
 import { ProxyPanel } from "./ProxyPanel";
 import { PersonalKeys } from "./PersonalKeys";
+import { ProbeHistory } from "./ProbeHistory";
 import { MemberForm, ReleaseTarget, ServerAccess, type Grant } from "./ServerAccess";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
 import { ImportPage, HistoricalPull, type Origin, attribution } from "./ImportPage";
@@ -3426,6 +3427,7 @@ function ServerCard({
               )}
             </div>
           )}
+          {(manage || operate) && !busy && <ProbeHistory api={api} server={server} />}
           {error && (
             <p role="alert" className="text-[var(--bad)]">
               {error}
@@ -3907,6 +3909,20 @@ function SettingsPage({
   const { tr } = useLanguage();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [signingOut, setSigningOut] = useState(false);
+  const signOut = async () => {
+    const current = localStorage.getItem("jewel_token");
+    setSigningOut(true);
+    try {
+      if (api && current) await api("/api/v1/auth/logout", { method: "POST", signal: AbortSignal.timeout(5000) });
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) sessionStorage.setItem("jewel_logout_pending", "1");
+    } finally {
+      if (localStorage.getItem("jewel_token") === current) localStorage.removeItem("jewel_token");
+      location.hash = "/login";
+      location.reload();
+    }
+  };
   const submit = (event: FormEvent) => {
     event.preventDefault();
     onChangePassword(member ? account : username, password);
@@ -3954,14 +3970,7 @@ function SettingsPage({
       <div className="grid grid-cols-[190px_minmax(0,1fr)] gap-4 max-[820px]:grid-cols-1">
         <div className="j-card space-y-3 p-4 text-sm">
           <b>{mustChangePassword ? tr("firstSignIn") : account}</b>
-          <button
-            className="j-btn j-btn-sm w-full"
-            onClick={() => {
-              localStorage.removeItem("jewel_token");
-              location.hash = "/login";
-              location.reload();
-            }}
-          >
+          <button className="j-btn j-btn-sm w-full" disabled={signingOut} onClick={signOut}>
             {tr("signOutOfThisBrowser")}
           </button>
         </div>
@@ -4952,7 +4961,13 @@ function Application() {
         setLoaded(true);
       });
     else if (storedToken) void load();
-    else setLoaded(true);
+    else {
+      if (sessionStorage.getItem("jewel_logout_pending")) {
+        sessionStorage.removeItem("jewel_logout_pending");
+        setApiError("logoutUnconfirmed");
+      }
+      setLoaded(true);
+    }
     return () => {
       window.removeEventListener("storage", changed);
       window.removeEventListener("hashchange", readRoute);
@@ -4963,6 +4978,25 @@ function Application() {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("jewel_theme", theme);
   }, [theme, loaded, token]);
+  useEffect(() => {
+    if (!token || !data.status || path !== "/servers") return;
+    const controller = new AbortController();
+    const timer = window.setInterval(async () => {
+      if (document.hidden) return;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+      try {
+        const { items } = await api<{ items: Server[] }>("/api/v1/servers", { signal });
+        if (!signal.aborted)
+          setData((current) => (current.servers === data.servers ? { ...current, servers: items } : current));
+      } catch (error) {
+        if (!controller.signal.aborted) setApiError(asError(error));
+      }
+    }, 30000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [api, path, token, !!data.status, data.servers]);
   useEffect(() => {
     if (token && data.status && path.startsWith("/run/")) {
       const id = decodeURIComponent(path.slice(5));

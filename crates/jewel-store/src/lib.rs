@@ -32,7 +32,9 @@ mod merge_pool;
 pub use merge_pool::Candidate;
 mod models;
 mod oauth;
+mod probes;
 pub use oauth::{OAuthClient, ProviderProfile};
+pub use probes::{ProbeFailure, ProbeSample};
 mod proxy;
 pub use models::ModelSelection;
 pub use proxy::ProxyRoute;
@@ -47,6 +49,8 @@ pub use ssh_keys::PersonalKey;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("password_service_busy")]
+    PasswordBusy,
     #[error("server_access_denied")]
     Forbidden,
     #[error("database error: {0}")]
@@ -556,6 +560,7 @@ pub struct CreateImportItemInput<'a> {
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    password_workers: std::sync::Arc<tokio::sync::Semaphore>,
 }
 impl Store {
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -604,6 +609,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0, host_key_fingerprint TEXT NOT NULL DEFAULT '', labels TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 1)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_keys (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, ciphertext BLOB NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_probes (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, last_probe TEXT NOT NULL, probed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        probes::migrate(&pool).await?;
         let server_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('servers')")
                 .fetch_all(&pool)
@@ -763,7 +769,10 @@ impl Store {
             FROM jobs j WHERE j.state='queued' AND j.attempts<j.max_attempts").execute(&pool).await?;
         sqlx::query("CREATE TRIGGER IF NOT EXISTS end_job_checkout AFTER UPDATE OF state ON jobs WHEN NEW.state <> 'running' BEGIN DELETE FROM job_tokens WHERE job_id=NEW.id; END").execute(&pool).await?;
         sqlx::query("DELETE FROM job_tokens WHERE expires_at <= CURRENT_TIMESTAMP OR job_id IN (SELECT id FROM jobs WHERE state <> 'running')").execute(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            password_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        })
     }
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
@@ -957,7 +966,7 @@ impl Store {
             return Ok(None);
         }
         let password = random_token(24);
-        let password_hash = hash_password(&password)?;
+        let password_hash = self.password_work(&password, hash_password).await?;
         let user_id = uuid::Uuid::now_v7().to_string();
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
@@ -977,42 +986,96 @@ impl Store {
         Ok(Some(password))
     }
 
-    pub async fn authenticate_user(
+    // Keep memory-hard work off the HTTP executor. The worker owns its slot
+    // until it finishes, even if the requesting client disconnects.
+    async fn password_work<T: Send + 'static>(
+        &self,
+        password: &str,
+        work: impl FnOnce(&str) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let slot = self
+            .password_workers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StoreError::PasswordBusy)?;
+        let password = password.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            work(&password)
+        })
+        .await
+        .map_err(|_| StoreError::PasswordBusy)?
+    }
+
+    pub async fn password_login(
         &self,
         username: &str,
         password: &str,
-    ) -> Result<AuthUserRecord, StoreError> {
+    ) -> Result<(AuthUserRecord, String), StoreError> {
         let row = sqlx::query_as::<_, (String, String, String, String, String, i64, String, i64)>(
             "SELECT u.id, u.username, u.display_name, u.kind, u.created_at, u.is_superadmin, a.password_hash, a.must_change_password FROM users u JOIN auth_accounts a ON a.user_id = u.id WHERE u.username = ?",
         )
         .bind(username)
         .fetch_optional(&self.pool)
-        .await?
-        .ok_or(StoreError::InvalidValue("invalid credentials".into()))?;
-        verify_password(&row.6, password)?;
-        Ok(AuthUserRecord {
-            user: UserRecord {
-                id: row.0,
-                username: row.1,
-                display_name: row.2,
-                kind: row.3,
-                created_at: row.4,
+        .await?;
+        let Some(row) = row else {
+            // Match the Argon2 cost for unknown accounts, without storing a hash.
+            self.password_work(password, hash_password).await?;
+            return Err(StoreError::InvalidValue("invalid credentials".into()));
+        };
+        let hash = row.6;
+        let verified = self
+            .password_work(password, move |password| {
+                verify_password(&hash, password)?;
+                Ok(hash)
+            })
+            .await?;
+        let token = self.issue_password_session(&row.0, &verified).await?;
+        Ok((
+            AuthUserRecord {
+                user: UserRecord {
+                    id: row.0,
+                    username: row.1,
+                    display_name: row.2,
+                    kind: row.3,
+                    created_at: row.4,
+                },
+                is_superadmin: row.5 != 0,
+                must_change_password: row.7 != 0,
             },
-            is_superadmin: row.5 != 0,
-            must_change_password: row.7 != 0,
-        })
+            token,
+        ))
     }
 
-    pub async fn create_session(&self, user_id: &str) -> Result<String, StoreError> {
+    async fn issue_password_session(
+        &self,
+        user_id: &str,
+        verified: &str,
+    ) -> Result<String, StoreError> {
+        // A concurrent password change must either revoke this session or
+        // prevent its creation. Never hold a write lock during verification.
         let token = random_token(32);
-        sqlx::query(
-            "INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, datetime('now', '+30 days'))",
+        let result = sqlx::query(
+            "INSERT INTO auth_sessions (token_hash, user_id, expires_at)
+             SELECT ?, user_id, datetime('now', '+30 days') FROM auth_accounts WHERE user_id=? AND password_hash=?",
         )
         .bind(hash_token(&token))
         .bind(user_id)
+        .bind(verified)
         .execute(&self.pool)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::InvalidValue("invalid credentials".into()));
+        }
         Ok(token)
+    }
+
+    pub async fn revoke_session(&self, token: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(hash_token(token))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn session_user(&self, token: &str) -> Result<Option<UserRecord>, StoreError> {
@@ -1068,7 +1131,7 @@ impl Store {
                 "password must contain at least 12 characters".into(),
             ));
         }
-        let password_hash = hash_password(password)?;
+        let password_hash = self.password_work(password, hash_password).await?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (is_superadmin OR username=?))",
@@ -1083,12 +1146,12 @@ impl Store {
         if let Some(token) = session {
             let current = hash_token(token);
             if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE user_id=? AND token_hash=? AND expires_at>CURRENT_TIMESTAMP)").bind(user_id).bind(&current).fetch_one(&mut *transaction).await? {return Err(StoreError::Forbidden);}
-            sqlx::query("DELETE FROM auth_sessions WHERE user_id=? AND token_hash<>?")
-                .bind(user_id)
-                .bind(current)
-                .execute(&mut *transaction)
-                .await?;
         }
+        sqlx::query("DELETE FROM auth_sessions WHERE user_id=? AND token_hash IS NOT ?")
+            .bind(user_id)
+            .bind(session.map(hash_token))
+            .execute(&mut *transaction)
+            .await?;
         sqlx::query("UPDATE users SET username = ?, display_name = ? WHERE id = ?")
             .bind(username)
             .bind(username)
@@ -2012,34 +2075,6 @@ impl Store {
         Ok(sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s LEFT JOIN server_probes p ON p.server_id=s.id ORDER BY s.name")
             .fetch_all(&self.pool)
             .await?)
-    }
-
-    /// Keep the last successful measurement if a later connection fails.
-    pub async fn record_server_probe(
-        &self,
-        id: &str,
-        node: &serde_json::Value,
-        link: &serde_json::Value,
-    ) -> Result<ServerRecord, StoreError> {
-        let snapshot = serde_json::json!({"node":node, "link":link}).to_string();
-        if snapshot.len() > 4096 {
-            return Err(StoreError::InvalidValue("node capabilities".into()));
-        }
-        let mut tx = self.pool.begin().await?;
-        let result = sqlx::query("UPDATE servers SET status='ready' WHERE id=? AND host_key_confirmed=1 AND host_key_fingerprint<>''")
-            .bind(id).execute(&mut *tx).await?;
-        if result.rows_affected() != 1 {
-            return Err(StoreError::Conflict);
-        }
-        sqlx::query("INSERT INTO server_probes(server_id,last_probe) VALUES (?,?) ON CONFLICT(server_id) DO UPDATE SET last_probe=excluded.last_probe,probed_at=CURRENT_TIMESTAMP")
-            .bind(id).bind(snapshot).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
-            .bind(serde_json::json!({"event":"server.probed","server_id":id,"capabilities":node,"link":link}).to_string())
-            .execute(&mut *tx).await?;
-        let row = sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s JOIN server_probes p ON p.server_id=s.id WHERE s.id=?")
-            .bind(id).fetch_one(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(row)
     }
 
     pub async fn update_server_status(
@@ -4041,6 +4076,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_probes_require_managed_verified_hosts_and_keep_bounded_history(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-history-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        for id in ["managed", "legacy", "unverified", "untested"] {
+            ready_worker(&store, id, 1).await;
+            if id != "untested" {
+                store
+                    .record_server_probe(
+                        &store.server(id).await?,
+                        Some("admin"),
+                        Ok((
+                            &serde_json::json!({"disk_available_bytes":1000}),
+                            &serde_json::Value::Null,
+                        )),
+                    )
+                    .await?;
+            }
+        }
+        sqlx::query("INSERT INTO server_keys SELECT id,x'00' FROM servers WHERE id<>'legacy'")
+            .execute(store.pool())
+            .await?;
+        sqlx::query("UPDATE servers SET host_key_confirmed=0 WHERE id='unverified'")
+            .execute(store.pool())
+            .await?;
+        sqlx::query("UPDATE probe_history SET checked_at=datetime('now','-10 minutes')")
+            .execute(store.pool())
+            .await?;
+        assert!(store.due_probes(0).await?.is_empty());
+        assert_eq!(store.due_probes(300).await?, ["managed"]);
+        let original = store.server("managed").await?;
+        let mut row = store
+            .record_server_probe(&original, None, Err(ProbeFailure::Timeout))
+            .await?;
+        assert!(store.due_probes(300).await?.is_empty());
+        assert!(matches!(
+            store
+                .record_server_probe(&original, None, Err(ProbeFailure::Invalid))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        for _ in 0..96 {
+            row = store
+                .record_server_probe(&row, None, Err(ProbeFailure::Channel))
+                .await?;
+        }
+        assert_eq!(row.last_probe, original.last_probe);
+        assert_eq!(row.status, "degraded");
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM probe_history WHERE server_id='managed'")
+                .fetch_one(store.pool())
+                .await?;
+        assert_eq!(count, 96);
+        assert_eq!(
+            store.probe_history("legacy").await?[0].disk_available_bytes,
+            Some(1000)
+        );
+        let ready = store
+            .record_server_probe(
+                &row,
+                None,
+                Ok((&serde_json::json!({"git":true}), &serde_json::Value::Null)),
+            )
+            .await?;
+        assert_eq!(ready.status, "ready");
+        let samples = store.probe_history("managed").await?;
+        assert!(samples[0].automatic && samples[0].error.is_none());
+        assert_eq!(samples[1].status, "degraded");
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn probe_survives_reopen_and_failed_audit_cannot_mark_a_node_ready(
     ) -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-probe-{}.db", uuid::Uuid::now_v7()));
@@ -4049,13 +4158,18 @@ mod tests {
         ready_worker(&store, "b", 1).await;
         let node = serde_json::json!({"os":"linux","arch":"aarch64","git":true});
         let link = serde_json::json!({"rtt_us":181,"bytes_per_second":80521});
-        let server = store.record_server_probe("a", &node, &link).await?;
+        let a = store.server("a").await?;
+        let server = store
+            .record_server_probe(&a, Some("admin"), Ok((&node, &link)))
+            .await?;
         assert!(server.probed_at.is_some());
         assert_eq!(
             server.last_probe,
             Some(serde_json::json!({"node":node,"link":link}))
         );
-        store.update_server_status("a", "offline").await?;
+        store
+            .record_server_probe(&server, None, Err(ProbeFailure::Connection))
+            .await?;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
         let list = store.servers().await?;
@@ -4064,10 +4178,16 @@ mod tests {
         assert!(list[1].last_probe.is_none());
         sqlx::query("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END").execute(store.pool()).await?;
         assert!(store
-            .record_server_probe("a", &node, &serde_json::Value::Null)
+            .record_server_probe(&list[0], None, Ok((&node, &serde_json::Value::Null)))
             .await
             .is_err());
         assert_eq!(store.server("a").await?, list[0]);
+        let history = store.probe_history("a").await?;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].status, "offline");
+        assert_eq!(history[0].rtt_us, None);
+        assert_eq!(history[1].rtt_us, Some(181));
+        assert!(store.probe_history("b").await?.is_empty());
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
@@ -5542,10 +5662,13 @@ mod tests {
         let store = Store::connect(&path).await.unwrap();
         let password = store.ensure_bootstrap_admin().await.unwrap().unwrap();
         assert!(password.len() >= 24);
-        let admin = store.authenticate_user("admin", &password).await.unwrap();
+        let (admin, token) = store.password_login("admin", &password).await.unwrap();
         assert!(admin.is_superadmin);
         assert!(admin.must_change_password);
-        let token = store.create_session(&admin.user.id).await.unwrap();
+        let old_hash: String = sqlx::query_scalar("SELECT password_hash FROM auth_accounts")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
         assert_eq!(
             store.session_user(&token).await.unwrap().unwrap().username,
             "admin"
@@ -5555,13 +5678,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated.username, "owner");
-        assert!(
-            !store
-                .authenticate_user("owner", "a-long-password-123")
-                .await
-                .unwrap()
-                .must_change_password
-        );
+        assert!(store.session_user(&token).await.unwrap().is_none());
+        assert!(store
+            .issue_password_session(&admin.user.id, &old_hash)
+            .await
+            .is_err());
+        let (owner, token) = store
+            .password_login("owner", "a-long-password-123")
+            .await
+            .unwrap();
+        assert!(!owner.must_change_password);
+        store.revoke_session(&token).await.unwrap();
+        assert!(store.session_user(&token).await.unwrap().is_none());
         drop(store);
         let _ = std::fs::remove_file(path);
     }

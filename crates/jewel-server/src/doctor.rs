@@ -16,8 +16,7 @@ fn git_supported(version: &str) -> bool {
 }
 
 async fn http() -> Result<bool> {
-    let (host, port) = http_bind()?;
-    let address = (host.as_str(), port);
+    let address = http_bind();
     let Err(error) = TcpListener::bind(address) else {
         return Ok(true);
     };

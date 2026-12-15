@@ -56,17 +56,20 @@ mod adaptation;
 mod agents;
 mod backup;
 mod checkpoints;
+mod config;
 mod doctor;
 mod enrollment;
 mod git_http;
 mod git_ssh;
 mod imports;
 mod logging;
+mod login;
 mod merge_pool;
 mod metrics;
 mod model_probe;
 mod model_wire;
 mod oauth;
+mod probes;
 mod proxy;
 mod relay;
 mod releases;
@@ -113,7 +116,11 @@ async fn main() -> Result<()> {
         return imports::askpass(value);
     }
     logging::init();
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    if !matches!(command, Command::GenMasterKey) {
+        config::init()?;
+    }
+    match command {
         Command::GenMasterKey => println!("{}", MasterKey::generate().to_base64()),
         Command::Doctor => doctor::check().await?,
         Command::Migrate => {
@@ -132,8 +139,8 @@ async fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
-    let (host, port) = http_bind()?;
-    let relay_rate = relay::configured_rate()?;
+    let (host, port) = http_bind();
+    let relay_rate = std::num::NonZeroU32::new(config::get().relay.bytes_per_second);
     let _lock = backup::lock_data()?;
     let store = Store::connect(data_path())
         .await
@@ -193,7 +200,11 @@ async fn serve() -> Result<()> {
             get(enrollment::list_keys).post(enrollment::save_key),
         )
         .route("/api/v1/ssh-keys/{id}/remove", post(enrollment::remove_key))
-        .route("/api/v1/auth/login", post(auth_login))
+        .route(
+            "/api/v1/auth/login",
+            post(login::sign_in).layer(axum::Extension(login::Attempts::default())),
+        )
+        .route("/api/v1/auth/logout", post(login::sign_out))
         .route("/api/v1/auth/change-password", post(auth_change_password))
         .route("/api/v1/audit", post(audit))
         .route("/api/v1/users", get(list_users).post(create_user))
@@ -328,7 +339,8 @@ async fn serve() -> Result<()> {
         .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/identity", post(enrollment::identity))
-        .route("/api/v1/servers/{id}/probe", post(probe_server))
+        .route("/api/v1/servers/{id}/probe", post(probes::manual))
+        .route("/api/v1/servers/{id}/probe-history", get(probes::history))
         .route(
             "/api/v1/servers/{id}/install-node",
             post(enrollment::install_node),
@@ -394,11 +406,11 @@ async fn serve() -> Result<()> {
         .layer(axum::Extension(proxy))
         .layer(axum::Extension(oauth::Flows::default()))
         .layer(CorsLayer::new())
-        .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn_with_state(
             store.clone(),
             require_api_token,
         ))
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn(logging::access))
         .with_state(store.clone());
     let scheduler_store = store.clone();
@@ -409,9 +421,13 @@ async fn serve() -> Result<()> {
     tokio::spawn(reviewer::scheduler(store.clone()));
     tokio::spawn(merge_pool::scheduler(store.clone()));
     tokio::spawn(imports::scheduler(store.clone()));
-    let listener = TokioListener::bind((host.as_str(), port))
+    let listener = TokioListener::bind((host, port))
         .await
         .context("bind HTTP listener")?;
+    tokio::spawn(probes::scheduler(
+        store,
+        config::get().probes.interval_seconds,
+    ));
     tracing::info!(port, "Jewel HTTP server started");
     axum::serve(listener, app).await.context("serve HTTP")?;
     Ok(())
@@ -486,7 +502,7 @@ async fn require_api_token(
                 .is_some_and(|user| user.must_change_password)
                 && !matches!(
                     request.uri().path(),
-                    "/api/v1/auth/change-password" | "/api/v1/auth/me"
+                    "/api/v1/auth/change-password" | "/api/v1/auth/me" | "/api/v1/auth/logout"
                 )
             {
                 return (
@@ -540,8 +556,29 @@ async fn require_api_token(
 }
 
 async fn security_headers(request: Request<Body>, next: axum::middleware::Next) -> Response {
-    let mut response = next.run(request).await;
+    let path = request.uri().path();
+    let sensitive = path.starts_with("/api/") || path.starts_with("/git/");
+    let mut response = if sensitive
+        && !request.method().is_safe()
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .is_some_and(|site| site != "same-origin")
+    {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"cross_origin_write"})),
+        )
+            .into_response()
+    } else {
+        next.run(request).await
+    };
     let headers = response.headers_mut();
+    if sensitive {
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
+    }
     headers.insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
@@ -551,7 +588,7 @@ async fn security_headers(request: Request<Body>, next: axum::middleware::Next) 
     headers.insert(
         "content-security-policy",
         HeaderValue::from_static(
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         ),
     );
     response
@@ -568,13 +605,7 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-#[derive(Debug, Deserialize)]
-struct AuthLoginRequest {
-    username: String,
-    password: String,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct AuthChangePasswordRequest {
     username: String,
     password: String,
@@ -669,39 +700,6 @@ async fn bootstrap(
         }
         Err(error) => store_error(error),
     }
-}
-
-async fn auth_login(
-    State(store): State<Store>,
-    Json(request): Json<AuthLoginRequest>,
-) -> impl IntoResponse {
-    let user = match store
-        .authenticate_user(&request.username, &request.password)
-        .await
-    {
-        Ok(user) => user,
-        Err(_) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "invalid credentials"})),
-            )
-                .into_response()
-        }
-    };
-    let token = match store.create_session(&user.user.id).await {
-        Ok(token) => token,
-        Err(error) => return store_error(error),
-    };
-    (
-        StatusCode::OK,
-        Json(json!({
-            "token": token,
-            "user": user.user,
-            "is_superadmin": user.is_superadmin,
-            "must_change_password": user.must_change_password
-        })),
-    )
-        .into_response()
 }
 
 async fn auth_change_password(
@@ -1550,77 +1548,6 @@ async fn create_server(
     };
     match result {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
-        Err(error) => store_error(error),
-    }
-}
-
-async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    let server = match store.server(&id).await {
-        Ok(server) => server,
-        Err(error) => return store_error(error),
-    };
-    if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "host key fingerprint must be confirmed before probing"})),
-        )
-            .into_response();
-    }
-    let options = match enrollment::options(&store, &server).await {
-        Ok(options) => options,
-        Err(error) => return store_error(error),
-    };
-    let mut session = match NodeSession::connect(options).await {
-        Ok(session) => session,
-        Err(error) => {
-            let _ = store.update_server_status(&id, "offline").await;
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": error.to_string(), "status": "offline"})),
-            )
-                .into_response();
-        }
-    };
-    let node_response = session
-        .request(RpcRequest {
-            id: 1,
-            method: "node.info".into(),
-            params: serde_json::Value::Object(Default::default()),
-        })
-        .await;
-    // Only typed capabilities are retained; unknown fields and unbounded text
-    // from a node must not propagate into every dashboard response.
-    let node = node_response.map_err(|e| e.to_string()).and_then(|reply| {
-        reply
-            .result
-            .filter(|_| reply.error.is_none())
-            .and_then(|v| serde_json::from_value::<jewel_node::NodeInfo>(v).ok())
-            .filter(|n| {
-                !n.os.is_empty()
-                    && !n.arch.is_empty()
-                    && n.os.len() <= 64
-                    && n.arch.len() <= 64
-                    && n.version.len() <= 64
-                    && n.hostname.len() <= 255
-            })
-            .ok_or_else(|| "node_invalid_capabilities".to_owned())
-    });
-    let node = match node {
-        Ok(info) => json!(info),
-        Err(error) => {
-            let _ = session.close().await;
-            let _ = store.update_server_status(&id, "degraded").await;
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error":error,"status":"degraded"})),
-            )
-                .into_response();
-        }
-    };
-    let link = json!(relay::measure(&mut session, None).await.ok());
-    let _ = session.close().await;
-    match store.record_server_probe(&id, &node, &link).await {
-        Ok(server) => Json(json!({"server": server, "node": node, "link":link})).into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -3411,10 +3338,12 @@ async fn run_job_steps(
         .task_for_run(&job.run_id)
         .await
         .map_err(|error| error.to_string())?;
-    let public_base = std::env::var("JEWEL_PUBLIC_BASE_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:3000".into())
-        .trim_end_matches('/')
-        .to_owned();
+    let public_base = config::get()
+        .http
+        .public_base_url
+        .as_deref()
+        .unwrap_or("http://127.0.0.1:3000")
+        .trim_end_matches('/');
     let clone_url = format!(
         "{public_base}/git/{}/{}.git",
         task.repository_owner, task.repository_name
@@ -4489,6 +4418,9 @@ async fn run_workflow(
 
 fn store_error(error: StoreError) -> Response {
     let status = match &error {
+        StoreError::PasswordBusy => {
+            return login::limited(Duration::from_secs(1), "password_service_busy")
+        }
         StoreError::Forbidden => StatusCode::FORBIDDEN,
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
@@ -4624,10 +4556,7 @@ async fn next_asset(Path(path): Path<String>) -> Response {
 }
 
 fn data_path() -> PathBuf {
-    std::env::var_os("JEWEL_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("data"))
-        .join("jewel.db")
+    config::get().data.dir.join("jewel.db")
 }
 
 fn ensure_data_dir() -> Result<()> {
@@ -4638,11 +4567,7 @@ fn ensure_data_dir() -> Result<()> {
     Ok(())
 }
 
-fn http_bind() -> Result<(String, u16)> {
-    let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
-    let port = std::env::var("JEWEL_HTTP_PORT")
-        .unwrap_or_else(|_| "3000".into())
-        .parse::<u16>()
-        .context("invalid JEWEL_HTTP_PORT")?;
-    Ok((host, port))
+fn http_bind() -> (&'static str, u16) {
+    let http = &config::get().http;
+    (&http.host, http.port)
 }

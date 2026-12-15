@@ -2,6 +2,7 @@
 """Check known canaries in the disposable Compose demo, without printing values."""
 import base64
 import io
+from itertools import pairwise
 import json
 import os
 import subprocess
@@ -52,7 +53,17 @@ def main(base):
         requests += 1
         return value[field]
 
-    assert len(api('bootstrap', 'servers')) >= 2
+    servers = api('bootstrap', 'servers')
+    assert len(servers) >= 2
+    for server in servers:
+        history = api('servers/' + server['id'] + '/probe-history')
+        assert 1 <= len(history) <= 96 and history[0]['status'] == 'ready'
+        assert any(row['automatic'] and row['status'] == 'ready' and row['rtt_us'] and row['disk_available_bytes']
+                   for row in history), 'missing automatic check'
+        if server['role'] == 'worker':
+            assert any(row['status'] == 'degraded' and row['error'] and row['rtt_us'] is None for row in history)
+        assert all(row['id'] > prev['id'] for row, prev in pairwise(history))
+    print('Scheduled SSH checks, ordered history and recovery after a failed node check OK')
     models = api('models')
     assert len(models) == 2 and any(route['active'] for route in api('proxy'))
     for model in models:

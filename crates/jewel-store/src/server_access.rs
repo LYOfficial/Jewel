@@ -83,7 +83,7 @@ impl Store {
         }
         let id = uuid::Uuid::now_v7().to_string();
         let password = super::random_token(24);
-        let hash = super::hash_password(&password)?;
+        let hash = self.password_work(&password, super::hash_password).await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Never assign an existing repository namespace to a new login.
         let result = sqlx::query(

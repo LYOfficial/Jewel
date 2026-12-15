@@ -364,11 +364,14 @@ def main():
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         base = f"http://127.0.0.1:{port}"
-        env = dict(os.environ, JEWEL_API_TOKEN=API, JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
+        config = Path(temp) / 'fixture.toml'
+        config.write_text('')
+        clean = {k: v for k, v in os.environ.items() if not k.startswith('JEWEL_')}
+        env = dict(clean, JEWEL_CONFIG=str(config), JEWEL_API_TOKEN=API, JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
                    JEWEL_DATA_DIR=temp, JEWEL_HTTP_HOST="127.0.0.1", JEWEL_HTTP_PORT=str(port))
         server = subprocess.Popen([BIN / ("jewel-server" + SUFFIX), "serve"], env=env)
         node = subprocess.Popen([BIN / ("jewel-node" + SUFFIX)], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            env=dict(os.environ, PYTHONPATH=str(ROOT / "agent"), PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]))
+            env=dict(clean, PYTHONPATH=str(ROOT / "agent"), PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]))
         try:
             for _ in range(200):
                 try:

@@ -192,6 +192,22 @@ def check_review(page, directory, admin):
     print('Mobile review, signed-in pinned checkpoint, merge and historical diff after branch deletion OK')
 
 
+def check_logout(page, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    page.goto(base + '/#/settings')
+    session = page.evaluate('localStorage.getItem("jewel_token")')
+    assert session and session != admin
+    with page.expect_response(base + '/api/v1/auth/logout') as response:
+        page.get_by_role('button', name=messages['zh-CN']['signOutOfThisBrowser']).click()
+    assert response.value.status == 204
+    page.locator('[autocomplete=current-password]').wait_for()
+    assert page.evaluate('localStorage.getItem("jewel_token")') is None
+    api('auth/me', token=session, status=401)
+    assert api('auth/me', token=admin)['identity']['is_superadmin']
+    print('Sign-out revoked only the current browser session OK')
+
+
 if __name__ == '__main__':
     with fixture['instance']() as (directory, admin, password), sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel='chrome')
@@ -200,5 +216,6 @@ if __name__ == '__main__':
             exercise(page, fixture['api'].__globals__['base'], password)
             check_legacy_job(page, directory, admin)
             check_review(page, directory, admin)
+            check_logout(page, admin)
         finally:
             browser.close()

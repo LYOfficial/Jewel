@@ -41,7 +41,13 @@ fn error(status: StatusCode, message: &str) -> Response {
 }
 
 fn callback(provider: &str) -> Result<String> {
-    let base = reqwest::Url::parse(&std::env::var("JEWEL_PUBLIC_BASE_URL")?)?;
+    let base = reqwest::Url::parse(
+        config::get()
+            .http
+            .public_base_url
+            .as_deref()
+            .context("public URL required")?,
+    )?;
     ensure!(
         base.username().is_empty()
             && base.password().is_none()

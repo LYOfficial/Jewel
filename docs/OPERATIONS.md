@@ -35,6 +35,66 @@ This builds images, runs a privileged nested demo Engine, checks the temporary
 project for fixture key leakage, then removes its volumes. The Compose acceptance
 workflow runs this suite for code pushes to main and on manual dispatch.
 
+## Server configuration
+
+`serve`, `doctor`, `migrate`, `backup` and `restore` read the same settings at
+startup. Use a trusted working directory. Jewel reads `./jewel.toml` if present,
+or only the file named by `JEWEL_CONFIG` when set. An explicitly named file must
+exist. Relative paths resolve from the process working directory. See
+[`deploy/jewel.example.toml`](../deploy/jewel.example.toml) for the supported
+settings. Restart to apply changes.
+
+Precedence, highest first:
+
+1. Nested environment overrides, e.g. `JEWEL__HTTP__PORT=3001` and
+   `JEWEL__HTTP__PUBLIC_BASE_URL=https://jewel.example.org`.
+2. Existing flat variables such as `JEWEL_HTTP_PORT`, `JEWEL_PUBLIC_BASE_URL`
+   and `JEWEL_DATA_DIR`. The stock container supplies the internal HTTP host,
+   port and data directory. `JEWEL_HTTP_BIND` controls Compose port publishing.
+3. TOML values, then built-in defaults. Use `true`/`false` or `1`/`0` for
+   environment flags. Unknown TOML and nested environment fields, zero HTTP
+   ports, invalid quota values and malformed origins stop startup before the
+   database opens. Import limits are 1–1,048,576; `bench.max_cents` is 0–100,000.
+
+For systemd, set `JEWEL_CONFIG=/etc/jewel/jewel.toml` in the service environment.
+With Compose, mount the file read-only and pass the container path in an override:
+
+```yaml
+services:
+  jewel:
+    volumes: ["./jewel.toml:/etc/jewel/jewel.toml:ro"]
+    environment:
+      JEWEL_CONFIG: /etc/jewel/jewel.toml
+```
+
+Keep `JEWEL_MASTER_KEY`, `JEWEL_API_TOKEN` and the legacy `JEWEL_SSH_PRIVATE_KEY`
+path in the service environment. Do not put secrets in ordinary settings, URLs
+or paths. The Git SSH host key setting is a file path, not the key itself.
+
+## Linux packages
+
+The **Linux packages** workflow runs for `v*` tags, packaging changes on main
+and manual dispatch. Select the trusted commit and native runner for your
+machine (`uname -m`: `x86_64` or `aarch64`). Download the corresponding
+Actions artifact, unzip it into an empty directory and check the archive
+and its build inventory before extracting:
+
+```sh
+sha256sum -c jewel-*.sha256
+tar xzf jewel-*.tar.gz
+cd jewel-*/
+cat REVISION
+sudo install -m 755 jewel jewel-node /usr/local/bin/
+```
+
+Compare `REVISION` to the full workflow commit. SHA-256 checks file integrity,
+not publisher identity. The SPDX inventory covers Cargo and npm lockfiles,
+including build-time and optional packages; it is not a list of dynamically
+linked libraries. The package includes the embedded UI, SSH node, license,
+operating instructions and service examples. Follow the next section starting
+at `useradd` for a fresh installation. Git 2.38+, CA certificates and the
+OpenSSH client remain host prerequisites.
+
 ## Linux service without Compose
 
 Install Git 2.38+ (for `merge-tree --write-tree`), CA certificates and OpenSSH client utilities. Build the
@@ -253,14 +313,37 @@ the separate Git SSH listener is only for cloning and pushing repositories.
 Sign in once. The browser then requests a
 capability check. Only ready nodes run work.
 
+After the first successful check, Jewel automatically checks pinned servers
+with a dedicated key every five minutes. Legacy file-key registrations remain
+manual. Set `[probes] interval_seconds` in TOML or
+`JEWEL__PROBES__INTERVAL_SECONDS` in the service environment to 30–86400 seconds
+or 0 to disable. The scheduler checks for due hosts every five seconds, with
+up to four automatic checks at once. Checks and installation share eight slots
+and exclude one another on the same host. Each check has a 45-second SSH
+deadline; an unavailable link measurement alone does not mark the node down.
+Connection failures mark it offline; a missing or invalid node marks it degraded.
+Successful checks restore readiness. The last successful snapshot is retained.
+Managers and operators can expand **Details** for the latest 96 checks, including
+manual failures. The visible pool refreshes every 30 seconds. Audit entries
+are retained separately.
+
 If the program is missing, choose **Install jewel-node and check capabilities**
-on the server card. This copies the Linux executable next to the running forge
-binary (included in the Docker image) into `~/.jewel/bin/jewel-node` as the
-SSH user. The host needs compatible CPU and runtime libraries, a writable,
+on the server card. The authenticated SSH session checks `uname -s` and
+`uname -m` and selects `jewel-node-x86_64` or `jewel-node-aarch64` next to the
+running forge. For its own architecture only, the forge can use the default
+`jewel-node` (included in the Docker image) when the named file is absent.
+For a mixed pool, verify the second architecture's archive from the same
+commit and install its `jewel-node` under the matching suffixed name in
+`/usr/local/bin/` or mount it there read-only. Keep these files and their
+directory writable only by the administrator. The installer rejects symlinks,
+wrong ELF architectures and files larger than 64 MiB before transfer.
+
+Installation runs as the SSH user and creates `~/.jewel/bin/jewel-node`.
+The host needs compatible runtime libraries, a writable,
 executable home, `mktemp`, `sha256sum`, `grep` and `ln -T`. The installer
 checks SHA-256 and runs `node.health` before publishing the file with mode
 0700. Existing files are never replaced. If the connection drops, retry the
-capability check first. For upgrades or a different architecture, install a
+capability check first. For upgrades, install a
 matching binary manually and check capabilities again. Workers need Git,
 Python 3.11+ (`python3`), and SSH loopback forwarding. The node includes
 the Python agent and Harness profiles. It extracts them outside the checkout
@@ -310,9 +393,11 @@ Requests are limited to 2 MiB and 16 concurrent requests per upstream. A 502 ind
 
 Use a maintenance window. Stop the server and any external writers before
 backup, migration or restore. These commands and `serve` take an exclusive
-data-directory lock. v2 backups contain a consistent SQLite snapshot (including
+data-directory lock. v3 backups contain a consistent SQLite snapshot (including
 committed WAL records and configuration stored in the database), all bare Git
-repositories including internal refs, and a SHA-256 manifest. Keep the master
+repositories including internal refs, the effective non-secret server settings
+of the **backup process** and a SHA-256 manifest. Supply the same configuration
+as for `serve`. Comments, original files and secret inputs are excluded. Keep the master
 key, SSH keys, Compose overrides and environment separately. Worker-side
 artifacts and deployment journals are on the nodes and need their own backups.
 Protect the snapshot as private data; checksums detect damage, not forgery.
@@ -332,7 +417,9 @@ The explicit `migrate` command tests migrations on a snapshot before applying
 them to the source. Allow space for an extra database. To roll back, stop the
 new instance and use the previous image with the pre-upgrade snapshot. Restore
 requires an empty target volume and verifies files, SQLite integrity and Git
-connectivity before activation. v1 backups lack checksums. For a local Docker
+connectivity before activation. v1 backups lack checksums; v1 and v2 have no
+separate settings snapshot. Use a v3-aware binary to restore a v3 backup.
+For a local Docker
 installation with a fresh named volume and a readable snapshot:
 
 ```sh
@@ -341,11 +428,14 @@ docker run --rm -v jewel-restored:/data -v "$PWD/pre-upgrade:/backup:ro" \
   jewel:local restore --input /backup
 ```
 
+Review `jewel.restored.toml` in the restored data directory. Adjust paths, host
+keys, public URLs, listeners and proxy policy for the new machine before copying
+it to your trusted config location. Restore never loads it automatically.
 Point the Compose `jewel-data` volume at the restored external volume and supply
 the original master key before starting. If activation was interrupted the
 `.restore-in-progress` marker blocks startup; keep that volume for diagnosis
 and repeat the restore on a fresh one. Run `python scripts/test-backup.py`
-after a local debug build to exercise crash recovery and a full restore.
+with Python 3.11+ after a local debug build to exercise crash recovery and a full restore.
 
 ## Diagnostics
 

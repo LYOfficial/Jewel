@@ -2,6 +2,9 @@ target
 .git
 .github
 data
+.env
+jewel.toml
+jewel.restored.toml
 *.db
 *.db-shm
 *.db-wal

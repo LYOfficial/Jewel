@@ -365,4 +365,9 @@ adaptation=$(api_curl --fail --silent -X POST -H 'content-type: application/json
 printf '%s' "$adaptation" | grep -q '"selected_harness":"jewel-native@1"'
 printf '%s' "$adaptation" | grep -q '"status":"adapted"'
 api_curl --fail --silent "$BASE_URL/api/v1/models/$model_id/adaptation-reports" | grep -q 'jewel-native@1'
-echo "E2E demo passed"
+echo "[13/16] exercise command failure, SSH disconnect, lease expiry and journal replay"
+broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
+test "$broken_revision" != "$revision"
+python3 scripts/test-deploy-recovery.py "$revision" "$broken_revision"
+check_service
+echo "E2E demo passed (implemented scenarios only)"

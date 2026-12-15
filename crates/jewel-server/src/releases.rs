@@ -189,8 +189,8 @@ async fn process(store: &Store, binding: ManagedRelease) -> Result<()> {
         // A lost response is ambiguous. Never repeat a switch or a rollback.
         RpcRequest {
             id: 1,
-            method: "deploy.status".into(),
-            params: json!({"deployment_id":id}),
+            method: "deploy.reconcile".into(),
+            params: json!({"deployment_id":id,"plan_id":format!("release-{id}"),"revision":deployment.revision}),
         }
     } else {
         let plan = match transfer(store, &mut session, &deployment, &binding).await {
@@ -213,7 +213,6 @@ async fn process(store: &Store, binding: ManagedRelease) -> Result<()> {
         }
     };
     let response = session.request(request).await?;
-    let _ = session.close().await;
     let journal: DeploymentJournal =
         serde_json::from_value(response.result.context("no deployment journal")?)?;
     anyhow::ensure!(
@@ -222,20 +221,48 @@ async fn process(store: &Store, binding: ManagedRelease) -> Result<()> {
             && journal.revision == deployment.revision,
         "deployment journal identity mismatch"
     );
+    // Reconnects use a new channel. Only renew a matching, still running plan;
+    // an expired lease cannot be revived by a late response.
+    if journal.state == "running" {
+        let response = session
+            .request(RpcRequest {
+                id: 2,
+                method: "deploy.renew".into(),
+                params: json!({"deployment_id":id,"lease_seconds":300}),
+            })
+            .await?;
+        anyhow::ensure!(response.error.is_none(), "deployment renewal rejected");
+    }
+    let _ = session.close().await;
     let outcome = match journal.state.as_str() {
         "succeeded" => ReleaseOutcome::Healthy,
         "rolled_back" => ReleaseOutcome::RolledBack,
         "rollback_failed" => ReleaseOutcome::RollbackFailed,
-        "running" | "verify_failed" => return Ok(()),
+        "running" | "verify_failed" | "rolling_back" | "cancelling" => return Ok(()),
         "failed" | "lease_expired" | "cancelled" => ReleaseOutcome::Failed,
         _ => anyhow::bail!("unexpected deployment state"),
     };
     let reason = match outcome {
-        ReleaseOutcome::Failed => format!("node {} at step {}", journal.state, journal.next_step),
+        ReleaseOutcome::Failed => format!(
+            "node {} at step {}: {}",
+            journal.state,
+            journal.next_step,
+            jewel_core::redact(
+                journal
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("verify target manually")
+            )
+        ),
         _ => jewel_core::redact(journal.last_error.as_deref().unwrap_or(&journal.state)),
     };
     store
-        .finish_release(id, outcome, &reason.chars().take(2048).collect::<String>())
+        .reconcile_release(
+            id,
+            outcome,
+            &reason.chars().take(2048).collect::<String>(),
+            journal.failure_phase.as_deref() == Some("deploy"),
+        )
         .await?;
     Ok(())
 }

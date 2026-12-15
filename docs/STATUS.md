@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 部署租约、失败回滚与断线对账
+
+- **已实现**：节点以跨进程文件锁保护执行权与 journal，运行中检查取消及租约，命令失败或租约过期后按计划回滚并复验，Unix 下终止被中断命令的进程组。按失败阶段写 `DeployFailed` 或 `VerifyFailed`。服务端重连核对计划身份，缺失 journal 时阻止迟到的计划执行，失败回流到人工核查。
+- **未实现**：跨地域延迟、丢包和限速联测；目标持续离线时的恢复时限及告警。
+- **已知问题**：需同步更新节点以支持 `deploy.reconcile`。执行进程崩溃与 SSH 断线处理不同，无法确认现场时转人工；回滚命令需能处理部分完成的部署。
+- **测试结果**：工作区 build、82 项 Rust 测试、Clippy、fmt、双协议网关联调通过，`2b53a26` CI 成功。远端隔离 Compose 中，故障版本切换后分别注入退出码 7 和 SSH 断线，输出 `command verified rollback and journal replay OK`、`disconnect verified rollback and journal replay OK`，核对旧版 SHA、HTTP 版本、单次回滚记录与重复请求结果。未覆盖全部 16 项。
+- **演示命令**：`sh scripts/e2e-demo.sh`；`cargo test -p jewel-node deployment_reconciliation`。
+
 ## 2026-12-15 Job 原子调度与重试隔离
 
 - **已实现**：排队查询先过滤依赖和可用机器再分页，领取事务内校验标签、容量与指纹并选机。每次尝试独占 SSH 通道和工作目录，旧尝试不能续心跳、写日志、领取检出令牌或覆盖结果。检出完成或离开运行态即撤销只读令牌，日志按输出流跨分片脱敏。

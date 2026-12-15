@@ -122,6 +122,16 @@ impl Store {
         outcome: ReleaseOutcome,
         reason: &str,
     ) -> Result<(), StoreError> {
+        self.reconcile_release(id, outcome, reason, false).await
+    }
+
+    pub async fn reconcile_release(
+        &self,
+        id: &str,
+        outcome: ReleaseOutcome,
+        reason: &str,
+        failed_during_deploy: bool,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let binding: ManagedRelease =
             sqlx::query_as("SELECT * FROM run_releases WHERE deployment_id=?")
@@ -154,13 +164,15 @@ impl Store {
             )
             .await?;
         } else {
-            Self::transition_in(
-                &mut tx,
-                run,
-                RunState::Verifying,
-                "node reported health check result",
-            )
-            .await?;
+            if outcome == ReleaseOutcome::Healthy || !failed_during_deploy {
+                Self::transition_in(
+                    &mut tx,
+                    run,
+                    RunState::Verifying,
+                    "node reported health check result",
+                )
+                .await?;
+            }
             if outcome == ReleaseOutcome::Healthy {
                 Self::transition_in(
                     &mut tx,
@@ -170,7 +182,12 @@ impl Store {
                 )
                 .await?;
             } else {
-                Self::transition_in(&mut tx, run, RunState::VerifyFailed, reason).await?;
+                let failure = if failed_during_deploy {
+                    RunState::DeployFailed
+                } else {
+                    RunState::VerifyFailed
+                };
+                Self::transition_in(&mut tx, run, failure, reason).await?;
                 Self::transition_in(
                     &mut tx,
                     run,
@@ -293,6 +310,7 @@ mod tests {
             ("second", ReleaseOutcome::RolledBack),
             ("third", ReleaseOutcome::RollbackFailed),
             ("fourth", ReleaseOutcome::Failed),
+            ("step-failed", ReleaseOutcome::RolledBack),
         ] {
             if run != "first" {
                 store.create_run(run, "task").await?;
@@ -362,8 +380,8 @@ mod tests {
                 store.start_release_plan(&id).await?;
             }
             let (a, b) = tokio::join!(
-                store.finish_release(&id, outcome, "health status"),
-                store.finish_release(&id, outcome, "health status")
+                store.reconcile_release(&id, outcome, "node status", run == "step-failed"),
+                store.reconcile_release(&id, outcome, "node status", run == "step-failed")
             );
             a?;
             b?;
@@ -379,8 +397,13 @@ mod tests {
                 _ => "NeedsHuman",
             };
             assert_eq!(store.run(run).await?.state, expected);
+            if run == "step-failed" {
+                let events = store.run_events(run).await?;
+                assert!(events.iter().any(|event| event.state == "DeployFailed"));
+                assert!(!events.iter().any(|event| event.state == "Verifying"));
+            }
         }
-        assert_eq!(store.tasks().await?.len(), 4);
+        assert_eq!(store.tasks().await?.len(), 5);
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

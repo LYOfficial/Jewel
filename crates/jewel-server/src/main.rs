@@ -3894,6 +3894,16 @@ fn default_deployment_lease() -> u64 {
     300
 }
 
+fn node_deployment_state(state: &str) -> Option<&'static str> {
+    match state {
+        "running" | "cancelling" | "rolling_back" | "verify_failed" => Some("deploying"),
+        "succeeded" => Some("succeeded"),
+        "rolled_back" => Some("rolled_back"),
+        "rollback_failed" | "failed" | "lease_expired" | "cancelled" => Some("failed"),
+        _ => None,
+    }
+}
+
 async fn execute_deployment(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -3943,16 +3953,7 @@ async fn execute_deployment(
                 .as_ref()
                 .and_then(|value| value.get("state"))
                 .and_then(serde_json::Value::as_str);
-            if let Some(state) = state {
-                let persisted_state = match state {
-                    "running" => "deploying",
-                    "succeeded" => "succeeded",
-                    "rolled_back" => "rolled_back",
-                    "rollback_failed" | "verify_failed" => "failed",
-                    "failed" | "lease_expired" => "failed",
-                    "cancelled" => "rolled_back",
-                    _ => "queued",
-                };
+            if let Some(persisted_state) = state.and_then(node_deployment_state) {
                 let _ = store.update_deployment_state(&id, persisted_state).await;
             }
             let deployment = store.deployment(&id).await.unwrap_or(deployment);
@@ -4065,14 +4066,7 @@ async fn deployment_node_control<T: Serialize>(
                 .and_then(|value| value.get("state"))
                 .and_then(serde_json::Value::as_str)
             {
-                let persisted_state = match state {
-                    "running" => Some("deploying"),
-                    "succeeded" => Some("succeeded"),
-                    "failed" | "lease_expired" => Some("failed"),
-                    "cancelled" => Some("rolled_back"),
-                    _ => None,
-                };
-                if let Some(persisted_state) = persisted_state {
+                if let Some(persisted_state) = node_deployment_state(state) {
                     let _ = store.update_deployment_state(id, persisted_state).await;
                 }
             }

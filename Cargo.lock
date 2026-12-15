@@ -1416,6 +1416,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "hex",
+ "nix",
  "serde",
  "serde_json",
  "sha2",

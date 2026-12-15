@@ -86,5 +86,7 @@ Bind a ready `deploy` target before merging `agent/<run_id>` into the repository
 
 The target receives a Git tar archive (up to 64 MiB) under its node state directory at `artifacts/$JEWEL_ARCHIVE_SHA256`. Commands receive that digest, `JEWEL_REVISION` and `JEWEL_ROLLBACK_REVISION` (empty on first delivery). The deployment commands must install the archive and preserve the last healthy revision. A verified rollback ends in `RolledBack`; a failed rollback or delivery requires human intervention. Read `follow_up_task_id` for the failed revision and diagnostic context. See `scripts/demo-service/.jewel/jewel.yml` and `scripts/demo-release.py` for the isolated demo.
 
+The controller reconnects with `deploy.reconcile` using the deployment ID, plan ID and revision. A missing journal is fenced against delayed delivery and reported as failure. This requires an upgraded node. The node checks the lease during commands and health checks, and refuses to extend expired leases. A deployment step failure or interruption can trigger rollback even before verification. The journal's `failure_phase` distinguishes `deploy` from `verify`. A standalone `cancel` can return `cancelling`; use `status` to observe `rolling_back`, `rolled_back` or failure. Only configure rollback steps that are safe after a partially executed deployment.
+
 Git-over-SSH transport, fine-grained repository permissions and complete per-user
 audit attribution remain pending.

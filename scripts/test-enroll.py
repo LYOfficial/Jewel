@@ -85,6 +85,8 @@ def main(base, role, name, fingerprint):
     probe = post(install, dict(confirm=True), 200)
     assert probe['server']['status'] == 'ready' and probe['node']['version'] and probe['node']['git']
     info = probe['node']
+    assert info['agent_runtime'] is True
+    compose(host, 'python3', '-I', '-c', 'import importlib.util; assert importlib.util.find_spec("jewel_agent") is None')
     assert info['parallelism'] >= 1 and info['memory_total_bytes'] > 0 and info['disk_available_bytes'] > 0
     assert all(isinstance(info[k], bool) for k in ('user_namespace', 'systemd_user', 'bubblewrap'))
     assert probe['server']['probed_at'] and probe['server']['last_probe'] == dict(node=info, link=probe['link'])

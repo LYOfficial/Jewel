@@ -168,8 +168,14 @@ executable home, `mktemp`, `sha256sum`, `grep` and `ln -T`. The installer
 checks SHA-256 and runs `node.health` before publishing the file with mode
 0700. Existing files are never replaced. If the connection drops, retry the
 capability check first. For upgrades or a different architecture, install a
-matching binary manually and check capabilities again. Git and the Python
-agent runtime are separate worker prerequisites.
+matching binary manually and check capabilities again. Workers need Git,
+Python 3.11+ (`python3`), and SSH loopback forwarding. The node includes
+the Python agent and Harness profiles. It extracts them outside the checkout
+for the SSH channel, runs with `-I -S -B`, and removes them on normal close.
+No pip installation is needed. Check **Agent runtime** in server details:
+a dash indicates an old probe or node, and a failed check means Python or
+temporary storage needs attention. A ready SSH connection alone does not
+establish that the worker can run the agent.
 
 Server details show the last **successful** measurement and its timestamp,
 even when the server is currently offline. CPU parallelism is the estimate

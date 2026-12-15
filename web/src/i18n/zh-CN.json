@@ -1,4 +1,5 @@
 {
+  "nodeAgentRuntime": "智能体运行环境",
   "overview": "概览",
   "containers": "容器",
   "images": "镜像",
@@ -883,6 +884,15 @@
     "new": "新增"
   },
   "errors": {
+    "bench_no_requests": "没有发出模型请求。请重新探测工作机，检查节点版本、智能体运行环境和 SSH 转发。",
+    "bench_ssh": "无法连接工作机，请检查 SSH 连接并重新探测。",
+    "bench_node": "工作机未报告智能体运行能力，请升级 jewel-node 后重新探测。",
+    "bench_python": "工作机无法加载智能体，请检查 Python 3.11 或更高版本及临时目录写权限。",
+    "bench_tunnel": "无法建立评测通道，请检查工作机是否允许 SSH 远程端口转发。",
+    "bench_setup": "评测未能启动，请检查工作机的可用空间和工作目录权限。",
+    "bench_provider": "模型请求未完成用量核对，请先测试模型连接并检查供应商的用量响应。",
+    "bench_incomplete": "工作机未返回完整、可核对的评测结果。请检查节点连接与运行环境。",
+    "bench_timeout": "评测超时，请减少候选数量或重复次数后重试。",
     "ssh_key_session": "请使用个人账号登录后访问密钥库。",
     "ssh_key_missing": "私钥不存在或已移除，请重新选择。",
     "ssh_key_title": "请填写有效的私钥名称，最多 100 个字符。",

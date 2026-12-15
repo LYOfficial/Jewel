@@ -28,6 +28,7 @@ type Candidate = {
   failed: string[];
 };
 type Checks = {
+  failure?: string;
   suite: string;
   model: string;
   total: number;
@@ -49,7 +50,7 @@ function running(report?: Report) {
 }
 
 function Summary({ report, date }: { report: Report; date: string }) {
-  const { tr } = useLanguage();
+  const { tr, diagnostic } = useLanguage();
   const labels: Record<string, string> = {
     running: tr("evaluating"),
     cancelling: tr("cancelling"),
@@ -78,6 +79,9 @@ function Summary({ report, date }: { report: Report; date: string }) {
       <summary className="cursor-pointer font-semibold text-[var(--brand)]">
         {tr("evaluationReport")} {labels[report.status] ?? report.status} · {checks.completed}/{checks.total}
       </summary>
+      {report.status === "failed" && (checks.failure || u?.requests === 0) && (
+        <p className="mt-2 text-[var(--warn)]">{diagnostic(checks.failure || "bench_no_requests")}</p>
+      )}
       <p className="mt-2">
         {checks.model} · {date}
       </p>

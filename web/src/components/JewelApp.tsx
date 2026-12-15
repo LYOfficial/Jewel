@@ -48,6 +48,7 @@ type Probe = {
     disk_available_bytes?: number | null;
     user_namespace?: boolean | null;
     systemd_user?: boolean | null;
+    agent_runtime?: boolean | null;
     git: boolean;
     docker: boolean;
     podman: boolean;
@@ -3281,6 +3282,7 @@ function ServerCard({
                 {(
                   [
                     ["Git", result.node.git],
+                    [tr("nodeAgentRuntime"), result.node.agent_runtime],
                     ["Docker", result.node.docker],
                     ["Podman", result.node.podman],
                     ["Bubblewrap", result.node.bubblewrap],

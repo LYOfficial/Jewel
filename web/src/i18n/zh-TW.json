@@ -1,4 +1,5 @@
 {
+  "nodeAgentRuntime": "智慧體執行環境",
   "overview": "概覽",
   "containers": "容器",
   "images": "映象",
@@ -883,6 +884,15 @@
     "new": "新增"
   },
   "errors": {
+    "bench_no_requests": "沒有送出模型請求。請重新探測工作機，檢查節點版本、智慧體執行環境與 SSH 轉送。",
+    "bench_ssh": "無法連線至工作機，請檢查 SSH 連線並重新探測。",
+    "bench_node": "工作機未回報智慧體執行能力，請升級 jewel-node 後重新探測。",
+    "bench_python": "工作機無法載入智慧體，請檢查 Python 3.11 或更新版本及暫存目錄寫入權限。",
+    "bench_tunnel": "無法建立評測通道，請檢查工作機是否允許 SSH 遠端連接埠轉送。",
+    "bench_setup": "評測無法啟動，請檢查工作機的可用空間與工作目錄權限。",
+    "bench_provider": "模型請求未完成用量核對，請先測試模型連線並檢查供應商的用量回應。",
+    "bench_incomplete": "工作機未傳回完整、可核對的評測結果。請檢查節點連線與執行環境。",
+    "bench_timeout": "評測逾時，請減少候選數量或重複次數後重試。",
     "ssh_key_session": "請使用個人帳號登入後存取金鑰庫。",
     "ssh_key_missing": "私鑰不存在或已移除，請重新選擇。",
     "ssh_key_title": "請填寫有效的私鑰名稱，最多 100 個字元。",

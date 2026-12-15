@@ -18,6 +18,7 @@ use tokio::sync::{oneshot, Mutex};
 
 mod compose;
 mod engine;
+mod runtime;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest<T = serde_json::Value> {
@@ -375,6 +376,7 @@ pub struct NodeInfo {
     pub disk_available_bytes: Option<u64>,
     pub user_namespace: Option<bool>,
     pub systemd_user: Option<bool>,
+    pub agent_runtime: Option<bool>,
     pub git: bool,
     pub bubblewrap: bool,
     pub docker: bool,
@@ -788,7 +790,7 @@ fn memory_total(meminfo: &str) -> Option<u64> {
 
 pub async fn node_info() -> NodeInfo {
     // A version string alone says nothing about kernel/container restrictions.
-    let (docker_rootless, git, podman, bubblewrap, user_namespace, systemd_user) = tokio::join!(
+    let (docker_rootless, git, podman, bubblewrap, user_namespace, systemd_user, agent_runtime) = tokio::join!(
         engine::probe(),
         probe_command(&["git", "--version"]),
         probe_command(&["podman", "--version"]),
@@ -810,6 +812,7 @@ pub async fn node_info() -> NodeInfo {
         ]),
         probe_command(&["unshare", "--user", "--map-root-user", "/usr/bin/true"]),
         probe_command(&["systemctl", "--user", "show", "--property=Version"]),
+        runtime::Runtime::available(),
     );
     NodeInfo {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -823,6 +826,7 @@ pub async fn node_info() -> NodeInfo {
         disk_available_bytes: disk_available(),
         user_namespace: Some(user_namespace),
         systemd_user: Some(systemd_user),
+        agent_runtime: Some(agent_runtime),
         git,
         bubblewrap,
         docker: docker_rootless.is_some(),
@@ -838,6 +842,7 @@ pub async fn node_info() -> NodeInfo {
 #[derive(Default)]
 pub struct NodeConnection {
     workspace: Option<PathBuf>,
+    runtime: Option<runtime::Runtime>,
 }
 
 impl NodeConnection {
@@ -950,24 +955,14 @@ impl NodeConnection {
             if input.len() > 512 * 1024 {
                 return invalid_params_response(request.id, "task too large".into());
             }
+            if self.runtime.is_none() {
+                self.runtime = runtime::Runtime::unpack().ok();
+            }
+            let Some(runtime) = &self.runtime else {
+                return invalid_params_response(request.id, "agent runtime unavailable".into());
+            };
             let exec = ExecSpawnRequest {
-                argv: if bench {
-                    ["python3", "-I", "-m", "jewel_agent.bench"]
-                        .map(String::from)
-                        .into()
-                } else {
-                    [
-                        "python3",
-                        "-I",
-                        "-m",
-                        "jewel_agent.cli",
-                        "run",
-                        "--task-file",
-                        "-",
-                    ]
-                    .map(String::from)
-                    .into()
-                },
+                argv: runtime.command(bench),
                 cwd: Some(repo.to_string_lossy().into_owned()),
                 env: if bench {
                     BTreeMap::from([("TMPDIR".into(), repo.to_string_lossy().into_owned())])
@@ -2442,6 +2437,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((node.docker_rpc, node.compose_preflight), (0, 0));
+        assert_eq!(node.agent_runtime, None);
         assert_eq!(
             (
                 node.memory_total_bytes,

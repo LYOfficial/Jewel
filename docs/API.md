@@ -151,7 +151,7 @@ Creating a Run snapshots the bindings and records a `models.selected` event. Reb
 
 ### Native Agent dispatch
 
-Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, an installed `python3 -I -m jewel_agent.cli` and SSH loopback forwarding. Agent and Job attempts share worker capacity. Agents use up to eight slots globally, one Run per repository. An expired 120-second worker lease requires manual reconciliation.
+Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, Python 3.11+ and SSH loopback forwarding. `node.info.agent_runtime` verifies that the embedded runtime loads; absent/null means unknown. Evaluations check this capability before sending model requests. Failed reports expose a bounded `checks.failure` diagnostic code, not the worker's stderr. Agent and Job attempts share worker capacity. Agents use up to eight slots globally, one Run per repository. An expired 120-second worker lease requires manual reconciliation.
 
 Set `mode` to `group` on the Task. The Run reserves two free slots on a single worker. A read-only planner delegates to `coder` and `tester`. Both inherit the coder profile; only the tester's Harness version may be overridden when creating the Run. The three independent contexts receive separate input/output token budgets (20,000/2,000 for planning, 40,000/7,000 per child). The worker starts two detached worktrees at the same base, then cherry-picks both commits before returning the combined files. The total limit is 16 distinct edited files. Children must each produce a nonempty change.
 

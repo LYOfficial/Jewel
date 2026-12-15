@@ -1,4 +1,5 @@
 {
+  "nodeAgentRuntime": "Agent runtime",
   "overview": "Overview",
   "containers": "Containers",
   "images": "Images",
@@ -883,6 +884,15 @@
     "new": "New"
   },
   "errors": {
+    "bench_no_requests": "No model requests were sent. Check the worker's node version, agent runtime and SSH forwarding, then probe it again.",
+    "bench_ssh": "Could not connect to the worker. Check SSH and probe the server again.",
+    "bench_node": "The worker did not report agent support. Upgrade jewel-node and probe again.",
+    "bench_python": "The worker could not load the agent. Check for Python 3.11 or newer and a writable temporary directory.",
+    "bench_tunnel": "Could not open the evaluation tunnel. Check SSH remote port forwarding on the worker.",
+    "bench_setup": "Evaluation could not start. Check free space and workspace permissions on the worker.",
+    "bench_provider": "Model usage could not be reconciled. Test the connection and check the provider's usage response.",
+    "bench_incomplete": "The worker did not return verifiable, complete results. Check the connection and runtime.",
+    "bench_timeout": "Evaluation timed out. Try fewer candidates or repetitions.",
     "ssh_key_session": "Sign in with your personal account to access the vault.",
     "ssh_key_missing": "This key no longer exists. Select another key.",
     "ssh_key_title": "Enter a valid private key name of up to 100 characters.",

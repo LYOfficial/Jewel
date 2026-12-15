@@ -30,6 +30,7 @@ import { subscribe, type ReplayState } from "./replay";
 import { RunPanels, type RunTab } from "./RunPanels";
 import { collectTools } from "./toolHistory";
 import type { GroupEventData } from "./GroupHistory";
+import type { TakeoverAction, TakeoverPreview } from "./TakeoverDialog";
 import type { Anchor, DiffFile, Review } from "./ReviewDiff";
 import { PersonalKeys } from "./PersonalKeys";
 import { InstallApp, useInstallApp } from "./InstallApp";
@@ -45,6 +46,7 @@ const VirtualLog = lazy(() =>
 ) as typeof import("./VirtualLog").VirtualLog;
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
 const RunGuidance = lazy(() => import("./RunGuidance"));
+const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const RepoFile = lazy(() => import("./RepoFile"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
@@ -115,6 +117,7 @@ type Run = {
   updated_at: string;
   can_control?: boolean;
   can_resume?: boolean;
+  takeover_preview?: TakeoverPreview;
   guidance?: { attempt: string; roles: string[] };
 };
 type RunEvent = { sequence: number; state: string; message: string; created_at: string };
@@ -1840,15 +1843,13 @@ function RunDetailPage({
   data,
   api,
   onTransition,
-  onTakeover,
-  onEndTakeover,
+  refreshTakeover,
 }: {
   detail: NonNullable<DetailState>;
   data: DataState;
   api: <T>(endpoint: string, options?: RequestInit) => Promise<T>;
   onTransition: (id: string, state: string) => Promise<void>;
-  onTakeover: (id: string) => Promise<void>;
-  onEndTakeover: (lease: RunTakeover, force: boolean) => Promise<void>;
+  refreshTakeover: () => Promise<void>;
   initialJob: string;
   initialCheckpoint: string;
 }) {
@@ -1873,6 +1874,8 @@ function RunDetailPage({
   );
   const terminal = ["Succeeded", "RolledBack", "Cancelled"].includes(run.state);
   const takeoverActive = takeover?.status === "active";
+  const preview = run.takeover_preview;
+  const [handoff, setHandoff] = useState<TakeoverAction>();
   const isAuto = task?.merge_policy === "auto";
   const admin = !!data.identity?.is_superadmin;
   const workers = data.servers.filter((s) => s.role === "worker" && (admin || s.permissions?.can_use));
@@ -1893,7 +1896,7 @@ function RunDetailPage({
   const canCancel = canControl && !takeoverActive;
   const canPause =
     canCancel && (run.state === "Paused" ? run.can_resume : !["Created", "NeedsHuman"].includes(run.state));
-  const canTakeover = canCancel && data.identity && run.state !== "Created";
+  const canTakeover = canCancel && data.identity && preview && preview.previous_lease === (takeover?.id ?? null);
   const [seek, setSeek] = useState<{ index: number }>();
   const phases = useMemo(() => {
     const positions = new Map<number, number>();
@@ -1962,20 +1965,24 @@ function RunDetailPage({
                 {run.state === "Paused" ? tr("resume") : tr("pause")}
               </button>
             )}
-            {canControl && takeoverActive && takeover.holder === data.identity?.user.username && (
-              <button
-                className="j-btn j-btn-sm j-btn-warn"
-                disabled={busy}
-                onClick={() => act(() => onEndTakeover(takeover, false))}
-              >
-                {tr("returnWorkspace")}
-              </button>
-            )}
-            {admin && takeoverActive && (
+            {canControl &&
+              preview &&
+              takeoverActive &&
+              preview.previous_lease === takeover.id &&
+              takeover.holder === data.identity?.user.username && (
+                <button
+                  className="j-btn j-btn-sm j-btn-warn"
+                  disabled={busy}
+                  onClick={() => setHandoff({ kind: "return", lease: takeover, preview })}
+                >
+                  {tr("returnWorkspace")}
+                </button>
+              )}
+            {admin && preview && takeoverActive && preview.previous_lease === takeover.id && (
               <button
                 className="j-btn j-btn-sm j-btn-danger"
                 disabled={busy}
-                onClick={() => act(() => onEndTakeover(takeover, true))}
+                onClick={() => setHandoff({ kind: "release", lease: takeover, preview })}
               >
                 {tr("releaseTakeover")}
               </button>
@@ -1994,7 +2001,7 @@ function RunDetailPage({
               <button
                 className="j-btn j-btn-sm j-btn-warn"
                 disabled={busy}
-                onClick={() => act(() => onTakeover(run.id))}
+                onClick={() => setHandoff({ kind: "acquire", preview })}
               >
                 <Icon name="hand" size={15} />
                 {tr("takeOver")}
@@ -2065,9 +2072,23 @@ function RunDetailPage({
           </p>
         )}
         {takeoverActive && (
-          <p className="mt-3 break-all text-sm text-[var(--warn)]">
-            {takeover.holder} {tr("takeoverExpiry")} {time(takeover.expires_at)}
+          <p
+            role="status"
+            className="mt-3 flex items-center gap-2 rounded-[10px] bg-[var(--warn-soft)] px-3 py-2 text-sm"
+          >
+            <Icon name="hand" size={16} />
+            <span>
+              <strong>{takeover.holder}</strong> {tr("takeoverExpiry")} {time(takeover.expires_at)}
+            </span>
           </p>
+        )}
+        {takeover?.status === "returned" && takeover.note && (
+          <details className="mt-3 rounded-[10px] bg-[var(--bg2)] px-3 py-2 text-sm">
+            <summary className="cursor-pointer">
+              {tr("handoffHistory", takeover.holder, time(takeover.returned_at ?? undefined))}
+            </summary>
+            <p className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap">{takeover.note}</p>
+          </details>
         )}
         {run.state === "Paused" && (takeover?.status === "released" || takeover?.status === "expired") && (
           <p role="status" className="mt-3 text-sm text-[var(--warn)]">
@@ -2117,6 +2138,19 @@ function RunDetailPage({
         models={models}
       />
       <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} />
+      {handoff && (
+        <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
+          <TakeoverDialog
+            action={handoff}
+            active={takeoverActive ? takeover.id : undefined}
+            current={preview}
+            run={run.id}
+            api={api}
+            refresh={refreshTakeover}
+            close={() => setHandoff(undefined)}
+          />
+        </Suspense>
+      )}
     </>
   );
 }
@@ -5829,39 +5863,6 @@ function Application() {
       setApiError(error instanceof Error ? error : "couldNotUpdateStatus");
     }
   };
-  const takeover = async (id: string) => {
-    try {
-      await api(`/api/v1/runs/${encodeURIComponent(id)}/takeover`, {
-        method: "POST",
-        body: JSON.stringify({ lease_seconds: 1800 }),
-      });
-      await load();
-    } catch (error) {
-      setApiError(error instanceof Error ? error : "takeoverFailed");
-    } finally {
-      await loadRun(id);
-    }
-  };
-  const endTakeover = async (lease: RunTakeover, force: boolean) => {
-    const id = lease.run_id;
-    const note = window.prompt(
-      force ? tr("releaseTakeoverReason", lease.holder) : tr("returnWorkspaceAddAnOptionalHandoffNote"),
-      "",
-    );
-    if (note === null) return;
-    if (force && !note.trim()) return setApiError("releaseReasonRequired");
-    try {
-      await api(`/api/v1/runs/${encodeURIComponent(id)}/takeover/${force ? "release" : "return"}`, {
-        method: "POST",
-        body: JSON.stringify({ takeover_id: lease.id, ...(force ? { reason: note } : { note }) }),
-      });
-      await load();
-    } catch (error) {
-      setApiError(error instanceof Error ? error : "couldNotReturnWorkspace");
-    } finally {
-      await loadRun(id);
-    }
-  };
   const review = async (
     id: string,
     decision: string,
@@ -5992,8 +5993,9 @@ function Application() {
         data={data}
         api={api}
         onTransition={transition}
-        onTakeover={takeover}
-        onEndTakeover={endTakeover}
+        refreshTakeover={async () => {
+          await Promise.all([loadRun(detail.run.id), load()]);
+        }}
       />
     );
   else if (path === "/repos") content = <RepositoriesPage data={data} onNewRepo={() => setModal("repo")} />;

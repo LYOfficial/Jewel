@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { useLayoutEffect, useRef, useState } from "react";
+import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
+import { Icon } from "./Icon";
+
+export type TakeoverPreview = {
+  state: string;
+  return_state: "Queued" | "Reviewing" | "NeedsHuman" | "Working";
+  rework_count: number;
+  attempt: string | null;
+  previous_lease: string | null;
+};
+
+export type TakeoverAction = { preview: TakeoverPreview } & (
+  { kind: "acquire" } | { kind: "return" | "release"; lease: { id: string; holder: string; expires_at: string } }
+);
+
+const outcome = {
+  Queued: "handoffQueued",
+  Reviewing: "handoffReview",
+  NeedsHuman: "handoffStopped",
+  Working: "handoffManual",
+} as const;
+
+export default function TakeoverDialog({
+  action,
+  current,
+  active,
+  run,
+  api,
+  refresh,
+  close,
+}: {
+  action: TakeoverAction;
+  current?: TakeoverPreview;
+  active?: string;
+  run: string;
+  api: (path: string, options: RequestInit) => Promise<unknown>;
+  refresh: () => Promise<void>;
+  close: () => void;
+}) {
+  const { tr, time } = useLanguage();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useFeedback();
+  const [conflict, setConflict] = useState(false);
+  const { kind, preview } = action;
+  const acquire = kind === "acquire";
+  const force = kind === "release";
+  const limit = force ? 2000 : 20000;
+  const bytes = new TextEncoder().encode(force ? note.trim() : note).length;
+  // Keep the original lease and draft when a live refresh brings in a new holder.
+  const stale =
+    conflict ||
+    !current ||
+    (acquire
+      ? !!active ||
+        current.state !== preview.state ||
+        current.attempt !== preview.attempt ||
+        current.rework_count !== preview.rework_count ||
+        current.previous_lease !== preview.previous_lease ||
+        current.return_state !== preview.return_state
+      : active !== action.lease.id ||
+        current.previous_lease !== action.lease.id ||
+        current.return_state !== preview.return_state);
+  useLayoutEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
+
+  async function confirm() {
+    if (busy || stale || bytes > limit || (force && !bytes)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api(`/api/v1/runs/${encodeURIComponent(run)}/takeover${acquire ? "" : `/${kind}`}`, {
+        method: "POST",
+        body: JSON.stringify(
+          acquire
+            ? { lease_seconds: 1800, expected: preview }
+            : {
+                takeover_id: action.lease.id,
+                ...(force ? { reason: note.trim() } : { note }),
+              },
+        ),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) setConflict(true);
+      else setError(asError(e));
+      setBusy(false);
+      void refresh();
+      return;
+    }
+    await refresh();
+    close();
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      aria-labelledby="handoff-title"
+      aria-describedby="handoff-effect"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!busy) close();
+      }}
+      className="j-card m-auto max-h-[90dvh] w-[min(460px,94vw)] max-w-none overflow-y-auto text-[var(--text)] shadow-2xl backdrop:bg-slate-950/50 backdrop:backdrop-blur-sm"
+    >
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void confirm();
+        }}
+      >
+        <header className="j-card-head">
+          <h2 id="handoff-title" className="flex items-center gap-2 font-bold">
+            <Icon name="hand" size={18} />
+            {tr(acquire ? "takeOver" : force ? "releaseTakeover" : "returnWorkspace")}
+          </h2>
+          <code className="j-muted text-xs">{run.slice(0, 8)}</code>
+        </header>
+        <div className="space-y-3 p-[18px] text-sm leading-relaxed">
+          <div id="handoff-effect" className="space-y-2">
+            {acquire && <p>{tr("takeoverEffect")}</p>}
+            {acquire && preview.attempt && (
+              <p className="rounded-lg bg-[var(--warn-soft)] p-3">{tr("takeoverDiscard")}</p>
+            )}
+            <p className="j-muted">
+              {force ? tr("releaseTakeoverReason", action.lease.holder) : tr(outcome[preview.return_state])}
+            </p>
+            {!acquire && (
+              <p className="text-xs">
+                {action.lease.holder} {tr("takeoverExpiry")} {time(action.lease.expires_at)}
+              </p>
+            )}
+          </div>
+          {!acquire && (
+            <label className="block">
+              <span className="flex flex-wrap justify-between gap-1 text-xs font-semibold">
+                {tr(force ? "releaseReason" : "handoffNote")}
+                <span className={bytes > limit ? "text-[var(--bad)]" : "j-muted"}>
+                  {tr("handoffBytes", bytes, limit)}
+                </span>
+              </span>
+              <textarea
+                className="j-input mt-2 min-h-28 resize-y py-2 text-base"
+                required={force}
+                readOnly={busy || stale}
+                aria-invalid={bytes > limit}
+                value={note}
+                onChange={(e) => {
+                  setError(null);
+                  setNote(e.target.value);
+                }}
+              />
+            </label>
+          )}
+          {!busy && (stale || error) && (
+            <p role="alert" className="text-[var(--bad)]">
+              {stale ? tr("handoffChanged") : error}
+            </p>
+          )}
+        </div>
+        <footer className="j-divider flex flex-wrap justify-end gap-2 border-t px-[18px] py-3">
+          <button type="button" className="j-btn min-h-11" disabled={busy} onClick={close}>
+            {tr(stale ? "close" : "cancel")}
+          </button>
+          <button
+            className={`j-btn min-h-11 ${force ? "j-btn-danger" : "j-btn-primary"}`}
+            disabled={busy || stale || bytes > limit || (force && !bytes)}
+          >
+            {tr(busy ? "working" : acquire ? "confirmTakeover" : force ? "releaseTakeover" : "confirmHandoff")}
+          </button>
+        </footer>
+      </form>
+    </dialog>
+  );
+}

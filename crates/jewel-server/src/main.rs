@@ -2746,6 +2746,15 @@ async fn get_run(
             };
             let control = allowed && store.run_allows_control(&run).await.unwrap_or(false);
             detail["can_control"] = json!(control);
+            if control && auth.is_some() && run.state != "Created" {
+                match store.takeover_preview(&id).await {
+                    Ok(Some(preview)) if preview.state == run.state => {
+                        detail["takeover_preview"] = json!(preview)
+                    }
+                    Ok(_) => (),
+                    Err(error) => return store_error(error),
+                }
+            }
             if control && auth.is_some() && run.state == "Working" {
                 match store.guidance_targets(&id).await {
                     Ok(targets) if !targets.is_empty() => {
@@ -4416,6 +4425,7 @@ async fn list_run_checkpoints(
 #[derive(Debug, Deserialize)]
 struct AcquireTakeoverRequest {
     holder: Option<String>,
+    expected: Option<jewel_store::TakeoverPreview>,
     #[serde(default = "default_takeover_lease")]
     lease_seconds: u64,
 }
@@ -4499,11 +4509,12 @@ async fn acquire_run_takeover(
         return store_error(StoreError::Forbidden);
     }
     match store
-        .acquire_run_takeover(
+        .acquire_checked_takeover(
             &uuid::Uuid::now_v7().to_string(),
             &id,
             &user.user.username,
             request.lease_seconds,
+            request.expected.as_ref(),
         )
         .await
     {

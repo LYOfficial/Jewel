@@ -4,7 +4,58 @@
 use super::{Store, StoreError};
 use jewel_core::RunState;
 use serde_json::json;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct TakeoverPreview {
+    pub state: String,
+    pub return_state: RunState,
+    pub rework_count: i64,
+    pub attempt: Option<String>,
+    pub previous_lease: Option<String>,
+}
+
+// Project the same outcome before and after the pause_agent trigger runs.
+fn return_target(phase: Option<&str>) -> Result<(RunState, Option<&'static str>), StoreError> {
+    match phase {
+        None => Ok((RunState::Working, None)),
+        Some("review" | "paused_review") => Ok((RunState::Reviewing, Some("review"))),
+        Some("queued" | "running" | "paused") => Ok((RunState::Queued, Some("queued"))),
+        Some("stopped") => Ok((RunState::NeedsHuman, Some("stopped"))),
+        _ => Err(StoreError::Conflict),
+    }
+}
+
+impl TakeoverPreview {
+    pub(super) async fn read(
+        db: &mut SqliteConnection,
+        run: &str,
+    ) -> Result<Option<Self>, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            state: String,
+            phase: Option<String>,
+            rework_count: i64,
+            attempt: Option<String>,
+            previous_lease: Option<String>,
+        }
+        let row = sqlx::query_as::<_, Row>("SELECT r.state,r.rework_count,a.phase,
+            CASE WHEN a.phase='running' THEN a.attempt END AS attempt,
+            (SELECT id FROM run_takeovers WHERE run_id=r.id ORDER BY rowid DESC LIMIT 1) AS previous_lease
+            FROM runs r LEFT JOIN agent_dispatch a ON a.run_id=r.id WHERE r.id=?")
+            .bind(run).fetch_optional(db).await?.ok_or(StoreError::NotFound)?;
+        let Ok((return_state, _)) = return_target(row.phase.as_deref()) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            state: row.state,
+            return_state,
+            rework_count: row.rework_count,
+            attempt: row.attempt,
+            previous_lease: row.previous_lease,
+        }))
+    }
+}
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::query("CREATE TABLE IF NOT EXISTS edit_snapshots (
@@ -564,17 +615,18 @@ impl Store {
         let phase: Option<String> = sqlx::query_scalar(
             "SELECT a.phase FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE r.id=? AND r.state='Paused'",
         ).bind(run).fetch_optional(&mut **tx).await?;
-        let (next, phase) = match phase.as_deref() {
-            None => return Ok(false),
-            Some("paused_review") => (RunState::Reviewing, "review"),
-            Some("paused") => (RunState::Queued, "queued"),
-            // Returning a lease cannot restart a failed or revoked attempt.
-            Some("stopped") if returning => (RunState::NeedsHuman, "stopped"),
-            Some("stopped") => {
-                return Err(StoreError::InvalidTransition("dispatch stopped".into()))
-            }
-            _ => return Err(StoreError::Conflict),
+        if !matches!(
+            phase.as_deref(),
+            None | Some("paused_review" | "paused" | "stopped")
+        ) {
+            return Err(StoreError::Conflict);
+        }
+        let (next, Some(phase)) = return_target(phase.as_deref())? else {
+            return Ok(false);
         };
+        if !returning && next == RunState::NeedsHuman {
+            return Err(StoreError::InvalidTransition("dispatch stopped".into()));
+        }
         sqlx::query("UPDATE agent_dispatch SET phase=?,queued_at=CURRENT_TIMESTAMP WHERE run_id=?")
             .bind(phase)
             .bind(run)

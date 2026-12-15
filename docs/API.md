@@ -230,9 +230,11 @@ Supply a fresh UUID `request_id` and 1–500 characters of single-line `text` (8
 | Method | Path under `/api/v1/runs/{id}` | Contract |
 |---|---|---|
 | GET | `/takeover` | Latest `takeover` or `null`; status is `active`, `returned`, `expired` or `released` |
-| POST | `/takeover` | `{ "lease_seconds": 1800 }` (default 1800, range 1–86400); 201 returns `takeover.id` and pauses the Run if necessary |
+| POST | `/takeover` | `{ "lease_seconds": 1800, "expected": … }` (default 1800, range 1–86400); 201 returns `takeover.id` and pauses the Run if necessary |
 | POST | `/takeover/return` | `{ "takeover_id": "…", "note": "…" }`; only the same user can return this exact active lease. Optional `note`, `diff_summary` and `commit_id` are user input, not verified Git evidence |
 | POST | `/takeover/release` | Superadministrator only: `{ "takeover_id": "…", "reason": "…" }`. A trimmed reason of 1–2000 UTF-8 bytes is required and visible in the Run timeline |
+
+For interactive confirmation, use `takeover_preview` from `GET /api/v1/runs/{id}` for a signed-in controller. Pass it unchanged as `expected` on acquisition. The server compares `state`, `return_state`, `rework_count`, the running `attempt` and the most recent lease ID (`previous_lease`, possibly null) inside the acquisition transaction. A mismatch yields 409 `takeover_changed`; reload and confirm again. Ordinary tool events do not invalidate the preview. Older clients may omit `expected`. The preview does not grant permission or replace the active lease check.
 
 Omit `holder` on acquisition and return; if provided, it must match the authenticated username. A changed, expired or previously returned lease yields 409 `takeover_changed`. A legacy lease with no recorded user ID must expire or be released by an administrator. Expiry and forced release leave the Run paused, preserve its rework count and do not deliver a handoff to the Agent. A new lease may be acquired while paused. Lease-only events carry an audit reference to the same Run event sequence; expiry is attributed to `system`.
 

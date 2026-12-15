@@ -28,7 +28,7 @@ mod git_access;
 mod guidance;
 pub use guidance::Guidance;
 pub mod imports;
-pub use agents::{AgentClaim, PublicationIntent};
+pub use agents::{AgentClaim, PublicationIntent, TakeoverPreview};
 pub use git_access::GitKey;
 mod merge_pool;
 pub use merge_pool::Candidate;
@@ -3314,6 +3314,23 @@ impl Store {
         holder: &str,
         lease_seconds: u64,
     ) -> Result<RunTakeoverRecord, StoreError> {
+        self.acquire_checked_takeover(takeover_id, run_id, holder, lease_seconds, None)
+            .await
+    }
+
+    pub async fn takeover_preview(&self, run: &str) -> Result<Option<TakeoverPreview>, StoreError> {
+        let mut db = self.pool.acquire().await?;
+        TakeoverPreview::read(&mut db, run).await
+    }
+
+    pub async fn acquire_checked_takeover(
+        &self,
+        takeover_id: &str,
+        run_id: &str,
+        holder: &str,
+        lease_seconds: u64,
+        expected: Option<&TakeoverPreview>,
+    ) -> Result<RunTakeoverRecord, StoreError> {
         if holder.trim().is_empty()
             || holder.len() > 200
             || lease_seconds == 0
@@ -3323,6 +3340,15 @@ impl Store {
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::expire_takeover(&mut transaction, run_id).await?;
+        if let Some(expected) = expected {
+            if TakeoverPreview::read(&mut transaction, run_id)
+                .await?
+                .as_ref()
+                != Some(expected)
+            {
+                return Err(StoreError::Conflict);
+            }
+        }
         let current: RunRecord = sqlx::query_as(
             "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
         )
@@ -5495,11 +5521,21 @@ mod tests {
             assert!(store.enqueue_agent(id, "admin").await.is_err());
         }
         assert!(store.claim_agent().await?.is_none());
+        let queued = store.takeover_preview("first").await?.unwrap();
         ready_worker(&store, "worker", 1).await;
         let (one, two) = tokio::try_join!(store.claim_agent(), store.claim_agent())?;
         assert_ne!(one.is_some(), two.is_some());
         let first = one.or(two).unwrap();
         assert_eq!(first.run_id, "first");
+        assert!(matches!(
+            store
+                .acquire_checked_takeover("late", "first", "maintainer", 60, Some(&queued))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        let preview = store.takeover_preview("first").await?.unwrap();
+        assert_eq!(preview.attempt.as_deref(), Some(first.attempt.as_str()));
+        assert_eq!(preview.return_state, RunState::Queued);
         store
             .create_job(
                 "check",
@@ -5546,7 +5582,7 @@ mod tests {
         assert!(store.edit_snapshot("other", seq).await.is_err());
         assert!(store.child_diff(&first.run_id, seq).await.is_err());
         store
-            .acquire_run_takeover("lock", "first", "maintainer", 60)
+            .acquire_checked_takeover("lock", "first", "maintainer", 60, Some(&preview))
             .await?;
         assert!(store.agent_event(&first, "late").await.is_err());
         assert!(store
@@ -5571,6 +5607,14 @@ mod tests {
         store.recover_agents().await?;
         store.recover_agents().await?;
         assert_eq!(store.run("second").await?.state, "NeedsHuman");
+        assert_eq!(
+            store
+                .takeover_preview("second")
+                .await?
+                .unwrap()
+                .return_state,
+            RunState::NeedsHuman
+        );
         assert!(store
             .prepare_publication(&second, "base", None, "revision", "snapshot", 0)
             .await
@@ -5589,6 +5633,12 @@ mod tests {
             .await?;
         let resumed = store.claim_agent().await?.unwrap();
         assert_ne!(resumed.attempt, first.attempt);
+        assert!(matches!(
+            store
+                .acquire_checked_takeover("stale", "first", "maintainer", 60, Some(&preview))
+                .await,
+            Err(StoreError::Conflict)
+        ));
         store
             .transition_run("first", RunState::Paused, "pause")
             .await?;
@@ -5599,6 +5649,10 @@ mod tests {
         store.fail_agent(&resumed, "drained").await?;
         let resumed = store.claim_agent().await?.unwrap();
         publish_fixture(&store, &resumed, "one", "snapshot").await?;
+        assert_eq!(
+            store.takeover_preview("first").await?.unwrap().return_state,
+            RunState::Reviewing
+        );
         store
             .acquire_run_takeover("review-lock", "first", "maintainer", 60)
             .await?;

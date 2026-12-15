@@ -11,12 +11,21 @@ pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
         deployment_id TEXT PRIMARY KEY REFERENCES deployments(id) ON DELETE CASCADE,
         digest TEXT NOT NULL, total INTEGER NOT NULL CHECK(total>0),
         confirmed INTEGER NOT NULL CHECK(confirmed BETWEEN 0 AND total),
+        high_water INTEGER NOT NULL DEFAULT 0,
         resumed_at INTEGER NOT NULL, manifests INTEGER NOT NULL,
         rtt_us INTEGER, bytes_per_second INTEGER, estimate_ms INTEGER, elapsed_ms INTEGER,
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
     )
     .execute(pool)
     .await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info('release_transfers') WHERE name='high_water')")
+        .fetch_one(&mut *tx).await? {
+        sqlx::query("ALTER TABLE release_transfers ADD COLUMN high_water INTEGER NOT NULL DEFAULT 0")
+            .execute(&mut *tx).await?;
+        sqlx::query("UPDATE release_transfers SET high_water=confirmed").execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS release_retries (
         deployment_id TEXT PRIMARY KEY REFERENCES deployments(id) ON DELETE CASCADE,
@@ -173,11 +182,6 @@ impl Store {
         .ok_or(StoreError::Conflict)?;
         let changed = match update {
             RelayUpdate::Manifest { total, received } => {
-                let previous: Option<i64> = sqlx::query_scalar("SELECT confirmed FROM release_transfers WHERE deployment_id=?")
-                    .bind(id).fetch_optional(&mut *tx).await?;
-                if previous.is_none_or(|n| n < received as i64) {
-                    Self::clear_retry(&mut tx, id).await?;
-                }
                 sqlx::query("INSERT INTO release_transfers(deployment_id,digest,total,confirmed,resumed_at,manifests)
                     VALUES(?,?,?,?,?,1) ON CONFLICT(deployment_id) DO UPDATE SET
                     confirmed=excluded.confirmed,resumed_at=excluded.confirmed,manifests=manifests+1,
@@ -193,7 +197,6 @@ impl Store {
                     .bind(id).bind(digest).bind(offset as i64).execute(&mut *tx).await?
             }
             RelayUpdate::Confirmed { offset, end, elapsed_ms } => {
-                Self::clear_retry(&mut tx, id).await?;
                 sqlx::query("UPDATE release_transfers SET confirmed=?,elapsed_ms=?,updated_at=CURRENT_TIMESTAMP
                     WHERE deployment_id=? AND digest=? AND confirmed=? AND confirmed<? AND estimate_ms IS NOT NULL AND elapsed_ms IS NULL")
                     .bind(end as i64).bind(elapsed_ms as i64).bind(id).bind(digest).bind(offset as i64)
@@ -202,6 +205,14 @@ impl Store {
         };
         if changed.rows_affected() != 1 {
             return Err(StoreError::Conflict);
+        }
+        // The displayed offset can regress when the node loses its cache. Replaying
+        // the same prefix must not postpone a stall alert or the transfer deadline.
+        if !matches!(update, RelayUpdate::Sending { .. })
+            && sqlx::query("UPDATE release_transfers SET high_water=confirmed WHERE deployment_id=? AND confirmed>high_water")
+                .bind(id).execute(&mut *tx).await?.rows_affected() == 1
+        {
+            Self::clear_retry(&mut tx, id).await?;
         }
         sqlx::query(
             "INSERT INTO run_events(run_id,sequence,state,message)
@@ -527,9 +538,15 @@ mod tests {
             total: 100,
             received,
         };
+        store.defer_release("d1").await?;
+        store
+            .record_transfer("d1", "sha", manifest(0), "empty")
+            .await?;
+        assert!(store.visible_deployment("d1", None).await?.retry.is_some());
         store
             .record_transfer("d1", "sha", manifest(20), "start")
             .await?;
+        assert!(store.visible_deployment("d1", None).await?.retry.is_none());
         store.defer_release("d1").await?;
         assert_eq!(store.activity_counts().await?.retrying_releases, 1);
         assert!(
@@ -554,8 +571,47 @@ mod tests {
         store
             .read_notifications("admin", std::slice::from_ref(&alert.id))
             .await?;
+        // Upgrade the previous snapshot format with a nonzero confirmed offset.
+        sqlx::query("ALTER TABLE release_transfers DROP COLUMN high_water")
+            .execute(store.pool())
+            .await?;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
+        store
+            .record_transfer("d1", "sha", manifest(0), "target reset")
+            .await?;
+        let reset = store.visible_deployment("d1", None).await?;
+        assert_eq!(reset.transfer.unwrap().confirmed, 0);
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        store
+            .record_transfer(
+                "d1",
+                "sha",
+                RelayUpdate::Sending {
+                    offset: 0,
+                    rtt_us: 100,
+                    bytes_per_second: 5000,
+                    estimate_ms: 4,
+                },
+                "repeat prefix",
+            )
+            .await?;
+        store
+            .record_transfer(
+                "d1",
+                "sha",
+                RelayUpdate::Confirmed {
+                    offset: 0,
+                    end: 20,
+                    elapsed_ms: 5,
+                },
+                "repeated ack",
+            )
+            .await?;
+        store
+            .record_transfer("d1", "sha", manifest(0), "second reset")
+            .await?;
         store
             .record_transfer("d1", "sha", manifest(20), "unchanged")
             .await?;

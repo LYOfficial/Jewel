@@ -669,9 +669,11 @@ seconds, capped at 30 seconds. Allow for the two-second scheduler tick and
 individual request timeouts. The deployment detail shows the next scheduled
 attempt. On the first failure at or beyond five minutes without progress,
 check the inbox for the affected target and verify the SSH connection and
-node health. A new manifest advancing the confirmed offset or a chunk
-acknowledgement clears the retry episode. A repeated unchanged manifest does
-not. At the first failure after 30 minutes **before execution**, Jewel stops
+node health. A manifest or chunk acknowledgement clears the retry episode
+only when the confirmed byte count exceeds the previous maximum for this
+deployment. An empty manifest or replaying a lost prefix does not reset the
+timer, even after a restart. The progress bar reflects the current copy on
+the target. At the first failure after 30 minutes **before execution**, Jewel stops
 the transfer and creates a follow-up task. Once execution may have started,
 the target stays reserved until the matching journal can be reconciled.
 Restore connectivity to the original node and preserve its journal. Jewel

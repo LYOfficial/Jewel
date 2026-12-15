@@ -56,7 +56,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
 | POST | `/api/v1/jobs/{id}/execute` | Execute a typed argv Job on its confirmed worker; secrets are denied outside postsubmit |
 | GET/POST | `/api/v1/servers` | List or register a server-pool entry |
-| POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready |
+| POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |

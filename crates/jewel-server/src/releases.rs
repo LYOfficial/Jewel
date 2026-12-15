@@ -107,6 +107,7 @@ async fn transfer(
     session: &mut NodeSession,
     deployment: &DeploymentRecord,
     binding: &ManagedRelease,
+    rate: relay::Rate,
 ) -> Result<DeploymentPlan> {
     let task = store.task_for_run(&binding.run_id).await?;
     let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
@@ -147,6 +148,11 @@ async fn transfer(
             &format!("SSH archive {hash}: verified {offset}/{total} bytes on target"),
         )
         .await?;
+    let link = if prepared.complete {
+        None
+    } else {
+        Some(relay::measure(session, rate).await?)
+    };
     for (index, chunk) in data[offset as usize..].chunks(RELAY_CHUNK).enumerate() {
         let end = offset + chunk.len() as u64;
         let compressed = zstd::bulk::compress(chunk, 1)?;
@@ -155,10 +161,19 @@ async fn transfer(
         } else {
             ("identity", chunk)
         };
-        let response = session.request(RpcRequest {
-            id: index as u64 + 2, method: "artifact.put_chunk".into(),
+        let request = RpcRequest {
+            id: index as u64 + 2,
+            method: "artifact.put_chunk".into(),
             params: json!({"digest":hash,"data":base64::engine::general_purpose::STANDARD.encode(bytes),"encoding":encoding,"offset":offset,"total_size":total,"complete":end==total}),
-        }).await?;
+        };
+        let link = link.as_ref().context("missing relay measurement")?;
+        let wire_size = jewel_node::encode_line(&request)?.len();
+        let deadline = link.deadline(wire_size);
+        let estimate = link.estimate(wire_size);
+        store.append_run_event(&binding.run_id, "Deploying", &json!({"event":"relay.sending","offset":offset,"link":link,"wire_bytes":wire_size,"estimate_ms":estimate.as_millis(),"deadline_ms":deadline.as_millis()}).to_string()).await?;
+        let started = std::time::Instant::now();
+        let response = session.request_paced(request, deadline, rate).await?;
+        let actual = started.elapsed().as_millis();
         let ack: ArtifactPutChunkResponse =
             serde_json::from_value(response.result.context("target rejected release chunk")?)?;
         anyhow::ensure!(
@@ -170,7 +185,7 @@ async fn transfer(
             .append_run_event(
                 &binding.run_id,
                 "Deploying",
-                &format!("SSH archive {hash}: {end}/{total} bytes ({encoding}, {} transmitted before base64)", bytes.len()),
+                &format!("SSH archive {hash}: {end}/{total} bytes ({encoding}, {} transmitted before base64, {actual} ms)", bytes.len()),
             )
             .await?;
     }
@@ -196,7 +211,7 @@ async fn transfer(
     })
 }
 
-async fn process(store: &Store, binding: ManagedRelease) -> Result<()> {
+async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> Result<()> {
     let id = binding
         .deployment_id
         .as_deref()
@@ -219,7 +234,7 @@ async fn process(store: &Store, binding: ManagedRelease) -> Result<()> {
             params: json!({"deployment_id":id,"plan_id":format!("release-{id}"),"revision":deployment.revision}),
         }
     } else {
-        let plan = match transfer(store, &mut session, &deployment, &binding).await {
+        let plan = match transfer(store, &mut session, &deployment, &binding, rate).await {
             Ok(plan) => plan,
             Err(error) => {
                 if error.is::<jewel_ssh::SshClientError>() {
@@ -293,7 +308,7 @@ async fn process(store: &Store, binding: ManagedRelease) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn scheduler(store: Store) {
+pub(super) async fn scheduler(store: Store, rate: relay::Rate) {
     let holder = uuid::Uuid::now_v7().to_string();
     let mut active = HashMap::<String, tokio::task::JoinHandle<()>>::new();
     let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -319,7 +334,7 @@ pub(super) async fn scheduler(store: Store) {
                 binding.server_id.clone(),
                 tokio::spawn(async move {
                     let run = binding.run_id.clone();
-                    if let Err(error) = process(&store, binding).await {
+                    if let Err(error) = process(&store, binding, rate).await {
                         tracing::warn!(%run,%error,"release pending reconciliation");
                     }
                 }),

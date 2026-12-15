@@ -9,6 +9,7 @@ export COMPOSE_PROJECT_NAME="jewel-e2e-$$"
 export COMPOSE_FILE="docker-compose.yml:scripts/compose-demo.yml"
 demo_dir=$(mktemp -d)
 export JEWEL_IMAGE="${JEWEL_E2E_IMAGE:-jewel:e2e}"
+export JEWEL_RELAY_BYTES_PER_SECOND=131072
 export JEWEL_MASTER_KEY="$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 export JEWEL_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 
@@ -84,8 +85,8 @@ printf '%s' "$org" | grep -q 'acme'
 printf '%s' "$repo" | grep -q 'e2e-api'
 cp scripts/demo-service/Dockerfile scripts/demo-service/health.py "$demo_dir/"
 cp -R scripts/demo-service/.jewel "$demo_dir/"
-# Force more than one 512 KiB relay chunk without increasing the Git pack much.
-python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(b"relay fixture\n" * 48000)' "$demo_dir/relay.txt"
+# Exercise bandwidth pacing on incompressible bytes and compression on the tail.
+python3 -c 'import pathlib,sys,hashlib; pathlib.Path(sys.argv[1]).write_bytes(hashlib.shake_256(b"relay").digest(256*1024) + b"relay fixture\n" * 30000)' "$demo_dir/relay.txt"
 git -C "$demo_dir" init -q -b main
 git -C "$demo_dir" add -- Dockerfile health.py .jewel/jewel.yml relay.txt
 git -C "$demo_dir" -c user.name=Demo -c user.email=demo@localhost commit -qm 'Initial health service'
@@ -115,6 +116,7 @@ register_node() {
   fi
   test "$(printf '%s' "$probe" | json_field '["server"]["status"]')" = ready
   test "$(printf '%s' "$probe" | json_field '["node"]["git"]')" = True
+  printf '%s' "$probe" | python3 -c 'import json,sys; link=json.load(sys.stdin)["link"]; assert link["rtt_us"]>0 and link["bytes_per_second"]>0,link'
   printf '%s\n' "$id"
 }
 worker_id=$(register_node worker worker-a)
@@ -157,7 +159,7 @@ wait_release() {
     phase=$(printf '%s' "$result" | json_field '["phase"]')
     [ "$phase" != finished ] || break
     i=$((i+1))
-    if [ "$i" -ge 60 ]; then
+    if [ "$i" -ge 150 ]; then
       echo "Release stalled: $result" >&2
       api_curl -fsS "$BASE_URL/api/v1/runs/$1/events" >&2
       exit 1
@@ -235,6 +237,17 @@ api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
 workflow "$run_id" advance >/dev/null
 workflow "$run_id" advance >/dev/null
 review approve 'tests now included'
+# Give only a short-lived test helper NET_ADMIN, in B's private network namespace.
+netem() {
+  target=$(docker compose ps -q sshd-deploy)
+  test -n "$target"
+  docker run --rm --network "container:$target" --cap-drop ALL --cap-add NET_ADMIN \
+    --entrypoint /usr/sbin/tc jewel:demo-node "$@"
+}
+if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
+  netem qdisc add dev eth0 root netem delay 200ms loss 2% rate 2mbit
+  netem qdisc show dev eth0
+fi
 # Drop the first partial and final acknowledgements on the isolated deployment node.
 docker compose exec -T sshd-deploy sh -ec '
   cd /home/jewel/.jewel/bin
@@ -252,11 +265,17 @@ echo "[7/11] verify post-merge SSH delivery and live HTTP health"
 release=$(wait_release "$run_id" Succeeded)
 docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel/bin && mv jewel-node.real jewel-node && rm fault.py'
 api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/events" | python3 -c 'import json,re,sys
-events = [e["message"] for e in json.load(sys.stdin)["items"] if e["message"].startswith("SSH archive ")]
+messages = [e["message"] for e in json.load(sys.stdin)["items"]]
+events = [m for m in messages if m.startswith("SSH archive ")]
+sent = [json.loads(m) for m in messages if "\"relay.sending\"" in m]
+assert [s["offset"] for s in sent]==[0,524288], sent
+assert all(s["link"]["bytes_per_second"]<=131072 for s in sent), sent
+if sys.argv[1]=="1": assert all(s["link"]["rtt_us"]>=180000 for s in sent),sent
+print("Paced SSH relay:", sent)
 verified = [tuple(map(int, m.groups())) for line in events if (m := re.search(r"verified (\d+)/(\d+)", line))]
 total = verified[0][1]
 assert verified == [(0,total),(524288,total),(total,total)] and len(events)==3, events
-print("SSH relay resumed at 524288 and reused the complete archive after two lost replies OK")'
+print("SSH relay resumed at 524288 and reused the complete archive after two lost replies OK")' "${JEWEL_E2E_NETEM:-1}"
 deployment_id=$(printf '%s' "$release" | json_field '["deployment_id"]')
 check_service() {
   test "$(docker compose exec -T sshd-deploy cat /home/jewel/.jewel/current)" = "$revision"
@@ -359,7 +378,18 @@ pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
 review approve 'exercise rollback on the isolated target'
 api_curl -fsS -X POST "$pr_api/merge" >/dev/null
 failure=$(wait_release "$failure_run_id" RolledBack)
-api_curl -fsS "$BASE_URL/api/v1/runs/$failure_run_id/events" | grep -q 'zstd, '
+api_curl -fsS "$BASE_URL/api/v1/runs/$failure_run_id/events" | python3 -c 'import json,re,sys
+messages=[e["message"] for e in json.load(sys.stdin)["items"]]
+sent=[json.loads(m) for m in messages if "\"relay.sending\"" in m]
+elapsed=[int(match[1]) for m in messages if (match:=re.search(r"zstd, .*?, (\d+) ms",m))]
+assert len(elapsed)==len(sent)==2 and sent[0]["wire_bytes"]>300000, messages
+for chunk,ms in zip(sent,elapsed):
+    assert ms+1 >= chunk["wire_bytes"]*1000/131072 and ms<chunk["deadline_ms"], (chunk,ms)
+    print("relay bytes, estimated ms, observed ms:",chunk["wire_bytes"], chunk["estimate_ms"],ms)'
+if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
+  netem -s qdisc show dev eth0
+  netem qdisc del dev eth0 root
+fi
 follow_up=$(printf '%s' "$failure" | json_field '["follow_up_task_id"]')
 api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys; d=json.loads(json.load(sys.stdin)["description"]); assert d["rollback_revision"]==sys.argv[1] and "503" in d["reason"] and d["result"]=="RolledBack", d' "$revision"
 check_service

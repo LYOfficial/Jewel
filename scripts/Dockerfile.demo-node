@@ -2,7 +2,7 @@
 ARG JEWEL_IMAGE=jewel:e2e
 FROM ${JEWEL_IMAGE} AS binaries
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install --no-install-recommends -y openssh-server python3 git curl ca-certificates \
+RUN apt-get update && apt-get install --no-install-recommends -y openssh-server python3 git curl ca-certificates iproute2 \
     && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \
     && useradd --create-home --shell /bin/sh jewel && passwd -d jewel \
     && mkdir -p /run/sshd /home/jewel/.jewel/bin

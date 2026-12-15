@@ -58,6 +58,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 mod model_wire;
+mod relay;
 mod releases;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -115,6 +116,7 @@ async fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
+    let relay_rate = relay::configured_rate()?;
     ensure_data_dir()?;
     let store = Store::connect(data_path())
         .await
@@ -335,7 +337,7 @@ async fn serve() -> Result<()> {
         .with_state(store.clone());
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
-    tokio::spawn(releases::scheduler(store.clone()));
+    tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port: u16 = std::env::var("JEWEL_HTTP_PORT")
         .ok()
@@ -1746,6 +1748,14 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
             params: serde_json::Value::Object(Default::default()),
         })
         .await;
+    let link = if node_response
+        .as_ref()
+        .is_ok_and(|reply| reply.error.is_none())
+    {
+        relay::measure(&mut session, None).await.ok()
+    } else {
+        None
+    };
     let _ = session.close().await;
     match node_response {
         Ok(response)
@@ -1757,7 +1767,7 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
         {
             if let Err(error) = store
                 .append_audit(
-                    &json!({"event":"server.probed","server_id":id,"capabilities":response.result})
+                    &json!({"event":"server.probed","server_id":id,"capabilities":response.result,"link":link})
                         .to_string(),
                 )
                 .await
@@ -1768,7 +1778,7 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
             match updated {
                 Ok(server) => (
                     StatusCode::OK,
-                    Json(json!({"server": server, "node": response.result})),
+                    Json(json!({"server": server, "node": response.result,"link":link})),
                 )
                     .into_response(),
                 Err(error) => store_error(error),

@@ -834,6 +834,12 @@ pub async fn dispatch_request(
         .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
         "node.info" => serde_json::to_value(node_info().await)
             .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
+        "node.relay_probe" => match request.params["sample"].as_str() {
+            Some(sample) if sample.len() <= 32768 => Ok(serde_json::json!(sample.len())),
+            _ => Err(NodeRequestError::InvalidParams(
+                "invalid relay probe sample".into(),
+            )),
+        },
         "node.link_probe" => {
             let params: LinkProbeRequest = match serde_json::from_value(request.params) {
                 Ok(params) => params,

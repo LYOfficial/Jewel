@@ -2821,6 +2821,7 @@ async fn get_run(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateRunJobsRequest {
     workflow: String,
     #[serde(default)]
@@ -2924,32 +2925,32 @@ async fn create_run_jobs(
         let commands = json!(job.commands).to_string();
         let env = json!(job.env).to_string();
         let step_env = json!(job.command_env).to_string();
-        for instance in job.instances {
-            let matrix = json!(instance.matrix).to_string();
-            expanded_bytes += workflow_name.len()
-                + instance.key.len()
-                + labels.len()
-                + needs.len()
-                + commands.len()
-                + env.len()
-                + step_env.len()
-                + matrix.len();
-            if rows.len() >= 256 || expanded_bytes > 8 * 1024 * 1024 {
-                return store_error(StoreError::InvalidValue(
-                    "expanded workflow exceeds 256 jobs or 8 MiB".into(),
-                ));
-            }
-            rows.push(WorkflowRow {
-                id: uuid::Uuid::now_v7().to_string(),
-                key: instance.key,
-                matrix,
-                labels: labels.clone(),
-                needs: needs.clone(),
-                commands: commands.clone(),
-                env: env.clone(),
-                step_env: step_env.clone(),
-            });
+        let instance = job.instance;
+        let matrix = json!(instance.matrix).to_string();
+        expanded_bytes += workflow_name.len()
+            + instance.key.len()
+            + labels.len()
+            + needs.len()
+            + commands.len()
+            + env.len()
+            + step_env.len()
+            + matrix.len();
+        if rows.len() >= 256 || expanded_bytes > 8 * 1024 * 1024 {
+            return store_error(StoreError::InvalidValue(
+                "expanded workflow exceeds 256 jobs or 8 MiB".into(),
+            ));
         }
+        rows.push(WorkflowRow {
+            id: uuid::Uuid::now_v7().to_string(),
+            key: instance.key,
+            matrix,
+            labels,
+            needs,
+            commands,
+            env,
+            step_env,
+            skipped: job.skipped,
+        });
     }
     let jobs = rows
         .iter()
@@ -2960,6 +2961,7 @@ async fn create_run_jobs(
                     run_id: &run_id,
                     workflow_name: &workflow_name,
                     job_key: &row.key,
+                    skipped: row.skipped,
                     needs: &row.needs,
                     matrix: &row.matrix,
                     commands: &row.commands,
@@ -2989,6 +2991,7 @@ async fn create_run_jobs(
 }
 
 struct WorkflowRow {
+    skipped: bool,
     id: String,
     key: String,
     matrix: String,
@@ -3369,6 +3372,13 @@ async fn execute_job(
     }
     let job = match store.claim_job(&id).await {
         Ok(job) => job,
+        Err(StoreError::Conflict) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"job_not_claimable"})),
+            )
+                .into_response()
+        }
         Err(error) => return store_error(error),
     };
     let commands = vec![std::mem::take(&mut request.argv)];

@@ -353,6 +353,21 @@ def exercise(directory, provider, node, base):
             raise TimeoutError("agent session timed out")
         print(protocol, "cancelled" if cancel else "write + usage + checkpoint", "OK")
     print("Repository model scopes, atomic replacement, Run snapshots and gateway selection OK")
+    workflow = (ROOT / 'scripts/demo-service/.github/workflows/ci.yml').read_text(encoding='utf8')
+    expect_error(400, jobs, dict(workflow=workflow.replace('matrix.variant', 'matrix.missing')))
+    expect_error(400, jobs, dict(workflow=workflow.replace('if: false', 'if: always()')))
+    skipped = workflow.replace('    strategy:', "    if: matrix.variant != 'normal'\n    strategy:")
+    normal, isolated, report = api(jobs, dict(workflow=skipped))['items']
+    assert isolated['state'] == 'queued' and json.loads(isolated['required_labels']) == ['linux']
+    assert json.loads(isolated['step_env'])[1] == {'FLAG': '-I', 'MODE': 'isolated'}
+    assert 'first-check-passed' not in isolated['commands'] and 'exit 1' not in isolated['commands']
+    assert 'second-check-passed' in isolated['commands']
+    for item in (normal, report):
+        assert item['state'] == 'skipped' and item['finished_at'] and not item['started_at'] and not item['attempts']
+        assert item['commands'] == '[]'
+        expect_error(409, f"jobs/{item['id']}/retry", {})
+        expect_error(409, f"jobs/{item['id']}/execute", dict(argv=['true']))
+    print('Matrix labels, conditional steps, skipped dependencies and replay refusal OK')
     # Simulate schema unavailability only in this disposable database.
     with sqlite3.connect(directory / 'jewel.db') as db:
         db.execute('ALTER TABLE runs RENAME TO unavailable_runs')

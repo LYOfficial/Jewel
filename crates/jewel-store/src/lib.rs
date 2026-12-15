@@ -541,6 +541,7 @@ pub struct CreateDeploymentInput<'a> {
 
 #[derive(Debug, Clone)]
 pub struct CreateJobInput<'a> {
+    pub skipped: bool,
     pub run_id: &'a str,
     pub workflow_name: &'a str,
     pub job_key: &'a str,
@@ -2552,7 +2553,15 @@ impl Store {
                 .map_err(|_| StoreError::InvalidValue("job labels".into()))?;
             serde_json::from_str::<Vec<String>>(input.needs)
                 .map_err(|_| StoreError::InvalidValue("job dependencies".into()))?;
-            validate_job_commands(input.commands)?;
+            if input.skipped {
+                if input.commands != "[]" || input.step_env != "[]" {
+                    return Err(StoreError::InvalidValue(
+                        "skipped job cannot contain steps".into(),
+                    ));
+                }
+            } else {
+                validate_job_commands(input.commands)?;
+            }
             serde_json::from_str::<std::collections::HashMap<String, String>>(input.matrix)
                 .map_err(|_| StoreError::InvalidValue("job matrix".into()))?;
             serde_json::from_str::<std::collections::HashMap<String, String>>(input.env)
@@ -2577,13 +2586,14 @@ impl Store {
         }
         let mut created = Vec::with_capacity(jobs.len());
         for (id, input) in jobs {
-            let job = sqlx::query_as("INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, required_labels, trust_level, runner_server_id, max_attempts, auto_assign, delegated_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING *")
+            let job = sqlx::query_as("INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, required_labels, trust_level, runner_server_id, max_attempts, auto_assign, delegated_by, state, finished_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END) ON CONFLICT DO NOTHING RETURNING *")
                 .bind(*id).bind(input.run_id).bind(input.workflow_name).bind(input.job_key)
                 .bind(input.needs).bind(input.matrix).bind(input.commands).bind(input.env)
                 .bind(input.step_env).bind(input.required_labels).bind(input.trust_level)
                 .bind(input.runner_server_id).bind(input.max_attempts).bind(input.runner_server_id.is_none())
-                .bind(delegated_by).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+                .bind(delegated_by).bind(if input.skipped {"skipped"} else {"queued"}).bind(input.skipped)
+                .fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
             created.push(job);
         }
         tx.commit().await?;
@@ -2968,13 +2978,13 @@ impl Store {
 
     pub async fn retry_job(&self, id: &str) -> Result<JobRecord, StoreError> {
         let current = self.job(id).await?;
-        validate_job_commands(&current.commands)?;
         if !matches!(current.state.as_str(), "failed" | "cancelled") {
             return Err(StoreError::InvalidTransition(format!(
                 "job cannot be retried from {}",
                 current.state
             )));
         }
+        validate_job_commands(&current.commands)?;
         if current.attempts >= current.max_attempts {
             return Err(StoreError::InvalidTransition(
                 "job retry budget exhausted".into(),
@@ -4981,6 +4991,7 @@ mod tests {
             Err(StoreError::NotFound)
         ));
         let job = CreateJobInput {
+            skipped: false,
             run_id: "run",
             workflow_name: "CI",
             job_key: "build",
@@ -5791,6 +5802,7 @@ mod tests {
             .create_job(
                 "check",
                 &CreateJobInput {
+                    skipped: false,
                     run_id: "g",
                     workflow_name: "CI",
                     job_key: "check",
@@ -5881,6 +5893,7 @@ mod tests {
         let claim = store.claim_agent().await?.unwrap();
         assert_eq!(claim.worker, "z-near");
         let input = CreateJobInput {
+            skipped: false,
             run_id: "bound",
             workflow_name: "CI",
             job_key: "auto",
@@ -5978,6 +5991,7 @@ mod tests {
             .create_job(
                 "check",
                 &CreateJobInput {
+                    skipped: false,
                     run_id: "first",
                     workflow_name: "CI",
                     job_key: "check",
@@ -6155,6 +6169,7 @@ mod tests {
         store.create_run("run", "task").await?;
         ready_worker(&store, "worker", 5).await;
         let input = CreateJobInput {
+            skipped: false,
             run_id: "run",
             workflow_name: "CI",
             job_key: "first",
@@ -6237,6 +6252,7 @@ mod tests {
         store.create_run("run", "task").await?;
         ready_worker(&store, "worker", 4).await;
         let job = CreateJobInput {
+            skipped: false,
             run_id: "run",
             workflow_name: "CI",
             job_key: "build[os=a]",
@@ -6349,6 +6365,7 @@ mod tests {
             .create_job(
                 "job-build",
                 &CreateJobInput {
+                    skipped: false,
                     run_id: &run.id,
                     workflow_name: "CI",
                     job_key: "build",
@@ -6369,6 +6386,7 @@ mod tests {
             .create_job(
                 "job-test",
                 &CreateJobInput {
+                    skipped: false,
                     run_id: &run.id,
                     workflow_name: "CI",
                     job_key: "test[os=linux]",
@@ -6474,6 +6492,7 @@ mod tests {
             .unwrap();
         assert_eq!(worker.status, "pending");
         let first_input = CreateJobInput {
+            skipped: false,
             run_id: &run.id,
             workflow_name: "CI",
             job_key: "first",
@@ -6644,6 +6663,7 @@ mod tests {
             .create_job(
                 "job-1",
                 &CreateJobInput {
+                    skipped: false,
                     run_id: &run.id,
                     workflow_name: "CI",
                     job_key: "build",
@@ -6839,6 +6859,7 @@ mod tests {
             .create_job(
                 "job-1",
                 &CreateJobInput {
+                    skipped: false,
                     run_id: &run.id,
                     workflow_name: "CI",
                     job_key: "build",

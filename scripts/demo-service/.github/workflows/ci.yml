@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Health checks
+on: workflow_dispatch
+jobs:
+  verify:
+    strategy:
+      matrix:
+        runner: [linux]
+        variant: [normal, isolated]
+    runs-on: ${{ matrix.runner }}
+    env:
+      MODE: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: matrix.variant == 'normal'
+        run: test "$MODE" = normal && python3 -c 'import health; assert health.health()["status"] == "ok"' && echo first-check-passed
+      - if: ${{ matrix.variant == 'isolated' }}
+        env:
+          FLAG: -I
+        run: test "$MODE" = isolated && python3 "$FLAG" -c 'import sys; assert sys.flags.isolated' && echo second-check-passed
+      - if: false
+        run: exit 1
+  report:
+    needs: verify
+    runs-on: linux
+    steps:
+      - run: echo both-checks-passed

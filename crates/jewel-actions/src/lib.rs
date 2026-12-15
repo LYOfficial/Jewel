@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
+mod plan;
+pub use plan::{build_job_plan, WorkflowJobPlan};
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum JobKind {
     Presubmit,
@@ -13,6 +16,7 @@ pub enum JobKind {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Workflow {
     pub name: Option<String>,
     #[serde(rename = "on")]
@@ -25,13 +29,16 @@ pub struct Workflow {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct JobStrategy {
     #[serde(default)]
     pub matrix: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Job {
+    pub name: Option<String>,
     pub needs: Option<Needs>,
     #[serde(rename = "runs-on", alias = "runs_on")]
     pub runs_on: Option<String>,
@@ -55,6 +62,7 @@ pub enum Needs {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Step {
     pub name: Option<String>,
     pub run: Option<String>,
@@ -92,6 +100,10 @@ pub enum WorkflowError {
     MatrixTooLarge { job: String },
     #[error("workflow exceeds 256 jobs after matrix expansion")]
     TooManyJobs,
+    #[error("expanded workflow exceeds the plan size limit")]
+    PlanTooLarge,
+    #[error("job `{job}`: {reason}")]
+    Unsupported { job: String, reason: String },
     #[error("job `{0}` contains more than one actions/checkout step")]
     MultipleCheckout(String),
 }
@@ -102,20 +114,10 @@ pub struct JobInstance {
     pub matrix: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct WorkflowJobPlan {
-    pub job_name: String,
-    pub needs: Vec<String>,
-    pub runs_on: Option<String>,
-    pub required_labels: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub command_env: Vec<BTreeMap<String, String>>,
-    pub condition: Option<String>,
-    pub commands: Vec<Vec<String>>,
-    pub instances: Vec<JobInstance>,
-}
-
 pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
+    if source.len() > 256 * 1024 {
+        return Err(WorkflowError::PlanTooLarge);
+    }
     let workflow: Workflow =
         serde_yaml::from_str(source).map_err(|e| WorkflowError::InvalidYaml(e.to_string()))?;
     if workflow.jobs.is_empty() {
@@ -125,13 +127,25 @@ pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
         return Err(WorkflowError::TooManyJobs);
     }
     validate_triggers(workflow.triggers.as_ref())?;
+    if workflow.permissions.is_some() {
+        return Err(WorkflowError::InvalidYaml(
+            "permissions are not supported".into(),
+        ));
+    }
     for (job_name, job) in &workflow.jobs {
-        if let Some(secrets) = &job.secrets {
-            if !matches!(secrets, serde_yaml::Value::Mapping(_)) {
-                return Err(WorkflowError::InvalidYaml(format!(
-                    "job `{job_name}` secrets must be a mapping"
-                )));
-            }
+        if !identifier(job_name) || job_name.len() > 128 {
+            return Err(WorkflowError::InvalidYaml("invalid job identifier".into()));
+        }
+        if job.secrets.is_some() {
+            return Err(WorkflowError::Unsupported {
+                job: job_name.clone(),
+                reason: "secrets are not supported in submitted workflows".into(),
+            });
+        }
+        if job.matrix.is_some() && job.strategy.as_ref().is_some_and(|s| s.matrix.is_some()) {
+            return Err(WorkflowError::InvalidMatrix {
+                job: job_name.clone(),
+            });
         }
         if let Some(needs) = &job.needs {
             let dependencies: Vec<&str> = match needs {
@@ -159,9 +173,32 @@ pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
                     step: index,
                 });
             }
+            if step.run.is_some() && (step.uses.is_some() || step.with.is_some())
+                || step.run.as_ref().is_some_and(|s| s.trim().is_empty())
+            {
+                return Err(WorkflowError::Unsupported {
+                    job: job_name.clone(),
+                    reason: format!("step {index} requires a nonempty run or a single action"),
+                });
+            }
             if let Some(action) = &step.uses {
-                if action != "actions/checkout" && !action.starts_with("actions/checkout@") {
+                if action != "actions/checkout"
+                    && !action
+                        .strip_prefix("actions/checkout@")
+                        .is_some_and(identifier)
+                {
                     return Err(WorkflowError::UnsupportedAction(action.clone()));
+                }
+                if let Some(inputs) = &step.with {
+                    for (key, value) in inputs {
+                        if !matches!(key.as_str(), "path" | "ref") || scalar_value(value).is_none()
+                        {
+                            return Err(WorkflowError::Unsupported {
+                                job: job_name.clone(),
+                                reason: format!("invalid or unsupported checkout input `{key}`"),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -243,83 +280,11 @@ pub fn execution_order(workflow: &Workflow) -> Result<Vec<String>, WorkflowError
     Ok(order)
 }
 
-/// Expand a workflow into deterministic, persistable job instances.
-pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, WorkflowError> {
-    let mut remaining = 256;
-    execution_order(workflow)?
-        .into_iter()
-        .map(|job_name| {
-            let job = &workflow.jobs[&job_name];
-            let instances = expand_matrix(
-                &job_name,
-                job.strategy
-                    .as_ref()
-                    .and_then(|strategy| strategy.matrix.as_ref())
-                    .or(job.matrix.as_ref()),
-            )?;
-            if instances.len() > remaining {
-                return Err(WorkflowError::TooManyJobs);
-            }
-            remaining -= instances.len();
-            let needs = match job.needs.as_ref() {
-                Some(Needs::One(value)) => vec![value.clone()],
-                Some(Needs::Many(values)) => values.clone(),
-                None => Vec::new(),
-            };
-            let mut env = workflow.env.clone();
-            env.extend(job.env.clone().unwrap_or_default());
-            let mut commands = Vec::new();
-            let mut command_env = Vec::new();
-            let mut checkout_seen = false;
-            for step in &job.steps {
-                let mut step_env = env.clone();
-                step_env.extend(step.env.clone().unwrap_or_default());
-                if let Some(action) = &step.uses {
-                    if checkout_seen {
-                        return Err(WorkflowError::MultipleCheckout(job_name.clone()));
-                    }
-                    checkout_seen = true;
-                    let (reference, path) = step
-                        .with
-                        .as_ref()
-                        .map(|inputs| {
-                            (
-                                inputs.get("ref").and_then(scalar_value).unwrap_or_default(),
-                                inputs
-                                    .get("path")
-                                    .and_then(scalar_value)
-                                    .unwrap_or_default(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    debug_assert!(
-                        action == "actions/checkout" || action.starts_with("actions/checkout@")
-                    );
-                    commands.push(vec!["__jewel_checkout__".into(), reference, path]);
-                    command_env.push(step_env.clone());
-                }
-                if let Some(command) = &step.run {
-                    commands.push(vec!["sh".into(), "-c".into(), command.clone()]);
-                    command_env.push(step_env);
-                }
-            }
-            Ok(WorkflowJobPlan {
-                job_name: job_name.clone(),
-                needs,
-                runs_on: job.runs_on.clone(),
-                required_labels: job
-                    .runs_on
-                    .as_ref()
-                    .map(|label| vec![label.clone()])
-                    .unwrap_or_default(),
-                env,
-                command_env,
-                condition: job.condition.clone(),
-                commands,
-                instances,
-            })
-        })
-        .collect()
+fn identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
 }
 
 fn scalar_value(value: &serde_yaml::Value) -> Option<String> {
@@ -347,7 +312,17 @@ fn matrix_instance_key(job_name: &str, matrix: &BTreeMap<String, String>) -> Str
     }
     let values = matrix
         .iter()
-        .map(|(key, value)| format!("{key}={value}"))
+        .map(|(key, value)| {
+            format!(
+                "{key}={}",
+                value
+                    .replace('%', "%25")
+                    .replace(',', "%2C")
+                    .replace('[', "%5B")
+                    .replace(']', "%5D")
+                    .replace('=', "%3D")
+            )
+        })
         .collect::<Vec<_>>()
         .join(",");
     format!("{job_name}[{values}]")
@@ -372,7 +347,7 @@ fn expand_matrix(
     let mut include = Vec::<BTreeMap<String, String>>::new();
     let mut exclude = Vec::<BTreeMap<String, String>>::new();
     for (key, value) in mapping {
-        let Some(key) = key.as_str() else {
+        let Some(key) = key.as_str().filter(|k| identifier(k) && k.len() <= 64) else {
             return Err(WorkflowError::InvalidMatrix {
                 job: job_name.to_owned(),
             });
@@ -389,7 +364,13 @@ fn expand_matrix(
                 &mut exclude
             };
             for item in items {
-                let Some(item) = map_values(item) else {
+                let Some(item) = map_values(item).filter(|item| {
+                    !item.is_empty()
+                        && item.len() <= 32
+                        && item.iter().all(|(k, v)| {
+                            identifier(k) && k.len() <= 64 && v.len() <= 1024 && !v.contains('\0')
+                        })
+                }) else {
                     return Err(WorkflowError::InvalidMatrix {
                         job: job_name.to_owned(),
                     });
@@ -405,7 +386,11 @@ fn expand_matrix(
             });
         };
         let values = values.iter().map(scalar_value).collect::<Option<Vec<_>>>();
-        let Some(values) = values.filter(|values| !values.is_empty()) else {
+        let Some(values) = values.filter(|values| {
+            !values.is_empty()
+                && values.iter().all(|v| v.len() <= 1024 && !v.contains('\0'))
+                && axes.len() < 32
+        }) else {
             return Err(WorkflowError::InvalidMatrixAxis {
                 job: job_name.to_owned(),
                 axis: key.to_owned(),
@@ -883,7 +868,8 @@ mod tests {
         let plan = build_job_plan(&workflow).unwrap();
         assert_eq!(plan[0].job_name, "build");
         assert_eq!(plan[1].job_name, "test");
-        assert_eq!(plan[1].instances.len(), 2);
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[2].instance.key, "test[rust=beta]");
     }
 
     #[test]
@@ -893,7 +879,7 @@ mod tests {
         )
         .unwrap();
         let plan = build_job_plan(&workflow).unwrap();
-        let instances = &plan[0].instances;
+        let instances: Vec<_> = plan.iter().map(|item| &item.instance).collect();
         assert_eq!(instances.len(), 4);
         assert!(instances
             .iter()
@@ -907,10 +893,9 @@ mod tests {
     fn include_only_matrix_has_no_implicit_unconfigured_job() {
         let workflow = parse_workflow("jobs:\n  test:\n    strategy:\n      matrix:\n        include: [{os: linux}, {os: macos}]\n    steps: [{run: echo ok}]\n").unwrap();
         let plan = build_job_plan(&workflow).unwrap();
-        let keys = plan[0]
-            .instances
+        let keys = plan
             .iter()
-            .map(|i| i.key.as_str())
+            .map(|i| i.instance.key.as_str())
             .collect::<Vec<_>>();
         assert_eq!(keys, ["test[os=linux]", "test[os=macos]"]);
     }

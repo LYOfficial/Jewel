@@ -1464,12 +1464,14 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
 function RepositoryPage({
   slug,
   data,
+  onCreated,
   onNewTask,
   onModal,
   api,
 }: {
   slug: string;
   data: DataState;
+  onCreated: (pr: PullRequest) => void;
   onNewTask: () => void;
   onModal: (modal: ModalName) => void;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
@@ -1477,6 +1479,7 @@ function RepositoryPage({
   const [repoSlug, tab = ""] = slug.split("/");
   const [owner, name] = decodeURIComponent(repoSlug).split("~");
   const [filter, setFilter] = useState("");
+  const [proposed, setProposed] = useState<string>();
   const repo = data.repositories.find((item) => item.owner === owner && item.name === name);
   if (!repo) return <Empty title="找不到该仓库" action={<a href="#/repos">返回仓库列表</a>} />;
   const tasks = data.tasks.filter((t) => t.repository_id === repo.id);
@@ -1527,7 +1530,14 @@ function RepositoryPage({
         ))}
       </nav>
       {tab === "pulls" ? (
-        <PullRequestList data={data} owner={owner} name={name} />
+        <>
+          <div className="mb-3 flex justify-end">
+            <button className="j-btn j-btn-primary j-btn-sm" onClick={() => setProposed("")}>
+              新建拉取请求
+            </button>
+          </div>
+          <PullRequestList data={data} owner={owner} name={name} />
+        </>
       ) : tab === "runs" ? (
         <RunsPage data={{ ...data, tasks, runs }} onNewTask={onNewTask} filter={filter} setFilter={setFilter} />
       ) : tab === "settings" ? (
@@ -1539,13 +1549,143 @@ function RepositoryPage({
       ) : tab === "branches" ? (
         <RepositoryBranches api={api} owner={owner} name={name} />
       ) : (
-        <RepoCode repo={repo} data={{ ...data, tasks, runs }} api={api} owner={owner} name={name} />
+        <RepoCode
+          repo={repo}
+          data={{ ...data, tasks, runs }}
+          api={api}
+          owner={owner}
+          name={name}
+          propose={setProposed}
+        />
+      )}
+      {proposed !== undefined && (
+        <NewPullRequest
+          api={api}
+          repo={repo}
+          initial={proposed}
+          onCreated={onCreated}
+          onClose={() => setProposed(undefined)}
+        />
       )}
     </>
   );
 }
 
+function NewPullRequest({
+  api,
+  repo,
+  initial,
+  onCreated,
+  onClose,
+}: {
+  api: Api;
+  repo: Repository;
+  initial: string;
+  onCreated: (pr: PullRequest) => void;
+  onClose: () => void;
+}) {
+  const branches = useResource<{ items: BranchSummary[] }>(
+    api,
+    `/api/v1/repositories/${repo.owner}/${repo.name}/branches`,
+  );
+  const choices = branches.value?.items.filter((b) => !b.name.startsWith("agent/")) ?? [];
+  const [source, setSource] = useState(initial);
+  const [target, setTarget] = useState(repo.default_branch);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const valid = source !== target && [source, target].every((ref) => choices.some((b) => b.name === ref));
+  async function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!valid || busy) return;
+    const fields = new FormData(event.currentTarget);
+    setBusy(true);
+    setError("");
+    try {
+      const pr = await api<PullRequest>("/api/v1/pull-requests", {
+        method: "POST",
+        body: JSON.stringify({
+          owner: repo.owner,
+          repository: repo.name,
+          source_branch: source,
+          target_branch: target,
+          title: String(fields.get("title")).trim(),
+          body: fields.get("body"),
+        }),
+      });
+      onCreated(pr);
+    } catch (e) {
+      setError(String(e));
+      setBusy(false);
+    }
+  }
+  const options = choices.map((b) => (
+    <option key={b.name} value={b.name}>
+      {b.name} · {shortId(b.object_id)}
+    </option>
+  ));
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
+      <form
+        role="dialog"
+        aria-label="新建拉取请求"
+        className="j-card max-h-[92dvh] w-full max-w-[600px] space-y-4 overflow-auto p-5"
+        onSubmit={create}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && !busy) onClose();
+        }}
+      >
+        <h2 className="text-[17px] font-bold">
+          新建拉取请求 · {repo.owner}/{repo.name}
+        </h2>
+        {branches.error || error ? (
+          <p className="text-sm text-[var(--bad)]" role="alert">
+            {branches.error || error}
+          </p>
+        ) : null}
+        {!branches.value ? (
+          !branches.error && <p>正在读取分支…</p>
+        ) : choices.length < 2 ? (
+          <p>需要两个不同的非 Agent 分支。可先在代码页编辑并提交到新分支。</p>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 gap-3 max-[620px]:grid-cols-1">
+              <Field label="源分支">
+                <select className="j-input" required value={source} onChange={(e) => setSource(e.target.value)}>
+                  <option value="">选择分支</option>
+                  {options}
+                </select>
+              </Field>
+              <Field label="目标分支">
+                <select className="j-input" required value={target} onChange={(e) => setTarget(e.target.value)}>
+                  <option value="">选择分支</option>
+                  {options}
+                </select>
+              </Field>
+            </div>
+            {source === target && <p className="text-sm text-[var(--warn)]">请选择不同的源分支和目标分支。</p>}
+            <Field label="标题">
+              <input className="j-input" required autoFocus name="title" maxLength={200} />
+            </Field>
+            <Field label="描述">
+              <textarea className="j-input min-h-24 py-2" name="body" />
+            </Field>
+          </>
+        )}
+        <div className="flex justify-end gap-2">
+          <button className="j-btn" disabled={busy} type="button" onClick={onClose}>
+            取消
+          </button>
+          <button className="j-btn j-btn-primary" type="submit" disabled={!valid || busy}>
+            创建
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function RepoCode({
+  propose,
   repo,
   data,
   api,
@@ -1553,6 +1693,7 @@ function RepoCode({
   name,
 }: {
   repo?: Repository;
+  propose: (branch: string) => void;
   data: DataState;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
   owner: string;
@@ -1714,6 +1855,11 @@ function RepoCode({
               ))}
           </select>
           {head && <span className="font-mono text-xs text-[var(--muted)]">{shortId(head)}</span>}
+          {head && !protectedRef && !editing && (
+            <button className="j-btn j-btn-primary j-btn-sm" onClick={() => propose(refName)}>
+              新建拉取请求
+            </button>
+          )}
           <button
             className="j-btn j-btn-sm"
             disabled={loading || busy}
@@ -1835,9 +1981,9 @@ function RepoCode({
           </div>
         </div>
         <div className="j-card">
-          <CardHead title="Agent 与部署" />
+          <CardHead title="Agent" />
           <dl className="grid grid-cols-[1fr_auto] gap-2 px-[18px] py-4 text-[13px]">
-            <dt className="text-[var(--muted)]">最近 Run</dt>
+            <dt className="text-[var(--muted)]">Run 总数</dt>
             <dd className="m-0 font-semibold">
               {
                 data.runs.filter((run) =>
@@ -2459,11 +2605,12 @@ function PullRequestPage({
         </h1>
         <div className="mt-2 flex flex-wrap gap-2">
           <Chip value={pr.state} />
-          <span className="j-chip">
+          <span className="j-chip h-auto max-w-full whitespace-normal py-1">
             {pr.source_branch} → {pr.target_branch}
           </span>
         </div>
       </div>
+      {pr.body && <p className="mb-4 whitespace-pre-wrap break-words text-sm">{pr.body}</p>}
       <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block">
         <div className="j-card overflow-hidden">
           <div className="j-card-head">
@@ -4008,6 +4155,10 @@ export default function JewelApp() {
     content = (
       <RepositoryPage
         key={path.split("/")[2]}
+        onCreated={(pr) => {
+          setData((current) => ({ ...current, pullRequests: [pr, ...current.pullRequests] }));
+          window.location.hash = `/pr/${encodeURIComponent(pr.id)}`;
+        }}
         slug={path.slice(3)}
         data={data}
         onNewTask={() => setModal("task")}

@@ -1,7 +1,14 @@
 # Jewel 状态
 
+## 2026-12-15 M7 · Linux 原生静态打包与解包验收
+
+- **已实现**：新增 x86_64、aarch64 原生构建工作流，重新构建 Web 后打包服务端、节点、部署示例、许可证、完整提交号及两份锁文件的 SPDX 清单，附 SHA-256。解包后检查架构、动态解释器、共享库、节点健康、智能体环境与离线恢复，全部通过才上传 Actions 产物。
+- **测试结果与演示命令**：`81068f1` 在 Linux x86_64 用 Rust 1.100.1 显式启用 `+crt-static`，Syft 1.57.2 生成 SPDX 2.3 共 492 条包记录。`bash scripts/package-linux.sh x86_64-unknown-linux-musl` 对 15,795,948 字节压缩包及清单校验通过；两程序均为 static PIE，节点、运行库、主密钥、WAL、恢复、Git 引用和运行回放均通过。工作区构建、108 项测试、Clippy、fmt、Ruff、actionlint 通过。
+- **未实现与已知问题**：初次直接指定 musl-gcc 为链接器产生了依赖动态解释器的文件，自检未通过。改为只给原生 C 依赖指定 musl-gcc，保留 Rust 默认链接器并强制静态运行库。ARM 和云端产物待实测；工作流不自动发布 GitHub Release。
+
 ## 2026-12-15 M7 · 构建镜像与节点依赖更新
 
+- **上线验证**：GitHub 已将四项更新标记为合入 `81068f1`，公开待合并请求为零。该提交的独立 Linux Compose 16 步通过，完成停机备份并升级公网服务；`jewel doctor` 七项均为 `ok`，HTTPS 首页 200、`/readyz` 为 `ready`。
 - **已实现**：合入 Dependabot #19–22，Docker 构建使用 Node 26 和 Rust 1.100，网页 CI 对齐 Node 26。节点升级 nix 0.32，锁定 async-compression 0.4.54 和 compression-codecs 0.4.49。
 - **测试结果与演示命令**：四项更新合并后的 `cargo build --workspace --locked`、108 项测试、Clippy、fmt、Compose 配置、actionlint 通过。Node 26.15.0 在新目录 `npm ci`、静态导出、类型及三语检查通过。Linux 上由暂存树 `a98cf9f` 执行 `docker build` 成功，镜像内 `jewel --version` 输出 `jewel 0.1.0`。
 - **未实现与已知问题**：SSH 传递依赖仍使用 nix 0.31.4，锁文件保留两版。镜像构建成功不代表已完成部署验收。

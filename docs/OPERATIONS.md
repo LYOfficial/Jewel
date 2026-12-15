@@ -35,6 +35,30 @@ This builds images, runs a privileged nested demo Engine, checks the temporary
 project for fixture key leakage, then removes its volumes. The Compose acceptance
 workflow runs this suite for code pushes to main and on manual dispatch.
 
+## Linux packages
+
+The **Linux packages** workflow runs for `v*` tags, packaging changes on main
+and manual dispatch. Select the trusted commit and native runner for your
+machine (`uname -m`: `x86_64` or `aarch64`). Download the corresponding
+Actions artifact, unzip it into an empty directory and check the archive
+and its build inventory before extracting:
+
+```sh
+sha256sum -c jewel-*.sha256
+tar xzf jewel-*.tar.gz
+cd jewel-*/
+cat REVISION
+sudo install -m 755 jewel jewel-node /usr/local/bin/
+```
+
+Compare `REVISION` to the full workflow commit. SHA-256 checks file integrity,
+not publisher identity. The SPDX inventory covers Cargo and npm lockfiles,
+including build-time and optional packages; it is not a list of dynamically
+linked libraries. The package includes the embedded UI, SSH node, license,
+operating instructions and service examples. Follow the next section starting
+at `useradd` for a fresh installation. Git 2.38+, CA certificates and the
+OpenSSH client remain host prerequisites.
+
 ## Linux service without Compose
 
 Install Git 2.38+ (for `merge-tree --write-tree`), CA certificates and OpenSSH client utilities. Build the

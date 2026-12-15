@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Linux packages
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+    branches: [main]
+    paths:
+      - '.github/workflows/linux.yml'
+      - 'scripts/package-linux.sh'
+      - 'scripts/test-package.py'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Rebuild embedded Web interface
+        run: |
+          npm --prefix web ci --no-audit
+          npm --prefix web run check:locales
+          npm --prefix web run build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      - name: Build native static server and node
+        run: |
+          test "$(uname -m)-unknown-linux-musl" = "$TARGET"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+          export RUSTFLAGS='-C target-feature=+crt-static'
+          export "CC_${TARGET//-/_}=musl-gcc"
+          cargo build --release --locked --target "$TARGET" -p jewel-server -p jewel-node
+          mkdir -p target/inventory/web
+          cp Cargo.lock target/inventory/
+          cp web/package-lock.json target/inventory/web/
+      - name: Inventory locked build inputs
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: target/inventory
+          format: spdx-json
+          output-file: target/dependencies.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          syft-version: v1.57.2
+      - name: Package and exercise the extracted binaries
+        run: bash scripts/package-linux.sh "$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jewel-${{ env.TARGET }}-${{ github.sha }}
+          path: target/packages/*
+          if-no-files-found: error
+          compression-level: 0

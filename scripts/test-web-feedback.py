@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise locale changes against a disposable Jewel instance and Chromium."""
 import json
+import os
 import runpy
 import sqlite3
 import subprocess
@@ -115,6 +116,146 @@ def check_legacy_job(page, directory, admin):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     assert api('jobs/legacy', token=admin)['state'] == 'failed'
     print('Scheduler retired legacy job; mobile recovery diagnostics in all three languages OK')
+
+
+def check_run_panels(page, directory, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    task = api('tasks', dict(owner='admin', repository='jobs', title='回放文件修改与测试结果',
+               description='检查服务状态及对应的单元测试。'), admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+
+    def tool(name, args, result):
+        return [json.dumps(dict(kind='tool.' + kind, data=dict(name=name, **data))) for kind, data in
+                [('requested', dict(args=args)), ('result', dict(result=result))]]
+
+    def seed(rows):
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            last, = db.execute('SELECT max(sequence) FROM run_events WHERE run_id=?', (run,)).fetchone()
+            db.executemany('INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,?,?)',
+                           [(run, last+i, state, msg) for i, (state, msg) in enumerate(rows, 1)])
+            db.execute('UPDATE runs SET state=? WHERE id=?', (rows[-1][0], run))
+            return last + len(rows)
+
+    path = 'src/health.py'
+    text = 'def health():\n    return "ok"\n' + '\n'.join(f'# line {i}' for i in range(5000))
+    changes = tool('read', dict(path=path), 'old code') + tool('write', dict(path=path, content=text), path)
+    end = seed([('Queued', 'queue'), ('Planning', 'plan')] + [('Working', f'log {i}') for i in range(5000)] +
+               [('Working', msg) for msg in changes])
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.goto(base + '/#/run/' + run)
+    page.reload()
+    panels = page.locator('.j-run-panels')
+    grips = panels.get_by_role('separator')
+    code = panels.locator('.j-run-code')
+    logs = panels.get_by_role('region')
+    tabs = panels.locator('.j-run-tabs')
+    toggle = tabs.locator('.j-run-toggle')
+    follow = panels.get_by_role('switch')
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+
+    def capture(label):
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert tabs.evaluate('e => e.scrollWidth <= e.clientWidth'), label
+        if os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'run-{label}.png')
+
+    expect(grips).to_have_count(2)
+    expect(code).to_contain_text('def health():')
+    expect(logs.locator(f'[data-sequence="{end}"]')).to_be_in_viewport()
+    assert logs.locator('[data-index]').count() < 50 and code.locator('[data-change]').count() < 50
+    capture('desktop')
+    logs.focus()
+    logs.press('Home')
+    expect(follow).not_to_be_checked()
+    expect(logs.locator('[data-index="0"]')).to_be_in_viewport()
+    follow.check()
+    expect(logs.locator(f'[data-sequence="{end}"]')).to_be_in_viewport()
+    code.evaluate('e => e.scrollTop = e.scrollHeight')
+    expect(code).to_contain_text('line 4999')
+    box = grips.first.bounding_box()
+    x, y = box['x']+8, box['y']+55
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x+39, y, steps=5)
+    page.mouse.up()
+    expect(grips.first).to_have_attribute('aria-valuenow', '311')
+    grips.last.press('ArrowLeft')
+    expect(grips.last).to_have_attribute('aria-valuenow', '320')
+    toggle.first.click()
+    toggle.last.click()
+    page.reload()
+    expect(toggle.first).to_have_attribute('aria-expanded', 'false')
+    expect(toggle.last).to_have_attribute('aria-expanded', 'false')
+    toggle.first.click()
+    toggle.last.click()
+    expect(grips.first).to_have_attribute('aria-valuenow', '311')
+    expect(grips.last).to_have_attribute('aria-valuenow', '320')
+    grips.first.press('Enter')
+    grips.last.press('Enter')
+    panels.locator('.j-run-files button').first.click()
+    expect(follow).not_to_be_checked()
+    expect(code).to_contain_text('old code')
+    edit = tool('edit', dict(path=path, old='before', new='after'), dict(path=path, replacements=1))
+    end = seed([('Working', msg) for msg in edit])
+    expect(panels.locator('.j-run-files button')).to_have_count(3)
+    expect(code).to_contain_text('old code')
+    follow.click()
+    expect(code.locator('[data-change=removed]')).to_contain_text('before')
+    expect(code.locator('[data-change=added]')).to_contain_text('after')
+    page.locator('.j-run-steps button').nth(2).click()
+    expect(follow).not_to_be_checked()
+    expect(logs).to_contain_text('plan')
+    follow.click()
+    expect(logs.locator(f'[data-sequence="{end}"]')).to_be_in_viewport()
+    page.set_viewport_size(dict(width=820, height=1180))
+    expect(grips).to_have_count(1)
+    toggle.last.click()
+    expect(page.get_by_role('dialog')).to_be_visible()
+    capture('tablet')
+    page.keyboard.press('Escape')
+    expect(toggle.last).to_be_focused()
+    expect(page.get_by_role('dialog')).to_have_count(0)
+    page.get_by_role('button', name=messages['zh-CN']['switchTheme'], exact=True).click()
+    for width in (390, 375, 360):
+        page.set_viewport_size(dict(width=width, height=844))
+        expect(grips).to_have_count(0)
+        for lang, m in messages.items():
+            picker.select_option(lang)
+            toggle.first.click()
+            expect(page.locator('#run-timeline')).to_be_visible()
+            page.locator('.j-run-event').first.click()
+            expect(logs).to_contain_text('run created')
+            toggle.last.click()
+            expect(page.locator('#run-info')).to_be_visible()
+            tabs.get_by_role('button', name=m['live'], exact=True).click()
+            follow.check()
+            expect(code).to_contain_text('after')
+            assert tabs.locator('button').evaluate_all('bs => bs.every(b => b.offsetHeight>=44 && b.offsetWidth>=44)')
+            page.evaluate('scrollTo(0,0)')
+            capture(f'{width}-{lang}-dark')
+    seed([('Working', msg) for msg in tool('write', dict(path=path, content='rejected'), dict(error='blocked'))])
+    expect(panels.locator('.j-run-preview')).to_contain_text('blocked')
+    expect(code).to_have_count(0)
+    panels.locator('.j-run-tools select').select_option(index=2)
+    expect(code).to_contain_text('after')
+    page.set_viewport_size(dict(width=1440, height=900))
+    expect(grips).to_have_count(2)
+    capture('desktop-dark')
+    page.evaluate('localStorage.jewel_run_panels = "invalid"')
+    page.reload()
+    expect(grips.first).to_have_attribute('aria-valuenow', '272')
+    expect(grips.last).to_have_attribute('aria-valuenow', '304')
+    panels.locator('.j-run-files button').nth(1).click()
+    page.get_by_role('button', name=messages['zh-CN']['switchTheme'], exact=True).click()
+    page.set_viewport_size(dict(width=390, height=844))
+    expect(grips).to_have_count(0)
+    capture('phone')
+    page.set_viewport_size(dict(width=375, height=812))
+    assert not errors, errors
+    print('Run panels: pointer, keyboard, preferences, drawer, trilingual phone, 5000 events/lines, seek and SSE follow OK')
 
 
 def check_review(page, directory, admin):
@@ -234,6 +375,7 @@ if __name__ == '__main__':
             page = browser.new_page()
             exercise(page, fixture['api'].__globals__['base'], password)
             check_legacy_job(page, directory, admin)
+            check_run_panels(page, directory, admin)
             check_review(page, directory, admin)
             check_logout(page, admin)
         finally:

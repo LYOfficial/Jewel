@@ -16,6 +16,9 @@ import {
 import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { subscribe } from "./replay";
+import { RunPanels, type RunTab } from "./RunPanels";
+import { VirtualLog } from "./VirtualLog";
+import { collectTools, RunTools } from "./RunTools";
 import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
 import { ProxyPanel } from "./ProxyPanel";
@@ -1027,18 +1030,20 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
               )}
               {selected === job.id && (
                 <>
-                  <pre className="j-scrollbar mt-3 max-h-48 overflow-auto rounded-lg bg-[var(--term)] p-3 font-mono text-xs leading-6 text-[var(--term-text)]">
-                    {logs.length ? (
-                      logs.map((log) => (
-                        <div key={`${log.sequence}-${log.created_at}`}>
-                          <span className="text-[#7d89a7]">{log.stream} </span>
+                  {logs.length ? (
+                    <VirtualLog
+                      rows={logs}
+                      height="mt-3 max-h-48 rounded-lg"
+                      render={(log) => (
+                        <>
+                          <span className="text-slate-400">{log.stream} </span>
                           {log.content}
-                        </div>
-                      ))
-                    ) : (
-                      <span className="text-[#7d89a7]">{tr("noLogSegmentsYet")}</span>
-                    )}
-                  </pre>
+                        </>
+                      )}
+                    />
+                  ) : (
+                    <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>
+                  )}
                   <div className="mt-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: "var(--line2)" }}>
                     <b className="text-[var(--muted)]">{tr("artifacts")}</b>
                     {artifacts.length ? (
@@ -1128,12 +1133,14 @@ function activityLabel(kind: string, state: string, { tr, term }: Translator) {
   return term(kind);
 }
 function RunActivity({
+  seek,
   initialCheckpoint,
   detail,
   data,
   api,
   models,
 }: {
+  seek?: { index: number };
   detail: NonNullable<DetailState>;
   data: DataState;
   api: Api;
@@ -1144,14 +1151,30 @@ function RunActivity({
   const { run, events } = detail;
   const task = data.tasks.find((t) => t.id === run.task_id);
   const base = `/api/v1/runs/${encodeURIComponent(run.id)}`;
-  const [tab, setTab] = useState<"live" | "logs" | "changes" | "checkpointsTab">(
-    initialCheckpoint ? "checkpointsTab" : "live",
-  );
+  const [tab, setTab] = useState<RunTab>(initialCheckpoint ? "checkpointsTab" : "live");
   const [follow, setFollow] = useState(true);
   const [selected, setSelected] = useState<number>();
   const [checkpoint, setCheckpoint] = useState(initialCheckpoint);
   const [filename, setFilename] = useState("plan.md");
-  const log = useRef<HTMLDivElement>(null);
+  const [jump, setJump] = useState<{ index: number }>();
+  const [side, setSide] = useState<"timeline" | "info">();
+  const panel = useRef<HTMLDivElement>(null);
+  function replayFrom(position: { index: number }) {
+    setSelected(
+      activity.slice(0, position.index + 1).findLast((e) => e.info.kind === "tool.requested")?.sequence ??
+        tools[0]?.sequence,
+    );
+    setFollow(false);
+    setSide(undefined);
+    setTab("logs");
+    setJump(position);
+  }
+  useEffect(() => {
+    if (seek) replayFrom(seek);
+  }, [seek]);
+  useEffect(() => {
+    if (jump) panel.current?.scrollIntoView({ block: "nearest" });
+  }, [jump]);
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
   const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
   const group = task?.mode === "group";
@@ -1192,271 +1215,255 @@ function RunActivity({
     pr && tab === "changes" ? `/api/v1/pull-requests/${encodeURIComponent(pr)}/diff` : undefined,
     `${published?.source_oid}:${run.state}`,
   );
-  const tools = activity.filter((e) => e.info.kind === "tool.requested");
-  const tool = follow ? tools.at(-1) : (tools.find((e) => e.sequence === selected) ?? tools.at(-1));
-  const args = tool?.info.data?.args;
-  const response =
-    tool?.info.data?.call_id &&
-    activity.find(
-      (e) =>
-        e.sequence > tool.sequence &&
-        e.info.kind === "tool.result" &&
-        e.info.data?.call_id === tool.info.data?.call_id &&
-        e.info.data?.name === tool.info.data?.name,
-    );
-  const output = response && response.info.data?.result;
+  const tools = useMemo(() => collectTools(activity), [activity]);
+  const tool = follow ? tools.at(-1) : tools.find((e) => e.sequence === selected);
+  const args = tool?.args;
+  function changeFollow(enabled: boolean) {
+    setSelected(tool?.sequence);
+    setJump(undefined);
+    setFollow(enabled);
+  }
   const messages = activity.filter((e) => e.info.kind === "message" && typeof e.info.data?.text === "string");
   const timeline = activity.filter((row, i) => row.state !== activity[i - 1]?.state);
-  useEffect(() => {
-    if (follow && log.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [follow, events, tab]);
   const failure =
     tab === "changes" ? diff.error : tab === "checkpointsTab" ? (history.error ?? replay.error) : undefined;
-  return (
-    <div className="mb-4 grid grid-cols-[228px_minmax(0,1fr)_264px] items-start gap-4 max-[1180px]:grid-cols-[208px_minmax(0,1fr)] max-[820px]:grid-cols-1">
-      <section className="j-card">
-        <CardHead title={tr("taskTimeline")} icon="clock" />
-        <div className="max-h-[440px] space-y-3 overflow-auto p-4 text-[13px] max-[820px]:max-h-48">
-          {task?.description && <p className="whitespace-pre-wrap">{task.description}</p>}
-          {group && (
-            <div className="space-y-3 border-b border-[var(--line)] pb-3 [overflow-wrap:anywhere]">
-              <b>{tr("groupPlan")}</b>
-              {children.error && <p role="alert">{children.error}</p>}
-              {children.value?.items.map((child) => {
-                const report = attempt.find((e) => e.info.kind === "child.finished" && e.info.data?.role === child.role)
-                  ?.info.data;
-                return (
-                  <div key={child.role} className="space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-1">
-                      <strong>{term(child.role)}</strong>
-                      <Chip value={child.state} />
-                    </div>
-                    <p>{plan?.[child.role]?.brief ?? tr("waitingForSubtasks")}</p>
-                    {report && (
-                      <p className="j-muted">
-                        {report.summary}
-                        <br />
-                        {report.changed_files?.join(" · ")}
-                      </p>
-                    )}
+  const timelinePanel = (
+    <section className="j-card">
+      <CardHead title={tr("taskTimeline")} icon="clock" />
+      <div className="max-h-[520px] space-y-3 overflow-auto p-4 text-[13px]">
+        {task?.description && <p className="whitespace-pre-wrap">{task.description}</p>}
+        {group && (
+          <div className="space-y-3 border-b border-[var(--line)] pb-3 [overflow-wrap:anywhere]">
+            <b>{tr("groupPlan")}</b>
+            {children.error && <p role="alert">{children.error}</p>}
+            {children.value?.items.map((child) => {
+              const report = attempt.find((e) => e.info.kind === "child.finished" && e.info.data?.role === child.role)
+                ?.info.data;
+              return (
+                <div key={child.role} className="space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <strong>{term(child.role)}</strong>
+                    <Chip value={child.state} />
                   </div>
-                );
-              })}
-              {conflict?.length && (
-                <p className="text-[var(--bad)]">
-                  {tr("patchConflictsNeedAttention")}
-                  {conflict.join(tr("listSeparator"))}
-                </p>
-              )}
-            </div>
-          )}
-          {timeline.map((e) => (
-            <div key={e.sequence} className="flex flex-wrap items-center justify-between gap-1">
-              <Chip value={e.state} />
-              <small className="text-[var(--muted)]">{time(e.created_at)}</small>
-            </div>
-          ))}
-        </div>
-      </section>
-      <section className="j-card overflow-hidden">
-        <div className="flex flex-wrap items-center gap-x-1 border-b border-[var(--line)] px-3">
-          {(["live", "logs", "changes", "checkpointsTab"] as const).map((label) => (
-            <button
-              key={label}
-              onClick={() => setTab(label)}
-              aria-pressed={tab === label}
-              className={`border-b-2 px-2 py-3 text-sm font-semibold ${tab === label ? "border-[var(--brand)] text-[var(--brand)]" : "border-transparent text-[var(--muted)]"}`}
-            >
-              {tr(label)}
-            </button>
-          ))}
-          {["live", "logs"].includes(tab) && (
-            <label className="ml-auto flex items-center gap-2 py-2 text-xs">
-              <input
-                type="checkbox"
-                checked={follow}
-                onChange={(e) => {
-                  setSelected(tool?.sequence);
-                  setFollow(e.target.checked);
-                }}
-              />
-              {tr("followAgent")}
-            </label>
-          )}
-        </div>
-        {failure && (
-          <p role="alert" className="p-4 text-sm text-[var(--bad)]">
-            {failure}
-          </p>
-        )}
-        {tab === "live" &&
-          (tools.length ? (
-            <div className="grid grid-cols-[155px_minmax(0,1fr)] max-[620px]:grid-cols-1">
-              <div className="max-h-80 overflow-auto bg-[var(--bg2)] p-2 max-[620px]:max-h-32">
-                {tools.map((t) => (
-                  <button
-                    key={t.sequence}
-                    onClick={() => {
-                      setFollow(false);
-                      setSelected(t.sequence);
-                    }}
-                    className={`block w-full rounded-md p-2 text-left text-xs ${t === tool ? "bg-[var(--card)] text-[var(--brand)]" : ""}`}
-                  >
-                    <b>
-                      #{t.sequence} · {group && `${t.info.data?.call_id?.split(":")[0]} · `}
-                      {t.info.data?.name ? term(t.info.data.name) : tr("tools")}
-                    </b>
-                    <br />
-                    {String(t.info.data?.args?.path ?? "")}
-                  </button>
-                ))}
-              </div>
-              <div className="max-h-80 overflow-auto bg-[var(--code)] p-4 text-xs leading-6">
-                <b>{tr("arguments")}</b>
-                <pre className="whitespace-pre-wrap">
-                  {typeof args?.content === "string" ? args.content : JSON.stringify(args, null, 2)}
-                </pre>
-                <b>{tr("result")}</b>
-                <pre className="whitespace-pre-wrap">
-                  {response
-                    ? typeof output === "string"
-                      ? output
-                      : JSON.stringify(output, null, 2)
-                    : tr("noResultReceived")}
-                </pre>
-              </div>
-            </div>
-          ) : (
-            <Empty
-              title={tr("noToolCalls")}
-              detail={run.state === "Created" ? tr("thisRunHasNotBeenDispatched") : tr("noToolCallsRecordedYet")}
-            />
-          ))}
-        {["live", "logs"].includes(tab) && (
-          <div
-            ref={log}
-            className={`j-scrollbar overflow-auto bg-[var(--term)] p-4 font-mono text-xs leading-6 text-[var(--term-text)] ${tab === "live" ? "h-40" : "h-[420px]"}`}
-          >
-            {activity.map((e) => (
-              <div key={e.sequence} className="whitespace-pre-wrap">
-                <span className="text-slate-400">
-                  #{e.sequence} {time(e.created_at)}{" "}
-                </span>
-                {term(e.state)} · {tab === "logs" ? e.message : activityLabel(e.info.kind, e.state, { tr, term })}
-                {tab === "live" && e.info.kind === "takeover.released" && typeof e.info.reason === "string" && (
-                  <span className="break-all"> · {e.info.reason}</span>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-        {tab === "changes" &&
-          !failure &&
-          (!pr ? (
-            <Empty title={tr("noLinkedPullRequest")} />
-          ) : diff.value ? (
-            <pre className="max-h-[500px] overflow-auto bg-[var(--code)] p-4 font-mono text-xs leading-6">
-              {diff.value.patch || tr("noChangesOnThisBranch")}
-            </pre>
-          ) : (
-            <Empty title={tr("loadingDiff")} />
-          ))}
-        {tab === "checkpointsTab" && (
-          <div className="space-y-3 p-4 text-sm">
-            {messages.map((e) => (
-              <p key={e.sequence} className="whitespace-pre-wrap rounded-lg bg-[var(--bg2)] p-3">
-                {e.info.data?.text}
-              </p>
-            ))}
-            {history.value?.items.length || (checkpoint && replay.value) ? (
-              <>
-                <select
-                  aria-label={tr("selectCheckpoint")}
-                  className="j-input"
-                  value={commit}
-                  onChange={(e) => setCheckpoint(e.target.value)}
-                >
-                  {checkpoint && !history.value?.items.some((c) => c.id === checkpoint) && (
-                    <option value={checkpoint}>
-                      {tr("checkpointLabel")} · {checkpoint}
-                    </option>
+                  <p>{plan?.[child.role]?.brief ?? tr("waitingForSubtasks")}</p>
+                  {report && (
+                    <p className="j-muted">
+                      {report.summary}
+                      <br />
+                      {report.changed_files?.join(" · ")}
+                    </p>
                   )}
-                  {history.value?.items.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {time(c.authored_at)} · {shortId(c.id)} ·{" "}
-                      {c.subject.replace(/^Checkpoint for (?=[a-f0-9]{40,64}$)/, `${tr("codeCommit")} `)}
-                    </option>
-                  ))}
-                </select>
-                {replay.value ? (
-                  <>
-                    <select
-                      className="j-input"
-                      aria-label={tr("snapshotFile")}
-                      value={filename}
-                      onChange={(e) => setFilename(e.target.value)}
-                    >
-                      {Object.keys(replay.value.files).map((name) => (
-                        <option key={name}>{name}</option>
-                      ))}
-                    </select>
-                    <pre className="max-h-96 overflow-auto whitespace-pre-wrap bg-[var(--code)] p-3 text-xs leading-6">
-                      {replay.value.files[filename] || tr("emptyFile")}
-                    </pre>
-                  </>
-                ) : (
-                  !failure && <p>{tr("loadingSnapshot")}</p>
-                )}
-              </>
-            ) : (
-              !failure && <Empty title={history.value ? tr("noCheckpoints") : tr("loadingHistory")} />
+                </div>
+              );
+            })}
+            {conflict?.length && (
+              <p className="text-[var(--bad)]">
+                {tr("patchConflictsNeedAttention")}
+                {conflict.join(tr("listSeparator"))}
+              </p>
             )}
           </div>
         )}
-      </section>
-      <section className="j-card max-[1180px]:col-span-full">
-        <CardHead title={tr("runDetails")} icon="play" />
-        <dl className="grid grid-cols-[70px_minmax(0,1fr)] gap-2 p-4 text-[13px]">
-          <dt className="j-muted">{tr("worker")}</dt>
-          <dd>{data.servers.find((s) => s.id === worker)?.name ?? String(worker ?? tr("unassigned"))}</dd>
-          <dt className="j-muted">{tr("modelSnapshot")}</dt>
-          <dd>
-            {models.value?.items.length
-              ? models.value.items.map((m) => (
-                  <p key={m.role}>
-                    {term(m.role)} · {m.model}
-                    <br />
-                    <small>{m.harness}</small>
-                  </p>
-                ))
-              : models.value
-                ? tr("notLinked")
-                : "—"}
-          </dd>
-          <dt className="j-muted">{tr("rework")}</dt>
-          <dd>
-            {run.rework_count} / {task?.max_rework ?? "—"}
-          </dd>
-          <dt className="j-muted">{tr("reviewPolicy")}</dt>
-          <dd>{term(task?.merge_policy ?? "—")}</dd>
-          {published?.source_oid && (
+        {timeline.map((e) => (
+          <button
+            key={e.sequence}
+            className="j-run-event"
+            title={tr("replayStage", term(e.state))}
+            onClick={() => replayFrom({ index: activity.indexOf(e) })}
+          >
+            <Chip value={e.state} />
+            <small className="text-[var(--muted)]">{time(e.created_at)}</small>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+  const activityPanel = (
+    <>
+      {["live", "logs"].includes(tab) && (
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--line2)] px-4">
+          <span className="flex min-w-0 items-center gap-2 text-xs font-semibold">
+            <Icon name={tab === "live" ? "file" : "terminal"} size={15} />
+            <span className="truncate font-mono" title={tab === "live" ? String(args?.path ?? "") : undefined}>
+              {tab === "logs" ? tr("logs") : String(args?.path ?? "") || (tool?.name ? term(tool.name) : tr("tools"))}
+            </span>
+          </span>
+          <label className="j-run-follow shrink-0">
+            {tr("followAgent")}
+            <input type="checkbox" role="switch" checked={follow} onChange={(e) => changeFollow(e.target.checked)} />
+          </label>
+        </div>
+      )}
+      {failure && (
+        <p role="alert" className="p-4 text-sm text-[var(--bad)]">
+          {failure}
+        </p>
+      )}
+      {tab === "live" &&
+        (tool ? (
+          <RunTools
+            tools={tools}
+            tool={tool}
+            group={group}
+            select={(seq) => {
+              setSelected(seq);
+              setFollow(false);
+            }}
+          />
+        ) : tools.length ? (
+          <button className="j-btn m-4" onClick={() => setFollow(true)}>
+            {tr("followAgent")}
+          </button>
+        ) : (
+          <Empty
+            title={tr("noToolCalls")}
+            detail={run.state === "Created" ? tr("thisRunHasNotBeenDispatched") : tr("noToolCallsRecordedYet")}
+          />
+        ))}
+      {["live", "logs"].includes(tab) && (
+        <VirtualLog
+          key={tab}
+          rows={activity}
+          follow={follow}
+          onBrowse={() => changeFollow(false)}
+          jump={tab === "logs" ? jump : undefined}
+          height={tab === "live" ? "h-44" : "h-[420px]"}
+          render={(e) => (
             <>
-              <dt className="j-muted">{tr("codeCommit")}</dt>
-              <dd className="font-mono">{String(published.source_oid)}</dd>
+              <span className="text-slate-400">
+                #{e.sequence} {time(e.created_at)}{" "}
+              </span>
+              {term(e.state)} · {tab === "logs" ? e.message : activityLabel(e.info.kind, e.state, { tr, term })}
+              {tab === "live" && e.info.kind === "takeover.released" && typeof e.info.reason === "string" && (
+                <span className="break-all"> · {e.info.reason}</span>
+              )}
             </>
           )}
-          {pr && (
+        />
+      )}
+      {tab === "changes" &&
+        !failure &&
+        (!pr ? (
+          <Empty title={tr("noLinkedPullRequest")} />
+        ) : diff.value ? (
+          <pre className="max-h-[500px] overflow-auto bg-[var(--code)] p-4 font-mono text-xs leading-6">
+            {diff.value.patch || tr("noChangesOnThisBranch")}
+          </pre>
+        ) : (
+          <Empty title={tr("loadingDiff")} />
+        ))}
+      {tab === "checkpointsTab" && (
+        <div className="space-y-3 p-4 text-sm">
+          {messages.map((e) => (
+            <p key={e.sequence} className="whitespace-pre-wrap rounded-lg bg-[var(--bg2)] p-3">
+              {e.info.data?.text}
+            </p>
+          ))}
+          {history.value?.items.length || (checkpoint && replay.value) ? (
             <>
-              <dt className="j-muted">{tr("branches")}</dt>
-              <dd className="font-mono">agent/{run.id}</dd>
-              <a className="j-btn j-btn-sm col-span-full mt-2" href={`#/pr/${encodeURIComponent(pr)}`}>
-                {tr("viewPullRequest")}
-              </a>
+              <select
+                aria-label={tr("selectCheckpoint")}
+                className="j-input"
+                value={commit}
+                onChange={(e) => setCheckpoint(e.target.value)}
+              >
+                {checkpoint && !history.value?.items.some((c) => c.id === checkpoint) && (
+                  <option value={checkpoint}>
+                    {tr("checkpointLabel")} · {checkpoint}
+                  </option>
+                )}
+                {history.value?.items.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {time(c.authored_at)} · {shortId(c.id)} ·{" "}
+                    {c.subject.replace(/^Checkpoint for (?=[a-f0-9]{40,64}$)/, `${tr("codeCommit")} `)}
+                  </option>
+                ))}
+              </select>
+              {replay.value ? (
+                <>
+                  <select
+                    className="j-input"
+                    aria-label={tr("snapshotFile")}
+                    value={filename}
+                    onChange={(e) => setFilename(e.target.value)}
+                  >
+                    {Object.keys(replay.value.files).map((name) => (
+                      <option key={name}>{name}</option>
+                    ))}
+                  </select>
+                  <pre className="max-h-96 overflow-auto whitespace-pre-wrap bg-[var(--code)] p-3 text-xs leading-6">
+                    {replay.value.files[filename] || tr("emptyFile")}
+                  </pre>
+                </>
+              ) : (
+                !failure && <p>{tr("loadingSnapshot")}</p>
+              )}
             </>
+          ) : (
+            !failure && <Empty title={history.value ? tr("noCheckpoints") : tr("loadingHistory")} />
           )}
-        </dl>
-      </section>
-    </div>
+        </div>
+      )}
+    </>
+  );
+  const infoPanel = (
+    <section className="j-card">
+      <CardHead title={tr("runDetails")} icon="play" />
+      <dl className="grid grid-cols-[70px_minmax(0,1fr)] gap-2 p-4 text-[13px]">
+        <dt className="j-muted">{tr("updatedLabel")}</dt>
+        <dd>{time(run.updated_at)}</dd>
+        <dt className="j-muted">{tr("worker")}</dt>
+        <dd>{data.servers.find((s) => s.id === worker)?.name ?? String(worker ?? tr("unassigned"))}</dd>
+        <dt className="j-muted">{tr("modelSnapshot")}</dt>
+        <dd>
+          {models.value?.items.length
+            ? models.value.items.map((m) => (
+                <p key={m.role}>
+                  {term(m.role)} · {m.model}
+                  <br />
+                  <small>{m.harness}</small>
+                </p>
+              ))
+            : models.value
+              ? tr("notLinked")
+              : "—"}
+        </dd>
+        <dt className="j-muted">{tr("rework")}</dt>
+        <dd>
+          {run.rework_count} / {task?.max_rework ?? "—"}
+        </dd>
+        <dt className="j-muted">{tr("reviewPolicy")}</dt>
+        <dd>{term(task?.merge_policy ?? "—")}</dd>
+        {published?.source_oid && (
+          <>
+            <dt className="j-muted">{tr("codeCommit")}</dt>
+            <dd className="font-mono">{String(published.source_oid)}</dd>
+          </>
+        )}
+        {pr && (
+          <>
+            <dt className="j-muted">{tr("branches")}</dt>
+            <dd className="font-mono">agent/{run.id}</dd>
+            <a className="j-btn j-btn-sm col-span-full mt-2" href={`#/pr/${encodeURIComponent(pr)}`}>
+              {tr("viewPullRequest")}
+            </a>
+          </>
+        )}
+      </dl>
+    </section>
+  );
+  return (
+    <RunPanels
+      ref={panel}
+      side={side}
+      onSide={setSide}
+      timeline={timelinePanel}
+      info={infoPanel}
+      tab={tab}
+      onTab={setTab}
+    >
+      {activityPanel}
+    </RunPanels>
   );
 }
 
@@ -1583,11 +1590,33 @@ function RunDetailPage({
   const canPause =
     canCancel && (run.state === "Paused" ? run.can_resume : !["Created", "NeedsHuman"].includes(run.state));
   const canTakeover = canCancel && data.identity && run.state !== "Created";
+  const [seek, setSeek] = useState<{ index: number }>();
+  const phases = useMemo(() => {
+    const positions = new Map<number, number>();
+    events.forEach((e, i) => {
+      if (e.state !== events[i - 1]?.state && !["Paused", "Cancelled", "NeedsHuman"].includes(e.state)) {
+        const phase = Math.min(7, phaseIndex(e.state));
+        if (!positions.has(phase)) positions.set(phase, i);
+      }
+    });
+    return positions;
+  }, [events]);
+  const stepper = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const rail = stepper.current;
+    const step = rail?.querySelector<HTMLElement>("[aria-current=step]");
+    if (!rail || !step) return;
+    const observer = new ResizeObserver(() => {
+      rail.scrollLeft = step.offsetLeft + (step.offsetWidth - rail.clientWidth) / 2;
+    });
+    observer.observe(rail);
+    return () => observer.disconnect();
+  }, [current]);
   return (
     <>
       <div className="j-card mb-4 p-4">
         <div className="flex items-start justify-between gap-4 max-[820px]:block">
-          <div>
+          <div className="min-w-0">
             <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
               <span>{tr("runLabel")}</span>
               <span>/</span>
@@ -1595,16 +1624,21 @@ function RunDetailPage({
                 {tr("runIdPrefix")}
                 {shortId(run.id)}
               </span>
-              <Chip value={run.state} pulse={!terminal && !["Created", "Paused", "NeedsHuman"].includes(run.state)} />
+              <Chip value={run.state} pulse={!terminal && statusKind(run.state) === "run" && run.state !== "Created"} />
+              {task && (
+                <a
+                  className="j-chip max-w-full truncate hover:text-[var(--brand)]"
+                  href={`#/r/${task.repository_owner}~${task.repository_name}`}
+                >
+                  {task.repository_owner}/{task.repository_name}
+                </a>
+              )}
               <span className="j-chip">{task?.mode === "group" ? tr("group") : tr("singleAgent")}</span>
             </div>
             <h1 className="text-xl font-bold">{task?.title ?? `${tr("runLabel")} ${shortId(run.id)}`}</h1>
-            <p className="mt-1 text-sm text-[var(--muted)]">
-              {task ? `${task.repository_owner}/${task.repository_name}` : tr("noLinkedTask")} {tr("updated")}{" "}
-              {time(run.updated_at)}
-            </p>
+            {!task && <p className="mt-1 text-sm text-[var(--muted)]">{tr("noLinkedTask")}</p>}
           </div>
-          <div className="flex flex-wrap gap-2 max-[820px]:mt-3">
+          <div className="j-run-actions flex flex-wrap gap-2 self-center">
             {canDispatch && (
               <button
                 className="j-btn j-btn-sm j-btn-primary"
@@ -1620,16 +1654,8 @@ function RunDetailPage({
                 disabled={busy}
                 onClick={() => act(() => onTransition(run.id, run.state === "Paused" ? "Queued" : "Paused"))}
               >
+                <Icon name={run.state === "Paused" ? "resume" : "pause"} size={15} />
                 {run.state === "Paused" ? tr("resume") : tr("pause")}
-              </button>
-            )}
-            {canTakeover && (
-              <button
-                className="j-btn j-btn-sm j-btn-warn"
-                disabled={busy}
-                onClick={() => act(() => onTakeover(run.id))}
-              >
-                {tr("takeOver")}
               </button>
             )}
             {canControl && takeoverActive && takeover.holder === data.identity?.user.username && (
@@ -1656,7 +1682,18 @@ function RunDetailPage({
                 disabled={busy}
                 onClick={() => act(() => onTransition(run.id, "Cancelled"))}
               >
+                <Icon name="x" size={15} />
                 {tr("cancel")}
+              </button>
+            )}
+            {canTakeover && (
+              <button
+                className="j-btn j-btn-sm j-btn-warn"
+                disabled={busy}
+                onClick={() => act(() => onTakeover(run.id))}
+              >
+                <Icon name="hand" size={15} />
+                {tr("takeOver")}
               </button>
             )}
           </div>
@@ -1732,35 +1769,42 @@ function RunDetailPage({
             {term(`takeover.${takeover.status}`)} · {tr(run.can_resume ? "stillPaused" : "dispatchStopped")}
           </p>
         )}
-        <div className="mt-6 flex items-start overflow-auto">
-          {phaseNames.map((phase, index) => (
-            <div
-              className={`relative flex min-w-[78px] flex-1 flex-col items-center gap-1.5 text-center text-xs font-semibold ${index < current ? "text-[var(--ok)]" : index === current ? "text-[var(--brand)]" : "text-[var(--faint)]"}`}
-              key={phase}
-            >
-              {index > 0 && (
-                <span
-                  className={`absolute left-[-50%] top-3.5 h-0.5 w-full ${index <= current ? "bg-[var(--ok)]" : "bg-[var(--line)]"}`}
-                />
-              )}
-              <span
-                className={`z-[1] grid h-7 w-7 place-items-center rounded-full border-2 bg-[var(--card)] ${index < current ? "border-[var(--ok)] bg-[var(--ok)] text-white" : index === current ? "border-[var(--brand)] shadow-[0_0_0_4px_rgba(47,107,255,.18)]" : "border-[var(--line)]"}`}
+        <div className="j-run-steps" ref={stepper}>
+          {phaseNames.map((phase, index) => {
+            const position = phases.get(index);
+            const active = index === Math.min(7, current);
+            const done = index < current || (active && run.state === "Merged");
+            const kind = done ? "ok" : active ? (run.state === "Approved" ? "run" : statusKind(run.state)) : "next";
+            return (
+              <button
+                key={phase}
+                disabled={position === undefined}
+                data-kind={kind}
+                aria-current={active ? "step" : undefined}
+                title={position === undefined ? undefined : tr("replayStage", term(phase))}
+                onClick={() => position !== undefined && setSeek({ index: position })}
               >
-                {index < current ? (
-                  <Icon name="check" size={14} />
-                ) : index === current ? (
-                  <i className="j-pulse block h-2 w-2 rounded-full bg-[var(--brand)]" />
-                ) : (
-                  index + 1
-                )}
-              </span>
-              {term(phase)}
-            </div>
-          ))}
+                <span>
+                  {done ? (
+                    <Icon name="check" size={14} />
+                  ) : active ? (
+                    kind === "run" ? (
+                      <i className="j-pulse" />
+                    ) : (
+                      <Icon name={run.state === "Paused" ? "pause" : "alert"} size={14} />
+                    )
+                  ) : (
+                    index + 1
+                  )}
+                </span>
+                {term(phase)}
+              </button>
+            );
+          })}
         </div>
       </div>
       <RunActivity
-        key={initialCheckpoint}
+        seek={seek}
         initialCheckpoint={initialCheckpoint}
         detail={detail}
         data={data}
@@ -5527,7 +5571,7 @@ function Application() {
       <PageSkeleton />
     ) : (
       <RunDetailPage
-        key={detail.run.id}
+        key={`${detail.run.id}:${initialCheckpoint}`}
         initialCheckpoint={initialCheckpoint}
         detail={detail}
         data={data}

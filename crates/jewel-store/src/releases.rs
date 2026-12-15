@@ -49,6 +49,7 @@ impl Store {
         super::proxy::check_release(&mut tx, server, run, Some(digest)).await?;
         let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest, delegated_by)
             SELECT r.id, s.id, ?, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
+            AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=r.id)
             AND s.id = ? AND s.role = 'deploy' AND s.status = 'ready' AND s.host_key_confirmed = 1")
             .bind(digest).bind(delegated.then_some(actor)).bind(run).bind(server).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
@@ -418,9 +419,75 @@ mod tests {
                 .is_err());
             assert_eq!(store.run(run).await?.state, "Reviewing");
             assert!(store.pending_releases().await?.is_empty());
-            store
-                .merge_pull_request(run, "source", "target", || Ok(run.to_owned()))
-                .await?;
+            if run == "first" {
+                let prepare = || {
+                    Ok(crate::PreparedMerge {
+                        tree_oid: "tree".into(),
+                        merge_oid: run.into(),
+                    })
+                };
+                let paths = crate::empty_paths();
+                let attempt = store
+                    .prepare_checked(run, "source", "target", None, &paths, prepare)
+                    .await?;
+                assert!(!store.run_allows_control(&store.run(run).await?).await?);
+                assert!(store
+                    .acquire_run_takeover("late", run, "admin", 60)
+                    .await
+                    .is_err());
+                assert!(store
+                    .create_review(
+                        "late",
+                        &CreateReviewInput {
+                            pull_request_id: run,
+                            reviewer_id: "admin",
+                            decision: "request_changes",
+                            body: "",
+                            source_oid: "source",
+                            target_oid: "target",
+                        }
+                    )
+                    .await
+                    .is_err());
+                assert!(!store.resolve_merge(&attempt, true, |_| Ok(false)).await?);
+                assert!(store.run_allows_control(&store.run(run).await?).await?);
+                assert!(store.pending_releases().await?.is_empty());
+                let next = store
+                    .prepare_checked(run, "source", "target", None, &paths, prepare)
+                    .await?;
+                assert!(store
+                    .resolve_merge(&attempt, false, |_| panic!("stale publisher"))
+                    .await
+                    .is_err());
+                sqlx::query("CREATE TRIGGER fail_deploy BEFORE INSERT ON deployments BEGIN SELECT RAISE(ABORT,'interrupted'); END")
+                    .execute(store.pool()).await?;
+                assert!(matches!(
+                    store.resolve_merge(&next, false, |_| Ok(true)).await,
+                    Err(StoreError::Database(_))
+                ));
+                assert_eq!(store.run(run).await?.state, "Reviewing");
+                assert_eq!(store.release(run).await?.phase, "bound");
+                sqlx::query("DROP TRIGGER fail_deploy")
+                    .execute(store.pool())
+                    .await?;
+                let (a, b) = tokio::join!(
+                    store.resolve_merge(&next, true, |_| Ok(true)),
+                    store.resolve_merge(&next, true, |_| Ok(true))
+                );
+                assert_ne!(a?, b?);
+                assert_eq!(store.pending_releases().await?.len(), 1);
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployments WHERE run_id=?")
+                        .bind(run)
+                        .fetch_one(store.pool())
+                        .await?,
+                    1
+                );
+            } else {
+                store
+                    .merge_pull_request(run, "source", "target", || Ok(run.to_owned()))
+                    .await?;
+            }
             let id = store.release(run).await?.deployment_id.unwrap();
             assert!(!store.run_allows_control(&store.run(run).await?).await?);
             let deploy = store.claim_deployment(&id).await?;

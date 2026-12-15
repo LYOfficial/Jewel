@@ -122,23 +122,15 @@ pub(super) async fn merge(
     })
     .await
     .map_err(|_| StoreError::Conflict)??;
-    store
-        .merge_checked(&pr.id, &source, &target, None, &paths, || {
-            tree.and_then(|tree| {
-                jewel_git::publish_merge(
-                    &repo,
-                    &pr.source_branch,
-                    &pr.target_branch,
-                    &source,
-                    &target,
-                    &tree,
-                    &pr.title,
-                )
-            })
-            .map_err(|err| match err {
+    let attempt = store
+        .prepare_checked(&pr.id, &source, &target, None, &paths, || {
+            let tree = tree.map_err(|err| match err {
                 GitError::MergeConflict(paths) => StoreError::MergeConflict(paths),
                 other => StoreError::InvalidTransition(other.to_string()),
-            })
+            })?;
+            merge_pool::prepare(&repo, &pr.title, &source, &target, &tree)
         })
-        .await
+        .await?;
+    merge_pool::publish(store, &attempt).await?;
+    store.pull_request(&pr.id).await
 }

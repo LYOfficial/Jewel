@@ -30,6 +30,8 @@ pub use agents::AgentClaim;
 pub use git_access::GitKey;
 mod merge_pool;
 pub use merge_pool::Candidate;
+mod merge_journal;
+pub use merge_journal::{MergeIntent, PreparedMerge};
 mod models;
 mod oauth;
 mod path_approvals;
@@ -758,6 +760,7 @@ impl Store {
         adaptation::migrate(&pool).await?;
         reviewer::migrate(&pool).await?;
         merge_pool::migrate(&pool).await?;
+        merge_journal::migrate(&pool).await?;
         path_approvals::migrate(&pool).await?;
         proxy::migrate(&pool).await?;
         oauth::migrate(&pool).await?;
@@ -1731,7 +1734,7 @@ impl Store {
             ));
         }
         let mut transaction = self.pool.begin().await?;
-        let result = sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) SELECT ?, id, ?, ?, ? FROM pull_requests WHERE id = ? AND state = 'open' AND id NOT IN (SELECT local_id FROM import_origins)")
+        let result = sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) SELECT ?, id, ?, ?, ? FROM pull_requests WHERE id = ? AND state = 'open' AND id NOT IN (SELECT local_id FROM import_origins) AND id NOT IN (SELECT pr_id FROM merge_intents)")
             .bind(id)
             .bind(&user.username)
             .bind(input.decision)
@@ -1840,7 +1843,8 @@ impl Store {
             .await
     }
 
-    pub async fn merge_checked(
+    #[cfg(test)]
+    async fn merge_checked(
         &self,
         id: &str,
         source_oid: &str,
@@ -1849,14 +1853,37 @@ impl Store {
         evidence: &MergePaths,
         publish: impl FnOnce() -> Result<String, StoreError>,
     ) -> Result<PullRequestRecord, StoreError> {
-        // Serialize review changes with the final Git CAS, including across server instances.
+        let attempt = self
+            .prepare_checked(id, source_oid, target_oid, tree, evidence, || {
+                Ok(PreparedMerge {
+                    tree_oid: tree.unwrap_or("manual").into(),
+                    merge_oid: publish()?,
+                })
+            })
+            .await?;
+        assert!(self.resolve_merge(&attempt, false, |_| Ok(true)).await?);
+        self.pull_request(id).await
+    }
+
+    /// Reserve the reviewed pair before touching Git refs. The reservation
+    /// freezes the decision until publication or an evidenced abort.
+    pub async fn prepare_checked(
+        &self,
+        id: &str,
+        source_oid: &str,
+        target_oid: &str,
+        tree: Option<&str>,
+        evidence: &MergePaths,
+        prepare: impl FnOnce() -> Result<PreparedMerge, StoreError>,
+    ) -> Result<String, StoreError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let state: String = sqlx::query_scalar("SELECT state FROM pull_requests WHERE id = ? AND id NOT IN (SELECT local_id FROM import_origins)")
             .bind(id)
             .fetch_optional(&mut *transaction)
             .await?
             .ok_or(StoreError::NotFound)?;
-        if state != "open" {
+        if state != "open" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM merge_intents m JOIN pull_requests p ON p.repository_id=m.repository_id AND p.target_branch=m.target_branch WHERE p.id=?)")
+            .bind(id).fetch_one(&mut *transaction).await? {
             return Err(StoreError::Conflict);
         }
         let (approved, blocked): (i64, i64) = sqlx::query_as(
@@ -1894,33 +1921,23 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         if let Some(run) = &run {
+            if run.state != "Reviewing" || Self::merge_pending(&mut transaction, &run.id).await? {
+                return Err(StoreError::Conflict);
+            }
             if !Self::review_ready(&mut transaction, run, id, source_oid, target_oid).await? {
                 transaction.commit().await?;
                 return Err(StoreError::InvalidTransition(
                     "current revisions require Agent review".into(),
                 ));
             }
-            Self::transition_in(
-                &mut transaction,
-                &run.id,
-                RunState::Approved,
-                "PR approved for current source and target",
-            )
-            .await?;
-            Self::transition_in(
-                &mut transaction,
-                &run.id,
-                RunState::Merging,
-                "publishing reviewed PR",
-            )
-            .await?;
         }
-        let merge_oid = match publish() {
+        let prepared = match prepare() {
             Err(StoreError::MergeConflict(paths)) => {
                 let reason = serde_json::json!({"kind":"merge_conflict", "pull_request_id":id,
                     "source_oid":source_oid, "target_oid":target_oid, "paths":paths})
                 .to_string();
                 if let Some(run) = &run {
+                    Self::begin_merge(&mut transaction, &run.id).await?;
                     Self::transition_in(
                         &mut transaction,
                         &run.id,
@@ -1957,27 +1974,18 @@ impl Store {
             }
             result => result?,
         };
-        sqlx::query("UPDATE pull_requests SET state = 'merged', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-            .bind(id)
-            .execute(&mut *transaction)
-            .await?;
-        if let Some(run) = run {
-            Self::record_merge(&mut transaction, &run.id, &merge_oid).await?;
+        if tree.is_some_and(|tested| tested != prepared.tree_oid) {
+            return Err(StoreError::Conflict);
         }
-        sqlx::query(
-            "INSERT INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid) VALUES(?,?,?,?)",
-        )
-        .bind(id)
-        .bind(source_oid)
-        .bind(target_oid)
-        .bind(&merge_oid)
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
-            .bind(serde_json::json!({"event":"pull_request.merged", "actor":audit_actor(), "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid,"path_approvals":approvals}).to_string())
-            .execute(&mut *transaction).await?;
+        let attempt = uuid::Uuid::now_v7().to_string();
+        sqlx::query("INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,run_id,actor,source_oid,target_oid,tree_oid,merge_oid,approvals,job_id)
+            SELECT ?,p.id,p.repository_id,p.target_branch,?,?,?,?,?,?,?,(SELECT job_id FROM merge_candidates WHERE pr_id=p.id)
+            FROM pull_requests p WHERE p.id=?")
+            .bind(&attempt).bind(run.as_ref().map(|r| &r.id)).bind(audit_actor())
+            .bind(source_oid).bind(target_oid).bind(prepared.tree_oid).bind(prepared.merge_oid)
+            .bind(serde_json::json!(approvals).to_string()).bind(id).execute(&mut *transaction).await?;
         transaction.commit().await?;
-        self.pull_request(id).await
+        Ok(attempt)
     }
 
     pub async fn create_run(&self, id: &str, task_id: &str) -> Result<RunRecord, StoreError> {
@@ -3167,7 +3175,7 @@ impl Store {
         {
             return Ok(false);
         }
-        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases WHERE run_id=? AND deployment_id IS NOT NULL)")
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases WHERE run_id=?1 AND deployment_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=?1)")
             .bind(&run.id).fetch_one(&self.pool).await?)
     }
 
@@ -3400,6 +3408,9 @@ impl Store {
         next: jewel_core::RunState,
         message: &str,
     ) -> Result<(), StoreError> {
+        if Self::merge_pending(tx, id).await? {
+            return Err(StoreError::Conflict);
+        }
         Self::expire_takeover(tx, id).await?;
         let transaction = &mut **tx;
         let current: RunRecord = sqlx::query_as(

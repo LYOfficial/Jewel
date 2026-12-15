@@ -276,6 +276,15 @@ impl Store {
         if expected != revision {
             return Err(StoreError::Conflict);
         }
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM merge_intents WHERE repository_id=?)",
+        )
+        .bind(&repo)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::InvalidTransition("merge in progress".into()));
+        }
         let users = eligible(&mut tx, &repo).await?;
         let revision = revision + 1;
         sqlx::query("DELETE FROM merge_signature_wait WHERE pr_id IN (SELECT id FROM pull_requests WHERE repository_id=?)")

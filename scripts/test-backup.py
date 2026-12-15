@@ -8,10 +8,12 @@ import runpy
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
 import tomllib
+from contextlib import closing
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -113,12 +115,48 @@ def exercise(root):
         git('add', '.', cwd=work)
         git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '-qm', 'seed', cwd=work)
         git('push', '-q', str(repo), 'main', 'HEAD:refs/tags/v1', 'HEAD:refs/jewel/runs/saved', cwd=work)
-        refs = git('show-ref')
         task = api('tasks', dict(owner='admin', repository='demo', title='恢复验证'), token, 201)
         run = api(f"tasks/{task['id']}/runs", {}, token, 201)['id']
         api(f'runs/{run}/transition', dict(state='Paused', message='待恢复'), token)
         history = api(f'runs/{run}/events', token=token)
         assert history['items'][-1]['message'] == '待恢复'
+
+        # Force SQLite to roll back after the real Git CAS, with no test hook in Jewel.
+        credentials = dict(line.split('=', 1) for line in (data / 'bootstrap-admin.txt').read_text().splitlines())
+        admin = api('auth/login', credentials)['token']
+        api('auth/change-password', dict(username='admin', password=secrets.token_hex(24)), admin)
+        reviewed = api(f"tasks/{task['id']}/runs", {}, admin, 201)['id']
+        for state in ('Queued', 'Planning', 'Working', 'PrCreated', 'Reviewing'):
+            api(f'runs/{reviewed}/transition', dict(state=state, message='prepare'), admin)
+        branch = 'agent/' + reviewed
+        target = git('rev-parse', 'main').decode().strip()
+        (work / '.jewel').mkdir()
+        (work / '.jewel/owners').write_text('* @admin\n')
+        git('add', '.', cwd=work)
+        git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '-qm', 'policy', cwd=work)
+        git('push', '-q', str(repo), 'HEAD:refs/heads/' + branch, cwd=work)
+        source = git('rev-parse', branch).decode().strip()
+        pr = api('pull-requests', dict(owner='admin', repository='demo', title='Merge journal',
+                 source_branch=branch, target_branch='main'), admin, 201)['id']
+        path = 'pull-requests/' + pr
+        api(path + '/reviews', dict(source_oid=source, target_oid=target, decision='approve'), admin, 201)
+        with closing(sqlite3.connect(data / 'jewel.db')) as db:
+            actor = db.execute("SELECT id FROM users WHERE username='admin'").fetchone()[0]
+            db.execute("CREATE TRIGGER fail_merge BEFORE INSERT ON merge_revisions BEGIN SELECT RAISE(ABORT,'fail merge'); END")
+            db.commit()
+            api(path + '/merge', {}, admin, 500)
+            db.execute('DROP TRIGGER fail_merge')
+            db.commit()
+            attempt, merged = db.execute('SELECT attempt,merge_oid FROM merge_intents').fetchone()
+            assert git('rev-parse', 'main').strip() == git('rev-parse', 'refs/jewel/merges/' + attempt).strip() == merged.encode()
+            assert git('show', '-s', '--format=%P', merged).decode().strip() == f'{target} {source}'
+            assert api(path, token=admin)['state'] == 'open'
+            assert api(f'runs/{reviewed}', token=admin)['state'] == 'Reviewing'
+            api(f'runs/{reviewed}/transition', dict(state='Cancelled', message='race'), admin, 400)
+            api(path + '/merge', {}, admin, 400)
+        # The reviewed pair must survive later branch movement and backup.
+        git('update-ref', 'refs/heads/' + branch, target, source)
+        refs = git('show-ref')
     finally:
         server.kill()
         server.wait(timeout=10)
@@ -160,14 +198,32 @@ def exercise(root):
     cli('migrate')
     assert git('show-ref') == refs
     assert git('show', 'main:hello.txt').strip() == b'original'
-    server = serve()
-    try:
-        assert api(f'runs/{run}/events', token=token) == history
-        assert api(f'runs/{run}', token=token)['state'] == 'Paused'
-        assert len(api('repositories', token=token)['items']) == 2
-    finally:
-        server.terminate()
-        server.wait(timeout=10)
+    receipt = 'refs/jewel/merges/' + attempt
+    git('update-ref', receipt, source, merged)
+    cli('serve', error='reconcile interrupted PR merges')
+    git('update-ref', receipt, merged, source)
+    for _ in range(2):
+        server = serve()
+        try:
+            assert api(f'runs/{run}/events', token=token) == history
+            assert api(f'runs/{run}', token=token)['state'] == 'Paused'
+            assert len(api('repositories', token=token)['items']) == 2
+            assert api(path, token=admin)['state'] == 'merged'
+            assert api(f'runs/{reviewed}', token=admin)['state'] == 'Merged'
+            with closing(sqlite3.connect(data / 'jewel.db')) as db:
+                assert db.execute('SELECT * FROM merge_intents').fetchall() == []
+                assert db.execute('SELECT * FROM merge_revisions').fetchall() == [(pr, source, target, merged)]
+                events = [json.loads(row[0]) for row in db.execute('SELECT event FROM audit_log WHERE json_valid(event)')]
+                entry, = [e for e in events if e.get('event') == 'pull_request.merged']
+                assert entry['actor'] == actor and entry['recovered'] and entry['attempt'] == attempt
+                assert entry['path_approvals'] == [dict(pattern='*', username='admin', approved=True, platform=False)]
+                assert [(e['to'], e['actor']) for e in events if e.get('run_id') == reviewed and
+                        e.get('to') in ('Approved', 'Merging', 'Merged')] == [(s, actor) for s in ('Approved', 'Merging', 'Merged')]
+            assert git('show-ref') == refs
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
+    print('Git CAS + SQLite abort, backup, mismatched receipt refusal, two restarts, original approvals and actor OK')
     print('Offline lock, WAL snapshot, checksum rejection, fresh restore, migration, Git refs and Run replay OK')
     del manifest['sha256'][snapshot]
     (backup / snapshot).unlink()

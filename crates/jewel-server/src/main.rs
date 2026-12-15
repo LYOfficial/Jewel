@@ -146,6 +146,9 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    merge_pool::reconcile(&store, true)
+        .await
+        .context("reconcile interrupted PR merges")?;
     adaptation::flag_changes(&store).await?;
     if let Some(password) = store
         .ensure_bootstrap_admin()

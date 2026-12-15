@@ -208,6 +208,10 @@ Open PR `/diff` includes `path_approvals.items` with `pattern`, `username`, `pla
 
 Automatic candidates awaiting signatures retain their tested tree and report `awaiting_signatures:true`, `position:null`. They yield to other candidates until a decision, policy update, merge into the same target or retest wakes them. A changed base requires fresh review and testing. Use `/retest` for changes made outside the platform.
 
+### Interrupted merges
+
+The final approval check reserves the PR and target before Git publication. During this interval Jewel rejects competing merges into that target, review changes on the PR, Run controls, new deployment bindings and repository policy changes. If a merge request is interrupted, read the PR and `/diff` again after [reconciliation](OPERATIONS.md#interrupted-pr-merges). A recovered `pull_request.merged` audit retains the original `actor`, `source_oid`, `target_oid`, `tree_oid`, `merge_oid`, `path_approvals` and optional required `job_id`, with `recovered:true` and a unique `attempt`. An unpublished attempt produces `pull_request.merge_aborted`.
+
 ### Automatic merge pool
 
 The default Task policy remains `human_required`. For an `auto` Task, bind distinct coder and reviewer profiles before creating the Run. A superadmin with a rotated password must POST `{"confirm":true,"command":["python3","test_health.py"],"held":true}` to the Run's `auto-merge` endpoint before dispatch. The command is a non-secret argument vector, runs on a worker and is immutable for this Run. A deployment token cannot confirm. A release binding is optional and separate.

@@ -115,7 +115,8 @@ impl Store {
     }
 
     pub async fn merge_candidates(&self) -> Result<Vec<Candidate>, StoreError> {
-        Ok(sqlx::query_as("SELECT c.*,q.position,0 awaiting_signatures FROM merge_candidates c JOIN merge_ready_queue q USING(run_id) WHERE q.position=1 ORDER BY queued_at,run_id")
+        Ok(sqlx::query_as("SELECT c.*,q.position,0 awaiting_signatures FROM merge_candidates c JOIN merge_ready_queue q USING(run_id) WHERE q.position=1
+            AND NOT EXISTS(SELECT 1 FROM merge_intents m WHERE m.repository_id=c.repository_id AND m.target_branch=c.target_branch) ORDER BY queued_at,run_id")
             .fetch_all(&self.pool).await?)
     }
 
@@ -270,7 +271,7 @@ test "$(git write-tree)" = "$3""#,
         tx: &mut Transaction<'_, Sqlite>,
         c: &Candidate,
     ) -> Result<bool, StoreError> {
-        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merge_candidates WHERE run_id=? AND pr_id=? AND review_id=? AND held=0 AND job_id IS ?)").bind(&c.run_id).bind(&c.pr_id).bind(&c.review_id).bind(&c.job_id).fetch_one(&mut **tx).await?)
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merge_candidates WHERE run_id=? AND pr_id=? AND review_id=? AND held=0 AND job_id IS ? AND pr_id NOT IN (SELECT pr_id FROM merge_intents))").bind(&c.run_id).bind(&c.pr_id).bind(&c.review_id).bind(&c.job_id).fetch_one(&mut **tx).await?)
     }
 
     pub async fn block_candidate(

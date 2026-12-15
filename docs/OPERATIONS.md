@@ -452,6 +452,30 @@ before increasing it (maximum 63,072,000 seconds). Before retiring HTTPS,
 set it to 0 and continue serving valid TLS so returning clients can clear
 their cached policy. Jewel never adds `includeSubDomains` or `preload`.
 
+## Interrupted PR merges
+
+Before publication, Jewel saves a `merge_intents` row in SQLite. Each attempt
+has a private `refs/jewel/merges/<attempt>` receipt. The publishing Git
+transaction verifies the source and advances both the target and the receipt
+from the old target to the prepared merge. Successful receipts remain in the
+bare repository. Back up the database and repositories together.
+
+`serve` reconciles pending attempts before accepting traffic or starting
+schedulers. The merge scheduler also checks attempts at least 30 seconds old.
+Recovery never repeats a branch update. It verifies the receipt, ordered
+parents, tree and reachability from the target, then commits the PR, Run
+events, audit and any bound deployment together. An unpublished attempt is
+retired with `pull_request.merge_aborted`; the PR stays open. A temporary
+error during merge can therefore precede a successful recorded merge. Check
+the PR and its reviewed revisions before retrying.
+
+If startup reports `reconcile interrupted PR merges`, keep the service stopped
+and preserve the whole data directory. Match the logged attempt ID against
+`merge_intents`, the private receipt and the target history. A conflicting
+receipt, missing target or unverifiable history needs operator review. Restore
+a consistent snapshot if necessary. Do not fabricate a receipt or delete the
+intent to force startup. This protocol applies to new PR merges only.
+
 ## Backup and restore
 
 Use a maintenance window. Stop the server and any external writers before

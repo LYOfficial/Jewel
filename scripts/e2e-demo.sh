@@ -313,7 +313,9 @@ print(checks[-1]["job_id"])' "$tree" "$base")
   test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"argv":["true"]}' "$BASE_URL/api/v1/jobs/$required/execute")" = 409
   api_curl -fsS "$pr_api/reviews" | python3 -c 'import sys,json
 approvals=[r for r in json.load(sys.stdin)["items"] if r["decision"]=="approve"]
-assert len(approvals)==int(sys.argv[1]) and all(r["reviewer"]=="jewel[reviewer]" for r in approvals) and approvals[-1]["target_oid"]==sys.argv[2],approvals' "$2" "$base"
+agents=[r for r in approvals if r["reviewer"]=="jewel[reviewer]"]
+assert len(agents)==int(sys.argv[1]) and agents[-1]["target_oid"]==sys.argv[2],approvals
+assert [(r["reviewer"],r["target_oid"]) for r in approvals if r not in agents]==[("admin",sys.argv[2])]*int(sys.argv[3]),approvals' "$2" "$base" "${3:-0}"
   echo "Automatic merge verified: $tree tested on $base"
 }
 echo "[9/16] verify automatic merge, post-merge SSH delivery and live HTTP health"
@@ -572,9 +574,22 @@ echo 'Re-review a queued PR after main advances; test and publish its exact merg
 base=$broken_revision
 source=$(printf '%s' "$docs_change" | json_field '["source_oid"]')
 pr_api="$BASE_URL/api/v1/pull-requests/$docs_pr"
+curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -X PUT \
+  -d '{"revision":0,"rules":"health.md @admin"}' "$repo_api/path-approvals" | grep -q '"revision":1'
 review comment /retest
 review comment /unhold
-wait_auto_merge "$docs_run" 2
+i=0
+until api_curl -fsS "$pr_api/merge-pool" | grep -q '"awaiting_signatures":true'; do
+  i=$((i+1))
+  [ "$i" -lt 75 ] || { api_curl -fsS "$pr_api/merge-pool" >&2; exit 1; }
+  sleep 1
+done
+test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse main)" = "$base"
+api_curl -fsS "$pr_api/diff" | python3 -c 'import sys,json
+d=json.load(sys.stdin); assert d["path_approvals"]["items"]==[dict(pattern="health.md",username="admin",platform=True,approved=False)],d'
+review approve 'approve the tested documentation change'
+wait_auto_merge "$docs_run" 2 1
+echo 'Automatic merge waited for a human path approval after the required test succeeded'
 test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)" = "$base $source"
 docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git show main:health.md | grep -q 'GET /healthz'
 echo "[14/16] inspect and restart a managed container; preview and reclaim only old images"

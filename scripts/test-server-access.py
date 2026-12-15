@@ -17,6 +17,137 @@ api = fixture['api']
 m = json.loads((ROOT / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
 
 
+def check_takeover(directory, base, admin_page, member, path, admin, user, static, audit_user, alice):
+    lease = path + '/takeover'
+    url = base + '/#/run/' + path.split('/')[1]
+    page = admin_page.context.new_page()
+    for actor in (admin, static):
+        api(lease, dict(holder='alice'), actor, 403)
+    member.goto(url)
+    with member.expect_response(lambda r: r.url == base + '/api/v1/' + lease and r.request.method == 'POST') as created:
+        member.get_by_role('button', name=m['takeOver'], exact=True).click()
+    first = created.value.json()['takeover']
+    assert created.value.status == 201 and first['holder'] == 'alice'
+    assert not api(path, token=user)['can_resume']
+    expect(member.get_by_role('button', name=m['returnWorkspace'])).to_be_visible()
+    expect(member.get_by_role('button', name=m['releaseTakeover'])).to_have_count(0)
+    old = dict(takeover_id=first['id'])
+    api(lease, {}, admin, 409)
+    api(lease + '/return', old, admin, 409)
+    api(lease + '/return', old, static, 403)
+    api(lease + '/release', dict(old, reason='member'), user, 403)
+    api(lease + '/release', dict(old, reason=' '), admin, 400)
+    page.goto(url)
+    release = page.get_by_role('button', name=m['releaseTakeover'])
+    expect(release).to_be_visible()
+    expect(page.get_by_role('button', name=m['returnWorkspace'])).to_have_count(0)
+    page.once('dialog', lambda dialog: dialog.dismiss())
+    release.click()
+    assert api(lease, token=user)['takeover']['status'] == 'active'
+    reason = '等待确认修改内容'
+    page.once('dialog', lambda dialog: dialog.accept(reason))
+    release.click()
+    expect(page.get_by_text(reason, exact=False).first).to_be_visible()
+    expect(page.get_by_text(m['stillPaused'], exact=False)).to_be_visible()
+    assert api(path, token=user)['state'] == 'Paused'
+    assert api(path, token=user)['can_resume']
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        picker.select_option(lang)
+        expect(page.get_by_text(messages['stillPaused'], exact=False)).to_be_visible()
+        expect(page.get_by_role('button', name=messages['resume'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    second = api(lease, {}, user, 201)['takeover']
+    assert second['id'] != old['takeover_id']
+    assert api(lease + '/return', old, user, 409)['error'] == 'takeover_changed'
+    api(lease + '/release', dict(old, reason='stale'), admin, 409)
+    member.reload()
+    member.once('dialog', lambda dialog: dialog.accept('checked'))
+    with member.expect_response(base + '/api/v1/' + lease + '/return') as returned:
+        member.get_by_role('button', name=m['returnWorkspace']).click()
+    result = returned.value.json()['takeover']
+    assert result['id'] == second['id'] and result['note'] == 'checked'
+    assert api(path, token=user)['state'] == 'Queued'
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        rows = db.execute('''SELECT actor,status FROM run_takeovers WHERE run_id=? ORDER BY rowid''',
+                          (first['run_id'],)).fetchall()
+        assert rows == [(alice, 'released'), (alice, 'returned')], rows
+        events = [json.loads(event) for event, in db.execute(
+            "SELECT event FROM audit_log WHERE event LIKE '%takeover.released%'")]
+        assert len(events) == 1 and events[0]['actor'] == audit_user and events[0]['takeover_id'] == first['id']
+        assert reason not in str(events)
+    page.close()
+    print('Mobile takeover, forced release reason, paused reacquisition, stale lock and return OK')
+
+
+def check_path_approvals(directory, base, page, member, admin, user):
+    route = 'repositories/alice/demo/path-approvals'
+    api(route, token=user, status=403)
+    api(route, token=fixture['STATIC'], status=403)
+    assert api(route, token=admin) == dict(revision=0, rules='')
+    page.goto(base + '/#/r/alice~demo/settings')
+    page.reload()
+    field = page.get_by_label(m['pathApprovals'], exact=True)
+    field.fill('protected/ @bob')
+    save = page.get_by_role('button', name=m['saveChanges'], exact=True)
+    save.click()
+    expect(page.get_by_text(m['errors']['invalid value: path approval rules'])).to_be_visible()
+    field.fill('protected/ @admin')
+    save.click()
+    expect(page.get_by_text(m['pathPolicySaved'])).to_be_visible()
+    assert api(route, token=admin) == dict(revision=1, rules='protected/ @admin')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    repo = directory / 'repos/alice/demo.git'
+    work = directory / 'seed'
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', work, '-c', 'user.name=Demo',
+                                        '-c', 'user.email=test@example.org', *args], text=True).strip()
+
+    (work / 'protected').mkdir()
+    (work / 'protected/data').write_bytes(b'\0\xff')
+    owners = work / '.jewel/owners'
+    owners.write_text('unrelated/ @alice\n')
+    git('add', '.')
+    git('commit', '-qm', 'owners')
+    git('push', '-q', repo, 'main')
+    before = git('rev-parse', 'HEAD')
+    owners.unlink()
+    git('mv', 'protected/data', 'moved')
+    git('commit', '-qam', 'move and remove policy')
+    git('push', '-q', repo, 'HEAD:refs/heads/proposal')
+    pr = api('pull-requests', dict(owner='alice', repository='demo', title='Move files',
+             source_branch='proposal', target_branch='main'), user, 201)['id']
+    path = 'pull-requests/' + pr
+    diff = api(path + '/diff', token=user)
+    assert [(r['username'], r['platform'], r['approved']) for r in diff['path_approvals']['items']] == [
+        ('admin', True, False), ('alice', False, False)]
+    url = base + '/#/pr/' + pr
+    member.goto(url)
+    expect(member.get_by_text(m['platformRule'], exact=True)).to_be_visible()
+    with member.expect_response(base + '/api/v1/' + path + '/reviews') as review:
+        member.get_by_role('button', name=m['terms']['approve'], exact=True).click()
+    assert review.value.status == 201
+    assert api(path + '/merge', {}, user, 409)['error'] == 'path_approval_required'
+    assert git('--git-dir=' + str(repo), 'rev-parse', 'main') == before
+    page.goto(url)
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_text(messages['awaitingSignature'], exact=True)).to_have_count(1)
+        expect(page.get_by_text(messages['platformRule'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.get_by_role('button', name=m['approveAndMerge']).click()
+    expect(page.get_by_text(m['reviewedChanges'], exact=True)).to_be_visible()
+    assert git('--git-dir=' + str(repo), 'rev-parse', 'main^1') == before
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        entry = json.loads(db.execute("SELECT event FROM audit_log WHERE event LIKE '%pull_request.merged%' ORDER BY id DESC LIMIT 1").fetchone()[0])
+        assert entry['id'] == pr and len(entry['path_approvals']) == 2
+        assert all(r['approved'] for r in entry['path_approvals'])
+    print('Mobile path approvals: binary rename, rule deletion, missing approval, two signatures and merge audit OK')
+
+
 def exercise(directory, admin, password, browser):
     base = api.__globals__['base']
     static = fixture['STATIC']
@@ -28,7 +159,7 @@ def exercise(directory, admin, password, browser):
     errors = []
 
     def login(name, secret):
-        page = browser.new_page(viewport={'width': 375, 'height': 812})
+        page = browser.new_context(viewport={'width': 375, 'height': 812}).new_page()
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.goto(base)
         page.locator('[autocomplete=username]').fill(name)
@@ -157,6 +288,36 @@ def exercise(directory, admin, password, browser):
     assert api(path, token=user)['can_control'] is True
     api(path + '/transition', dict(state='Working', message='start'), user, 403)
     api(path + '/takeover', dict(holder='bob', lease_seconds=60), user, 403)
+    audit_user = api('auth/me', token=admin)['identity']['user']['id']
+    extra = api('tasks/' + task + '/runs', {}, user, 201)['id']
+    transitions = 'runs/' + extra + '/transition'
+    api(transitions, dict(state='Queued', message='queued by automation'), static)
+    api(transitions, dict(state='Paused', message='inspect before running', actor=alice), admin)
+    api(transitions, dict(state='Paused', message='duplicate'), admin, 409)
+    api('audit', dict(event='run.transition', actor=alice, run_id=extra, sequence=3), static, 202)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        rows = db.execute('''WITH records AS (SELECT CASE WHEN json_valid(event) THEN event END AS e FROM audit_log)
+            SELECT e->>'$.actor', e->>'$.event', r.message FROM records LEFT JOIN run_events r
+            ON r.run_id=e->>'$.run_id' AND r.sequence=e->>'$.sequence'
+            WHERE e->>'$.run_id'=? AND e->>'$.event' IN ('run.created','run.transition')
+            ORDER BY r.sequence''', (extra,)).fetchall()
+        assert rows == [(alice, 'run.created', 'run created'), ('api-token', 'run.transition', 'queued by automation'),
+                        (audit_user, 'run.transition', 'inspect before running')], rows
+        submitted = json.loads(db.execute('SELECT event FROM audit_log WHERE event LIKE ? ORDER BY id DESC LIMIT 1',
+                                          ('%client.submitted%',)).fetchone()[0])
+        assert submitted['actor'] == 'api-token' and submitted['payload']['run_id'] == extra
+    print('Run audit actor, reason replay, rejected transition and external audit isolation OK')
+    check_takeover(directory, base, page, member, path, admin, user, static, audit_user, alice)
+    api(transitions, dict(state='NeedsHuman', message='inspect'), admin)
+    inspection = page.context.new_page()
+    inspection.goto(base + '/#/run/' + extra)
+    inspection.once('dialog', lambda d: d.accept())
+    with inspection.expect_response(base + '/api/v1/' + transitions) as cancelled:
+        inspection.get_by_role('button', name=m['cancel'], exact=True).click()
+    assert cancelled.value.json()['state'] == 'Cancelled'
+    expect(inspection.get_by_role('button', name=m['takeOver'], exact=True)).to_have_count(0)
+    assert not api('runs/' + extra, token=admin)['can_control']
+    inspection.close()
     page.get_by_role('button', name=m['revokeServer']).click()
     expect(page.get_by_role('button', name=m['revokeServer'])).to_have_count(0)
     for suffix in ('', '/logs', '/logs/stream', '/artifacts'):
@@ -184,6 +345,7 @@ def exercise(directory, admin, password, browser):
     api(deploy_permissions, grant(alice), admin)
     api(path + '/release', token=admin, status=404)
     print('Managed release binding and pre-merge revocation OK')
+    check_path_approvals(directory, base, page, member, admin, user)
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.

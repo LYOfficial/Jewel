@@ -83,6 +83,9 @@ pub(super) async fn scheduler(store: Store) {
         {
             continue;
         }
+        if let Err(error) = reconcile(&store, false).await {
+            tracing::warn!(%error,"pending merge reconciliation failed");
+        }
         let candidates = match store.merge_candidates().await {
             Ok(items) => items,
             Err(error) => {
@@ -185,22 +188,108 @@ async fn advance(store: &Store, c: &Candidate) -> Result<()> {
     if c.job_id.is_none() {
         store.schedule_presubmit(c, &tree).await?;
     } else if c.job_state.as_deref() == Some("succeeded") && c.tree_oid.as_ref() == Some(&tree) {
-        store
-            .merge_checked(&pr.id, &c.source_oid, &c.target_oid, Some(&tree), || {
-                jewel_git::publish_merge(
-                    &dir,
-                    &pr.source_branch,
-                    &pr.target_branch,
-                    &c.source_oid,
-                    &c.target_oid,
-                    &tree,
-                    &pr.title,
-                )
-                .map_err(|e| StoreError::InvalidTransition(e.to_string()))
-            })
-            .await?;
+        let target = c.target_oid.clone();
+        let (dir, tree, paths) = tokio::task::spawn_blocking(move || {
+            let paths = path_approvals::evidence(&dir, &target, &tree);
+            (dir, tree, paths)
+        })
+        .await?;
+        let Ok(paths) = paths else {
+            return Ok(store.block_candidate(c, None).await?);
+        };
+        let result = store
+            .prepare_checked(
+                &pr.id,
+                &c.source_oid,
+                &c.target_oid,
+                Some(&tree),
+                &paths,
+                || prepare(&dir, &pr.title, &c.source_oid, &c.target_oid, &tree),
+            )
+            .await;
+        match result {
+            Ok(attempt) => publish(store, &attempt).await?,
+            Err(StoreError::PathApprovalRequired) => (),
+            Err(StoreError::InvalidValue(_)) => store.block_candidate(c, None).await?,
+            Err(other) => return Err(other.into()),
+        }
     } else {
         store.block_candidate(c, None).await?;
+    }
+    Ok(())
+}
+
+fn git_error(error: GitError) -> StoreError {
+    StoreError::InvalidTransition(error.to_string())
+}
+
+pub(super) fn prepare(
+    dir: &FsPath,
+    title: &str,
+    source: &str,
+    target: &str,
+    tree: &str,
+) -> Result<jewel_store::PreparedMerge, StoreError> {
+    Ok(jewel_store::PreparedMerge {
+        tree_oid: tree.into(),
+        merge_oid: jewel_git::prepare_merge(dir, source, target, tree, title).map_err(git_error)?,
+    })
+}
+
+fn inspect(dir: &FsPath, m: &jewel_store::MergeIntent) -> Result<bool, StoreError> {
+    jewel_git::reconcile_merge(
+        dir,
+        &m.attempt,
+        &m.target_branch,
+        &m.merge_oid,
+        &m.tree_oid,
+        &m.source_oid,
+        &m.target_oid,
+    )
+    .map_err(git_error)
+}
+
+pub(super) async fn publish(store: &Store, attempt: &str) -> Result<(), StoreError> {
+    let published = store
+        .resolve_merge(attempt, false, |m| {
+            let dir = browse_repository_path(&m.owner, &m.repository)
+                .map_err(|_| StoreError::NotFound)?;
+            jewel_git::arm_merge(&dir, attempt, &m.target_oid).map_err(git_error)?;
+            match jewel_git::publish_merge(
+                &dir,
+                &m.source_branch,
+                &m.target_branch,
+                &m.source_oid,
+                &m.target_oid,
+                &m.merge_oid,
+                Some(attempt),
+            ) {
+                Ok(()) => Ok(true),
+                Err(_) => inspect(&dir, m),
+            }
+        })
+        .await?;
+    if !published {
+        return Err(git_error(GitError::CasRejected));
+    }
+    Ok(())
+}
+
+pub(super) async fn reconcile(store: &Store, startup: bool) -> Result<()> {
+    for attempt in store.pending_merges(startup).await? {
+        let result = store
+            .resolve_merge(&attempt, true, |m| {
+                let dir = browse_repository_path(&m.owner, &m.repository)
+                    .map_err(|_| StoreError::NotFound)?;
+                inspect(&dir, m)
+            })
+            .await
+            .with_context(|| format!("merge attempt {attempt}"));
+        if startup {
+            result?;
+        } else if let Err(error) = result {
+            tracing::warn!(%attempt, %error,"cannot reconcile merge");
+        }
     }
     Ok(())
 }

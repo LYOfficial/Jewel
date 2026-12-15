@@ -35,6 +35,7 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo build --workspace --locked
+      - run: cargo run --locked -p jewel-core --example run-state-machine -- --check
       - run: python scripts/test-agent-gateway.py
       - run: python scripts/test-oauth.py
       - name: Test UI language changes in Chrome

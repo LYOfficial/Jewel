@@ -30,8 +30,12 @@ pub use agents::AgentClaim;
 pub use git_access::GitKey;
 mod merge_pool;
 pub use merge_pool::Candidate;
+mod merge_journal;
+pub use merge_journal::{MergeIntent, PreparedMerge};
 mod models;
 mod oauth;
+mod path_approvals;
+pub use path_approvals::{MergePaths, PathApproval, PathPolicy};
 mod probes;
 pub use oauth::{OAuthClient, ProviderProfile};
 pub use probes::{ProbeFailure, ProbeSample};
@@ -69,6 +73,8 @@ pub enum StoreError {
     InvalidTransition(String),
     #[error("merge conflicts in {0:?}")]
     MergeConflict(Vec<String>),
+    #[error("path_approval_required")]
+    PathApprovalRequired,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -562,6 +568,24 @@ pub struct Store {
     pool: SqlitePool,
     password_workers: std::sync::Arc<tokio::sync::Semaphore>,
 }
+
+// Scope attribution to the authenticated request future. The connection pool
+// is shared, and schedulers run in separate tasks without a request identity.
+tokio::task_local! { static REQUEST_ACTOR: String; }
+
+pub async fn with_request_actor<T>(
+    actor: String,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    REQUEST_ACTOR.scope(actor, request).await
+}
+
+fn audit_actor() -> String {
+    REQUEST_ACTOR
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| "system".into())
+}
+
 impl Store {
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::new()
@@ -595,6 +619,16 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS run_events (run_id TEXT NOT NULL REFERENCES runs(id), sequence INTEGER NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(run_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_takeovers (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), holder TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', expires_at TEXT NOT NULL, acquired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, returned_at TEXT, note TEXT, commit_id TEXT, diff_summary TEXT)").execute(&pool).await?;
         sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_run_takeovers_active ON run_takeovers(run_id) WHERE status = 'active'").execute(&pool).await?;
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_takeovers') WHERE name='actor')",
+        )
+        .fetch_one(&pool)
+        .await?
+        {
+            sqlx::query("ALTER TABLE run_takeovers ADD COLUMN actor TEXT")
+                .execute(&pool)
+                .await?;
+        }
         sqlx::query("CREATE TABLE IF NOT EXISTS pull_requests (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), reviewer TEXT NOT NULL, decision TEXT NOT NULL, body TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS review_revisions (review_id TEXT PRIMARY KEY REFERENCES reviews(id), reviewer_id TEXT NOT NULL REFERENCES users(id), source_oid TEXT NOT NULL, target_oid TEXT NOT NULL)").execute(&pool).await?;
@@ -726,6 +760,8 @@ impl Store {
         adaptation::migrate(&pool).await?;
         reviewer::migrate(&pool).await?;
         merge_pool::migrate(&pool).await?;
+        merge_journal::migrate(&pool).await?;
+        path_approvals::migrate(&pool).await?;
         proxy::migrate(&pool).await?;
         oauth::migrate(&pool).await?;
         imports::migrate(&pool).await?;
@@ -1698,7 +1734,7 @@ impl Store {
             ));
         }
         let mut transaction = self.pool.begin().await?;
-        let result = sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) SELECT ?, id, ?, ?, ? FROM pull_requests WHERE id = ? AND state = 'open' AND id NOT IN (SELECT local_id FROM import_origins)")
+        let result = sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) SELECT ?, id, ?, ?, ? FROM pull_requests WHERE id = ? AND state = 'open' AND id NOT IN (SELECT local_id FROM import_origins) AND id NOT IN (SELECT pr_id FROM merge_intents)")
             .bind(id)
             .bind(&user.username)
             .bind(input.decision)
@@ -1712,6 +1748,15 @@ impl Store {
         sqlx::query("INSERT INTO review_revisions (review_id, reviewer_id, source_oid, target_oid) VALUES (?, ?, ?, ?)")
             .bind(id).bind(&user.id).bind(input.source_oid).bind(input.target_oid)
             .execute(&mut *transaction).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(
+                serde_json::json!({"event":"pull_request.reviewed", "actor":user.id,
+                "review_id":id, "pull_request_id":input.pull_request_id, "decision":input.decision,
+                "source_oid":input.source_oid, "target_oid":input.target_oid})
+                .to_string(),
+            )
+            .execute(&mut *transaction)
+            .await?;
         if input.decision == "request_changes" {
             if let Some(run) = Self::pr_run(&mut transaction, input.pull_request_id).await? {
                 if run.state == "Reviewing" {
@@ -1786,33 +1831,59 @@ impl Store {
         .await?)
     }
 
-    pub async fn merge_pull_request(
+    #[cfg(test)]
+    async fn merge_pull_request(
         &self,
         id: &str,
         source_oid: &str,
         target_oid: &str,
         publish: impl FnOnce() -> Result<String, StoreError>,
     ) -> Result<PullRequestRecord, StoreError> {
-        self.merge_checked(id, source_oid, target_oid, None, publish)
+        self.merge_checked(id, source_oid, target_oid, None, &empty_paths(), publish)
             .await
     }
 
-    pub async fn merge_checked(
+    #[cfg(test)]
+    async fn merge_checked(
         &self,
         id: &str,
         source_oid: &str,
         target_oid: &str,
         tree: Option<&str>,
+        evidence: &MergePaths,
         publish: impl FnOnce() -> Result<String, StoreError>,
     ) -> Result<PullRequestRecord, StoreError> {
-        // Serialize review changes with the final Git CAS, including across server instances.
+        let attempt = self
+            .prepare_checked(id, source_oid, target_oid, tree, evidence, || {
+                Ok(PreparedMerge {
+                    tree_oid: tree.unwrap_or("manual").into(),
+                    merge_oid: publish()?,
+                })
+            })
+            .await?;
+        assert!(self.resolve_merge(&attempt, false, |_| Ok(true)).await?);
+        self.pull_request(id).await
+    }
+
+    /// Reserve the reviewed pair before touching Git refs. The reservation
+    /// freezes the decision until publication or an evidenced abort.
+    pub async fn prepare_checked(
+        &self,
+        id: &str,
+        source_oid: &str,
+        target_oid: &str,
+        tree: Option<&str>,
+        evidence: &MergePaths,
+        prepare: impl FnOnce() -> Result<PreparedMerge, StoreError>,
+    ) -> Result<String, StoreError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let state: String = sqlx::query_scalar("SELECT state FROM pull_requests WHERE id = ? AND id NOT IN (SELECT local_id FROM import_origins)")
             .bind(id)
             .fetch_optional(&mut *transaction)
             .await?
             .ok_or(StoreError::NotFound)?;
-        if state != "open" {
+        if state != "open" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM merge_intents m JOIN pull_requests p ON p.repository_id=m.repository_id AND p.target_branch=m.target_branch WHERE p.id=?)")
+            .bind(id).fetch_one(&mut *transaction).await? {
             return Err(StoreError::Conflict);
         }
         let (approved, blocked): (i64, i64) = sqlx::query_as(
@@ -1834,39 +1905,39 @@ impl Store {
                 "current revisions require human approval and no outstanding changes".into(),
             ));
         }
+        let approvals =
+            Self::path_approvals_in(&mut transaction, id, source_oid, target_oid, evidence).await?;
+        if approvals.iter().any(|r| !r.approved) {
+            if auto {
+                sqlx::query("INSERT OR REPLACE INTO merge_signature_wait(pr_id,job_id) SELECT pr_id,job_id FROM merge_candidates WHERE pr_id=?")
+                    .bind(id).execute(&mut *transaction).await?;
+                transaction.commit().await?;
+            }
+            return Err(StoreError::PathApprovalRequired);
+        }
         use jewel_core::RunState;
         let run = Self::pr_run(&mut transaction, id).await?;
         if auto && run.is_none() {
             return Err(StoreError::Conflict);
         }
         if let Some(run) = &run {
+            if run.state != "Reviewing" || Self::merge_pending(&mut transaction, &run.id).await? {
+                return Err(StoreError::Conflict);
+            }
             if !Self::review_ready(&mut transaction, run, id, source_oid, target_oid).await? {
                 transaction.commit().await?;
                 return Err(StoreError::InvalidTransition(
                     "current revisions require Agent review".into(),
                 ));
             }
-            Self::transition_in(
-                &mut transaction,
-                &run.id,
-                RunState::Approved,
-                "PR approved for current source and target",
-            )
-            .await?;
-            Self::transition_in(
-                &mut transaction,
-                &run.id,
-                RunState::Merging,
-                "publishing reviewed PR",
-            )
-            .await?;
         }
-        let merge_oid = match publish() {
+        let prepared = match prepare() {
             Err(StoreError::MergeConflict(paths)) => {
                 let reason = serde_json::json!({"kind":"merge_conflict", "pull_request_id":id,
                     "source_oid":source_oid, "target_oid":target_oid, "paths":paths})
                 .to_string();
                 if let Some(run) = &run {
+                    Self::begin_merge(&mut transaction, &run.id).await?;
                     Self::transition_in(
                         &mut transaction,
                         &run.id,
@@ -1903,27 +1974,18 @@ impl Store {
             }
             result => result?,
         };
-        sqlx::query("UPDATE pull_requests SET state = 'merged', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-            .bind(id)
-            .execute(&mut *transaction)
-            .await?;
-        if let Some(run) = run {
-            Self::record_merge(&mut transaction, &run.id, &merge_oid).await?;
+        if tree.is_some_and(|tested| tested != prepared.tree_oid) {
+            return Err(StoreError::Conflict);
         }
-        sqlx::query(
-            "INSERT INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid) VALUES(?,?,?,?)",
-        )
-        .bind(id)
-        .bind(source_oid)
-        .bind(target_oid)
-        .bind(&merge_oid)
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
-            .bind(serde_json::json!({"event":"pull_request.merged", "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid}).to_string())
-            .execute(&mut *transaction).await?;
+        let attempt = uuid::Uuid::now_v7().to_string();
+        sqlx::query("INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,run_id,actor,source_oid,target_oid,tree_oid,merge_oid,approvals,job_id)
+            SELECT ?,p.id,p.repository_id,p.target_branch,?,?,?,?,?,?,?,(SELECT job_id FROM merge_candidates WHERE pr_id=p.id)
+            FROM pull_requests p WHERE p.id=?")
+            .bind(&attempt).bind(run.as_ref().map(|r| &r.id)).bind(audit_actor())
+            .bind(source_oid).bind(target_oid).bind(prepared.tree_oid).bind(prepared.merge_oid)
+            .bind(serde_json::json!(approvals).to_string()).bind(id).execute(&mut *transaction).await?;
         transaction.commit().await?;
-        self.pull_request(id).await
+        Ok(attempt)
     }
 
     pub async fn create_run(&self, id: &str, task_id: &str) -> Result<RunRecord, StoreError> {
@@ -1945,6 +2007,14 @@ impl Store {
             .await?;
         sqlx::query("INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, 0, 'Created', 'run created')")
             .bind(id).execute(&mut *transaction).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(
+                serde_json::json!({"event":"run.created", "actor":audit_actor(), "run_id":id,
+                "task_id":task_id,"sequence":0})
+                .to_string(),
+            )
+            .execute(&mut *transaction)
+            .await?;
         models::snapshot(
             &mut transaction,
             id,
@@ -3096,21 +3166,101 @@ impl Store {
             .bind(id).bind(after).bind(limit).fetch_all(&self.pool).await?)
     }
 
+    pub async fn run_allows_control(&self, run: &RunRecord) -> Result<bool, StoreError> {
+        if jewel_core::transition(
+            parse_run_state(&run.state)?,
+            jewel_core::RunState::Cancelled,
+        )
+        .is_err()
+        {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases WHERE run_id=?1 AND deployment_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=?1)")
+            .bind(&run.id).fetch_one(&self.pool).await?)
+    }
+
     pub async fn run_takeover(
         &self,
         run_id: &str,
     ) -> Result<Option<RunTakeoverRecord>, StoreError> {
         self.run(run_id).await?;
-        sqlx::query("UPDATE run_takeovers SET status = 'expired' WHERE run_id = ? AND status = 'active' AND expires_at <= CURRENT_TIMESTAMP")
-            .bind(run_id)
-            .execute(&self.pool)
-            .await?;
         Ok(sqlx::query_as(
-            "SELECT id, run_id, holder, status, expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? ORDER BY acquired_at DESC, rowid DESC LIMIT 1",
+            "SELECT id, run_id, holder, CASE WHEN status='active' AND expires_at<=CURRENT_TIMESTAMP THEN 'expired' ELSE status END status,
+             expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? ORDER BY rowid DESC LIMIT 1",
         )
         .bind(run_id)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    // Lease changes on an already paused Run are events, not Paused → Paused
+    // transitions. Keep the attempt, pending review and rework counter intact.
+    async fn lease_event(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run: &str,
+        message: &serde_json::Value,
+        actor: &str,
+    ) -> Result<(), StoreError> {
+        let sequence: i64 = sqlx::query_scalar("INSERT INTO run_events(run_id,sequence,state,message)
+            SELECT id,(SELECT coalesce(max(sequence),-1)+1 FROM run_events WHERE run_id=r.id),state,?
+            FROM runs r WHERE id=? RETURNING sequence")
+            .bind(message.to_string()).bind(run).fetch_one(&mut **tx).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(
+                serde_json::json!({"event":message["kind"],"actor":actor,"run_id":run,
+                "takeover_id":message["takeover_id"],"sequence":sequence})
+                .to_string(),
+            )
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn expire_takeover(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run: &str,
+    ) -> Result<(), StoreError> {
+        let expired: Option<(String,String)> = sqlx::query_as("UPDATE run_takeovers SET status='expired'
+            WHERE run_id=? AND status='active' AND expires_at<=CURRENT_TIMESTAMP RETURNING id,holder")
+            .bind(run).fetch_optional(&mut **tx).await?;
+        if let Some((id, holder)) = expired {
+            let message =
+                serde_json::json!({"kind":"takeover.expired","takeover_id":id,"holder":holder});
+            Self::lease_event(tx, run, &message, "system").await?;
+        }
+        Ok(())
+    }
+
+    pub async fn force_release_takeover(
+        &self,
+        run: &str,
+        id: &str,
+        reason: &str,
+        user: &AuthUserRecord,
+    ) -> Result<RunTakeoverRecord, StoreError> {
+        if !user.is_superadmin || user.must_change_password {
+            return Err(StoreError::Forbidden);
+        }
+        let reason = reason.trim();
+        if reason.is_empty() || reason.len() > 2000 {
+            return Err(StoreError::InvalidValue("takeover reason".into()));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let lease: RunTakeoverRecord = sqlx::query_as(
+            "UPDATE run_takeovers SET status='released',returned_at=CURRENT_TIMESTAMP
+            WHERE run_id=? AND id=? AND status='active' AND expires_at>CURRENT_TIMESTAMP
+            AND EXISTS(SELECT 1 FROM runs WHERE id=run_id AND state='Paused') RETURNING *",
+        )
+        .bind(run)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::Conflict)?;
+        let message = serde_json::json!({"kind":"takeover.released","takeover_id":id,"holder":lease.holder,
+            "reason":reason,"by":user.user.username});
+        Self::lease_event(&mut tx, run, &message, &user.user.id).await?;
+        tx.commit().await?;
+        Ok(lease)
     }
 
     pub async fn acquire_run_takeover(
@@ -3128,10 +3278,7 @@ impl Store {
             return Err(StoreError::InvalidValue("takeover lease or holder".into()));
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("UPDATE run_takeovers SET status = 'expired' WHERE run_id = ? AND status = 'active' AND expires_at <= CURRENT_TIMESTAMP")
-            .bind(run_id)
-            .execute(&mut *transaction)
-            .await?;
+        Self::expire_takeover(&mut transaction, run_id).await?;
         let current: RunRecord = sqlx::query_as(
             "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
         )
@@ -3139,10 +3286,7 @@ impl Store {
         .fetch_optional(&mut *transaction)
         .await?
         .ok_or(StoreError::NotFound)?;
-        if matches!(
-            current.state.as_str(),
-            "Succeeded" | "RolledBack" | "Cancelled"
-        ) {
+        if parse_run_state(&current.state)?.is_terminal() {
             return Err(StoreError::InvalidTransition(
                 "terminal run cannot be taken over".into(),
             ));
@@ -3157,14 +3301,25 @@ impl Store {
             .bind(run_id).fetch_one(&mut *transaction).await? {
             return Err(StoreError::Conflict);
         }
-        Self::transition_in(&mut transaction,run_id,jewel_core::RunState::Paused,
-            &serde_json::json!({"kind":"takeover.acquired","holder":holder,"takeover_id":takeover_id}).to_string()).await?;
-        sqlx::query("INSERT INTO run_takeovers (id, run_id, holder, expires_at) VALUES (?, ?, ?, datetime('now', '+' || ? || ' seconds'))")
+        let message = serde_json::json!({"kind":"takeover.acquired","holder":holder,"takeover_id":takeover_id});
+        if current.state == "Paused" {
+            Self::lease_event(&mut transaction, run_id, &message, &audit_actor()).await?;
+        } else {
+            Self::transition_in(
+                &mut transaction,
+                run_id,
+                jewel_core::RunState::Paused,
+                &message.to_string(),
+            )
+            .await?;
+        }
+        let lease = sqlx::query_as("INSERT INTO run_takeovers (id, run_id, holder, actor, expires_at) VALUES (?, ?, ?, ?, datetime('now', '+' || ? || ' seconds')) RETURNING *")
             .bind(takeover_id)
             .bind(run_id)
             .bind(holder)
+            .bind(audit_actor())
             .bind(i64::try_from(lease_seconds).map_err(|_| StoreError::InvalidValue("takeover lease".into()))?)
-            .execute(&mut *transaction)
+            .fetch_one(&mut *transaction)
             .await
             .map_err(|error| match error {
                 sqlx::Error::Database(database)
@@ -3172,12 +3327,13 @@ impl Store {
                 other => StoreError::Database(other),
             })?;
         transaction.commit().await?;
-        self.run_takeover(run_id).await?.ok_or(StoreError::NotFound)
+        Ok(lease)
     }
 
     pub async fn return_run_takeover(
         &self,
         run_id: &str,
+        takeover_id: &str,
         holder: &str,
         note: &str,
         commit_id: Option<&str>,
@@ -3187,34 +3343,16 @@ impl Store {
             return Err(StoreError::InvalidValue("takeover return fields".into()));
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let takeover: RunTakeoverRecord = sqlx::query_as(
-            "SELECT id, run_id, holder, status, expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? AND status = 'active' AND expires_at > CURRENT_TIMESTAMP LIMIT 1",
-        )
-        .bind(run_id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        if takeover.holder != holder {
-            return Err(StoreError::Conflict);
-        }
-        let current: RunRecord = sqlx::query_as(
-            "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
-        )
-        .bind(run_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if current.state != "Paused" {
-            return Err(StoreError::Conflict);
-        }
-        sqlx::query("UPDATE run_takeovers SET status = 'returned', returned_at = CURRENT_TIMESTAMP, note = ?, commit_id = ?, diff_summary = ? WHERE id = ? AND status = 'active'")
+        let takeover: RunTakeoverRecord = sqlx::query_as("UPDATE run_takeovers SET status = 'returned', returned_at = CURRENT_TIMESTAMP, note = ?, commit_id = ?, diff_summary = ?
+            WHERE id=? AND run_id=? AND holder=? AND actor=? AND status='active' AND expires_at>CURRENT_TIMESTAMP
+            AND EXISTS(SELECT 1 FROM runs WHERE id=run_id AND state='Paused') RETURNING *")
             .bind(note)
             .bind(commit_id)
             .bind(diff_summary)
-            .bind(&takeover.id)
-            .execute(&mut *transaction)
-            .await?;
+            .bind(takeover_id).bind(run_id).bind(holder).bind(audit_actor())
+            .fetch_optional(&mut *transaction).await?.ok_or(StoreError::Conflict)?;
         let message=serde_json::json!({"kind":"takeover.returned","holder":holder,"takeover_id":takeover.id}).to_string();
-        if !Self::resume_agent(&mut transaction, run_id, &message).await? {
+        if !Self::resume_agent(&mut transaction, run_id, &message, true).await? {
             Self::transition_in(
                 &mut transaction,
                 run_id,
@@ -3224,7 +3362,7 @@ impl Store {
             .await?;
         }
         transaction.commit().await?;
-        self.run_takeover(run_id).await?.ok_or(StoreError::NotFound)
+        Ok(takeover)
     }
 
     pub async fn transition_run(
@@ -3235,7 +3373,7 @@ impl Store {
     ) -> Result<RunRecord, StoreError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if next == jewel_core::RunState::Queued
-            && Self::resume_agent(&mut transaction, id, message).await?
+            && Self::resume_agent(&mut transaction, id, message, false).await?
         {
             transaction.commit().await?;
             return self.run(id).await;
@@ -3270,6 +3408,10 @@ impl Store {
         next: jewel_core::RunState,
         message: &str,
     ) -> Result<(), StoreError> {
+        if Self::merge_pending(tx, id).await? {
+            return Err(StoreError::Conflict);
+        }
+        Self::expire_takeover(tx, id).await?;
         let transaction = &mut **tx;
         let current: RunRecord = sqlx::query_as(
             "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
@@ -3304,6 +3446,8 @@ impl Store {
         };
         let message = if exhausted {
             serde_json::json!({"kind":"rework_limit_exceeded", "reason":message}).to_string()
+        } else if message.trim().is_empty() {
+            serde_json::json!({"kind":"ui.transition", "state":next}).to_string()
         } else {
             message.to_owned()
         };
@@ -3323,6 +3467,20 @@ impl Store {
             .bind(id)
             .execute(&mut *transaction)
             .await?;
+        // A paused review has released its attempt but still owns the pending slot.
+        if current_state == jewel_core::RunState::Paused
+            && matches!(
+                next,
+                jewel_core::RunState::Cancelled | jewel_core::RunState::NeedsHuman
+            )
+        {
+            sqlx::query(
+                "UPDATE agent_reviews SET phase='obsolete' WHERE run_id=? AND phase='pending'",
+            )
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        }
         sqlx::query(
             "INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, ?, ?, ?)",
         )
@@ -3332,8 +3490,9 @@ impl Store {
         .bind(message)
         .execute(&mut *transaction)
         .await?;
+        // Keep the reason once, in the event identified by (run_id, sequence).
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
-            .bind(serde_json::json!({"event":"run.transition", "run_id":id, "sequence":sequence, "from":current.state, "to":state}).to_string())
+            .bind(serde_json::json!({"event":"run.transition", "actor":audit_actor(), "run_id":id, "sequence":sequence, "from":current.state, "to":state}).to_string())
             .execute(&mut *transaction).await?;
         if matches!(
             state.as_str(),
@@ -3357,6 +3516,15 @@ impl Store {
 fn parse_run_state(value: &str) -> Result<jewel_core::RunState, StoreError> {
     serde_json::from_str(&format!("\"{value}\""))
         .map_err(|error| StoreError::InvalidValue(error.to_string()))
+}
+
+#[cfg(test)]
+fn empty_paths() -> MergePaths {
+    MergePaths {
+        paths: vec![],
+        target_rules: String::new(),
+        merged_rules: String::new(),
+    }
 }
 
 fn validate_name(value: &str, field: &str) -> Result<(), StoreError> {
@@ -3586,7 +3754,19 @@ mod tests {
         .fetch_one(store.pool())
         .await
         .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
+        store
+            .transition_run("run-1", jewel_core::RunState::Cancelled, "stop")
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .transition_run("run-1", jewel_core::RunState::NeedsHuman, "late failure")
+                .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert_eq!(store.run("run-1").await.unwrap().state, "Cancelled");
+        assert_eq!(store.run_events("run-1").await.unwrap().len(), 36);
         drop(store);
         let _ = std::fs::remove_file(path);
     }
@@ -3630,6 +3810,7 @@ mod tests {
         let returned = store
             .return_run_takeover(
                 &run.id,
+                "takeover-1",
                 "alice",
                 "reviewed",
                 Some("abc123"),
@@ -3645,6 +3826,91 @@ mod tests {
         assert_eq!(events.last().unwrap().state, "Working");
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn request_audits_are_isolated_from_each_other_and_spawned_tasks(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let background = store.clone();
+        let (first, second) = tokio::join!(
+            with_request_actor("alice".into(), async {
+                let scheduler =
+                    tokio::spawn(async move { background.create_run("job", "task").await });
+                store.create_run("first", "task").await?;
+                scheduler.await.unwrap()
+            }),
+            with_request_actor("bob".into(), store.create_run("second", "task"))
+        );
+        first?;
+        second?;
+        let actors:Vec<String> = sqlx::query_scalar("SELECT event->>'$.actor' FROM audit_log WHERE event->>'$.event'='run.created' ORDER BY event->>'$.run_id'")
+            .fetch_all(store.pool()).await?;
+        assert_eq!(actors, ["alice", "system", "bob"]);
+        with_request_actor(
+            "alice".into(),
+            store.acquire_run_takeover("lease", "first", "same-name", 60),
+        )
+        .await?;
+        assert!(matches!(
+            with_request_actor(
+                "bob".into(),
+                store.return_run_takeover("first", "lease", "same-name", "", None, "")
+            )
+            .await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.run("first").await?.state, "Paused");
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_takeovers_are_retired_once_and_cannot_release_a_new_lease(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        store
+            .acquire_run_takeover("first", "run", "alice", 60)
+            .await?;
+        sqlx::query("UPDATE run_takeovers SET expires_at=CURRENT_TIMESTAMP WHERE id='first'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(store.run_takeover("run").await?.unwrap().status, "expired");
+        let (a, b) = tokio::join!(
+            store.recover_agents(),
+            store.acquire_run_takeover("second", "run", "alice", 60)
+        );
+        a?;
+        assert_eq!(b?.id, "second");
+        store.recover_agents().await?;
+        assert!(matches!(
+            store
+                .return_run_takeover("run", "first", "alice", "late", None, "")
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.run_takeover("run").await?.unwrap().status, "active");
+        assert_eq!(store.run("run").await?.state, "Paused");
+        let events = store.run_events("run").await?;
+        let kinds: Vec<_> = events
+            .iter()
+            .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.message).ok())
+            .filter_map(|e| {
+                e["kind"]
+                    .as_str()
+                    .filter(|s| s.starts_with("takeover."))
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["takeover.acquired", "takeover.expired", "takeover.acquired"]
+        );
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]
@@ -4462,9 +4728,14 @@ mod tests {
                 )
                 .await?;
             assert!(store
-                .merge_checked(&prs[0], "one", "base", Some("tree1"), || panic!(
-                    "held or obsolete job"
-                ))
+                .merge_checked(
+                    &prs[0],
+                    "one",
+                    "base",
+                    Some("tree1"),
+                    &empty_paths(),
+                    || panic!("held or obsolete job")
+                )
                 .await
                 .is_err());
             if command == "/hold" {
@@ -4477,16 +4748,59 @@ mod tests {
         store.claim_job(&retry).await?;
         store.finish_job_attempt(&retry, 1, true, None).await?;
         assert!(store
-            .merge_checked(&prs[0], "one", "base", Some("wrong"), || panic!(
-                "wrong tree"
-            ))
+            .merge_checked(
+                &prs[0],
+                "one",
+                "base",
+                Some("wrong"),
+                &empty_paths(),
+                || panic!("wrong tree")
+            )
             .await
             .is_err());
+        let evidence = MergePaths {
+            paths: vec!["src/a.py".into()],
+            target_rules: "src/ @admin".into(),
+            ..empty_paths()
+        };
+        assert!(matches!(
+            store
+                .merge_checked(&prs[0], "one", "base", Some("tree1"), &evidence, || panic!(
+                    "agent approval is insufficient"
+                ))
+                .await,
+            Err(StoreError::PathApprovalRequired)
+        ));
+        assert!(store.merge_candidate(&prs[0]).await?.awaiting_signatures);
+        assert_eq!(store.merge_candidates().await?[0].run_id, "two");
         store
-            .merge_checked(&prs[0], "one", "base", Some("tree1"), || {
+            .create_review(
+                "signature",
+                &CreateReviewInput {
+                    pull_request_id: &prs[0],
+                    reviewer_id: &admin,
+                    source_oid: "one",
+                    target_oid: "base",
+                    decision: "approve",
+                    body: "",
+                },
+            )
+            .await?;
+        assert_eq!(store.merge_candidates().await?[0].run_id, "one");
+        store
+            .merge_checked(&prs[0], "one", "base", Some("tree1"), &evidence, || {
                 Ok("newbase".into())
             })
             .await?;
+        assert!(store
+            .transition_run("one", jewel_core::RunState::Cancelled, "too late")
+            .await
+            .is_err());
+        assert!(store
+            .acquire_run_takeover("merged-lock", "one", "admin", 60)
+            .await
+            .is_err());
+        assert_eq!(store.run("one").await?.state, "Merged");
         let next = store.merge_candidates().await?.pop().unwrap();
         assert_eq!(next.run_id, "two");
         store.refresh_candidate(&next, "newbase").await?;
@@ -4500,6 +4814,39 @@ mod tests {
         assert!(current.job_id.is_none());
         assert!(store.schedule_presubmit(&next, "tree2").await.is_err());
         store.schedule_presubmit(&current, "tree3").await?;
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_paused_review_frees_the_review_slot() -> Result<(), StoreError> {
+        use jewel_core::RunState;
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store
+            .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+            .await?;
+        store.create_run("paused", "task").await?;
+        store.enqueue_agent("paused", "admin").await?;
+        let agent = store.claim_agent().await?.unwrap();
+        store
+            .publish_agent(&agent, || Ok(("one".into(), "snap".into(), 0)))
+            .await?;
+        let review = store.claim_review().await?.unwrap();
+        store
+            .transition_run("paused", RunState::Paused, "inspect")
+            .await?;
+        store
+            .transition_run("paused", RunState::Cancelled, "close")
+            .await?;
+        store.fail_review(&review).await?;
+        assert_eq!(store.run("paused").await?.state, "Cancelled");
+        let phase: String = sqlx::query_scalar("SELECT phase FROM agent_reviews WHERE id=?")
+            .bind(review.id)
+            .fetch_one(store.pool())
+            .await?;
+        assert_eq!(phase, "obsolete");
         store.pool().close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
@@ -4561,6 +4908,35 @@ mod tests {
             .await?;
         let run = store.run("run").await?;
         assert_eq!((run.state.as_str(), run.rework_count), ("NeedsHuman", 1));
+        store
+            .acquire_run_takeover("handoff", "run", "maintainer", 60)
+            .await?;
+        store
+            .return_run_takeover("run", "handoff", "maintainer", "inspected", None, "")
+            .await?;
+        assert_eq!(store.run("run").await?.state, "NeedsHuman");
+        store
+            .transition_run("run", RunState::Paused, "inspect")
+            .await?;
+        assert!(!store.can_resume_run("run").await?);
+        assert!(matches!(
+            store
+                .transition_run("run", RunState::Queued, "resume")
+                .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert_eq!(store.run("run").await?.state, "Paused");
+        store
+            .transition_run("run", RunState::NeedsHuman, "inspected")
+            .await?;
+        assert!(store
+            .transition_run("run", RunState::Queued, "retry")
+            .await
+            .is_err());
+        store
+            .transition_run("run", RunState::Cancelled, "close")
+            .await?;
+        assert_eq!(store.run("run").await?.state, "Cancelled");
         assert!(store.claim_agent().await?.is_none());
         assert!(store.claim_review().await?.is_none());
         assert_eq!(store.reviews(&first.pr_id).await?.len(), 2);
@@ -4785,7 +5161,7 @@ mod tests {
             1
         );
         store
-            .return_run_takeover("first", "maintainer", "resume", None, "edited")
+            .return_run_takeover("first", "lock", "maintainer", "resume", None, "edited")
             .await?;
         let resumed = store.claim_agent().await?.unwrap();
         assert_ne!(resumed.attempt, first.attempt);
@@ -4805,7 +5181,7 @@ mod tests {
             .acquire_run_takeover("review-lock", "first", "maintainer", 60)
             .await?;
         store
-            .return_run_takeover("first", "maintainer", "resume", None, "")
+            .return_run_takeover("first", "review-lock", "maintainer", "resume", None, "")
             .await?;
         assert_eq!(store.run("first").await?.state, "Reviewing");
         assert!(store.claim_agent().await?.is_none());

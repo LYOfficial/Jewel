@@ -610,37 +610,30 @@ pub fn merge_bare_ref(
         expected_source,
         expected_target,
     )?;
+    let commit = prepare_merge(repo, expected_source, expected_target, &tree, message)?;
     publish_merge(
         repo,
         source_branch,
         target_branch,
         expected_source,
         expected_target,
-        &tree,
-        message,
-    )
+        &commit,
+        None,
+    )?;
+    Ok(commit)
 }
 
-/// Only publish the exact prospective tree verified by the platform's presubmit.
-pub fn publish_merge(
+/// Materialize the exact tested tree without moving either branch.
+pub fn prepare_merge(
     repo: &Path,
-    source_branch: &str,
-    target_branch: &str,
     source: &str,
     target: &str,
     tree: &str,
     message: &str,
 ) -> Result<String, GitError> {
-    validate_branch(source_branch)?;
-    validate_branch(target_branch)?;
-    if [source, target, tree]
-        .iter()
-        .any(|oid| !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err(GitError::InvalidRef);
+    for oid in [source, target, tree] {
+        check_oid(oid)?;
     }
-    let source_ref = format!("refs/heads/{source_branch}");
-    let target_ref = format!("refs/heads/{target_branch}");
     let commit = Command::new("git")
         .args([
             "commit-tree",
@@ -665,22 +658,202 @@ pub fn publish_merge(
         ));
     }
     let new_oid = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
-    // Verify the reviewed source and advance the target in one Git transaction.
-    let commands =
+    check_oid(&new_oid)?;
+    Ok(new_oid)
+}
+
+fn receipt_ref(attempt: &str) -> Result<String, GitError> {
+    validate_checkpoint_run_id(attempt)?;
+    Ok(format!("refs/jewel/merges/{attempt}"))
+}
+
+/// A pending receipt points at the old base. Recovery can fence a surviving
+/// update-ref process by deleting exactly this value, never a completed merge.
+pub fn arm_merge(repo: &Path, attempt: &str, target: &str) -> Result<(), GitError> {
+    check_oid(target)?;
+    let name = receipt_ref(attempt)?;
+    run_git(repo, &["update-ref", &name, target, ""], None)?;
+    Ok(())
+}
+
+fn disarm_merge(repo: &Path, attempt: &str, target: &str) -> Result<(), GitError> {
+    check_oid(target)?;
+    let name = receipt_ref(attempt)?;
+    run_git(repo, &["update-ref", "-d", &name, target], None)?;
+    Ok(())
+}
+
+fn merge_receipt(repo: &Path, attempt: &str) -> Result<Option<String>, GitError> {
+    let name = receipt_ref(attempt)?;
+    let out = git_output(repo, "show-ref", &["--verify", "--hash", "--quiet", &name])?;
+    match out.status.code() {
+        Some(1) => Ok(None),
+        Some(0) => rev_parse(repo, &name).map(Some),
+        _ => Err(GitError::InvalidRef),
+    }
+}
+
+/// Resolve only an exact publication. A partial ref transaction or a rewritten
+/// target requires operator inspection, never a new merge or deployment.
+pub fn reconcile_merge(
+    repo: &Path,
+    attempt: &str,
+    branch: &str,
+    commit: &str,
+    tree: &str,
+    source: &str,
+    target: &str,
+) -> Result<bool, GitError> {
+    for oid in [commit, tree, source, target] {
+        check_oid(oid)?;
+    }
+    let published = match merge_receipt(repo, attempt)?.as_deref() {
+        Some(oid) if oid == commit => true,
+        Some(oid) if oid == target => {
+            disarm_merge(repo, attempt, target)?;
+            false
+        }
+        None => false,
+        _ => return Err(GitError::CasRejected),
+    };
+    let head = branch_head(repo, branch)?;
+    if !published && head == target {
+        return Ok(false);
+    }
+    let actual = run_git(
+        repo,
+        &[
+            "--no-replace-objects",
+            "show",
+            "-s",
+            "--format=%T %P",
+            commit,
+            "--",
+        ],
+        None,
+    )?;
+    if actual.trim() != format!("{tree} {target} {source}") {
+        return Err(GitError::CasRejected);
+    }
+    let contains = git_output(
+        repo,
+        "--no-replace-objects",
+        &["merge-base", "--is-ancestor", commit, &head],
+    )?;
+    match (published, contains.status.code()) {
+        (true, Some(0)) => Ok(true),
+        (false, Some(1)) => Ok(false),
+        _ => Err(GitError::CasRejected),
+    }
+}
+
+/// The PR receipt, reviewed source and target are locked in one transaction.
+pub fn publish_merge(
+    repo: &Path,
+    source_branch: &str,
+    target_branch: &str,
+    source: &str,
+    target: &str,
+    new_oid: &str,
+    attempt: Option<&str>,
+) -> Result<(), GitError> {
+    validate_branch(source_branch)?;
+    validate_branch(target_branch)?;
+    for oid in [source, target, new_oid] {
+        check_oid(oid)?;
+    }
+    let source_ref = format!("refs/heads/{source_branch}");
+    let target_ref = format!("refs/heads/{target_branch}");
+    let mut commands =
         format!("verify {source_ref} {source}\nupdate {target_ref} {new_oid} {target}\n");
+    if let Some(id) = attempt {
+        commands.push_str(&format!("update {} {new_oid} {target}\n", receipt_ref(id)?));
+    }
     let update = git_with_input(repo, &["update-ref", "--stdin"], &commands)?;
     if !update.status.success() {
         return Err(GitError::CasRejected);
     }
-    Ok(new_oid)
+    Ok(())
+}
+
+/// Read policy only from an exact Git object. Absence is distinct from a
+/// malformed file, a symlink or an unreadable tree.
+pub fn owners_file(repo: &Path, oid: &str) -> Result<String, GitError> {
+    check_oid(oid)?;
+    let entry = git_output(repo, "ls-tree", &["-lz", oid, "--", ".jewel/owners"])?;
+    if !entry.status.success() {
+        return Err(GitError::NotFound);
+    }
+    if entry.stdout.is_empty() {
+        return Ok(String::new());
+    }
+    let fields: Vec<_> = std::str::from_utf8(&entry.stdout)
+        .map_err(|_| GitError::InvalidPath)?
+        .split_ascii_whitespace()
+        .collect();
+    if !matches!(fields.as_slice(), ["100644" | "100755", "blob", _, size, ".jewel/owners\0"] if size.parse::<usize>().is_ok_and(|n| n <= 32768))
+    {
+        return Err(GitError::InvalidPath);
+    }
+    read_blob(repo, oid, ".jewel/owners", 32768)
+}
+
+fn check_oid(oid: &str) -> Result<(), GitError> {
+    if !full_oid(oid) {
+        return Err(GitError::InvalidRef);
+    }
+    Ok(())
+}
+
+/// Compare the actual merge result to its first parent. Disabling rename
+/// detection includes both the removed and added path, even for binary files.
+pub fn merge_paths(repo: &Path, base: &str, tree: &str) -> Result<Vec<String>, GitError> {
+    use std::io::Read;
+    check_oid(base)?;
+    check_oid(tree)?;
+    let mut child = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            base,
+            tree,
+            "--",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes);
+    let status = child
+        .wait()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    if read.is_err() || !status.success() || bytes.len() > 1024 * 1024 {
+        return Err(GitError::InvalidPath);
+    }
+    let names = std::str::from_utf8(&bytes).map_err(|_| GitError::InvalidPath)?;
+    let mut paths = Vec::new();
+    for path in names.split_terminator('\0') {
+        if paths.len() >= 10000 || path.is_empty() {
+            return Err(GitError::InvalidPath);
+        }
+        paths.push(path.to_owned());
+    }
+    Ok(paths)
 }
 
 /// Inspect actual paths and modes rather than parsing quoted diff headers.
 pub fn changed_text_paths(repo: &Path, base: &str, tree: &str) -> Result<Vec<String>, GitError> {
     for oid in [base, tree] {
-        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(GitError::InvalidRef);
-        }
+        check_oid(oid)?;
     }
     let output = git_output(
         repo,
@@ -1364,6 +1537,50 @@ mod tests {
     }
 
     #[test]
+    fn path_approvals_inspect_exact_trees_and_renames() {
+        let root = std::env::temp_dir().join(format!(
+            "jewel-paths-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".jewel")).unwrap();
+        let git = |args: &[&str]| run_git(&root, args, None).unwrap().trim().to_owned();
+        git(&["init", "-q"]);
+        std::fs::write(root.join(".jewel/owners"), "protected/ @admin\n").unwrap();
+        std::fs::create_dir(root.join("protected")).unwrap();
+        std::fs::write(root.join("protected/old.bin"), [0, 1, 255]).unwrap();
+        git(&["add", "."]);
+        let base = git(&["write-tree"]);
+        assert_eq!(
+            owners_file(&root, &base).unwrap().trim(),
+            "protected/ @admin"
+        );
+        std::fs::remove_file(root.join(".jewel/owners")).unwrap();
+        std::fs::rename(root.join("protected/old.bin"), root.join("new name.bin")).unwrap();
+        git(&["add", "-A"]);
+        let tree = git(&["write-tree"]);
+        assert_eq!(owners_file(&root, &tree).unwrap(), "");
+        assert_eq!(
+            merge_paths(&root, &base, &tree).unwrap(),
+            [".jewel/owners", "new name.bin", "protected/old.bin"]
+        );
+        std::fs::write(root.join(".jewel/owners"), vec![b'a'; 32769]).unwrap();
+        git(&["add", "."]);
+        assert!(owners_file(&root, &git(&["write-tree"])).is_err());
+        let blob = git(&["rev-parse", &format!("{base}:.jewel/owners")]);
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{blob},.jewel/owners"),
+        ]);
+        assert!(owners_file(&root, &git(&["write-tree"])).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn branch_diff_is_bounded_and_contains_real_changes() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1469,7 +1686,38 @@ mod tests {
             }],
         )
         .unwrap();
-        let merged = merge(&diff.source_oid, &diff.target_oid).unwrap();
+        let source = &diff.source_oid;
+        let base = &diff.target_oid;
+        let tree = merge_tree(&repo, "agent/run-1", "main", source, base).unwrap();
+        let merged = prepare_merge(&repo, source, base, &tree, "reviewed").unwrap();
+        let publish = |attempt: &str| {
+            publish_merge(
+                &repo,
+                "agent/run-1",
+                "main",
+                source,
+                base,
+                &merged,
+                Some(attempt),
+            )
+        };
+        let recover =
+            |attempt: &str| reconcile_merge(&repo, attempt, "main", &merged, &tree, source, base);
+        assert!(!recover("never-armed").unwrap());
+        arm_merge(&repo, "old", base).unwrap();
+        assert!(!recover("old").unwrap());
+        arm_merge(&repo, "next", base).unwrap();
+        assert!(publish("old").is_err());
+        assert_eq!(branch_head(&repo, "main").unwrap(), *base);
+        publish("next").unwrap();
+        assert!(recover("next").unwrap());
+        assert!(recover("no-proof").is_err());
+        assert!(reconcile_merge(&repo, "next", "main", &merged, &tree, base, source).is_err());
+        assert!(reconcile_merge(&repo, "next", "main", &merged, base, source, base).is_err());
+        assert!(reconcile_merge(&repo, "next", "parallel", &merged, &tree, source, base).is_err());
+        assert!(
+            !reconcile_merge(&repo, "no-proof", "parallel", &merged, &tree, source, base).unwrap()
+        );
         assert_eq!(
             diff_revisions(
                 &repo,

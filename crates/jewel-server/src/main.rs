@@ -20,7 +20,7 @@ use jewel_core::{ExternalProvider, RunState};
 use jewel_git::{
     append_checkpoint, bare_repo_path, branch_head, branches, checkpoint_head, checkpoint_history,
     commit_files_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
-    list_tree, merge_bare_ref, read_blob, FileChange, GitError,
+    list_tree, read_blob, FileChange, GitError,
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, ArtifactRemoveRequest, DeployIdRequest,
@@ -69,6 +69,7 @@ mod metrics;
 mod model_probe;
 mod model_wire;
 mod oauth;
+mod path_approvals;
 mod probes;
 mod proxy;
 mod relay;
@@ -145,6 +146,9 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    merge_pool::reconcile(&store, true)
+        .await
+        .context("reconcile interrupted PR merges")?;
     adaptation::flag_changes(&store).await?;
     if let Some(password) = store
         .ensure_bootstrap_admin()
@@ -317,6 +321,10 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/takeover/return",
             post(return_run_takeover),
         )
+        .route(
+            "/api/v1/runs/{id}/takeover/release",
+            post(release_run_takeover),
+        )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route(
             "/api/v1/runs/{id}/jobs",
@@ -355,6 +363,10 @@ async fn serve() -> Result<()> {
             get(server_access::list).post(server_access::save),
         )
         .route("/api/v1/models", get(list_models).post(create_model))
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/path-approvals",
+            get(path_approvals::get_policy).put(path_approvals::set_policy),
+        )
         .route(
             "/api/v1/repositories/{owner}/{repo}/models",
             get(repository_models).put(set_repository_models),
@@ -551,9 +563,16 @@ async fn require_api_token(
             {
                 return store_error(error);
             }
-            if let Some(auth) = session_auth {
+            let actor = if let Some(auth) = session_auth {
+                let id = auth.user.id.clone();
                 request.extensions_mut().insert(auth);
-            }
+                id
+            } else if static_token_valid {
+                "api-token".to_owned()
+            } else {
+                "service".to_owned()
+            };
+            return jewel_store::with_request_actor(actor, next.run(request)).await;
         }
     }
     next.run(request).await
@@ -752,9 +771,12 @@ async fn auth_change_password(
 
 async fn audit(
     axum::extract::State(store): axum::extract::State<Store>,
+    auth: server_access::Session,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    match store.append_audit(&body.to_string()).await {
+    let actor = auth.as_ref().map_or("api-token", |u| u.user.id.as_str());
+    let event = json!({"event":"client.submitted", "actor":actor, "payload":body});
+    match store.append_audit(&event.to_string()).await {
         Ok(()) => (StatusCode::ACCEPTED, Json(json!({"accepted":true}))),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2381,23 +2403,29 @@ async fn pull_request_diff(
         let source = &pull_request.source_branch;
         let target = &pull_request.target_branch;
         if let Some((before, base, merged)) = revisions {
-            let mut diff = json!(jewel_git::diff_revisions(
-                &repository_path,
-                source,
-                target,
-                before,
-                base,
-                LIMIT
-            )?);
-            diff["merge_oid"] = json!(merged);
-            Ok(diff)
+            let diff =
+                jewel_git::diff_revisions(&repository_path, source, target, before, base, LIMIT)?;
+            Ok((diff, Some(merged), repository_path))
         } else {
-            diff_branches(&repository_path, source, target, LIMIT).map(|diff| json!(diff))
+            diff_branches(&repository_path, source, target, LIMIT)
+                .map(|diff| (diff, None, repository_path))
         }
     })
     .await
     {
-        Ok(Ok(diff)) => Json(diff).into_response(),
+        Ok(Ok((diff, merged, repo))) => {
+            let mut value = json!(diff);
+            if let Some(merged) = merged {
+                value["merge_oid"] = json!(merged);
+            } else {
+                value["path_approvals"] =
+                    match path_approvals::preview(&store, &id, repo, &diff).await {
+                        Ok(v) => v,
+                        Err(err) => return store_error(err),
+                    };
+            }
+            Json(value).into_response()
+        }
         Ok(Err(error)) => git_edit_error(error),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -2482,23 +2510,7 @@ async fn merge_pull_request(
         Ok(heads) => heads,
         Err(response) => return response,
     };
-    match store
-        .merge_pull_request(&id, &source, &target, || {
-            merge_bare_ref(
-                &path,
-                &pr.source_branch,
-                &pr.target_branch,
-                &source,
-                &target,
-                &pr.title,
-            )
-            .map_err(|error| match error {
-                GitError::MergeConflict(paths) => StoreError::MergeConflict(paths),
-                other => StoreError::InvalidTransition(other.to_string()),
-            })
-        })
-        .await
-    {
+    match path_approvals::merge(&store, pr, path, source, target).await {
         Ok(item) => (StatusCode::OK, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
@@ -2548,9 +2560,15 @@ async fn get_run(
     match store.run(&id).await {
         Ok(run) => {
             let mut detail = json!(run);
-            if let Some(user) = server_access::member(&auth) {
-                detail["can_control"] =
-                    json!(store.check_dispatch_owner(&id, &user.user.id).await.is_ok());
+            let allowed = match server_access::member(&auth) {
+                Some(user) => store.check_dispatch_owner(&id, &user.user.id).await.is_ok(),
+                None => true,
+            };
+            let control = allowed && store.run_allows_control(&run).await.unwrap_or(false);
+            detail["can_control"] = json!(control);
+            if run.state == "Paused" {
+                detail["can_resume"] =
+                    json!(control && store.can_resume_run(&id).await.unwrap_or(false));
             }
             Json(detail).into_response()
         }
@@ -4197,22 +4215,56 @@ async fn list_run_checkpoints(
 
 #[derive(Debug, Deserialize)]
 struct AcquireTakeoverRequest {
-    #[serde(default = "default_issue_author")]
-    holder: String,
+    holder: Option<String>,
     #[serde(default = "default_takeover_lease")]
     lease_seconds: u64,
 }
 
 #[derive(Debug, Deserialize)]
 struct ReturnTakeoverRequest {
-    #[serde(default = "default_issue_author")]
-    holder: String,
+    takeover_id: String,
+    holder: Option<String>,
     #[serde(default)]
     note: String,
     #[serde(default)]
     commit_id: Option<String>,
     #[serde(default)]
     diff_summary: String,
+}
+
+#[derive(Deserialize)]
+struct ReleaseTakeoverRequest {
+    takeover_id: String,
+    reason: String,
+}
+
+fn takeover_error(error: StoreError) -> Response {
+    if matches!(error, StoreError::Conflict) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"takeover_changed"})),
+        )
+            .into_response();
+    }
+    store_error(error)
+}
+
+async fn release_run_takeover(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    Json(request): Json<ReleaseTakeoverRequest>,
+) -> Response {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    match store
+        .force_release_takeover(&id, &request.takeover_id, &request.reason, &user)
+        .await
+    {
+        Ok(takeover) => Json(json!({"takeover":takeover})).into_response(),
+        Err(error) => takeover_error(error),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -4237,20 +4289,26 @@ async fn acquire_run_takeover(
     auth: server_access::Session,
     Json(request): Json<AcquireTakeoverRequest>,
 ) -> impl IntoResponse {
-    if server_access::member(&auth).is_some_and(|u| u.user.username != request.holder) {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    if request
+        .holder
+        .is_some_and(|name| name != user.user.username)
+    {
         return store_error(StoreError::Forbidden);
     }
     match store
         .acquire_run_takeover(
             &uuid::Uuid::now_v7().to_string(),
             &id,
-            &request.holder,
+            &user.user.username,
             request.lease_seconds,
         )
         .await
     {
         Ok(takeover) => (StatusCode::CREATED, Json(json!({"takeover": takeover}))).into_response(),
-        Err(error) => store_error(error),
+        Err(error) => takeover_error(error),
     }
 }
 
@@ -4260,13 +4318,20 @@ async fn return_run_takeover(
     auth: server_access::Session,
     Json(request): Json<ReturnTakeoverRequest>,
 ) -> impl IntoResponse {
-    if server_access::member(&auth).is_some_and(|u| u.user.username != request.holder) {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    if request
+        .holder
+        .is_some_and(|name| name != user.user.username)
+    {
         return store_error(StoreError::Forbidden);
     }
     match store
         .return_run_takeover(
             &id,
-            &request.holder,
+            &request.takeover_id,
+            &user.user.username,
             &request.note,
             request.commit_id.as_deref(),
             &request.diff_summary,
@@ -4274,7 +4339,7 @@ async fn return_run_takeover(
         .await
     {
         Ok(takeover) => (StatusCode::OK, Json(json!({"takeover": takeover}))).into_response(),
-        Err(error) => store_error(error),
+        Err(error) => takeover_error(error),
     }
 }
 
@@ -4428,7 +4493,7 @@ fn store_error(error: StoreError) -> Response {
         StoreError::Forbidden => StatusCode::FORBIDDEN,
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
-        StoreError::InvalidTransition(_) => StatusCode::CONFLICT,
+        StoreError::InvalidTransition(_) | StoreError::PathApprovalRequired => StatusCode::CONFLICT,
         StoreError::MergeConflict(paths) => {
             return (
                 StatusCode::CONFLICT,

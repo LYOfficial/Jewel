@@ -23,7 +23,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/auth/change-password` | `{username,password}` with current session. Members retain their username. On success, other sessions are revoked. Password work at capacity: 429 and `Retry-After`. |
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Available during initial password rotation. |
 | POST | `/api/v1/admin/members` | Superadmin session: `{username}` creates a personal login. Returns 201 `{user,initial_password}` once, with `Cache-Control: no-store`. Occupied namespace: 409. |
-| POST | `/api/v1/audit` | Append a JSON audit event |
+| POST | `/api/v1/audit` | Append a `client.submitted` event; the supplied JSON is nested under `payload` |
 | GET/POST | `/api/v1/users` | List or create local user records |
 | GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
 | GET | `/api/v1/admin/oauth` | Superadmin: callback addresses and client IDs |
@@ -57,6 +57,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/pull-requests/{id}/reviews` | List Pull Request reviews |
 | POST | `/api/v1/pull-requests/{id}/reviews` | Submit a review |
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
+| GET, PUT | `/api/v1/repositories/{owner}/{repo}/path-approvals` | Superadministrator session only. Read or replace versioned [path approval rules](#path-approvals) |
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | Auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
 | GET/POST | `/api/v1/runs/{id}/auto-merge` | Read `{configuration: null \| {command, held}}` or confirm automatic merge and pin the required command before dispatch (superadmin session) |
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run. Optional JSON `{"tester_harness":"jewel-native@1"}` for a group Task with a bound coder. |
@@ -176,11 +177,40 @@ Follow `group.plan`, `child.started`, and `child.finished` for the assignments, 
 
 Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
+Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. A direct `Queued` request cannot restart a stopped dispatch. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. After `Merged` only deployment may advance the Run; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
+
+### Human takeover
+
+`GET /api/v1/runs/{id}` reports `can_control` for the caller and, while paused, `can_resume`. Check the latest lease as well: active leases block other transitions. Lease mutations require a signed-in user with control of the Run. A member may control only their own delegated dispatch. Static automation cannot take over, return or forcibly release a lease.
+
+| Method | Path under `/api/v1/runs/{id}` | Contract |
+|---|---|---|
+| GET | `/takeover` | Latest `takeover` or `null`; status is `active`, `returned`, `expired` or `released` |
+| POST | `/takeover` | `{ "lease_seconds": 1800 }` (default 1800, range 1–86400); 201 returns `takeover.id` and pauses the Run if necessary |
+| POST | `/takeover/return` | `{ "takeover_id": "…", "note": "…" }`; only the same user can return this exact active lease. Optional `note`, `diff_summary` and `commit_id` are user input, not verified Git evidence |
+| POST | `/takeover/release` | Superadministrator only: `{ "takeover_id": "…", "reason": "…" }`. A trimmed reason of 1–2000 UTF-8 bytes is required and visible in the Run timeline |
+
+Omit `holder` on acquisition and return; if provided, it must match the authenticated username. A changed, expired or previously returned lease yields 409 `takeover_changed`. A legacy lease with no recorded user ID must expire or be released by an administrator. Expiry and forced release leave the Run paused, preserve its rework count and do not deliver a handoff to the Agent. A new lease may be acquired while paused. Lease-only events carry an audit reference to the same Run event sequence; expiry is attributed to `system`.
+
 ### Independent Agent review
 
 When the Run has a pinned `reviewer`, each native publication queues a read-only model request with a separate context and Gateway token. Evidence includes the task, bounded patch, checkpoint plan and usage, target `AGENTS.md` when present, and Run job states. No tool schemas or worker access are supplied. The reviewer emits `review.started` and `review.completed`; the latter includes `review_id`, `model_id`, `source_oid`, `target_oid`, `pull_request_id`, and `verdict`.
 
 `GET /api/v1/pull-requests/{id}/reviews` returns the `jewel[reviewer]` entry with the serialized report in `body`: `{"verdict":"request_changes","findings":[{"severity":"error","file":"health.py","line":7,"message":"Missing coverage","suggestion":"Add a test"}],"confidence":0.96}`. A request for changes consumes the existing rework budget; escalation, invalid output, timeout or a revision change during review sends the Run to `NeedsHuman`. An Agent approval cannot satisfy a human signature. A merge attempted with human approval for a new target but an old Agent approval returns 409 and queues a fresh review.
+
+### Path approvals
+
+`GET` returns `{"revision":0,"rules":""}` for an unconfigured repository. `PUT` replaces all platform rules, for example `{"revision":0,"rules":"src/ @alice\nCargo.lock @admin"}`. Use the last returned revision. Concurrent updates return 409 `path_policy_changed`; an empty rules string clears the platform rules. Changes are audited and platform reviewers are stored by user ID. Only human superadministrators and the personal repository owner can currently review the PR. Teams are not yet supported.
+
+One rule per line: an exact repository-relative file, a directory ending in `/`, or `*` for every path, then whitespace and one `@username`. Matching is case-sensitive. Blank lines and lines starting with `#` are ignored. Patterns cannot contain whitespace, backslashes, `.` or `..` components or other glob syntax. Each policy permits up to 128 distinct rules and 32 KiB of UTF-8; patterns are limited to 512 bytes. All matching reviewers must approve. Git rules from `.jewel/owners` in the target and prospective merge tree add to platform requirements. Editing or removing this file requires all reviewers named in either version. Malformed files, symlinks, ineligible reviewers or uninspectable changes block publication. Use a regular file and valid users before enabling this feature on an existing repository.
+
+Open PR `/diff` includes `path_approvals.items` with `pattern`, `username`, `platform` and `approved`, or `invalid:true` / `conflict:true` if the check cannot be calculated. The gate compares the actual merge tree with the target (at most 10,000 UTF-8 paths and 1 MiB of NUL-delimited names), including both sides of renames, deletions, mode changes and binary files. The publishing transaction rechecks the latest non-comment decisions for the exact source and target, even after a successful automated test. Missing path signatures return 409 `path_approval_required` once the general review requirements pass. The merge audit records the satisfied rules.
+
+Automatic candidates awaiting signatures retain their tested tree and report `awaiting_signatures:true`, `position:null`. They yield to other candidates until a decision, policy update, merge into the same target or retest wakes them. A changed base requires fresh review and testing. Use `/retest` for changes made outside the platform.
+
+### Interrupted merges
+
+The final approval check reserves the PR and target before Git publication. During this interval Jewel rejects competing merges into that target, review changes on the PR, Run controls, new deployment bindings and repository policy changes. If a merge request is interrupted, read the PR and `/diff` again after [reconciliation](OPERATIONS.md#interrupted-pr-merges). A recovered `pull_request.merged` audit retains the original `actor`, `source_oid`, `target_oid`, `tree_oid`, `merge_oid`, `path_approvals` and optional required `job_id`, with `recovered:true` and a unique `attempt`. An unpublished attempt produces `pull_request.merge_aborted`.
 
 ### Automatic merge pool
 
@@ -201,6 +231,8 @@ For a PR from `agent/<run_id>` into the same repository's default branch, a `req
 ### Event replay
 
 Run events and Job logs use their persisted `sequence` as the SSE `id`, starting at `0`. Use `?after=N` for an exclusive cursor. On reconnect a nonempty `Last-Event-ID` header takes precedence over `after` and must be a nonnegative integer. The server drains historical pages before waiting for new records.
+
+New `run.created` and `run.transition` audit rows reference the exact event (including its reason) by `run_id` and `sequence`. The server records the authenticated user ID, `api-token` for static automation or `system` for background schedulers. Treat the message as user content, not proof of who performed the action. `pull_request.reviewed` records the review ID, decision and revision pair; `pull_request.merged` records the merge actor separately from the approver. Existing rows without attribution remain historical.
 
 ### Managed releases
 

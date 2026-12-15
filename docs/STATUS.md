@@ -1,13 +1,47 @@
 # Jewel 状态
 
+## 2026-12-15 M5 · 合并中断恢复
+
+- **已实现**：人工和自动合并在移动分支前持久化审批、操作者、必需测试编号、双版本、结果树和提交。每次尝试使用独立私有引用，发布时同步校验来源并更新目标和回执。启动前及运行中对账，已发布时一次性补记 PR、运行、审计及仍有效的受管部署；未发布则解除占用。对账期间禁止同目标重复合并、改签、接管及新增部署绑定。
+- **测试结果与演示命令**：工作区构建、123 项 Rust 测试、Clippy、fmt、状态图、Ruff、22 项 Python 测试、移动端 `scripts/test-server-access.py` 和 `scripts/test-web-feedback.py` 通过。`uv run --no-project --python 3.12 scripts/test-backup.py` 在真实 Git 更新后注入 SQLite 写入失败，验证停机备份、恢复、错误回执拒绝、两次重启及审批与操作者保留。`cargo test -p jewel-store release_requires_publication` 验证入队失败、并发对账及部署唯一性。
+- **未实现与已知问题**：仅覆盖新版 PR 合并，不追认旧版中断或智能体初次发布。证据冲突会阻止启动，须人工核查；成功回执暂随仓库保留。详见[运维说明](OPERATIONS.md#interrupted-pr-merges)。
+
+## 2026-12-15 M5 · 路径审批与自动合并等待
+
+- **部署验证**：`30b7839` 的 GitHub CI `49547767770`、Compose `49547767815` 均通过。208 隔离演示 `16/16`，实测必需测试成功后等待人工签名，签名后才合并。标准安装与跨卷恢复就绪分别为 6.71 秒和 6.76 秒。公网升级后七项自检通过，HTTPS 就绪返回 200，原登录可访问路径审批设置，工作机就绪。
+- **已实现**：超级管理员维护带版本号的平台规则。目标提交与合并结果的 `.jewel/owners` 共同增加审批要求；修改规则文件须经新旧文件中的全部审批人同意。人工与自动合并按精确双版本、实际合并树和最新人工决定复核。等待签名的候选保留测试结果并让出队列。三语界面支持保存规则、查看命中项和单独批准。
+- **测试结果与演示命令**：工作区构建、123 项 Rust 测试、Clippy、fmt、状态图、Ruff、22 项 Python 测试、120 个源码头、Web 构建、类型检查、Prettier 和 1130 条三语词条通过。`python -X utf8 scripts/test-server-access.py` 在 375 像素双账号浏览器验证二进制改名、删除规则、缺签时拒绝且目标不动、两人批准及合并审计。自动队列让位和唤醒已通过存储测试，完整演示入口为 `sh scripts/e2e-demo.sh`。
+- **未实现与已知问题**：仅支持超级管理员及个人仓库所有者，尚未支持团队。旧仓库存在无效规则时会阻止合并。路径上限和规则语法见 [API](API.md#path-approvals)。
+
+## 2026-12-15 M5 · 接管租约、管理员释放与控制边界
+
+- **部署验证**：`38cbc8f` 的 GitHub CI `49544611609` 和 Compose `49544611815` 成功。208 隔离验收输出 `E2E demo passed (16/16)`；标准安装、离线备份和跨卷恢复通过，首次及恢复后就绪分别为 6.75 秒、6.66 秒。公网停机备份升级后七项自检通过，HTTPS 就绪返回 200，原登录、已有合并记录和工作机可用。
+- **已实现**：接管绑定登录用户编号，归还核对同一主体和精确租约编号。管理员可填写原因强制释放；到期及强制释放均保持暂停，可重新接管。租约变动与审计按事件序号关联。已停止派发拒绝直接恢复，已合并运行仅能进入部署。三语界面按服务端权限及派发状态显示操作，补齐需要人工介入及合并冲突时的取消入口。
+- **测试结果与演示命令**：工作区构建、121 项 Rust 测试、Clippy、fmt、状态图检查、Ruff、22 项 Python 测试、118 个源码头、Web 构建、类型检查、Prettier、1120 条三语词条通过。`python -X utf8 scripts/test-server-access.py` 验证 375 像素下的双账号操作、理由回放、旧租约拒绝和三语提示；`scripts/test-web-feedback.py`、`scripts/test-agent-gateway.py` 通过。Rust 回归覆盖到期回收与重新接管并发、同名不同主体、请求与后台审计隔离。前一提交 `d9ddb45` 的 GitHub CI `49542554879` 和 Compose `49542555067` 成功。
+- **未实现与已知问题**：仍使用重新检出与交接备注，尚未保留工作机未提交的文件。升级前缺少主体编号的旧锁必须等待到期或由管理员释放。客户端归还须传 `takeover_id`，见 [API](API.md#human-takeover)。
+
+## 2026-12-15 M5 · 运行、审校及合并的操作者审计
+
+- **已实现**：运行创建和状态迁移在同一事务写入操作者与事件序号，可按运行编号、序号回放原因。区分登录用户、静态自动化和后台任务。人工审校记录审校编号、决定与双版本，合并单独记录操作者。客户端上报内容作为 `client.submitted` 的载荷保存。
+- **测试结果与演示命令**：工作区构建、119 项 Rust 测试、Clippy、fmt、Ruff、22 项 Python 测试和 118 个源码头通过。`python -X utf8 scripts/test-server-access.py` 验证三种请求来源、拒绝重复迁移和外部事件隔离；`python -X utf8 scripts/test-web-feedback.py` 验证移动端批准、实际合并、审校与合并归因和历史差异。
+- **未实现与已知问题**：旧记录不推测操作者。后台迁移统一标记为系统，具体执行尝试仍需关联派发、审校或部署记录。
+
+## 2026-12-15 M5 · 运行终态保护与接管归还
+
+- **已实现**：成功、已回滚和已取消的运行拒绝所有后续迁移。补齐非终态的通用控制，拒绝重复迁移；已合并的受管派发拒绝取消及接管，受管部署仍由执行结果推进。已停止派发的接管归还回到待人工处理，取消暂停中的审校会释放待审记录。迁移表及流程图由 Rust 生成，CI 检查文档同步。
+- **测试结果与演示命令**：工作区构建、119 项 Rust 测试、Clippy、fmt、118 个源码头、`scripts/test-agent-gateway.py` 和 `scripts/test-server-access.py` 通过。`cargo test -p jewel-core every_run_transition` 穷举 21 × 21 个状态对；`cargo run -p jewel-core --example run-state-machine -- --check` 核对文档。存储回归覆盖迟到失败、已合并后接管、暂停后取消审校及返工超限后接管归还。
+- **未实现与已知问题**：归还不自动重试失败任务；接管同一工作区、管理员强制释放及完整操作者归因仍待完善。
+
 ## 2026-12-15 M7 · 修复 Docker 空卷恢复并加入标准安装验收
 
+- **上线验证**：`70f02ee` 的 GitHub CI `49539544714`、Compose `49539544789` 成功。208 使用同一提交构建镜像并通过 16/16、57 个响应、13 条日志及 7 个检查点的明文检查；独立标准安装及跨卷恢复分别用时 6.70、6.63 秒。公网停机备份升级后，七项自检通过、HTTPS `/readyz` 返回 200，原登录及已合并测试仓库的主分支提交核对通过。
 - **已实现**：运行镜像为 UID 10001 创建权限为 0700 的空数据目录，避免用户模板写入 `.bashrc`、`.bash_logout` 和 `.profile`。恢复仍严格拒绝非空目录。Compose 验收增加独立于演示配置的双项目测试。
 - **测试结果与演示命令**：208 上 `JEWEL_IMAGE=jewel:web-6fdef1b python3 scripts/test-compose-install.py` 在新卷复现 `restore requires a fresh, empty data directory`。使用相同程序及修复后的镜像重试，首次启动与恢复后启动含 Compose 健康检查分别耗时 6.74 和 6.68 秒；非特权、只读根目录、回环端口、主密钥、管理员改密、私有仓库、离线备份、另一空卷恢复、迁移、重新登录、提交与运行历史通过。Ruff 和 117 个源码头通过；本阶段未修改 Rust，上节节点更新的构建、测试、Clippy 与格式检查适用。
 - **未实现与已知问题**：该验证使用预构建镜像与空数据卷，未覆盖所有目标宿主发行版。已有卷不会自动删除任何文件；因旧镜像初始化而无法恢复的目标应改用新卷。
 
 ## 2026-12-15 M2 · 节点版本核对与受管更新
 
+- **上线验证**：208 隔离工作机及部署机均通过摘要、备份冲突、原子替换及重放拒绝测试。随后在公网服务器详情对真实工作机执行一次受管更新。SSH 独立校验原文件备份摘要前缀 `d0b4697937cd`、新文件 `8486548dcadf`；网页再次检查显示与随附版本一致，重新探测就绪，Git、Docker 和智能体运行环境可用。只读核验 `server.update_node` 的 `started`、`updated` 以及后续 `checked` 审计中的操作者及双摘要。
 - **已实现**：服务器管理者可在详情对比已安装与随附节点的完整 SHA-256，确认后更新。平台重新核对双摘要、权限和架构；远端先校验临时文件及 `node.health`，持目录锁复核原文件、按摘要备份并原子替换，再新建会话探测。初次安装仍拒绝覆盖。检查与更新均写审计。
 - **测试结果与演示命令**：工作区构建、118 项 Rust 测试、Clippy、fmt、22 项 Python 测试、Ruff、Web 静态导出、类型检查、Prettier 和 1111 条三语词条通过。`python scripts/test-server-access.py` 与 `python scripts/test-web-feedback.py` 通过，覆盖管理权限、375px 比较、取消、双摘要提交及过期提示。双节点验证命令为 `sh scripts/e2e-demo.sh`。
 - **未实现与已知问题**：按摘要比较，无法判定版本新旧；替换后独立探测失败需复核文件或手动恢复，备份需手动清理。批量自动更新、实际混合架构联调待完成。
@@ -725,7 +759,7 @@ curl -N http://127.0.0.1:3000/api/v1/jobs/<id>/logs/stream
 
 ### 已知问题
 
-- 当前网页作者仍使用 `web-user`，归还变更摘要由网页提交；认证身份和在线编辑提交关联仍需统一。
+- 此处为早期实现记录。接管与归还现已绑定登录主体，归还状态取决于派发阶段，详见[当前契约](API.md#human-takeover)。
 
 ### 测试结果
 
@@ -735,12 +769,11 @@ curl -N http://127.0.0.1:3000/api/v1/jobs/<id>/logs/stream
 ### 演示命令
 
 ```sh
-curl -X POST -H 'content-type: application/json' \
-  -d '{"holder":"web-user","lease_seconds":1800}' \
-  http://127.0.0.1:3000/api/v1/runs/<id>/takeover
-curl -X POST -H 'content-type: application/json' \
-  -d '{"holder":"web-user","note":"reviewed","commit_id":"abc123","diff_summary":"README updated"}' \
-  http://127.0.0.1:3000/api/v1/runs/<id>/takeover/return
+url="http://127.0.0.1:3000/api/v1/runs/$RUN_ID/takeover"
+lease=$(curl -fsS -H "Authorization: Bearer $SESSION" -H 'content-type: application/json' \
+  -d '{"lease_seconds":1800}' "$url" | jq -er '.takeover.id')
+curl -fsS -H "Authorization: Bearer $SESSION" -H 'content-type: application/json' \
+  -d "$(jq -n --arg id "$lease" '{takeover_id:$id,note:"reviewed"}')" "$url/return"
 ```
 
 ## 2026-12-14 Issue 生命周期与公网部署

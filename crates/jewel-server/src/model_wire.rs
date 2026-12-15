@@ -6,6 +6,38 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
+pub(super) fn outbound(
+    profile: &jewel_store::ModelProfileRecord,
+    key: &str,
+    body: &Value,
+) -> Result<reqwest::RequestBuilder, reqwest::Error> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
+    let base = profile
+        .base_url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches("/v1");
+    let anthropic = profile.protocol == "anthropic";
+    let route = if anthropic {
+        "messages"
+    } else {
+        "chat/completions"
+    };
+    let mut request = client.post(format!("{base}/v1/{route}")).json(body);
+    if anthropic {
+        if !key.is_empty() {
+            request = request.header("x-api-key", key);
+        }
+        request = request.header("anthropic-version", "2023-06-01");
+    } else if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
+    Ok(request)
+}
+
 pub(super) fn provider_body(
     model: &str,
     request: &ModelChatRequest,

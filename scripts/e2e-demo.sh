@@ -123,7 +123,7 @@ test "$(api_curl -fsS "$repo_api/models" | json_field '["items"][0]["model_id"]'
 
 echo "[5/11] create a Task and start a persisted Run"
 task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"owner":"acme","repository":"e2e-api","title":"Add health version","description":"Add a version field and tests","mode":"single","merge_policy":"human_required","max_rework":2}' \
+  -d '{"owner":"acme","repository":"e2e-api","title":"Add health version","description":"Add a version field and tests","mode":"single","merge_policy":"auto","max_rework":2}' \
   "$BASE_URL/api/v1/tasks")
 task_id=$(printf '%s' "$task" | json_field '["id"]')
 run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
@@ -189,6 +189,12 @@ checkpoint=[e for e in events if e.get("kind")=="checkpoint.appended"][-1]
 assert checkpoint["business_commit"]==published[-1]["source_oid"]
 print(json.dumps(dict(**published[-1], checkpoint=checkpoint["checkpoint"])))' "$1" "$worker_id"
 }
+confirm_pool() {
+  curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+    -d '{"confirm":true,"held":true,"command":["python3","test_health.py"]}' "$BASE_URL/api/v1/runs/$1/auto-merge"
+}
+test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"confirm":true,"command":["true"]}' "$BASE_URL/api/v1/runs/$run_id/auto-merge")" = 403
+confirm_pool "$run_id"
 dispatch "$run_id"
 echo "[6/11] wait for independent reviewer rejection, rework and approval"
 published=$(wait_review 2)
@@ -240,7 +246,17 @@ wait_job() {
 }
 wait_job
 api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
-review approve 'tests now included'
+review comment /hold
+api_curl -fsS "$pr_api/merge-pool" | grep -q '"held":true'
+# The second PR starts before the version field exists. Its required command
+# can only pass after a fresh review and a checkout containing both changes.
+docs_task=$(api_curl -fsS -H 'content-type: application/json' \
+  -d '{"owner":"acme","repository":"e2e-api","title":"Document health","description":"Document the health endpoint","merge_policy":"auto"}' "$BASE_URL/api/v1/tasks" | json_field '["id"]')
+docs_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$docs_task/runs" | json_field '["id"]')
+confirm_pool "$docs_run"
+dispatch "$docs_run"
+docs_change=$(wait_review 1)
+docs_pr=$(printf '%s' "$docs_change" | json_field '["pull_request_id"]')
 # Both PRs must start at the original base. Merge the first one only after
 # the parallel Agent has published its independent change to the same line.
 conflict_task=$(api_curl -fsS -H 'content-type: application/json' \
@@ -269,8 +285,33 @@ docker compose exec -T sshd-deploy sh -ec '
   printf "%s\n" "#!/bin/sh" "exec python3 -I /home/jewel/.jewel/bin/fault.py" > jewel-node
   chmod 755 jewel-node
 ' < scripts/demo-relay-fault.py
-merged=$(api_curl -fsS -X POST "$pr_api/merge")
-printf '%s' "$merged" | grep -q 'merged'
+wait_auto_merge() {
+  i=0
+  until api_curl -fsS "$pr_api" | grep -q '"state":"merged"'; do
+    i=$((i+1))
+    if [ "$i" -ge 75 ]; then
+      api_curl -fsS "$BASE_URL/api/v1/runs/$1/events" >&2
+      api_curl -fsS "$BASE_URL/api/v1/runs/$1/jobs" >&2
+      docker compose logs --tail 15 jewel mock-llm >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  tree=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse 'main^{tree}')
+  required=$(api_curl -fsS "$BASE_URL/api/v1/runs/$1/events" | python3 -c 'import sys,json
+events=[json.loads(e["message"]) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
+checks=[e for e in events if e.get("kind")=="merge.testing"]
+assert checks[-1]["tree_oid"]==sys.argv[1] and checks[-1]["target_oid"]==sys.argv[2],checks
+print(checks[-1]["job_id"])' "$tree" "$base")
+  api_curl -fsS "$BASE_URL/api/v1/jobs/$required/logs" | grep -q 'health version OK'
+  test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"argv":["true"]}' "$BASE_URL/api/v1/jobs/$required/execute")" = 409
+  api_curl -fsS "$pr_api/reviews" | python3 -c 'import sys,json
+approvals=[r for r in json.load(sys.stdin)["items"] if r["decision"]=="approve"]
+assert len(approvals)==int(sys.argv[1]) and all(r["reviewer"]=="jewel[reviewer]" for r in approvals) and approvals[-1]["target_oid"]==sys.argv[2],approvals' "$2" "$base"
+  echo "Automatic merge verified: $tree tested on $base"
+}
+review comment /unhold
+wait_auto_merge "$run_id" 1
 parents=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)
 test "$parents" = "$base $source" || { echo "Expected parents $base $source, got $parents" >&2; exit 1; }
 revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
@@ -403,8 +444,8 @@ api_curl --fail --silent "$BASE_URL/api/v1/runs/$run_id/events" | grep -q 'Succe
 api_curl --fail --silent --no-buffer --max-time 5 -H 'accept: text/event-stream' "$BASE_URL/api/v1/runs/$run_id/events/stream" | grep -q 'Succeeded'
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
-assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="4", values
-assert values["jewel_jobs_total"]=="2" and values["jewel_deployments_total"]=="2", values
+assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
+assert values["jewel_jobs_total"]=="3" and values["jewel_deployments_total"]=="2", values
 print("Persisted activity totals:",values)'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
 api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"
@@ -423,4 +464,13 @@ broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
 test "$broken_revision" != "$revision"
 python3 scripts/test-deploy-recovery.py "$revision" "$broken_revision"
 check_service
+echo 'Re-review a queued PR after main advances; test and publish its exact merge tree'
+base=$broken_revision
+source=$(printf '%s' "$docs_change" | json_field '["source_oid"]')
+pr_api="$BASE_URL/api/v1/pull-requests/$docs_pr"
+review comment /retest
+review comment /unhold
+wait_auto_merge "$docs_run" 2
+test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)" = "$base $source"
+docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git show main:health.md | grep -q 'GET /healthz'
 echo "E2E demo passed (implemented scenarios only)"

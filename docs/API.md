@@ -13,6 +13,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/readyz` | Storage-ready JSON |
 | GET | `/metrics` | Public Prometheus text: `jewel_up`, `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total`. Counts persisted records in one SQLite snapshot; retries are part of one Job. Returns 503 if the snapshot fails. |
 | GET | `/api/v1/status` | Build and development status |
+| GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Initial password changes must be completed first. |
 | POST | `/api/v1/audit` | Append a JSON audit event |
 | GET/POST | `/api/v1/users` | List or create local user records |
 | GET/POST | `/api/v1/external-identities` | List or record a verified GitHub/Gitee identity link |
@@ -38,6 +39,8 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/pull-requests/{id}/reviews` | List Pull Request reviews |
 | POST | `/api/v1/pull-requests/{id}/reviews` | Submit a review |
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
+| GET | `/api/v1/pull-requests/{id}/merge-pool` | Auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
+| GET/POST | `/api/v1/runs/{id}/auto-merge` | Read `{configuration: null \| {command, held}}` or confirm automatic merge and pin the required command before dispatch (superadmin session) |
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
@@ -62,6 +65,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET/POST | `/api/v1/servers` | List or register a server-pool entry |
 | POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
+| POST | `/api/v1/models/{id}/probe` | Superadmin session after password rotation; send one fixed connectivity and tool-call challenge to the configured model |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node` |
@@ -75,6 +79,8 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/` | Embedded dashboard shell |
 
 ### Repository model selection
+
+The optional `probe` request has no parameters. It uses the Gateway's provider format and credentials, sends no repository data, never executes tools, and is limited to one request per profile per 30 seconds (HTTP 429), 256 output tokens, 30 seconds and 128 KiB. `result` is `tool_call`, `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. The audit record and response include `elapsed_ms` and available token counts, never the raw reply. This may incur provider charges and is separate from Run usage and offline adaptation.
 
 Use `instance`, `organization:acme` (registered organization slug) or `repository:acme/api` as a profile's `scope`. Send `{"coder":"<profile-id>","reviewer":"<other-profile-id>"}` to replace both bindings; omit `reviewer` for a coder-only binding. Both profiles must match the repository and use `openai_compatible` or `anthropic`. An invalid replacement preserves the previous bindings.
 
@@ -93,6 +99,14 @@ Pause invalidates the old attempt. Returning a takeover requeues interrupted wor
 When the Run has a pinned `reviewer`, each native publication queues a read-only model request with a separate context and Gateway token. Evidence includes the task, bounded patch, checkpoint plan and usage, target `AGENTS.md` when present, and Run job states. No tool schemas or worker access are supplied. The reviewer emits `review.started` and `review.completed`; the latter includes `review_id`, `model_id`, `source_oid`, `target_oid`, `pull_request_id`, and `verdict`.
 
 `GET /api/v1/pull-requests/{id}/reviews` returns the `jewel[reviewer]` entry with the serialized report in `body`: `{"verdict":"request_changes","findings":[{"severity":"error","file":"health.py","line":7,"message":"Missing coverage","suggestion":"Add a test"}],"confidence":0.96}`. A request for changes consumes the existing rework budget; escalation, invalid output, timeout or a revision change during review sends the Run to `NeedsHuman`. An Agent approval cannot satisfy a human signature. A merge attempted with human approval for a new target but an old Agent approval returns 409 and queues a fresh review.
+
+### Automatic merge pool
+
+The default Task policy remains `human_required`. For a single `auto` Task, bind distinct coder and reviewer profiles before creating the Run. A superadmin with a rotated password must POST `{"confirm":true,"command":["python3","test_health.py"],"held":true}` to the Run's `auto-merge` endpoint before dispatch. The command is a non-secret argument vector, runs on a worker and is immutable for this Run. A deployment token cannot confirm. A release binding is optional and separate.
+
+The PR's `merge-pool` endpoint returns `run_id: null` for manual PRs. For managed PRs it includes the current Run `state` and `held` flag even before approval or after the `candidate` has retired. A null candidate does not imply manual approval is allowed.
+
+After Agent approval, the pool selects one candidate per repository and target. `position` starts at 1; held, failed and cancelled checks are skipped. An administrator can submit `comment` reviews with the current `source_oid`, `target_oid` and body `/hold`, `/unhold` or `/retest`. Retesting discards the previous result and retains the hold flag. Platform checks cannot be replaced by an explicit Job execution or retried via the Job API. A changed target requires a fresh review and check. The `merge.testing` Run event identifies the exact Git tree and Job. Manual merge is unavailable for a pool PR. Blocked paths, non-text files, deletions, conflicts or limits (16 paths and 256 KiB total resulting text) require human intervention.
 
 ### Job dispatch
 

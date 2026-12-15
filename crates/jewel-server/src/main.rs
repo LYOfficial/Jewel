@@ -59,6 +59,8 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 mod agents;
 mod checkpoints;
+mod merge_pool;
+mod model_probe;
 mod model_wire;
 mod relay;
 mod releases;
@@ -165,6 +167,7 @@ async fn serve() -> Result<()> {
             }),
         )
         .route("/api/v1/auth/status", get(auth_status))
+        .route("/api/v1/auth/me", get(auth_me))
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/change-password", post(auth_change_password))
         .route("/api/v1/audit", post(audit))
@@ -238,6 +241,14 @@ async fn serve() -> Result<()> {
             get(list_reviews).post(create_review),
         )
         .route("/api/v1/pull-requests/{id}/merge", post(merge_pull_request))
+        .route(
+            "/api/v1/pull-requests/{id}/merge-pool",
+            get(merge_pool::status),
+        )
+        .route(
+            "/api/v1/runs/{id}/auto-merge",
+            get(merge_pool::configuration).post(merge_pool::confirm),
+        )
         .route("/api/v1/tasks/{id}", get(get_task))
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
@@ -298,6 +309,7 @@ async fn serve() -> Result<()> {
             get(repository_models).put(set_repository_models),
         )
         .route("/api/v1/models/{id}/adapt", post(adapt_model))
+        .route("/api/v1/models/{id}/probe", post(model_probe::probe))
         .route("/api/v1/models/{id}/tokens", post(issue_model_token))
         .route(
             "/api/v1/models/{id}/tokens/{token_id}/revoke",
@@ -348,6 +360,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     tokio::spawn(agents::scheduler(store.clone()));
     tokio::spawn(reviewer::scheduler(store.clone()));
+    tokio::spawn(merge_pool::scheduler(store.clone()));
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port: u16 = std::env::var("JEWEL_HTTP_PORT")
         .ok()
@@ -518,6 +531,16 @@ async fn auth_status(State(store): State<Store>) -> impl IntoResponse {
             "login_available": true
         }))
         .into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn auth_me(State(store): State<Store>, headers: HeaderMap) -> Response {
+    match store
+        .session_auth_user(bearer_token(&headers).unwrap_or_default())
+        .await
+    {
+        Ok(identity) => Json(json!({"identity":identity})).into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -2335,32 +2358,10 @@ async fn model_chat(
             return (status, Json(json!({"error": error.to_string()}))).into_response();
         }
     };
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(120))
-        .build()
-    {
-        Ok(client) => client,
+    let outbound = match model_wire::outbound(&profile, &api_key, &body) {
+        Ok(request) => request,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
-    let base = profile
-        .base_url
-        .trim_end_matches('/')
-        .trim_end_matches("/v1");
-    let endpoint = if anthropic {
-        format!("{base}/v1/messages")
-    } else {
-        format!("{base}/v1/chat/completions")
-    };
-    let mut outbound = client.post(endpoint).json(&body);
-    if profile.protocol == "anthropic" {
-        if !api_key.is_empty() {
-            outbound = outbound.header("x-api-key", api_key);
-        }
-        outbound = outbound.header("anthropic-version", "2023-06-01");
-    } else if !api_key.is_empty() {
-        outbound = outbound.bearer_auth(api_key);
-    }
     match timeout(Duration::from_secs(120), outbound.send()).await {
         Ok(Ok(response)) if !response.status().is_success() => {
             let status = response.status();
@@ -3220,6 +3221,9 @@ async fn retry_job(
     Path(id): Path<String>,
     Json(request): Json<RetryJobRequest>,
 ) -> impl IntoResponse {
+    if let Err(response) = merge_pool::allow_manual_job(&store, &id).await {
+        return response;
+    }
     if request.force {
         let _ = store.append_audit(&format!("job.retry.force:{id}")).await;
     }
@@ -3241,6 +3245,9 @@ async fn execute_job(
     Path(id): Path<String>,
     Json(mut request): Json<JobExecutionRequest>,
 ) -> impl IntoResponse {
+    if let Err(response) = merge_pool::allow_manual_job(&store, &id).await {
+        return response;
+    }
     let job = match store.job(&id).await {
         Ok(job) => job,
         Err(error) => return store_error(error),
@@ -3546,7 +3553,12 @@ async fn run_job_steps(
                 false,
                 HashMap::new(),
             ));
-            let mut clone = vec!["git".into(), "clone".into(), "--single-branch".into()];
+            let mut clone = vec!["git".into(), "clone".into()];
+            // A merge check also needs the new target tip, even when it is not
+            // an ancestor of the Agent branch. Ordinary checkouts stay narrow.
+            if argv.get(3).map(String::as_str) != Some("merge") {
+                clone.push("--single-branch".into());
+            }
             if !reference.is_empty() {
                 clone.extend(["--branch".into(), reference]);
             }

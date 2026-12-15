@@ -56,6 +56,7 @@ mod adaptation;
 mod agents;
 mod backup;
 mod checkpoints;
+mod code_search;
 mod config;
 mod doctor;
 mod enrollment;
@@ -250,6 +251,10 @@ async fn serve() -> Result<()> {
         .route(
             "/api/v1/repositories/{owner}/{repo}/blob",
             get(repository_blob),
+        )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/search",
+            post(code_search::search).layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
         .route(
             "/api/v1/repositories/{owner}/{repo}/commits",

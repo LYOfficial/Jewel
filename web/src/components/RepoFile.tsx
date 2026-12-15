@@ -6,7 +6,7 @@ import { Icon } from "./Icon";
 import { EditorTree } from "./EditorTree";
 
 type Snapshot = { oid: string; content: string };
-type SourceFile = Snapshot & { path: string; mode: string };
+type SourceFile = Snapshot & { path: string; mode: string; location?: import("./CodeSearch").Location };
 type Draft = SourceFile & { draft: string };
 type Pair = { base: Draft; latest: SourceFile };
 type Conflict = { pairs: Pair[]; index: number; results: string[] };
@@ -173,7 +173,7 @@ export default function RepoFile(props: Props) {
   const card = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     card.current?.scrollIntoView({ block: "start" });
-  }, [file.path, editing]);
+  }, [file.path, file.location, editing]);
   return (
     <section ref={card} className="j-repo-file mb-4 scroll-mt-20">
       {editing ? (
@@ -182,6 +182,7 @@ export default function RepoFile(props: Props) {
         <div className="j-card overflow-hidden">
           <div className="j-card-head">
             <h2 className="min-w-0 font-mono text-sm font-semibold break-all">{file.path}</h2>
+            {file.location && <span className="j-chip ml-auto">{tr("codeLine", file.location.line)}</span>}
             {editable(file) ? (
               <button className="j-btn j-btn-sm" disabled={loading} onClick={toggle}>
                 {tr("edit")}
@@ -195,7 +196,7 @@ export default function RepoFile(props: Props) {
               {tr("committed")} {committed.slice(0, 8)} {tr("to")} {branch}
             </p>
           )}
-          <CodeEditor key={file.oid} path={file.path} text={file.content} label={file.path} />
+          <CodeEditor key={file.oid} path={file.path} text={file.content} label={file.path} location={file.location} />
         </div>
       )}
     </section>
@@ -453,6 +454,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
             <div key={tab.path} role="tabpanel" aria-label={tab.path} hidden={selected !== tab.path || preview}>
               <CodeEditor
                 path={tab.path}
+                location={tab.location}
                 text={tab.draft}
                 base={tab.content}
                 label={editable(tab) ? tr("editFileContents") : tab.path}

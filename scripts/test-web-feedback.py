@@ -749,6 +749,95 @@ def check_editor(page, directory, admin):
     print('Editor workspace: pinned tree, tab undo, preview, per-file resolution, PR creation and atomic batch OK')
 
 
+def check_code_search(page, directory, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    api('repositories', dict(owner='admin', name='lookup'), admin, 201)
+    route = 'repositories/admin/lookup/search'
+    repo = directory / 'repos/admin/lookup.git'
+    work = directory / 'lookup-work'
+    work.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(work), '-c', 'user.name=Search',
+                                        '-c', 'user.email=search@localhost', *args], text=True).strip()
+
+    git('init', '-q', '-b', 'main')
+    git('config', 'core.autocrlf', 'false')
+    folder = '文档 [v1]'
+    path = folder + '/说明 文件.md'
+    needle = '-[版本].*'
+    (work / folder).mkdir()
+    (work / path).write_bytes(('标题\r\n' * 400 + '🚀' * 75 + needle + ' 发布\r\n').encode())
+    (work / 'other').write_bytes((needle + '\r' + 'end' + needle).encode())
+    (work / 'binary').write_bytes(needle.encode() + b'\0')
+    (work / 'oversize').write_bytes(needle.encode() + b'x' * 1048576)
+    (work / 'invalid').write_bytes(needle.encode() + b'\xff')
+    git('add', '.')
+    git('commit', '-qm', 'index')
+    git('push', '-q', repo, 'main')
+    head = git('rev-parse', 'HEAD')
+    request = dict(branch='main', expected_head=head, query=needle)
+    found = api(route, request, admin)
+    assert found['skipped'] == 3 and found['scanned'] == 2 and not found['truncated']
+    assert [(h['path'], h['line']) for h in found['items']] == [('other', 1), ('other', 2), (path, 401)]
+    assert found['items'][-1]['before'] == '…' + '🚀' * 56
+    more = api(route, dict(request, query='标题'), admin)
+    assert more['truncated'] and len(more['items']) == 100 and more['items'][-1]['line'] == 100
+    for invalid in [dict(query='a\nb'), dict(query=' '), dict(query='a'*129), dict(directory='../')]:
+        api(route, dict(request, **invalid), admin, 400)
+    api(route, dict(request, expected_head='0'*40), admin, 409)
+    page.goto(base + '/#/r/admin~lookup')
+    page.reload()
+    picker = page.locator('select:has(option[value="zh-TW"])')
+    picker.select_option('zh-CN')
+    page.get_by_text(folder, exact=True).click()
+    expect(page.get_by_text('说明 文件.md', exact=True)).to_be_visible()
+    for width, height, locale in [(1440, 900, 'zh-TW'), (390, 844, 'en'), (390, 844, 'zh-CN')]:
+        page.set_viewport_size(dict(width=width, height=height))
+        picker.select_option(locale)
+        m = messages[locale]
+        trigger = page.get_by_role('button', name=m['codeSearch'], exact=True)
+        trigger.click()
+        modal = page.get_by_role('dialog', name=m['codeSearch'])
+        query = modal.get_by_role('textbox', name=m['codeQuery'])
+        expect(query).to_be_focused()
+        query.fill('absent')
+        query.press('Enter')
+        expect(modal.get_by_role('status')).to_contain_text(m['noMatches'])
+        query.fill(needle)
+        modal.get_by_role('checkbox').check()
+        with page.expect_response(base + '/api/v1/' + route) as result:
+            query.press('Enter')
+        assert result.value.headers['cache-control'] == 'private, no-store'
+        expect(modal.locator('mark')).to_have_text(needle)
+        expect(modal).to_contain_text(path)
+        assert modal.evaluate('el=>el.scrollWidth <= el.clientWidth')
+        if os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'search-{locale}-{width}.png')
+        if locale != 'zh-CN':
+            page.keyboard.press('Escape')
+            expect(trigger).to_be_focused()
+    (work / path).write_bytes(b'new snapshot\n')
+    git('commit', '-qam', 'advance')
+    git('push', '-q', repo, 'main')
+    modal.locator('mark').click()
+    card = page.locator('.j-repo-file')
+    expect(card).to_contain_text(m['codeLine'].replace('{0}', '401'))
+    expect(card.locator('.cm-content')).to_be_focused()
+    page.wait_for_function('s=>String(getSelection())===s', arg=needle, timeout=4000)
+    card.get_by_role('button', name=m['edit'], exact=True).click()
+    page.wait_for_function('s=>String(getSelection())===s', arg=needle, timeout=4000)
+    card.get_by_role('button', name=m['cancel'], exact=True).click()
+    trigger.click()
+    query.fill(needle)
+    query.press('Enter')
+    expect(modal.get_by_role('alert')).to_contain_text(m['errors']['search_stale'])
+    modal.get_by_role('button', name=m['refresh']).click()
+    expect(page.get_by_text(git('rev-parse', 'HEAD')[:8], exact=True)).to_be_visible()
+    print('Code search: literal scope, line limits, Unicode, binary skips, pinned jump, stale refresh and trilingual UI OK')
+
+
 def check_review(page, directory, admin):
     api = fixture['api']
     base = api.__globals__['base']
@@ -1019,6 +1108,7 @@ if __name__ == '__main__':
             check_run_panels(page, directory, admin)
             check_group_history(page, directory, admin)
             check_editor(page, directory, admin)
+            check_code_search(page, directory, admin)
             check_review(page, directory, admin)
             check_lazy_routes(page)
             check_offline_app(page)

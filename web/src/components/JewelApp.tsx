@@ -45,6 +45,7 @@ const VirtualLog = lazy(() =>
 ) as typeof import("./VirtualLog").VirtualLog;
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
 const RepoFile = lazy(() => import("./RepoFile"));
+const CodeSearch = lazy(() => import("./CodeSearch"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
 const ReviewBody = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewBody })));
@@ -2368,7 +2369,14 @@ function RepoCode({
   const [currentPath, setCurrentPath] = useState("");
   const [entries, setEntries] = useState<TreeEntry[]>([]);
   const [branchItems, setBranchItems] = useState<BranchSummary[]>([]);
-  const [file, setFile] = useState<{ path: string; content: string; oid: string; mode: string } | null>(null);
+  const [file, setFile] = useState<{
+    path: string;
+    content: string;
+    oid: string;
+    mode: string;
+    location?: import("./CodeSearch").Location;
+  } | null>(null);
+  const [searching, setSearching] = useState(false);
   const [editing, setEditing] = useState(false);
   const [head, setHead] = useState("");
   const [loading, setLoading] = useState(true);
@@ -2474,6 +2482,43 @@ function RepoCode({
                   ))}
               </select>
               {head && <span className="font-mono text-xs text-[var(--muted)]">{shortId(head)}</span>}
+              {head && (
+                <button
+                  className="j-btn j-btn-sm max-[820px]:min-h-11"
+                  aria-haspopup="dialog"
+                  onClick={() => {
+                    pendingFile.current?.abort();
+                    setSearching(true);
+                  }}
+                >
+                  <Icon name="search" size={15} />
+                  {tr("codeSearch")}
+                </button>
+              )}
+              {searching && head && (
+                <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
+                  <CodeSearch
+                    key={head}
+                    api={api}
+                    url={repositoryUrl}
+                    branch={refName}
+                    head={head}
+                    directory={currentPath}
+                    close={() => setSearching(false)}
+                    open={(hit) => {
+                      setSearching(false);
+                      setCommitted("");
+                      setError("");
+                      setFile(hit);
+                    }}
+                    refresh={() => {
+                      setSearching(false);
+                      goToPath("");
+                      refresh((n) => n + 1);
+                    }}
+                  />
+                </Suspense>
+              )}
               {head && !protectedRef && (
                 <button className="j-btn j-btn-primary j-btn-sm" onClick={() => propose({ source: refName })}>
                   {tr("newPullRequest")}

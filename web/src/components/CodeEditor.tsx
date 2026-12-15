@@ -123,10 +123,11 @@ type Props = {
   onChange?: (value: string) => void;
   compact?: boolean;
   preview?: boolean;
+  location?: import("./CodeSearch").Location;
   onStats?: (stats: { added: number; removed: number; precise: boolean }) => void;
 };
 
-export function CodeEditor({ path, text, label, base, busy, onChange, compact, preview, onStats }: Props) {
+export function CodeEditor({ path, text, label, base, busy, onChange, compact, preview, onStats, location }: Props) {
   const { tr } = useLanguage();
   const container = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView | null>(null);
@@ -234,6 +235,19 @@ export function CodeEditor({ path, text, label, base, busy, onChange, compact, p
     const timer = window.setTimeout(highlight, compact ? 0 : 160);
     return () => window.clearTimeout(timer);
   }, [base, text, path, editable, compact, preview]);
+  useLayoutEffect(() => {
+    const view = editor.current!;
+    if (!location || location.line < 1 || location.line > view.state.doc.lines) return;
+    const line = view.state.doc.line(location.line);
+    const at = line.text.indexOf(location.query);
+    if (at < 0) return;
+    const anchor = line.from + at;
+    view.dispatch({
+      selection: { anchor, head: anchor + location.query.length },
+      effects: EditorView.scrollIntoView(anchor, { y: "center", x: "center" }),
+    });
+    view.focus();
+  }, [location, path, editable]);
   return (
     <div className="j-editor" data-compact={compact}>
       <div ref={container} />

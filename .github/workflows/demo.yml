@@ -37,7 +37,7 @@ jobs:
           JEWEL_E2E_NETEM: '1'
           JEWEL_E2E_BROWSER: '1'
           JEWEL_E2E_BROWSER_CHANNEL: chrome
-        run: sh scripts/e2e-demo.sh
+        run: bash --posix scripts/e2e-demo.sh
       - name: Verify a stock installation and restore to a new volume
         env:
           JEWEL_IMAGE: jewel:e2e

@@ -74,6 +74,7 @@ mod relay;
 mod releases;
 mod reviewer;
 mod server_access;
+mod workflow_checks;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -285,6 +286,10 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/pull-requests/{id}", get(get_pull_request))
         .route("/api/v1/pull-requests/{id}/diff", get(pull_request_diff))
+        .route(
+            "/api/v1/pull-requests/{id}/checks",
+            get(workflow_checks::list).post(workflow_checks::dispatch),
+        )
         .route(
             "/api/v1/pull-requests/{id}/reviews",
             get(list_reviews).post(create_review),
@@ -2821,6 +2826,7 @@ async fn get_run(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateRunJobsRequest {
     workflow: String,
     #[serde(default)]
@@ -2888,16 +2894,6 @@ async fn create_run_jobs(
                 .into_response()
         }
     };
-    let plan = match build_job_plan(&workflow) {
-        Ok(plan) => plan,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
-        }
-    };
     if !matches!(
         request.trust_level.as_str(),
         "presubmit" | "postsubmit" | "periodic"
@@ -2908,101 +2904,141 @@ async fn create_run_jobs(
         )
             .into_response();
     }
-    let workflow_name = request
+    let name = request
         .workflow_name
-        .or(workflow.name)
-        .unwrap_or_else(|| "workflow".into());
-    let mut created = Vec::new();
+        .as_deref()
+        .or(workflow.name.as_deref())
+        .unwrap_or("workflow");
+    let rows = match workflow_rows(&workflow, name, &request.labels, None) {
+        Ok(rows) => rows,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response()
+        }
+    };
+    WorkflowBatch {
+        name,
+        rows,
+        trust: &request.trust_level,
+        runner: request.runner_server_id.as_deref(),
+        source: None,
+    }
+    .enqueue(&store, &run_id, delegated_by)
+    .await
+}
+
+fn workflow_rows(
+    workflow: &jewel_actions::Workflow,
+    workflow_name: &str,
+    extra_labels: &[String],
+    pin: Option<(&jewel_store::CheckSource, &str)>,
+) -> Result<Vec<WorkflowRow>, String> {
+    let mut plan = build_job_plan(workflow).map_err(|e| e.to_string())?;
+    if let Some((check, run)) = pin {
+        workflow_checks::pin_plan(&mut plan, check, run).map_err(|e| e.to_string())?;
+    }
+    if plan.is_empty() {
+        return Err("empty workflow".into());
+    }
+    let mut rows = Vec::new();
+    let mut expanded_bytes = 0usize;
     for job in plan {
         let mut labels = job.required_labels;
-        labels.extend(request.labels.iter().cloned());
+        labels.extend(extra_labels.iter().cloned());
         labels.sort();
         labels.dedup();
         let labels = json!(labels).to_string();
-        for instance in job.instances {
-            let needs = match serde_json::to_string(&job.needs) {
-                Ok(needs) => needs,
-                Err(error) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": error.to_string()})),
-                    )
-                        .into_response()
-                }
-            };
-            let matrix = match serde_json::to_string(&instance.matrix) {
-                Ok(matrix) => matrix,
-                Err(error) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": error.to_string()})),
-                    )
-                        .into_response()
-                }
-            };
-            let commands = match serde_json::to_string(&job.commands) {
-                Ok(commands) => commands,
-                Err(error) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": error.to_string()})),
-                    )
-                        .into_response()
-                }
-            };
-            let env = match serde_json::to_string(&job.env) {
-                Ok(env) => env,
-                Err(error) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": error.to_string()})),
-                    )
-                        .into_response()
-                }
-            };
-            let step_env = match serde_json::to_string(&job.command_env) {
-                Ok(step_env) => step_env,
-                Err(error) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": error.to_string()})),
-                    )
-                        .into_response()
-                }
-            };
-            let id = uuid::Uuid::now_v7().to_string();
-            let job = match store
-                .create_job_for(
-                    &id,
-                    &CreateJobInput {
-                        run_id: &run_id,
-                        workflow_name: &workflow_name,
-                        job_key: &instance.key,
-                        needs: &needs,
-                        matrix: &matrix,
-                        commands: &commands,
-                        env: &env,
-                        step_env: &step_env,
-                        required_labels: &labels,
-                        trust_level: &request.trust_level,
-                        runner_server_id: request.runner_server_id.as_deref(),
+        let needs = json!(job.needs).to_string();
+        let commands = json!(job.commands).to_string();
+        let env = json!(job.env).to_string();
+        let step_env = json!(job.command_env).to_string();
+        let instance = job.instance;
+        let matrix = json!(instance.matrix).to_string();
+        expanded_bytes += workflow_name.len()
+            + instance.key.len()
+            + labels.len()
+            + needs.len()
+            + commands.len()
+            + env.len()
+            + step_env.len()
+            + matrix.len();
+        if rows.len() >= 256 || expanded_bytes > 8 * 1024 * 1024 {
+            return Err("expanded workflow exceeds 256 jobs or 8 MiB".into());
+        }
+        rows.push(WorkflowRow {
+            id: uuid::Uuid::now_v7().to_string(),
+            key: instance.key,
+            matrix,
+            labels,
+            needs,
+            commands,
+            env,
+            step_env,
+            skipped: job.skipped,
+        });
+    }
+    Ok(rows)
+}
+
+struct WorkflowBatch<'a> {
+    name: &'a str,
+    rows: Vec<WorkflowRow>,
+    trust: &'a str,
+    runner: Option<&'a str>,
+    source: Option<&'a jewel_store::CheckSource>,
+}
+
+impl WorkflowBatch<'_> {
+    async fn enqueue(self, store: &Store, run_id: &str, delegated_by: Option<&str>) -> Response {
+        let jobs = self
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.id.as_str(),
+                    CreateJobInput {
+                        run_id,
+                        workflow_name: self.name,
+                        job_key: &row.key,
+                        skipped: row.skipped,
+                        needs: &row.needs,
+                        matrix: &row.matrix,
+                        commands: &row.commands,
+                        env: &row.env,
+                        step_env: &row.step_env,
+                        required_labels: &row.labels,
+                        trust_level: self.trust,
+                        runner_server_id: self.runner,
                         max_attempts: 3,
                     },
-                    delegated_by,
                 )
-                .await
-            {
-                Ok(job) => job,
-                Err(error) => return store_error(error),
-            };
-            created.push(job);
+            })
+            .collect::<Vec<_>>();
+        match store.enqueue_jobs(&jobs, delegated_by, self.source).await {
+            Ok(created) => (
+                StatusCode::CREATED,
+                Json(json!({"workflow": self.name, "items": created})),
+            )
+                .into_response(),
+            Err(StoreError::Conflict) => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"workflow_job_conflict"})),
+            )
+                .into_response(),
+            Err(error) => store_error(error),
         }
     }
-    (
-        StatusCode::CREATED,
-        Json(json!({"workflow": workflow_name, "items": created})),
-    )
-        .into_response()
+}
+
+struct WorkflowRow {
+    skipped: bool,
+    id: String,
+    key: String,
+    matrix: String,
+    labels: String,
+    needs: String,
+    commands: String,
+    env: String,
+    step_env: String,
 }
 
 async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
@@ -3351,6 +3387,15 @@ async fn execute_job(
     if let Err(response) = merge_pool::allow_manual_job(&store, &id).await {
         return response;
     }
+    match store.is_workflow_check(&id).await {
+        Ok(true) => {
+            return store_error(StoreError::InvalidTransition(
+                "repository checks use the committed plan".into(),
+            ))
+        }
+        Err(error) => return store_error(error),
+        Ok(false) => (),
+    }
     let job = match store.job(&id).await {
         Ok(job) => job,
         Err(error) => return store_error(error),
@@ -3375,6 +3420,13 @@ async fn execute_job(
     }
     let job = match store.claim_job(&id).await {
         Ok(job) => job,
+        Err(StoreError::Conflict) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"job_not_claimable"})),
+            )
+                .into_response()
+        }
         Err(error) => return store_error(error),
     };
     let commands = vec![std::mem::take(&mut request.argv)];
@@ -3663,6 +3715,11 @@ async fn run_job_steps(
             // an ancestor of the Agent branch. Ordinary checkouts stay narrow.
             if argv.get(3).map(String::as_str) != Some("merge") {
                 clone.push("--single-branch".into());
+            }
+            // The branch may have advanced since dispatch. Only materialize the
+            // requested commit, after the temporary clone grant has been revoked.
+            if argv.get(3).is_some_and(|mode| mode == "pinned") {
+                clone.push("--no-checkout".into());
             }
             if !reference.is_empty() {
                 clone.extend(["--branch".into(), reference]);

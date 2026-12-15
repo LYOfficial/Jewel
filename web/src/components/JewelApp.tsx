@@ -34,7 +34,6 @@ import type { GroupEventData } from "./GroupHistory";
 import type { TakeoverAction, TakeoverPreview } from "./TakeoverDialog";
 import type { Workspace } from "./WorkspaceEditor";
 import type { Anchor, DiffFile, Review } from "./ReviewDiff";
-import { PersonalKeys } from "./PersonalKeys";
 import { InstallApp, useInstallApp } from "./InstallApp";
 import { InboxDialog, InboxLink, useInbox, type Inbox } from "./Inbox";
 import type { Grant } from "./ServerAccess";
@@ -49,6 +48,9 @@ const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTo
 const RunGuidance = lazy(() => import("./RunGuidance"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
+const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
+const PersonalKeys = lazy(loadKeys);
+const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
@@ -382,11 +384,19 @@ function phaseIndex(value: string) {
   };
   return map[value] ?? 1;
 }
+// Repository check batches have a server-generated namespace. Display the
+// workflow path and matrix instance, while keeping the exact job ID for logs.
+function jobInstance(key: string) {
+  return key.replace(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}:/, "");
+}
 function jobMeta(job: Job, { tr, term }: Translator) {
   try {
     const needs = JSON.parse(job.needs) as string[];
     const matrix = JSON.parse(job.matrix) as Record<string, string>;
-    const parts = [needs.length ? tr("dependsOn") + needs.join(tr("listSeparator")) : tr("noDependencies")];
+    const parts = [
+      needs.length ? tr("dependsOn") + needs.map(jobInstance).join(tr("listSeparator")) : tr("noDependencies"),
+    ];
+    if (jobInstance(job.job_key) !== job.job_key) parts.unshift(job.workflow_name);
     const values = Object.entries(matrix).map(([key, value]) => key + "=" + value);
     if (values.length) parts.push(values.join(" · "));
     parts.push(term(job.trust_level));
@@ -396,7 +406,7 @@ function jobMeta(job: Job, { tr, term }: Translator) {
   }
 }
 
-function Chip({ value, pulse = false }: { value: string; pulse?: boolean }) {
+export function Chip({ value, pulse = false }: { value: string; pulse?: boolean }) {
   const { term } = useLanguage();
   const kind = statusKind(value);
   return (
@@ -1178,7 +1188,9 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
                   />
                 </IconBox>
                 <span className="min-w-0 flex-1">
-                  <b className="block truncate text-[13px]">{job.job_key}</b>
+                  <b className="block truncate text-[13px]" title={job.job_key}>
+                    {jobInstance(job.job_key)}
+                  </b>
                   <small className="block truncate text-xs text-[var(--muted)]">{jobMeta(job, { tr, term })}</small>
                 </span>
                 <Chip value={job.state} pulse={["queued", "running"].includes(job.state)} />
@@ -3775,6 +3787,22 @@ function PullRequestPage({
               )}
             </div>
           </div>
+          {diff && (
+            <Suspense fallback={<p className="j-muted p-4 text-sm">{tr("loadingDetails")}</p>}>
+              <RepositoryChecks
+                key={`${pr.id}:${diff.source_oid}:${diff.target_oid}:${pr.state}`}
+                api={api}
+                id={pr.id}
+                source={diff.source_oid}
+                target={diff.target_oid}
+                locked={busy || editing}
+                refreshDiff={() => {
+                  void reload(pr.id);
+                  refresh((n) => n + 1);
+                }}
+              />
+            </Suspense>
+          )}
           <div className="j-card">
             <CardHead icon="eye" title={tr("reviews")} />
             <div className="p-4 text-[13px]">
@@ -4961,6 +4989,9 @@ function FormModal({
   const [identityError, setIdentityError] = useFeedback();
   const [method, setMethod] = useState("password");
   const [keyId, setKeyId] = useState("");
+  useEffect(() => {
+    if (type === "server") void loadKeys().catch(() => {});
+  }, [type]);
   const set = (key: string, value: string | number | boolean) =>
     setValues((current) => ({
       ...current,
@@ -5156,7 +5187,12 @@ function FormModal({
                 </select>
               </Field>
               {method === "private_key" && (
-                <PersonalKeys api={api} selection={{ value: keyId, change: setKeyId, disabled: saving || checking }} />
+                <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
+                  <PersonalKeys
+                    api={api}
+                    selection={{ value: keyId, change: setKeyId, disabled: saving || checking }}
+                  />
+                </Suspense>
               )}
               {identify ? (
                 <p className="col-span-full text-xs text-[var(--muted)]">

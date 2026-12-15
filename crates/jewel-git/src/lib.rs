@@ -993,6 +993,19 @@ fn check_oid(oid: &str) -> Result<(), GitError> {
     Ok(())
 }
 
+/// Compare the PR head to the common ancestor, excluding target-only edits.
+pub fn pull_request_paths(
+    repo: &Path,
+    target: &str,
+    source: &str,
+) -> Result<Vec<String>, GitError> {
+    check_oid(target)?;
+    check_oid(source)?;
+    let base = run_git(repo, &["merge-base", "--all", target, source], None)?;
+    // An ambiguous base must not silently suppress a path-sensitive check.
+    merge_paths(repo, base.trim(), source)
+}
+
 /// Compare the actual merge result to its first parent. Disabling rename
 /// detection includes both the removed and added path, even for binary files.
 pub fn merge_paths(repo: &Path, base: &str, tree: &str) -> Result<Vec<String>, GitError> {

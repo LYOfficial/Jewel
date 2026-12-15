@@ -21,7 +21,7 @@ pub enum JobKind {
 #[serde(deny_unknown_fields)]
 pub struct Workflow {
     pub name: Option<String>,
-    #[serde(rename = "on")]
+    #[serde(rename = "on", default, deserialize_with = "triggers::present")]
     pub triggers: Option<Triggers>,
     pub jobs: BTreeMap<String, Job>,
     #[serde(default)]

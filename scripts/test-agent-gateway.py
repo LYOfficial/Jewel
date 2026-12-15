@@ -406,9 +406,15 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     ci = '.github/workflows/ci.yml'
     docs = '.gitea/workflows/docs.yaml'
     bad = '.jewel/workflows/oops.yml'
+    other = '.jewel/workflows/push.yml'
+    invalid = '.jewel/workflows/ref.yml'
+    missing = '.jewel/workflows/axis.yml'
     for path, text in [(ci, workflow), (docs, workflow.replace('**/*.py', 'docs/**')),
+                       (other, workflow.replace('pull_request:', 'push:')),
+                       (invalid, workflow.replace('checkout@v7', 'checkout@v7\n        with: {ref: main}')),
+                       (missing, workflow.replace('matrix.variant', 'matrix.missing')),
                        (bad, workflow.replace('paths:', 'typo:'))]:
-        (src / path).parent.mkdir(parents=True)
+        (src / path).parent.mkdir(parents=True, exist_ok=True)
         (src / path).write_text(text, encoding='utf8')
     (src / 'old.py').write_text('pass\n')
     git('add', '.')
@@ -429,16 +435,22 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     checks = f"pull-requests/{pr['id']}/checks"
     preview = api(checks)
     assert preview['workflow_changed'] and not preview['items']
-    assert {f['path']: f['matches'] for f in preview['workflows']} == {ci: True, docs: False, bad: False}, preview
+    assert preview['dispatch'] == 'available'
+    reasons = {f['path']: f['reason'] for f in preview['workflows']}
+    assert [f['path'] for f in preview['workflows'] if f['matches']] == [ci], preview
+    assert reasons[docs] == 'paths_mismatch' and reasons[other] == 'event_mismatch'
+    assert 'override ref' in reasons[invalid] and 'missing' in reasons[missing], reasons
     request = dict(path=ci, target_oid=target, source_oid=head)
     expect_error(409, checks, dict(request, target_oid=head))
-    expect_error(400, checks, dict(request, path=docs))
-    expect_error(400, checks, dict(request, path=bad))
+    for path in [docs, bad, other, invalid, missing]:
+        expect_error(400, checks, dict(request, path=path))
     expect_error(404, checks, dict(request, path='old.py'))
     expect_error(422, checks, dict(request, trust_level='postsubmit'))
     assert not api(checks)['items']
     rows = api(checks, request)['items']
     assert len(rows) == 3 and 'unreviewed' not in str(rows)
+    compact = api(checks + '?results_only=true')
+    assert compact['items'] == api(checks)['items'] and not compact['workflows'] and 'workflow_changed' not in compact
     assert all(row['trust_level'] == 'presubmit' for row in rows)
     assert json.loads(rows[0]['commands'])[:2] == [['__jewel_checkout__', branch, '', 'pinned'], ['git', 'checkout', '--detach', head]]
     assert rows[0]['job_key'].startswith(json.loads(rows[-1]['needs'])[0] + '[')

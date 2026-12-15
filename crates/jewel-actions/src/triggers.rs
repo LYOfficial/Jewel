@@ -12,6 +12,13 @@ pub enum Triggers {
     Map(BTreeMap<String, Vec<String>>),
 }
 
+// Omitting `on` is allowed for a directly submitted workflow. Explicit null is not.
+pub(super) fn present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Triggers>, D::Error> {
+    Triggers::deserialize(deserializer).map(Some)
+}
+
 // A null event configuration is valid, but an explicit null paths filter is not.
 // Parse via Value to reject duplicate mapping keys and non-string scalars.
 impl<'de> Deserialize<'de> for Triggers {
@@ -104,13 +111,20 @@ impl Triggers {
         Ok(())
     }
 
-    pub fn matches(&self, event: &str, paths: &[String]) -> bool {
+    pub fn contains(&self, event: &str) -> bool {
         match self {
             Self::One(name) => name == event,
             Self::Many(entries) => entries.iter().any(|name| name == event),
+            Self::Map(entries) => entries.contains_key(event),
+        }
+    }
+
+    pub fn matches(&self, event: &str, paths: &[String]) -> bool {
+        match self {
             Self::Map(entries) => entries
                 .get(event)
                 .is_some_and(|patterns| changed_paths_match(patterns, paths)),
+            _ => self.contains(event),
         }
     }
 }
@@ -235,6 +249,9 @@ mod tests {
     #[test]
     fn invalid_filters_never_turn_into_unconditional_triggers() {
         for trigger in [
+            "",
+            "null",
+            "{}",
             "[]",
             "[push, push]",
             "[push, {}]",

@@ -2880,16 +2880,6 @@ async fn create_run_jobs(
     auth: server_access::Session,
     Json(request): Json<CreateRunJobsRequest>,
 ) -> impl IntoResponse {
-    enqueue_workflow(store, run_id, auth, request, None).await
-}
-
-async fn enqueue_workflow(
-    store: Store,
-    run_id: String,
-    auth: server_access::Session,
-    request: CreateRunJobsRequest,
-    source: Option<jewel_store::CheckSource>,
-) -> Response {
     let delegated_by = server_access::member(&auth).map(|u| u.user.id.as_str());
     if delegated_by.is_some() && request.trust_level != "presubmit" {
         return store_error(StoreError::Forbidden);
@@ -2904,21 +2894,6 @@ async fn enqueue_workflow(
                 .into_response()
         }
     };
-    let mut plan = match build_job_plan(&workflow) {
-        Ok(plan) => plan,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
-        }
-    };
-    if let Some(check) = &source {
-        if let Err(error) = workflow_checks::pin_plan(&mut plan, check, &run_id) {
-            return store_error(error);
-        }
-    }
     if !matches!(
         request.trust_level.as_str(),
         "presubmit" | "postsubmit" | "periodic"
@@ -2929,15 +2904,46 @@ async fn enqueue_workflow(
         )
             .into_response();
     }
-    let workflow_name = request
+    let name = request
         .workflow_name
-        .or(workflow.name)
-        .unwrap_or_else(|| "workflow".into());
+        .as_deref()
+        .or(workflow.name.as_deref())
+        .unwrap_or("workflow");
+    let rows = match workflow_rows(&workflow, name, &request.labels, None) {
+        Ok(rows) => rows,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response()
+        }
+    };
+    WorkflowBatch {
+        name,
+        rows,
+        trust: &request.trust_level,
+        runner: request.runner_server_id.as_deref(),
+        source: None,
+    }
+    .enqueue(&store, &run_id, delegated_by)
+    .await
+}
+
+fn workflow_rows(
+    workflow: &jewel_actions::Workflow,
+    workflow_name: &str,
+    extra_labels: &[String],
+    pin: Option<(&jewel_store::CheckSource, &str)>,
+) -> Result<Vec<WorkflowRow>, String> {
+    let mut plan = build_job_plan(workflow).map_err(|e| e.to_string())?;
+    if let Some((check, run)) = pin {
+        workflow_checks::pin_plan(&mut plan, check, run).map_err(|e| e.to_string())?;
+    }
+    if plan.is_empty() {
+        return Err("empty workflow".into());
+    }
     let mut rows = Vec::new();
     let mut expanded_bytes = 0usize;
     for job in plan {
         let mut labels = job.required_labels;
-        labels.extend(request.labels.iter().cloned());
+        labels.extend(extra_labels.iter().cloned());
         labels.sort();
         labels.dedup();
         let labels = json!(labels).to_string();
@@ -2956,9 +2962,7 @@ async fn enqueue_workflow(
             + step_env.len()
             + matrix.len();
         if rows.len() >= 256 || expanded_bytes > 8 * 1024 * 1024 {
-            return store_error(StoreError::InvalidValue(
-                "expanded workflow exceeds 256 jobs or 8 MiB".into(),
-            ));
+            return Err("expanded workflow exceeds 256 jobs or 8 MiB".into());
         }
         rows.push(WorkflowRow {
             id: uuid::Uuid::now_v7().to_string(),
@@ -2972,44 +2976,56 @@ async fn enqueue_workflow(
             skipped: job.skipped,
         });
     }
-    let jobs = rows
-        .iter()
-        .map(|row| {
-            (
-                row.id.as_str(),
-                CreateJobInput {
-                    run_id: &run_id,
-                    workflow_name: &workflow_name,
-                    job_key: &row.key,
-                    skipped: row.skipped,
-                    needs: &row.needs,
-                    matrix: &row.matrix,
-                    commands: &row.commands,
-                    env: &row.env,
-                    step_env: &row.step_env,
-                    required_labels: &row.labels,
-                    trust_level: &request.trust_level,
-                    runner_server_id: request.runner_server_id.as_deref(),
-                    max_attempts: 3,
-                },
+    Ok(rows)
+}
+
+struct WorkflowBatch<'a> {
+    name: &'a str,
+    rows: Vec<WorkflowRow>,
+    trust: &'a str,
+    runner: Option<&'a str>,
+    source: Option<&'a jewel_store::CheckSource>,
+}
+
+impl WorkflowBatch<'_> {
+    async fn enqueue(self, store: &Store, run_id: &str, delegated_by: Option<&str>) -> Response {
+        let jobs = self
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.id.as_str(),
+                    CreateJobInput {
+                        run_id,
+                        workflow_name: self.name,
+                        job_key: &row.key,
+                        skipped: row.skipped,
+                        needs: &row.needs,
+                        matrix: &row.matrix,
+                        commands: &row.commands,
+                        env: &row.env,
+                        step_env: &row.step_env,
+                        required_labels: &row.labels,
+                        trust_level: self.trust,
+                        runner_server_id: self.runner,
+                        max_attempts: 3,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        match store.enqueue_jobs(&jobs, delegated_by, self.source).await {
+            Ok(created) => (
+                StatusCode::CREATED,
+                Json(json!({"workflow": self.name, "items": created})),
             )
-        })
-        .collect::<Vec<_>>();
-    match store
-        .enqueue_jobs(&jobs, delegated_by, source.as_ref())
-        .await
-    {
-        Ok(created) => (
-            StatusCode::CREATED,
-            Json(json!({"workflow": workflow_name, "items": created})),
-        )
-            .into_response(),
-        Err(StoreError::Conflict) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"workflow_job_conflict"})),
-        )
-            .into_response(),
-        Err(error) => store_error(error),
+                .into_response(),
+            Err(StoreError::Conflict) => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"workflow_job_conflict"})),
+            )
+                .into_response(),
+            Err(error) => store_error(error),
+        }
     }
 }
 

@@ -77,24 +77,51 @@ impl Snapshot {
         Ok(files)
     }
 
-    fn definition(&self, path: &str, changes: &[String]) -> Result<String, String> {
+    fn plan(
+        &self,
+        path: &str,
+        changes: &[String],
+    ) -> Result<(CheckSource, Vec<WorkflowRow>), String> {
         let text =
             read_blob(&self.repo, &self.target, path, 256 * 1024).map_err(|e| e.to_string())?;
         let workflow = parse_workflow(&text).map_err(|e| e.to_string())?;
-        if !workflow
-            .triggers
-            .is_some_and(|on| on.matches("pull_request", changes))
-        {
-            return Err("pull_request trigger did not match".into());
+        let Some(triggers) = &workflow.triggers else {
+            return Err("event_mismatch".into());
+        };
+        if !triggers.contains("pull_request") {
+            return Err("event_mismatch".into());
         }
-        Ok(text)
+        if !triggers.matches("pull_request", changes) {
+            return Err("paths_mismatch".into());
+        }
+        let check = CheckSource {
+            pr_id: self.pr.id.clone(),
+            source_oid: self.source.clone(),
+            target_oid: self.target.clone(),
+            path: path.to_owned(),
+            batch: uuid::Uuid::now_v7().to_string(),
+        };
+        let run = self
+            .pr
+            .source_branch
+            .strip_prefix("agent/")
+            .unwrap_or_default();
+        let rows = workflow_rows(&workflow, path, &[], Some((&check, run)))?;
+        Ok((check, rows))
     }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ListOptions {
+    #[serde(default)]
+    results_only: bool,
 }
 
 pub(super) async fn list(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    Query(options): Query<ListOptions>,
 ) -> Result<Json<serde_json::Value>, Response> {
     let snapshot = Snapshot::load(&store, &id).await?;
     let member = server_access::member(&auth).map(|u| u.user.id.as_str());
@@ -102,8 +129,15 @@ pub(super) async fn list(
         .workflow_checks(&id, &snapshot.source, &snapshot.target, member)
         .await
         .map_err(store_error)?;
-    let mut response = json!({"source_oid":snapshot.source,"target_oid":snapshot.target,"items":checks,"workflows":[]});
+    let mut response = json!({"source_oid":snapshot.source,"target_oid":snapshot.target,"items":checks,"workflows":[],"dispatch":"closed"});
     if snapshot.pr.state == "open" {
+        response["dispatch"] = json!(store
+            .workflow_check_access(&id, member)
+            .await
+            .map_err(store_error)?);
+        if options.results_only {
+            return Ok(Json(response));
+        }
         let (files, modified) = tokio::task::spawn_blocking(move || -> Result<_, GitError> {
             let changes =
                 jewel_git::pull_request_paths(&snapshot.repo, &snapshot.target, &snapshot.source)?;
@@ -114,7 +148,7 @@ pub(super) async fn list(
             });
             let mut files = Vec::new();
             for path in snapshot.files()? {
-                let reason = snapshot.definition(&path, &changes).err();
+                let reason = snapshot.plan(&path, &changes).err();
                 files.push(json!({"path":path,"matches":reason.is_none(),"reason":reason}));
             }
             Ok((files, modified))
@@ -154,33 +188,28 @@ pub(super) async fn dispatch(
         })?
         .to_owned();
     let path = input.path.clone();
-    let workflow = tokio::task::spawn_blocking(move || -> Result<_, GitError> {
+    let (check, rows) = tokio::task::spawn_blocking(move || -> Result<_, GitError> {
         if !snapshot.files()?.contains(&path) {
             return Err(GitError::NotFound);
         }
         let changes =
             jewel_git::pull_request_paths(&snapshot.repo, &snapshot.target, &snapshot.source)?;
-        Ok(snapshot.definition(&path, &changes))
+        Ok(snapshot.plan(&path, &changes))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
     .map_err(git_edit_error)?
     .map_err(|s| store_error(StoreError::InvalidValue(s)))?;
-    let check = CheckSource {
-        pr_id: id,
-        source_oid: input.source_oid,
-        target_oid: input.target_oid,
-        path: input.path.clone(),
-        batch: uuid::Uuid::now_v7().to_string(),
-    };
-    let request = CreateRunJobsRequest {
-        workflow,
-        workflow_name: Some(input.path),
-        trust_level: default_job_trust_level(),
-        runner_server_id: input.runner_server_id,
-        labels: vec![],
-    };
-    Ok(enqueue_workflow(store, run, auth, request, Some(check)).await)
+    let member = server_access::member(&auth).map(|u| u.user.id.as_str());
+    Ok(WorkflowBatch {
+        name: &input.path,
+        rows,
+        trust: "presubmit",
+        runner: input.runner_server_id.as_deref(),
+        source: Some(&check),
+    }
+    .enqueue(&store, &run, member)
+    .await)
 }
 
 pub(super) fn pin_plan(

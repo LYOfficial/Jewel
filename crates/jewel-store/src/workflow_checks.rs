@@ -74,6 +74,26 @@ impl CheckSource {
 }
 
 impl Store {
+    /// Advisory only. Enqueue repeats both checks under its write lock.
+    pub async fn workflow_check_access(
+        &self,
+        pr: &str,
+        member: Option<&str>,
+    ) -> Result<&'static str, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let Some(run) = Self::pr_run(&mut tx, pr).await? else {
+            return Ok("unlinked");
+        };
+        if let Some(user) = member {
+            match super::server_access::check_run_server(&mut tx, &run.id, user, None, false).await
+            {
+                Err(StoreError::Forbidden) => return Ok("forbidden"),
+                result => result?,
+            }
+        }
+        Ok("available")
+    }
+
     pub async fn workflow_checks(
         &self,
         pr: &str,

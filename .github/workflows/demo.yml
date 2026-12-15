@@ -26,11 +26,17 @@ jobs:
           docker compose version
           docker compose -f docker-compose.yml -f scripts/compose-demo.yml --profile demo config --quiet
           sudo modprobe sch_netem
-      - name: Run all 16 scenarios and check for plaintext fixture keys
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python3 -m pip install playwright==1.65.2
+      - name: Run all 16 scenarios, browser handoff and fixture key checks
         env:
           JEWEL_HTTP_BIND: 127.0.0.1:33134
           JEWEL_E2E_URL: http://127.0.0.1:33134
           JEWEL_E2E_NETEM: '1'
+          JEWEL_E2E_BROWSER: '1'
+          JEWEL_E2E_BROWSER_CHANNEL: chrome
         run: sh scripts/e2e-demo.sh
       - name: Verify a stock installation and restore to a new volume
         env:

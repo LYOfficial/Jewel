@@ -19,6 +19,180 @@ api = fixture['api']
 m = json.loads((ROOT / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
 
 
+def check_task_dialog(base, page, member, admin, user, model):
+    endpoint = base + '/api/v1/task-runs'
+    repo = api('repositories', dict(owner='alice', name='draft', default_branch='trunk'), user, 201)['repository']
+    reviewer = api('models', dict(name='critic', model='demo-critic', base_url='https://fixture.invalid/v1',
+                                  api_key=secrets.token_hex(16)), admin, 201)['id']
+    before = api('bootstrap', token=user)
+    member.goto(base + '/#/r/alice~demo/settings')
+    member.reload()
+    launch = member.locator('.j-new-task')
+    launch.click()
+    dialog = member.locator('dialog.j-task')
+    title = dialog.locator('[name=title]')
+    expect(title).to_be_focused()
+    member.keyboard.press('Escape')
+    expect(launch).to_be_focused()
+    launch.click()
+    expect(dialog.locator('[name=repository] option:checked')).to_have_text('alice/demo')
+    submit = dialog.locator('button[type=submit]')
+    expect(dialog.locator('dl')).to_contain_text('demo')
+    title.fill('例' * 67)
+    expect(submit).to_be_disabled()
+    title.fill('Check task snapshots')
+    dialog.locator('textarea').fill('保留此说明')
+    member.once('dialog', lambda d: d.dismiss())
+    member.evaluate('location.hash="/runs"')
+    member.wait_for_url(base + '/#/r/alice~demo/settings')
+    expect(title).to_have_value('Check task snapshots')
+    # Hold back the old repository's response until the new preview is ready.
+    late = []
+    old_models = base + '/api/v1/repositories/alice/demo/models'
+    member.route(old_models, lambda route: late.append(route), times=1)
+    with member.expect_request(old_models):
+        dialog.get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(submit).to_be_disabled()
+    dialog.locator('[name=repository]').select_option(repo['id'])
+    expect(dialog.get_by_text('trunk', exact=True)).to_be_visible()
+    expect(dialog.get_by_text(m['taskNoCoder'])).to_be_visible()
+    late[0].fulfill(json=api('repositories/alice/demo/models', token=user))
+    dialog.locator('.j-task-mode').last.click()
+    expect(submit).to_be_disabled()
+    expect(dialog.locator('dl')).to_have_count(0)
+    dialog.locator('[name=repository]').select_option(label='alice/demo')
+    dialog.locator('summary').click()
+    policy = dialog.locator('[name=merge_policy]')
+    expect(policy.locator('option[value=auto]')).to_have_count(0)
+    policy.select_option('agent_plus_human')
+    expect(dialog.get_by_role('alert')).to_have_text(m['taskReviewerNeeded'])
+    policy.select_option('human_required')
+    dialog.locator('[name=tester_harness]').select_option('minimal@1')
+    limit = dialog.locator('[name=max_rework]')
+    limit.fill('21')
+    expect(submit).to_be_disabled()
+    limit.fill('0')
+    expect(submit).to_be_enabled()
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        dialog.locator('header select').select_option(lang)
+        expect(title).to_have_value('Check task snapshots')
+        expect(dialog.locator('dl')).to_contain_text('minimal@1')
+        assert dialog.evaluate('el=>[el, el.querySelector(".j-task-scroll")].every(e=>e.scrollWidth<=e.clientWidth)')
+    # Rebind after preview. No orphan Task should survive the rejected first Run.
+    with urlopen(Request(base + '/api/v1/repositories/alice/demo/models', json.dumps(dict(coder=model, reviewer=reviewer)).encode(),
+                         {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + admin}, method='PUT')) as r:
+        assert r.status == 200
+    with member.expect_response(endpoint) as stale:
+        submit.click()
+    assert stale.value.status == 409
+    expect(dialog.get_by_role('alert')).to_have_text(m['taskChanged'])
+    expect(dialog.locator('dl')).to_contain_text('demo-critic')
+    assert api('bootstrap', token=user)['tasks'] == before['tasks']
+    policy.select_option('agent_plus_human')
+    if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+        for width, height in ((1440, 1000), (375, 812)):
+            member.set_viewport_size(dict(width=width, height=height))
+            member.evaluate('v=>document.documentElement.dataset.theme=v', 'dark' if width == 375 else 'light')
+            dialog.locator('.j-task-scroll').evaluate('e=>e.scrollTop=e.scrollHeight')
+            member.screenshot(path=Path(folder) / f'task-{width}.png')
+    # Drop only the response after SQLite committed; retry must resolve the same run.
+    receipts = []
+
+    def lose_receipt(route):
+        response = route.fetch()
+        receipts.append((route.request.post_data_json, response.json()))
+        route.abort()
+
+    member.route(endpoint, lose_receipt, times=1)
+    submit.click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['taskUncertain'])
+    expect(title).to_be_disabled()
+    # A proxy may reject subsequent retries before they reach the server.
+    rejections = (429, 403, 409)
+    codes = iter(rejections)
+    member.route(endpoint, lambda route: route.fulfill(status=next(codes), json={}), times=len(rejections))
+    for status in rejections:
+        with member.expect_response(endpoint) as rejected:
+            submit.click()
+        assert rejected.value.status == status and rejected.value.request.post_data_json == receipts[0][0]
+        expect(dialog.get_by_role('alert')).to_have_text(m['taskUncertain'])
+        expect(submit).to_have_text(m['retry'])
+        expect(title).to_be_disabled()
+    warnings = []
+    member.once('dialog', lambda d: (warnings.append(d.message), d.dismiss()))
+    member.keyboard.press('Escape')
+    assert warnings == [m['taskLeaveUnconfirmed']]
+    with member.expect_response(endpoint) as retried:
+        submit.click()
+    original, run = receipts[0]
+    assert retried.value.request.post_data_json == original and retried.value.json() == run
+    assert run['state'] == 'Created'
+    member.wait_for_url(base + '/#/run/' + run['id'])
+    after = api('bootstrap', token=user)
+    for key in ('tasks', 'runs'):
+        assert len(after[key]) == len(before[key]) + 1
+    task = api('tasks/' + run['task_id'], token=user)
+    assert task['merge_policy'] == 'agent_plus_human' and task['max_rework'] == 0 and task['description'] == '保留此说明'
+    pinned = api('runs/' + run['id'] + '/models', token=user)['items']
+    assert [(r['role'], r['model_id']) for r in pinned] == [('coder', model), ('reviewer', reviewer), ('tester', model)]
+    assert pinned[-1]['harness'] == 'minimal@1'
+    for change in (dict(owner='bob'), dict(merge_policy='auto')):
+        api('task-runs', dict(original, task=dict(original['task'], **change)), user, 403)
+    page.goto(base + '/#/r/alice~demo/settings')
+    page.reload()
+    page.locator('.j-new-task').click()
+    form = page.locator('dialog.j-task')
+    form.locator('[name=title]').fill('Single auto candidate')
+    form.locator('summary').click()
+    form.locator('[name=merge_policy]').select_option('auto')
+    with page.expect_response(endpoint) as created:
+        form.locator('[type=submit]').click()
+    automatic = api('tasks/' + created.value.json()['task_id'], token=admin)
+    assert automatic['mode'] == 'single' and automatic['merge_policy'] == 'auto' and automatic['max_rework'] == 2
+    print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
+
+
+def check_account_change(member, base, password):
+    # Keep a dirty task open while another tab signs out and changes user.
+    member.set_viewport_size(dict(width=375, height=812))
+    member.goto(base + '/#/r/alice~demo/settings')
+    member.locator('.j-new-task').click()
+    dialog = member.locator('dialog.j-task')
+    title = dialog.locator('[name=title]')
+    title.fill('Do not send this draft as another user')
+    submit = dialog.locator('[type=submit]')
+    expect(submit).to_be_enabled()
+    other = member.context.new_page()
+    other.goto(base + '/#/settings')
+    attempts = []
+    member.route(base + '/api/v1/task-runs', lambda route: (attempts.append(True), route.abort()))
+    prompts = []
+
+    def keep_draft(prompt):
+        prompts.append(prompt.type)
+        prompt.dismiss()
+
+    member.on('dialog', keep_draft)
+    try:
+        other.get_by_role('button', name=m['signOutOfThisBrowser']).click()
+        other.locator('[autocomplete=current-password]').fill(password)
+        other.get_by_role('button', name=m['signIn'], exact=True).click()
+        other.locator('a[href="#/admin"]').first.wait_for(state='attached')
+        member.bring_to_front()
+        submit.click()
+        expect(dialog.get_by_role('alert')).to_have_text(m['sessionChanged'])
+        expect(title).to_have_value('Do not send this draft as another user')
+        assert not attempts and 'beforeunload' in prompts
+    finally:
+        member.remove_listener('dialog', keep_draft)
+        other.close()
+    member.once('dialog', lambda d: d.accept())
+    member.reload()
+    member.locator('a[href="#/admin"]').first.wait_for(state='attached')
+    expect(dialog).to_have_count(0)
+    print('Cross-tab sign-out and account switch: cancelled reload preserved draft, no task sent, reload adopted new login OK')
+
+
 def check_guidance(directory, base, member, worker, user, manager, alice):
     task = api('tasks', dict(owner='alice', repository='demo', title='Check roles', mode='group'), user, 201)
     run = api(f"tasks/{task['id']}/runs", {}, user, 201)['id']
@@ -160,7 +334,14 @@ def check_workspace_editor(member, base, lease, first):
 
     def snap(width, height):
         page.set_viewport_size(dict(width=width, height=height))
-        assert dialog.evaluate('el=>el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().bottom<=innerHeight')
+        if width < 820:
+            expect(dialog.locator('footer button').first).to_be_in_viewport(ratio=1)
+            assert dialog.locator('footer button, footer label').evaluate_all('''els => els.every(el => {
+                const b = el.getBoundingClientRect();
+                return b.height >= 44 && b.width >= 44 && b.bottom <= innerHeight && b.right <= innerWidth;
+            })''')
+        assert dialog.evaluate('''el=>[el, el.querySelector('footer'), el.querySelector('.j-workspace-body')]
+            .every(node => node.scrollWidth<=node.clientWidth) && el.getBoundingClientRect().bottom<=innerHeight''')
         if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
             page.screenshot(path=Path(folder) / f'workspace-{width}.png')
 
@@ -201,6 +382,15 @@ def check_workspace_editor(member, base, lease, first):
     expect(dialog.get_by_text(m['workspaceSaved'])).to_be_visible()
     assert files['src/demo.py'] == 'return 31\r\n'
     include.check()
+    button('workspaceReopen').click()
+    expect(include).to_be_enabled()
+    expect(include).to_be_checked()
+    files['src/demo.py'] = 'return 32\r\n'
+    button('workspaceReopen').click()
+    expect(field).to_contain_text('return 32')
+    expect(include).not_to_be_checked()
+    expect(dialog.get_by_role('status')).to_have_text(m['workspaceReselect'])
+    include.check()
     dialog.locator('textarea').fill('继续执行')
     title = dialog.locator('aside input')
     title.fill('测'*167)
@@ -213,19 +403,27 @@ def check_workspace_editor(member, base, lease, first):
         expect(title).to_have_value('人工校对')
     snap(1440, 900)
     page.evaluate('document.documentElement.dataset.theme="dark"')
+    expect(dialog.locator('footer label')).to_have_count(0)
+    page.set_viewport_size(dict(width=375, height=812))
+    expect(dialog.locator('footer label')).to_be_visible()
+    expect(dialog.get_by_text(m['workspaceMultiple'])).to_be_visible()
     snap(375, 812)
     expect(button('workspaceReview')).to_be_disabled()
     expect(field).to_have_attribute('contenteditable', 'false')
     page.set_viewport_size(dict(width=960, height=768))
+    dialog.locator('.j-workspace-jump').press('Enter')
+    expect(title).to_be_focused()
+    expect(title).to_be_in_viewport(ratio=1)
     button('workspaceReview').click()
     expect(button('editBack')).to_be_focused()
     expect(field).to_have_attribute('contenteditable', 'false')
     expect(field).to_contain_text('确认修改')
     dialog.get_by_role('button', name='src/demo.py').click()
-    expect(field).to_contain_text('return 31')
+    expect(field).to_contain_text('return 32')
     expect(dialog.locator('.cm-deletedChunk')).to_contain_text('return 1')
     snap(960, 768)
     page.keyboard.press('Escape')
+    expect(button('workspaceReview')).to_be_focused()
     assert not commits
     button('workspaceReview').click()
     button('workspaceCommit').click()
@@ -249,6 +447,21 @@ def check_workspace_editor(member, base, lease, first):
         page.get_by_role('button', name=m['workspaceEdit']).click()
         dialog.get_by_role('button', name='说明.md').click()
         include.check()
+        if lost:
+            field.click()
+            page.keyboard.press('Control+Home')
+            page.keyboard.insert_text('已')
+            expect(include).to_be_disabled()
+            snap(360, 740)
+            button('workspaceSave').click()
+            expect(include).not_to_be_checked()
+            expect(dialog.get_by_role('status')).to_have_text(m['workspaceReselect'])
+            assert files['说明.md'] == '已确认修改\n'
+            snap(768, 1024)
+            include.check()
+        dialog.locator('.j-workspace-jump').click()
+        expect(title).to_be_focused()
+        expect(title).to_be_in_viewport(ratio=1)
         title.fill('人工校对')
         dialog.locator('textarea').fill('继续执行')
         button('workspaceReview').click()
@@ -853,6 +1066,9 @@ def exercise(directory, admin, password, browser):
     print('Mobile node comparison, cancel, digest confirmation and stale result invalidation OK')
     assert not errors, errors
     print('Server-specific check history, 375px expansion and three localized failure states OK')
+    check_task_dialog(base, page, member, admin, user, model)
+    check_account_change(member, base, password)
+    assert not errors, errors
 
 
 if __name__ == '__main__':

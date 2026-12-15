@@ -64,6 +64,7 @@ alone does not return a new source snapshot.
 | GET | `/api/v1/tasks` | List Tasks |
 | GET | `/api/v1/tasks/{id}` | Read a Task, including deployment failure context for a follow-up |
 | POST | `/api/v1/tasks` | Create a Task |
+| POST | `/api/v1/task-runs` | [Create a Task with its first Run](#atomic-task-creation), checking the displayed repository and role bindings. |
 | GET | `/api/v1/pull-requests` | List persisted Pull Requests |
 | POST | `/api/v1/pull-requests` | Create a Pull Request |
 | GET | `/api/v1/pull-requests/{id}` | Read a Pull Request; a verified Agent publication adds `publication: {run_id, source_oid, checkpoint}` for the latest published revision |
@@ -184,6 +185,14 @@ Use `instance`, `organization:acme` (registered organization slug) or `repositor
 Creating a Run snapshots the bindings and records a `models.selected` event. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching profile selected for that Run; Runs created without bindings retain instance-profile access only. The selection does not start an Agent.
 
 `health` counts `samples`, `steps`, `tool_parse_failures`, `edit_failures` and `loops` for up to 50 role attempts with the current Harness since the last selection. More than 10% parse failures over at least 20 steps flags `needs_retest`. Selection resets the window, not the usage history. A report with `usage.unsettled` may omit provider charges for an unanswered request.
+
+### Atomic Task creation
+
+`POST /api/v1/task-runs` takes `{request_id,task,preview}`. Use a fresh 32-character hexadecimal request ID per submission. `task` contains `owner`, `repository`, `title` (1–200 UTF-8 bytes, nonblank), optional `description` (≤100000 bytes), `mode` (`single` by default or `group`), `merge_policy` (`human_required` by default, `agent_plus_human` or `auto`) and `max_rework` (0–20, default 2). Members can only create tasks on personal repositories.
+
+Send `preview` with `repository_id`, `default_branch` and `models` (the ordered `items` from the repository models endpoint, including an empty array if unbound). A group requires a coder and may set `preview.tester_harness` to override the tester's inherited Harness. Both `agent_plus_human` and `auto` need a coder and reviewer. `auto` requires a superadmin session and distinct profiles; confirming the test command and dispatching remain separate actions. The branch name is checked at creation; this does not reserve a Git revision.
+
+Success returns 201 with the Run, including its `task_id`. The initial Run, model snapshots, child records, events and Task commit together. Retry an unconfirmed submission with the same ID and fields as the same actor to read the original Run, even after model changes. A mismatched preview or reusing the ID with different fields returns 409 `task_preview_changed`; check the latest settings before a fresh submission.
 
 ### Native Agent dispatch
 

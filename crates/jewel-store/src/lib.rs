@@ -54,8 +54,10 @@ mod reviewer;
 mod server_access;
 pub use server_access::ServerGrant;
 mod ssh_keys;
+mod task_runs;
 pub use reviewer::ReviewClaim;
 pub use ssh_keys::PersonalKey;
+pub use task_runs::TaskPreview;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -421,7 +423,7 @@ pub struct ImportItemRecord {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CreateTaskInput<'a> {
     pub owner: &'a str,
     pub repository: &'a str,
@@ -689,6 +691,7 @@ impl Store {
         }
         sqlx::query("CREATE TABLE IF NOT EXISTS model_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL, model TEXT NOT NULL, protocol TEXT NOT NULL, scope TEXT NOT NULL, harness TEXT NOT NULL, adaptation_status TEXT NOT NULL, api_key_last4 TEXT NOT NULL DEFAULT '', api_key_ciphertext TEXT NOT NULL DEFAULT '')").execute(&pool).await?;
         models::migrate(&pool).await?;
+        task_runs::migrate(&pool).await?;
         let model_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('model_profiles')")
                 .fetch_all(&pool)
@@ -1495,6 +1498,17 @@ impl Store {
         id: &str,
         input: &CreateTaskInput<'_>,
     ) -> Result<TaskRecord, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let task = Self::insert_task(&mut tx, id, input).await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    async fn insert_task(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+        input: &CreateTaskInput<'_>,
+    ) -> Result<TaskRecord, StoreError> {
         if input.title.trim().is_empty()
             || input.title.len() > 200
             || input.description.len() > 100_000
@@ -1513,23 +1527,24 @@ impl Store {
         if input.max_rework > 20 {
             return Err(StoreError::InvalidValue("max rework".into()));
         }
-        let repository: (String, String, String) =
-            sqlx::query_as("SELECT id, owner, name FROM repositories WHERE owner = ? AND name = ?")
+        let repository: String =
+            sqlx::query_scalar("SELECT id FROM repositories WHERE owner = ? AND name = ?")
                 .bind(input.owner)
                 .bind(input.repository)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut **tx)
                 .await?
                 .ok_or(StoreError::NotFound)?;
-        sqlx::query("INSERT INTO tasks (id, repository_id, title, description, mode, merge_policy, max_rework) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        Ok(sqlx::query_as("INSERT INTO tasks (id, repository_id, title, description, mode, merge_policy, max_rework) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *, ? AS repository_owner, ? AS repository_name")
             .bind(id)
-            .bind(repository.0)
+            .bind(repository)
             .bind(input.title)
             .bind(input.description)
             .bind(input.mode)
             .bind(input.merge_policy)
             .bind(input.max_rework)
-            .execute(&self.pool).await?;
-        self.task(id).await
+            .bind(input.owner)
+            .bind(input.repository)
+            .fetch_one(&mut **tx).await?)
     }
 
     pub async fn task(&self, id: &str) -> Result<TaskRecord, StoreError> {
@@ -2049,23 +2064,37 @@ impl Store {
     ) -> Result<RunRecord, StoreError> {
         let task = self.task(task_id).await?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("INSERT INTO runs (id, task_id, state) VALUES (?, ?, 'Created')")
-            .bind(id)
-            .bind(task_id)
-            .execute(&mut *transaction)
-            .await?;
+        let run = Self::insert_run(&mut transaction, id, &task, tester_harness).await?;
+        transaction.commit().await?;
+        Ok(run)
+    }
+
+    async fn insert_run(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+        task: &TaskRecord,
+        tester_harness: Option<&str>,
+    ) -> Result<RunRecord, StoreError> {
+        let task_id = &task.id;
+        let run = sqlx::query_as(
+            "INSERT INTO runs (id, task_id, state) VALUES (?, ?, 'Created') RETURNING *",
+        )
+        .bind(id)
+        .bind(task_id)
+        .fetch_one(&mut **transaction)
+        .await?;
         sqlx::query("INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, 0, 'Created', 'run created')")
-            .bind(id).execute(&mut *transaction).await?;
+            .bind(id).execute(&mut **transaction).await?;
         sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
             .bind(
                 serde_json::json!({"event":"run.created", "actor":audit_actor(), "run_id":id,
                 "task_id":task_id,"sequence":0})
                 .to_string(),
             )
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?;
         models::snapshot(
-            &mut transaction,
+            transaction,
             id,
             &task.repository_id,
             task.mode == "group",
@@ -2081,12 +2110,11 @@ impl Store {
                 .bind(id)
                 .bind(role)
                 .bind("Created")
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await?;
             }
         }
-        transaction.commit().await?;
-        self.run(id).await
+        Ok(run)
     }
 
     pub async fn run_children(&self, run_id: &str) -> Result<Vec<RunChildRecord>, StoreError> {
@@ -4632,6 +4660,93 @@ mod tests {
                 .await?;
         }
         Ok((store, path))
+    }
+
+    #[tokio::test]
+    async fn task_run_rejects_stale_previews_and_replays_after_rebinding() -> Result<(), StoreError>
+    {
+        let (store, path) = dispatch_fixture().await?;
+        let input = CreateTaskInput {
+            owner: "acme",
+            repository: "api",
+            title: "Test version",
+            description: "",
+            mode: "group",
+            merge_policy: "agent_plus_human",
+            max_rework: 0,
+        };
+        let key = "1234567890abcdef1234567890abcdef";
+        let mut preview = TaskPreview {
+            repository_id: "repo".into(),
+            default_branch: "main".into(),
+            models: store
+                .set_repository_models("acme", "api", "model", None, "admin")
+                .await?,
+            tester_harness: Some("jewel-native@1".into()),
+        };
+        assert!(matches!(
+            store.create_task_run(key, &input, &preview).await,
+            Err(StoreError::InvalidValue(_))
+        ));
+        let bindings = store
+            .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+            .await?;
+        assert!(matches!(
+            store.create_task_run(key, &input, &preview).await,
+            Err(StoreError::Conflict)
+        ));
+        preview.models = bindings;
+        preview.default_branch = "moved".into();
+        assert!(matches!(
+            store.create_task_run(key, &input, &preview).await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.tasks().await?.len(), 1);
+        assert!(store.runs().await?.is_empty());
+        preview.default_branch = "main".into();
+        let (a, b) = tokio::join!(
+            store.create_task_run(key, &input, &preview),
+            store.create_task_run(key, &input, &preview)
+        );
+        let run = a?;
+        assert_eq!(run, b?);
+        store
+            .set_repository_models("acme", "api", "critic", None, "admin")
+            .await?;
+        assert_eq!(run, store.create_task_run(key, &input, &preview).await?);
+        assert_eq!(store.task_for_run(&run.id).await?.max_rework, 0);
+        assert_eq!(store.run_children(&run.id).await?.len(), 2);
+        assert_eq!(store.run_events(&run.id).await?.len(), 2);
+        assert_eq!(
+            store.run_models(&run.id).await?[2].harness,
+            "jewel-native@1"
+        );
+        assert!(matches!(
+            store
+                .create_task_run(
+                    key,
+                    &CreateTaskInput {
+                        max_rework: 1,
+                        ..input.clone()
+                    },
+                    &preview
+                )
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            with_request_actor(
+                "another".into(),
+                store.create_task_run(key, &input, &preview)
+            )
+            .await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.tasks().await?.len(), 2);
+        assert_eq!(store.runs().await?.len(), 1);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

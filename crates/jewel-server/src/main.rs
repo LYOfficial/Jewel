@@ -272,6 +272,7 @@ async fn serve() -> Result<()> {
             post(repository_commit),
         )
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
+        .route("/api/v1/task-runs", post(create_task_run))
         .route(
             "/api/v1/repositories/{owner}/{repo}/issues",
             get(list_issues).post(create_issue),
@@ -2376,6 +2377,52 @@ async fn get_task(State(store): State<Store>, Path(id): Path<String>) -> Respons
     }
 }
 
+impl CreateTaskRequest {
+    fn input(&self) -> CreateTaskInput<'_> {
+        CreateTaskInput {
+            owner: &self.owner,
+            repository: &self.repository,
+            title: &self.title,
+            description: &self.description,
+            mode: &self.mode,
+            merge_policy: &self.merge_policy,
+            max_rework: self.max_rework,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTaskRunRequest {
+    request_id: String,
+    task: CreateTaskRequest,
+    preview: jewel_store::TaskPreview,
+}
+
+async fn create_task_run(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    Json(request): Json<CreateTaskRunRequest>,
+) -> Response {
+    if server_access::member(&auth).is_some_and(|u| u.user.username != request.task.owner)
+        || (request.task.merge_policy == "auto" && !auth.is_some_and(|u| u.is_superadmin))
+    {
+        return store_error(StoreError::Forbidden);
+    }
+    match store
+        .create_task_run(&request.request_id, &request.task.input(), &request.preview)
+        .await
+    {
+        Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
+        Err(StoreError::Conflict) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"task_preview_changed"})),
+        )
+            .into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
 async fn create_task(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -2385,21 +2432,7 @@ async fn create_task(
         return store_error(StoreError::Forbidden);
     }
     let id = uuid::Uuid::now_v7().to_string();
-    match store
-        .create_task(
-            &id,
-            &CreateTaskInput {
-                owner: &request.owner,
-                repository: &request.repository,
-                title: &request.title,
-                description: &request.description,
-                mode: &request.mode,
-                merge_policy: &request.merge_policy,
-                max_rework: request.max_rework,
-            },
-        )
-        .await
-    {
+    match store.create_task(&id, &request.input()).await {
         Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
         Err(error) => store_error(error),
     }

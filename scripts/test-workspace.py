@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -52,12 +54,16 @@ def start():
                              description='Preserve the intermediate test edit', merge_policy='agent_plus_human'), 201)
     path = 'runs/' + api('tasks/' + task['id'] + '/runs', {}, 201)['id']
     api(path + '/dispatch', {}, 202)
+    wait_for_provider()
+    return path
+
+
+def wait_for_provider():
     compose('mock-llm', 'python', '-c', '''import time,pathlib
 deadline=time.monotonic()+30
 while not pathlib.Path('/tmp/handoff').exists():
     assert time.monotonic()<deadline
     time.sleep(.1)''')
-    return path
 
 
 run = start()
@@ -112,6 +118,30 @@ def events_of(kind):
     return [e for e in events if e.get('kind') == kind]
 
 
+def verify_publication(base, returned):
+    human = returned['commit_id']
+    assert returned['status'] == 'returned' and returned['diff_summary'] == 'test_health.py +1 -1'
+    assert git('log', '-1', '--format=%an|%cn|%s|%P', human) == f'admin|admin|Verify the health test|{base}'
+    assert git('show', human + ':test_health.py') == edited.strip()
+    assert git('rev-parse', f"refs/jewel/handoffs/{returned['id']}/{human}") == human
+    review, = wait_for(lambda: events_of('review.completed'))
+    roles = {m['role']: m['model_id'] for m in api(run + '/models')['items']}
+    assert review['verdict'] == 'approve' and review['model_id'] == roles['reviewer'] != roles['coder']
+    assert api(run)['rework_count'] == 0 and api(run)['state'] == 'Reviewing'
+    first, second = events_of('agent.checkout')
+    assert first['attempt'] != second['attempt'] and [first['data']['base'], second['data']['base']] == [base, human]
+    record, = events_of('workspace.committed')
+    assert api(run + '/takeover')['takeover'] == returned
+    assert record['commit_id'] == human and record['attempt'] == first['attempt'] == returned['workspace_attempt']
+    published, = events_of('agent.published')
+    checkpoint, = events_of('checkpoint.appended')
+    source = published['source_oid']
+    assert source == checkpoint['business_commit'] == git('rev-parse', 'agent/' + run.split('/')[1])
+    assert git('rev-parse', source + '^') == human and git('rev-parse', 'main') == base
+    assert git('show', source + ':test_health.py') == edited.strip()
+    assert git('diff', '--name-only', human, source) == 'handoff.md'
+
+
 run = start()
 lock = run + '/takeover'
 try:
@@ -144,31 +174,116 @@ try:
     assert not events_of('workspace.committed')
     result = api(commit, submit)
     returned = result['takeover']
-    human = returned['commit_id']
     assert returned['workspace_attempt'] == workspace['attempt']
-    assert returned['status'] == 'returned' and returned['diff_summary'] == 'test_health.py +1 -1'
-    assert git('log', '-1', '--format=%an|%cn|%s|%P', human) == f'admin|admin|Verify the health test|{base}'
-    assert git('show', human + ':test_health.py') == edited.strip()
-    assert git('rev-parse', f'refs/jewel/handoffs/{lease}/{human}') == human
+    assert returned['id'] == lease
     api(commit, submit, 409)
     api(lock + '/list', listing, 409)
     api(lock + '/file', request, 409)
 finally:
     compose('mock-llm', 'rm', '-f', '/tmp/handoff')
 
-review, = wait_for(lambda: events_of('review.completed'))
-assert review['verdict'] == 'approve'
-assert api(run)['rework_count'] == 0 and api(run)['state'] == 'Reviewing'
-first, second = events_of('agent.checkout')
-assert first['attempt'] != second['attempt'] and [first['data']['base'], second['data']['base']] == [base, human]
-record, = events_of('workspace.committed')
-assert api(lock)['takeover'] == returned
-assert record['commit_id'] == human and record['attempt'] == first['attempt']
-published, = events_of('agent.published')
-checkpoint, = events_of('checkpoint.appended')
-source = published['source_oid']
-assert source == checkpoint['business_commit'] == git('rev-parse', 'agent/' + run.split('/')[1])
-assert git('rev-parse', source + '^') == human and git('rev-parse', 'main') == base
-assert git('show', source + ':test_health.py') == edited.strip()
-assert git('diff', '--name-only', human, source) == 'handoff.md'
+verify_publication(base, returned)
 print('Human Git parent, private checkout, fresh attempt, combined review and single publication OK')
+
+
+def browser_handoff(browser, account):
+    from playwright.sync_api import expect
+
+    global run
+    url = sys.argv[1]
+    assert urlsplit(url).hostname in ('127.0.0.1', 'localhost', '::1')
+    messages = json.loads((Path(__file__).resolve().parents[1] / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
+    page = browser.new_page(viewport={'width': 1440, 'height': 960}, locale='zh-CN')
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+
+    def button(key):
+        return page.get_by_role('button', name=messages[key], exact=True)
+
+    page.goto(url)
+    page.locator('[autocomplete=username]').fill(account['username'])
+    page.locator('[autocomplete=current-password]').fill(account['password'])
+    button('signIn').click()
+    expect(page.locator('aside a[title="admin"]')).to_be_visible()
+    page.locator('main > header').get_by_role('button', name=messages['newTask'], exact=True).click()
+    form = page.locator('dialog.j-task')
+    form.locator('[name=repository]').select_option(label='acme/e2e-api')
+    form.locator('[name=title]').fill('Workspace handoff')
+    form.locator('textarea').fill('Preserve the intermediate test edit')
+    expect(form.locator('dl')).to_contain_text('mock-agent')
+    expect(form.locator('dl')).to_contain_text('mock-reviewer')
+    form.locator('summary').click()
+    form.locator('[name=merge_policy]').select_option('agent_plus_human')
+    with page.expect_response(url + '/api/v1/task-runs') as created:
+        form.locator('button[type=submit]').click()
+    assert created.value.status == 201
+    run = 'runs/' + created.value.json()['id']
+    endpoint = url + '/api/v1/' + run
+    page.wait_for_url(url + '/#/run/' + run.split('/')[1])
+    assert created.value.request.post_data_json['preview']['models'] == api(run + '/models')['items']
+    with page.expect_response(endpoint + '/dispatch') as dispatched:
+        button('dispatchAgent').click()
+    assert dispatched.value.status == 202
+    wait_for_provider()
+    expect(page.locator('.j-run-code [data-change=added]')).to_contain_text('print("agent pending")', timeout=15000)
+    preview = api(run)['takeover_preview']
+    assert preview['state'] == 'Working'
+    attempt = preview['attempt']
+    directory, = [p for p in compose('sshd-worker', 'ls', root).splitlines() if p.startswith(attempt + '-')]
+    original = root + directory + '/repo/test_health.py'
+    assert compose('sshd-worker', 'cat', original) == pending
+    button('takeOver').click()
+    with page.expect_response(lambda r: r.url == endpoint + '/takeover' and r.request.method == 'POST') as acquired:
+        button('confirmTakeover').click()
+    assert acquired.value.status == 201 and acquired.value.request.post_data_json['expected'] == preview
+    lease = acquired.value.json()['takeover']['id']
+    button('workspaceEdit').click(timeout=20000)
+    dialog = page.locator('dialog.j-workspace')
+    expect(dialog.locator('nav [title="test_health.py"]')).to_have_count(2)
+    dialog.locator('nav [title="test_health.py"]').last.click()
+    field = dialog.locator('.cm-content')
+    expect(field).to_contain_text('agent pending')
+    include = dialog.get_by_role('checkbox', name=messages['workspaceSelect'])
+    include.check()
+    field.click()
+    page.keyboard.press('Control+a')
+    page.keyboard.insert_text(edited)
+    with page.expect_response(endpoint + '/takeover/file') as saved:
+        button('workspaceSave').click()
+    digest = hashlib.sha256(edited.encode()).hexdigest()
+    assert saved.value.status == 200 and saved.value.json()['sha256'] == digest
+    assert compose('sshd-worker', 'cat', original) == edited
+    expect(include).not_to_be_checked()
+    include.check()
+    dialog.locator('aside input').fill('Verify the health test')
+    dialog.locator('textarea').fill('Keep the human edit')
+    button('workspaceReview').click()
+    expect(field).to_contain_text('人工核验通过')
+    expect(dialog.locator('.cm-deletedChunk')).to_contain_text('health version OK')
+    with page.expect_response(endpoint + '/takeover/commit') as result:
+        button('workspaceCommit').click()
+    assert result.value.status == 200 and result.value.headers['cache-control'] == 'private, no-store'
+    assert result.value.request.post_data_json['files'] == {'test_health.py': digest}
+    returned = result.value.json()['takeover']
+    assert returned['id'] == lease and returned['workspace_attempt'] == attempt
+    expect(dialog).to_have_count(0)
+    page.locator('summary').filter(has_text='admin').click()
+    expect(page.locator('details pre').filter(has_text=returned['commit_id'])).to_be_visible()
+    verify_publication(base, returned)
+    expect(page.locator('.j-run-code')).to_contain_text('Verified the human edit.')
+    expect(button('workspaceEdit')).to_have_count(0)
+    assert not errors, errors
+    page.close()
+    print('Chromium: login, atomic task, live edit, same SSH checkout, reviewed Git handoff and resumption OK')
+
+
+if os.getenv('JEWEL_E2E_BROWSER') == '1':
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel=os.getenv('JEWEL_E2E_BROWSER_CHANNEL'))
+        try:
+            browser_handoff(browser, json.loads(sys.stdin.readline()))
+        finally:
+            compose('mock-llm', 'rm', '-f', '/tmp/handoff')
+            browser.close()

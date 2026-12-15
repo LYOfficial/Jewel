@@ -5,12 +5,12 @@ import {
   useLanguage,
   type Translator,
   asError,
-  MessageError,
   useErrorText,
   useFeedback,
   LanguagePicker,
   LanguageProvider,
   ApiError,
+  MessageError,
   parseDate,
 } from "../i18n";
 import {
@@ -27,6 +27,7 @@ import {
 } from "react";
 import { Icon, type IconName } from "./Icon";
 import { subscribe, type ReplayState } from "./replay";
+import { saveSession, sessionToken } from "./session";
 import { RunPanels, type RunTab } from "./RunPanels";
 import { collectTools } from "./toolHistory";
 import type { GroupEventData } from "./GroupHistory";
@@ -48,6 +49,7 @@ const VirtualLog = lazy(() =>
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
 const RunGuidance = lazy(() => import("./RunGuidance"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
+const TaskDialog = lazy(() => import("./TaskDialog"));
 const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
 const RepoFile = lazy(() => import("./RepoFile"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
@@ -60,7 +62,7 @@ const ProxyPanel = lazy(() => import("./ProxyPanel").then((m) => ({ default: m.P
 const ImportPage = lazy(() => import("./ImportPage").then((m) => ({ default: m.ImportPage })));
 const HistoricalPull = lazy(() => import("./ImportPage").then((m) => ({ default: m.HistoricalPull })));
 
-type Repository = {
+export type Repository = {
   id: string;
   owner: string;
   name: string;
@@ -69,13 +71,13 @@ type Repository = {
   created_at: string;
 };
 type TreeEntry = { name: string; kind: string; mode: string; object_id: string };
-type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
+export type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
 declare global {
   interface Window {
     jewelBootstrap?: (token: string | null) => Promise<Response | null> | null;
   }
 }
-type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
+export type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
 type NodeUpdate = { installed_sha256: string; bundled_sha256: string };
 type ProbeAction = "probe" | "install" | NodeUpdate;
 type Probe = {
@@ -236,8 +238,8 @@ type DiffSummary = {
 type Status = { name: string; status: string; version: string; git_ssh?: { port: number; fingerprint: string } | null };
 type User = { id: string; username: string; display_name: string; kind: string; created_at: string };
 type AuthResult = { token: string; user: User; is_superadmin: boolean; must_change_password: boolean };
-type FormModalName = "task" | "repo" | "server" | "model";
-type ModalName = FormModalName | "token" | "clone" | "notifications";
+type FormModalName = "repo" | "server" | "model";
+type ModalName = FormModalName | "task" | "token" | "clone" | "notifications";
 
 type DataState = {
   inbox: Inbox | null;
@@ -4619,14 +4621,16 @@ function SettingsPage({
   const [password, setPassword] = useState("");
   const [signingOut, setSigningOut] = useState(false);
   const signOut = async () => {
-    const current = localStorage.getItem("jewel_token");
+    let current: string | null | undefined;
     setSigningOut(true);
     try {
+      current = sessionToken();
       if (api && current) await api("/api/v1/auth/logout", { method: "POST", signal: AbortSignal.timeout(5000) });
     } catch (error) {
-      if (!(error instanceof ApiError && error.status === 401)) sessionStorage.setItem("jewel_logout_pending", "1");
+      if (current && !(error instanceof ApiError && error.status === 401))
+        sessionStorage.setItem("jewel_logout_pending", "1");
     } finally {
-      if (localStorage.getItem("jewel_token") === current) localStorage.removeItem("jewel_token");
+      if (current && localStorage.getItem("jewel_token") === current) saveSession(null);
       location.hash = "/login";
       location.reload();
     }
@@ -4938,15 +4942,13 @@ function FormModal({
   type,
   api,
   data,
-  initialRepo,
   error,
   saving,
   onClose,
   onSubmit,
 }: {
-  type: "task" | "repo" | "server" | "model";
+  type: FormModalName;
   api: Api;
-  initialRepo?: string;
   error: string;
   saving: boolean;
   data: DataState;
@@ -4957,10 +4959,6 @@ function FormModal({
   const [values, setValues] = useState<Record<string, string | number | boolean>>({
     owner: data.identity?.user.username ?? "",
     name: "",
-    title: "",
-    description: "",
-    repository:
-      initialRepo ?? (data.repositories[0] ? `${data.repositories[0].owner}/${data.repositories[0].name}` : ""),
     host: "",
     port: 22,
     user: "",
@@ -5021,14 +5019,7 @@ function FormModal({
     }
     onSubmit(values);
   };
-  const title =
-    type === "task"
-      ? tr("newTask")
-      : type === "repo"
-        ? tr("newRepository")
-        : type === "server"
-          ? tr("addServer")
-          : tr("addModel");
+  const title = type === "repo" ? tr("newRepository") : type === "server" ? tr("addServer") : tr("addModel");
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
       <form
@@ -5053,90 +5044,6 @@ function FormModal({
           </button>
         </div>
         <div className="grid max-h-[calc(100vh-190px)] grid-cols-2 gap-4 overflow-auto p-6 max-[620px]:grid-cols-1">
-          {type === "task" && (
-            <>
-              <Field label={tr("repository")}>
-                <select
-                  className="j-input"
-                  value={String(values.repository)}
-                  onChange={(event) => set("repository", event.target.value)}
-                >
-                  {data.repositories.map((repo) => (
-                    <option key={repo.id}>
-                      {repo.owner}/{repo.name}
-                    </option>
-                  ))}
-                  {!data.repositories.length && <option value="">{tr("createARepositoryFirst")}</option>}
-                </select>
-                {!data.repositories.length && (
-                  <a href="#/repos" className="text-[var(--brand)]">
-                    {tr("goToRepositories")}
-                  </a>
-                )}
-              </Field>
-              <Field label={tr("title")}>
-                <input
-                  className="j-input"
-                  required
-                  value={String(values.title)}
-                  onChange={(event) => set("title", event.target.value)}
-                  placeholder={tr("exampleAddAVersionToHealthz")}
-                />
-              </Field>
-              <Field label={tr("description")} full>
-                <textarea
-                  className="j-input min-h-24 py-2"
-                  value={String(values.description)}
-                  onChange={(event) => set("description", event.target.value)}
-                />
-              </Field>
-              <Field label={tr("executionMode")} full={values.mode !== "group"}>
-                <select
-                  className="j-input"
-                  value={String(values.mode ?? "single")}
-                  onChange={(e) => set("mode", e.target.value)}
-                >
-                  <option value="single">{tr("singleAgent")}</option>
-                  <option value="group">{tr("groupCodeAndTestInParallel")}</option>
-                </select>
-                {values.mode === "group" && <span>{tr("requiresTwoFreeSlotsOnTheSame")}</span>}
-              </Field>
-              {values.mode === "group" && (
-                <Field label={tr("testAgentHarness")}>
-                  <select
-                    className="j-input"
-                    value={String(values.tester_harness ?? "")}
-                    onChange={(e) => set("tester_harness", e.target.value)}
-                  >
-                    <option value="">{tr("useTheCodingModelSHarness")}</option>
-                    {[
-                      "jewel-native@1",
-                      "minimal@1",
-                      "text-tools@1",
-                      "edit-str-replace@1",
-                      "edit-apply-patch@1",
-                      "edit-unified-diff@1",
-                    ].map((h) => (
-                      <option key={h}>{h}</option>
-                    ))}
-                  </select>
-                </Field>
-              )}
-              {data.identity?.is_superadmin && (
-                <Field label={tr("mergePolicy")} full>
-                  <select
-                    className="j-input"
-                    value={String(values.merge_policy ?? "human_required")}
-                    onChange={(e) => set("merge_policy", e.target.value)}
-                  >
-                    <option value="human_required">{tr("manualApprovalDefault")}</option>
-                    <option value="auto">{tr("automaticMergeConfirmAgainInTheRun")}</option>
-                  </select>
-                  {values.merge_policy === "auto" && <span>{tr("requiresSeparateCodingAndReviewModelsAnd")}</span>}
-                </Field>
-              )}
-            </>
-          )}
           {type === "repo" && (
             <>
               <Field label={tr("owner")}>
@@ -5392,7 +5299,6 @@ function FormModal({
             disabled={
               saving ||
               checking ||
-              (type === "task" && !values.repository) ||
               (type === "server" && ((!identify && !window.isSecureContext) || (method === "private_key" && !keyId)))
             }
             className="j-btn j-btn-primary max-[420px]:h-auto max-[420px]:min-h-9 max-[420px]:whitespace-normal"
@@ -5489,7 +5395,7 @@ function Application() {
     const headers = new Headers(options.headers);
     headers.set("accept", "application/json");
     if (options.body) headers.set("content-type", "application/json");
-    const currentToken = localStorage.getItem("jewel_token");
+    const currentToken = sessionToken();
     if (currentToken) headers.set("authorization", `Bearer ${currentToken}`);
     let early: Promise<Response | null> | null | undefined;
     if (endpoint === "/api/v1/bootstrap") {
@@ -5504,18 +5410,15 @@ function Application() {
         throw error;
       }));
     const body = await response.json().catch(() => ({}));
+    if (currentToken !== sessionToken()) throw new MessageError("sessionChanged");
     if (!response.ok) {
-      if (
-        response.status === 401 &&
-        body.error === "authentication required" &&
-        currentToken === localStorage.getItem("jewel_token")
-      ) {
+      if (response.status === 401 && body.error === "authentication required") {
         setData(EMPTY_DATA);
         setModal(null);
         setDetail(null);
         setPrDetail(null);
         setToken("");
-        if (currentToken) localStorage.removeItem("jewel_token");
+        if (currentToken) saveSession(null);
         window.location.hash = "/login";
       }
       throw new ApiError(body.error, response.status, response.status === 409 ? body : undefined);
@@ -5626,7 +5529,7 @@ function Application() {
   );
 
   useEffect(() => {
-    const storedToken = localStorage.getItem("jewel_token") || "";
+    const storedToken = sessionToken() || "";
     const storedTheme = localStorage.getItem("jewel_theme");
     setToken(storedToken);
     if (storedTheme === "dark") setTheme("dark");
@@ -5763,7 +5666,7 @@ function Application() {
       return;
     }
     const dismiss = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving && modal !== "notifications") setModal(null);
+      if (e.key === "Escape" && !saving && modal !== "notifications" && modal !== "task") setModal(null);
     };
     document.body.style.overflow = "hidden";
     window.addEventListener("keydown", dismiss);
@@ -5775,9 +5678,15 @@ function Application() {
 
   const saveToken = () => {
     const next = tokenInput.trim();
+    try {
+      saveSession(next);
+    } catch (e) {
+      setModal(null);
+      setApiError(asError(e));
+      return;
+    }
     setData(EMPTY_DATA);
     setLoaded(false);
-    localStorage.setItem("jewel_token", next);
     setToken(next);
     setModal(null);
     void load();
@@ -5788,7 +5697,7 @@ function Application() {
         method: "POST",
         body: JSON.stringify({ username, password }),
       });
-      localStorage.setItem("jewel_token", result.token);
+      saveSession(result.token);
       setToken(result.token);
       setLoaded(false);
       setMustChangePassword(result.must_change_password);
@@ -5811,47 +5720,13 @@ function Application() {
       setApiError(error instanceof Error ? error : "couldNotUpdateCredentials");
     }
   };
-  const submit = async (type: "task" | "repo" | "server" | "model", payload: FormPayload) => {
+  const submit = async (type: FormModalName, payload: FormPayload) => {
     if (saving) return;
     setSaving(true);
     setFormError("");
     let destination =
       type === "repo" ? `#/r/${payload.owner}~${payload.name}` : type === "server" ? "#/servers" : "#/models";
     try {
-      if (type === "task") {
-        const [owner, repository] = String(payload.repository || "").split("/");
-        if (payload.merge_policy === "auto" || payload.mode === "group") {
-          const bindings = await api<{ items: ModelSelection[] }>(
-            `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/models`,
-          );
-          const coder = bindings.items.find((m) => m.role === "coder");
-          if (!coder && payload.mode === "group") throw new MessageError("assignACodingModelInRepositorySettings");
-          if (
-            payload.merge_policy === "auto" &&
-            (!coder || !bindings.items.some((m) => m.role === "reviewer" && m.model_id !== coder.model_id))
-          )
-            throw new MessageError("assignDifferentCodingAndReviewModelsIn");
-        }
-        const task = await api<Task>("/api/v1/tasks", {
-          method: "POST",
-          body: JSON.stringify({
-            owner,
-            repository,
-            title: payload.title,
-            description: payload.description,
-            mode: payload.mode ?? "single",
-            merge_policy: payload.merge_policy ?? "human_required",
-            max_rework: 2,
-          }),
-        });
-        const created = await api<Run>(`/api/v1/tasks/${task.id}/runs`, {
-          method: "POST",
-          body: JSON.stringify(
-            task.mode === "group" && payload.tester_harness ? { tester_harness: payload.tester_harness } : {},
-          ),
-        });
-        destination = `#/run/${created.id}`;
-      }
       if (type === "repo")
         await api("/api/v1/repositories", {
           method: "POST",
@@ -6153,11 +6028,22 @@ function Application() {
       )}
       <PageBoundary key={path.startsWith("/r/") ? "/r" : path}>{content}</PageBoundary>
       {tokenDialog}
-      {modal && ["task", "repo", "server", "model"].includes(modal) && (
+      {modal === "task" && (
+        <PageBoundary>
+          <TaskDialog
+            api={api}
+            repositories={data.repositories}
+            admin={!!data.identity?.is_superadmin}
+            initialRepo={path.startsWith("/r/") ? decodeURIComponent(path.split("/")[2]).replace("~", "/") : undefined}
+            close={() => setModal(null)}
+            refresh={load}
+          />
+        </PageBoundary>
+      )}
+      {modal && ["repo", "server", "model"].includes(modal) && (
         <FormModal
           api={api}
           type={modal as FormModalName}
-          initialRepo={path.startsWith("/r/") ? decodeURIComponent(path.split("/")[2]).replace("~", "/") : undefined}
           error={formError}
           saving={saving}
           data={data}

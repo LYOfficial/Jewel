@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { sessionToken } from "./session";
+
 export type ReplayState = "live" | "retrying" | "stopped";
 
 // Jewel uses authenticated fetch rather than EventSource so the token stays out of URLs.
@@ -12,6 +14,21 @@ export function subscribe<T extends { sequence: number }>(
   let active: AbortController | undefined;
   let timer: number | undefined;
   let delay = 1000;
+  let token: string | null;
+  try {
+    token = sessionToken();
+  } catch {
+    report?.("stopped");
+    return stop;
+  }
+
+  function changed() {
+    if (token !== localStorage.getItem("jewel_token")) {
+      stop();
+      report?.("stopped");
+    }
+    return closed;
+  }
 
   function offline() {
     active?.abort();
@@ -27,10 +44,11 @@ export function subscribe<T extends { sequence: number }>(
     window.clearTimeout(timer);
     window.removeEventListener("offline", offline);
     window.removeEventListener("online", online);
+    window.removeEventListener("storage", changed);
   }
 
   async function connect() {
-    if (closed) return;
+    if (closed || changed()) return;
     window.clearTimeout(timer);
     const connection = new AbortController();
     active = connection;
@@ -43,7 +61,6 @@ export function subscribe<T extends { sequence: number }>(
     }
     heartbeat();
     const headers = new Headers({ accept: "text/event-stream" });
-    const token = localStorage.getItem("jewel_token");
     if (token) headers.set("authorization", `Bearer ${token}`);
     if (cursor >= 0) headers.set("Last-Event-ID", String(cursor));
     try {
@@ -110,6 +127,7 @@ export function subscribe<T extends { sequence: number }>(
   }
   window.addEventListener("offline", offline);
   window.addEventListener("online", online);
+  window.addEventListener("storage", changed);
   void connect();
   return stop;
 }

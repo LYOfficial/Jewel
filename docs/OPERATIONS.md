@@ -41,6 +41,22 @@ This builds images, runs a privileged nested demo Engine, checks the temporary
 project for fixture key leakage, then removes its volumes. The Compose acceptance
 workflow runs this suite for code pushes to main and on manual dispatch.
 
+To include the browser handoff check in scenario 11, install Playwright in
+the same Python environment as the suite and use a loopback URL:
+
+```sh
+python3 -m pip install playwright==1.65.2
+python3 -m playwright install chromium
+JEWEL_E2E_BROWSER=1 JEWEL_HTTP_BIND=127.0.0.1:33134 \
+  JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh
+```
+
+CI uses the runner's installed Chrome (`JEWEL_E2E_BROWSER_CHANNEL=chrome`)
+instead of downloading Chromium. A temporary administrator signs in through
+the UI, creates and dispatches a task, edits the running SSH checkout and
+returns it. The check compares the worker file, Git parents, review and
+publication against the UI receipt. Model responses are scripted.
+
 After `docker compose build jewel`, run `python3 scripts/test-compose-install.py`
 to check the stock service without demo overrides. Set `JEWEL_IMAGE` when
 testing a different local image. The check uses a temporary directory, its own

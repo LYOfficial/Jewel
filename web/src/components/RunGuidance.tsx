@@ -2,6 +2,7 @@
 import { useRef, useState } from "react";
 import { asError, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
+import { requestId } from "./requestId";
 
 type Target = { attempt: string; roles: string[] };
 type Row = {
@@ -16,10 +17,6 @@ type Props = {
   filter: string;
   events: Row[];
 };
-
-function requestId() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
-}
 
 export default function RunGuidance({ target, api, url, events, group, filter }: Props) {
   const { tr, term } = useLanguage();

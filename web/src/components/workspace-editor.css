@@ -70,7 +70,61 @@
 .j-workspace-body .cm-editor .cm-scroller {
   height: clamp(230px, 46dvh, 500px);
 }
+.j-workspace-save,
+.j-workspace-save label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.j-workspace-save {
+  width: 100%;
+  flex-wrap: wrap;
+  padding: 12px;
+  font-size: 12px;
+}
+.j-workspace-save label {
+  margin-right: auto;
+  cursor: pointer;
+  font-weight: 600;
+}
+.j-workspace-save input {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--brand);
+}
+.j-workspace-save .j-btn:enabled {
+  color: var(--brand);
+  border-color: currentColor;
+  background: var(--brand-soft);
+}
+.j-workspace .j-workspace-jump {
+  display: none;
+}
+.j-workspace .j-btn-primary {
+  background: linear-gradient(135deg, #2759dd, #086e96);
+}
+.j-workspace .j-btn {
+  transition-property: box-shadow, transform;
+}
+.j-workspace .j-btn:disabled {
+  opacity: 1;
+  background: var(--bg2);
+  color: var(--muted);
+  box-shadow: none;
+  filter: none;
+}
+.j-workspace footer {
+  overflow: auto;
+  max-height: 45dvh;
+}
+.j-workspace footer p {
+  overflow-wrap: anywhere;
+}
 @media (width < 1000px) {
+  .j-workspace .j-workspace-jump {
+    display: inline-flex;
+    margin-right: auto;
+  }
   .j-workspace-body {
     grid-template-columns: minmax(160px, 24%) minmax(0, 1fr);
   }
@@ -87,6 +141,46 @@
     max-height: 100dvh;
     border-radius: 0;
   }
+  .j-workspace .j-card-head {
+    gap: 8px;
+    padding: 8px 12px;
+  }
+  .j-workspace .j-card-head h2 {
+    font-size: 15px;
+  }
+  .j-workspace .j-card-head h2 svg {
+    flex: none;
+  }
+  .j-workspace-body aside textarea.j-input {
+    min-height: 96px;
+  }
+  .j-workspace footer {
+    padding: 8px 12px max(8px, env(safe-area-inset-bottom));
+  }
+  .j-workspace footer > button {
+    flex: 1 1 0;
+    min-width: 0;
+    padding-inline: 6px;
+    white-space: normal;
+    line-height: 1.25;
+    height: auto;
+  }
+  .j-workspace footer p {
+    width: 100%;
+    font-size: 12px;
+  }
+  .j-workspace-save {
+    padding: 0 0 8px;
+    border-bottom: 1px solid var(--line);
+    gap: 4px;
+  }
+  .j-workspace-save span:not(:empty) {
+    order: -1;
+    width: 100%;
+  }
+  .j-workspace-save span:empty {
+    display: none;
+  }
   .j-workspace-body {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -95,8 +189,17 @@
     border-right: none;
     border-bottom: 1px solid var(--line);
   }
-  .j-workspace button {
-    min-height: 42px;
+  .j-workspace button,
+  .j-workspace-save label,
+  .j-workspace .j-input {
+    min-height: 44px;
+  }
+  .j-workspace button:not(.j-tree-row) {
+    min-width: 44px;
+  }
+  .j-workspace button[aria-label]:not(.j-btn) {
+    display: grid;
+    place-content: center;
   }
   .j-workspace .j-input {
     font-size: 16px;

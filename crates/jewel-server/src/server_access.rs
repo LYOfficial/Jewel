@@ -123,6 +123,7 @@ pub(super) async fn authorize(
                 .await?
         }
         ["tasks", id, ..] => store.task(id).await?.repository_owner == *owner,
+        ["task-runs"] => write,
         ["runs", _, "workflow" | "checkpoints" | "auto-merge"] if write => false,
         ["runs", id, "takeover" | "transition" | "guidance", ..] if write => {
             return store.check_dispatch_owner(id, &user.user.id).await;

@@ -30,7 +30,7 @@ fn random() -> String {
 fn digest(value: &str) -> [u8; 32] {
     Sha256::digest(value.as_bytes()).into()
 }
-fn name(provider: ExternalProvider) -> &'static str {
+pub(super) fn name(provider: ExternalProvider) -> &'static str {
     match provider {
         ExternalProvider::Github => "github",
         ExternalProvider::Gitee => "gitee",

@@ -25,10 +25,13 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/external-identities` | Current user's verified links and alias counts. No user-supplied identity assertions. |
 | POST | `/api/v1/external-identities/{provider}/unlink` | Remove own link and aliases while preserving a login method |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
-| GET/POST | `/api/v1/import-jobs` | List or create resumable import jobs |
-| GET/POST | `/api/v1/import-jobs/{id}` | Read or update an import job state and cursor |
-| GET/POST | `/api/v1/import-jobs/{id}/items` | List or queue validated source repositories |
-| POST | `/api/v1/import-jobs/{id}/items/{item_id}/run` | Run a bounded, non-interactive mirror clone |
+| POST | `/api/v1/import-jobs/discover` | `{provider,pat}` → accessible sources, destination owners and organization diagnostics |
+| POST | `/api/v1/import-jobs/preview` | `{access:{provider,pat},repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail` |
+| GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id}`, 409 for changed plans |
+| GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions |
+| GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |
+| POST | `/api/v1/import-jobs/{id}/cancel` | Stop unpublished work and discard the job credential |
+| GET | `/api/v1/pull-requests/{id}/history` | Archived comments, inline notes and provider reviews, separate from Jewel review decisions |
 | GET | `/api/v1/repositories` | List repositories |
 | POST | `/api/v1/repositories` | Create a repository record |
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |

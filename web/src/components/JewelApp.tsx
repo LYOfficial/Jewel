@@ -7,6 +7,7 @@ import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
 import { ProxyPanel } from "./ProxyPanel";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
+import { ImportPage, HistoricalPull, type Origin, attribution } from "./ImportPage";
 
 type Repository = {
   id: string;
@@ -101,7 +102,7 @@ type Deployment = {
   created_at: string;
   updated_at: string;
 };
-type PullRequest = {
+type PullRequest = Origin & {
   id: string;
   repository_id: string;
   repository_owner: string;
@@ -114,7 +115,7 @@ type PullRequest = {
   created_at: string;
   updated_at: string;
 };
-type Issue = {
+type Issue = Origin & {
   id: string;
   repository_id: string;
   repository_owner: string;
@@ -126,7 +127,7 @@ type Issue = {
   created_at: string;
   updated_at: string;
 };
-type IssueComment = { id: string; issue_id: string; author: string; body: string; created_at: string };
+type IssueComment = Origin & { id: string; issue_id: string; author: string; body: string; created_at: string };
 type DiffSummary = {
   source_branch: string;
   target_branch: string;
@@ -439,13 +440,14 @@ function Layout({
   const [menu, setMenu] = useState(false);
   useEffect(() => setMenu(false), [path]);
   const avatar = Array.from(username)[0]?.toUpperCase() || "J";
-  const active = path.startsWith("/r/")
-    ? "/repos"
-    : path.startsWith("/run")
-      ? "/runs"
-      : path.startsWith("/pr")
-        ? "/repos"
-        : path;
+  const active =
+    path.startsWith("/r/") || path.startsWith("/imports")
+      ? "/repos"
+      : path.startsWith("/run")
+        ? "/runs"
+        : path.startsWith("/pr")
+          ? "/repos"
+          : path;
   return (
     <div className="grid min-h-screen grid-cols-[88px_minmax(0,1fr)] bg-[var(--bg)] max-[820px]:block">
       <aside
@@ -1600,10 +1602,17 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
         title="仓库"
         description="代码、Issue、Pull Request 和 Agent 运行都围绕仓库组织。"
         action={
-          <button className="j-btn j-btn-primary" onClick={onNewRepo}>
-            <Icon name="plus" size={16} />
-            新建仓库
-          </button>
+          <div className="flex flex-wrap gap-2">
+            {data.identity && (
+              <a className="j-btn" href="#/imports">
+                迁入仓库
+              </a>
+            )}
+            <button className="j-btn j-btn-primary" onClick={onNewRepo}>
+              <Icon name="plus" size={16} />
+              新建仓库
+            </button>
+          </div>
         }
       />
       <div className="j-card">
@@ -1731,7 +1740,7 @@ function RepositoryPage({
       ) : tab === "settings" ? (
         <RepoSettings repo={repo} data={data} api={api} />
       ) : tab === "issues" ? (
-        <IssuesPage api={api} owner={owner} name={name} author={data.identity?.user.username} />
+        <IssuesPage api={api} owner={owner} name={name} />
       ) : tab === "commits" ? (
         <RepositoryCommits api={api} owner={owner} name={name} defaultBranch={repo.default_branch} />
       ) : tab === "branches" ? (
@@ -2318,7 +2327,11 @@ function PullRequestList({ data, owner, name }: { data: DataState; owner: string
               <Icon name="pr" size={18} />
             </IconBox>
             <span className="min-w-0 flex-1">
-              <b className="block truncate">{pr.title}</b>
+              <b className="block truncate">
+                {pr.original_number && `#${pr.original_number} · `}
+                {pr.title}
+              </b>
+              {pr.source_provider && <small className="block text-[var(--muted)]">{attribution(pr)}</small>}
               <small className="text-xs text-[var(--muted)]">
                 {pr.source_branch} → {pr.target_branch} · {time(pr.updated_at)}
               </small>
@@ -2336,9 +2349,7 @@ function IssuesPage({
   api,
   owner,
   name,
-  author,
 }: {
-  author?: string;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
   owner: string;
   name: string;
@@ -2389,7 +2400,7 @@ function IssuesPage({
     try {
       const issued = await api<Issue>(base, {
         method: "POST",
-        body: JSON.stringify({ title: draftTitle, body: draftBody, author }),
+        body: JSON.stringify({ title: draftTitle, body: draftBody }),
       });
       setDraftTitle("");
       setDraftBody("");
@@ -2437,7 +2448,7 @@ function IssuesPage({
     try {
       await api<IssueComment>(`/api/v1/issues/${encodeURIComponent(selected.id)}/comments`, {
         method: "POST",
-        body: JSON.stringify({ body: comment, author }),
+        body: JSON.stringify({ body: comment }),
       });
       setComment("");
       loadComments(selected);
@@ -2473,11 +2484,14 @@ function IssuesPage({
               >
                 <div className="flex items-center gap-2">
                   <Chip value={issue.state} />
-                  <b>{issue.title}</b>
+                  <b className="min-w-0 break-words">
+                    {issue.original_number && `#${issue.original_number} · `}
+                    {issue.title}
+                  </b>
                   <span className="ml-auto text-xs text-[var(--muted)]">{time(issue.created_at)}</span>
                 </div>
                 <p className="mt-2 line-clamp-2 text-sm text-[var(--muted)]">{issue.body || "无描述"}</p>
-                <small className="mt-2 block text-xs text-[var(--faint)]">由 {issue.author} 创建</small>
+                <small className="mt-2 block text-xs text-[var(--faint)]">由 {attribution(issue)} 创建</small>
               </button>
             ))
           ) : (
@@ -2494,14 +2508,20 @@ function IssuesPage({
                 <Chip value={selected.state} />
                 <small className="ml-2 text-xs text-[var(--muted)]">{time(selected.updated_at)}</small>
               </div>
-              <div className="flex gap-2">
-                <button className="j-btn j-btn-sm" onClick={() => setEditing((value) => !value)}>
-                  {editing ? "取消编辑" : "编辑"}
-                </button>
-                <button className="j-btn j-btn-sm" onClick={toggleState}>
-                  {selected.state === "open" ? "关闭 Issue" : "重新打开"}
-                </button>
-              </div>
+              {selected.source_provider ? (
+                <a className="j-btn j-btn-sm" href={selected.source_url} target="_blank" rel="noreferrer">
+                  查看原文
+                </a>
+              ) : (
+                <div className="flex gap-2">
+                  <button className="j-btn j-btn-sm" onClick={() => setEditing((value) => !value)}>
+                    {editing ? "取消编辑" : "编辑"}
+                  </button>
+                  <button className="j-btn j-btn-sm" onClick={toggleState}>
+                    {selected.state === "open" ? "关闭 Issue" : "重新打开"}
+                  </button>
+                </div>
+              )}
             </div>
             <div className="space-y-3 p-[18px]">
               <h2 className="text-lg font-bold">
@@ -2529,7 +2549,7 @@ function IssuesPage({
                 <h3 className="text-sm font-semibold">评论 · {comments.length}</h3>
                 {comments.map((item) => (
                   <div className="mt-2 rounded-lg bg-[var(--bg2)] p-3 text-sm" key={item.id}>
-                    <b>{item.author}</b>
+                    <b>{attribution(item)}</b>
                     <small className="ml-2 text-xs text-[var(--muted)]">{time(item.created_at)}</small>
                     <p className="mt-1 whitespace-pre-wrap text-[var(--muted)]">{item.body}</p>
                   </div>
@@ -2752,7 +2772,7 @@ function PullRequestPage({
 }) {
   const [diff, setDiff] = useState<DiffSummary | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
-  const pullRequestId = detail?.pullRequest.id;
+  const pullRequestId = detail?.pullRequest.source_provider ? undefined : detail?.pullRequest.id;
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const [comment, setComment] = useState("");
@@ -2785,6 +2805,7 @@ function PullRequestPage({
   }, [api, pullRequestId, revision, open, candidate?.source_oid, candidate?.target_oid]);
   if (!detail) return <Empty title="Pull Request 不存在" detail="请从仓库的 Pull Request 列表选择有效记录。" />;
   const { pullRequest: pr, reviews } = detail;
+  if (pr.source_provider) return <HistoricalPull api={api} pr={pr} key={pr.id} />;
   const current = (r: Review) => !!diff && r.source_oid === diff.source_oid && r.target_oid === diff.target_oid;
   const decide = async (decision: string, command?: string) => {
     if (!diff || busy) return;
@@ -4604,6 +4625,8 @@ export default function JewelApp() {
       />
     );
   else if (path === "/repos") content = <RepositoriesPage data={data} onNewRepo={() => setModal("repo")} />;
+  else if (path === "/imports" || path.startsWith("/imports/"))
+    content = <ImportPage key={path} api={api} id={path.split("/")[2]} refresh={load} />;
   else if (path.startsWith("/r/"))
     content = (
       <RepositoryPage

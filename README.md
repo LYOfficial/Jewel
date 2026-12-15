@@ -21,7 +21,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 > 🚧 **早期开发中**:产品设计与 UI 原型已完成,核心功能正按里程碑实现,
 > 当前进度见 [docs/STATUS.md](docs/STATUS.md)。目前还不适合生产使用。
 
-前端使用 Next.js、React、TypeScript 和 Tailwind CSS 构建，并在 Docker 构建阶段静态导出后嵌入 Rust 单二进制。首次访问启用 `JEWEL_API_TOKEN` 的实例时，在页面令牌弹层中输入访问令牌即可连接工作台。
+前端使用 Next.js、React、TypeScript 和 Tailwind CSS 构建，并在 Docker 构建阶段静态导出后嵌入 Rust 单二进制。
 
 ## 它做什么
 
@@ -29,7 +29,32 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 → 合并 → 自动部署 → 健康检查失败自动回滚。全程在浏览器里看着它发生。
 
 - **自托管、轻量**:Rust 单二进制,Docker Compose 一键部署
-- **SSH 纳管服务器**:同一台机器既能当 Agent 工作机,也能当部署目标
+- **SSH 纳管服务器**:分别注册工作机与部署目标，核验主机指纹后再执行任务
 - **模型密钥只留在平台端**:工作机上的 Agent 通过短期令牌访问,密钥不落盘
 - **默认要人批准合并**:自动合并需管理员主动开启
-- **能围观也能接管**:实时看 Agent 改了什么,随时暂停、手动改、再交还
+- **运行现场**:查看 Agent 的工具调用、日志、差异和检查点，支持暂停与恢复；同一工作区接管编辑仍在开发
+- **迁入已有项目**:用单独授权的 PAT 从 GitHub 或 Gitee 一次性迁入分支、标签与讨论历史。[迁入范围和限制](docs/OPERATIONS.md#one-time-repository-imports)
+
+## 本机快速开始
+
+在已安装 Docker 与 Compose v2 的 Linux 上，从仓库根目录运行：
+
+```sh
+docker compose build jewel
+docker compose run --rm --no-deps jewel gen-master-key
+```
+
+把生成的密钥保存到本机 `.env` 的 `JEWEL_MASTER_KEY`，单独备份，再启动：
+
+```sh
+docker compose up -d jewel
+docker compose exec jewel cat /data/bootstrap-admin.txt
+```
+
+在 [本机工作台](http://127.0.0.1:3000) 使用初始管理员账号登录并改密。完整演示使用独立的临时数据卷；若 3000 已占用，可改用其他回环端口：
+
+```sh
+JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh
+```
+
+演示需要 Git、Python 3、curl、Linux `netem` 和支持特权测试容器的 Docker。使用脚本模型、本地 GitHub/Gitee 夹具与 Pebble，无需真实模型或第三方账号。详见[运维手册](docs/OPERATIONS.md)。

@@ -9,6 +9,14 @@
   authenticate. Single-use state binds provider, client generation, tab and
   (for linking) local session. Login access tokens are discarded after profile
   retrieval. A verified email is an attribution hint, not a login credential.
+* Import jobs require an authenticated user. A queued PAT is encrypted with
+  the job ID as associated data and discarded at termination. Git receives
+  the credential through a child-only environment and `GIT_ASKPASS`, not
+  argv, remote configuration or a URL. Same-UID processes on the server are
+  trusted. Fetch allows HTTPS to the fixed forge only, disables redirects,
+  global credential helpers and hooks, and never checks out imported code.
+  Archived reviews are not Jewel approvals. Review imported code before
+  binding models or arranging execution on workers.
 * Git and remote command boundaries use validated paths and argv arrays rather
   than shell strings.
 * Agent tool policy, prompt data filtering, checkpoint redaction, host-key
@@ -30,4 +38,4 @@
 
 Fine-grained repository and Run permissions, Git over SSH, request rate limits,
 OS-level isolation of untrusted jobs and Agents, workspace secret scanning,
-deployment-time listener auditing and OAuth import isolation remain incomplete.
+deployment-time listener auditing and OAuth scope upgrades remain incomplete.

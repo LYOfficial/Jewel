@@ -179,8 +179,13 @@ def instance(handler=Provider):
                    JEWEL_FORGE_CA=str(ca), JEWEL_FORGE_PROXY=f'127.0.0.1:{provider.server_port}',
                    JEWEL_DATA_DIR=temp, JEWEL_API_TOKEN=STATIC, JEWEL_PROXY_ENABLED='0')
         with (directory / 'server.log').open('wb') as log:
-            server = subprocess.Popen([JEWEL, 'serve'], env=env, stdout=log, stderr=log)
-            try:
+            server = None
+            def restart():
+                nonlocal server
+                if server is not None:
+                    server.kill()
+                    server.wait(timeout=10)
+                server = subprocess.Popen([JEWEL, 'serve'], env=env, stdout=log, stderr=log)
                 for _ in range(200):
                     try:
                         with urlopen(base + '/readyz', timeout=1):
@@ -188,6 +193,11 @@ def instance(handler=Provider):
                     except URLError:
                         assert server.poll() is None
                         time.sleep(.05)
+                else:
+                    raise TimeoutError('Jewel did not start')
+            try:
+                restart()
+                handler.restart = staticmethod(restart)
                 credentials = dict(line.split('=', 1) for line in (directory / 'bootstrap-admin.txt').read_text().splitlines())
                 admin = api('auth/login', credentials)['token']
                 api('oauth/start', dict(provider='github', intent='link'), admin, 403)
@@ -195,8 +205,9 @@ def instance(handler=Provider):
                 api('auth/change-password', dict(username='admin', password=password), admin)
                 yield directory, admin, password
             finally:
-                server.terminate()
-                server.wait(timeout=10)
+                if server:
+                    server.terminate()
+                    server.wait(timeout=10)
                 provider.shutdown()
         for path in (directory / 'server.log', *directory.glob('jewel.db*')):
             data = path.read_bytes()

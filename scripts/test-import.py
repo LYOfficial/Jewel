@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""No external network: local TLS, real Smart HTTP, signed Git history and SQLite."""
+import base64
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import sqlite3
+import subprocess
+import time
+from urllib.parse import urlsplit
+
+oauth = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
+api = oauth['api']
+PAT = secrets.token_urlsafe(32)
+WHEN = '2023-06-09T01:02:03Z'
+WRITER = dict(id=31, login='writer')
+OTHER = dict(id=99, login='visitor')
+
+
+def git(directory, *args, data=None):
+    return subprocess.run(['git', '-C', directory, *args], check=True, input=data,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+
+def fixture(directory):
+    src = directory / 'fixture'
+    src.mkdir()
+    git(src, 'init', '-b', 'trunk')
+    git(src, 'config', 'user.name', 'Writer')
+    git(src, 'config', 'user.email', 'writer@example.org')
+    git(src, 'config', 'gpg.format', 'ssh')
+    git(src, 'config', 'user.signingkey', str(directory / 'signing'))
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', directory / 'signing'], check=True)
+    (src / '.gitattributes').write_text('*.bin filter=lfs diff=lfs merge=lfs -text\n')
+    (src / 'README.md').write_text('seed\n')
+    git(src, 'add', '.')
+    git(src, 'commit', '-S', '-m', 'signed\n\nCo-authored-by: Guest <guest@example.org>')
+    git(src, 'tag', '-a', 'v1', '-m', 'annotated')
+    git(src, 'switch', '-c', 'dev')
+    git(src, 'commit', '--allow-empty', '--author=Visitor <unverified@example.org>', '-m', 'visitor')
+    git(src, 'switch', 'trunk')
+    git(src, 'commit', '--allow-empty', '--author=Alias <31+writer@users.noreply.github.com>', '-m', 'alias')
+    git(src, 'merge', '--no-ff', 'dev', '-m', 'merge')
+    git(src, 'update-ref', 'refs/pull/8/head', 'dev')
+    return src
+
+
+class Forge(oauth['Provider']):
+    attempts = {}
+    pause = False
+
+    def smart(self, post):
+        auth = self.headers.get('Authorization')
+        if not auth:
+            self.send_response(401)
+            self.send_header('WWW-Authenticate', 'Basic realm="Fixture"')
+            self.end_headers()
+            return
+        assert base64.b64decode(auth.split()[1]).decode() == 'oauth2:' + PAT
+        assert PAT not in self.path
+        if post:
+            assert self.path.endswith('/git-upload-pack')
+            args = ['upload-pack', '--stateless-rpc', '.']
+            body = self.rfile.read(int(self.headers['Content-Length']))
+            data = git(self.src, *args, data=body)
+            kind = 'result'
+        else:
+            assert self.path.endswith('/info/refs?service=git-upload-pack')
+            data = b'001e# service=git-upload-pack\n0000' + git(self.src, 'upload-pack', '--stateless-rpc', '--advertise-refs', '.')
+            kind = 'advertisement'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-git-upload-pack-' + kind)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if '.git/' in self.path:
+            return self.smart(True)
+        super().do_POST()
+
+    def do_GET(self):
+        if '.git/' in self.path:
+            return self.smart(False)
+        if self.headers['Authorization'] != 'Bearer ' + PAT:
+            return super().do_GET()
+        assert self.headers['User-Agent'].startswith('Jewel/')
+        path = urlsplit(self.path).path.removeprefix('/api/v5')
+        host = self.headers['Host']
+        github = host == 'api.github.com'
+        personal = dict(id=11, full_name='writer/one', owner=WRITER, size=5, default_branch='trunk', private=True)
+        team = dict(id=12, full_name='team/two', owner=dict(id=71), size=5, default_branch='trunk', permissions=dict(push=True))
+        if path == '/user':
+            return self.reply(WRITER)
+        if path == '/user/repos':
+            return self.reply([personal])
+        if path in ('/user/memberships/orgs', '/user/orgs'):
+            return self.reply([dict(organization=dict(login=n)) if github else dict(login=n) for n in ('team', 'sso', 'restricted')])
+        if path == '/orgs/team/repos':
+            return self.reply([team])
+        if path == '/orgs/sso/repos':
+            self.send_response(403)
+            self.send_header('X-GitHub-SSO', 'required')
+            self.end_headers()
+            return
+        if path == '/orgs/restricted/repos':
+            return self.reply({}, 403)
+        repo = personal if path.startswith('/repos/writer/one') else team
+        prefix = '/repos/' + repo['full_name']
+        assert path.startswith(prefix), path
+        suffix = path[len(prefix):]
+        if not suffix:
+            return self.reply(repo)
+        key = (host, path)
+        self.attempts[key] = self.attempts.get(key, 0) + 1
+        row = dict(created_at=WHEN, updated_at=WHEN, body='original body', state='closed', user=WRITER)
+        if suffix == '/issues':
+            return self.reply([dict(row, id=202, number=4 if github else 'IA4', title='old issue'),
+                               dict(row, id=203, number=8, pull_request={})])
+        if suffix == '/pulls':
+            if self.pause or self.attempts[key] == 1:
+                self.send_response(429 if github else 403)
+                self.send_header('Retry-After', '1')
+                self.end_headers()
+                return
+            return self.reply([dict(row, id=303, number=8, title='old PR', merged_at=WHEN,
+                                    head=dict(ref='deleted', sha=git(self.src, 'rev-parse', 'dev').decode().strip()),
+                                    base=dict(ref='trunk'))])
+        if suffix.endswith('/comments'):
+            return self.reply([dict(id=401, user=OTHER, body='historic comment', created_at=WHEN)])
+        if suffix.endswith('/reviews'):
+            return self.reply([dict(id=402, user=WRITER, body='historic review', submitted_at=WHEN, state='APPROVED')])
+        raise AssertionError(path)
+
+
+def wait(path, admin, predicate):
+    for _ in range(300):
+        report = api(path, token=admin)
+        if predicate(report['job']):
+            return report
+        time.sleep(.1)
+    raise TimeoutError(report['job'])
+
+
+def exercise(directory, admin):
+    Forge.src = fixture(directory)
+    api('organizations', dict(name='Team', slug='team'), admin, 201)
+    api('import-jobs', token=oauth['STATIC'], status=403)
+    reports = []
+    for provider in ('github', 'gitee'):
+        oauth['configure'](provider, admin)
+        access = dict(provider=provider, pat=PAT)
+        catalog = api('import-jobs/discover', access, admin)
+        assert [r['permission'] for r in catalog['items']] == ['owner', 'write']
+        assert 'SAML' in str(catalog['diagnostics']) and 'PAT' in str(catalog['diagnostics'])
+        selections = [dict(source=r['source'], owner='admin' if i == 0 else 'team', name=r['name'] + '-' + provider)
+                      for i, r in enumerate(catalog['items'])]
+        plan = dict(access=access, repositories=selections, history=True, collision='skip')
+        for bad in [dict(owner='stranger'), dict(name='../x'), dict(source='https://invalid.example/x/y')]:
+            api('import-jobs/preview', dict(plan, repositories=[dict(selections[0], **bad)]), admin, 400)
+        preview = api('import-jobs/preview', plan, admin)
+        api('import-jobs', plan, admin, 409)
+        Forge.pause = provider == 'github'
+        job = api('import-jobs', dict(plan, confirmation=preview['confirmation']), admin, 202)
+        path = 'import-jobs/' + job['id']
+        reports.append(path)
+        if Forge.pause:
+            wait(path, admin, lambda j: '限流' in (j['cursor'] or ''))
+            Forge.pause = False
+            Forge.restart()
+        result = wait(path, admin, lambda j: j['state'] not in ('running', 'queued'))
+        assert result['job']['imported'] == 2 and 'Secrets' in str(result['excluded']), result
+        for row in result['items']:
+            item, summary = row['item'], row['summary']
+            assert summary['lfs'] and summary['commits'] == 4 and summary['refs'] == 3
+            assert summary['unclaimed'] == ['visitor', 'writer']
+            folder = directory / 'repos' / item['target_owner'] / (item['target_name'] + '.git')
+            for args in [('for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads', 'refs/tags'),
+                         ('symbolic-ref', 'HEAD'), ('log', '--format=fuller', '--branches', '--tags'),
+                         ('cat-file', 'commit', 'v1^{commit}'), ('cat-file', 'tag', 'v1')]:
+                assert git(folder, *args) == git(Forge.src, *args)
+            assert b'gpgsig ' in git(folder, 'cat-file', 'commit', 'v1^{commit}')
+            assert git(folder, 'rev-parse', 'refs/jewel/import/pr/8/head') == git(Forge.src, 'rev-parse', 'dev')
+            assert not git(folder, 'for-each-ref', 'refs/pull')
+            git(folder, 'fsck', '--connectivity-only')
+            assert b'remote ' not in (folder / 'config').read_bytes()
+        oauth['api']('oauth/finish', oauth['begin'](provider, admin), admin)
+        session = api('oauth/finish', oauth['begin'](provider))['token']
+        summary = api(path, token=session)['items'][0]['summary']
+        assert summary['unclaimed'] == ['visitor']
+        if provider == 'github':
+            users = {c['email']: c['user'] for c in summary['contributors']}
+            assert users == {'writer@example.org': 'admin', '31+writer@users.noreply.github.com': 'admin', 'unverified@example.org': None}, users
+        issues = api(f'repositories/admin/one-{provider}/issues', token=admin)['items']
+        assert len(issues) == 1 and issues[0]['local_author'] == 'admin' and issues[0]['created_at'] == WHEN
+        assert issues[0]['original_number'] == ('4' if provider == 'github' else 'IA4')
+        comments = api('issues/' + issues[0]['id'] + '/comments', token=admin)['items']
+        assert len(comments) == 1 and comments[0]['original_login'] == 'visitor' and not comments[0]['local_author']
+        api(f'repositories/admin/one-{provider}/issues', dict(title='x', author='another'), admin, 422)
+        pulls = [p for p in api('pull-requests', token=admin)['items'] if p['source_provider'] == provider]
+        assert len(pulls) == 2 and all(p['state'] == 'merged' and p['original_number'] == '8' for p in pulls)
+        pr = 'pull-requests/' + pulls[0]['id']
+        assert len(api(pr + '/history', token=admin)['items']) == (3 if provider == 'github' else 1)
+        api(pr + '/merge', {}, admin, 409)
+        preview = api('import-jobs/preview', plan, admin)
+        assert all(p['skip'] for p in preview['items'])
+        job = api('import-jobs', dict(plan, confirmation=preview['confirmation']), admin, 202)
+        wait('import-jobs/' + job['id'], admin, lambda j: j['skipped'] == 2)
+        print(provider, 'personal + org, real Git refs, signatures, PR/Issue history, rate limits, attribution and idempotence OK')
+    assert Forge.attempts[('api.github.com', '/repos/writer/one/issues')] == 1
+    with sqlite3.connect(directory / 'jewel.db') as db:
+        for table in ['import_queue', 'import_pages', 'tasks', 'runs', 'jobs', 'reviews', 'deployments']:
+            assert db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0, table
+        assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 4
+    db.close()
+    for file in directory.rglob('*'):
+        if file.is_file():
+            assert PAT.encode() not in file.read_bytes(), file.name
+    print('Crash recovery, page resume, private publication, no side effects or plaintext import credentials OK')
+
+
+if __name__ == '__main__':
+    with oauth['instance'](Forge) as (directory, admin, _):
+        exercise(directory, admin)

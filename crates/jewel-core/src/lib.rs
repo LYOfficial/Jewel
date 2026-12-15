@@ -240,14 +240,31 @@ pub fn validate_import_source(
     if !authority.eq_ignore_ascii_case(provider.host()) {
         return Err(ImportValidationError::SourceHostNotAllowed);
     }
+    let mut parts = rest.split('/').skip(1);
+    validate_import_repository_name(parts.next().unwrap_or_default())?;
+    let repo = parts.next().unwrap_or_default();
+    validate_import_repository_name(repo.strip_suffix(".git").unwrap_or(repo))?;
+    if parts.next().is_some() || rest.contains(['?', '#']) {
+        return Err(ImportValidationError::UnsafeRepositoryName);
+    }
     Ok(())
 }
 
 pub fn validate_import_repository_name(name: &str) -> Result<(), ImportValidationError> {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if name.is_empty()
         || name.len() > 100
-        || name == "."
-        || name == ".."
+        || name.starts_with(['.', '-'])
+        || name.ends_with('.')
+        || name.to_ascii_lowercase().ends_with(".git")
+        || matches!(stem.as_str(), "aux" | "con" | "prn" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.as_bytes()[3].is_ascii_digit())
         || name.contains("..")
         || name.contains(['/', '\\', '\0'])
         || !name.chars().all(|character| {
@@ -274,8 +291,11 @@ pub fn mirror_clone_argv(
         "protocol.ext.allow=never".into(),
         "-c".into(),
         "transfer.fsckObjects=true".into(),
+        "-c".into(),
+        "http.followRedirects=false".into(),
         "clone".into(),
         "--mirror".into(),
+        "--".into(),
         source_url.into(),
         destination.into(),
     ])
@@ -568,6 +588,22 @@ mod tests {
         assert!(args.contains(&"protocol.file.allow=never".to_owned()));
         assert!(args.contains(&"protocol.ext.allow=never".to_owned()));
         assert!(validate_import_repository_name("../api").is_err());
+        for path in [
+            "owner/repo?token=x",
+            "owner/repo#x",
+            "owner/repo/extra",
+            "owner/..",
+            "owner/.git",
+            "owner/CON.txt",
+            "owner/-flag",
+            "owner/%2F",
+        ] {
+            assert!(validate_import_source(
+                ExternalProvider::Github,
+                &format!("https://github.com/{path}")
+            )
+            .is_err());
+        }
     }
 
     #[test]

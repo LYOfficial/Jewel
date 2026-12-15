@@ -573,9 +573,15 @@ docker compose up -d --wait demo-engine >/dev/null
 docker save python:3.11-slim | docker compose exec -T demo-engine docker load >/dev/null
 printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"
 python3 scripts/test-deploy-recovery.py compose "$revision"
+echo "[15/16] import signed personal and organization repositories via offline GitHub/Gitee"
+# The fixture kills and restarts its Jewel process. Use the same built binary
+# in a separate networkless container, leaving the live deployment intact.
+docker build -q -f scripts/Dockerfile.demo-import --build-arg JEWEL_IMAGE="$JEWEL_IMAGE" -t "$COMPOSE_PROJECT_NAME-import" . >/dev/null
+docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=256m "$COMPOSE_PROJECT_NAME-import"
+docker image rm "$COMPOSE_PROJECT_NAME-import" >/dev/null
 echo "[16/16] issue HTTPS via Pebble and proxy the loopback-only release over SSH"
 docker compose up -d pebble >/dev/null
 docker compose cp pebble:/test/certs/pebble.minica.pem "$demo_dir/pebble.pem"
 docker compose exec -T jewel sh -ec 'cat > /data/pebble.minica.pem' < "$demo_dir/pebble.pem"
 printf '%s\n' "$session" | python3 scripts/test-proxy.py "$BASE_URL" "$deployment_id"
-echo "E2E demo passed (implemented scenarios only)"
+echo "E2E demo passed (16/16)"

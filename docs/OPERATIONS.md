@@ -29,6 +29,35 @@ The offline test uses a temporary local CONNECT fixture and private CA scoped
 to forge requests (`JEWEL_FORGE_PROXY` and `JEWEL_FORGE_CA`); leave both unset
 in production.
 
+## One-time repository imports
+
+Set `JEWEL_MASTER_KEY`, install Git and use HTTPS. In **仓库 → 迁入仓库**
+select GitHub or Gitee and supply a scoped PAT with read access to the desired
+repositories, organization membership, issues and pull requests. Authorize
+the token for SAML SSO where required. Sign-in scopes are independent of this
+operation. Use the personal namespace or an existing organization you manage.
+Inspect the private destination names and size estimate before confirming.
+Read-only sources require separate confirmation; `JEWEL_IMPORT_READONLY=0`
+disables copying them. Progress and reports reopen from `#/imports`.
+
+The single server processes one job at a time, up to 20 repositories per job.
+`JEWEL_IMPORT_MAX_MIB` (1024) limits the declared and staged Git size;
+`JEWEL_IMPORT_BATCH_MIB` (4096) limits the batch estimate. `JEWEL_IMPORT_TIMEOUT`
+(3600 seconds) includes queue time. Reserve additional disk for pack expansion
+and SQLite. History pages are capped at 4 MiB each and 32 MiB per repository.
+On restart, completed repositories and cached pages are reused; an incomplete
+Git transfer restarts. Cancellation keeps published repositories. For a retry,
+submit a fresh preview with **跳过** to skip existing destinations.
+
+The report counts commits reachable from the imported default branch by raw
+author email. A unique verified alias or supported GitHub noreply alias maps
+them to the current account. This is not GitHub's contribution calendar.
+PR and Issue authors use stable provider IDs. LFS objects, Wiki, Release and
+the other resources listed in the report are excluded. Offline test:
+`cargo build --workspace --locked` then `python scripts/test-import.py`
+(Python 3.10+, Git with SSH signing, OpenSSL and ssh-keygen). The Compose
+demo runs this in a disposable networkless container with its own data.
+
 ## Deployment-node containers
 
 Install the matching `jewel-node` on the deployment target and probe it from

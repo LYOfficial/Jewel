@@ -16,10 +16,7 @@ use clap::{Parser, Subcommand};
 use jewel_actions::{
     build_job_plan, parse_deployment_config, parse_workflow, DeployCommandConfig, HealthCheckConfig,
 };
-use jewel_core::{
-    mirror_clone_argv, redact_import_text, validate_import_repository_name, validate_import_source,
-    ExternalProvider, RunState,
-};
+use jewel_core::{ExternalProvider, RunState};
 use jewel_git::{
     append_checkpoint, bare_repo_path, branch_head, branches, checkpoint_head, checkpoint_history,
     commit_files_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
@@ -32,10 +29,10 @@ use jewel_node::{
 };
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
-    CreateArtifactInput, CreateDeploymentInput, CreateImportItemInput, CreateImportJobInput,
-    CreateIssueCommentInput, CreateIssueInput, CreateJobInput, CreateModelProfileInput,
-    CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput, CreateServerInput,
-    CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError, UpdateIssueInput,
+    CreateArtifactInput, CreateDeploymentInput, CreateIssueCommentInput, CreateIssueInput,
+    CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
+    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store,
+    StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -59,6 +56,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 mod adaptation;
 mod agents;
 mod checkpoints;
+mod imports;
 mod merge_pool;
 mod model_probe;
 mod model_wire;
@@ -104,6 +102,9 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Ok(value) = std::env::var("JEWEL_IMPORT_ASKPASS") {
+        return imports::askpass(value);
+    }
     tracing_subscriber::fmt().with_env_filter("info").init();
     match Cli::parse().command {
         Command::GenMasterKey => println!("{}", MasterKey::generate().to_base64()),
@@ -189,22 +190,16 @@ async fn serve() -> Result<()> {
         .route("/api/v1/oauth/providers", get(oauth::providers))
         .route("/api/v1/oauth/start", post(oauth::start))
         .route("/api/v1/oauth/finish", post(oauth::finish))
+        .route("/api/v1/import-jobs/discover", post(imports::discover))
+        .route("/api/v1/import-jobs/preview", post(imports::preview))
         .route(
             "/api/v1/import-jobs",
-            get(list_import_jobs).post(create_import_job),
+            get(imports::list).post(imports::submit),
         )
-        .route(
-            "/api/v1/import-jobs/{id}",
-            get(get_import_job).post(update_import_job),
-        )
-        .route(
-            "/api/v1/import-jobs/{id}/items",
-            get(list_import_items).post(create_import_item),
-        )
-        .route(
-            "/api/v1/import-jobs/{id}/items/{item_id}/run",
-            post(run_import_item),
-        )
+        .route("/api/v1/import-jobs/{id}", get(imports::report))
+        .route("/api/v1/import-jobs/{id}/cancel", post(imports::cancel))
+        .route("/api/v1/import-jobs/{id}/events", get(imports::events))
+        .route("/api/v1/pull-requests/{id}/history", get(imports::history))
         .route(
             "/api/v1/organizations",
             get(list_organizations).post(create_organization),
@@ -388,6 +383,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(adaptation::cleanup(store.clone()));
     tokio::spawn(reviewer::scheduler(store.clone()));
     tokio::spawn(merge_pool::scheduler(store.clone()));
+    tokio::spawn(imports::scheduler(store.clone()));
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port: u16 = std::env::var("JEWEL_HTTP_PORT")
         .ok()
@@ -750,249 +746,6 @@ async fn create_user(
 }
 
 #[derive(Debug, Deserialize)]
-struct CreateImportJobRequest {
-    user_id: String,
-    provider: String,
-}
-
-async fn list_import_jobs(State(store): State<Store>) -> impl IntoResponse {
-    match store.import_jobs().await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
-}
-
-async fn create_import_job(
-    State(store): State<Store>,
-    Json(request): Json<CreateImportJobRequest>,
-) -> impl IntoResponse {
-    let id = uuid::Uuid::now_v7().to_string();
-    match store
-        .create_import_job(
-            &id,
-            &CreateImportJobInput {
-                user_id: &request.user_id,
-                provider: &request.provider,
-            },
-        )
-        .await
-    {
-        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
-        Err(error) => store_error(error),
-    }
-}
-
-async fn get_import_job(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.import_job(&id).await {
-        Ok(item) => (StatusCode::OK, Json(item)).into_response(),
-        Err(error) => store_error(error),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateImportJobRequest {
-    state: String,
-    #[serde(default)]
-    cursor: Option<String>,
-}
-
-async fn update_import_job(
-    State(store): State<Store>,
-    Path(id): Path<String>,
-    Json(request): Json<UpdateImportJobRequest>,
-) -> impl IntoResponse {
-    match store
-        .update_import_job_state(&id, &request.state, request.cursor.as_deref())
-        .await
-    {
-        Ok(item) => (StatusCode::OK, Json(item)).into_response(),
-        Err(error) => store_error(error),
-    }
-}
-
-async fn list_import_items(
-    State(store): State<Store>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match store.import_items(&id).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateImportItemRequest {
-    source_url: String,
-    target_owner: String,
-    target_name: String,
-}
-
-async fn create_import_item(
-    State(store): State<Store>,
-    Path(id): Path<String>,
-    Json(request): Json<CreateImportItemRequest>,
-) -> impl IntoResponse {
-    let job = match store.import_job(&id).await {
-        Ok(job) => job,
-        Err(error) => return store_error(error),
-    };
-    let provider = match job.provider.as_str() {
-        "github" => ExternalProvider::Github,
-        "gitee" => ExternalProvider::Gitee,
-        _ => return store_error(StoreError::InvalidValue("import provider".into())),
-    };
-    if let Err(error) = validate_import_source(provider, &request.source_url) {
-        return store_error(StoreError::InvalidValue(error.to_string()));
-    }
-    if let Err(error) = validate_import_repository_name(&request.target_name) {
-        return store_error(StoreError::InvalidValue(error.to_string()));
-    }
-    let item_id = uuid::Uuid::now_v7().to_string();
-    match store
-        .create_import_item(
-            &item_id,
-            &CreateImportItemInput {
-                job_id: &id,
-                source_url: &request.source_url,
-                target_owner: &request.target_owner,
-                target_name: &request.target_name,
-            },
-        )
-        .await
-    {
-        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
-        Err(error) => store_error(error),
-    }
-}
-
-async fn run_import_item(
-    State(store): State<Store>,
-    Path((job_id, item_id)): Path<(String, String)>,
-) -> impl IntoResponse {
-    let job = match store.import_job(&job_id).await {
-        Ok(job) => job,
-        Err(error) => return store_error(error),
-    };
-    let item = match store.import_item(&item_id).await {
-        Ok(item) if item.job_id == job.id => item,
-        Ok(_) => return store_error(StoreError::NotFound),
-        Err(error) => return store_error(error),
-    };
-    let provider = match job.provider.as_str() {
-        "github" => ExternalProvider::Github,
-        "gitee" => ExternalProvider::Gitee,
-        _ => return store_error(StoreError::InvalidValue("import provider".into())),
-    };
-    if let Err(error) = validate_import_source(provider, &item.source_url) {
-        return store_error(StoreError::InvalidValue(error.to_string()));
-    }
-    let data_dir = data_path()
-        .parent()
-        .unwrap_or_else(|| FsPath::new("data"))
-        .join("imports")
-        .join(&job.id)
-        .join(&item.target_owner);
-    if let Err(error) = std::fs::create_dir_all(&data_dir) {
-        return store_error(StoreError::InvalidValue(error.to_string()));
-    }
-    if let Err(error) = store
-        .update_import_item_state(&item.id, "running", None)
-        .await
-    {
-        return store_error(error);
-    }
-    if let Err(error) = store
-        .update_import_job_state(&job.id, "running", Some(&item.id))
-        .await
-    {
-        return store_error(error);
-    }
-    let argv = match mirror_clone_argv(provider, &item.source_url, &item.target_name) {
-        Ok(argv) => argv,
-        Err(error) => {
-            let _ = store
-                .update_import_item_state(&item.id, "failed", Some(&error.to_string()))
-                .await;
-            return store_error(StoreError::InvalidValue(error.to_string()));
-        }
-    };
-    let output = timeout(
-        Duration::from_secs(600),
-        TokioCommand::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(&data_dir)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    match output {
-        Ok(Ok(output)) if output.status.success() => {
-            let item = match store
-                .update_import_item_state(&item.id, "succeeded", None)
-                .await
-            {
-                Ok(item) => item,
-                Err(error) => return store_error(error),
-            };
-            let _ = store
-                .update_import_job_state(&job.id, "succeeded", Some(&item.id))
-                .await;
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            let target_path = data_dir.join(&item.target_name);
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "item": item,
-                    "path": target_path,
-                    "stdout": redact_import_text(&stdout, &[]),
-                    "stderr": redact_import_text(&stderr, &[]),
-                })),
-            )
-                .into_response()
-        }
-        Ok(Ok(output)) => {
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            let message = redact_import_text(&stderr, &[]);
-            let _ = store
-                .update_import_item_state(&item.id, "failed", Some(&message))
-                .await;
-            let _ = store
-                .update_import_job_state(&job.id, "failed", Some(&item.id))
-                .await;
-            store_error(StoreError::InvalidValue("git mirror clone failed".into()))
-        }
-        Ok(Err(error)) => {
-            let message = error.to_string();
-            let _ = store
-                .update_import_item_state(&item.id, "failed", Some(&message))
-                .await;
-            let _ = store
-                .update_import_job_state(&job.id, "failed", Some(&item.id))
-                .await;
-            store_error(StoreError::InvalidValue(
-                "git mirror clone could not start".into(),
-            ))
-        }
-        Err(_) => {
-            let _ = store
-                .update_import_item_state(&item.id, "failed", Some("clone timeout"))
-                .await;
-            let _ = store
-                .update_import_job_state(&job.id, "failed", Some(&item.id))
-                .await;
-            store_error(StoreError::InvalidValue(
-                "git mirror clone timed out".into(),
-            ))
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
 struct CreateOrganizationRequest {
     name: String,
     slug: String,
@@ -1225,12 +978,11 @@ struct CreateRepositoryRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateIssueRequest {
     title: String,
     #[serde(default)]
     body: String,
-    #[serde(default = "default_issue_author")]
-    author: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1242,10 +994,9 @@ struct UpdateIssueRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateIssueCommentRequest {
     body: String,
-    #[serde(default = "default_issue_author")]
-    author: String,
 }
 
 fn default_issue_author() -> String {
@@ -1506,14 +1257,15 @@ async fn create_repository(
     State(store): State<Store>,
     Json(request): Json<CreateRepositoryRequest>,
 ) -> impl IntoResponse {
+    let _guard = imports::INSTALL.lock().await;
     let id = uuid::Uuid::now_v7().to_string();
     let database_path = data_path();
     let data_dir = database_path
         .parent()
         .unwrap_or_else(|| FsPath::new("data"));
-    let repository_existed = bare_repo_path(data_dir, &request.owner, &request.name)
-        .map(|path| path.is_dir())
-        .unwrap_or(false);
+    if bare_repo_path(data_dir, &request.owner, &request.name).is_ok_and(|path| path.exists()) {
+        return store_error(StoreError::Conflict);
+    }
     let repository_path = match init_bare_with_branch(
         data_dir,
         &request.owner,
@@ -1543,9 +1295,7 @@ async fn create_repository(
             (StatusCode::CREATED, Json(RepositoryResponse { repository })).into_response()
         }
         Err(error) => {
-            if !repository_existed {
-                let _ = std::fs::remove_dir_all(repository_path);
-            }
+            let _ = std::fs::remove_dir_all(repository_path);
             store_error(error)
         }
     }
@@ -1564,8 +1314,13 @@ async fn list_issues(
 async fn create_issue(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(request): Json<CreateIssueRequest>,
 ) -> impl IntoResponse {
+    let actor = match imports::actor(&store, &headers).await {
+        Ok(actor) => actor,
+        Err(e) => return e,
+    };
     let id = uuid::Uuid::now_v7().to_string();
     match store
         .create_issue(
@@ -1575,7 +1330,7 @@ async fn create_issue(
                 repository: &repo,
                 title: &request.title,
                 body: &request.body,
-                author: &request.author,
+                author: &actor.username,
             },
         )
         .await
@@ -1626,15 +1381,20 @@ async fn list_issue_comments(
 async fn create_issue_comment(
     State(store): State<Store>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<CreateIssueCommentRequest>,
 ) -> impl IntoResponse {
+    let actor = match imports::actor(&store, &headers).await {
+        Ok(actor) => actor,
+        Err(e) => return e,
+    };
     let comment_id = uuid::Uuid::now_v7().to_string();
     match store
         .create_issue_comment(
             &comment_id,
             &CreateIssueCommentInput {
                 issue_id: &id,
-                author: &request.author,
+                author: &actor.username,
                 body: &request.body,
             },
         )
@@ -2575,6 +2335,7 @@ async fn create_task(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreatePullRequestRequest {
     owner: String,
     repository: String,
@@ -2733,6 +2494,9 @@ async fn pull_request_heads(
     id: &str,
 ) -> Result<(jewel_store::PullRequestRecord, PathBuf, String, String), Response> {
     let pr = store.pull_request(id).await.map_err(store_error)?;
+    if pr.origin.imported_at.is_some() {
+        return Err(StatusCode::CONFLICT.into_response());
+    }
     let path = browse_repository_path(&pr.repository_owner, &pr.repository_name)
         .map_err(IntoResponse::into_response)?;
     let source = branch_head(&path, &pr.source_branch).map_err(git_edit_error)?;

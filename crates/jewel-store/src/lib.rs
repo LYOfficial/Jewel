@@ -32,7 +32,9 @@ mod merge_pool;
 pub use merge_pool::Candidate;
 mod models;
 mod oauth;
+mod probes;
 pub use oauth::{OAuthClient, ProviderProfile};
+pub use probes::{ProbeFailure, ProbeSample};
 mod proxy;
 pub use models::ModelSelection;
 pub use proxy::ProxyRoute;
@@ -607,6 +609,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0, host_key_fingerprint TEXT NOT NULL DEFAULT '', labels TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 1)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_keys (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, ciphertext BLOB NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_probes (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, last_probe TEXT NOT NULL, probed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        probes::migrate(&pool).await?;
         let server_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('servers')")
                 .fetch_all(&pool)
@@ -2072,34 +2075,6 @@ impl Store {
         Ok(sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s LEFT JOIN server_probes p ON p.server_id=s.id ORDER BY s.name")
             .fetch_all(&self.pool)
             .await?)
-    }
-
-    /// Keep the last successful measurement if a later connection fails.
-    pub async fn record_server_probe(
-        &self,
-        id: &str,
-        node: &serde_json::Value,
-        link: &serde_json::Value,
-    ) -> Result<ServerRecord, StoreError> {
-        let snapshot = serde_json::json!({"node":node, "link":link}).to_string();
-        if snapshot.len() > 4096 {
-            return Err(StoreError::InvalidValue("node capabilities".into()));
-        }
-        let mut tx = self.pool.begin().await?;
-        let result = sqlx::query("UPDATE servers SET status='ready' WHERE id=? AND host_key_confirmed=1 AND host_key_fingerprint<>''")
-            .bind(id).execute(&mut *tx).await?;
-        if result.rows_affected() != 1 {
-            return Err(StoreError::Conflict);
-        }
-        sqlx::query("INSERT INTO server_probes(server_id,last_probe) VALUES (?,?) ON CONFLICT(server_id) DO UPDATE SET last_probe=excluded.last_probe,probed_at=CURRENT_TIMESTAMP")
-            .bind(id).bind(snapshot).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
-            .bind(serde_json::json!({"event":"server.probed","server_id":id,"capabilities":node,"link":link}).to_string())
-            .execute(&mut *tx).await?;
-        let row = sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s JOIN server_probes p ON p.server_id=s.id WHERE s.id=?")
-            .bind(id).fetch_one(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(row)
     }
 
     pub async fn update_server_status(
@@ -4101,6 +4076,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_probes_require_managed_verified_hosts_and_keep_bounded_history(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-history-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        for id in ["managed", "legacy", "unverified", "untested"] {
+            ready_worker(&store, id, 1).await;
+            if id != "untested" {
+                store
+                    .record_server_probe(
+                        &store.server(id).await?,
+                        Some("admin"),
+                        Ok((
+                            &serde_json::json!({"disk_available_bytes":1000}),
+                            &serde_json::Value::Null,
+                        )),
+                    )
+                    .await?;
+            }
+        }
+        sqlx::query("INSERT INTO server_keys SELECT id,x'00' FROM servers WHERE id<>'legacy'")
+            .execute(store.pool())
+            .await?;
+        sqlx::query("UPDATE servers SET host_key_confirmed=0 WHERE id='unverified'")
+            .execute(store.pool())
+            .await?;
+        sqlx::query("UPDATE probe_history SET checked_at=datetime('now','-10 minutes')")
+            .execute(store.pool())
+            .await?;
+        assert!(store.due_probes(0).await?.is_empty());
+        assert_eq!(store.due_probes(300).await?, ["managed"]);
+        let original = store.server("managed").await?;
+        let mut row = store
+            .record_server_probe(&original, None, Err(ProbeFailure::Timeout))
+            .await?;
+        assert!(store.due_probes(300).await?.is_empty());
+        assert!(matches!(
+            store
+                .record_server_probe(&original, None, Err(ProbeFailure::Invalid))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        for _ in 0..96 {
+            row = store
+                .record_server_probe(&row, None, Err(ProbeFailure::Channel))
+                .await?;
+        }
+        assert_eq!(row.last_probe, original.last_probe);
+        assert_eq!(row.status, "degraded");
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM probe_history WHERE server_id='managed'")
+                .fetch_one(store.pool())
+                .await?;
+        assert_eq!(count, 96);
+        assert_eq!(
+            store.probe_history("legacy").await?[0].disk_available_bytes,
+            Some(1000)
+        );
+        let ready = store
+            .record_server_probe(
+                &row,
+                None,
+                Ok((&serde_json::json!({"git":true}), &serde_json::Value::Null)),
+            )
+            .await?;
+        assert_eq!(ready.status, "ready");
+        let samples = store.probe_history("managed").await?;
+        assert!(samples[0].automatic && samples[0].error.is_none());
+        assert_eq!(samples[1].status, "degraded");
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn probe_survives_reopen_and_failed_audit_cannot_mark_a_node_ready(
     ) -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-probe-{}.db", uuid::Uuid::now_v7()));
@@ -4109,13 +4158,18 @@ mod tests {
         ready_worker(&store, "b", 1).await;
         let node = serde_json::json!({"os":"linux","arch":"aarch64","git":true});
         let link = serde_json::json!({"rtt_us":181,"bytes_per_second":80521});
-        let server = store.record_server_probe("a", &node, &link).await?;
+        let a = store.server("a").await?;
+        let server = store
+            .record_server_probe(&a, Some("admin"), Ok((&node, &link)))
+            .await?;
         assert!(server.probed_at.is_some());
         assert_eq!(
             server.last_probe,
             Some(serde_json::json!({"node":node,"link":link}))
         );
-        store.update_server_status("a", "offline").await?;
+        store
+            .record_server_probe(&server, None, Err(ProbeFailure::Connection))
+            .await?;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
         let list = store.servers().await?;
@@ -4124,10 +4178,16 @@ mod tests {
         assert!(list[1].last_probe.is_none());
         sqlx::query("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END").execute(store.pool()).await?;
         assert!(store
-            .record_server_probe("a", &node, &serde_json::Value::Null)
+            .record_server_probe(&list[0], None, Ok((&node, &serde_json::Value::Null)))
             .await
             .is_err());
         assert_eq!(store.server("a").await?, list[0]);
+        let history = store.probe_history("a").await?;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].status, "offline");
+        assert_eq!(history[0].rtt_us, None);
+        assert_eq!(history[1].rtt_us, Some(181));
+        assert!(store.probe_history("b").await?.is_empty());
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

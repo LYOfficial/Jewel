@@ -232,6 +232,9 @@ pub(super) async fn install_node(
     let Ok(_slot) = SLOTS.try_acquire() else {
         return error(StatusCode::TOO_MANY_REQUESTS, "node_install_busy");
     };
+    let Some(guard) = probes::Guard::acquire(&id) else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "probe_busy");
+    };
     let options = match options(&store, &row).await {
         Ok(options) => options,
         Err(e) => return store_error(e),
@@ -288,7 +291,9 @@ pub(super) async fn install_node(
     if status != StatusCode::OK {
         return error(status, code);
     }
-    probe_server(State(store), Path(id)).await.into_response()
+    probes::run(&store, guard, Some(&auth.user.id))
+        .await
+        .unwrap_or_else(store_error)
 }
 
 fn valid(host: &str, port: u16) -> bool {
@@ -332,6 +337,21 @@ pub(super) async fn options(
     store: &Store,
     row: &jewel_store::ServerRecord,
 ) -> Result<SshConnectOptions, StoreError> {
+    connection_options(store, row, true).await
+}
+
+pub(super) async fn managed_options(
+    store: &Store,
+    row: &jewel_store::ServerRecord,
+) -> Result<SshConnectOptions, StoreError> {
+    connection_options(store, row, false).await
+}
+
+async fn connection_options(
+    store: &Store,
+    row: &jewel_store::ServerRecord,
+    allow_legacy: bool,
+) -> Result<SshConnectOptions, StoreError> {
     let server = SshServer {
         id: row.id.clone(),
         host: row.host.clone(),
@@ -341,6 +361,9 @@ pub(super) async fn options(
     };
     if let Some(ciphertext) = store.server_key(&row.id).await? {
         return Ok(managed(server, ciphertext, configured_master_key()?));
+    }
+    if !allow_legacy {
+        return Err(StoreError::Conflict);
     }
     let path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
         .filter(|p| !p.is_empty())

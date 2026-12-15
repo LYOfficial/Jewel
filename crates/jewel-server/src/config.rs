@@ -20,6 +20,7 @@ pub struct Settings {
     pub proxy: Proxy,
     pub acme: Acme,
     pub relay: Relay,
+    pub probes: Probes,
     pub bench: Bench,
     pub import: Import,
 }
@@ -96,6 +97,20 @@ pub struct Acme {
 #[serde(default, deny_unknown_fields)]
 pub struct Relay {
     pub bytes_per_second: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Probes {
+    pub interval_seconds: u32,
+}
+
+impl Default for Probes {
+    fn default() -> Self {
+        Self {
+            interval_seconds: 300,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -201,6 +216,10 @@ impl Settings {
         );
         ensure!(self.bench.max_cents <= 100_000, "invalid bench.max_cents");
         ensure!(
+            matches!(self.probes.interval_seconds, 0 | 30..=86400),
+            "invalid probes.interval_seconds"
+        );
+        ensure!(
             [
                 self.import.max_mib,
                 self.import.batch_mib,
@@ -233,6 +252,7 @@ const KEYS: &[&str] = &[
     "acme.root",
     "acme.agree_tos",
     "relay.bytes_per_second",
+    "probes.interval_seconds",
     "bench.max_cents",
     "import.max_mib",
     "import.batch_mib",
@@ -367,6 +387,7 @@ mod tests {
             "[data]\nmaster_key = 'private-value'",
             "api_token = 'private-value'",
             "[relay]\nbytes_per_second = 1024",
+            "[probes]\ninterval_seconds = 1",
             "[import]\nmax_mib = 0",
             "[bench]\nmax_cents = 100001",
             "[acme]\ndirectory = 'http://private-value'",

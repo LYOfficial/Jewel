@@ -29,6 +29,10 @@ agree_tos = false
 [relay]
 bytes_per_second = 0
 
+[probes]
+# 0 disables automatic checks; otherwise 30 to 86400 seconds.
+interval_seconds = 300
+
 [bench]
 max_cents = 100
 

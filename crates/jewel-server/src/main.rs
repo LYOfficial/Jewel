@@ -69,6 +69,7 @@ mod metrics;
 mod model_probe;
 mod model_wire;
 mod oauth;
+mod probes;
 mod proxy;
 mod relay;
 mod releases;
@@ -338,7 +339,8 @@ async fn serve() -> Result<()> {
         .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/identity", post(enrollment::identity))
-        .route("/api/v1/servers/{id}/probe", post(probe_server))
+        .route("/api/v1/servers/{id}/probe", post(probes::manual))
+        .route("/api/v1/servers/{id}/probe-history", get(probes::history))
         .route(
             "/api/v1/servers/{id}/install-node",
             post(enrollment::install_node),
@@ -422,6 +424,10 @@ async fn serve() -> Result<()> {
     let listener = TokioListener::bind((host, port))
         .await
         .context("bind HTTP listener")?;
+    tokio::spawn(probes::scheduler(
+        store,
+        config::get().probes.interval_seconds,
+    ));
     tracing::info!(port, "Jewel HTTP server started");
     axum::serve(listener, app).await.context("serve HTTP")?;
     Ok(())
@@ -1542,77 +1548,6 @@ async fn create_server(
     };
     match result {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
-        Err(error) => store_error(error),
-    }
-}
-
-async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    let server = match store.server(&id).await {
-        Ok(server) => server,
-        Err(error) => return store_error(error),
-    };
-    if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "host key fingerprint must be confirmed before probing"})),
-        )
-            .into_response();
-    }
-    let options = match enrollment::options(&store, &server).await {
-        Ok(options) => options,
-        Err(error) => return store_error(error),
-    };
-    let mut session = match NodeSession::connect(options).await {
-        Ok(session) => session,
-        Err(error) => {
-            let _ = store.update_server_status(&id, "offline").await;
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": error.to_string(), "status": "offline"})),
-            )
-                .into_response();
-        }
-    };
-    let node_response = session
-        .request(RpcRequest {
-            id: 1,
-            method: "node.info".into(),
-            params: serde_json::Value::Object(Default::default()),
-        })
-        .await;
-    // Only typed capabilities are retained; unknown fields and unbounded text
-    // from a node must not propagate into every dashboard response.
-    let node = node_response.map_err(|e| e.to_string()).and_then(|reply| {
-        reply
-            .result
-            .filter(|_| reply.error.is_none())
-            .and_then(|v| serde_json::from_value::<jewel_node::NodeInfo>(v).ok())
-            .filter(|n| {
-                !n.os.is_empty()
-                    && !n.arch.is_empty()
-                    && n.os.len() <= 64
-                    && n.arch.len() <= 64
-                    && n.version.len() <= 64
-                    && n.hostname.len() <= 255
-            })
-            .ok_or_else(|| "node_invalid_capabilities".to_owned())
-    });
-    let node = match node {
-        Ok(info) => json!(info),
-        Err(error) => {
-            let _ = session.close().await;
-            let _ = store.update_server_status(&id, "degraded").await;
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error":error,"status":"degraded"})),
-            )
-                .into_response();
-        }
-    };
-    let link = json!(relay::measure(&mut session, None).await.ok());
-    let _ = session.close().await;
-    match store.record_server_probe(&id, &node, &link).await {
-        Ok(server) => Json(json!({"server": server, "node": node, "link":link})).into_response(),
         Err(error) => store_error(error),
     }
 }

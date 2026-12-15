@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Periodic checks and operator-triggered checks share a per-host exclusion guard.
+use super::*;
+use jewel_ssh::SshClientError;
+use jewel_store::ProbeFailure;
+use serde_json::Value;
+use std::{collections::BTreeSet, sync::Mutex};
+
+static ACTIVE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+pub(super) struct Guard(String);
+
+impl Guard {
+    pub(super) fn acquire(id: &str) -> Option<Self> {
+        let mut active = ACTIVE.lock().unwrap();
+        (active.len() < 8 && active.insert(id.to_owned())).then(|| Self(id.to_owned()))
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        ACTIVE.lock().unwrap().remove(&self.0);
+    }
+}
+
+pub(super) async fn history(State(store): State<Store>, Path(id): Path<String>) -> Response {
+    let server = match store.server(&id).await {
+        Ok(row) => row,
+        Err(e) => return store_error(e),
+    };
+    let managed = match store.server_key(&id).await {
+        Ok(key) => key.is_some(),
+        Err(e) => return store_error(e),
+    };
+    let interval = if managed
+        && server.host_key_confirmed != 0
+        && !server.host_key_fingerprint.is_empty()
+        && server.last_probe.is_some()
+    {
+        config::get().probes.interval_seconds
+    } else {
+        0
+    };
+    match store.probe_history(&id).await {
+        Ok(items) => Json(json!({"items":items,"interval_seconds":interval})).into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+pub(super) async fn manual(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+) -> Response {
+    let Some(guard) = Guard::acquire(&id) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":"probe_busy"})),
+        )
+            .into_response();
+    };
+    run(&store, guard, Some(&auth.user.id))
+        .await
+        .unwrap_or_else(store_error)
+}
+
+async fn measure(options: SshConnectOptions) -> Result<(Value, Value), ProbeFailure> {
+    let mut session = NodeSession::connect(options).await.map_err(|e| match e {
+        SshClientError::FingerprintMismatch { .. } => ProbeFailure::Identity,
+        SshClientError::Key(_) | SshClientError::Authentication | SshClientError::Decryption => {
+            ProbeFailure::Credentials
+        }
+        SshClientError::Timeout => ProbeFailure::Timeout,
+        _ => ProbeFailure::Connection,
+    })?;
+    let result = capabilities(&mut session).await;
+    let _ = timeout(Duration::from_secs(1), session.close()).await;
+    result
+}
+
+async fn capabilities(session: &mut NodeSession) -> Result<(Value, Value), ProbeFailure> {
+    let response = session
+        .request(RpcRequest {
+            id: 1,
+            method: "node.info".into(),
+            params: json!({}),
+        })
+        .await
+        .map_err(|e| match e {
+            SshClientError::RemoteExit(127) => ProbeFailure::Missing,
+            SshClientError::Timeout => ProbeFailure::Timeout,
+            _ => ProbeFailure::Channel,
+        })?;
+    let node = response
+        .result
+        .filter(|_| response.error.is_none())
+        .and_then(|v| serde_json::from_value::<jewel_node::NodeInfo>(v).ok())
+        .filter(|n| {
+            !n.os.is_empty()
+                && !n.arch.is_empty()
+                && n.os.len() <= 64
+                && n.arch.len() <= 64
+                && n.version.len() <= 64
+                && n.hostname.len() <= 255
+        })
+        .ok_or(ProbeFailure::Invalid)?;
+    // A slow optional link sample must not invalidate a successful capability check.
+    let link = timeout(Duration::from_secs(5), relay::measure(session, None))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    Ok((json!(node), json!(link)))
+}
+
+pub(super) async fn run(
+    store: &Store,
+    guard: Guard,
+    actor: Option<&str>,
+) -> Result<Response, StoreError> {
+    let server = store.server(&guard.0).await?;
+    if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"probe_unconfirmed"})),
+        )
+            .into_response());
+    }
+    let options = if actor.is_some() {
+        enrollment::options(store, &server).await
+    } else {
+        enrollment::managed_options(store, &server).await
+    };
+    let measured = match options {
+        Ok(options) => timeout(Duration::from_secs(45), measure(options))
+            .await
+            .unwrap_or(Err(ProbeFailure::Timeout)),
+        Err(StoreError::InvalidMasterKey | StoreError::InvalidValue(_)) => {
+            Err(ProbeFailure::Credentials)
+        }
+        Err(e) => return Err(e),
+    };
+    let server = store
+        .record_server_probe(
+            &server,
+            actor,
+            measured.as_ref().map(|(n, l)| (n, l)).map_err(|e| *e),
+        )
+        .await?;
+    Ok(match measured {
+        Ok((node, link)) => Json(json!({"server":server,"node":node,"link":link})).into_response(),
+        Err(e) => {
+            let status = if matches!(e, ProbeFailure::Identity) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (
+                status,
+                Json(json!({"error":e.code(),"status":server.status})),
+            )
+                .into_response()
+        }
+    })
+}
+
+pub(super) async fn scheduler(store: Store, seconds: u32) {
+    if seconds == 0 {
+        return;
+    }
+    let mut active = tokio::task::JoinSet::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        while let Some(result) = active.try_join_next() {
+            if result.is_err() {
+                tracing::warn!("Server check task interrupted");
+            }
+        }
+        if active.len() >= 4 {
+            continue;
+        }
+        let Ok(ids) = store.due_probes(seconds).await else {
+            tracing::warn!("Cannot read scheduled server checks");
+            continue;
+        };
+        for id in ids {
+            let Some(guard) = Guard::acquire(&id) else {
+                continue;
+            };
+            let db = store.clone();
+            active.spawn(async move {
+                if run(&db, guard, None).await.is_err() {
+                    tracing::warn!(server_id = %id, "Cannot record scheduled server check");
+                }
+            });
+            if active.len() >= 4 {
+                break;
+            }
+        }
+    }
+}

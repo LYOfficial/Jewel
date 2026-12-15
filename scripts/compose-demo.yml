@@ -7,6 +7,7 @@ services:
         aliases: [app.test, plain.app.test]
     environment:
       JEWEL_PUBLIC_BASE_URL: http://jewel:3000
+      JEWEL__PROBES__INTERVAL_SECONDS: '30'
       JEWEL_PROXY_ENABLED: '1'
       JEWEL_PROXY_HTTP: 0.0.0.0:5002
       JEWEL_PROXY_HTTPS: 0.0.0.0:8443

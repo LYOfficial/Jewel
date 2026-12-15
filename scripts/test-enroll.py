@@ -109,6 +109,18 @@ def main(base, role, name, fingerprint):
     post(install, dict(confirm=True), 409)
     assert compose(host, 'stat', '-c', '%i', node) == inode
     assert compose(host, 'sha256sum', node).split()[0] == expected
+    if role == 'worker':
+        # Interrupt the node only in the disposable container; retain the
+        # successful snapshot until the manual check in e2e-demo recovers it.
+        compose(host, 'chmod', '600', node)
+        try:
+            failed = post('/' + result['id'] + '/probe', {}, 502)
+            assert failed['status'] == 'degraded'
+            with urlopen(Request(base + '/api/v1/bootstrap', headers={'Authorization': 'Bearer ' + token}), timeout=5) as r:
+                row = next(row for row in json.load(r)['servers'] if row['id'] == result['id'])
+                assert row['status'] == 'degraded' and row['last_probe'] == probe['server']['last_probe']
+        finally:
+            compose(host, 'chmod', '700', node)
     print(role, 'SSH login, dedicated key, non-root node installation, digest and overwrite refusal OK', file=sys.stderr)
     print(json.dumps(result))
 

@@ -20,6 +20,7 @@ import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
 import { ProxyPanel } from "./ProxyPanel";
 import { PersonalKeys } from "./PersonalKeys";
+import { ProbeHistory } from "./ProbeHistory";
 import { MemberForm, ReleaseTarget, ServerAccess, type Grant } from "./ServerAccess";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
 import { ImportPage, HistoricalPull, type Origin, attribution } from "./ImportPage";
@@ -3426,6 +3427,7 @@ function ServerCard({
               )}
             </div>
           )}
+          {(manage || operate) && !busy && <ProbeHistory api={api} server={server} />}
           {error && (
             <p role="alert" className="text-[var(--bad)]">
               {error}
@@ -4976,6 +4978,25 @@ function Application() {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("jewel_theme", theme);
   }, [theme, loaded, token]);
+  useEffect(() => {
+    if (!token || !data.status || path !== "/servers") return;
+    const controller = new AbortController();
+    const timer = window.setInterval(async () => {
+      if (document.hidden) return;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+      try {
+        const { items } = await api<{ items: Server[] }>("/api/v1/servers", { signal });
+        if (!signal.aborted)
+          setData((current) => (current.servers === data.servers ? { ...current, servers: items } : current));
+      } catch (error) {
+        if (!controller.signal.aborted) setApiError(asError(error));
+      }
+    }, 30000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [api, path, token, !!data.status, data.servers]);
   useEffect(() => {
     if (token && data.status && path.startsWith("/run/")) {
       const id = decodeURIComponent(path.slice(5));

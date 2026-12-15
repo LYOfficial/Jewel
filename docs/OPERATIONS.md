@@ -313,6 +313,20 @@ the separate Git SSH listener is only for cloning and pushing repositories.
 Sign in once. The browser then requests a
 capability check. Only ready nodes run work.
 
+After the first successful check, Jewel automatically checks pinned servers
+with a dedicated key every five minutes. Legacy file-key registrations remain
+manual. Set `[probes] interval_seconds` in TOML or
+`JEWEL__PROBES__INTERVAL_SECONDS` in the service environment to 30–86400 seconds
+or 0 to disable. The scheduler checks for due hosts every five seconds, with
+up to four automatic checks at once. Checks and installation share eight slots
+and exclude one another on the same host. Each check has a 45-second SSH
+deadline; an unavailable link measurement alone does not mark the node down.
+Connection failures mark it offline; a missing or invalid node marks it degraded.
+Successful checks restore readiness. The last successful snapshot is retained.
+Managers and operators can expand **Details** for the latest 96 checks, including
+manual failures. The visible pool refreshes every 30 seconds. Audit entries
+are retained separately.
+
 If the program is missing, choose **Install jewel-node and check capabilities**
 on the server card. The authenticated SSH session checks `uname -s` and
 `uname -m` and selects `jewel-node-x86_64` or `jewel-node-aarch64` next to the

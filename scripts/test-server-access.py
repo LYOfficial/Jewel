@@ -23,6 +23,7 @@ def exercise(directory, admin, password, browser):
     worker, target = [api('servers', dict(name=role, role=role, host='localhost', user='demo'), admin, 201)['id']
                       for role in ('worker', 'deploy')]
     permissions = 'servers/' + worker + '/permissions'
+    history = 'servers/' + worker + '/probe-history'
     deploy_permissions = 'servers/' + target + '/permissions'
     errors = []
 
@@ -63,6 +64,7 @@ def exercise(directory, admin, password, browser):
     for actor in (user, static):
         api('admin/members', dict(username='other'), actor, 403)
         api(permissions, token=actor, status=403)
+        api(history, token=actor, status=403)
     api('admin/members', dict(username='ALICE'), admin, 409)
     api('organizations', dict(name='Alice', slug='alice'), admin, 400)
     bob = api('admin/members', dict(username='bob'), admin, 201)
@@ -109,11 +111,15 @@ def exercise(directory, admin, password, browser):
     api(permissions, grant(alice, manage=True), manager, 403)
     api(permissions, grant(alice, operate=True), manager)
     api('servers/' + worker + '/probe', {}, user, 409)
+    assert api(history, token=user) == dict(interval_seconds=0, items=[])
+    assert api(history, token=manager)['items'] == []
+    api('servers/' + target + '/probe-history', token=manager, status=403)
     api('servers/' + worker + '/install-node', dict(confirm=True), user, 403)
     api('servers/' + worker + '/docker', dict(method='info'), manager, 403)
     api('servers/' + worker + '/install-node', dict(confirm=False), manager, 400)
     api(path + '/dispatch', {}, user, 403)
     api(permissions, grant(alice), manager)
+    api(history, token=user, status=403)
     print('Cross-account repository, model, run and manager boundaries OK')
 
     page.goto(base + '/#/servers')
@@ -133,6 +139,7 @@ def exercise(directory, admin, password, browser):
     expect(member.get_by_text(m['rightUse'], exact=True)).to_be_visible()
     expect(member.get_by_role('button', name=m['serverPermissions'])).to_have_count(0)
     api('servers/' + worker + '/probe', {}, user, 403)
+    api(history, token=user, status=403)
     workflow = dict(workflow='name: CI\njobs:\n  build:\n    steps:\n      - run: echo ok\n')
     api(path + '/jobs', dict(workflow, trust_level='postsubmit'), user, 403)
     api(path + '/jobs', dict(workflow, runner_server_id=target), user, 403)
@@ -171,6 +178,28 @@ def exercise(directory, admin, password, browser):
     api(deploy_permissions, grant(alice), admin)
     api(path + '/release', token=admin, status=404)
     print('Managed release binding and pre-merge revocation OK')
+
+    # No legacy key is configured in this disposable instance. A failed check
+    # must persist a localized diagnostic without trying to log in to a host.
+    host = api('servers', dict(name='legacy', role='worker', host='localhost', user='demo',
+               host_key_confirmed=True, host_key_fingerprint='SHA256:fixture'), admin, 201)['id']
+    for _ in range(4):
+        assert api('servers/' + host + '/probe', {}, admin, 502)['error'] == 'probe_credentials'
+    page.goto(base + '/#/servers')
+    page.reload()
+    card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='legacy', exact=True))
+    card.get_by_role('button', name=m['details'], exact=True).click()
+    region = card.locator('section')
+    expect(region.get_by_role('listitem')).to_have_count(3)
+    region.get_by_role('button', name=m['allProbes'].format(4)).click()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        expect(region.get_by_text(messages['errors']['probe_credentials'], exact=True)).to_have_count(4)
+        expect(region.get_by_text(messages['probeSummary'].format(4, 0))).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert not errors, errors
+    print('Server-specific check history, 375px expansion and three localized failure states OK')
 
 
 if __name__ == '__main__':

@@ -26,6 +26,10 @@ jobs:
           docker compose version
           docker compose -f docker-compose.yml -f scripts/compose-demo.yml --profile demo config --quiet
           sudo modprobe sch_netem
+      - name: Allow nested user namespaces only for the demo worker
+        run: |
+          sudo apparmor_parser -a scripts/demo-worker.apparmor
+          echo 'JEWEL_DEMO_WORKER_PROFILE=jewel-demo-worker' >> "$GITHUB_ENV"
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
@@ -38,6 +42,9 @@ jobs:
           JEWEL_E2E_BROWSER: '1'
           JEWEL_E2E_BROWSER_CHANNEL: chrome
         run: bash --posix scripts/e2e-demo.sh
+      - name: Remove the demo worker profile
+        if: always() && env.JEWEL_DEMO_WORKER_PROFILE == 'jewel-demo-worker'
+        run: sudo apparmor_parser -R scripts/demo-worker.apparmor
       - name: Verify a stock installation and restore to a new volume
         env:
           JEWEL_IMAGE: jewel:e2e

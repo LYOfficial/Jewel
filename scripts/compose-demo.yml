@@ -40,7 +40,9 @@ services:
         retries: 20
     # Nested unprivileged namespaces in the disposable worker only. No host
     # mounts, Docker socket, published ports or deployment credentials.
-    security_opt: [seccomp=unconfined, apparmor=unconfined]
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=${JEWEL_DEMO_WORKER_PROFILE:-unconfined}
     pids_limit: 512
     mem_limit: 2g
     build:

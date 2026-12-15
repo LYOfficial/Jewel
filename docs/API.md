@@ -14,6 +14,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/readyz` | Storage-ready JSON |
 | GET | `/metrics` | Public Prometheus text: `jewel_up`, `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total`. Counts persisted records in one SQLite snapshot; retries are part of one Job. Returns 503 if the snapshot fails. |
 | GET | `/api/v1/status` | Build status and `git_ssh`: `null` or `{port,fingerprint}` |
+| GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity and resource lists. |
 | GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |
 | POST | `/api/v1/git-keys` | `{title,public_key}` with a single OpenSSH Ed25519 public key. Returns 201, or 409 for duplicate fingerprint or 32-key limit. |
 | POST | `/api/v1/git-keys/{id}/remove` | Remove own key (204); unknown or other user's key returns 404. |
@@ -75,7 +76,8 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
 | POST | `/api/v1/jobs/{id}/execute` | Execute a typed argv Job on its confirmed worker; secrets are denied outside postsubmit |
-| GET/POST | `/api/v1/servers` | List or register a server-pool entry |
+| POST | `/api/v1/servers/identity` | `{host,port}` → `{fingerprint}` from SSH key exchange, without user authentication on the node. Compare with a trusted source. |
+| GET/POST | `/api/v1/servers` | List or register a server. For managed enrollment include `name,host,port,user,role` (`worker` or `deploy`), `host_key_confirmed:true`, `host_key_fingerprint` and `login` (`{method:"password",password}` or `{method:"private_key",private_key,passphrase?}`). Returns 201 after dedicated key verification, 409 on host identity change. Omitting `login` selects legacy file-key registration. |
 | POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). |
 | POST | `/api/v1/servers/{id}/docker` | Superadmin session only. On a ready deployment node, submit a typed operation and receive `{ "docker": ... }`. See [container operations](#container-operations). |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |

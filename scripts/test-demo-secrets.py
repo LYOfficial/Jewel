@@ -23,6 +23,7 @@ def main(base):
         'session': session, 'instance': os.environ['JEWEL_API_TOKEN'].encode(),
         'master': master, 'binary master': base64.b64decode(master, validate=True),
         'coder': b'demo-secret', 'reviewer': b'review-fixture',
+        'worker login': os.environ['DEMO_WORKER_PASSWORD'].encode(),
     }
     formats = {
         'TLS key': b'-----BEGIN PRIVATE KEY-----', 'ACME account': b'key_pkcs8',
@@ -50,6 +51,7 @@ def main(base):
         requests += 1
         return value[field]
 
+    assert len(api('bootstrap', 'servers')) >= 2
     models = api('models')
     assert len(models) == 2 and any(route['active'] for route in api('proxy'))
     for model in models:

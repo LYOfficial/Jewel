@@ -6,7 +6,6 @@ services:
       default:
         aliases: [app.test, plain.app.test]
     environment:
-      JEWEL_SSH_PRIVATE_KEY: /data/demo_ed25519
       JEWEL_PUBLIC_BASE_URL: http://jewel:3000
       JEWEL_PROXY_ENABLED: '1'
       JEWEL_PROXY_HTTP: 0.0.0.0:5002

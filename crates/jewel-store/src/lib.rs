@@ -572,6 +572,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, state TEXT NOT NULL, cursor TEXT, imported INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_items (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES import_jobs(id), source_url TEXT NOT NULL, target_owner TEXT NOT NULL, target_name TEXT NOT NULL, state TEXT NOT NULL, error TEXT, UNIQUE(job_id, source_url))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0, host_key_fingerprint TEXT NOT NULL DEFAULT '', labels TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 1)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS server_keys (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, ciphertext BLOB NOT NULL)").execute(&pool).await?;
         let server_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('servers')")
                 .fetch_all(&pool)
@@ -1748,6 +1749,19 @@ impl Store {
         id: &str,
         input: &CreateServerInput<'_>,
     ) -> Result<ServerRecord, StoreError> {
+        self.register_server(id, input, None).await
+    }
+
+    pub async fn server_key(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT ciphertext FROM server_keys WHERE server_id=?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub fn validate_server(input: &CreateServerInput<'_>) -> Result<(), StoreError> {
         validate_name(input.name, "server name")?;
         validate_name(input.user, "server user")?;
         if input.host.trim().is_empty()
@@ -1760,6 +1774,17 @@ impl Store {
         }
         serde_json::from_str::<Vec<String>>(input.labels)
             .map_err(|_| StoreError::InvalidValue("server labels".into()))?;
+        Ok(())
+    }
+
+    pub async fn register_server(
+        &self,
+        id: &str,
+        input: &CreateServerInput<'_>,
+        key: Option<(&[u8], &str)>,
+    ) -> Result<ServerRecord, StoreError> {
+        Self::validate_server(input)?;
+        let mut tx = self.pool.begin().await?;
         let status = "pending";
         sqlx::query("INSERT INTO servers (id, name, host, port, user, role, region, status, host_key_confirmed, host_key_fingerprint, labels, capacity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(id)
@@ -1774,7 +1799,7 @@ impl Store {
             .bind(input.host_key_fingerprint)
             .bind(input.labels)
             .bind(input.capacity)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|error| match error {
                 sqlx::Error::Database(database)
@@ -1784,7 +1809,22 @@ impl Store {
                 }
                 other => StoreError::Database(other),
             })?;
-        self.server(id).await
+        if let Some((ciphertext, actor)) = key {
+            sqlx::query("INSERT INTO server_keys(server_id,ciphertext) VALUES(?,?)")
+                .bind(id)
+                .bind(ciphertext)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+                .bind(serde_json::json!({"event":"server.enrolled","server_id":id,"actor":actor,"fingerprint":input.host_key_fingerprint}).to_string())
+                .execute(&mut *tx).await?;
+        }
+        let server = sqlx::query_as("SELECT * FROM servers WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(server)
     }
 
     pub async fn server(&self, id: &str) -> Result<ServerRecord, StoreError> {

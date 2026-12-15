@@ -203,18 +203,7 @@ impl Manager {
             {
                 continue;
             }
-            let ssh = SshConnectOptions::with_default_timeout(
-                SshServer {
-                    id: s.id,
-                    host: s.host,
-                    user: s.user,
-                    port: u16::try_from(s.port)?,
-                    host_key_fingerprint: s.host_key_fingerprint,
-                },
-                std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
-                    .context("missing SSH key path")?
-                    .into(),
-            );
+            let ssh = enrollment::options(&self.store, &s).await?;
             sites.push(Site {
                 hostname: r.hostname,
                 port,

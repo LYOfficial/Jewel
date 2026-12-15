@@ -57,6 +57,7 @@ mod adaptation;
 mod agents;
 mod backup;
 mod checkpoints;
+mod enrollment;
 mod git_ssh;
 mod imports;
 mod merge_pool;
@@ -314,6 +315,7 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route("/api/v1/servers", get(list_servers).post(create_server))
+        .route("/api/v1/servers/identity", post(enrollment::identity))
         .route("/api/v1/servers/{id}/probe", post(probe_server))
         .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route("/api/v1/models", get(list_models).post(create_model))
@@ -1475,8 +1477,9 @@ async fn create_issue_comment(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct CreateServerRequest {
+    login: Option<enrollment::Login>,
     name: String,
     host: String,
     #[serde(default = "default_ssh_port")]
@@ -1548,27 +1551,27 @@ async fn list_servers(State(store): State<Store>) -> impl IntoResponse {
 
 async fn create_server(
     State(store): State<Store>,
+    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
     Json(request): Json<CreateServerRequest>,
 ) -> impl IntoResponse {
     let id = uuid::Uuid::now_v7().to_string();
-    match store
-        .create_server(
-            &id,
-            &CreateServerInput {
-                name: &request.name,
-                host: &request.host,
-                port: request.port,
-                user: &request.user,
-                role: &request.role,
-                region: &request.region,
-                host_key_confirmed: request.host_key_confirmed,
-                host_key_fingerprint: &request.host_key_fingerprint,
-                labels: &serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into()),
-                capacity: request.capacity,
-            },
-        )
-        .await
-    {
+    let input = CreateServerInput {
+        name: &request.name,
+        host: &request.host,
+        port: request.port,
+        user: &request.user,
+        role: &request.role,
+        region: &request.region,
+        host_key_confirmed: request.host_key_confirmed,
+        host_key_fingerprint: &request.host_key_fingerprint,
+        labels: &serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into()),
+        capacity: request.capacity,
+    };
+    let result = match request.login {
+        Some(login) => return enrollment::create(store, id, input, login, &auth.user.id).await,
+        None => store.create_server(&id, &input).await,
+    };
+    match result {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
@@ -1586,34 +1589,10 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
         )
             .into_response();
     }
-    let key_path = match std::env::var_os("JEWEL_SSH_PRIVATE_KEY") {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
-            )
-                .into_response()
-        }
+    let options = match enrollment::options(&store, &server).await {
+        Ok(options) => options,
+        Err(error) => return store_error(error),
     };
-    let port = match u16::try_from(server.port) {
-        Ok(port) => port,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "server SSH port is invalid"})),
-            )
-                .into_response()
-        }
-    };
-    let ssh_server = SshServer {
-        id: server.id.clone(),
-        host: server.host.clone(),
-        port,
-        user: server.user.clone(),
-        host_key_fingerprint: server.host_key_fingerprint.clone(),
-    };
-    let options = SshConnectOptions::with_default_timeout(ssh_server, key_path);
     let mut session = match NodeSession::connect(options).await {
         Ok(session) => session,
         Err(error) => {
@@ -1722,36 +1701,10 @@ async fn server_docker(
         )
             .into_response();
     }
-    let key_path = match std::env::var_os("JEWEL_SSH_PRIVATE_KEY") {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
-            )
-                .into_response()
-        }
+    let options = match enrollment::options(&store, &server).await {
+        Ok(options) => options,
+        Err(error) => return store_error(error),
     };
-    let port = match u16::try_from(server.port) {
-        Ok(port) => port,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "server SSH port is invalid"})),
-            )
-                .into_response()
-        }
-    };
-    let options = SshConnectOptions::with_default_timeout(
-        SshServer {
-            id: server.id.clone(),
-            host: server.host.clone(),
-            port,
-            user: server.user.clone(),
-            host_key_fingerprint: server.host_key_fingerprint.clone(),
-        },
-        key_path,
-    );
     let mut session = match NodeSession::connect(options).await {
         Ok(session) => session,
         Err(error) => {
@@ -3033,20 +2986,11 @@ async fn node_session_for_server(store: &Store, server_id: &str) -> Result<NodeS
     if server.role != "worker" || server.host_key_confirmed == 0 || server.status != "ready" {
         return Err("a ready, confirmed worker is required".into());
     }
-    let key_path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
-        .map(PathBuf::from)
-        .ok_or_else(|| "JEWEL_SSH_PRIVATE_KEY is not configured".to_owned())?;
-    let port = u16::try_from(server.port).map_err(|_| "invalid SSH port".to_owned())?;
-    NodeSession::connect(SshConnectOptions::with_default_timeout(
-        SshServer {
-            id: server.id,
-            host: server.host,
-            port,
-            user: server.user,
-            host_key_fingerprint: server.host_key_fingerprint,
-        },
-        key_path,
-    ))
+    NodeSession::connect(
+        enrollment::options(store, &server)
+            .await
+            .map_err(|e| e.to_string())?,
+    )
     .await
     .map_err(|error| error.to_string())
 }
@@ -3755,33 +3699,9 @@ async fn deployment_node_session(
         )
             .into_response());
     }
-    let key_path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
-            )
-                .into_response()
-        })?;
-    let port = u16::try_from(server.port).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "server SSH port is invalid"})),
-        )
-            .into_response()
-    })?;
-    let options = SshConnectOptions::with_default_timeout(
-        SshServer {
-            id: server.id.clone(),
-            host: server.host.clone(),
-            port,
-            user: server.user.clone(),
-            host_key_fingerprint: server.host_key_fingerprint.clone(),
-        },
-        key_path,
-    );
+    let options = enrollment::options(store, &server)
+        .await
+        .map_err(store_error)?;
     let session = NodeSession::connect(options).await.map_err(|error| {
         (
             StatusCode::BAD_GATEWAY,

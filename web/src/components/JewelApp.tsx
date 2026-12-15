@@ -3079,7 +3079,7 @@ function ServersPage({
               title="还没有纳管服务器"
               detail={
                 data.identity?.is_superadmin
-                  ? "添加服务器时需要确认 SSH 主机指纹，随后再进行能力探测。"
+                  ? "使用密码或私钥首次连接。Jewel 会自动读取服务器身份，并为每台服务器创建专用密钥。"
                   : "请联系超级管理员添加服务器。"
               }
               action={
@@ -3926,8 +3926,13 @@ function UtilityModal({
   );
 }
 
+type FormPayload = Record<
+  string,
+  string | number | boolean | { method: string; password?: string; private_key?: string; passphrase?: string }
+>;
 function FormModal({
   type,
+  api,
   data,
   initialRepo,
   error,
@@ -3936,12 +3941,13 @@ function FormModal({
   onSubmit,
 }: {
   type: "task" | "repo" | "server" | "model";
+  api: Api;
   initialRepo?: string;
   error: string;
   saving: boolean;
   data: DataState;
   onClose: () => void;
-  onSubmit: (payload: Record<string, string | number | boolean>) => void;
+  onSubmit: (payload: FormPayload) => void;
 }) {
   const [values, setValues] = useState<Record<string, string | number | boolean>>({
     owner: data.identity?.user.username ?? "",
@@ -3964,9 +3970,53 @@ function FormModal({
     harness: "jewel-native@1",
     api_key: "",
   });
-  const set = (key: string, value: string | number | boolean) => setValues((current) => ({ ...current, [key]: value }));
-  const submit = (event: FormEvent) => {
+  const [checking, setChecking] = useState(false);
+  const [identityError, setIdentityError] = useState("");
+  const [method, setMethod] = useState("password");
+  const set = (key: string, value: string | number | boolean) =>
+    setValues((current) => ({
+      ...current,
+      [key]: value,
+      ...(["host", "port", "user"].includes(key) ? { host_key_confirmed: false, host_key_fingerprint: "" } : {}),
+    }));
+  const identify = type === "server" && !values.host_key_fingerprint;
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (checking || saving) return;
+    if (identify) {
+      setIdentityError("");
+      setChecking(true);
+      try {
+        const { fingerprint } = await api<{ fingerprint: string }>("/api/v1/servers/identity", {
+          method: "POST",
+          body: JSON.stringify({ host: values.host, port: values.port }),
+        });
+        set("host_key_fingerprint", fingerprint);
+        requestAnimationFrame(() => document.getElementById("server-identity")?.scrollIntoView({ block: "start" }));
+      } catch (e) {
+        setIdentityError(e instanceof Error ? e.message : "无法读取服务器身份。");
+      } finally {
+        setChecking(false);
+      }
+      return;
+    }
+    if (type === "server") {
+      if (!window.isSecureContext || !values.host_key_confirmed) return;
+      const form = new FormData(event.currentTarget);
+      const login =
+        method === "password"
+          ? { method, password: String(form.get("password") ?? "") }
+          : {
+              method,
+              private_key: String(form.get("private_key") ?? ""),
+              passphrase: String(form.get("passphrase") ?? ""),
+            };
+      for (const input of event.currentTarget.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[name]")) {
+        input.value = "";
+      }
+      onSubmit({ ...values, login });
+      return;
+    }
     onSubmit(values);
   };
   const title =
@@ -4130,6 +4180,7 @@ function FormModal({
                   className="j-input"
                   required
                   value={String(values.host)}
+                  disabled={checking || saving}
                   onChange={(event) => set("host", event.target.value)}
                   placeholder="10.0.0.11"
                 />
@@ -4141,6 +4192,8 @@ function FormModal({
                   min="1"
                   max="65535"
                   value={String(values.port)}
+                  disabled={checking || saving}
+                  required
                   onChange={(event) => set("port", Number(event.target.value))}
                 />
               </Field>
@@ -4149,6 +4202,7 @@ function FormModal({
                   className="j-input"
                   required
                   value={String(values.user)}
+                  disabled={checking || saving}
                   onChange={(event) => set("user", event.target.value)}
                   placeholder="jewel"
                 />
@@ -4189,24 +4243,75 @@ function FormModal({
                   加入 Docker 组等同于拥有主机 root 权限，建议使用 Rootless Docker 或 Podman。
                 </p>
               )}
-              <Field label="主机指纹" full>
-                <input
-                  className="j-input font-mono text-xs"
-                  value={String(values.host_key_fingerprint)}
-                  required
-                  onChange={(event) => set("host_key_fingerprint", event.target.value)}
-                  placeholder="SHA256:..."
-                />
+              <Field label="SSH 登录方式" full>
+                <select
+                  className="j-input"
+                  value={method}
+                  onChange={(e) => setMethod(e.target.value)}
+                  disabled={saving}
+                >
+                  <option value="password">密码登录</option>
+                  <option value="private_key">私钥登录</option>
+                </select>
               </Field>
-              <label className="col-span-full flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={Boolean(values.host_key_confirmed)}
-                  required
-                  onChange={(event) => set("host_key_confirmed", event.target.checked)}
-                />{" "}
-                我已核对并确认主机指纹
-              </label>
+              {identify ? (
+                <p className="col-span-full text-xs text-[var(--muted)]">先连接并核对服务器身份，再填写登录凭据。</p>
+              ) : (
+                <>
+                  <div id="server-identity" className="col-span-full space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs">
+                    <b>服务器身份 · SSH 主机指纹</b>
+                    <p>这是服务器的身份标识。请与服务器控制台或管理员提供的指纹核对，防止连错主机。</p>
+                    <code className="block break-all">{values.host_key_fingerprint}</code>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      className="underline"
+                      onClick={() => setValues((v) => ({ ...v, host_key_confirmed: false, host_key_fingerprint: "" }))}
+                    >
+                      重新读取
+                    </button>
+                  </div>
+                  <label className="col-span-full flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(values.host_key_confirmed)}
+                      required
+                      onChange={(event) => set("host_key_confirmed", event.target.checked)}
+                    />{" "}
+                    我已核对并确认主机指纹
+                  </label>
+                  {method === "password" ? (
+                    <Field full label="SSH 密码">
+                      <input className="j-input" required type="password" autoComplete="off" name="password" />
+                    </Field>
+                  ) : (
+                    <>
+                      <Field full label="SSH 私钥">
+                        <textarea
+                          className="j-input min-h-28 font-mono text-xs"
+                          autoComplete="off"
+                          spellCheck={false}
+                          required
+                          name="private_key"
+                          placeholder="粘贴完整的 OpenSSH 或 PEM 私钥"
+                        />
+                      </Field>
+                      <Field full label="私钥口令（可选）">
+                        <input className="j-input" type="password" autoComplete="off" name="passphrase" />
+                      </Field>
+                    </>
+                  )}
+                  <p className="col-span-full text-xs text-[var(--muted)]">
+                    登录凭据仅用于首次连接。Jewel 将专用公钥写入该账号的
+                    ~/.ssh/authorized_keys，之后使用专用密钥连接。能力探测需要安装 jewel-node。
+                  </p>
+                  {!window.isSecureContext && (
+                    <p role="alert" className="col-span-full text-xs text-[var(--bad)]">
+                      当前连接未加密。请通过 HTTPS 或本机 SSH 隧道打开 Jewel 后再提交凭据。
+                    </p>
+                  )}
+                </>
+              )}
             </>
           )}
           {type === "model" && (
@@ -4278,9 +4383,9 @@ function FormModal({
             </>
           )}
         </div>
-        {error && (
+        {(identityError || error) && (
           <p role="alert" className="max-h-24 overflow-auto px-6 pb-3 text-sm text-[var(--bad)]">
-            {error}
+            {identityError || error}
           </p>
         )}
         <div className="flex justify-end gap-2 border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
@@ -4288,11 +4393,26 @@ function FormModal({
             取消
           </button>
           <button
-            disabled={saving || (type === "task" && !values.repository)}
+            disabled={
+              saving ||
+              checking ||
+              (type === "task" && !values.repository) ||
+              (type === "server" && !identify && !window.isSecureContext)
+            }
             className="j-btn j-btn-primary"
             type="submit"
           >
-            {saving ? "创建中…" : type === "model" && data.identity?.is_superadmin ? "保存并选择适配方案" : "创建"}
+            {checking
+              ? "连接中…"
+              : identify
+                ? "读取服务器身份"
+                : saving
+                  ? "创建中…"
+                  : type === "server"
+                    ? "登录并添加"
+                    : type === "model" && data.identity?.is_superadmin
+                      ? "保存并选择适配方案"
+                      : "创建"}
           </button>
         </div>
       </form>
@@ -4592,10 +4712,7 @@ export default function JewelApp() {
       setApiError(error instanceof Error ? error.message : "修改凭据失败");
     }
   };
-  const submit = async (
-    type: "task" | "repo" | "server" | "model",
-    payload: Record<string, string | number | boolean>,
-  ) => {
+  const submit = async (type: "task" | "repo" | "server" | "model", payload: FormPayload) => {
     if (saving) return;
     setSaving(true);
     setFormError("");
@@ -4646,7 +4763,34 @@ export default function JewelApp() {
             default_branch: "main",
           }),
         });
-      if (type === "server") await api("/api/v1/servers", { method: "POST", body: JSON.stringify(payload) });
+      if (type === "server") {
+        const { name, host, port, user, region, role, capacity, host_key_fingerprint, host_key_confirmed, login } =
+          payload;
+        const row = await api<Server>("/api/v1/servers", {
+          method: "POST",
+          body: JSON.stringify({
+            name,
+            host,
+            port,
+            user,
+            region,
+            role,
+            capacity,
+            host_key_fingerprint,
+            host_key_confirmed,
+            login,
+          }),
+        });
+        setModal(null);
+        window.location.hash = destination;
+        await load();
+        try {
+          await probeServer(row.id);
+        } catch {
+          setApiError("已添加服务器，但能力探测失败。请确认已安装 ~/.jewel/bin/jewel-node 后重试。");
+        }
+        return;
+      }
       if (type === "model") {
         const created = await api<Model>("/api/v1/models", { method: "POST", body: JSON.stringify(payload) });
         if (data.identity?.is_superadmin) destination = `#/models/${created.id}/adapt`;
@@ -4876,6 +5020,7 @@ export default function JewelApp() {
       {tokenDialog}
       {modal && ["task", "repo", "server", "model"].includes(modal) && (
         <FormModal
+          api={api}
           type={modal as FormModalName}
           initialRepo={path.startsWith("/r/") ? decodeURIComponent(path.split("/")[2]).replace("~", "/") : undefined}
           error={formError}

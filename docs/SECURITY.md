@@ -1,5 +1,14 @@
 # Security model and current hardening
 
+SSH enrollment uses a verified host fingerprint before sending the one-time
+login. The forge installs a separate Ed25519 public key in the account's
+`~/.ssh/authorized_keys` and authenticates again before saving the server,
+encrypted dedicated key and audit entry together. The bootstrap password,
+private key and passphrase are not saved. Use TLS or a local tunnel for the
+browser and API, and disable request body logging at the reverse proxy.
+After a crash or interrupted enrollment, check for an unused `jewel-<server-id>`
+key on the host. Remove the matching line on the host to revoke access.
+
 The disposable Compose acceptance run checks its own generated credentials and
 fixture markers in API responses, joined job logs, checkpoints, service logs,
 SQLite/WAL and node user/temporary files. It also checks for persistent Docker

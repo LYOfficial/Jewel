@@ -164,6 +164,27 @@ dispatch() {
   run_api="$BASE_URL/api/v1/runs/$1"
   curl -fsS -H "Authorization: Bearer $session" -X POST "$run_api/dispatch"
 }
+guide() {
+  docker compose exec -T mock-llm python -c 'import sys,time,pathlib
+gate=pathlib.Path("/tmp/"+sys.argv[1]); deadline=time.monotonic()+30
+while not gate.exists():
+    assert time.monotonic()<deadline, "provider did not receive first request"
+    time.sleep(.05)' "$1"
+  attempt=$(curl -fsS -H "Authorization: Bearer $session" "$run_api" | json_field '["guidance"]["attempt"]')
+  curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+    -d '{"attempt":"'"$attempt"'","role":"'"$1"'","text":"Check version one ('"$1"')","request_id":"'"$attempt"'"}' \
+    "$run_api/guidance" | grep -q '"sequence"'
+  docker compose exec -T mock-llm rm "/tmp/$1"
+}
+check_guidance() {
+  api_curl -fsS "$run_api/events" | python3 -c 'import json,sys
+events=[(e["sequence"],json.loads(e["message"])) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
+(seq,q),(received,r)=[(s,e) for s,e in events if e.get("kind","").startswith("guidance.")]
+assert q["kind"]=="guidance.queued" and r["kind"]=="guidance.responded" and received>seq
+assert q["attempt"]==r["attempt"]==sys.argv[2] and q["data"]["role"]==sys.argv[1]
+assert r["data"]==dict(sequence=seq,role=sys.argv[1])
+print("Provider received attempt-scoped guidance:",sys.argv[1],seq,"->",received)' "$1" "$attempt"
+}
 wait_review() {
   i=0
   while :; do
@@ -198,8 +219,10 @@ test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: applicatio
 confirm_pool "$run_id"
 echo "[6/16] dispatch the Agent on the worker and verify branch and PR publication"
 dispatch "$run_id"
+guide coder
 echo "[7/16] wait for independent reviewer rejection, rework and approval"
 published=$(wait_review 2)
+check_guidance coder
 source=$(printf '%s' "$published" | json_field '["source_oid"]')
 pr_id=$(printf '%s' "$published" | json_field '["pull_request_id"]')
 
@@ -446,7 +469,9 @@ group_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json'
   -d '{"tester_harness":"jewel-native@1"}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$group_task" | json_field '["id"]')/runs")
 group_run_id=$(printf '%s' "$group_run" | json_field '["id"]')
 dispatch "$group_run_id"
+guide tester
 group_change=$(wait_review 1)
+check_guidance tester
 group_checkpoint=$(printf '%s' "$group_change" | json_field '["checkpoint"]')
 api_curl -fsS "$run_api/children" | python3 -c 'import json,sys
 assert [(c["role"],c["state"]) for c in json.load(sys.stdin)["items"]]==[("coder","Succeeded"),("tester","Succeeded")]'

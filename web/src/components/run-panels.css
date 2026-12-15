@@ -399,6 +399,12 @@ body:has(.j-run-drawer[open]) {
   border-color: color-mix(in srgb, var(--bad) 45%, transparent);
 }
 @media (width < 820px) {
+  #view:has(.j-run-body:not([hidden]) > :not([hidden]) .j-run-guidance) + .j-new-task {
+    display: none;
+  }
+  .j-run-guidance :is(input, button, select) {
+    scroll-margin-block: 80px 120px;
+  }
   .j-run-event {
     min-height: 44px;
   }

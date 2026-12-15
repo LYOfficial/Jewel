@@ -25,6 +25,8 @@ use thiserror::Error;
 mod adaptation;
 mod agents;
 mod git_access;
+mod guidance;
+pub use guidance::Guidance;
 pub mod imports;
 pub use agents::AgentClaim;
 pub use git_access::GitKey;
@@ -803,6 +805,7 @@ impl Store {
         git_access::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
+        guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v5 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
@@ -4676,7 +4679,22 @@ mod tests {
         assert!(store.job_attempt_active("job", 1).await?);
         let token = store.issue_job_git_token("job", 1, 60).await?;
         assert!(store.job_git_token_allows(&token, "acme", "api").await?);
+        let mut guide = Guidance {
+            attempt: claim.attempt.clone(),
+            role: "tester".into(),
+            request_id: uuid::Uuid::now_v7().to_string(),
+            text: "Check the boundary".into(),
+        };
+        assert!(store.guide_agent("run", &member, &guide).await.is_err());
+        guide.role = "coder".into();
+        store.guide_agent("run", &member, &guide).await?;
         store.set_server_grant("b", &admin, &none).await?;
+        guide.request_id = uuid::Uuid::now_v7().to_string();
+        assert!(store.guide_agent("run", &member, &guide).await.is_err());
+        assert!(store
+            .model_guidance("run", &claim.attempt, "coder")
+            .await?
+            .is_empty());
         assert!(store.agent_heartbeat(&claim).await.is_err());
         assert!(!store.job_attempt_active("job", 1).await?);
         assert!(!store.job_git_token_allows(&token, "acme", "api").await?);
@@ -5085,6 +5103,108 @@ mod tests {
         assert_eq!(store.harness_health("model").await?.samples, 0);
         assert_eq!(store.harness_usage("model").await?.len(), 3);
         store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn guidance_fences_roles_attempts_and_inflight_responses() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let admin = AuthUserRecord {
+            user: store
+                .create_user(
+                    "admin",
+                    &CreateUserInput {
+                        username: "admin",
+                        display_name: "Admin",
+                        kind: "human",
+                    },
+                )
+                .await?,
+            is_superadmin: true,
+            must_change_password: false,
+        };
+        store
+            .set_repository_models("acme", "api", "model", None, "admin")
+            .await?;
+        sqlx::query("UPDATE tasks SET mode='group' WHERE id='task'")
+            .execute(store.pool())
+            .await?;
+        store
+            .create_run_with_tester("g", "task", Some("jewel-native@1"))
+            .await?;
+        ready_worker(&store, "worker", 2).await;
+        store.enqueue_agent("g", "admin").await?;
+        assert!(store.guidance_targets("g").await?.is_empty());
+        let claim = store.claim_agent().await?.unwrap();
+        let attempt = &claim.attempt;
+        assert_eq!(store.guidance_targets("g").await?.len(), 3);
+        let mut input = Guidance {
+            attempt: attempt.clone(),
+            role: "tester".into(),
+            request_id: uuid::Uuid::now_v7().to_string(),
+            text: "Check zero".into(),
+        };
+        let (first, retry) = tokio::try_join!(
+            store.guide_agent("g", &admin, &input),
+            store.guide_agent("g", &admin, &input)
+        )?;
+        assert_eq!(first, retry);
+        input.text = "Check negatives".into();
+        assert!(store.guide_agent("g", &admin, &input).await.is_err());
+        input.request_id = uuid::Uuid::now_v7().to_string();
+        let second = store.guide_agent("g", &admin, &input).await?;
+        for role in ["coder", "planner", "reviewer"] {
+            assert!(store.model_guidance("g", attempt, role).await?.is_empty());
+        }
+        tokio::try_join!(
+            store.acknowledge_guidance("g", attempt, "tester", first),
+            store.acknowledge_guidance("g", attempt, "tester", first)
+        )?;
+        assert_eq!(
+            store.model_guidance("g", attempt, "tester").await?,
+            vec![
+                (first, "Check zero".into(), true),
+                (second, "Check negatives".into(), false)
+            ]
+        );
+        store.agent_event(&claim,r#"{"kind":"harness.metrics","data":{"role":"tester","harness":"jewel-native@1","steps":2,"tool_parse_failures":0,"edit_failures":0,"loops":0}}"#).await?;
+        input.request_id = uuid::Uuid::now_v7().to_string();
+        assert!(store.guide_agent("g", &admin, &input).await.is_err());
+        input.role = "coder".into();
+        for _ in 2..8 {
+            input.request_id = uuid::Uuid::now_v7().to_string();
+            store.guide_agent("g", &admin, &input).await?;
+        }
+        input.request_id = uuid::Uuid::now_v7().to_string();
+        assert!(store.guide_agent("g", &admin, &input).await.is_err());
+        store.acquire_run_takeover("lock", "g", "admin", 60).await?;
+        store
+            .acknowledge_guidance("g", attempt, "coder", i64::MAX)
+            .await?;
+        store.fail_agent(&claim, "stopped").await?;
+        store
+            .return_run_takeover("g", "lock", "admin", "resume", None, "")
+            .await?;
+        let next = store.claim_agent().await?.unwrap();
+        assert_ne!(next.attempt, claim.attempt);
+        assert!(store.guide_agent("g", &admin, &input).await.is_err());
+        for id in [attempt, &next.attempt] {
+            assert!(store.model_guidance("g", id, "coder").await?.is_empty());
+        }
+        let events = store.run_events("g").await?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.message.contains("guidance.responded"))
+                .count(),
+            1
+        );
+        assert!(events
+            .iter()
+            .enumerate()
+            .all(|(i, e)| e.sequence == i as i64));
+        store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
     }

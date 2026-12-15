@@ -302,6 +302,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/dispatch", post(agents::dispatch))
+        .route(
+            "/api/v1/runs/{id}/guidance",
+            post(agents::guide).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
         .route("/api/v1/runs/{id}/models", get(run_models))
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route(
@@ -2727,6 +2731,15 @@ async fn get_run(
             };
             let control = allowed && store.run_allows_control(&run).await.unwrap_or(false);
             detail["can_control"] = json!(control);
+            if control && auth.is_some() && run.state == "Working" {
+                match store.guidance_targets(&id).await {
+                    Ok(targets) if !targets.is_empty() => {
+                        detail["guidance"] = json!({"attempt": targets[0].0, "roles": targets.iter().map(|t|&t.1).collect::<Vec<_>>()});
+                    }
+                    Ok(_) => (),
+                    Err(error) => return store_error(error),
+                }
+            }
             if run.state == "Paused" {
                 detail["can_resume"] =
                     json!(control && store.can_resume_run(&id).await.unwrap_or(false));

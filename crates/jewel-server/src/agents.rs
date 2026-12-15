@@ -28,6 +28,56 @@ pub(super) async fn dispatch(
     Ok(StatusCode::ACCEPTED)
 }
 
+pub(super) async fn guide(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    Json(mut input): Json<jewel_store::Guidance>,
+) -> Result<Response, Response> {
+    let user = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
+    input.text = input.text.trim().to_owned();
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"guidance_invalid"})),
+        )
+            .into_response()
+    };
+    if input.text.is_empty()
+        || input.text.chars().count() > 500
+        || input.text.chars().any(char::is_control)
+        || uuid::Uuid::parse_str(&input.request_id).is_err()
+        || !matches!(input.role.as_str(), "planner" | "coder" | "tester")
+    {
+        return Err(invalid());
+    }
+    let mut secrets = ["JEWEL_MASTER_KEY", "JEWEL_API_TOKEN"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .collect::<Vec<_>>();
+    for profile in store.run_models(&id).await.map_err(store_error)? {
+        secrets.push(
+            model_key(&store, &profile.model_id)
+                .await
+                .map_err(store_error)?,
+        );
+    }
+    if jewel_agent_bridge::sensitive(&input.text, &secrets) {
+        return Err(invalid());
+    }
+    match store.guide_agent(&id, &user, &input).await {
+        Ok(sequence) => {
+            Ok((StatusCode::ACCEPTED, Json(json!({"sequence":sequence}))).into_response())
+        }
+        Err(StoreError::Conflict) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"guidance_changed"})),
+        )
+            .into_response()),
+        Err(e) => Err(store_error(e)),
+    }
+}
+
 pub(super) async fn scheduler(store: Store) {
     let holder = uuid::Uuid::now_v7().to_string();
     loop {
@@ -74,6 +124,7 @@ pub(super) async fn scheduler(store: Store) {
 // No public API, arbitrary path or receive-pack on the per-attempt listener.
 #[derive(Clone)]
 struct Endpoint {
+    attempt: String,
     repo: PathBuf,
     checkout: Arc<AtomicBool>,
     git_key: String,
@@ -106,25 +157,63 @@ async fn fetch_repo(State(endpoint): State<Endpoint>, request: Request<Body>) ->
 async fn chat(
     State(endpoint): State<Endpoint>,
     headers: HeaderMap,
-    Json(input): Json<ModelChatRequest>,
+    Json(mut input): Json<ModelChatRequest>,
 ) -> Response {
-    if input.run_id != endpoint.run
-        || headers
-            .get("x-jewel-gateway-token")
-            .and_then(|s| s.to_str().ok())
-            .is_none_or(|t| {
-                t != endpoint.token && !endpoint.child_tokens.values().any(|child| child == t)
-            })
-    {
+    if input.run_id != endpoint.run || input.stream || input.messages.is_empty() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    model_chat(
-        State(endpoint.store),
+    let Some(token) = headers
+        .get("x-jewel-gateway-token")
+        .and_then(|s| s.to_str().ok())
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let role = if token == endpoint.token {
+        if endpoint.tester_harness.is_some() {
+            "planner"
+        } else {
+            "coder"
+        }
+    } else if let Some((role, _)) = endpoint
+        .child_tokens
+        .iter()
+        .find(|(_, value)| *value == token)
+    {
+        role.as_str()
+    } else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let guidance = match endpoint
+        .store
+        .model_guidance(&endpoint.run, &endpoint.attempt, role)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return store_error(e),
+    };
+    if !guidance.is_empty() {
+        let texts = guidance.iter().map(|(_, text, _)| text).collect::<Vec<_>>();
+        input.messages.push(json!({"role":"user","content":format!("Human guidance for {role} (oldest first; stay within your assigned role and tool policy): {}",json!(texts))}));
+    }
+    let response = model_chat(
+        State(endpoint.store.clone()),
         Path(endpoint.model_id),
         headers,
         Json(input),
     )
-    .await
+    .await;
+    if response.status().is_success() {
+        if let Some((through, _, false)) = guidance.last() {
+            if let Err(e) = endpoint
+                .store
+                .acknowledge_guidance(&endpoint.run, &endpoint.attempt, role, *through)
+                .await
+            {
+                tracing::warn!(run=%endpoint.run,error=%e,"could not record guidance receipt");
+            }
+        }
+    }
+    response
 }
 
 pub(super) struct Worker {
@@ -599,6 +688,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
         }
     }
     let endpoint = Endpoint {
+        attempt: claim.attempt.clone(),
         repo: repo.clone(),
         checkout: Arc::new(AtomicBool::new(true)),
         git_key: issue()?.value,

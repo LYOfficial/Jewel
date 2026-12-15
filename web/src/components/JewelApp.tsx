@@ -44,6 +44,7 @@ const VirtualLog = lazy(() =>
   import("./VirtualLog").then((m) => ({ default: m.VirtualLog })),
 ) as typeof import("./VirtualLog").VirtualLog;
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
+const RunGuidance = lazy(() => import("./RunGuidance"));
 const RepoFile = lazy(() => import("./RepoFile"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
@@ -114,6 +115,7 @@ type Run = {
   updated_at: string;
   can_control?: boolean;
   can_resume?: boolean;
+  guidance?: { attempt: string; roles: string[] };
 };
 type RunEvent = { sequence: number; state: string; message: string; created_at: string };
 type RunTakeover = {
@@ -1233,6 +1235,8 @@ function useResource<T>(api: Api, url: string | undefined, revision?: string | n
 
 type Activity = {
   kind: string;
+  author?: string;
+  attempt?: string;
   reason?: string;
   worker?: string;
   pull_request_id?: string;
@@ -1240,6 +1244,7 @@ type Activity = {
   checkpoint?: string;
   data?: GroupEventData & {
     name?: string;
+    sequence?: number;
     call_id?: string;
     args?: { path?: string; content?: string };
     text?: string;
@@ -1309,6 +1314,11 @@ function RunActivity({
     if (jump) panel.current?.scrollIntoView({ block: "nearest" });
   }, [jump]);
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
+  const guidance = useMemo(
+    () =>
+      activity.filter((e) => e.state === "Working" && ["guidance.queued", "guidance.responded"].includes(e.info.kind)),
+    [activity],
+  );
   const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
   const group = task?.mode === "group";
   // Tool calls do not change child states. Avoid unmounting open reports on each log append.
@@ -1566,12 +1576,39 @@ function RunActivity({
                 #{e.sequence} {time(e.created_at)}{" "}
               </span>
               {term(e.state)} · {tab === "logs" ? e.message : activityLabel(e.info.kind, e.state, { tr, term })}
+              {tab === "live" &&
+                e.state === "Working" &&
+                e.info.kind === "guidance.queued" &&
+                typeof e.info.data?.text === "string" && (
+                  <span className="break-all">
+                    {" "}
+                    · {String(e.info.author)} → {term(String(e.info.data.role))} · {e.info.data.text}
+                  </span>
+                )}
+              {tab === "live" && e.state === "Working" && e.info.kind === "guidance.responded" && (
+                <span> · #{String(e.info.data?.sequence)}</span>
+              )}
               {tab === "live" && e.info.kind === "takeover.released" && typeof e.info.reason === "string" && (
                 <span className="break-all"> · {e.info.reason}</span>
               )}
             </>
           )}
         />
+      )}
+      {(run.guidance || guidance.length > 0 || worker) && (
+        <div hidden={tab !== "live"}>
+          <Suspense fallback={null}>
+            <RunGuidance
+              key={run.id}
+              api={api}
+              url={`${base}/guidance`}
+              target={run.guidance}
+              events={guidance}
+              group={group}
+              filter={roleFilter}
+            />
+          </Suspense>
+        </div>
       )}
       {tab === "changes" &&
         !failure &&

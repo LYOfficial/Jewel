@@ -2,7 +2,9 @@
 """Deterministic OpenAI-compatible fixture. Only the Agent operates on Git files."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import threading
+import time
 
 
 parallel = threading.Barrier(2, timeout=12)
@@ -44,6 +46,24 @@ def benchmark(data):
 
 def respond(messages):
     prompt = next(m["content"] for m in messages if m["role"] == "user")
+    # Hold the first response so the test can submit guidance after the first
+    # request really reached the provider, regardless of SSH or CI latency.
+    first_pass = prompt.startswith('Add health version\n') and 'Review feedback' not in prompt
+    parallel_plan = prompt.startswith('Plan two independent changes.') and 'Parallel task\ntwo independent changes' in prompt
+    if len(messages) == 2 and (first_pass or parallel_plan):
+        gate = Path('/tmp/' + ('coder' if first_pass else 'tester'))
+        gate.touch()
+        deadline = time.monotonic() + 30
+        while gate.exists():
+            assert time.monotonic() < deadline, 'guidance never queued'
+            time.sleep(.05)
+    elif first_pass or (prompt.startswith('Role: tester.') and 'Check contract.VERSION' in prompt):
+        role = 'coder' if first_pass else 'tester'
+        guidance = messages[-1]
+        assert guidance['role'] == 'user' and guidance['content'].startswith(f'Human guidance for {role} ')
+        assert json.loads(guidance['content'].split('): ', 1)[1]) == [f'Check version one ({role})']
+        messages = messages[:-1]
+    assert 'Human guidance for ' not in json.dumps(messages), 'unexpected recipient or duplicate guidance'
     last = messages[-1]
     if prompt.startswith('Plan two independent changes.'):
         assert 'Parallel task' in prompt

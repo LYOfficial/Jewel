@@ -78,6 +78,7 @@ alone does not return a new source snapshot.
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
 | POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Superadmin or personal repository owner with worker use rights. No body; returns 202. |
+| POST | `/api/v1/runs/{id}/guidance` | Queue `{attempt, role, request_id, text}` for an active native role. Personal session only. Returns 202 `{sequence}`. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
@@ -198,6 +199,14 @@ Use the enclosing Run event's `sequence` (not its position in the checkpoint tra
 Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
 Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. A direct `Queued` request cannot restart a stopped dispatch. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. After `Merged` only deployment may advance the Run; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
+
+### Live guidance
+
+During `Working`, Run detail can include `guidance: {attempt, roles}` for a signed-in superadmin or the personal owner who dispatched the Run. Use the exact attempt and one listed role (`coder` for single; `planner`, `coder` or `tester` for groups). The worker lease and applicable use grant must remain valid. A group can be guided before the child starts; a role closes on its final Harness metrics. The independent reviewer is never a recipient.
+
+Supply a fresh UUID `request_id` and 1–500 characters of single-line `text` (8 KiB request limit). The message is visible to Run readers. Invalid or potentially sensitive text returns 400 `guidance_invalid`. Repeating the same request for the same user and attempt returns its original sequence. Changed payload under that ID, unavailable target or exceeding eight messages across all roles in one attempt returns 409 `guidance_changed`.
+
+`guidance.queued` carries `attempt`, `author` and `data: {role, text}`. The private Agent gateway adds ordered guidance as user input to each subsequent request for this role before budget authorization. A successful non-streaming JSON response records one `guidance.responded` event per newly included message with `data: {role, sequence}` referencing the queued event. This confirms a provider response, not compliance. A request already in flight cannot acknowledge newer messages. If there is no subsequent response before the attempt ends, no receipt is guaranteed. Guidance is not forwarded to another attempt on resume or rework. Use Run events or SSE for replay; these server events are separate from the worker checkpoint transcript.
 
 ### Human takeover
 

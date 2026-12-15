@@ -3,7 +3,7 @@
 FROM node:26-bookworm-slim AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci
+RUN --mount=type=cache,id=jewel-npm,target=/root/.npm npm ci --no-audit
 COPY web/tsconfig.json web/next-env.d.ts web/next.config.ts web/postcss.config.mjs web/tailwind.config.ts ./
 COPY web/src ./src
 COPY web/public ./public
@@ -14,8 +14,15 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY --from=web-builder /web/dist ./web/dist
-COPY agent ./agent
-RUN cargo build --release --locked -p jewel-server -p jewel-node
+COPY agent/jewel_agent ./agent/jewel_agent
+ARG TARGETARCH
+# Reuse third-party builds only. Git archives may have older mtimes and
+# embedded Web and Python inputs can change without touching any Rust file.
+RUN --mount=type=cache,id=jewel-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=jewel-release-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo clean --release --workspace --locked \
+    && cargo build --release --locked -p jewel-server -p jewel-node \
+    && install -Dm755 -t /out target/release/jewel-server target/release/jewel-node
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
@@ -24,8 +31,8 @@ RUN apt-get update \
     && groupadd --system --gid 10001 jewel \
     && useradd --system --uid 10001 --gid jewel --home-dir /data --no-create-home jewel \
     && install -d -m 0700 -o jewel -g jewel /data
-COPY --from=builder /src/target/release/jewel-server /usr/local/bin/jewel
-COPY --from=builder /src/target/release/jewel-node /usr/local/bin/jewel-node
+COPY --from=builder /out/jewel-server /usr/local/bin/jewel
+COPY --from=builder /out/jewel-node /usr/local/bin/jewel-node
 USER jewel
 WORKDIR /data
 ENV JEWEL_DATA_DIR=/data JEWEL_HTTP_HOST=0.0.0.0 JEWEL_HTTP_PORT=3000

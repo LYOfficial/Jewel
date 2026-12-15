@@ -92,6 +92,8 @@ def exercise(root):
         history = api(path + '/events', token=session)
         compose(project, 'stop', 'jewel')
         run(project, 'jewel', 'backup', '--output', '/data/backups/pre-upgrade')
+        # Keep the source volume, but release its network before starting the restore project.
+        compose(project, 'down')
         run(restored, '-v', volume + ':/original:ro', 'jewel', 'restore', '--input', '/original/backups/pre-upgrade')
         run(restored, 'jewel', 'migrate')
         assert start(restored) != volume

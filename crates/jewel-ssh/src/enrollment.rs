@@ -3,21 +3,78 @@ use super::*;
 
 const DEADLINE: Duration = Duration::from_secs(15);
 
-/// Install only the forge-supplied node. Send the digest and binary as stdin,
-/// never as SSH command arguments. A failed or competing install cannot replace
-/// an existing node. Running the staged binary also checks OS/ABI compatibility.
-pub async fn install_node(
-    options: SshConnectOptions,
-    digest: &str,
-    binary: Vec<u8>,
-) -> Result<(), SshClientError> {
-    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(SshClientError::ResponseMismatch);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeArch {
+    X86_64,
+    Aarch64,
+}
+
+impl NodeArch {
+    fn from_uname(output: &[u8]) -> Result<Self, SshClientError> {
+        match output {
+            b"Linux\nx86_64\n" | b"Linux\namd64\n" => Ok(Self::X86_64),
+            b"Linux\naarch64\n" | b"Linux\narm64\n" => Ok(Self::Aarch64),
+            _ => Err(SshClientError::RemoteExit(74)),
+        }
     }
-    tokio::time::timeout(Duration::from_secs(180), async {
-        let (session, _) = authenticate(options, false).await?;
-        let channel = session.channel_open_session().await?;
-        channel.exec(true, br#"set -eu
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+}
+
+/// Keep the authenticated transport from the platform check through installation.
+pub struct NodeInstaller {
+    session: client::Handle<ClientHandler>,
+    arch: NodeArch,
+}
+
+impl NodeInstaller {
+    pub async fn connect(options: SshConnectOptions) -> Result<Self, SshClientError> {
+        tokio::time::timeout(DEADLINE, async {
+            let (session, _) = authenticate(options, false).await?;
+            let mut channel = session.channel_open_session().await?;
+            channel.exec(true, b"uname -s && uname -m").await?;
+            channel.eof().await?;
+            let mut output = Vec::new();
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => {
+                        if output.len() + data.len() > 64 {
+                            return Err(SshClientError::ResponseMismatch);
+                        }
+                        output.extend_from_slice(&data);
+                    }
+                    ChannelMsg::ExitStatus { exit_status: 0 } => {
+                        let arch = NodeArch::from_uname(&output)?;
+                        return Ok(Self { session, arch });
+                    }
+                    ChannelMsg::ExitStatus { .. } | ChannelMsg::Failure | ChannelMsg::Close => {
+                        break
+                    }
+                    _ => {}
+                }
+            }
+            Err(SshClientError::ChannelClosed)
+        })
+        .await
+        .map_err(|_| SshClientError::Timeout)?
+    }
+
+    pub fn arch(&self) -> NodeArch {
+        self.arch
+    }
+
+    /// Only the digest and the forge-supplied binary travel over stdin. A
+    /// failed or competing install cannot replace an existing executable.
+    pub async fn install(self, digest: &str, binary: Vec<u8>) -> Result<(), SshClientError> {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SshClientError::ResponseMismatch);
+        }
+        const INSTALL: &[u8] = br#"set -eu
 umask 077
 cd "$HOME"
 test "$(uname -s)" = Linux
@@ -32,19 +89,25 @@ printf '%s  %s\n' "$digest" "$stage" | sha256sum -c - >/dev/null
 test ! -e jewel-node && test ! -L jewel-node || exit 73
 chmod 700 "$stage"
 printf '%s\n' '{"id":1,"method":"node.health","params":{}}' | "$stage" | grep -Fq '"status":"ok"' || exit 74
-ln -T "$stage" jewel-node || exit 73"#).await?;
-        let (mut reader, writer) = channel.split();
-        let send = async {
-            writer.data_bytes(Bytes::from(format!("{digest}\n"))).await?;
-            writer.data_bytes(Bytes::from(binary)).await?;
-            writer.eof().await?;
-            Ok::<(), SshClientError>(())
-        };
-        tokio::try_join!(send, exit_status(&mut reader))?;
-        Ok(())
-    })
-    .await
-    .map_err(|_| SshClientError::Timeout)?
+ln -T "$stage" jewel-node || exit 73"#;
+        tokio::time::timeout(Duration::from_secs(180), async {
+            let channel = self.session.channel_open_session().await?;
+            channel.exec(true, INSTALL).await?;
+            let (mut reader, writer) = channel.split();
+            let send = async {
+                writer
+                    .data_bytes(Bytes::from(format!("{digest}\n")))
+                    .await?;
+                writer.data_bytes(Bytes::from(binary)).await?;
+                writer.eof().await?;
+                Ok::<(), SshClientError>(())
+            };
+            tokio::try_join!(send, exit_status(&mut reader))?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| SshClientError::Timeout)?
+    }
 }
 
 async fn exit_status(channel: &mut russh::ChannelReadHalf) -> Result<(), SshClientError> {
@@ -170,5 +233,30 @@ mv "$file" authorized_keys"#,
         })
         .await
         .map_err(|_| SshClientError::Timeout)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_is_an_exact_linux_pair() {
+        assert_eq!(
+            NodeArch::from_uname(b"Linux\nx86_64\n").unwrap(),
+            NodeArch::X86_64
+        );
+        assert_eq!(
+            NodeArch::from_uname(b"Linux\narm64\n").unwrap(),
+            NodeArch::Aarch64
+        );
+        for value in [
+            "Darwin\narm64\n",
+            "Linux\narmv7l\n",
+            "Linux\n../aarch64\n",
+            "Linux\nx86_64\nextra\n",
+        ] {
+            assert!(NodeArch::from_uname(value.as_bytes()).is_err());
+        }
     }
 }

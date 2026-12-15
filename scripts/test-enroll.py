@@ -82,9 +82,19 @@ def main(base, role, name, fingerprint):
     post(install, dict(confirm=True), 403, os.environ['JEWEL_API_TOKEN'])
     post(install, dict(confirm=False), 400)
     compose(host, 'test', '!', '-e', node)
+    request = Request(base + '/api/v1/servers' + install, b'{"confirm":true,"arch":"aarch64"}',
+                      {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
+    try:
+        with urlopen(request, timeout=10):
+            raise AssertionError('Client-selected architecture should be rejected')
+    except HTTPError as exc:
+        assert exc.code == 422
+        exc.close()
+    compose(host, 'test', '!', '-e', node)
     probe = post(install, dict(confirm=True), 200)
     assert probe['server']['status'] == 'ready' and probe['node']['version'] and probe['node']['git']
     info = probe['node']
+    assert info['os'] == 'linux' and info['arch'] == compose(host, 'uname', '-m').strip()
     assert info['agent_runtime'] is True
     compose(host, 'python3', '-I', '-c', 'import importlib.util; assert importlib.util.find_spec("jewel_agent") is None')
     assert info['parallelism'] >= 1 and info['memory_total_bytes'] > 0 and info['disk_available_bytes'] > 0

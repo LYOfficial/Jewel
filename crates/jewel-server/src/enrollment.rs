@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use jewel_ssh::{Enrollment, LoopbackSession, SshClientError};
+use jewel_ssh::{Enrollment, LoopbackSession, NodeArch, NodeInstaller, SshClientError};
 use russh::keys::{self, ssh_key::LineEnding, Algorithm, PrivateKey};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -168,12 +168,20 @@ pub(super) struct InstallNode {
     confirm: bool,
 }
 
-// Never accept a binary, URL, path or command from the client. The Linux
-// release ships the matching executable next to the server in a trusted dir.
-async fn bundled_node() -> Result<Vec<u8>> {
+// Only fixed filenames beside the trusted server executable can be selected.
+async fn bundled_node(directory: &FsPath, arch: NodeArch) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     const MAX: u64 = 64 * 1024 * 1024;
-    let path = std::env::current_exe()?.with_file_name("jewel-node");
+    let (name, machine) = match arch {
+        NodeArch::X86_64 => ("jewel-node-x86_64", 62u16),
+        NodeArch::Aarch64 => ("jewel-node-aarch64", 183u16),
+    };
+    let mut path = directory.join(name);
+    if arch.name() == std::env::consts::ARCH
+        && matches!(tokio::fs::symlink_metadata(&path).await, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        path = directory.join("jewel-node");
+    }
     let metadata = tokio::fs::symlink_metadata(&path).await?;
     anyhow::ensure!(metadata.is_file() && metadata.len() <= MAX);
     let mut data = Vec::new();
@@ -182,8 +190,25 @@ async fn bundled_node() -> Result<Vec<u8>> {
         .take(MAX + 1)
         .read_to_end(&mut data)
         .await?;
-    anyhow::ensure!(data.len() <= MAX as usize && data.starts_with(b"\x7fELF"));
+    anyhow::ensure!(
+        data.len() <= MAX as usize
+            && data.len() >= 64
+            && data.starts_with(b"\x7fELF\x02\x01\x01")
+            && data[18..20] == machine.to_le_bytes()
+    );
     Ok(data)
+}
+
+fn install_error(error: SshClientError) -> (StatusCode, &'static str) {
+    match error {
+        SshClientError::FingerprintMismatch { .. } => (
+            StatusCode::CONFLICT,
+            "服务器身份已变化，已中止登录，请重新核对。",
+        ),
+        SshClientError::RemoteExit(73) => (StatusCode::CONFLICT, "node_already_exists"),
+        SshClientError::RemoteExit(74) => (StatusCode::UNPROCESSABLE_ENTITY, "node_incompatible"),
+        _ => (StatusCode::BAD_GATEWAY, "node_install_failed"),
+    }
 }
 
 pub(super) async fn install_node(
@@ -211,32 +236,53 @@ pub(super) async fn install_node(
         Ok(options) => options,
         Err(e) => return store_error(e),
     };
-    let Ok(binary) = bundled_node().await else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "node_binary_unavailable");
-    };
-    let digest = hex::encode(Sha256::digest(&binary));
-    let audit = |outcome: &str| {
+    let audit = |outcome: &str, arch: Option<&str>, digest: Option<&str>| {
         json!({"event":"server.install_node", "server_id":id,
-        "actor":auth.user.id,"sha256":digest,"outcome":outcome})
+        "actor":auth.user.id,"arch":arch,"sha256":digest,"outcome":outcome})
         .to_string()
     };
-    if let Err(e) = store.append_audit(&audit("started")).await {
+    if let Err(e) = store
+        .append_audit(&audit("checking_platform", None, None))
+        .await
+    {
         return store_error(e);
     }
-    let result = jewel_ssh::install_node(options, &digest, binary).await;
-    let (status, code) = match result {
-        Ok(()) => (StatusCode::OK, "installed"),
-        Err(SshClientError::FingerprintMismatch { .. }) => (
-            StatusCode::CONFLICT,
-            "服务器身份已变化，已中止登录，请重新核对。",
-        ),
-        Err(SshClientError::RemoteExit(73)) => (StatusCode::CONFLICT, "node_already_exists"),
-        Err(SshClientError::RemoteExit(74)) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, "node_incompatible")
+    let installer = match NodeInstaller::connect(options).await {
+        Ok(installer) => installer,
+        Err(e) => {
+            let (status, code) = install_error(e);
+            if let Err(e) = store.append_audit(&audit(code, None, None)).await {
+                return store_error(e);
+            }
+            return error(status, code);
         }
-        Err(_) => (StatusCode::BAD_GATEWAY, "node_install_failed"),
     };
-    if let Err(e) = store.append_audit(&audit(code)).await {
+    let arch = installer.arch();
+    let binary = async {
+        let exe = std::env::current_exe()?;
+        bundled_node(exe.parent().context("missing executable directory")?, arch).await
+    }
+    .await;
+    let Ok(binary) = binary else {
+        let code = "node_binary_unavailable";
+        if let Err(e) = store
+            .append_audit(&audit(code, Some(arch.name()), None))
+            .await
+        {
+            return store_error(e);
+        }
+        return error(StatusCode::SERVICE_UNAVAILABLE, code);
+    };
+    let digest = hex::encode(Sha256::digest(&binary));
+    let record = |outcome: &str| audit(outcome, Some(arch.name()), Some(&digest));
+    if let Err(e) = store.append_audit(&record("started")).await {
+        return store_error(e);
+    }
+    let (status, code) = match installer.install(&digest, binary).await {
+        Ok(()) => (StatusCode::OK, "installed"),
+        Err(e) => install_error(e),
+    };
+    if let Err(e) = store.append_audit(&record(code)).await {
         return store_error(e);
     }
     if status != StatusCode::OK {
@@ -412,6 +458,39 @@ pub(super) async fn create(
                 tracing::warn!(server_id=%id,"could not remove unused enrollment key");
             }
             response
+        }
+    }
+}
+
+#[cfg(test)]
+mod node_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn select_only_matching_node_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut header = [0u8; 64];
+        header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        header[18] = 62;
+        std::fs::write(root.join("jewel-node"), header).unwrap();
+        if std::env::consts::ARCH == "x86_64" {
+            assert_eq!(bundled_node(root, NodeArch::X86_64).await.unwrap(), header);
+            assert!(bundled_node(root, NodeArch::Aarch64).await.is_err());
+        }
+        let arm = root.join("jewel-node-aarch64");
+        std::fs::write(&arm, header).unwrap();
+        assert!(bundled_node(root, NodeArch::Aarch64).await.is_err());
+        header[18] = 183;
+        std::fs::write(&arm, header).unwrap();
+        assert_eq!(bundled_node(root, NodeArch::Aarch64).await.unwrap(), header);
+        std::fs::write(root.join("jewel-node-x86_64"), header).unwrap();
+        assert!(bundled_node(root, NodeArch::X86_64).await.is_err());
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&arm).unwrap();
+            std::os::unix::fs::symlink(root.join("jewel-node-x86_64"), arm).unwrap();
+            assert!(bundled_node(root, NodeArch::Aarch64).await.is_err());
         }
     }
 }

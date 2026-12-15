@@ -278,13 +278,22 @@ Sign in once. The browser then requests a
 capability check. Only ready nodes run work.
 
 If the program is missing, choose **Install jewel-node and check capabilities**
-on the server card. This copies the Linux executable next to the running forge
-binary (included in the Docker image) into `~/.jewel/bin/jewel-node` as the
-SSH user. The host needs compatible CPU and runtime libraries, a writable,
+on the server card. The authenticated SSH session checks `uname -s` and
+`uname -m` and selects `jewel-node-x86_64` or `jewel-node-aarch64` next to the
+running forge. For its own architecture only, the forge can use the default
+`jewel-node` (included in the Docker image) when the named file is absent.
+For a mixed pool, verify the second architecture's archive from the same
+commit and install its `jewel-node` under the matching suffixed name in
+`/usr/local/bin/` or mount it there read-only. Keep these files and their
+directory writable only by the administrator. The installer rejects symlinks,
+wrong ELF architectures and files larger than 64 MiB before transfer.
+
+Installation runs as the SSH user and creates `~/.jewel/bin/jewel-node`.
+The host needs compatible runtime libraries, a writable,
 executable home, `mktemp`, `sha256sum`, `grep` and `ln -T`. The installer
 checks SHA-256 and runs `node.health` before publishing the file with mode
 0700. Existing files are never replaced. If the connection drops, retry the
-capability check first. For upgrades or a different architecture, install a
+capability check first. For upgrades, install a
 matching binary manually and check capabilities again. Workers need Git,
 Python 3.11+ (`python3`), and SSH loopback forwarding. The node includes
 the Python agent and Harness profiles. It extracts them outside the checkout

@@ -1,7 +1,14 @@
 # Jewel 状态
 
+## 2026-12-15 M7 · 构建镜像与节点依赖更新
+
+- **已实现**：合入 Dependabot #19–22，Docker 构建使用 Node 26 和 Rust 1.100，网页 CI 对齐 Node 26。节点升级 nix 0.32，锁定 async-compression 0.4.54 和 compression-codecs 0.4.49。
+- **测试结果与演示命令**：四项更新合并后的 `cargo build --workspace --locked`、108 项测试、Clippy、fmt、Compose 配置、actionlint 通过。Node 26.15.0 在新目录 `npm ci`、静态导出、类型及三语检查通过。Linux 上由暂存树 `a98cf9f` 执行 `docker build` 成功，镜像内 `jewel --version` 输出 `jewel 0.1.0`。
+- **未实现与已知问题**：SSH 传递依赖仍使用 nix 0.31.4，锁文件保留两版。镜像构建成功不代表已完成部署验收。
+
 ## 2026-12-15 M0/M7 · 源码与依赖检查
 
+- **验收补记**：`623f82b` 的 GitHub CI `49520672409`、Compose `49520672575`、四个 Dependabot 更新任务均成功。另在 Linux 上隔离运行 `sh scripts/e2e-demo.sh` 通过 16 步；两次自检各 7 项通过，18 次路由更新间 200 个 HTTPS 请求通过，55 个接口响应、13 条日志、7 个检查点及持久化文件均通过测试凭据检查。
 - **已实现**：CI 增加 Python Ruff、源码许可证头和显式 TypeScript 类型检查；Rust 测试与 Clippy 强制使用锁文件。Dependabot 增加每周 Dockerfile 更新。补充贡献指南，明确自动生成文件范围和复验命令。
 - **测试结果与演示命令**：`python scripts/check-headers.py` 检查 107 个源码文件；`ruff check agent scripts`、22 项 Python 测试、108 项 Rust 测试、Clippy、fmt、类型检查及 1075 条三语词条通过。Windows 首次构建因迁入回归占用可执行文件失败，待回归通过后重新构建成功。双协议网关及检查点回归通过，`npm outdated` 为空、`npm audit` 报告 0 项。公开依赖更新请求为空。
 - **未实现与已知问题**：未认证接口无法读取仓库私有 Dependabot 告警；镜像检查及双架构静态发行待验收。

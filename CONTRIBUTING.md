@@ -1,6 +1,6 @@
 # Contributing to Jewel
 
-Use Rust 1.94 or newer with `rustfmt` and Clippy, Git 2.38+, Node 22 and
+Use Rust 1.94 or newer with `rustfmt` and Clippy, Git 2.38+, Node 26 and
 Python 3.11+. Start with [architecture](docs/ARCHITECTURE.md),
 [conventions](docs/CONVENTIONS.md) and the [roadmap](docs/ROADMAP.md).
 Use a disposable data directory for development. Keep deployment credentials,

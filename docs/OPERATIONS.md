@@ -40,7 +40,7 @@ workflow runs this suite for code pushes to main and on manual dispatch.
 Install Git 2.38+ (for `merge-tree --write-tree`), CA certificates and OpenSSH client utilities. Build the
 embedded service and node on the target architecture with Rust 1.94 or newer.
 The repository includes the exported UI. To rebuild it, first run `npm ci`
-and `npm run build` in `web/` with Node 22. On a new Debian/Ubuntu host:
+and `npm run build` in `web/` with Node 26. On a new Debian/Ubuntu host:
 
 ```sh
 cargo build --release --locked -p jewel-server -p jewel-node

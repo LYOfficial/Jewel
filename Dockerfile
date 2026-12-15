@@ -7,6 +7,7 @@ RUN --mount=type=cache,id=jewel-npm,target=/root/.npm npm ci --no-audit
 COPY web/tsconfig.json web/next-env.d.ts web/next.config.ts web/postcss.config.mjs web/tailwind.config.ts ./
 COPY web/src ./src
 COPY web/public ./public
+COPY web/scripts ./scripts
 RUN npm run build
 
 FROM rust:1.100-bookworm AS builder

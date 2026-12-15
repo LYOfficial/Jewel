@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
-export const metadata: Metadata = { title: "Jewel", description: "集智能体编辑、审校、合并与部署于一体的代码托管平台" };
+export const metadata: Metadata = {
+  title: "Jewel",
+  description: "集智能体编辑、审校、合并与部署于一体的代码托管平台",
+  manifest: "/manifest.webmanifest",
+  icons: { icon: "/logo.svg", apple: "/assets/jewel-180.png" },
+  appleWebApp: { capable: true, title: "Jewel" },
+};
+export const viewport: Viewport = { themeColor: "#2f6bff" };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (

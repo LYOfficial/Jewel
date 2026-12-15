@@ -38,9 +38,10 @@ export function VirtualLog<T extends { sequence: number }>({
   useLayoutEffect(() => {
     if (width && follow && rows.length) list.scrollToEnd();
   }, [list, width, follow, rows.length, locale]);
+  const target = jump?.index;
   useLayoutEffect(() => {
-    if (!follow && jump) list.scrollToIndex(jump.index, { align: "start" });
-  }, [jump, list, follow]);
+    if (!follow && target !== undefined) list.scrollToIndex(target, { align: "start" });
+  }, [target, list, follow]);
   const browse = () => {
     const el = view.current;
     if (follow && el && el.scrollHeight > el.clientHeight) onBrowse?.();

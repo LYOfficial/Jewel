@@ -538,6 +538,20 @@ mod tests {
             }
         }
         assert_eq!(store.tasks().await?.len(), 5);
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        let inbox = store.notifications("admin", 1, 10, false).await?;
+        assert_eq!(inbox.total, 4);
+        assert!(inbox.items.iter().all(|item| item.kind == "deployment"));
+        assert_eq!(
+            inbox
+                .items
+                .iter()
+                .filter(|item| item.state == "rolled_back")
+                .count(),
+            2
+        );
         let targets = store.proxy_targets().await?;
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].revision, "next");

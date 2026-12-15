@@ -5,8 +5,10 @@ import os
 import runpy
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -361,6 +363,146 @@ def check_run_panels(page, directory, admin):
     print('Run panels: pointer, keyboard, preferences, drawer, trilingual phone, 5000 events/lines, seek and SSE follow OK')
 
 
+def check_group_history(page, directory, admin):
+    sys.path.insert(0, str(ROOT / 'agent'))
+    from jewel_agent.cli import _schemas
+    from jewel_agent.group import git, run_group
+    from jewel_agent.loop import MockModel
+
+    api = fixture['api']
+    task = api('tasks', dict(owner='admin', repository='jobs', title='并行完善服务状态检查', mode='group'), admin, 201)
+    run = api(f"tasks/{task['id']}/runs", {}, admin, 201)['id']
+    root = directory / 'group'
+    root.mkdir()
+    git(root, 'init', '-b', 'main')
+    git(root, 'commit', '--allow-empty', '-m', 'base')
+    base = git(root, 'rev-parse', 'HEAD')
+    paths = {'coder': 'health.py', 'tester': 'test_health.py'}
+    briefs = {'coder': '实现服务健康检查', 'tester': '补充服务健康检查的单元测试'}
+    code = {'coder': 'def ready(): return True\n', 'tester': 'from health import ready\ndef test_ready(): assert ready()\n'}
+
+    def call(name, tokens=1, **args):
+        return dict(tool=name, args=args, usage=dict(input_tokens=tokens, output_tokens=2))
+
+    def model(*args, gateway_token, **kwargs):
+        role = gateway_token
+        return MockModel([call('write', 10 if role == 'coder' else 20, path=paths[role], content=code[role]),
+                          call('report', summary=briefs[role], risks=['check dependencies'] if role == 'coder' else [],
+                               tests=['test_ready'] if role == 'tester' else [])])
+
+    planner = MockModel([call('delegate', role=r, brief=briefs[r], files_hint=[p]) for r, p in paths.items()])
+    events = []
+    with patch('jewel_agent.group.HttpModel', model):
+        run_group(dict(run_id=run, prompt=task['title'], harness='jewel-native@1', tester_harness='jewel-native@1',
+                       model_url='local', model='fixture', gateway_token='planner', child_tokens={r: r for r in paths}),
+                  root, planner, _schemas, events.append)
+    reports = {e.data['role']: e.data for e in events if e.kind.value == 'child.finished'}
+    assert all(git(root, 'show', reports[r]['patch_ref'] + ':' + p) == code[r].strip() for r, p in paths.items())
+    # Replay the real parallel transcript and two Git worktrees in the disposable UI fixture.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE runs SET state='Working' WHERE id=?", (run,))
+        db.execute("UPDATE run_children SET state='Succeeded' WHERE run_id=?", (run,))
+        db.executemany("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Working',?)",
+                       [(run, i, e.to_json()) for i, e in enumerate(events, 1)])
+        snapshots = {}
+        for i, event in enumerate(events, 1):
+            if event.kind.value != 'child.finished':
+                continue
+            role = event.data['role']
+            revision = event.data['patch_ref']
+            diff = git(root, 'diff', '--no-color', base, revision) + '\n'
+            files = [dict(path=paths[role], start=0, additions=len(code[role].splitlines()), deletions=0, binary=False)]
+            snapshot = dict(role=role, source_oid=revision, target_oid=base, files=files, patch=diff)
+            db.execute('INSERT INTO child_diffs VALUES(?,?,?)', (run, i, json.dumps(snapshot)))
+            snapshots[role] = api.__globals__['base'] + f'/api/v1/runs/{run}/children/diff/{i}'
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.goto(api.__globals__['base'] + '/#/run/' + run)
+    page.reload()
+    tree = page.locator('.j-group-history')
+    expect(tree.locator('details')).to_have_count(3)
+    expect(tree).to_contain_text(messages['zh-CN']['groupUsage'].format(34, 12))
+    expect(tree.locator('[data-role=planner] button')).to_have_count(2)
+    for role, width, tokens in [('coder', 1440, 11), ('tester', 390, 21)]:
+        if width == 390:
+            page.set_viewport_size(dict(width=390, height=844))
+            page.locator('.j-run-toggle').first.click()
+        child = tree.locator(f'details[data-role={role}]')
+        child.locator('summary').click()
+        expect(child.locator('button')).to_have_count(3)
+        expect(child).to_contain_text(f"{base[:8]} → {reports[role]['patch_ref'][:8]}")
+        expect(child).to_contain_text('check dependencies' if role == 'coder' else 'test_ready')
+        for lang, m in messages.items():
+            page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+            expect(child.get_by_text(m['roleUsage'].format(tokens, 4))).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        child.evaluate('e => e.scrollIntoView({block:"center"})')
+        if os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'group-{width}.png')
+        m = messages['zh-CN']
+        if role == 'coder':
+            page.route(snapshots[role], lambda route: route.fulfill(status=503, json={}), times=1)
+        child.get_by_role('button', name=m['viewChildPatch']).click()
+        body = page.locator('.j-run-body')
+        expect(body.locator('.j-group-filter [aria-pressed=true]')).to_be_focused()
+        assert page.locator('.j-run-tabs').bounding_box()['y'] >= 62
+        if role == 'coder':
+            body.get_by_role('button', name=m['retry'], exact=True).click()
+        files = body.locator('.j-diff-file')
+        expect(files).to_have_count(1)
+        expect(files).to_contain_text(code[role].splitlines()[-1])
+        expect(body).to_contain_text(f"{base[:8]} → {reports[role]['patch_ref'][:8]}")
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'child-diff-{width}.png')
+        other = 'tester' if role == 'coder' else 'coder'
+        other_button = body.get_by_role('button', name=m['terms'][other], exact=True)
+        page.route(snapshots[other], lambda route: route.fulfill(status=404, json={}), times=1)
+        other_button.click()
+        expect(body.get_by_role('alert')).to_have_text(m['childPatchUnavailable'])
+        expect(files).to_have_count(0)
+        body.get_by_role('button', name=m['combinedChanges']).click()
+        expect(body).to_contain_text(m['noLinkedPullRequest'])
+        with page.expect_response(snapshots[other]) as result:
+            other_button.click()
+        assert result.value.headers['cache-control'] == 'private, no-store'
+        expect(files).to_contain_text(code[other].splitlines()[-1])
+        expect(files).not_to_contain_text(code[role].splitlines()[-1])
+        if width == 390:
+            page.locator('.j-run-toggle').first.click()
+        child.get_by_role('button').filter(has_text=paths[role]).click()
+        expect(page.locator('.j-run-code')).to_contain_text(code[role].splitlines()[0])
+        expect(page.get_by_role('switch')).not_to_be_checked()
+        seq = next(i for i, e in enumerate(events, 1) if e.kind.value == 'tool.requested'
+                   and e.data['name'] == 'write' and e.data['call_id'].startswith(role + ':'))
+        expect(page.locator(f'.j-run-body [data-sequence="{seq}"]')).to_be_in_viewport()
+        filters = page.locator('.j-group-filter')
+        expect(filters.locator('[aria-pressed=true]')).to_have_text(messages['zh-CN']['terms'][role])
+        expect(page.locator('.j-run-tools option')).to_have_count(2)
+        page.locator('.j-run-tabs').get_by_role('button', name=messages['zh-CN']['logs'], exact=True).click()
+        log = page.locator('.j-run-panels [role=region]')
+        expect(log).to_contain_text(role + ':')
+        expect(log).not_to_contain_text(('tester' if role == 'coder' else 'coder') + ':')
+        filters.locator('button').nth(1).click()
+        expect(log).to_contain_text('planner:')
+        expect(log).not_to_contain_text(role + ':')
+        expect(page.get_by_role('switch')).to_be_checked()
+        filters.locator('button').first.click()
+        page.locator('.j-run-tabs').get_by_role('button', name=messages['zh-CN']['live'], exact=True).click()
+        expect(page.locator('.j-run-tools option')).to_have_count(6)
+        if width == 1440:
+            child.locator('summary').click()
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE run_children SET state='Rework' WHERE run_id=?", (run,))
+        db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Rework','rework')",
+                   (run, len(events)+1))
+    expect(tree.locator('button')).to_have_count(0)
+    expect(tree).not_to_contain_text('check dependencies')
+    page.locator('.j-run-tabs').get_by_role('button', name=m['changes'], exact=True).click()
+    expect(body).to_contain_text(m['noLinkedPullRequest'])
+    expect(files).to_have_count(0)
+    print('Parallel group: real worktree patches, isolated tools, usage, trilingual phone and rework reset OK')
+
+
 def check_review(page, directory, admin):
     api = fixture['api']
     base = api.__globals__['base']
@@ -544,6 +686,65 @@ def check_review(page, directory, admin):
     print('Review report fixtures: severity groups, current-only jump, missing location and suggestion OK')
 
 
+def check_offline_app(page):
+    base = fixture['api'].__globals__['base']
+    url = base + '/#/settings'
+    page.goto(url)
+    expect(page.locator('#install-jewel')).to_be_visible()
+    page.wait_for_function('!!navigator.serviceWorker.controller')
+    worker = page.request.get(base + '/sw.js')
+    assert worker.ok and worker.headers['cache-control'] == 'no-cache'
+    expect(page.locator('link[rel=manifest]')).to_have_attribute('href', '/manifest.webmanifest')
+    manifest = page.request.get(base + '/manifest.webmanifest')
+    assert manifest.headers['content-type'].startswith('application/manifest+json')
+    app = manifest.json()
+    assert app['scope'] == app['start_url'] == '/' and app['display'] == 'standalone'
+    icons = dict((item['src'], item['sizes']) for item in app['icons'])
+    assert set(icons.values()) == {'192x192', '512x512'}
+    icons[page.locator('link[rel=apple-touch-icon]').get_attribute('href')] = '180x180'
+    for path, size in icons.items():
+        image = page.request.get(base + path)
+        assert image.headers['content-type'] == 'image/png' and image.body()[:8] == b'\x89PNG\r\n\x1a\n'
+        assert 'x'.join(str(int.from_bytes(image.body()[i:i+4], 'big')) for i in [16, 20]) == size
+    # Chrome checks the active manifest and its icons, without installing on the host.
+    cdp = page.context.new_cdp_session(page)
+    problems = cdp.send('Page.getInstallabilityErrors')['installabilityErrors']
+    cdp.detach()
+    assert not problems, problems
+    assert page.evaluate('caches.keys()') == []
+    page.evaluate('localStorage.jewel_theme="dark";localStorage.jewel_locale="zh-TW"')
+    try:
+        page.context.set_offline(True)
+        offline = page.reload()
+        assert offline.from_service_worker and offline.status == 503, offline.status
+        assert offline.headers['cache-control'] == 'no-store'
+        expect(page.locator('h1')).to_have_text(messages['zh-TW']['appOffline'])
+        expect(page.locator('html')).to_have_attribute('data-theme', 'dark')
+        assert page.url == url and not page.locator('script[src]').count()
+        for width, lang in [(1440, 'en'), (390, 'zh-TW'), (360, 'zh-CN')]:
+            page.set_viewport_size(dict(width=width, height=900 if width == 1440 else 844))
+            page.locator('select').select_option(lang)
+            expect(page.locator('h1')).to_have_text(messages[lang]['appOffline'])
+            expect(page.get_by_role('button', name=messages[lang]['retry'])).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            if os.getenv('JEWEL_UI_SCREENSHOTS'):
+                page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'offline-{width}.png')
+        assert page.evaluate('''async () => {
+            try { await fetch('/api/v1/bootstrap', {cache:'no-store'}); return false }
+            catch { return true }
+        }''')
+        with page.expect_response(lambda r: r.request.is_navigation_request() and r.status == 503):
+            page.get_by_role('button').click()
+        expect(page.locator('h1')).to_have_text(messages['zh-CN']['appOffline'])
+        assert page.evaluate('caches.keys()') == []
+    finally:
+        page.context.set_offline(False)
+    expect(page.locator('#install-jewel')).to_be_visible(timeout=10000)
+    assert page.url == url and page.evaluate('caches.keys()') == []
+    expect(page.locator('html')).to_have_attribute('lang', 'zh-CN')
+    print('Chrome installability, PNG icons, offline navigation, three locales, no private cache and automatic recovery OK')
+
+
 def check_logout(page, admin):
     api = fixture['api']
     base = api.__globals__['base']
@@ -562,14 +763,18 @@ def check_logout(page, admin):
 
 if __name__ == '__main__':
     with fixture['instance']() as (directory, admin, password), sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel='chrome')
+        # Chrome refuses installation in Playwright's default incognito context.
+        # Use a disposable regular profile, never the operator's browser data.
+        browser = playwright.chromium.launch_persistent_context('', channel='chrome')
         try:
-            page = browser.new_page()
+            page = browser.pages[0] if browser.pages else browser.new_page()
             exercise(page, fixture['api'].__globals__['base'], password)
             check_legacy_job(page, directory, admin)
             check_run_panels(page, directory, admin)
+            check_group_history(page, directory, admin)
             check_review(page, directory, admin)
             check_lazy_routes(page)
+            check_offline_app(page)
             check_logout(page, admin)
         finally:
             browser.close()

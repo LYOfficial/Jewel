@@ -183,6 +183,45 @@ impl Worker {
         Ok(())
     }
 
+    async fn child_diff(
+        &mut self,
+        event: &WireEvent,
+        base: &str,
+        secrets: &[String],
+    ) -> Result<Option<Value>> {
+        let WireEvent::ChildFinished {
+            role,
+            patch_ref,
+            changed_files,
+            ..
+        } = event
+        else {
+            return Ok(None);
+        };
+        self.next += 1;
+        let reply = self
+            .session
+            .request(RpcRequest {
+                id: self.next,
+                method: "agent.child_diff".into(),
+                params: json!({"patch_ref":patch_ref}),
+            })
+            .await?;
+        // Legacy workers have no such method. Missing/oversized or sensitive
+        // patches must not change publication or leak into a diagnostic.
+        let Some(Value::String(text)) = reply.result else {
+            return Ok(None);
+        };
+        Ok(child_snapshot(
+            &text,
+            base,
+            patch_ref,
+            role,
+            changed_files,
+            secrets,
+        ))
+    }
+
     async fn stream(
         &mut self,
         endpoint: &Endpoint,
@@ -264,7 +303,10 @@ impl Worker {
                     _ => {}
                 }
                 let line = serde_json::to_string(&event)?;
-                store.agent_event(claim, &line).await?;
+                let diff = self.child_diff(&event.event, base, secrets).await?;
+                store
+                    .agent_event_with_diff(claim, &line, diff.as_ref())
+                    .await?;
                 transcript.push_str(&line);
                 transcript.push('\n');
                 if let WireEvent::Requested { name, args, .. } = &event.event {
@@ -296,6 +338,61 @@ impl Worker {
             }
             tokio::time::sleep(Duration::from_millis(350)).await;
         }
+    }
+}
+
+fn child_snapshot(
+    text: &str,
+    base: &str,
+    revision: &str,
+    role: &str,
+    paths: &[String],
+    secrets: &[String],
+) -> Option<Value> {
+    if text.len() > jewel_node::CHILD_DIFF_LIMIT || !paths.iter().all(|path| allowed_path(path)) {
+        return None;
+    }
+    let (files, patch) = jewel_git::child_diff(text, base, revision, paths)?;
+    if jewel_agent_bridge::sensitive(patch, secrets)
+        || paths
+            .iter()
+            .any(|p| jewel_agent_bridge::sensitive(p, secrets))
+    {
+        return None;
+    }
+    Some(json!({"role":role,"source_oid":revision,"target_oid":base,"files":files,"patch":patch}))
+}
+
+#[test]
+fn worker_diffs_require_exact_base_paths_and_safe_complete_text() {
+    let (base, oid) = ("a".repeat(40), "b".repeat(40));
+    let text = format!("{oid}\0{base}\0\n:100644 100644 abc1234 1234567 M\0a b\0\0diff --git a/a b b/a b\n@@ -1 +1 @@\n-old\n+new\n");
+    let snapshot = |text: &str| {
+        child_snapshot(
+            text,
+            &base,
+            &oid,
+            "tester",
+            &["a b".into()],
+            &["private-marker".into()],
+        )
+    };
+    let diff = snapshot(&text).unwrap();
+    assert_eq!(diff["files"][0]["path"], "a b");
+    assert_eq!(diff["files"][0]["deletions"], 1);
+    assert_eq!(diff["files"][0]["additions"], 1);
+    for rejected in [
+        text.replace(&oid, &base),
+        text.replace(&base, &format!("{base} {oid}")),
+        text.replace("a b", "wrong"),
+        text.replace("100644", "120000"),
+        text.replace("-old", "-private-marker"),
+        text.replace("+new", "+password=example"),
+        text.replace("+new", "Binary files a/x and b/x differ"),
+        text.trim_end().to_owned(),
+        text.replace("new", &"x".repeat(jewel_node::CHILD_DIFF_LIMIT)),
+    ] {
+        assert!(snapshot(&rejected).is_none());
     }
 }
 

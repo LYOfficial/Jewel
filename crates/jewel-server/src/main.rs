@@ -182,6 +182,8 @@ async fn serve() -> Result<()> {
             get(bootstrap).layer(axum::Extension(status.clone())),
         )
         .route("/api/v1/status", get(move || async move { Json(status) }))
+        .route("/api/v1/notifications", get(notifications))
+        .route("/api/v1/notifications/read", post(read_notifications))
         .route("/_next/{*path}", get(next_asset))
         .route("/logo.svg", get(logo))
         .route("/favicon.ico", get(logo))
@@ -298,6 +300,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs/{id}/models", get(run_models))
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route(
+            "/api/v1/runs/{id}/children/diff/{sequence}",
+            get(run_child_diff),
+        )
+        .route(
             "/api/v1/runs/{id}/release",
             get(releases::get).post(releases::bind),
         )
@@ -399,6 +405,7 @@ async fn serve() -> Result<()> {
             "/api/v1/deployments",
             get(list_deployments).post(create_deployment),
         )
+        .route("/api/v1/deployments/{id}", get(get_deployment))
         .route(
             "/api/v1/deployments/{id}/state",
             post(update_deployment_state),
@@ -662,6 +669,60 @@ async fn auth_me(State(store): State<Store>, headers: HeaderMap) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotificationQuery {
+    page: Option<u32>,
+    limit: Option<u32>,
+    unread: Option<bool>,
+}
+
+async fn notifications(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    Query(query): Query<NotificationQuery>,
+) -> Response {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    match store
+        .notifications(
+            &user.user.id,
+            query.page.unwrap_or(1),
+            query.limit.unwrap_or(12),
+            query.unread.unwrap_or(false),
+        )
+        .await
+    {
+        Ok(inbox) => ([(header::CACHE_CONTROL, "private, no-store")], Json(inbox)).into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadNotifications {
+    ids: Vec<String>,
+}
+
+async fn read_notifications(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    Json(input): Json<ReadNotifications>,
+) -> Response {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    match store.read_notifications(&user.user.id, &input.ids).await {
+        Ok(changed) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"changed":changed})),
+        )
+            .into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
 // Use the authenticated request identity and the same public records as the
 // list endpoints. One round trip, including on HTTP/1.1 with limited sockets.
 async fn bootstrap(
@@ -678,6 +739,15 @@ async fn bootstrap(
         store.visible_models(member),
         store.visible_deployments(identity.as_deref()),
         store.pull_requests(),
+        async {
+            match identity.as_deref() {
+                Some(user) => store
+                    .notifications(&user.user.id, 1, 5, false)
+                    .await
+                    .map(Some),
+                None => Ok(None),
+            }
+        },
         async {
             if member.is_some() {
                 Ok(vec![])
@@ -702,6 +772,7 @@ async fn bootstrap(
             models,
             deployments,
             mut pulls,
+            inbox,
             users,
             organizations,
         )) => {
@@ -716,7 +787,7 @@ async fn bootstrap(
                     json!({"identity":identity.map(|auth| auth.0), "status":status,
                 "repositories":repositories, "tasks":tasks, "runs":runs, "servers":servers,
                 "models":models, "deployments":deployments, "pullRequests":pulls,
-                "users":users, "organizations":organizations}),
+                "users":users, "organizations":organizations, "inbox":inbox}),
                 ),
             )
                 .into_response()
@@ -2578,6 +2649,23 @@ async fn create_run(
     }
 }
 
+async fn run_child_diff(
+    State(store): State<Store>,
+    Path((id, sequence)): Path<(String, i64)>,
+) -> Response {
+    match store.child_diff(&id, sequence).await {
+        Ok(diff) => (
+            [
+                (header::CACHE_CONTROL, "private, no-store"),
+                (header::CONTENT_TYPE, "application/json"),
+            ],
+            diff,
+        )
+            .into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
 async fn run_children(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
     match store.run_children(&id).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
@@ -3674,6 +3762,17 @@ async fn list_deployments(
     }
 }
 
+async fn get_deployment(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    Path(id): Path<String>,
+) -> Response {
+    match store.visible_deployment(&id, auth.as_deref()).await {
+        Ok(item) => ([(header::CACHE_CONTROL, "private, no-store")], Json(item)).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
 async fn create_deployment(
     State(store): State<Store>,
     Json(request): Json<CreateDeploymentRequest>,
@@ -4597,7 +4696,14 @@ async fn manifest() -> Response {
 
 async fn service_worker() -> Response {
     match WebAssets::get("sw.js") {
-        Some(file) => ([(header::CONTENT_TYPE, "text/javascript")], file.data).into_response(),
+        Some(file) => (
+            [
+                (header::CONTENT_TYPE, "text/javascript"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            file.data,
+        )
+            .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -4624,6 +4730,8 @@ async fn asset(Path(path): Path<String>) -> Response {
                 "text/javascript"
             } else if path.ends_with(".css") {
                 "text/css"
+            } else if path.ends_with(".png") {
+                "image/png"
             } else {
                 "application/octet-stream"
             };

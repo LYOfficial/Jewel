@@ -291,6 +291,7 @@ async fn publish_node(
         Ok(installer) => installer,
         Err(e) => {
             let (status, code) = install_error(e);
+            tracing::warn!(server_id=%id, "node platform check failed");
             if let Err(e) = store.append_audit(&audit(code, None, None, None)).await {
                 return store_error(e);
             }
@@ -319,6 +320,7 @@ async fn publish_node(
             Ok(value) => value,
             Err(e) => {
                 let (status, code) = install_error(e);
+                tracing::warn!(server_id=%id, "node digest check failed");
                 if let Err(e) = store
                     .append_audit(&audit(code, Some(arch.name()), Some(&digest), None))
                     .await
@@ -378,6 +380,10 @@ async fn publish_node(
     {
         Ok(()) if previous.is_some() => (StatusCode::OK, "updated"),
         Ok(()) => (StatusCode::OK, "installed"),
+        Err(e @ SshClientError::RemoteExit(74)) => {
+            tracing::warn!(server_id=%id, "node startup check failed");
+            install_error(e)
+        }
         Err(e) => install_error(e),
     };
     if let Err(e) = store.append_audit(&record(code)).await {

@@ -14,7 +14,9 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/readyz` | Reads the Run table via the SQLite pool. Returns `{"status":"ready"}` or HTTP 503 `{"status":"unavailable"}` on error or a two-second timeout. |
 | GET | `/metrics` | Public Prometheus text: [activity, queues, readiness, deployment outcomes and gateway latency and usage](OPERATIONS.md#diagnostics). Returns 503 if the SQLite snapshot fails. |
 | GET | `/api/v1/status` | Build status and `git_ssh`: `null` or `{port,fingerprint}` |
-| GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity and resource lists. |
+| GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity, resource lists and `inbox` (first five items with counts, or `null` for automation). |
+| GET | `/api/v1/notifications?page=1&limit=12&unread=false` | Human session. Returns `{total,unread,items}` newest first. One-based page, limit 1–50. Counts cover all currently visible items before pagination and filtering. |
+| POST | `/api/v1/notifications/read` | Human session. `{ids:[...]}` with 1–50 notification IDs (32 hexadecimal characters each). Returns `{changed}`. Already read, retired or inaccessible occurrences are ignored. |
 | GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |
 | POST | `/api/v1/git-keys` | `{title,public_key}` with a single OpenSSH Ed25519 public key. Returns 201, or 409 for duplicate fingerprint or 32-key limit. |
 | POST | `/api/v1/git-keys/{id}/remove` | Remove own key (204); unknown or other user's key returns 404. |
@@ -66,6 +68,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Superadmin or personal repository owner with worker use rights. No body; returns 202. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
+| GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run as superadmin or personal repository owner with deployment rights on this target. |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
@@ -99,7 +102,8 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/models/{id}/adaptation-reports` | `items` newest first, plus current `health`. `checks` is a JSON string with options, progress, candidate results and usage. Legacy arrays are configuration checks only. |
 | GET | `/api/v1/models/{id}/usage` | Provider usage in `items` and `harness` counters by Run, role and pinned version, including the number of attempts |
 | PUT | `/api/v1/models/{id}/harness` | Superadmin: `{"harness":"minimal@1"}` overrides future Runs and resets adaptation status to `unadapted` |
-| GET/POST | `/api/v1/deployments` | List or create a deployment record |
+| GET/POST | `/api/v1/deployments` | List or create a deployment record. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |
+| GET | `/api/v1/deployments/{id}` | Single record with the same access as the list. Returns 404 for missing or inaccessible records. |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node`. Generated Compose plans require `compose_preflight=1` (409 on an incompatible node). Inspect `node.state`, `node.failure_phase` and `node.last_error`; a rejected configuration returns a failed journal with phase `preflight`. |
 | POST | `/api/v1/deployments/{id}/plan` | Parse repository `.jewel/jewel.yml` deployment configuration into a typed node plan |
@@ -143,6 +147,8 @@ For subsequent changes POST `{"generation":"…","action":"disable"}` using the 
 
 After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns personal repositories, tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
 
+Notifications are a current view, not an audit history. Items contain `id,kind,resource,state,title,context,run_id,created_at,unread`. `resource` identifies a Run (`run`), PR (`review`, `signature`), Job (`job`) or deployment (`deployment`). An open local PR is not an assignment: only `signature` names a missing human approval from a checked automatic merge. Imported discussions and pending automated reviews are excluded. A host operator without repository access receives no Run link (`run_id: null`). Failed managed deliveries and rollbacks replace their corresponding Run alerts when the deployment is visible. Reads are personal and do not approve, retry or otherwise change the resource. Replacement occurrences have new IDs; the client must submit the IDs it displayed.
+
 Only a superadmin may appoint or edit managers. Managers cannot change their own rights. `manage` allows permissions and node installation, `operate` permits Docker operations, either allows probes. `can_use` selects workers; `deploy` permits managed release binding to a deployment host. No right implies another. Members cannot delegate execution for organization repositories. Enrollment and manual deployment plans require a superadmin session. Automation tokens cannot administer hosts or receive grants.
 
 ### Container operations
@@ -172,6 +178,8 @@ Bind the repository model **before** creating the Run. Dispatch once and follow 
 Set `mode` to `group` on the Task. The Run reserves two free slots on a single worker. A read-only planner delegates to `coder` and `tester`. Both inherit the coder profile; only the tester's Harness version may be overridden when creating the Run. The three independent contexts receive separate input/output token budgets (20,000/2,000 for planning, 40,000/7,000 per child). The worker starts two detached worktrees at the same base, then cherry-picks both commits before returning the combined files. The total limit is 16 distinct edited files. Children must each produce a nonempty change.
 
 Follow `group.plan`, `child.started`, and `child.finished` for the assignments, pinned versions, changed files, risks, reported tests and usage. Tool IDs carry a role prefix. Child `patch_ref` values identify temporary worker commits; the combined `agent.published.source_oid` is the durable business commit. `Completed` means a child reported its patch; only joint publication marks the children `Succeeded`. On conflicting patches `group.conflict` lists the paths and the Run enters `NeedsHuman` without publishing partial results. Child reports are not platform test results.
+
+Use the enclosing Run event's `sequence` (not its position in the checkpoint transcript) to request a read-only child snapshot. It returns `role`, `target_oid` (checkout base), `source_oid` (worker commit), `files` and `patch` with `Cache-Control: private, no-store`. The Run's permissions apply. Snapshots are separate from the combined PR diff, including when the group could not publish. They remain keyed to the original event after rework. The worker limits the complete UTF-8 Git output, including metadata, to 256 KiB. Older workers, binary or sensitive changes, oversized output and mismatched commit, parent or file lists can leave no snapshot (`404`). Never use a snapshot as approval or publication evidence.
 
 `agent.assigned` identifies the attempt. Native events include tool calls and results. The server verifies the live transcript against the checkpoint, updates `agent/<run_id>` and `refs/jewel/runs/<run_id>` in one Git transaction and emits `checkpoint.appended` and `agent.published` (PR ID and source SHA). A human `request_changes` automatically schedules another attempt on the same branch and PR, subject to the Task budget. A merge conflict on a dispatched Run goes to `NeedsHuman`.
 

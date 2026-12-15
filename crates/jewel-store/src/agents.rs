@@ -7,6 +7,10 @@ use serde_json::json;
 use sqlx::SqlitePool;
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS child_diffs (
+        run_id TEXT NOT NULL, sequence INTEGER NOT NULL, diff TEXT NOT NULL,
+        PRIMARY KEY(run_id,sequence), FOREIGN KEY(run_id,sequence) REFERENCES run_events(run_id,sequence) ON DELETE CASCADE)")
+        .execute(pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS agent_dispatch (
         run_id TEXT PRIMARY KEY REFERENCES runs(id), phase TEXT NOT NULL,
         worker TEXT REFERENCES servers(id), attempt TEXT UNIQUE, expires TEXT,
@@ -190,15 +194,47 @@ impl Store {
     }
 
     pub async fn agent_event(&self, claim: &AgentClaim, message: &str) -> Result<(), StoreError> {
+        self.agent_event_with_diff(claim, message, None).await
+    }
+
+    pub async fn child_diff(&self, run: &str, sequence: i64) -> Result<String, StoreError> {
+        sqlx::query_scalar("SELECT diff FROM child_diffs WHERE run_id=? AND sequence=?")
+            .bind(run)
+            .bind(sequence)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    // Attach a bounded, optional snapshot to the exact finish event. This keeps
+    // patches out of log/SSE replay and preserves previous attempts on rework.
+    pub async fn agent_event_with_diff(
+        &self,
+        claim: &AgentClaim,
+        message: &str,
+        diff: Option<&serde_json::Value>,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let inserted=sqlx::query("INSERT INTO run_events(run_id,sequence,state,message)
+        let sequence:i64=sqlx::query_scalar("INSERT INTO run_events(run_id,sequence,state,message)
             SELECT a.run_id,(SELECT coalesce(max(sequence),-1)+1 FROM run_events WHERE run_id=a.run_id),'Working',?
-            FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE a.run_id=? AND attempt=? AND phase='running' AND r.state='Working' AND expires>CURRENT_TIMESTAMP")
-            .bind(message).bind(&claim.run_id).bind(&claim.attempt).execute(&mut *tx).await?;
-        if inserted.rows_affected() != 1 {
-            return Err(StoreError::Conflict);
+            FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE a.run_id=? AND attempt=? AND phase='running' AND r.state='Working' AND expires>CURRENT_TIMESTAMP RETURNING sequence")
+            .bind(message).bind(&claim.run_id).bind(&claim.attempt).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+        let event = serde_json::from_str::<serde_json::Value>(message).unwrap_or_default();
+        if let Some(diff) = diff {
+            if event["kind"] != "child.finished"
+                || diff["source_oid"] != event["data"]["patch_ref"]
+                || diff["role"] != event["data"]["role"]
+            {
+                return Err(StoreError::Conflict);
+            }
+            sqlx::query("INSERT INTO child_diffs(run_id,sequence,diff) VALUES(?,?,?)")
+                .bind(&claim.run_id)
+                .bind(sequence)
+                .bind(diff.to_string())
+                .execute(&mut *tx)
+                .await?;
         }
-        if let Ok(event) = serde_json::from_str::<serde_json::Value>(message) {
+        if event.is_object() {
             if event["kind"] == "harness.metrics" {
                 let data = &event["data"];
                 let model:String=sqlx::query_scalar("INSERT INTO harness_metrics(model_id,run_id,attempt,role,harness,steps,tool_parse_failures,edit_failures,loops)

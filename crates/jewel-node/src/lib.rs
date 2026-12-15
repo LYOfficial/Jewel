@@ -916,6 +916,29 @@ impl NodeConnection {
     }
 
     pub async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
+        if request.method == "agent.child_diff" {
+            let Some(repo) = self.workspace.as_ref().map(|path| path.join("repo")) else {
+                return invalid_params_response(request.id, "workspace required".into());
+            };
+            let oid = request.params["patch_ref"].as_str().unwrap_or_default();
+            if repo.is_symlink()
+                || !repo.join(".git").is_dir()
+                || repo.join(".git").is_symlink()
+                || !matches!(oid.len(), 40 | 64)
+                || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return invalid_params_response(request.id, "invalid child revision".into());
+            }
+            let result = tokio::time::timeout(Duration::from_secs(10), child_diff(&repo, oid))
+                .await
+                .ok()
+                .flatten();
+            return RpcResponse {
+                id: request.id,
+                result: Some(serde_json::json!(result)),
+                error: None,
+            };
+        }
         if request.method == "agent.files" {
             return match request.params["paths"]
                 .as_array()
@@ -1026,6 +1049,56 @@ impl NodeConnection {
             Err(error) => invalid_params_response(request.id, error),
         }
     }
+}
+
+// The worker commits are local to this checkout and disappear with the SSH
+// session. Read the commit and its parent list in the same invocation as the
+// patch. Never return a truncated diff, stderr or binary blob contents.
+pub const CHILD_DIFF_LIMIT: usize = 256 * 1024;
+async fn child_diff(repo: &Path, oid: &str) -> Option<String> {
+    use std::process::Stdio;
+    let mut child = tokio::process::Command::new("git")
+        .current_dir(repo)
+        .args([
+            "--no-replace-objects",
+            "--no-pager",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "show",
+            "--no-notes",
+            "--no-show-signature",
+            "--no-decorate",
+            "--format=%H%x00%P",
+            "--raw",
+            "-z",
+            "--patch",
+            "--no-color",
+            "--no-textconv",
+            "--no-ext-diff",
+            "--no-renames",
+            "--submodule=short",
+            "--unified=3",
+            oid,
+            "--",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()?
+        .take(CHILD_DIFF_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    if bytes.len() > CHILD_DIFF_LIMIT || !child.wait().await.ok()?.success() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 impl Drop for NodeConnection {
@@ -2643,6 +2716,64 @@ mod tests {
         }
         drop(connection);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn child_diff_reads_the_requested_commit_and_never_truncates() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = NodeConnection::default();
+        let request = |oid: &str| RpcRequest {
+            id: 1,
+            method: "agent.child_diff".into(),
+            params: serde_json::json!({"patch_ref":oid}),
+        };
+        assert!(node
+            .dispatch(request(&"a".repeat(40)))
+            .await
+            .error
+            .is_some());
+        let repo = node
+            .open_workspace(root.path(), "job", 1)
+            .unwrap()
+            .join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result.stderr);
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init"]);
+        git(&["commit", "--allow-empty", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("file"), "first\n").unwrap();
+        git(&["add", "file"]);
+        git(&["commit", "-m", "first"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("file"), "more\n".repeat(CHILD_DIFF_LIMIT / 4)).unwrap();
+        git(&["commit", "-am", "second"]);
+        let second = git(&["rev-parse", "HEAD"]);
+        assert!(node.dispatch(request("HEAD")).await.error.is_some());
+        let output = node.dispatch(request(&first)).await.result.unwrap();
+        let patch = output.as_str().unwrap();
+        assert!(patch.starts_with(&format!("{first}\0{base}\0\n:")) && patch.ends_with("+first\n"));
+        assert!(node
+            .dispatch(request(&second))
+            .await
+            .result
+            .unwrap()
+            .is_null());
     }
 
     #[test]

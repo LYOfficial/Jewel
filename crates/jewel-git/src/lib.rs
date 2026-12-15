@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
 mod review_diff;
-pub use review_diff::DiffFile;
+pub use review_diff::{child_diff, DiffFile};
 #[derive(Debug, Error)]
 pub enum GitError {
     #[error("repository path escapes the data directory")]

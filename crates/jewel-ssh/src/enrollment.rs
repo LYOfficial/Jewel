@@ -39,24 +39,44 @@ async fn inspect(
     let mut channel = session.channel_open_session().await?;
     channel.exec(true, command).await?;
     channel.eof().await?;
-    let mut output = Vec::new();
+    let mut reply = Inspection::default();
     while let Some(message) = channel.wait().await {
-        match message {
-            ChannelMsg::Data { data } => {
-                if output.len() + data.len() > 128 {
-                    return Err(SshClientError::ResponseMismatch);
-                }
-                output.extend_from_slice(&data);
-            }
-            ChannelMsg::ExitStatus { exit_status: 0 } => return Ok(output),
-            ChannelMsg::ExitStatus { exit_status } => {
-                return Err(SshClientError::RemoteExit(exit_status))
-            }
-            ChannelMsg::Failure | ChannelMsg::Close => break,
-            _ => {}
+        if reply.accept(message)? {
+            return Ok(reply.output);
         }
     }
     Err(SshClientError::ChannelClosed)
+}
+
+// SSH exit-status reports process termination, not the end of stdout. OpenSSH
+// may still have pipe data to forward after reaping a short-lived command.
+#[derive(Default)]
+struct Inspection {
+    output: Vec<u8>,
+    exited: bool,
+    eof: bool,
+}
+
+impl Inspection {
+    fn accept(&mut self, message: ChannelMsg) -> Result<bool, SshClientError> {
+        match message {
+            ChannelMsg::Data { data } => {
+                if self.eof || self.output.len() + data.len() > 128 {
+                    return Err(SshClientError::ResponseMismatch);
+                }
+                self.output.extend_from_slice(&data);
+            }
+            ChannelMsg::ExitStatus { exit_status: 0 } => self.exited = true,
+            ChannelMsg::ExitStatus { exit_status } => {
+                return Err(SshClientError::RemoteExit(exit_status))
+            }
+            ChannelMsg::Eof => self.eof = true,
+            ChannelMsg::Close if self.exited => self.eof = true,
+            ChannelMsg::Failure | ChannelMsg::Close => return Err(SshClientError::ChannelClosed),
+            _ => {}
+        }
+        Ok(self.exited && self.eof)
+    }
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -296,6 +316,59 @@ mv "$file" authorized_keys"#,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspection_waits_for_both_exit_and_complete_stdout() {
+        let data = |s| ChannelMsg::Data {
+            data: Bytes::from_static(s),
+        };
+        let success = || ChannelMsg::ExitStatus { exit_status: 0 };
+        for end in [ChannelMsg::Eof, ChannelMsg::Close] {
+            let mut reply = Inspection::default();
+            assert!(!reply.accept(data(b"Linux\n")).unwrap());
+            assert!(!reply.accept(success()).unwrap());
+            assert!(!reply.accept(data(b"x86_64\n")).unwrap());
+            assert!(reply.accept(end).unwrap());
+            assert_eq!(
+                NodeArch::from_uname(&reply.output).unwrap(),
+                NodeArch::X86_64
+            );
+        }
+        let mut reply = Inspection::default();
+        assert!(!reply.accept(data(b"Linux\naarch64\n")).unwrap());
+        assert!(!reply.accept(ChannelMsg::Eof).unwrap());
+        assert!(reply.accept(success()).unwrap());
+        assert_eq!(
+            NodeArch::from_uname(&reply.output).unwrap(),
+            NodeArch::Aarch64
+        );
+    }
+
+    #[test]
+    fn inspection_rejects_unconfirmed_failed_or_oversized_output() {
+        let mut reply = Inspection::default();
+        assert!(!reply.accept(ChannelMsg::Eof).unwrap());
+        assert!(matches!(
+            reply.accept(ChannelMsg::Close),
+            Err(SshClientError::ChannelClosed)
+        ));
+        let mut reply = Inspection::default();
+        assert!(!reply.accept(ChannelMsg::Eof).unwrap());
+        assert!(matches!(
+            reply.accept(ChannelMsg::ExitStatus { exit_status: 75 }),
+            Err(SshClientError::RemoteExit(75))
+        ));
+        let mut reply = Inspection::default();
+        assert!(!reply
+            .accept(ChannelMsg::ExitStatus { exit_status: 0 })
+            .unwrap());
+        assert!(matches!(
+            reply.accept(ChannelMsg::Data {
+                data: Bytes::from_static(&[0; 129])
+            }),
+            Err(SshClientError::ResponseMismatch)
+        ));
+    }
 
     #[test]
     fn platform_is_an_exact_linux_pair() {

@@ -10,6 +10,7 @@ import {
   LanguagePicker,
   LanguageProvider,
   ApiError,
+  MessageError,
   parseDate,
 } from "../i18n";
 import {
@@ -26,6 +27,7 @@ import {
 } from "react";
 import { Icon, type IconName } from "./Icon";
 import { subscribe, type ReplayState } from "./replay";
+import { saveSession, sessionToken } from "./session";
 import { RunPanels, type RunTab } from "./RunPanels";
 import { collectTools } from "./toolHistory";
 import type { GroupEventData } from "./GroupHistory";
@@ -4619,14 +4621,16 @@ function SettingsPage({
   const [password, setPassword] = useState("");
   const [signingOut, setSigningOut] = useState(false);
   const signOut = async () => {
-    const current = localStorage.getItem("jewel_token");
+    let current: string | null | undefined;
     setSigningOut(true);
     try {
+      current = sessionToken();
       if (api && current) await api("/api/v1/auth/logout", { method: "POST", signal: AbortSignal.timeout(5000) });
     } catch (error) {
-      if (!(error instanceof ApiError && error.status === 401)) sessionStorage.setItem("jewel_logout_pending", "1");
+      if (current && !(error instanceof ApiError && error.status === 401))
+        sessionStorage.setItem("jewel_logout_pending", "1");
     } finally {
-      if (localStorage.getItem("jewel_token") === current) localStorage.removeItem("jewel_token");
+      if (current && localStorage.getItem("jewel_token") === current) saveSession(null);
       location.hash = "/login";
       location.reload();
     }
@@ -5391,7 +5395,7 @@ function Application() {
     const headers = new Headers(options.headers);
     headers.set("accept", "application/json");
     if (options.body) headers.set("content-type", "application/json");
-    const currentToken = localStorage.getItem("jewel_token");
+    const currentToken = sessionToken();
     if (currentToken) headers.set("authorization", `Bearer ${currentToken}`);
     let early: Promise<Response | null> | null | undefined;
     if (endpoint === "/api/v1/bootstrap") {
@@ -5406,18 +5410,15 @@ function Application() {
         throw error;
       }));
     const body = await response.json().catch(() => ({}));
+    if (currentToken !== sessionToken()) throw new MessageError("sessionChanged");
     if (!response.ok) {
-      if (
-        response.status === 401 &&
-        body.error === "authentication required" &&
-        currentToken === localStorage.getItem("jewel_token")
-      ) {
+      if (response.status === 401 && body.error === "authentication required") {
         setData(EMPTY_DATA);
         setModal(null);
         setDetail(null);
         setPrDetail(null);
         setToken("");
-        if (currentToken) localStorage.removeItem("jewel_token");
+        if (currentToken) saveSession(null);
         window.location.hash = "/login";
       }
       throw new ApiError(body.error, response.status, response.status === 409 ? body : undefined);
@@ -5528,7 +5529,7 @@ function Application() {
   );
 
   useEffect(() => {
-    const storedToken = localStorage.getItem("jewel_token") || "";
+    const storedToken = sessionToken() || "";
     const storedTheme = localStorage.getItem("jewel_theme");
     setToken(storedToken);
     if (storedTheme === "dark") setTheme("dark");
@@ -5677,9 +5678,15 @@ function Application() {
 
   const saveToken = () => {
     const next = tokenInput.trim();
+    try {
+      saveSession(next);
+    } catch (e) {
+      setModal(null);
+      setApiError(asError(e));
+      return;
+    }
     setData(EMPTY_DATA);
     setLoaded(false);
-    localStorage.setItem("jewel_token", next);
     setToken(next);
     setModal(null);
     void load();
@@ -5690,7 +5697,7 @@ function Application() {
         method: "POST",
         body: JSON.stringify({ username, password }),
       });
-      localStorage.setItem("jewel_token", result.token);
+      saveSession(result.token);
       setToken(result.token);
       setLoaded(false);
       setMustChangePassword(result.must_change_password);

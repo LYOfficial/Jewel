@@ -98,6 +98,21 @@ def check_task_dialog(base, page, member, admin, user, model):
     submit.click()
     expect(dialog.get_by_role('alert')).to_have_text(m['taskUncertain'])
     expect(title).to_be_disabled()
+    # A proxy may reject subsequent retries before they reach the server.
+    rejections = (429, 403, 409)
+    codes = iter(rejections)
+    member.route(endpoint, lambda route: route.fulfill(status=next(codes), json={}), times=len(rejections))
+    for status in rejections:
+        with member.expect_response(endpoint) as rejected:
+            submit.click()
+        assert rejected.value.status == status and rejected.value.request.post_data_json == receipts[0][0]
+        expect(dialog.get_by_role('alert')).to_have_text(m['taskUncertain'])
+        expect(submit).to_have_text(m['retry'])
+        expect(title).to_be_disabled()
+    warnings = []
+    member.once('dialog', lambda d: (warnings.append(d.message), d.dismiss()))
+    member.keyboard.press('Escape')
+    assert warnings == [m['taskLeaveUnconfirmed']]
     with member.expect_response(endpoint) as retried:
         submit.click()
     original, run = receipts[0]
@@ -126,6 +141,47 @@ def check_task_dialog(base, page, member, admin, user, model):
     automatic = api('tasks/' + created.value.json()['task_id'], token=admin)
     assert automatic['mode'] == 'single' and automatic['merge_policy'] == 'auto' and automatic['max_rework'] == 2
     print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
+
+
+def check_account_change(member, base, password):
+    # Keep a dirty task open while another tab signs out and changes user.
+    member.set_viewport_size(dict(width=375, height=812))
+    member.goto(base + '/#/r/alice~demo/settings')
+    member.locator('.j-new-task').click()
+    dialog = member.locator('dialog.j-task')
+    title = dialog.locator('[name=title]')
+    title.fill('Do not send this draft as another user')
+    submit = dialog.locator('[type=submit]')
+    expect(submit).to_be_enabled()
+    other = member.context.new_page()
+    other.goto(base + '/#/settings')
+    attempts = []
+    member.route(base + '/api/v1/task-runs', lambda route: (attempts.append(True), route.abort()))
+    prompts = []
+
+    def keep_draft(prompt):
+        prompts.append(prompt.type)
+        prompt.dismiss()
+
+    member.on('dialog', keep_draft)
+    try:
+        other.get_by_role('button', name=m['signOutOfThisBrowser']).click()
+        other.locator('[autocomplete=current-password]').fill(password)
+        other.get_by_role('button', name=m['signIn'], exact=True).click()
+        other.locator('a[href="#/admin"]').first.wait_for(state='attached')
+        member.bring_to_front()
+        submit.click()
+        expect(dialog.get_by_role('alert')).to_have_text(m['sessionChanged'])
+        expect(title).to_have_value('Do not send this draft as another user')
+        assert not attempts and 'beforeunload' in prompts
+    finally:
+        member.remove_listener('dialog', keep_draft)
+        other.close()
+    member.once('dialog', lambda d: d.accept())
+    member.reload()
+    member.locator('a[href="#/admin"]').first.wait_for(state='attached')
+    expect(dialog).to_have_count(0)
+    print('Cross-tab sign-out and account switch: cancelled reload preserved draft, no task sent, reload adopted new login OK')
 
 
 def check_guidance(directory, base, member, worker, user, manager, alice):
@@ -963,6 +1019,7 @@ def exercise(directory, admin, password, browser):
     assert not errors, errors
     print('Server-specific check history, 375px expansion and three localized failure states OK')
     check_task_dialog(base, page, member, admin, user, model)
+    check_account_change(member, base, password)
     assert not errors, errors
 
 

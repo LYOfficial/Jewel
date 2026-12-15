@@ -837,6 +837,8 @@
   "taskChanged": "Repository or model settings changed. Check the updated settings before submitting again.",
   "taskUncertain": "Creation is unconfirmed. Retry the same request without creating a duplicate.",
   "taskDiscard": "Close and discard this task draft?",
+  "taskLeaveUnconfirmed": "The task may already exist. Closing will discard the original retry request. Check Runs before creating another task. Close anyway?",
+  "sessionChanged": "Your sign-in changed in another tab. Copy any drafts you want to keep, then reload this page.",
   "automaticMergeConfirmAgainInTheRun": "Automatic merge (confirm again in the run)",
   "requiresSeparateCodingAndReviewModelsAnd": "Requires separate coding and review models and mandatory worker tests.",
   "useOnlyLettersNumbersUnderscoresDotsAnd": "Use only letters, numbers, underscores, dots and hyphens",

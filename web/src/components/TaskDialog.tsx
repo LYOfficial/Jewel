@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, asError, LanguagePicker, useFeedback, useLanguage } from "../i18n";
+import { ApiError, asError, LanguagePicker, MessageError, useFeedback, useLanguage } from "../i18n";
 import type { Api, ModelSelection, Repository } from "./JewelApp";
 import { Icon } from "./Icon";
 import { requestId } from "./requestId";
@@ -68,6 +68,7 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
     descriptionSize > 100000 ||
     !/^(?:[0-9]|1[0-9]|20)$/.test(limit);
   const locked = busy || !!retryBody;
+  const discard = tr(retryBody ? "taskLeaveUnconfirmed" : "taskDiscard");
   const dirty = !!(title || description || group || tester || policy !== "human_required" || limit !== "2");
   const submitted = useRef(false);
 
@@ -84,7 +85,7 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
     void api<{ items: ModelSelection[] }>(url, { signal })
       .then(({ items }) => {
-        if (!controller.signal.aborted) setBindings({ key, items });
+        if (!signal.aborted) setBindings({ key, items });
       })
       .catch(() => {
         if (!controller.signal.aborted) setBindings({ key });
@@ -99,7 +100,7 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
       e.returnValue = true;
     };
     const guard = (e: Event) => {
-      if (!submitted.current && !e.defaultPrevented && (busy || !window.confirm(tr("taskDiscard")))) e.preventDefault();
+      if (!submitted.current && !e.defaultPrevented && (busy || !window.confirm(discard))) e.preventDefault();
     };
     window.addEventListener("beforeunload", unload);
     window.addEventListener("jewel:before-route", guard);
@@ -107,10 +108,10 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
       window.removeEventListener("beforeunload", unload);
       window.removeEventListener("jewel:before-route", guard);
     };
-  }, [dirty, locked, busy, tr]);
+  }, [dirty, locked, busy, discard]);
 
   function dismiss() {
-    if (!busy && (!dirty || window.confirm(tr("taskDiscard")))) close();
+    if (!busy && (!dirty || window.confirm(discard))) close();
   }
 
   async function submit() {
@@ -151,15 +152,17 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
       void refresh();
     } catch (e) {
       setBusy(false);
-      if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+      if (e instanceof MessageError && e.key === "sessionChanged") {
+        setError(e);
+      } else if (e instanceof ApiError && e.status === 409 && e.code === "task_preview_changed") {
         setRetryBody("");
-        if (e.status === 409) {
-          setError("taskChanged");
-          reload((n) => n + 1);
-          void refresh();
-        } else setError(asError(e));
+        setError("taskChanged");
+        reload((n) => n + 1);
+        void refresh();
+      } else if (!retryBody && e instanceof ApiError && [400, 403, 404, 413, 422].includes(e.status)) {
+        setError(asError(e));
       } else {
-        // Freeze the exact bytes until the server acknowledges this request ID.
+        // A proxy rejecting a retry does not settle the first request.
         setRetryBody(body);
         setError("taskUncertain");
       }

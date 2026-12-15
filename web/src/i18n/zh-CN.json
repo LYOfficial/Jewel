@@ -837,6 +837,8 @@
   "taskChanged": "仓库或模型配置已变化。请核对更新后的设置，再次提交。",
   "taskUncertain": "暂未收到创建回执。重试会核对原请求，不会重复创建。",
   "taskDiscard": "关闭并丢弃任务草稿？",
+  "taskLeaveUnconfirmed": "任务可能已经创建。关闭后将无法重试原请求，请先在运行列表核对，再决定是否重新创建。仍要关闭吗？",
+  "sessionChanged": "登录状态已在其他标签页改变。请复制需要保留的草稿，再刷新页面。",
   "automaticMergeConfirmAgainInTheRun": "自动合并（需在运行中再次确认）",
   "requiresSeparateCodingAndReviewModelsAnd": "需要两个独立的工作和审校模型，以及工作机必需测试。",
   "useOnlyLettersNumbersUnderscoresDotsAnd": "仅支持英文字母、数字、下划线、点和短横线",

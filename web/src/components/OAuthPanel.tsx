@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { asError, MessageError, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
+import { saveSession, sessionToken } from "./session";
 
 type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Provider = "github" | "gitee";
@@ -31,7 +32,7 @@ export function finishOAuth(api: Api) {
   const code = params.get("code"),
     state = params.get("state"),
     browser = sessionStorage.getItem(browserKey);
-  const destination = localStorage.getItem("jewel_token") ? "/#/settings" : "/#/login";
+  const destination = sessionToken() ? "/#/settings" : "/#/login";
   history.replaceState(null, "", destination);
   sessionStorage.removeItem(browserKey);
   if (!browser || !code || !state)
@@ -40,7 +41,7 @@ export function finishOAuth(api: Api) {
     method: "POST",
     body: JSON.stringify({ provider, code, state, browser }),
   }).then(({ token }) => {
-    if (token) localStorage.setItem("jewel_token", token);
+    if (token) saveSession(token);
     history.replaceState(null, "", token ? "/#/" : "/#/settings");
     location.reload();
   });

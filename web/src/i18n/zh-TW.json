@@ -837,6 +837,8 @@
   "taskChanged": "倉庫或模型設定已變更。請核對更新後的設定，再次提交。",
   "taskUncertain": "尚未收到建立回執。重試會核對原請求，不會重複建立。",
   "taskDiscard": "關閉並捨棄任務草稿？",
+  "taskLeaveUnconfirmed": "任務可能已經建立。關閉後將無法重試原請求，請先在執行列表核對，再決定是否重新建立。仍要關閉嗎？",
+  "sessionChanged": "登入狀態已在其他分頁變更。請複製需要保留的草稿，再重新整理頁面。",
   "automaticMergeConfirmAgainInTheRun": "自動合併（需在執行中再次確認）",
   "requiresSeparateCodingAndReviewModelsAnd": "需要兩個獨立的工作和審校模型，以及工作機必需測試。",
   "useOnlyLettersNumbersUnderscoresDotsAnd": "僅支援英文字母、數字、下劃線、點和短橫線",

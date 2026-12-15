@@ -422,7 +422,9 @@ mod tests {
                 .merge_pull_request(run, "source", "target", || Ok(run.to_owned()))
                 .await?;
             let id = store.release(run).await?.deployment_id.unwrap();
+            assert!(!store.run_allows_control(&store.run(run).await?).await?);
             let deploy = store.claim_deployment(&id).await?;
+            assert!(!store.run_allows_control(&store.run(run).await?).await?);
             assert_eq!(deploy.revision, run);
             let protected = store.protected_revisions("target", 1).await?;
             assert!(protected.iter().any(|r| r == run));

@@ -498,7 +498,7 @@ pub enum DomainError {
 pub fn transition(from: RunState, to: RunState) -> Result<RunState, DomainError> {
     use RunState::*;
     let allowed = match (from, to) {
-        (_, Paused | Cancelled | NeedsHuman) => !from.is_terminal() && from != to,
+        (_, Paused | Cancelled | NeedsHuman) => !from.is_terminal() && from != Merged && from != to,
         (Created, Queued)
         | (Queued, Planning)
         | (Planning | Rework, Working)
@@ -565,7 +565,7 @@ mod tests {
                     RollingBack => matches!(from, DeployFailed | VerifyFailed),
                     RolledBack => from == RollingBack,
                     Paused | Cancelled | NeedsHuman => {
-                        !matches!(from, Succeeded | RolledBack | Cancelled) && from != to
+                        !matches!(from, Merged | Succeeded | RolledBack | Cancelled) && from != to
                     }
                 };
                 let expected = allowed

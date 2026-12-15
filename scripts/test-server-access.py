@@ -17,6 +17,70 @@ api = fixture['api']
 m = json.loads((ROOT / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
 
 
+def check_takeover(directory, base, admin_page, member, path, admin, user, static, audit_user, alice):
+    lease = path + '/takeover'
+    url = base + '/#/run/' + path.split('/')[1]
+    page = admin_page.context.new_page()
+    for actor in (admin, static):
+        api(lease, dict(holder='alice'), actor, 403)
+    member.goto(url)
+    with member.expect_response(lambda r: r.url == base + '/api/v1/' + lease and r.request.method == 'POST') as created:
+        member.get_by_role('button', name=m['takeOver'], exact=True).click()
+    first = created.value.json()['takeover']
+    assert created.value.status == 201 and first['holder'] == 'alice'
+    assert not api(path, token=user)['can_resume']
+    expect(member.get_by_role('button', name=m['returnWorkspace'])).to_be_visible()
+    expect(member.get_by_role('button', name=m['releaseTakeover'])).to_have_count(0)
+    old = dict(takeover_id=first['id'])
+    api(lease, {}, admin, 409)
+    api(lease + '/return', old, admin, 409)
+    api(lease + '/return', old, static, 403)
+    api(lease + '/release', dict(old, reason='member'), user, 403)
+    api(lease + '/release', dict(old, reason=' '), admin, 400)
+    page.goto(url)
+    release = page.get_by_role('button', name=m['releaseTakeover'])
+    expect(release).to_be_visible()
+    expect(page.get_by_role('button', name=m['returnWorkspace'])).to_have_count(0)
+    page.once('dialog', lambda dialog: dialog.dismiss())
+    release.click()
+    assert api(lease, token=user)['takeover']['status'] == 'active'
+    reason = '等待确认修改内容'
+    page.once('dialog', lambda dialog: dialog.accept(reason))
+    release.click()
+    expect(page.get_by_text(reason, exact=False).first).to_be_visible()
+    expect(page.get_by_text(m['stillPaused'], exact=False)).to_be_visible()
+    assert api(path, token=user)['state'] == 'Paused'
+    assert api(path, token=user)['can_resume']
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        picker.select_option(lang)
+        expect(page.get_by_text(messages['stillPaused'], exact=False)).to_be_visible()
+        expect(page.get_by_role('button', name=messages['resume'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    second = api(lease, {}, user, 201)['takeover']
+    assert second['id'] != old['takeover_id']
+    assert api(lease + '/return', old, user, 409)['error'] == 'takeover_changed'
+    api(lease + '/release', dict(old, reason='stale'), admin, 409)
+    member.reload()
+    member.once('dialog', lambda dialog: dialog.accept('checked'))
+    with member.expect_response(base + '/api/v1/' + lease + '/return') as returned:
+        member.get_by_role('button', name=m['returnWorkspace']).click()
+    result = returned.value.json()['takeover']
+    assert result['id'] == second['id'] and result['note'] == 'checked'
+    assert api(path, token=user)['state'] == 'Queued'
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        rows = db.execute('''SELECT actor,status FROM run_takeovers WHERE run_id=? ORDER BY rowid''',
+                          (first['run_id'],)).fetchall()
+        assert rows == [(alice, 'released'), (alice, 'returned')], rows
+        events = [json.loads(event) for event, in db.execute(
+            "SELECT event FROM audit_log WHERE event LIKE '%takeover.released%'")]
+        assert len(events) == 1 and events[0]['actor'] == audit_user and events[0]['takeover_id'] == first['id']
+        assert reason not in str(events)
+    page.close()
+    print('Mobile takeover, forced release reason, paused reacquisition, stale lock and return OK')
+
+
 def exercise(directory, admin, password, browser):
     base = api.__globals__['base']
     static = fixture['STATIC']
@@ -28,7 +92,7 @@ def exercise(directory, admin, password, browser):
     errors = []
 
     def login(name, secret):
-        page = browser.new_page(viewport={'width': 375, 'height': 812})
+        page = browser.new_context(viewport={'width': 375, 'height': 812}).new_page()
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.goto(base)
         page.locator('[autocomplete=username]').fill(name)
@@ -176,6 +240,17 @@ def exercise(directory, admin, password, browser):
                                           ('%client.submitted%',)).fetchone()[0])
         assert submitted['actor'] == 'api-token' and submitted['payload']['run_id'] == extra
     print('Run audit actor, reason replay, rejected transition and external audit isolation OK')
+    check_takeover(directory, base, page, member, path, admin, user, static, audit_user, alice)
+    api(transitions, dict(state='NeedsHuman', message='inspect'), admin)
+    inspection = page.context.new_page()
+    inspection.goto(base + '/#/run/' + extra)
+    inspection.once('dialog', lambda d: d.accept())
+    with inspection.expect_response(base + '/api/v1/' + transitions) as cancelled:
+        inspection.get_by_role('button', name=m['cancel'], exact=True).click()
+    assert cancelled.value.json()['state'] == 'Cancelled'
+    expect(inspection.get_by_role('button', name=m['takeOver'], exact=True)).to_have_count(0)
+    assert not api('runs/' + extra, token=admin)['can_control']
+    inspection.close()
     page.get_by_role('button', name=m['revokeServer']).click()
     expect(page.get_by_role('button', name=m['revokeServer'])).to_have_count(0)
     for suffix in ('', '/logs', '/logs/stream', '/artifacts'):

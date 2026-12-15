@@ -189,7 +189,10 @@ def check_review(page, directory, admin):
     page.get_by_role('textbox', name=m['reviews']).fill('approved revision')
     page.get_by_role('button', name=m['approveAndMerge']).click()
     expect(page.get_by_text(m['reviewedChanges'], exact=True)).to_be_visible()
-    assert api(f'runs/{run}', token=admin)['state'] == 'Merged'
+    merged = api(f'runs/{run}', token=admin)
+    assert merged['state'] == 'Merged' and not merged['can_control']
+    api(f'runs/{run}/takeover', {}, admin, 409)
+    api(f'runs/{run}/transition', dict(state='Cancelled'), admin, 409)
     git('--git-dir=' + str(repo), 'update-ref', '-d', 'refs/heads/' + branch)
     page.reload()
     expect(page.locator('pre')).to_contain_text('+visible after merge')

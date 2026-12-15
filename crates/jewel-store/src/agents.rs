@@ -347,6 +347,15 @@ impl Store {
     }
 
     pub async fn recover_agents(&self) -> Result<(), StoreError> {
+        let runs: Vec<String> = sqlx::query_scalar("SELECT run_id FROM run_takeovers WHERE status='active' AND expires_at<=CURRENT_TIMESTAMP LIMIT 64")
+            .fetch_all(&self.pool).await?;
+        if !runs.is_empty() {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            for run in runs {
+                Self::expire_takeover(&mut tx, &run).await?;
+            }
+            tx.commit().await?;
+        }
         let expired:Vec<AgentClaim>=sqlx::query_as("SELECT run_id,attempt,worker,pr_id FROM agent_dispatch WHERE worker IS NOT NULL AND expires<=CURRENT_TIMESTAMP").fetch_all(&self.pool).await?;
         for claim in expired {
             self.fail_agent(
@@ -358,12 +367,20 @@ impl Store {
         Ok(())
     }
 
+    pub async fn can_resume_run(&self, run: &str) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs r LEFT JOIN agent_dispatch a ON a.run_id=r.id
+            WHERE r.id=? AND r.state='Paused' AND (a.phase IS NULL OR a.phase IN ('paused','paused_review'))
+            AND NOT EXISTS(SELECT 1 FROM run_takeovers WHERE run_id=r.id AND status='active' AND expires_at>CURRENT_TIMESTAMP))")
+            .bind(run).fetch_one(&self.pool).await?)
+    }
+
     /// A previous worker may still be draining its pipes. Invalidate its phase
     /// immediately, but reuse its capacity only once cleanup or expiry wins.
     pub(super) async fn resume_agent(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         run: &str,
         message: &str,
+        returning: bool,
     ) -> Result<bool, StoreError> {
         let phase: Option<String> = sqlx::query_scalar(
             "SELECT a.phase FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE r.id=? AND r.state='Paused'",
@@ -373,7 +390,10 @@ impl Store {
             Some("paused_review") => (RunState::Reviewing, "review"),
             Some("paused") => (RunState::Queued, "queued"),
             // Returning a lease cannot restart a failed or revoked attempt.
-            Some("stopped") => (RunState::NeedsHuman, "stopped"),
+            Some("stopped") if returning => (RunState::NeedsHuman, "stopped"),
+            Some("stopped") => {
+                return Err(StoreError::InvalidTransition("dispatch stopped".into()))
+            }
             _ => return Err(StoreError::Conflict),
         };
         sqlx::query("UPDATE agent_dispatch SET phase=?,queued_at=CURRENT_TIMESTAMP WHERE run_id=?")

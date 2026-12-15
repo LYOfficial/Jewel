@@ -613,6 +613,16 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS run_events (run_id TEXT NOT NULL REFERENCES runs(id), sequence INTEGER NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(run_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_takeovers (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), holder TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', expires_at TEXT NOT NULL, acquired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, returned_at TEXT, note TEXT, commit_id TEXT, diff_summary TEXT)").execute(&pool).await?;
         sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_run_takeovers_active ON run_takeovers(run_id) WHERE status = 'active'").execute(&pool).await?;
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_takeovers') WHERE name='actor')",
+        )
+        .fetch_one(&pool)
+        .await?
+        {
+            sqlx::query("ALTER TABLE run_takeovers ADD COLUMN actor TEXT")
+                .execute(&pool)
+                .await?;
+        }
         sqlx::query("CREATE TABLE IF NOT EXISTS pull_requests (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), reviewer TEXT NOT NULL, decision TEXT NOT NULL, body TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS review_revisions (review_id TEXT PRIMARY KEY REFERENCES reviews(id), reviewer_id TEXT NOT NULL REFERENCES users(id), source_oid TEXT NOT NULL, target_oid TEXT NOT NULL)").execute(&pool).await?;
@@ -3131,21 +3141,101 @@ impl Store {
             .bind(id).bind(after).bind(limit).fetch_all(&self.pool).await?)
     }
 
+    pub async fn run_allows_control(&self, run: &RunRecord) -> Result<bool, StoreError> {
+        if jewel_core::transition(
+            parse_run_state(&run.state)?,
+            jewel_core::RunState::Cancelled,
+        )
+        .is_err()
+        {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases WHERE run_id=? AND deployment_id IS NOT NULL)")
+            .bind(&run.id).fetch_one(&self.pool).await?)
+    }
+
     pub async fn run_takeover(
         &self,
         run_id: &str,
     ) -> Result<Option<RunTakeoverRecord>, StoreError> {
         self.run(run_id).await?;
-        sqlx::query("UPDATE run_takeovers SET status = 'expired' WHERE run_id = ? AND status = 'active' AND expires_at <= CURRENT_TIMESTAMP")
-            .bind(run_id)
-            .execute(&self.pool)
-            .await?;
         Ok(sqlx::query_as(
-            "SELECT id, run_id, holder, status, expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? ORDER BY acquired_at DESC, rowid DESC LIMIT 1",
+            "SELECT id, run_id, holder, CASE WHEN status='active' AND expires_at<=CURRENT_TIMESTAMP THEN 'expired' ELSE status END status,
+             expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? ORDER BY rowid DESC LIMIT 1",
         )
         .bind(run_id)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    // Lease changes on an already paused Run are events, not Paused → Paused
+    // transitions. Keep the attempt, pending review and rework counter intact.
+    async fn lease_event(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run: &str,
+        message: &serde_json::Value,
+        actor: &str,
+    ) -> Result<(), StoreError> {
+        let sequence: i64 = sqlx::query_scalar("INSERT INTO run_events(run_id,sequence,state,message)
+            SELECT id,(SELECT coalesce(max(sequence),-1)+1 FROM run_events WHERE run_id=r.id),state,?
+            FROM runs r WHERE id=? RETURNING sequence")
+            .bind(message.to_string()).bind(run).fetch_one(&mut **tx).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(
+                serde_json::json!({"event":message["kind"],"actor":actor,"run_id":run,
+                "takeover_id":message["takeover_id"],"sequence":sequence})
+                .to_string(),
+            )
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn expire_takeover(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run: &str,
+    ) -> Result<(), StoreError> {
+        let expired: Option<(String,String)> = sqlx::query_as("UPDATE run_takeovers SET status='expired'
+            WHERE run_id=? AND status='active' AND expires_at<=CURRENT_TIMESTAMP RETURNING id,holder")
+            .bind(run).fetch_optional(&mut **tx).await?;
+        if let Some((id, holder)) = expired {
+            let message =
+                serde_json::json!({"kind":"takeover.expired","takeover_id":id,"holder":holder});
+            Self::lease_event(tx, run, &message, "system").await?;
+        }
+        Ok(())
+    }
+
+    pub async fn force_release_takeover(
+        &self,
+        run: &str,
+        id: &str,
+        reason: &str,
+        user: &AuthUserRecord,
+    ) -> Result<RunTakeoverRecord, StoreError> {
+        if !user.is_superadmin || user.must_change_password {
+            return Err(StoreError::Forbidden);
+        }
+        let reason = reason.trim();
+        if reason.is_empty() || reason.len() > 2000 {
+            return Err(StoreError::InvalidValue("takeover reason".into()));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let lease: RunTakeoverRecord = sqlx::query_as(
+            "UPDATE run_takeovers SET status='released',returned_at=CURRENT_TIMESTAMP
+            WHERE run_id=? AND id=? AND status='active' AND expires_at>CURRENT_TIMESTAMP
+            AND EXISTS(SELECT 1 FROM runs WHERE id=run_id AND state='Paused') RETURNING *",
+        )
+        .bind(run)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::Conflict)?;
+        let message = serde_json::json!({"kind":"takeover.released","takeover_id":id,"holder":lease.holder,
+            "reason":reason,"by":user.user.username});
+        Self::lease_event(&mut tx, run, &message, &user.user.id).await?;
+        tx.commit().await?;
+        Ok(lease)
     }
 
     pub async fn acquire_run_takeover(
@@ -3163,10 +3253,7 @@ impl Store {
             return Err(StoreError::InvalidValue("takeover lease or holder".into()));
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("UPDATE run_takeovers SET status = 'expired' WHERE run_id = ? AND status = 'active' AND expires_at <= CURRENT_TIMESTAMP")
-            .bind(run_id)
-            .execute(&mut *transaction)
-            .await?;
+        Self::expire_takeover(&mut transaction, run_id).await?;
         let current: RunRecord = sqlx::query_as(
             "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
         )
@@ -3189,14 +3276,25 @@ impl Store {
             .bind(run_id).fetch_one(&mut *transaction).await? {
             return Err(StoreError::Conflict);
         }
-        Self::transition_in(&mut transaction,run_id,jewel_core::RunState::Paused,
-            &serde_json::json!({"kind":"takeover.acquired","holder":holder,"takeover_id":takeover_id}).to_string()).await?;
-        sqlx::query("INSERT INTO run_takeovers (id, run_id, holder, expires_at) VALUES (?, ?, ?, datetime('now', '+' || ? || ' seconds'))")
+        let message = serde_json::json!({"kind":"takeover.acquired","holder":holder,"takeover_id":takeover_id});
+        if current.state == "Paused" {
+            Self::lease_event(&mut transaction, run_id, &message, &audit_actor()).await?;
+        } else {
+            Self::transition_in(
+                &mut transaction,
+                run_id,
+                jewel_core::RunState::Paused,
+                &message.to_string(),
+            )
+            .await?;
+        }
+        let lease = sqlx::query_as("INSERT INTO run_takeovers (id, run_id, holder, actor, expires_at) VALUES (?, ?, ?, ?, datetime('now', '+' || ? || ' seconds')) RETURNING *")
             .bind(takeover_id)
             .bind(run_id)
             .bind(holder)
+            .bind(audit_actor())
             .bind(i64::try_from(lease_seconds).map_err(|_| StoreError::InvalidValue("takeover lease".into()))?)
-            .execute(&mut *transaction)
+            .fetch_one(&mut *transaction)
             .await
             .map_err(|error| match error {
                 sqlx::Error::Database(database)
@@ -3204,12 +3302,13 @@ impl Store {
                 other => StoreError::Database(other),
             })?;
         transaction.commit().await?;
-        self.run_takeover(run_id).await?.ok_or(StoreError::NotFound)
+        Ok(lease)
     }
 
     pub async fn return_run_takeover(
         &self,
         run_id: &str,
+        takeover_id: &str,
         holder: &str,
         note: &str,
         commit_id: Option<&str>,
@@ -3219,34 +3318,16 @@ impl Store {
             return Err(StoreError::InvalidValue("takeover return fields".into()));
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let takeover: RunTakeoverRecord = sqlx::query_as(
-            "SELECT id, run_id, holder, status, expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? AND status = 'active' AND expires_at > CURRENT_TIMESTAMP LIMIT 1",
-        )
-        .bind(run_id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        if takeover.holder != holder {
-            return Err(StoreError::Conflict);
-        }
-        let current: RunRecord = sqlx::query_as(
-            "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
-        )
-        .bind(run_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if current.state != "Paused" {
-            return Err(StoreError::Conflict);
-        }
-        sqlx::query("UPDATE run_takeovers SET status = 'returned', returned_at = CURRENT_TIMESTAMP, note = ?, commit_id = ?, diff_summary = ? WHERE id = ? AND status = 'active'")
+        let takeover: RunTakeoverRecord = sqlx::query_as("UPDATE run_takeovers SET status = 'returned', returned_at = CURRENT_TIMESTAMP, note = ?, commit_id = ?, diff_summary = ?
+            WHERE id=? AND run_id=? AND holder=? AND actor=? AND status='active' AND expires_at>CURRENT_TIMESTAMP
+            AND EXISTS(SELECT 1 FROM runs WHERE id=run_id AND state='Paused') RETURNING *")
             .bind(note)
             .bind(commit_id)
             .bind(diff_summary)
-            .bind(&takeover.id)
-            .execute(&mut *transaction)
-            .await?;
+            .bind(takeover_id).bind(run_id).bind(holder).bind(audit_actor())
+            .fetch_optional(&mut *transaction).await?.ok_or(StoreError::Conflict)?;
         let message=serde_json::json!({"kind":"takeover.returned","holder":holder,"takeover_id":takeover.id}).to_string();
-        if !Self::resume_agent(&mut transaction, run_id, &message).await? {
+        if !Self::resume_agent(&mut transaction, run_id, &message, true).await? {
             Self::transition_in(
                 &mut transaction,
                 run_id,
@@ -3256,7 +3337,7 @@ impl Store {
             .await?;
         }
         transaction.commit().await?;
-        self.run_takeover(run_id).await?.ok_or(StoreError::NotFound)
+        Ok(takeover)
     }
 
     pub async fn transition_run(
@@ -3267,7 +3348,7 @@ impl Store {
     ) -> Result<RunRecord, StoreError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if next == jewel_core::RunState::Queued
-            && Self::resume_agent(&mut transaction, id, message).await?
+            && Self::resume_agent(&mut transaction, id, message, false).await?
         {
             transaction.commit().await?;
             return self.run(id).await;
@@ -3302,6 +3383,7 @@ impl Store {
         next: jewel_core::RunState,
         message: &str,
     ) -> Result<(), StoreError> {
+        Self::expire_takeover(tx, id).await?;
         let transaction = &mut **tx;
         let current: RunRecord = sqlx::query_as(
             "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
@@ -3320,19 +3402,6 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         let current_state = parse_run_state(&current.state)?;
-        // A completed PR without a deployment binding stays Merged. A later
-        // control request cannot undo it or requeue its editor/reviewer.
-        if current_state == jewel_core::RunState::Merged
-            && next != jewel_core::RunState::Deploying
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM agent_dispatch WHERE run_id=?)",
-            )
-            .bind(id)
-            .fetch_one(&mut *transaction)
-            .await?
-        {
-            return Err(StoreError::Conflict);
-        }
         jewel_core::transition(current_state, next)
             .map_err(|error| StoreError::InvalidTransition(error.to_string()))?;
         let exhausted = next == jewel_core::RunState::Rework
@@ -3704,6 +3773,7 @@ mod tests {
         let returned = store
             .return_run_takeover(
                 &run.id,
+                "takeover-1",
                 "alice",
                 "reviewed",
                 Some("abc123"),
@@ -3719,6 +3789,91 @@ mod tests {
         assert_eq!(events.last().unwrap().state, "Working");
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn request_audits_are_isolated_from_each_other_and_spawned_tasks(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let background = store.clone();
+        let (first, second) = tokio::join!(
+            with_request_actor("alice".into(), async {
+                let scheduler =
+                    tokio::spawn(async move { background.create_run("job", "task").await });
+                store.create_run("first", "task").await?;
+                scheduler.await.unwrap()
+            }),
+            with_request_actor("bob".into(), store.create_run("second", "task"))
+        );
+        first?;
+        second?;
+        let actors:Vec<String> = sqlx::query_scalar("SELECT event->>'$.actor' FROM audit_log WHERE event->>'$.event'='run.created' ORDER BY event->>'$.run_id'")
+            .fetch_all(store.pool()).await?;
+        assert_eq!(actors, ["alice", "system", "bob"]);
+        with_request_actor(
+            "alice".into(),
+            store.acquire_run_takeover("lease", "first", "same-name", 60),
+        )
+        .await?;
+        assert!(matches!(
+            with_request_actor(
+                "bob".into(),
+                store.return_run_takeover("first", "lease", "same-name", "", None, "")
+            )
+            .await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.run("first").await?.state, "Paused");
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_takeovers_are_retired_once_and_cannot_release_a_new_lease(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        store
+            .acquire_run_takeover("first", "run", "alice", 60)
+            .await?;
+        sqlx::query("UPDATE run_takeovers SET expires_at=CURRENT_TIMESTAMP WHERE id='first'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(store.run_takeover("run").await?.unwrap().status, "expired");
+        let (a, b) = tokio::join!(
+            store.recover_agents(),
+            store.acquire_run_takeover("second", "run", "alice", 60)
+        );
+        a?;
+        assert_eq!(b?.id, "second");
+        store.recover_agents().await?;
+        assert!(matches!(
+            store
+                .return_run_takeover("run", "first", "alice", "late", None, "")
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.run_takeover("run").await?.unwrap().status, "active");
+        assert_eq!(store.run("run").await?.state, "Paused");
+        let events = store.run_events("run").await?;
+        let kinds: Vec<_> = events
+            .iter()
+            .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.message).ok())
+            .filter_map(|e| {
+                e["kind"]
+                    .as_str()
+                    .filter(|s| s.starts_with("takeover."))
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["takeover.acquired", "takeover.expired", "takeover.acquired"]
+        );
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]
@@ -4681,9 +4836,23 @@ mod tests {
             .acquire_run_takeover("handoff", "run", "maintainer", 60)
             .await?;
         store
-            .return_run_takeover("run", "maintainer", "inspected", None, "")
+            .return_run_takeover("run", "handoff", "maintainer", "inspected", None, "")
             .await?;
         assert_eq!(store.run("run").await?.state, "NeedsHuman");
+        store
+            .transition_run("run", RunState::Paused, "inspect")
+            .await?;
+        assert!(!store.can_resume_run("run").await?);
+        assert!(matches!(
+            store
+                .transition_run("run", RunState::Queued, "resume")
+                .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert_eq!(store.run("run").await?.state, "Paused");
+        store
+            .transition_run("run", RunState::NeedsHuman, "inspected")
+            .await?;
         assert!(store
             .transition_run("run", RunState::Queued, "retry")
             .await
@@ -4916,7 +5085,7 @@ mod tests {
             1
         );
         store
-            .return_run_takeover("first", "maintainer", "resume", None, "edited")
+            .return_run_takeover("first", "lock", "maintainer", "resume", None, "edited")
             .await?;
         let resumed = store.claim_agent().await?.unwrap();
         assert_ne!(resumed.attempt, first.attempt);
@@ -4936,7 +5105,7 @@ mod tests {
             .acquire_run_takeover("review-lock", "first", "maintainer", 60)
             .await?;
         store
-            .return_run_takeover("first", "maintainer", "resume", None, "")
+            .return_run_takeover("first", "review-lock", "maintainer", "resume", None, "")
             .await?;
         assert_eq!(store.run("first").await?.state, "Reviewing");
         assert!(store.claim_agent().await?.is_none());

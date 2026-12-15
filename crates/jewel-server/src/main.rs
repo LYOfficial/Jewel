@@ -317,6 +317,10 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/takeover/return",
             post(return_run_takeover),
         )
+        .route(
+            "/api/v1/runs/{id}/takeover/release",
+            post(release_run_takeover),
+        )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route(
             "/api/v1/runs/{id}/jobs",
@@ -2558,9 +2562,15 @@ async fn get_run(
     match store.run(&id).await {
         Ok(run) => {
             let mut detail = json!(run);
-            if let Some(user) = server_access::member(&auth) {
-                detail["can_control"] =
-                    json!(store.check_dispatch_owner(&id, &user.user.id).await.is_ok());
+            let allowed = match server_access::member(&auth) {
+                Some(user) => store.check_dispatch_owner(&id, &user.user.id).await.is_ok(),
+                None => true,
+            };
+            let control = allowed && store.run_allows_control(&run).await.unwrap_or(false);
+            detail["can_control"] = json!(control);
+            if run.state == "Paused" {
+                detail["can_resume"] =
+                    json!(control && store.can_resume_run(&id).await.unwrap_or(false));
             }
             Json(detail).into_response()
         }
@@ -4207,22 +4217,56 @@ async fn list_run_checkpoints(
 
 #[derive(Debug, Deserialize)]
 struct AcquireTakeoverRequest {
-    #[serde(default = "default_issue_author")]
-    holder: String,
+    holder: Option<String>,
     #[serde(default = "default_takeover_lease")]
     lease_seconds: u64,
 }
 
 #[derive(Debug, Deserialize)]
 struct ReturnTakeoverRequest {
-    #[serde(default = "default_issue_author")]
-    holder: String,
+    takeover_id: String,
+    holder: Option<String>,
     #[serde(default)]
     note: String,
     #[serde(default)]
     commit_id: Option<String>,
     #[serde(default)]
     diff_summary: String,
+}
+
+#[derive(Deserialize)]
+struct ReleaseTakeoverRequest {
+    takeover_id: String,
+    reason: String,
+}
+
+fn takeover_error(error: StoreError) -> Response {
+    if matches!(error, StoreError::Conflict) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"takeover_changed"})),
+        )
+            .into_response();
+    }
+    store_error(error)
+}
+
+async fn release_run_takeover(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    Json(request): Json<ReleaseTakeoverRequest>,
+) -> Response {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    match store
+        .force_release_takeover(&id, &request.takeover_id, &request.reason, &user)
+        .await
+    {
+        Ok(takeover) => Json(json!({"takeover":takeover})).into_response(),
+        Err(error) => takeover_error(error),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -4247,20 +4291,26 @@ async fn acquire_run_takeover(
     auth: server_access::Session,
     Json(request): Json<AcquireTakeoverRequest>,
 ) -> impl IntoResponse {
-    if server_access::member(&auth).is_some_and(|u| u.user.username != request.holder) {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    if request
+        .holder
+        .is_some_and(|name| name != user.user.username)
+    {
         return store_error(StoreError::Forbidden);
     }
     match store
         .acquire_run_takeover(
             &uuid::Uuid::now_v7().to_string(),
             &id,
-            &request.holder,
+            &user.user.username,
             request.lease_seconds,
         )
         .await
     {
         Ok(takeover) => (StatusCode::CREATED, Json(json!({"takeover": takeover}))).into_response(),
-        Err(error) => store_error(error),
+        Err(error) => takeover_error(error),
     }
 }
 
@@ -4270,13 +4320,20 @@ async fn return_run_takeover(
     auth: server_access::Session,
     Json(request): Json<ReturnTakeoverRequest>,
 ) -> impl IntoResponse {
-    if server_access::member(&auth).is_some_and(|u| u.user.username != request.holder) {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    if request
+        .holder
+        .is_some_and(|name| name != user.user.username)
+    {
         return store_error(StoreError::Forbidden);
     }
     match store
         .return_run_takeover(
             &id,
-            &request.holder,
+            &request.takeover_id,
+            &user.user.username,
             &request.note,
             request.commit_id.as_deref(),
             &request.diff_summary,
@@ -4284,7 +4341,7 @@ async fn return_run_takeover(
         .await
     {
         Ok(takeover) => (StatusCode::OK, Json(json!({"takeover": takeover}))).into_response(),
-        Err(error) => store_error(error),
+        Err(error) => takeover_error(error),
     }
 }
 

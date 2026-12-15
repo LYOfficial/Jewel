@@ -176,7 +176,20 @@ Follow `group.plan`, `child.started`, and `child.finished` for the assignments, 
 
 Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
-Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. A dispatched Run already merged cannot be taken over or cancelled; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
+Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. A direct `Queued` request cannot restart a stopped dispatch. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. After `Merged` only deployment may advance the Run; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
+
+### Human takeover
+
+`GET /api/v1/runs/{id}` reports `can_control` for the caller and, while paused, `can_resume`. Check the latest lease as well: active leases block other transitions. Lease mutations require a signed-in user with control of the Run. A member may control only their own delegated dispatch. Static automation cannot take over, return or forcibly release a lease.
+
+| Method | Path under `/api/v1/runs/{id}` | Contract |
+|---|---|---|
+| GET | `/takeover` | Latest `takeover` or `null`; status is `active`, `returned`, `expired` or `released` |
+| POST | `/takeover` | `{ "lease_seconds": 1800 }` (default 1800, range 1–86400); 201 returns `takeover.id` and pauses the Run if necessary |
+| POST | `/takeover/return` | `{ "takeover_id": "…", "note": "…" }`; only the same user can return this exact active lease. Optional `note`, `diff_summary` and `commit_id` are user input, not verified Git evidence |
+| POST | `/takeover/release` | Superadministrator only: `{ "takeover_id": "…", "reason": "…" }`. A trimmed reason of 1–2000 UTF-8 bytes is required and visible in the Run timeline |
+
+Omit `holder` on acquisition and return; if provided, it must match the authenticated username. A changed, expired or previously returned lease yields 409 `takeover_changed`. A legacy lease with no recorded user ID must expire or be released by an administrator. Expiry and forced release leave the Run paused, preserve its rework count and do not deliver a handoff to the Agent. A new lease may be acquired while paused. Lease-only events carry an audit reference to the same Run event sequence; expiry is attributed to `system`.
 
 ### Independent Agent review
 

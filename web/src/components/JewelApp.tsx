@@ -83,6 +83,7 @@ type Run = {
   created_at: string;
   updated_at: string;
   can_control?: boolean;
+  can_resume?: boolean;
 };
 type RunEvent = { sequence: number; state: string; message: string; created_at: string };
 type RunTakeover = {
@@ -1086,6 +1087,7 @@ function useResource<T>(api: Api, url: string | undefined, revision?: string | n
 
 type Activity = {
   kind: string;
+  reason?: string;
   worker?: string;
   pull_request_id?: string;
   source_oid?: string;
@@ -1335,6 +1337,9 @@ function RunActivity({
                   #{e.sequence} {time(e.created_at)}{" "}
                 </span>
                 {term(e.state)} · {tab === "logs" ? e.message : activityLabel(e.info.kind, e.state, { tr, term })}
+                {tab === "live" && e.info.kind === "takeover.released" && typeof e.info.reason === "string" && (
+                  <span className="break-all"> · {e.info.reason}</span>
+                )}
               </div>
             ))}
           </div>
@@ -1520,14 +1525,14 @@ function RunDetailPage({
   api,
   onTransition,
   onTakeover,
-  onReturnTakeover,
+  onEndTakeover,
 }: {
   detail: NonNullable<DetailState>;
   data: DataState;
   api: <T>(endpoint: string, options?: RequestInit) => Promise<T>;
   onTransition: (id: string, state: string) => Promise<void>;
   onTakeover: (id: string) => Promise<void>;
-  onReturnTakeover: (id: string) => Promise<void>;
+  onEndTakeover: (lease: RunTakeover, force: boolean) => Promise<void>;
   initialCheckpoint: string;
 }) {
   const { tr, term, time } = useLanguage();
@@ -1567,17 +1572,11 @@ function RunDetailPage({
     configVersion,
   );
   const canDispatch = eligible && (!isAuto || !!config.value?.configuration);
-  const canControl = !data.identity || admin || run.can_control;
+  const canControl = run.can_control && !terminal && run.state !== "Merged";
+  const canCancel = canControl && !takeoverActive;
   const canPause =
-    canControl &&
-    !takeoverActive &&
-    ["Queued", "Planning", "Working", "Reviewing", "Paused", "Rework"].includes(run.state);
-  const canTakeover =
-    canControl &&
-    data.identity &&
-    !takeoverActive &&
-    ["Queued", "Planning", "Working", "Reviewing", "Rework", "NeedsHuman", "MergeConflict"].includes(run.state);
-  const canCancel = canControl && !takeoverActive && (canPause || run.state === "Created");
+    canCancel && (run.state === "Paused" ? run.can_resume : !["Created", "NeedsHuman"].includes(run.state));
+  const canTakeover = canCancel && data.identity && run.state !== "Created";
   return (
     <>
       <div className="j-card mb-4 p-4">
@@ -1631,9 +1630,18 @@ function RunDetailPage({
               <button
                 className="j-btn j-btn-sm j-btn-warn"
                 disabled={busy}
-                onClick={() => act(() => onReturnTakeover(run.id))}
+                onClick={() => act(() => onEndTakeover(takeover, false))}
               >
                 {tr("returnWorkspace")}
+              </button>
+            )}
+            {admin && takeoverActive && (
+              <button
+                className="j-btn j-btn-sm j-btn-danger"
+                disabled={busy}
+                onClick={() => act(() => onEndTakeover(takeover, true))}
+              >
+                {tr("releaseTakeover")}
               </button>
             )}
             {canCancel && (
@@ -1709,8 +1717,13 @@ function RunDetailPage({
           </p>
         )}
         {takeoverActive && (
-          <p className="mt-3 text-sm text-[var(--warn)]">
+          <p className="mt-3 break-all text-sm text-[var(--warn)]">
             {takeover.holder} {tr("takeoverExpiry")} {time(takeover.expires_at)}
+          </p>
+        )}
+        {run.state === "Paused" && (takeover?.status === "released" || takeover?.status === "expired") && (
+          <p role="status" className="mt-3 text-sm text-[var(--warn)]">
+            {term(`takeover.${takeover.status}`)} · {tr(run.can_resume ? "stillPaused" : "dispatchStopped")}
           </p>
         )}
         <div className="mt-6 flex items-start overflow-auto">
@@ -5255,26 +5268,33 @@ function Application() {
     try {
       await api(`/api/v1/runs/${encodeURIComponent(id)}/takeover`, {
         method: "POST",
-        body: JSON.stringify({ holder: data.identity?.user.username, lease_seconds: 1800 }),
+        body: JSON.stringify({ lease_seconds: 1800 }),
       });
       await load();
-      await loadRun(id);
     } catch (error) {
       setApiError(error instanceof Error ? error : "takeoverFailed");
+    } finally {
+      await loadRun(id);
     }
   };
-  const returnTakeover = async (id: string) => {
-    const note = window.prompt(tr("returnWorkspaceAddAnOptionalHandoffNote"), "");
+  const endTakeover = async (lease: RunTakeover, force: boolean) => {
+    const id = lease.run_id;
+    const note = window.prompt(
+      force ? tr("releaseTakeoverReason", lease.holder) : tr("returnWorkspaceAddAnOptionalHandoffNote"),
+      "",
+    );
     if (note === null) return;
+    if (force && !note.trim()) return setApiError("releaseReasonRequired");
     try {
-      await api(`/api/v1/runs/${encodeURIComponent(id)}/takeover/return`, {
+      await api(`/api/v1/runs/${encodeURIComponent(id)}/takeover/${force ? "release" : "return"}`, {
         method: "POST",
-        body: JSON.stringify({ holder: data.identity?.user.username, note, diff_summary: "" }),
+        body: JSON.stringify({ takeover_id: lease.id, ...(force ? { reason: note } : { note }) }),
       });
       await load();
-      await loadRun(id);
     } catch (error) {
       setApiError(error instanceof Error ? error : "couldNotReturnWorkspace");
+    } finally {
+      await loadRun(id);
     }
   };
   const review = async (id: string, decision: string, body: string, { source_oid, target_oid }: DiffSummary) => {
@@ -5383,7 +5403,7 @@ function Application() {
         api={api}
         onTransition={transition}
         onTakeover={takeover}
-        onReturnTakeover={returnTakeover}
+        onEndTakeover={endTakeover}
       />
     );
   else if (path === "/repos") content = <RepositoriesPage data={data} onNewRepo={() => setModal("repo")} />;

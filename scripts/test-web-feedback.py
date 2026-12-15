@@ -517,6 +517,8 @@ def check_editor(page, directory, admin):
 
     def push(value, branch='main'):
         (work / 'version.py').write_bytes(f'def version():\r\n    return {value}\r\n'.encode())
+        # Keep the working tree clean on hosts where Git tracks the executable bit.
+        (work / 'version.py').chmod(0o755)
         git('add', '.')
         git('update-index', '--chmod=+x', 'version.py')
         git('commit', '-qm', f'version {value}')
@@ -617,6 +619,7 @@ def check_editor(page, directory, admin):
     assert git('ls-tree', 'FETCH_HEAD', 'version.py').startswith('100755 blob ')
     assert subprocess.check_output(['git', '-C', str(work), 'show', 'FETCH_HEAD:version.py']) == (
         b'def version():\r\n    return 17\r\n# merged')
+    assert not git('status', '--porcelain')
     git('checkout', '-q', '--detach', 'FETCH_HEAD')
     button('edit').click()
     field.press('Control+End')

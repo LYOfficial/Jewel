@@ -84,8 +84,10 @@ printf '%s' "$org" | grep -q 'acme'
 printf '%s' "$repo" | grep -q 'e2e-api'
 cp scripts/demo-service/Dockerfile scripts/demo-service/health.py "$demo_dir/"
 cp -R scripts/demo-service/.jewel "$demo_dir/"
+# Force more than one 512 KiB relay chunk without increasing the Git pack much.
+python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(b"relay fixture\n" * 48000)' "$demo_dir/relay.txt"
 git -C "$demo_dir" init -q -b main
-git -C "$demo_dir" add -- Dockerfile health.py .jewel/jewel.yml
+git -C "$demo_dir" add -- Dockerfile health.py .jewel/jewel.yml relay.txt
 git -C "$demo_dir" -c user.name=Demo -c user.email=demo@localhost commit -qm 'Initial health service'
 git_url="$BASE_URL/git/acme/e2e-api.git"
 demo_git() {
@@ -233,6 +235,14 @@ api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
 workflow "$run_id" advance >/dev/null
 workflow "$run_id" advance >/dev/null
 review approve 'tests now included'
+# Drop the first partial and final acknowledgements on the isolated deployment node.
+docker compose exec -T sshd-deploy sh -ec '
+  cd /home/jewel/.jewel/bin
+  mv jewel-node jewel-node.real
+  cat > fault.py
+  printf "%s\n" "#!/bin/sh" "exec python3 -I /home/jewel/.jewel/bin/fault.py" > jewel-node
+  chmod 755 jewel-node
+' < scripts/demo-relay-fault.py
 merged=$(api_curl -fsS -X POST "$pr_api/merge")
 printf '%s' "$merged" | grep -q 'merged'
 parents=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)
@@ -240,6 +250,13 @@ test "$parents" = "$base $source" || { echo "Expected parents $base $source, got
 revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
 echo "[7/11] verify post-merge SSH delivery and live HTTP health"
 release=$(wait_release "$run_id" Succeeded)
+docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel/bin && mv jewel-node.real jewel-node && rm fault.py'
+api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/events" | python3 -c 'import json,re,sys
+events = [e["message"] for e in json.load(sys.stdin)["items"] if e["message"].startswith("SSH archive ")]
+verified = [tuple(map(int, m.groups())) for line in events if (m := re.search(r"verified (\d+)/(\d+)", line))]
+total = verified[0][1]
+assert verified == [(0,total),(524288,total),(total,total)] and len(events)==3, events
+print("SSH relay resumed at 524288 and reused the complete archive after two lost replies OK")'
 deployment_id=$(printf '%s' "$release" | json_field '["deployment_id"]')
 check_service() {
   test "$(docker compose exec -T sshd-deploy cat /home/jewel/.jewel/current)" = "$revision"
@@ -342,6 +359,7 @@ pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
 review approve 'exercise rollback on the isolated target'
 api_curl -fsS -X POST "$pr_api/merge" >/dev/null
 failure=$(wait_release "$failure_run_id" RolledBack)
+api_curl -fsS "$BASE_URL/api/v1/runs/$failure_run_id/events" | grep -q 'zstd, '
 follow_up=$(printf '%s' "$failure" | json_field '["follow_up_task_id"]')
 api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys; d=json.loads(json.load(sys.stdin)["description"]); assert d["rollback_revision"]==sys.argv[1] and "503" in d["reason"] and d["result"]=="RolledBack", d' "$revision"
 check_service

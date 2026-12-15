@@ -1,11 +1,20 @@
 # Jewel 状态
 
+## 2026-12-15 受管发布归档校验、续传与去重
+
+- **已实现**：`artifact.prepare` 核对完整内容或临时文件的连续分块摘要，截断损坏尾部。服务端只发缺失部分，逐块选择 zstd 或原始字节。节点按 digest 加锁，限制解压大小，流式校验 SHA-256 后原子发布。
+- **未实现**：registry 拉取、隧道 git-build、自动策略选择及弱网估时。
+- **已知问题**：需同步更新部署节点；每次重连仍会在服务端重新生成最多 64 MiB 的 Git 归档。
+- **测试结果**：工作区 build、84 项 Rust 测试、Clippy、fmt、9 项 Python 测试通过。覆盖损坏的同长度归档、中间块错误、尾块截断和最终重命名前中断。六项 Rust 依赖升级后，存量加密格式独立向量、双协议网关联调和 `cargo deny check` 通过（有重复版本和许可列表警告）。
+- **远端验证**：隔离 Compose 在部署节点写完首块和完整文件后分别丢弃回执，Run 事件确认偏移从 0 到 524288 再到归档全长；输出 `SSH relay resumed at 524288 and reused the complete archive after two lost replies OK`。另一次发布核对 zstd 传输，并在 HTTP 503 后回滚到 `64b246362fae1efd9a7602a77b58ac3b4a4d4db0`。
+- **演示命令**：`cargo test -p jewel-node relay_rechecks`；`sh scripts/e2e-demo.sh`。
+
 ## 2026-12-15 仓库角色模型与 Run 快照
 
 - **已实现**：已改密超级管理员可为仓库原子绑定工作和审校模型。校验实例、组织和仓库作用域；创建 Run 时固定模型、协议和 Harness，记录事件和审计。签发网关令牌时校验 Run 的模型范围。
 - **未实现**：个人作用域、自动解析优先级、按角色自动启动 Agent 和运行时应用 Harness。
 - **已知问题**：未绑定的 Run 只允许实例级模型；旧的非标准 scope 不参与选择。模型列表仍是实例级视图。
-- **测试结果**：工作区 build、82 项 Rust 测试、Clippy、fmt 通过。Python 3.12 联调输出 `Repository model scopes, atomic replacement, Run snapshots and gateway selection OK`，覆盖越界绑定回滚、切换模型后旧 Run 保持原选择，以及双协议实际网关调用。
+- **测试结果**：工作区 build、82 项 Rust 测试、Clippy、fmt 通过。Python 3.12 联调输出 `Repository model scopes, atomic replacement, Run snapshots and gateway selection OK`，覆盖越界绑定回滚、切换模型后旧 Run 保持原选择，以及双协议实际网关调用。远端隔离 Compose 输出 `Repository binding and per-Run Harness snapshots OK`，核对适配前后两个 Run 的选择；部署故障与 SSH 断线回滚场景也通过。
 - **演示命令**：`cargo build --workspace --locked` 后执行 `python scripts/test-agent-gateway.py` 或 `sh scripts/e2e-demo.sh`。
 
 ## 2026-12-15 部署租约、失败回滚与断线对账

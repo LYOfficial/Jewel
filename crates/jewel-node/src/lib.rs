@@ -383,6 +383,15 @@ pub struct ArtifactHaveResponse {
     pub digests: Vec<String>,
 }
 
+pub const RELAY_CHUNK: usize = 512 * 1024;
+
+#[derive(Deserialize)]
+struct ArtifactPrepareRequest {
+    digest: String,
+    total_size: u64,
+    chunks: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactPutChunkRequest {
     pub digest: String,
@@ -841,6 +850,18 @@ pub async fn dispatch_request(
                 Err(error) => return invalid_params_response(id, error.to_string()),
             };
             artifact_have(params)
+                .map_err(NodeRequestError::Deployment)
+                .and_then(|result| {
+                    serde_json::to_value(result)
+                        .map_err(|error| NodeRequestError::Deployment(error.to_string()))
+                })
+        }
+        "artifact.prepare" => {
+            let params = match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return invalid_params_response(id, error.to_string()),
+            };
+            artifact_prepare(params)
                 .map_err(NodeRequestError::Deployment)
                 .and_then(|result| {
                     serde_json::to_value(result)
@@ -1307,6 +1328,86 @@ fn artifact_have(request: ArtifactHaveRequest) -> Result<ArtifactHaveResponse, S
     Ok(ArtifactHaveResponse { digests })
 }
 
+fn file_digest(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 32768];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(hex::encode(hash.finalize()));
+        }
+        hash.update(&buffer[..n]);
+    }
+}
+
+// A file length alone cannot distinguish a verified prefix from a torn write.
+// Repair only the temporary copy; replace the published file after full verification.
+fn artifact_prepare(request: ArtifactPrepareRequest) -> Result<ArtifactPutChunkResponse, String> {
+    use std::io::Read;
+    let digest = request.digest.to_ascii_lowercase();
+    let path = artifact_path(&digest)?;
+    let total = request.total_size;
+    if !(1..=64 * 1024 * 1024).contains(&total)
+        || request.chunks.len() != total.div_ceil(RELAY_CHUNK as u64) as usize
+        || request
+            .chunks
+            .iter()
+            .any(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("invalid relay manifest".into());
+    }
+    let _lock = state_file_lock(&path)?;
+    if path.is_file()
+        && path.metadata().map_err(|e| e.to_string())?.len() == total
+        && file_digest(&path)? == digest
+    {
+        return Ok(ArtifactPutChunkResponse {
+            digest,
+            received: total,
+            complete: true,
+        });
+    }
+    let part = path.with_extension("part");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&part)
+        .map_err(|e| e.to_string())?;
+    let mut received = 0;
+    let mut buffer = vec![0u8; RELAY_CHUNK];
+    let mut hash = Sha256::new();
+    for expected in request.chunks {
+        let size = RELAY_CHUNK.min((total - received) as usize);
+        let chunk = &mut buffer[..size];
+        match file.read_exact(chunk) {
+            Ok(()) if hex::encode(Sha256::digest(&*chunk)) == expected => (),
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.to_string()),
+        }
+        hash.update(chunk);
+        received += size as u64;
+    }
+    file.set_len(received).map_err(|e| e.to_string())?;
+    file.sync_data().map_err(|e| e.to_string())?;
+    drop(file);
+    if received == total {
+        if hex::encode(hash.finalize()) != digest {
+            return Err("inconsistent relay manifest".into());
+        }
+        std::fs::rename(part, path).map_err(|e| e.to_string())?;
+    }
+    Ok(ArtifactPutChunkResponse {
+        digest,
+        received,
+        complete: received == total,
+    })
+}
+
 fn artifact_put_chunk(
     request: ArtifactPutChunkRequest,
 ) -> Result<ArtifactPutChunkResponse, String> {
@@ -1322,7 +1423,7 @@ fn artifact_put_chunk(
         .map_err(|error| format!("artifact chunk is not valid base64: {error}"))?;
     let data = match request.encoding.as_deref().unwrap_or("identity") {
         "identity" => encoded,
-        "zstd" => zstd::decode_all(encoded.as_slice())
+        "zstd" => zstd::bulk::decompress(&encoded, 4 * 1024 * 1024)
             .map_err(|error| format!("artifact zstd chunk could not be decoded: {error}"))?,
         encoding => return Err(format!("unsupported artifact encoding `{encoding}`")),
     };
@@ -1336,10 +1437,7 @@ fn artifact_put_chunk(
     if end > request.total_size {
         return Err("artifact chunk exceeds total_size".into());
     }
-    let artifact_dir = final_path
-        .parent()
-        .ok_or_else(|| "artifact path has no parent".to_owned())?;
-    std::fs::create_dir_all(artifact_dir).map_err(|error| error.to_string())?;
+    let _lock = state_file_lock(&final_path)?;
     let part_path = final_path.with_extension("part");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -1360,8 +1458,8 @@ fn artifact_put_chunk(
                 request.total_size
             ));
         }
-        let bytes = std::fs::read(&part_path).map_err(|error| error.to_string())?;
-        let actual = hex::encode(Sha256::digest(&bytes));
+        drop(file);
+        let actual = file_digest(&part_path)?;
         if actual != request.digest.to_ascii_lowercase() {
             return Err("artifact digest does not match content".into());
         }
@@ -1404,6 +1502,7 @@ fn artifact_get_chunk(
 
 fn artifact_remove(request: ArtifactRemoveRequest) -> Result<ArtifactRemoveResponse, String> {
     let path = artifact_path(&request.digest)?;
+    let _lock = state_file_lock(&path)?;
     let part_path = path.with_extension("part");
     let removed = path.exists() || part_path.exists();
     if path.exists() {
@@ -1548,7 +1647,11 @@ fn write_deployment_journal(path: &Path, journal: &DeploymentJournal) -> Result<
 // Independent SSH channels are separate processes. Hold the writer lock only
 // across journal read/modify/rename, never while awaiting a deployment command.
 fn journal_lock(path: &Path) -> Result<std::fs::File, String> {
-    let parent = path.parent().ok_or("missing journal directory")?;
+    state_file_lock(path)
+}
+
+fn state_file_lock(path: &Path) -> Result<std::fs::File, String> {
+    let parent = path.parent().ok_or("missing state directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -2489,6 +2592,57 @@ mod tests {
         let cancelled: ExecCancelResponse =
             serde_json::from_value(cancelled.result.unwrap()).unwrap();
         assert!(cancelled.cancelled);
+    }
+
+    #[test]
+    fn relay_rechecks_partial_and_published_bytes_before_reuse() {
+        let _guard = DEPLOYMENT_TEST_LOCK.lock().unwrap();
+        let root = deployment_test_state_dir("resume");
+        std::env::set_var("JEWEL_NODE_STATE_DIR", &root);
+        let content = vec![42u8; RELAY_CHUNK * 2 + 13];
+        let digest = hex::encode(Sha256::digest(&content));
+        let path = artifact_path(&digest).unwrap();
+        let part = path.with_extension("part");
+        let prepare = || {
+            artifact_prepare(ArtifactPrepareRequest {
+                digest: digest.clone(),
+                total_size: content.len() as u64,
+                chunks: content
+                    .chunks(RELAY_CHUNK)
+                    .map(|c| hex::encode(Sha256::digest(c)))
+                    .collect(),
+            })
+            .unwrap()
+        };
+        assert_eq!(prepare().received, 0);
+        let mut damaged = content.clone();
+        damaged[RELAY_CHUNK + 1] ^= 1;
+        std::fs::write(&path, &damaged).unwrap();
+        std::fs::write(&part, &damaged).unwrap();
+        let resume = prepare();
+        assert!(!resume.complete);
+        assert_eq!(resume.received, RELAY_CHUNK as u64);
+        assert_eq!(part.metadata().unwrap().len(), resume.received);
+        std::fs::write(&part, &content[..content.len() - 1]).unwrap();
+        let offset = prepare().received;
+        assert_eq!(offset, 2 * RELAY_CHUNK as u64);
+        let ack = artifact_put_chunk(ArtifactPutChunkRequest {
+            digest: digest.clone(),
+            offset,
+            total_size: content.len() as u64,
+            data: BASE64.encode(zstd::bulk::compress(&content[offset as usize..], 1).unwrap()),
+            encoding: Some("zstd".into()),
+            complete: true,
+        })
+        .unwrap();
+        assert!(ack.complete);
+        assert_eq!(prepare(), ack);
+        assert!(!part.exists());
+        std::fs::rename(&path, &part).unwrap();
+        assert_eq!(prepare(), ack);
+        assert_eq!(std::fs::read(&path).unwrap(), content);
+        std::env::remove_var("JEWEL_NODE_STATE_DIR");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[allow(clippy::await_holding_lock)]

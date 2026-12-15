@@ -55,6 +55,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 mod adaptation;
 mod agents;
+mod backup;
 mod checkpoints;
 mod imports;
 mod merge_pool;
@@ -110,14 +111,15 @@ async fn main() -> Result<()> {
         Command::GenMasterKey => println!("{}", MasterKey::generate().to_base64()),
         Command::Doctor => doctor().await?,
         Command::Migrate => {
-            ensure_data_dir()?;
+            let _lock = backup::lock_data()?;
+            backup::preflight().await?;
             Store::connect(data_path())
                 .await
                 .context("connect database")?;
             println!("database migrations are ready");
         }
-        Command::Backup { output } => backup(&output).await?,
-        Command::Restore { input } => restore(&input).await?,
+        Command::Backup { output } => backup::create(&output).await?,
+        Command::Restore { input } => backup::restore(&input).await?,
         Command::Serve => serve().await?,
     }
     Ok(())
@@ -125,7 +127,7 @@ async fn main() -> Result<()> {
 
 async fn serve() -> Result<()> {
     let relay_rate = relay::configured_rate()?;
-    ensure_data_dir()?;
+    let _lock = backup::lock_data()?;
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
@@ -4549,61 +4551,6 @@ fn ensure_data_dir() -> Result<()> {
     let database_path = data_path();
     if let Some(parent) = database_path.parent() {
         std::fs::create_dir_all(parent).context("create Jewel data directory")?;
-    }
-    Ok(())
-}
-
-async fn backup(output: &FsPath) -> Result<()> {
-    ensure_data_dir()?;
-    if output.exists() {
-        anyhow::bail!("backup destination already exists: {}", output.display());
-    }
-    std::fs::create_dir_all(output).context("create backup directory")?;
-    let store = Store::connect(data_path()).await.context("open database")?;
-    store.checkpoint().await.context("checkpoint database")?;
-    std::fs::copy(data_path(), output.join("jewel.db")).context("copy database")?;
-    let repos = data_path().parent().unwrap().join("repos");
-    if repos.exists() {
-        copy_dir_recursive(&repos, &output.join("repos"))?;
-    }
-    std::fs::write(
-        output.join("manifest.json"),
-        serde_json::to_vec_pretty(
-            &json!({"format": 1, "database": "jewel.db", "repositories": repos.exists()}),
-        )?,
-    )?;
-    println!("backup created at {}", output.display());
-    Ok(())
-}
-
-async fn restore(input: &FsPath) -> Result<()> {
-    let manifest = input.join("manifest.json");
-    if !manifest.is_file() || !input.join("jewel.db").is_file() {
-        anyhow::bail!("backup is missing manifest.json or jewel.db");
-    }
-    ensure_data_dir()?;
-    let destination = data_path();
-    let temporary = destination.with_extension("restore.tmp");
-    std::fs::copy(input.join("jewel.db"), &temporary).context("stage database restore")?;
-    std::fs::rename(&temporary, &destination).context("activate restored database")?;
-    let repos = data_path().parent().unwrap().join("repos");
-    if input.join("repos").exists() {
-        copy_dir_recursive(&input.join("repos"), &repos)?;
-    }
-    println!("backup restored from {}", input.display());
-    Ok(())
-}
-
-fn copy_dir_recursive(source: &FsPath, destination: &FsPath) -> Result<()> {
-    std::fs::create_dir_all(destination)?;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let target = destination.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
     }
     Ok(())
 }

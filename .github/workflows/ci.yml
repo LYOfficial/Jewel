@@ -34,6 +34,7 @@ jobs:
       - run: python scripts/test-agent-gateway.py
       - run: python scripts/test-oauth.py
       - run: python scripts/test-import.py
+      - run: python scripts/test-backup.py
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Install supply-chain checks

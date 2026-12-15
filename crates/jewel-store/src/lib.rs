@@ -727,11 +727,48 @@ impl Store {
         Ok(())
     }
 
-    /// Flush the WAL before an operator copies the database for a backup.
-    pub async fn checkpoint(&self) -> Result<(), StoreError> {
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&self.pool)
+    /// Read an existing database without applying migrations. SQLite includes
+    /// committed WAL frames in the snapshot, even after an unclean shutdown.
+    pub async fn offline_snapshot(
+        path: &Path,
+        output: Option<&Path>,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        use sqlx::{Connection, SqliteConnection};
+        let options = SqliteConnectOptions::new().filename(path).read_only(true);
+        let mut db = SqliteConnection::connect_with(&options).await?;
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check(1)")
+            .fetch_one(&mut db)
             .await?;
+        if integrity != "ok"
+            || sqlx::query("PRAGMA foreign_key_check")
+                .fetch_optional(&mut db)
+                .await?
+                .is_some()
+        {
+            return Err(StoreError::InvalidValue(
+                "database integrity check failed".into(),
+            ));
+        }
+        let repos = sqlx::query_as("SELECT owner,name FROM repositories ORDER BY owner,name")
+            .fetch_all(&mut db)
+            .await?;
+        if let Some(out) = output {
+            let dest = out
+                .to_str()
+                .ok_or_else(|| StoreError::InvalidValue("backup path must be UTF-8".into()))?;
+            sqlx::query("VACUUM INTO ?")
+                .bind(dest)
+                .execute(&mut db)
+                .await?;
+        }
+        db.close().await?;
+        Ok(repos)
+    }
+
+    pub async fn preflight_migrations(path: &Path) -> Result<(), StoreError> {
+        let staged = Self::connect(path).await?;
+        staged.pool.close().await;
+        Self::offline_snapshot(path, None).await?;
         Ok(())
     }
 

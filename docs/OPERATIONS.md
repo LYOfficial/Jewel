@@ -124,16 +124,44 @@ Requests are limited to 2 MiB and 16 concurrent requests per upstream. A 502 ind
 
 ## Backup and restore
 
-Stop the service before restoring. Backups contain `jewel.db`, bare repositories
-under `repos/`, and a manifest. The master key is deliberately excluded and
-must be backed up separately.
+Use a maintenance window. Stop the server and any external writers before
+backup, migration or restore. These commands and `serve` take an exclusive
+data-directory lock. v2 backups contain a consistent SQLite snapshot (including
+committed WAL records and configuration stored in the database), all bare Git
+repositories including internal refs, and a SHA-256 manifest. Keep the master
+key, SSH keys, Compose overrides and environment separately. Worker-side
+artifacts and deployment journals are on the nodes and need their own backups.
+Protect the snapshot as private data; checksums detect damage, not forgery.
 
 ```sh
-docker compose exec jewel jewel backup --output /data/backups/latest
-docker compose down
-docker run --rm -v jewel_jewel-data:/data -v "$PWD/backup:/backup" jewel:local \
-  restore --input /backup
+docker compose stop jewel
+docker compose run --rm --no-deps jewel backup --output /data/backups/pre-upgrade
+docker compose cp jewel:/data/backups/pre-upgrade ./pre-upgrade
+# Preserve a copy off-host; retain the previous image tag and the old volume.
+docker compose build jewel
+docker compose run --rm --no-deps jewel migrate
+docker compose up -d --no-build jewel
+docker compose exec jewel jewel doctor
 ```
+
+The explicit `migrate` command tests migrations on a snapshot before applying
+them to the source. Allow space for an extra database. To roll back, stop the
+new instance and use the previous image with the pre-upgrade snapshot. Restore
+requires an empty target volume and verifies files, SQLite integrity and Git
+connectivity before activation. v1 backups lack checksums. For a local Docker
+installation with a fresh named volume and a readable snapshot:
+
+```sh
+docker volume create jewel-restored
+docker run --rm -v jewel-restored:/data -v "$PWD/pre-upgrade:/backup:ro" \
+  jewel:local restore --input /backup
+```
+
+Point the Compose `jewel-data` volume at the restored external volume and supply
+the original master key before starting. If activation was interrupted the
+`.restore-in-progress` marker blocks startup; keep that volume for diagnosis
+and repeat the restore on a fresh one. Run `python scripts/test-backup.py`
+after a local debug build to exercise crash recovery and a full restore.
 
 ## Diagnostics
 

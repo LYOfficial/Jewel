@@ -216,7 +216,10 @@ def exercise(directory, admin):
         assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 4
     db.close()
     for file in directory.rglob('*'):
-        if file.is_file():
+        # Windows locks the contents of the empty service coordination file.
+        if file == directory / '.jewel.lock':
+            assert file.stat().st_size == 0
+        elif file.is_file():
             assert PAT.encode() not in file.read_bytes(), file.name
     print('Crash recovery, page resume, private publication, no side effects or plaintext import credentials OK')
 

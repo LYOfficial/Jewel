@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! SSH pool policy and typed command boundaries.
 //!
-//! This crate deliberately contains no network client.  It models the data and
-//! checks that a future `russh` adapter must obey.
+//! Pinned russh sessions transport typed newline-delimited node requests.
 
 use bytes::Bytes;
 use jewel_node::{decode_line, encode_line, RpcRequest, RpcResponse};
@@ -71,7 +70,13 @@ impl SshServer {
 }
 
 fn normalize_fingerprint(value: &str) -> String {
-    value.trim().to_ascii_lowercase()
+    let value = value.trim();
+    match value.split_once(':') {
+        Some((algorithm, digest)) if algorithm.eq_ignore_ascii_case("SHA256") => {
+            format!("SHA256:{digest}")
+        }
+        _ => value.to_owned(),
+    }
 }
 
 /// An argv command, never a shell command string.
@@ -329,7 +334,8 @@ mod tests {
             user: "u".into(),
             host_key_fingerprint: "SHA256:ABC".into(),
         };
-        assert!(server.confirm_host_key(" sha256:abc ").is_ok());
+        assert!(server.confirm_host_key(" sha256:ABC ").is_ok());
+        assert!(server.confirm_host_key("SHA256:abc").is_err());
         assert!(server.confirm_host_key("SHA256:def").is_err());
     }
     #[test]

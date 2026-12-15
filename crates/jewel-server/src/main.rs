@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
     match Cli::parse().command {
         Command::GenMasterKey => println!("{}", MasterKey::generate().to_base64()),
-        Command::Doctor => doctor(),
+        Command::Doctor => doctor().await?,
         Command::Migrate => {
             ensure_data_dir()?;
             Store::connect(data_path())
@@ -351,10 +351,8 @@ async fn require_api_token(
         ) {
             return next.run(request).await;
         }
-        if let Ok(expected) = std::env::var("JEWEL_API_TOKEN") {
-            if expected.is_empty() {
-                return next.run(request).await;
-            }
+        {
+            let expected = std::env::var("JEWEL_API_TOKEN").unwrap_or_default();
             let supplied = request
                 .headers()
                 .get(header::AUTHORIZATION)
@@ -364,8 +362,10 @@ async fn require_api_token(
                 .headers()
                 .get("x-jewel-gateway-token")
                 .and_then(|value| value.to_str().ok());
-            let static_token_valid = supplied
-                .is_some_and(|value| constant_time_equal(value.as_bytes(), expected.as_bytes()));
+            let static_token_valid = !expected.is_empty()
+                && supplied.is_some_and(|value| {
+                    constant_time_equal(value.as_bytes(), expected.as_bytes())
+                });
             let session_auth = if static_token_valid {
                 None
             } else if let Some(value) = supplied {
@@ -375,6 +375,11 @@ async fn require_api_token(
             };
             let session_token_valid = session_auth.is_some();
             let git_token_valid = if request.uri().path().starts_with("/git/")
+                && ((request.method() == axum::http::Method::POST
+                    && request.uri().path().ends_with("/git-upload-pack"))
+                    || (request.method() == axum::http::Method::GET
+                        && request.uri().path().ends_with("/info/refs")
+                        && request.uri().query() == Some("service=git-upload-pack")))
                 && !static_token_valid
                 && !session_token_valid
             {
@@ -978,7 +983,14 @@ async fn git_info_refs(
     };
     let mut process = TokioCommand::new("git");
     process
-        .args([command, "--stateless-rpc", "--advertise-refs", "--"])
+        .args([
+            "-c",
+            "transfer.hideRefs=refs/jewel/",
+            command,
+            "--stateless-rpc",
+            "--advertise-refs",
+            "--",
+        ])
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1065,7 +1077,13 @@ async fn git_rpc(
     };
     let mut process = TokioCommand::new("git");
     process
-        .args([command, "--stateless-rpc", "--"])
+        .args([
+            "-c",
+            "transfer.hideRefs=refs/jewel/",
+            command,
+            "--stateless-rpc",
+            "--",
+        ])
         .arg(path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1088,8 +1106,9 @@ async fn git_rpc(
     }
     match timeout(Duration::from_secs(120), child.wait_with_output()).await {
         Ok(Ok(output)) if output.status.success() => {
-            let content_type = HeaderValue::from_str(&format!("application/x-{command}-result"))
-                .expect("static git result content type");
+            let content_type =
+                HeaderValue::from_str(&format!("application/x-git-{command}-result"))
+                    .expect("static git result content type");
             (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, content_type)],
@@ -1711,13 +1730,28 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
     let node_response = session
         .request(RpcRequest {
             id: 1,
-            method: "node.health".into(),
+            method: "node.info".into(),
             params: serde_json::Value::Object(Default::default()),
         })
         .await;
     let _ = session.close().await;
     match node_response {
-        Ok(response) if response.error.is_none() => {
+        Ok(response)
+            if response.error.is_none()
+                && response
+                    .result
+                    .as_ref()
+                    .is_some_and(|info| info["os"].is_string() && info["arch"].is_string()) =>
+        {
+            if let Err(error) = store
+                .append_audit(
+                    &json!({"event":"server.probed","server_id":id,"capabilities":response.result})
+                        .to_string(),
+                )
+                .await
+            {
+                return store_error(error);
+            }
             let updated = store.update_server_status(&id, "ready").await;
             match updated {
                 Ok(server) => (
@@ -4697,23 +4731,54 @@ fn copy_dir_recursive(source: &FsPath, destination: &FsPath) -> Result<()> {
     Ok(())
 }
 
-fn doctor() {
+async fn doctor() -> Result<()> {
     let database_path = data_path();
     let data_dir = database_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
+    let probe = data_dir.join(format!(".doctor-{}", uuid::Uuid::now_v7()));
     let writable = std::fs::create_dir_all(data_dir)
-        .and_then(|_| std::fs::metadata(data_dir))
+        .and_then(|_| std::fs::File::create_new(&probe))
+        .and_then(|file| {
+            drop(file);
+            std::fs::remove_file(&probe)
+        })
         .is_ok();
     let git = std::process::Command::new("git")
         .arg("--version")
         .output()
-        .is_ok();
-    let port = TcpListener::bind(("127.0.0.1", 3000)).is_ok();
-    println!(
-        "git: {}\ndata directory writable: {}\nhttp port 3000 available: {}\nweb assets: ok",
-        if git { "ok" } else { "missing" },
-        if writable { "ok" } else { "failed" },
-        if port { "ok" } else { "busy" }
-    );
+        .is_ok_and(|output| output.status.success());
+    let port = std::env::var("JEWEL_HTTP_PORT")
+        .unwrap_or_else(|_| "3000".into())
+        .parse::<u16>()?;
+    let http = if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        true
+    } else {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()?
+            .get(format!("http://127.0.0.1:{port}/readyz"))
+            .send()
+            .await;
+        match response {
+            Ok(response) if response.status().is_success() => response
+                .json::<serde_json::Value>()
+                .await
+                .is_ok_and(|v| v["status"] == "ready"),
+            _ => false,
+        }
+    };
+    let checks = [
+        ("git", git),
+        ("data directory writable", writable),
+        ("http port available or ready", http),
+        ("web assets", WebAssets::get("index.html").is_some()),
+    ];
+    for (name, ok) in checks {
+        println!("{name}: {}", if ok { "ok" } else { "failed" });
+    }
+    anyhow::ensure!(checks.iter().all(|(_, ok)| *ok), "doctor checks failed");
+    Ok(())
 }

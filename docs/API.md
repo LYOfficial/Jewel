@@ -1,8 +1,11 @@
 # HTTP API (current)
 
-Set `JEWEL_API_TOKEN` to require `Authorization: Bearer <token>` on `/api/*`
-and `/git/*` requests. Without a token, keep the service bound to a trusted
-loopback/private network.
+`/api/*` and `/git/*` require authentication even when `JEWEL_API_TOKEN` is
+unset. Use `Authorization: Bearer <session>` after `POST /api/v1/auth/login`
+and the initial password change. `GET /api/v1/auth/status` and login are public.
+`JEWEL_API_TOKEN` enables a separate automation credential. PR decisions require
+a human session. Job credentials are limited to their repository's Git fetches;
+gateway credentials apply only to the model chat endpoint for the bound Run.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -43,7 +46,8 @@ loopback/private network.
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
 | POST | `/api/v1/jobs/{id}/execute` | Execute a typed argv Job on its confirmed worker; secrets are denied outside postsubmit |
 | GET/POST | `/api/v1/servers` | List or register a server-pool entry |
-| GET/POST | `/api/v1/models` | List or register a ModelProfile without storing an API key |
+| POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready |
+| GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node` |
@@ -56,5 +60,5 @@ loopback/private network.
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
 
-Git SSH, local account identity, CSRF protection, and per-user audit attribution
-remain pending. Use `JEWEL_API_TOKEN` and a private network for development.
+Git-over-SSH transport, fine-grained repository permissions and complete per-user
+audit attribution remain pending.

@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 双 SSH 节点与 PR 实测
+
+- **已实现**：默认要求 API 和 Git 认证；Job 令牌仅允许读取对应仓库，Smart HTTP 隐藏内部引用。`doctor` 检查真实写入、Git 退出码、HTTP 和嵌入资源。服务器登记后保持 pending，经固定指纹的 SSH `node.info` 探测后才标为 ready 并写入能力审计。演示推送含 Dockerfile 的示例服务，通过两个独立 sshd 容器验证工作机和部署机，在工作机检出 PR 分支、匹配提交 SHA 并执行 `test_health.py`。
+- **未实现**：脚本仍通过编辑 API 写入改动，测试结果由脚本检查，尚未接入自动审校和合并门禁；部署和回滚步骤仍手动推进。
+- **已知问题**：演示需要 Linux Docker Compose（支持 `!reset`）、Git、Python 3 和 curl。演示 SSH 节点只在隔离网络内可见。
+- **测试结果**：Rust build、76 项测试、Clippy、fmt、Python 3.12 双协议联调通过。远端隔离 Compose 输出四条 `doctor` 检查 ok、`Verify the exact PR commit on the SSH worker` 和 `E2E demo passed`；脚本同时断言持久化日志包含 `health version OK`。`0415a1f` CI 成功。
+- **演示命令**：`JEWEL_HTTP_BIND=127.0.0.1:33127 JEWEL_E2E_URL=http://127.0.0.1:33127 sh scripts/e2e-demo.sh`。
+
 ## 2026-12-15 并发事件与状态审计
 
 - **已实现**：Run 事件和 Job 日志在单条 SQL 中分配序号并追加；状态迁移同时写入审计、事件与状态，接管和调度的读改写事务提前取得写锁。演示使用独立 `jewel:e2e` 镜像标签，并报告失败的工作流动作及 Git 双亲差异。

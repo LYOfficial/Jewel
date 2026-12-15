@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Overlay for scripts/e2e-demo.sh. No host ports for either SSH server.
+services:
+  jewel:
+    environment:
+      JEWEL_SSH_PRIVATE_KEY: /data/demo_ed25519
+      JEWEL_PUBLIC_BASE_URL: http://jewel:3000
+    entrypoint: ["/usr/bin/tini", "--", "sh", "-ec"]
+    command:
+      - |
+        test -f /data/demo_ed25519 || ssh-keygen -q -t ed25519 -N '' -f /data/demo_ed25519
+        exec jewel serve
+  sshd-worker: &ssh
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile.demo-node
+      args:
+        JEWEL_IMAGE: ${JEWEL_IMAGE:-jewel:e2e}
+    image: jewel:demo-node
+    environment:
+      DEMO_AUTHORIZED_KEY: ${DEMO_AUTHORIZED_KEY:-}
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /run/sshd.pid && kill -0 $$(cat /run/sshd.pid)"]
+      interval: 1s
+      retries: 20
+  sshd-deploy:
+    <<: *ssh
+    build: !reset null

@@ -1496,6 +1496,7 @@ impl Store {
         validate_name(input.user, "server user")?;
         if input.host.trim().is_empty()
             || input.port == 0
+            || (input.host_key_confirmed && input.host_key_fingerprint.trim().is_empty())
             || input.role.trim().is_empty()
             || !(1..=1024).contains(&input.capacity)
         {
@@ -1503,11 +1504,7 @@ impl Store {
         }
         serde_json::from_str::<Vec<String>>(input.labels)
             .map_err(|_| StoreError::InvalidValue("server labels".into()))?;
-        let status = if input.host_key_confirmed {
-            "ready"
-        } else {
-            "pending"
-        };
+        let status = "pending";
         sqlx::query("INSERT INTO servers (id, name, host, port, user, role, region, status, host_key_confirmed, host_key_fingerprint, labels, capacity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(id)
             .bind(input.name)
@@ -3496,7 +3493,7 @@ mod tests {
             .await
             .unwrap();
         let run = store.create_run("run-1", &task.id).await.unwrap();
-        store
+        let worker = store
             .create_server(
                 "worker-1",
                 &CreateServerInput {
@@ -3512,6 +3509,11 @@ mod tests {
                     capacity: 1,
                 },
             )
+            .await
+            .unwrap();
+        assert_eq!(worker.status, "pending");
+        store
+            .update_server_status(&worker.id, "ready")
             .await
             .unwrap();
         let first_input = CreateJobInput {

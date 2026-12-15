@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+ARG JEWEL_IMAGE=jewel:e2e
+FROM ${JEWEL_IMAGE} AS binaries
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install --no-install-recommends -y openssh-server python3 git curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \
+    && useradd --create-home --shell /bin/sh jewel && passwd -d jewel \
+    && mkdir -p /run/sshd /home/jewel/.jewel/bin
+COPY --from=binaries /usr/local/bin/jewel-node /home/jewel/.jewel/bin/jewel-node
+COPY agent/jewel_agent /usr/lib/python3/dist-packages/jewel_agent
+COPY scripts/demo-sshd.sh /usr/local/bin/demo-sshd
+ENTRYPOINT ["sh", "/usr/local/bin/demo-sshd"]

@@ -6,6 +6,8 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 BASE_URL=${JEWEL_E2E_URL:-http://127.0.0.1:3000}
 export COMPOSE_PROJECT_NAME="jewel-e2e-$$"
+export COMPOSE_FILE="docker-compose.yml:scripts/compose-demo.yml"
+demo_dir=$(mktemp -d)
 export JEWEL_IMAGE="${JEWEL_E2E_IMAGE:-jewel:e2e}"
 export JEWEL_MASTER_KEY="$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 export JEWEL_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
@@ -46,6 +48,7 @@ advance_to_reviewing() {
 }
 
 cleanup() {
+  rm -rf -- "$demo_dir"
   if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
     docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
   fi
@@ -62,6 +65,7 @@ until api_curl --fail --silent "$BASE_URL/healthz" >/dev/null; do
 done
 api_curl --fail --silent "$BASE_URL/readyz" | grep -q 'ready'
 api_curl --fail --silent "$BASE_URL/manifest.webmanifest" | grep -q 'Jewel'
+docker compose exec -T jewel jewel doctor
 
 echo "[2/11] initialize administrator, organization, and repository"
 login=$(docker compose exec -T jewel cat /data/bootstrap-admin.txt | python3 -c 'import json,sys; print(json.dumps(dict(line.strip().split("=",1) for line in sys.stdin)))')
@@ -78,26 +82,43 @@ repo=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
 printf '%s' "$admin" | grep -q 'admin'
 printf '%s' "$org" | grep -q 'acme'
 printf '%s' "$repo" | grep -q 'e2e-api'
-docker compose exec -T jewel sh -eu -c '
-  cd /data/repos/acme/e2e-api.git
-  tree=$(git mktree </dev/null)
-  base=$(git -c user.name=Demo -c user.email=demo@localhost commit-tree "$tree" -m "Initial commit")
-  git update-ref refs/heads/main "$base" ""
-'
+cp scripts/demo-service/Dockerfile scripts/demo-service/health.py "$demo_dir/"
+git -C "$demo_dir" init -q -b main
+git -C "$demo_dir" add -- Dockerfile health.py
+git -C "$demo_dir" -c user.name=Demo -c user.email=demo@localhost commit -qm 'Initial health service'
+git_url="$BASE_URL/git/acme/e2e-api.git"
+demo_git() {
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Bearer $JEWEL_API_TOKEN" \
+    GIT_TERMINAL_PROMPT=0 git -C "$demo_dir" "$@"
+}
+demo_git push -q "$git_url" main
+test "$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)" = "$(git -C "$demo_dir" rev-parse HEAD)"
 
-echo "[3/11] register worker and deployment servers"
-worker=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"name":"worker-a","host":"sshd-worker","port":22,"user":"jewel","role":"worker","region":"local","host_key_confirmed":true}' \
-  "$BASE_URL/api/v1/servers")
-deploy=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"name":"deploy-b","host":"sshd-deploy","port":22,"user":"jewel","role":"deploy","region":"local","host_key_confirmed":true}' \
-  "$BASE_URL/api/v1/servers")
-worker_id=$(printf '%s' "$worker" | json_field '["id"]')
-deploy_id=$(printf '%s' "$deploy" | json_field '["id"]')
-printf '%s' "$worker" | grep -q 'ready'
-printf '%s' "$deploy" | grep -q 'ready'
+echo "[3/11] pin both SSH hosts and verify node RPC"
+DEMO_AUTHORIZED_KEY=$(docker compose exec -T jewel cat /data/demo_ed25519.pub)
+export DEMO_AUTHORIZED_KEY
+docker compose build sshd-worker >/dev/null
+docker compose up -d --no-build --pull never --wait sshd-worker sshd-deploy >/dev/null
+register_node() {
+  fingerprint=$(docker compose exec -T "sshd-$1" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
+  test -n "$fingerprint"
+  server=$(api_curl -fsS -H 'content-type: application/json' \
+    -d '{"name":"'"$2"'","host":"sshd-'"$1"'","port":22,"user":"jewel","role":"'"$1"'","region":"local","host_key_confirmed":true,"host_key_fingerprint":"'"$fingerprint"'"}' \
+    "$BASE_URL/api/v1/servers")
+  id=$(printf '%s' "$server" | json_field '["id"]')
+  if ! probe=$(api_curl --fail-with-body -sS -X POST "$BASE_URL/api/v1/servers/$id/probe"); then
+    echo "SSH probe $2 failed: $probe" >&2
+    exit 1
+  fi
+  test "$(printf '%s' "$probe" | json_field '["server"]["status"]')" = ready
+  test "$(printf '%s' "$probe" | json_field '["node"]["git"]')" = True
+  printf '%s\n' "$id"
+}
+worker_id=$(register_node worker worker-a)
+deploy_id=$(register_node deploy deploy-b)
+test "$worker_id" != "$deploy_id"
 
-echo "[4/11] bind a model profile without persisting its secret"
+echo "[4/11] register an encrypted model profile"
 model=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"name":"mock-model","base_url":"http://mock-llm:8080","model":"mock-agent","api_key":"demo-secret","harness":"jewel-native@1","adaptation_status":"unadapted"}' \
   "$BASE_URL/api/v1/models")
@@ -122,8 +143,16 @@ echo "[6/11] force one review rejection, rework, then approve and merge"
 repo_api="$BASE_URL/api/v1/repositories/acme/e2e-api"
 branch=$(api_curl -fsS -H 'content-type: application/json' -d '{"name":"agent/'"$run_id"'"}' "$repo_api/branches")
 base=$(printf '%s' "$branch" | json_field '["object_id"]')
-commit=$(api_curl -fsS -H 'content-type: application/json' \
-  -d '{"branch":"agent/'"$run_id"'","expected_head":"'"$base"'","message":"Add version","author_email":"demo@localhost","changes":[{"path":"health.py","content":"version = 1\n"}]}' "$repo_api/commit")
+edit=$(python3 - "$run_id" "$base" <<'PY'
+import json, pathlib, sys
+original = pathlib.Path('scripts/demo-service/health.py').read_text()
+content = original.replace('{"status": "ok"}', '{"status": "ok", "version": 1}')
+assert content != original
+print(json.dumps(dict(branch='agent/' + sys.argv[1], expected_head=sys.argv[2], message='Add version',
+                      author_email='demo@localhost', changes=[dict(path='health.py', content=content)])))
+PY
+)
+commit=$(api_curl -fsS -H 'content-type: application/json' -d "$edit" "$repo_api/commit")
 source=$(printf '%s' "$commit" | json_field '["commit_id"]')
 pr=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Add health version","source_branch":"agent/'"$run_id"'","target_branch":"main"}' \
@@ -142,8 +171,28 @@ test "$head" = "$base" || { echo "Unapproved merge: expected main=$base, got $he
 workflow "$run_id" request-changes >/dev/null
 workflow "$run_id" advance >/dev/null
 commit=$(api_curl -fsS -H 'content-type: application/json' \
-  -d '{"branch":"agent/'"$run_id"'","expected_head":"'"$source"'","message":"Test version","author_email":"demo@localhost","changes":[{"path":"test_health.py","content":"from health import version\nassert version == 1\n"}]}' "$repo_api/commit")
+  -d '{"branch":"agent/'"$run_id"'","expected_head":"'"$source"'","message":"Test version","author_email":"demo@localhost","changes":[{"path":"test_health.py","content":"from health import health\nassert health() == dict(status=\"ok\", version=1)\nprint(\"health version OK\")\n"}]}' "$repo_api/commit")
 source=$(printf '%s' "$commit" | json_field '["commit_id"]')
+echo 'Verify the exact PR commit on the SSH worker'
+jobs=$(api_curl -fsS -H 'content-type: application/json' \
+  -d '{"workflow":"name: Presubmit\njobs:\n  health:\n    steps:\n      - uses: actions/checkout@v7\n        with:\n          ref: agent/'"$run_id"'\n      - run: test $(git rev-parse HEAD) = '"$source"' && python3 test_health.py\n"}' \
+  "$BASE_URL/api/v1/runs/$run_id/jobs")
+job_id=$(printf '%s' "$jobs" | json_field '["items"][0]["id"]')
+job_api="$BASE_URL/api/v1/jobs/$job_id"
+i=0
+while :; do
+  job=$(api_curl -fsS "$job_api")
+  status=$(printf '%s' "$job" | json_field '["state"]')
+  case "$status" in
+    succeeded) break ;;
+    queued|running) i=$((i + 1)); [ "$i" -lt 60 ] && { sleep 1; continue; } ;;
+  esac
+  echo "Presubmit failed: $job" >&2
+  api_curl -fsS "$job_api/logs" >&2
+  exit 1
+done
+test "$(printf '%s' "$job" | json_field '["runner_server_id"]')" = "$worker_id"
+api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
 workflow "$run_id" advance >/dev/null
 workflow "$run_id" advance >/dev/null
 review approve 'tests now included'

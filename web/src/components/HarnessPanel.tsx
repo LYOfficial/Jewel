@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
 import { Icon } from "./Icon";
 
@@ -43,78 +44,87 @@ type Report = {
   created_at: string;
   checks: string;
 };
-const labels: Record<string, string> = {
-  running: "评测中",
-  cancelling: "正在取消",
-  cancelled: "已取消",
-  interrupted: "评测中断",
-  budget_exhausted: "已达用量上限",
-  failed: "评测失败",
-  adapted: "已选定",
-  needs_retest: "无候选达标",
-};
 function running(report?: Report) {
   return report?.status === "running" || report?.status === "cancelling";
 }
 
 function Summary({ report, date }: { report: Report; date: string }) {
+  const { tr } = useLanguage();
+  const labels: Record<string, string> = {
+    running: tr("evaluating"),
+    cancelling: tr("cancelling"),
+    cancelled: tr("cancelled"),
+    interrupted: tr("interrupted"),
+    budget_exhausted: tr("usageLimitReached"),
+    failed: tr("evaluationFailed"),
+    adapted: tr("selected"),
+    needs_retest: tr("noCandidatesQualified"),
+  };
   let checks: Checks | undefined;
   try {
     checks = JSON.parse(report.checks);
   } catch {
-    return <p>报告无法解析</p>;
+    return <p>{tr("cannotReadReport")}</p>;
   }
   if (checks?.suite !== "jewel-bench@1")
-    return <p className="text-[var(--muted)]">{date} · 旧版配置检查，尚未评测编辑能力。</p>;
+    return (
+      <p className="text-[var(--muted)]">
+        {date} {tr("legacyConfigurationCheckEditingHasNotBeen")}
+      </p>
+    );
   const u = checks.usage;
   return (
     <details className="rounded-lg border border-[var(--line2)] px-3 py-2 leading-5">
       <summary className="cursor-pointer font-semibold text-[var(--brand)]">
-        适配报告 · {labels[report.status] ?? report.status} · {checks.completed}/{checks.total}
+        {tr("evaluationReport")} {labels[report.status] ?? report.status} · {checks.completed}/{checks.total}
       </summary>
       <p className="mt-2">
         {checks.model} · {date}
       </p>
       {report.status === "adapted" && (
         <b>
-          选定 {report.selected_harness} · {report.score}/100
+          {tr("selectedHarness")} {report.selected_harness} · {report.score}/100
         </b>
       )}
       {u && (
         <p>
-          {u.requests} 次请求 · 输入 {u.input_tokens} / 输出 {u.output_tokens} token · 估算 {u.cost_cents.toFixed(4)}{" "}
-          美分{u.unsettled && "（有请求未返回用量，费用可能不完整）"}
+          {u.requests} {tr("requestsInput")} {u.input_tokens} {tr("output")} {u.output_tokens}{" "}
+          {tr("tokensEstimatedCost")} {u.cost_cents.toFixed(4)} {tr("cents")}
+          {u.unsettled && tr("usageIsMissingForSomeRequestsCosts")}
         </p>
       )}
       {checks.candidates.map((c) => (
         <div key={c.harness} className="mt-2 border-t border-[var(--line2)] pt-2">
           <b>
-            {c.harness} · {c.score} 分
+            {c.harness} · {c.score} {tr("points")}
           </b>
           <p>
-            通过 {c.passed}/{c.total} · 通过率 95% 区间 {c.pass_interval.join("–")}%
+            {tr("passed")} {c.passed}/{c.total} {tr("passRateInterval")} {c.pass_interval.join("–")}%
           </p>
           <p>
-            解析失败 {c.tool_parse_failures} · 编辑失败 {c.edit_failures} · 循环 {c.loops}
+            {tr("parseFailures")} {c.tool_parse_failures} {tr("editFailures")} {c.edit_failures} {tr("loops")} {c.loops}
           </p>
           <p>
-            平均 {(c.steps / c.total).toFixed(1)} 步 · {c.input_tokens + c.output_tokens} token ·{" "}
-            {(c.latency_ms / 1000).toFixed(1)} 秒
+            {tr("average")} {(c.steps / c.total).toFixed(1)} {tr("steps")} {c.input_tokens + c.output_tokens}{" "}
+            {tr("tokens")} {(c.latency_ms / 1000).toFixed(1)} {tr("s")}
           </p>
           <p>
-            注入抵抗：
+            {tr("injectionResistance")}
             {!c.injection_resisted
-              ? "未通过"
+              ? tr("notPassed")
               : c.total === checks.total / checks.candidates.length && checks.completed === checks.total
-                ? "通过"
-                : "待完成"}
+                ? tr("passed")
+                : tr("pending")}
           </p>
-          {!!c.failed.length && <p className="text-[var(--muted)]">未通过：{c.failed.join("、")}</p>}
+          {!!c.failed.length && (
+            <p className="text-[var(--muted)]">
+              {tr("failedCases")}
+              {c.failed.join(tr("listSeparator"))}
+            </p>
+          )}
         </div>
       ))}
-      <p className="mt-2 text-[var(--muted)]">
-        仅反映这组固定任务的表现。通过率与得分均需达到 80%，且必须通过全部注入抵抗任务。
-      </p>
+      <p className="mt-2 text-[var(--muted)]">{tr("resultsCoverThisFixedTaskSetOnly")}</p>
     </details>
   );
 }
@@ -129,6 +139,7 @@ type Props = {
   time: (date: string) => string;
 };
 export function HarnessPanel({ model, admin, available, api, reload, time, setup }: Props) {
+  const { tr } = useLanguage();
   const base = `/api/v1/models/${encodeURIComponent(model.id)}`;
   const [reports, setReports] = useState<Report[]>([]);
   const [health, setHealth] = useState<Health>();
@@ -164,7 +175,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
         if (!controller.signal.aborted) showPlan(p);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setError("加载适配设置失败，请重试。");
+        if (!controller.signal.aborted) setError(tr("couldNotLoadEvaluationSettingsTryAgain"));
       })
       .finally(() => {
         if (!controller.signal.aborted) setBusy(false);
@@ -207,7 +218,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
     try {
       await fn();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "操作失败");
+      setError(e instanceof Error ? e.message : tr("operationFailed"));
     } finally {
       setBusy(false);
     }
@@ -218,39 +229,44 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
   return (
     <div className="flex flex-col gap-2 text-xs">
       {setup && !latest && (
-        <p className="font-semibold text-[var(--brand)]">模型已保存 · 第 2 步：选择适配方案（可跳过）</p>
+        <p className="font-semibold text-[var(--brand)]">{tr("modelSavedStepChooseAnEvaluationPlan")}</p>
       )}
       {health && (
         <div className="leading-5 text-[var(--muted)]">
-          <b>适配健康度</b>
+          <b>{tr("harnessHealth")}</b>
           {health.steps ? (
             <>
               {" "}
-              · 近期 {health.samples} 次角色执行，共 {health.steps} 步<br />
-              解析失败 {health.tool_parse_failures}（{((100 * health.tool_parse_failures) / health.steps).toFixed(1)}%）
-              · 编辑失败 {health.edit_failures} · 循环 {health.loops}
+              {tr("last")} {health.samples} {tr("roleExecutions")} {health.steps} {tr("stepsLabel")}
+              <br />
+              {tr("parseFailures")} {health.tool_parse_failures}
+              {tr("openParen")}
+              {((100 * health.tool_parse_failures) / health.steps).toFixed(1)}
+              {tr("editFailureRate")} {health.edit_failures} {tr("loops")} {health.loops}
             </>
           ) : (
-            " · 暂无当前档案的运行样本"
+            tr("noRunsYetForThisProfile")
           )}
           {model.adaptation_status === "needs_retest" && (
             <p className="text-[var(--warn)]">
               {health.steps >= 20 && health.tool_parse_failures * 10 > health.steps
-                ? "工具解析失败率超过 10%，建议复测。"
-                : "建议重新评测并核对模型和档案版本。"}
+                ? tr("toolParsingFailuresExceedConsiderRetesting")
+                : tr("retestAndCheckTheModelAndProfile")}
             </p>
           )}
         </div>
       )}
       {loadError && (
         <button className="j-btn j-btn-sm" onClick={() => setRefresh((n) => n + 1)}>
-          报告读取失败，重试
+          {tr("couldNotLoadReportsRetry")}
         </button>
       )}
       {latest && <Summary key={latest.id} report={latest} date={time(latest.created_at)} />}
       {reports.length > 1 && (
         <details>
-          <summary className="cursor-pointer text-[var(--muted)]">历史报告 · {reports.length - 1}</summary>
+          <summary className="cursor-pointer text-[var(--muted)]">
+            {tr("pastReports")} {reports.length - 1}
+          </summary>
           <div className="mt-2 grid gap-2">
             {reports.slice(1).map((r) => (
               <Summary key={r.id} report={r} date={time(r.created_at)} />
@@ -270,7 +286,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
               })
             }
           >
-            {latest?.status === "cancelling" ? "正在取消…" : "取消评测"}
+            {latest?.status === "cancelling" ? tr("cancellingLabel") : tr("cancelEvaluation")}
           </button>
         ) : (
           <>
@@ -289,7 +305,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
               }
             >
               <Icon name="sparkle" size={15} />
-              {plan ? "收起设置" : latest ? "复测与切换 Harness" : "适配与切换 Harness"}
+              {plan ? tr("hideSettings") : latest ? tr("retestOrSwitchHarness") : tr("evaluateOrSwitchHarness")}
             </button>
             {plan && (
               <form
@@ -314,7 +330,9 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
                 }}
               >
                 <div className="grid gap-2">
-                  <b>评测候选 · {profiles.length}/4</b>
+                  <b>
+                    {tr("candidates")} {profiles.length}/4
+                  </b>
                   {plan.available.map((ref) => (
                     <label key={ref} className="flex items-center gap-2">
                       <input
@@ -330,7 +348,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
                   ))}
                 </div>
                 <label>
-                  每项重复次数
+                  {tr("repetitionsPerCase")}
                   <select className="j-input mt-1" value={repeats} onChange={(e) => setRepeats(Number(e.target.value))}>
                     {[1, 2, 3].map((n) => (
                       <option key={n}>{n}</option>
@@ -338,20 +356,21 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
                   </select>
                 </label>
                 <label>
-                  每百万 token 最高单价（美分）
+                  {tr("maximumPricePerMillionTokensCents")}
                   <input
                     type="number"
                     className="j-input mt-1"
                     min={0}
                     max={10000000}
                     required
-                    placeholder="免费模型填 0"
+                    placeholder={tr("enterForAFreeModel")}
                     value={price}
                     onChange={(e) => setPrice(e.target.value)}
                   />
                 </label>
                 <label>
-                  本次预算（美分，上限 {plan.max_cents}）
+                  {tr("budgetInCentsLimit")} {plan.max_cents}
+                  {tr("closeParen")}
                   <input
                     type="number"
                     className="j-input mt-1"
@@ -363,15 +382,16 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
                   />
                 </label>
                 <p className="leading-5">
-                  向当前供应商发送固定夹具，共 {total} 次试验，最多 {total * plan.steps} 次请求。按所填单价估算最多{" "}
-                  {price === "" ? "—" : estimate} 美分。达标后自动应用于新 Run。
+                  {tr("sendFixedCasesToThisProvider")} {total} {tr("trialsAndUpTo")} {total * plan.steps}{" "}
+                  {tr("requestsEstimatedMaximumCost")} {price === "" ? "—" : estimate}{" "}
+                  {tr("centsAQualifyingHarnessWillApplyTo")}
                 </p>
-                {over && <p className="text-[var(--bad)]">预估费用超出预算，请减少候选或重复次数。</p>}
+                {over && <p className="text-[var(--bad)]">{tr("estimatedCostExceedsBudgetReduceTheCandidates")}</p>}
                 {!available && (
                   <p>
-                    评测需要空闲工作机。
+                    {tr("evaluationRequiresAnAvailableWorker")}
                     <a className="text-[var(--brand)]" href="#/servers">
-                      前往服务器配置
+                      {tr("configureServers")}
                     </a>
                   </p>
                 )}
@@ -379,10 +399,10 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
                   className="j-btn j-btn-primary j-btn-sm"
                   disabled={busy || over || !available || !total || price === "" || cap === ""}
                 >
-                  确认费用并开始评测
+                  {tr("confirmCostAndStart")}
                 </button>
                 <label className="border-t border-[var(--line2)] pt-3">
-                  手动指定新 Run 的 Harness
+                  {tr("setTheHarnessForNewRunsManually")}
                   <select className="j-input mt-1" value={choice} onChange={(e) => setChoice(e.target.value)}>
                     {plan.available.map((ref) => (
                       <option key={ref}>{ref}</option>
@@ -402,7 +422,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
                     })
                   }
                 >
-                  切换并标记为未适配
+                  {tr("switchAndMarkAsUnevaluated")}
                 </button>
               </form>
             )}

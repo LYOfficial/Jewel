@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { useLanguage, type Translator, ApiError } from "../i18n";
 import { useEffect, useState } from "react";
 
 type Api = <T>(path: string, options?: RequestInit) => Promise<T>;
@@ -20,26 +21,20 @@ type Route = {
 };
 type Config =
   | { enabled: false }
-  | {
-      enabled: true;
-      items: Route[];
-      targets: Target[];
-      suffixes: string[];
-      acme: boolean;
-      directory: string;
-    };
+  | { enabled: true; items: Route[]; targets: Target[]; suffixes: string[]; acme: boolean; directory: string };
 const endpoint = "/api/v1/proxy";
-const date = (t: number) => new Date(t * 1000).toLocaleString("zh-CN", { hour12: false });
-function status(r: Route) {
-  if (!r.enabled) return ["已停用", ""];
-  if (!r.current) return ["部署已变更", "warn"];
-  if (r.active) return [r.last_error ? "续期失败 · 仍在服务" : "服务中", r.last_error ? "warn" : "ok"];
-  if (r.last_error) return ["签发失败", "bad"];
-  if (r.expires && r.expires * 1000 <= Date.now()) return ["已过期", "bad"];
-  return r.source === "acme-http01" && !r.expires ? ["等待签发", "run"] : ["未生效", "warn"];
+function status(r: Route, tr: Translator["tr"]) {
+  if (!r.enabled) return [tr("disabledCaption"), ""];
+  if (!r.current) return [tr("deploymentChanged"), "warn"];
+  if (r.active) return [r.last_error ? tr("renewalFailedStillServing") : tr("serving"), r.last_error ? "warn" : "ok"];
+  if (r.last_error) return [tr("issuanceFailed"), "bad"];
+  if (r.expires && r.expires * 1000 <= Date.now()) return [tr("expired"), "bad"];
+  return r.source === "acme-http01" && !r.expires ? [tr("awaitingCertificate"), "run"] : [tr("inactive"), "warn"];
 }
 
 export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; name: string }[] }) {
+  const { tr, locale, diagnostic } = useLanguage();
+  const date = (t: number) => new Date(t * 1000).toLocaleString(locale, { hour12: false });
   const [data, setData] = useState<Config>();
   const [refresh, setRefresh] = useState(0);
   const [target, setTarget] = useState("");
@@ -116,7 +111,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
       }
       setNotice(message);
     } catch (e) {
-      setError(String(e).includes("HTTP 409") ? "域名已被使用或部署状态已更改，请刷新后重试。" : String(e));
+      setError(e instanceof ApiError && e.status === 409 ? tr("theDomainIsTakenOrDeploymentStatus") : String(e));
     } finally {
       setBusy(false);
       setRefresh((n) => n + 1);
@@ -129,13 +124,13 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
     <div className="grid min-w-0 gap-4 text-sm">
       <div className="flex flex-wrap items-center gap-3">
         <a href="#/servers" className="text-[var(--brand)]">
-          服务器池
+          {tr("serverPool")}
         </a>
         <span>/</span>
-        <h1 className="text-xl font-bold">域名与证书</h1>
+        <h1 className="text-xl font-bold">{tr("domainsAndCertificates")}</h1>
         <div className="ml-auto flex gap-2">
           <button className="j-btn" disabled={busy} onClick={() => setRefresh((n) => n + 1)}>
-            刷新
+            {tr("refresh")}
           </button>
           {config && !adding && (
             <button
@@ -146,7 +141,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                 setAdding(true);
               }}
             >
-              添加域名
+              {tr("addDomain")}
             </button>
           )}
         </div>
@@ -161,31 +156,32 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
           {notice}
         </p>
       )}
-      {!data && !loadError && <p>正在读取域名配置…</p>}
+      {!data && !loadError && <p>{tr("loadingDomainSettings")}</p>}
       {data && !data.enabled && (
         <section className="j-card grid gap-3 p-5">
-          <h2 className="font-bold">反向代理未启用</h2>
+          <h2 className="font-bold">{tr("reverseProxyDisabled")}</h2>
           <p>
-            请在实例环境中设置 <code>JEWEL_PROXY_ENABLED=1</code> 和允许的域名后缀 <code>JEWEL_PROXY_SUFFIXES</code>
-            ，配置 HTTP 与 HTTPS 监听地址后重启 Jewel。
+            {tr("set")} <code>JEWEL_PROXY_ENABLED=1</code> {tr("andTheAllowedDomainSuffixes")}{" "}
+            <code>JEWEL_PROXY_SUFFIXES</code>
+            {tr("configureTheHttpAndHttpsListenersThen")}
           </p>
-          <p className="text-[var(--muted)]">应用仅需监听部署机的 127.0.0.1，由 Jewel 通过 SSH 转发访问。</p>
+          <p className="text-[var(--muted)]">{tr("applicationsOnlyNeedToListenOnOn")}</p>
         </section>
       )}
       {config && (
         <>
           <div className="flex flex-wrap items-center gap-2 text-[var(--muted)]">
-            允许的域名后缀{" "}
+            {tr("allowedDomainSuffixes")}{" "}
             {config.suffixes.map((s) => (
               <span key={s} className="j-chip break-all">
                 {s}
               </span>
             ))}
             <span className="break-all">
-              {config.acme ? `ACME · ${new URL(config.directory).hostname}` : "自动签发未开启"}
+              {config.acme ? `ACME · ${new URL(config.directory).hostname}` : tr("automaticIssuanceDisabled")}
             </span>
           </div>
-          {!config.targets.length && <p>暂无可用目标。请先在已纳管的部署机上完成一次受管发布。</p>}
+          {!config.targets.length && <p>{tr("noTargetsAvailableCompleteAManagedRelease")}</p>}
           {adding && (
             <form
               className="j-card grid min-w-0 gap-4 p-5"
@@ -203,21 +199,21 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                     source,
                     ...(source === "custom" ? { chain: fields.get("chain"), private_key: fields.get("key") } : {}),
                   },
-                  `${domain} 已批准${source === "acme-http01" ? "，正在申请证书" : ""}`,
+                  tr("approvedDomain", domain, source === "acme-http01" ? tr("requestingCertificate") : ""),
                 );
               }}
             >
-              <h2 className="font-bold">批准部署声明中的域名</h2>
+              <h2 className="font-bold">{tr("approveADomainFromTheDeploymentManifest")}</h2>
               <div className="grid min-w-0 gap-4 md:grid-cols-2">
                 <label className="grid min-w-0 gap-2">
-                  部署机与版本
+                  {tr("hostAndRelease")}
                   <select
                     className="j-input min-w-0"
                     value={deployment ? target : ""}
                     disabled={busy}
                     onChange={(e) => choose(e.target.value)}
                   >
-                    <option value="">选择成功的部署</option>
+                    <option value="">{tr("selectASuccessfulDeployment")}</option>
                     {config.targets.map((t) => (
                       <option value={t.id} key={t.id}>
                         {server(t.server_id)} · {t.revision.slice(0, 8)}
@@ -226,7 +222,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                   </select>
                 </label>
                 <label className="grid min-w-0 gap-2">
-                  域名与回环端口
+                  {tr("domainAndLoopbackPort")}
                   <select
                     className="j-input min-w-0"
                     value={domain}
@@ -237,7 +233,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                       setError("");
                     }}
                   >
-                    <option value="">{deployment && !entries ? "正在读取声明…" : "选择域名"}</option>
+                    <option value="">{deployment && !entries ? tr("readingManifest") : tr("selectDomain")}</option>
                     {entries?.map((e) => (
                       <option key={e.host} value={e.host}>
                         {e.host} → 127.0.0.1:{e.port}
@@ -246,20 +242,18 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                   </select>
                 </label>
               </div>
-              {target && !deployment && <p>部署版本已变更，请重新选择。</p>}
-              {deployment && entries?.length === 0 && (
-                <p>该版本没有符合策略的域名。请检查 .jewel/jewel.yml 的 deploy.expose 声明及允许的后缀。</p>
-              )}
-              {taken && <p className="text-[var(--warn)]">该域名已在列表中。</p>}
+              {target && !deployment && <p>{tr("theReleaseChangedSelectItAgain")}</p>}
+              {deployment && entries?.length === 0 && <p>{tr("noDomainsMatchThePolicyCheckDeploy")}</p>}
+              {taken && <p className="text-[var(--warn)]">{tr("thisDomainIsAlreadyListed")}</p>}
               {deployment && selected && !taken && (
                 <div key={domain} className="grid min-w-0 gap-3">
                   <p className="break-all">
-                    请将 {domain} 的 A / AAAA 记录指向 Jewel 入口。
-                    {selected.tls ? "签发成功后，HTTP 请求将自动跳转到 HTTPS。" : "该服务声明为明文 HTTP。"}
+                    {tr("pointThe")} {domain} {tr("aAaaaRecordsToJewel")}
+                    {selected.tls ? tr("httpWillRedirectToHttpsOnceThe") : tr("thisServiceDeclaresPlainHttp")}
                   </p>
                   {selected.tls && (
                     <label>
-                      证书来源
+                      {tr("certificateSource")}
                       <select
                         className="j-input mt-2"
                         disabled={busy}
@@ -267,9 +261,9 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                         onChange={(e) => setCustom(e.target.value === "custom")}
                       >
                         <option value="acme" disabled={!config.acme}>
-                          ACME · HTTP-01（需要公网 80 端口）
+                          {tr("acmeHttpRequiresPublicPort")}
                         </option>
-                        <option value="custom">自定义证书</option>
+                        <option value="custom">{tr("customCertificate")}</option>
                       </select>
                     </label>
                   )}
@@ -278,7 +272,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                     (allowCustom ? (
                       <>
                         <label>
-                          证书链 PEM
+                          {tr("certificateChainPem")}
                           <textarea
                             className="j-input mt-2 h-24 py-2 font-mono"
                             name="chain"
@@ -287,7 +281,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                           />
                         </label>
                         <label>
-                          私钥 PEM
+                          {tr("privateKeyPem")}
                           <textarea
                             className="j-input mt-2 h-24 py-2 font-mono"
                             name="key"
@@ -298,7 +292,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                         </label>
                       </>
                     ) : (
-                      <p>请使用 HTTPS 或本机回环地址上传私钥。</p>
+                      <p>{tr("useHttpsOrALoopbackAddressToLabel")}</p>
                     ))}
                 </div>
               )}
@@ -312,25 +306,25 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                     choose("");
                   }}
                 >
-                  取消
+                  {tr("cancel")}
                 </button>
                 <button type="submit" className="j-btn j-btn-primary" disabled={busy || !canAdd}>
-                  批准并启用
+                  {tr("approveAndEnable")}
                 </button>
               </div>
             </form>
           )}
           {!config.items.length && !adding && (
-            <div className="j-card p-8 text-center text-[var(--muted)]">尚未批准任何域名</div>
+            <div className="j-card p-8 text-center text-[var(--muted)]">{tr("noApprovedDomains")}</div>
           )}
           {config.items.map((r) => {
-            const [label, tone] = status(r);
+            const [label, tone] = status(r, tr);
             const act = (action: string, title: string) => {
-              if (action !== "delete" || window.confirm(`删除 ${r.hostname} 的路由和证书？`))
+              if (action !== "delete" || window.confirm(tr("deleteRoutePrompt", r.hostname)))
                 void post(
                   `${endpoint}/${encodeURIComponent(r.hostname)}`,
                   { generation: r.generation, action },
-                  `${r.hostname} 已${title}`,
+                  tr("actionCompleted", r.hostname, title),
                 );
             };
             return (
@@ -342,16 +336,16 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                     <button
                       className="j-btn j-btn-sm"
                       disabled={busy || (!r.enabled && !r.current)}
-                      onClick={() => (r.enabled ? act("disable", "停用") : act("enable", "启用"))}
+                      onClick={() => (r.enabled ? act("disable", tr("disable")) : act("enable", tr("enable")))}
                     >
-                      {r.enabled ? "停用" : "启用"}
+                      {r.enabled ? tr("disable") : tr("enable")}
                     </button>
                     <button
                       className="j-btn j-btn-sm text-[var(--bad)]"
                       disabled={busy}
-                      onClick={() => act("delete", "删除")}
+                      onClick={() => act("delete", tr("delete"))}
                     >
-                      删除
+                      {tr("delete")}
                     </button>
                   </div>
                 </div>
@@ -359,13 +353,17 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                   {server(r.server_id)} · 127.0.0.1:{r.port}
                 </p>
                 <p className="text-[var(--muted)]">
-                  {r.source === "custom" ? "自定义证书" : r.source === "none" ? "HTTP · 未启用 TLS" : "ACME · HTTP-01"}
-                  {r.expires ? ` · ${date(r.expires)} 到期` : ""}
+                  {r.source === "custom"
+                    ? tr("customCertificate")
+                    : r.source === "none"
+                      ? tr("httpTlsDisabled")
+                      : "ACME · HTTP-01"}
+                  {r.expires ? tr("expiresAt", date(r.expires)) : ""}
                 </p>
                 {r.last_error && (
                   <p className="text-[var(--warn)]">
-                    {r.last_error}
-                    {r.enabled && r.current && config.acme ? ` · ${date(r.retry_at)} 后重试` : ""}
+                    {diagnostic(r.last_error)}
+                    {r.enabled && r.current && config.acme ? tr("retryAfter", date(r.retry_at)) : ""}
                   </p>
                 )}
               </section>

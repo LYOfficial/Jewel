@@ -1,5 +1,14 @@
 "use client";
 
+import {
+  useLanguage,
+  type Translator,
+  type Message,
+  LanguagePicker,
+  LanguageProvider,
+  ApiError,
+  parseDate,
+} from "../i18n";
 import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { subscribe } from "./replay";
@@ -206,27 +215,17 @@ const EMPTY_DATA: DataState = {
 };
 const phaseNames = ["Created", "Queued", "Planning", "Working", "PR", "Review", "Merge", "Deploy"];
 const navItems = [
-  ["/", "home", "工作台"],
-  ["/repos", "book", "仓库"],
-  ["/runs", "play", "Run"],
-  ["/servers", "server", "服务器"],
-  ["/models", "cpu", "模型"],
-  ["/deploys", "cloud", "部署"],
-  ["/admin", "shield", "管理"],
+  ["/", "home", "dashboard"],
+  ["/repos", "book", "repositories"],
+  ["/runs", "play", "runs"],
+  ["/servers", "server", "servers"],
+  ["/models", "cpu", "models"],
+  ["/deploys", "cloud", "deployments"],
+  ["/admin", "shield", "admin"],
 ] as const;
 
-function parseDate(value: string) {
-  return new Date(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? value.replace(" ", "T") + "Z" : value);
-}
 function shortId(value: string) {
   return value ? value.slice(0, 8) : "—";
-}
-function time(value?: string) {
-  if (!value) return "—";
-  const date = parseDate(value);
-  return Number.isNaN(date.getTime())
-    ? value
-    : date.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 function statusKind(value: string) {
   if (
@@ -283,25 +282,26 @@ function phaseIndex(value: string) {
   };
   return map[value] ?? 1;
 }
-function jobMeta(job: Job) {
+function jobMeta(job: Job, { tr, term }: Translator) {
   try {
     const needs = JSON.parse(job.needs) as string[];
     const matrix = JSON.parse(job.matrix) as Record<string, string>;
-    const parts = [needs.length ? "依赖 " + needs.join("、") : "无前置依赖"];
+    const parts = [needs.length ? tr("dependsOn") + needs.join(tr("listSeparator")) : tr("noDependencies")];
     const values = Object.entries(matrix).map(([key, value]) => key + "=" + value);
     if (values.length) parts.push(values.join(" · "));
-    parts.push(job.trust_level);
+    parts.push(term(job.trust_level));
     return parts.join(" · ");
   } catch {
-    return job.trust_level;
+    return term(job.trust_level);
   }
 }
 
 function Chip({ value, pulse = false }: { value: string; pulse?: boolean }) {
+  const { term } = useLanguage();
   const kind = statusKind(value);
   return (
     <span className={`j-chip j-chip-${kind}`}>
-      {pulse && <i className="j-pulse h-1.5 w-1.5 rounded-full bg-current" />} {value}
+      {pulse && <i className="j-pulse h-1.5 w-1.5 rounded-full bg-current" />} {term(value)}
     </span>
   );
 }
@@ -317,6 +317,7 @@ function IconBox({ children, kind = "run" }: { children: ReactNode; kind?: strin
 }
 
 function QuickSearch({ data }: { data: DataState }) {
+  const { tr, term } = useLanguage();
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
@@ -335,27 +336,27 @@ function QuickSearch({ data }: { data: DataState }) {
   const results = useMemo(() => {
     const tasks = new Map(data.tasks.map((t) => [t.id, t]));
     return [
-      ...navItems.map(([href, , label]) => ({ href, label, group: "导航" })),
-      { href: "/settings", label: "个人设置", group: "导航" },
+      ...navItems.map(([href, , label]) => ({ href, label: tr(label), group: tr("navigation") })),
+      { href: "/settings", label: tr("personalSettings"), group: tr("navigation") },
       ...data.repositories.map((r) => ({
         href: `/r/${r.owner}~${r.name}`,
         label: `${r.owner}/${r.name}`,
-        group: "仓库",
+        group: tr("repositories"),
       })),
       ...data.runs.map((r) => ({
         href: `/run/${r.id}`,
-        label: `${tasks.get(r.task_id)?.title ?? shortId(r.id)} · ${r.state}`,
-        group: "Run",
+        label: `${tasks.get(r.task_id)?.title ?? shortId(r.id)} · ${term(r.state)}`,
+        group: tr("runs"),
       })),
       ...data.pullRequests.map((p) => ({
         href: `/pr/${p.id}`,
         label: `${p.repository_owner}/${p.repository_name} · ${p.title}`,
-        group: "PR",
+        group: tr("pullRequests"),
       })),
     ]
       .filter((r) => `${r.label} ${r.href} ${r.group}`.toLowerCase().includes(query.toLowerCase().trim()))
       .slice(0, 10);
-  }, [query, data]);
+  }, [query, data, tr, term]);
   function close() {
     setQuery("");
     setOpen(false);
@@ -374,8 +375,9 @@ function QuickSearch({ data }: { data: DataState }) {
         <input
           ref={input}
           value={query}
-          aria-label="全局搜索"
-          placeholder="搜索仓库、Run、PR"
+          aria-label={tr("globalSearch")}
+          title={tr("searchRepositoriesRunsAndPullRequests")}
+          placeholder={tr("search")}
           className="w-0 flex-1 bg-transparent text-sm text-[var(--text)] outline-none"
           onFocus={() => setOpen(true)}
           onChange={(e) => {
@@ -410,11 +412,11 @@ function QuickSearch({ data }: { data: DataState }) {
               onClick={close}
               className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm hover:bg-[var(--bg2)] ${i === index ? "bg-[var(--brand-soft)] text-[var(--brand)]" : ""}`}
             >
-              <small className="w-8 shrink-0 text-[var(--muted)]">{r.group}</small>
+              <small className="min-w-12 shrink-0 text-[var(--muted)]">{r.group}</small>
               <span className="truncate">{r.label}</span>
             </a>
           ))}
-          {!results.length && <p className="p-3 text-sm text-[var(--muted)]">未找到匹配项</p>}
+          {!results.length && <p className="p-3 text-sm text-[var(--muted)]">{tr("noMatches")}</p>}
         </div>
       )}
     </div>
@@ -442,6 +444,7 @@ function Layout({
   data: DataState;
   username: string;
 }) {
+  const { tr } = useLanguage();
   const [menu, setMenu] = useState(false);
   useEffect(() => setMenu(false), [path]);
   const avatar = Array.from(username)[0]?.toUpperCase() || "J";
@@ -471,7 +474,7 @@ function Layout({
               className={`flex w-[68px] flex-col items-center gap-0.5 rounded-xl py-2 text-[11px] transition ${active === href ? "bg-[var(--brand-soft)] font-bold text-[var(--brand)]" : "text-[var(--muted)] hover:bg-[var(--bg2)] hover:text-[var(--text)]"}`}
             >
               <Icon name={icon} size={21} />
-              <span>{label}</span>
+              <span>{tr(label)}</span>
             </a>
           ))}
         </nav>
@@ -480,14 +483,14 @@ function Layout({
             className="grid h-9 w-9 place-items-center rounded-[10px] border bg-[var(--card)] text-[var(--muted)]"
             style={{ borderColor: "var(--line)" }}
             onClick={onTheme}
-            aria-label="切换主题"
+            aria-label={tr("switchTheme")}
           >
             <Icon name={theme === "dark" ? "sun" : "moon"} size={18} />
           </button>
           <a
             href="#/settings"
             title={username}
-            aria-label="个人设置"
+            aria-label={tr("personalSettings")}
             className="grid h-9 w-9 place-items-center rounded-full bg-linear-to-br from-orange-300 to-pink-400 font-bold text-white"
           >
             {avatar}
@@ -496,13 +499,16 @@ function Layout({
       </aside>
       <main className="min-w-0">
         <header
-          className="sticky top-0 z-10 flex items-center gap-3 border-b px-7 py-3 backdrop-blur-xl max-[820px]:px-4"
+          className="sticky top-0 z-10 flex items-center gap-3 border-b px-7 py-3 backdrop-blur-xl max-[820px]:px-4 max-[420px]:gap-2 max-[420px]:px-3"
           style={{ borderColor: "var(--line2)", background: "color-mix(in srgb,var(--bg) 90%,transparent)" }}
         >
           <a href="#/" className="hidden shrink-0 items-center gap-1.5 font-bold max-[820px]:flex">
             <img src="/logo.svg" alt="" className="h-6 w-6 object-contain" /> Jewel
           </a>
           <QuickSearch data={data} />
+          <div className="ml-auto">
+            <LanguagePicker />
+          </div>
           <div
             className="hidden max-[820px]:block"
             onBlur={(e) => {
@@ -515,7 +521,7 @@ function Layout({
             <button
               className="grid h-9 w-9 place-items-center rounded-full bg-linear-to-br from-orange-300 to-pink-400 font-bold text-white"
               onClick={() => setMenu(!menu)}
-              aria-label="更多导航"
+              aria-label={tr("moreNavigation")}
               aria-expanded={menu}
             >
               {avatar}
@@ -527,32 +533,32 @@ function Layout({
               >
                 <b className="truncate border-b border-[var(--line)] p-2">{username}</b>
                 <a className="p-2" href="#/settings">
-                  个人设置
+                  {tr("personalSettings")}
                 </a>
                 <a className="p-2" href="#/deploys">
-                  部署中心
+                  {tr("deploymentsLabel")}
                 </a>
                 <a className="p-2" href="#/admin">
-                  管理
+                  {tr("admin")}
                 </a>
                 <button className="p-2 text-left" onClick={onNotifications}>
-                  通知
+                  {tr("notifications")}
                 </button>
                 <button className="p-2 text-left" onClick={onTheme}>
-                  切换主题
+                  {tr("switchTheme")}
                 </button>
               </div>
             )}
           </div>
-          <div className="ml-auto flex items-center gap-2 max-[820px]:hidden">
+          <div className="flex items-center gap-2 max-[820px]:hidden">
             <button className="j-btn j-btn-primary" onClick={onNewTask}>
               <Icon name="plus" size={16} />
-              新建 Task
+              {tr("newTask")}
             </button>
             <button
               className="relative grid h-9 w-9 place-items-center rounded-[10px] border bg-[var(--card)] text-[var(--muted)]"
               style={{ borderColor: "var(--line)" }}
-              aria-label="通知"
+              aria-label={tr("notifications")}
               onClick={onNotifications}
             >
               <Icon name="bell" size={18} />
@@ -564,7 +570,7 @@ function Layout({
               className="grid h-9 w-9 place-items-center rounded-[10px] border bg-[var(--card)] text-[var(--muted)]"
               style={{ borderColor: "var(--line)" }}
               onClick={onToken}
-              aria-label="访问令牌"
+              aria-label={tr("accessToken")}
             >
               <Icon name="key" size={18} />
             </button>
@@ -576,7 +582,7 @@ function Layout({
         <button
           className="fixed bottom-[76px] right-4 z-20 hidden h-12 w-12 place-items-center rounded-full bg-gradient-to-br from-[var(--brand)] to-[var(--brand2)] text-white shadow-xl max-[820px]:grid"
           onClick={onNewTask}
-          aria-label="新建 Task"
+          aria-label={tr("newTask")}
         >
           <Icon name="plus" size={23} />
         </button>
@@ -591,7 +597,7 @@ function Layout({
               className={`flex min-w-[60px] flex-col items-center justify-center gap-0.5 text-[10px] ${active === href ? "font-bold text-[var(--brand)]" : "text-[var(--muted)]"}`}
             >
               <Icon name={icon} size={17} />
-              {label}
+              {tr(label)}
             </a>
           ))}
         </nav>
@@ -646,6 +652,7 @@ function PageSkeleton() {
 }
 
 function Dashboard({ data, onNewTask, username }: { data: DataState; onNewTask: () => void; username: string }) {
+  const { tr } = useLanguage();
   const needs = data.runs.filter((run) => ["NeedsHuman", "Reviewing", "MergeConflict"].includes(run.state));
   const today = new Date().toDateString();
   const todayRuns = data.runs.filter((run) => parseDate(run.created_at).toDateString() === today).length;
@@ -658,45 +665,50 @@ function Dashboard({ data, onNewTask, username }: { data: DataState; onNewTask: 
     : "—";
   return (
     <>
-      <PageHead title="工作台" description={`你好，${username}。这里是最近的变更、审校和部署。`} />
+      <PageHead title={tr("dashboard")} description={tr("greeting", username)} />
       <div className="mb-4 grid grid-cols-4 gap-3.5 max-[820px]:grid-cols-2">
-        <Metric icon="play" value={String(todayRuns)} label="今日 Run" delta="" />
-        <Metric icon="pr" value={String(mergedPrs)} label="合并 PR" delta="累计" kind="ok" />
+        <Metric icon="play" value={String(todayRuns)} label={tr("runsToday")} delta="" />
+        <Metric icon="pr" value={String(mergedPrs)} label={tr("mergedPullRequests")} delta={tr("allTime")} kind="ok" />
         <Metric
           icon="cloud"
           value={deploymentRate}
-          label="部署成功率"
-          delta={data.deployments.length ? `${data.deployments.length} 次` : "暂无数据"}
+          label={tr("deploymentSuccessRate")}
+          delta={data.deployments.length ? tr("deploymentCount", data.deployments.length) : tr("noData")}
           kind="ok"
         />
         <Metric
           icon="server"
           value={String(data.servers.filter((s) => s.status === "ready").length)}
-          label="就绪服务器"
-          delta={`共 ${data.servers.length} 台`}
+          label={tr("readyServers")}
+          delta={tr("serverCount", data.servers.length)}
         />
       </div>
       <div className="mb-4 grid grid-cols-[minmax(0,5fr)_minmax(0,6fr)] gap-4 max-[820px]:block">
         <div className="j-card max-[820px]:mb-4">
-          <CardHead icon="alert" title="待我处理" href="#/runs" link={needs.length ? "查看全部" : undefined} />
+          <CardHead
+            icon="alert"
+            title={tr("needsAttention")}
+            href="#/runs"
+            link={needs.length ? tr("viewAll") : undefined}
+          />
           {needs.length ? (
             needs.slice(0, 5).map((run) => <RunAttention key={run.id} run={run} data={data} />)
           ) : (
-            <Empty title="没有待处理的 Run" detail="需要审校或人工介入的任务会显示在这里。" />
+            <Empty title={tr("noRunsNeedAttention")} detail={tr("tasksThatNeedReviewOrInterventionWill")} />
           )}
         </div>
         <div className="j-card">
-          <CardHead icon="play" title="最近 Run" link="全部 Run" href="#/runs" />
+          <CardHead icon="play" title={tr("recentRuns")} link={tr("allRuns")} href="#/runs" />
           {data.runs.length ? (
             data.runs.slice(0, 5).map((run) => <RunRow key={run.id} run={run} data={data} />)
           ) : (
             <Empty
-              title="暂无运行记录"
-              detail="创建一个 Task 后启动 Run。"
+              title={tr("noRunsYet")}
+              detail={tr("createATaskToStartARun")}
               action={
                 <button className="j-btn j-btn-primary j-btn-sm" onClick={onNewTask}>
                   <Icon name="plus" size={15} />
-                  创建 Task
+                  {tr("createTask")}
                 </button>
               }
             />
@@ -704,11 +716,11 @@ function Dashboard({ data, onNewTask, username }: { data: DataState; onNewTask: 
         </div>
       </div>
       <div className="j-card">
-        <CardHead icon="cloud" title="最近部署" link="部署中心" href="#/deploys" />
+        <CardHead icon="cloud" title={tr("recentDeployments")} link={tr("deploymentsLabel")} href="#/deploys" />
         {data.deployments.length ? (
           <DeploymentLine deployments={data.deployments.slice(0, 4)} servers={data.servers} />
         ) : (
-          <Empty title="暂无部署" detail="部署成功后会在这里显示目标、健康状态和回滚入口。" />
+          <Empty title={tr("noDeploymentsYet")} detail={tr("successfulDeploymentsWillShowTargetsHealthAnd")} />
         )}
       </div>
     </>
@@ -762,6 +774,7 @@ function CardHead({ icon, title, link, href }: { icon?: IconName; title: string;
   );
 }
 function RunAttention({ run, data }: { run: Run; data: DataState }) {
+  const { tr, time } = useLanguage();
   const task = data.tasks.find((item) => item.id === run.task_id);
   return (
     <a
@@ -773,9 +786,9 @@ function RunAttention({ run, data }: { run: Run; data: DataState }) {
         <Icon name="hand" size={18} />
       </IconBox>
       <span className="min-w-0 flex-1">
-        <b className="block truncate text-[13px]">{task?.title ?? `Run ${shortId(run.id)}`}</b>
+        <b className="block truncate text-[13px]">{task?.title ?? `${tr("runLabel")} ${shortId(run.id)}`}</b>
         <small className="block truncate text-xs text-[var(--muted)]">
-          {task ? `${task.repository_owner}/${task.repository_name}` : "未关联 Task"} · {time(run.updated_at)}
+          {task ? `${task.repository_owner}/${task.repository_name}` : tr("noLinkedTask")} · {time(run.updated_at)}
         </small>
       </span>
       <Chip value={run.state} />
@@ -783,6 +796,7 @@ function RunAttention({ run, data }: { run: Run; data: DataState }) {
   );
 }
 function RunRow({ run, data }: { run: Run; data: DataState }) {
+  const { tr, time } = useLanguage();
   const task = data.tasks.find((item) => item.id === run.task_id);
   const progress = (phaseIndex(run.state) / 8) * 100;
   return (
@@ -791,10 +805,13 @@ function RunRow({ run, data }: { run: Run; data: DataState }) {
       className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 border-b px-[18px] py-3 last:border-0 hover:bg-[var(--bg2)]"
       style={{ borderColor: "var(--line2)" }}
     >
-      <b className="truncate text-[13px]">{task?.title ?? `Run ${shortId(run.id)}`}</b>
+      <b className="truncate text-[13px]">{task?.title ?? `${tr("runLabel")} ${shortId(run.id)}`}</b>
       <Chip value={run.state} pulse={!["Succeeded", "Cancelled", "RolledBack"].includes(run.state)} />
       <span className="flex flex-wrap gap-3 text-xs text-[var(--muted)]">
-        <span className="font-mono">run-{shortId(run.id)}</span>
+        <span className="font-mono">
+          {tr("runIdPrefix")}
+          {shortId(run.id)}
+        </span>
         <span>{task ? `${task.repository_owner}/${task.repository_name}` : "—"}</span>
         <span>{time(run.updated_at)}</span>
       </span>
@@ -809,6 +826,7 @@ function RunRow({ run, data }: { run: Run; data: DataState }) {
   );
 }
 function DeploymentLine({ deployments, servers }: { deployments: Deployment[]; servers: Server[] }) {
+  const { tr, term, time } = useLanguage();
   return (
     <div className="grid grid-cols-4 gap-2 px-[18px] py-5 max-[820px]:grid-cols-2">
       {deployments.map((deployment) => {
@@ -821,9 +839,9 @@ function DeploymentLine({ deployments, servers }: { deployments: Deployment[]; s
             >
               <Icon name={bad ? "rotate" : "check"} size={19} />
             </span>
-            <b className="text-[13px]">{server?.name ?? `服务器 ${shortId(deployment.server_id)}`}</b>
+            <b className="text-[13px]">{server?.name ?? tr("serverId", shortId(deployment.server_id))}</b>
             <small className={bad ? "text-[var(--bad)]" : "text-[var(--ok)]"}>
-              {deployment.state} · {time(deployment.updated_at)}
+              {term(deployment.state)} · {time(deployment.updated_at)}
             </small>
           </div>
         );
@@ -843,20 +861,21 @@ function RunsPage({
   filter: string;
   setFilter: (value: string) => void;
 }) {
+  const { tr, term } = useLanguage();
   const items = data.runs.filter((run) =>
-    `${run.id} ${run.state} ${data.tasks.find((task) => task.id === run.task_id)?.title ?? ""}`
+    `${run.id} ${run.state} ${term(run.state)} ${data.tasks.find((task) => task.id === run.task_id)?.title ?? ""}`
       .toLowerCase()
       .includes(filter.toLowerCase()),
   );
   return (
     <>
       <PageHead
-        title="Runs"
-        description="追踪每一次 Agent 编辑、审校、合并和部署。"
+        title={tr("runsHeading")}
+        description={tr("trackEditsReviewsMergesAndDeploymentsBy")}
         action={
           <button className="j-btn j-btn-primary" onClick={onNewTask}>
             <Icon name="plus" size={16} />
-            新建 Task
+            {tr("newTask")}
           </button>
         }
       />
@@ -866,12 +885,12 @@ function RunsPage({
           style={{ borderColor: filter ? "var(--line)" : undefined }}
           onClick={() => setFilter("")}
         >
-          全部 {data.runs.length}
+          {tr("all")} {data.runs.length}
         </button>
         <input
           className="j-input max-w-[310px] flex-1 text-sm"
-          aria-label="筛选 Run"
-          placeholder="按任务、状态或 Run ID 筛选"
+          aria-label={tr("filterRuns")}
+          placeholder={tr("taskStatusOrRunId")}
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
         />
@@ -881,12 +900,12 @@ function RunsPage({
           items.map((run) => <RunRow key={run.id} run={run} data={data} />)
         ) : (
           <Empty
-            title="没有匹配的 Run"
-            detail="创建 Task 或清空筛选后再试。"
+            title={tr("noMatchingRuns")}
+            detail={tr("createATaskOrClearTheFilter")}
             action={
               <button className="j-btn j-btn-primary j-btn-sm" onClick={onNewTask}>
                 <Icon name="plus" size={15} />
-                创建 Task
+                {tr("createTask")}
               </button>
             }
           />
@@ -897,6 +916,7 @@ function RunsPage({
 }
 
 function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, options?: RequestInit) => Promise<T> }) {
+  const { tr, term, time } = useLanguage();
   const [selected, setSelected] = useState<string | null>(null);
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
@@ -919,7 +939,7 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
   }, [selected, api]);
   return (
     <div className="j-card mb-4">
-      <CardHead icon="play" title="Workflow Jobs" link={jobs.length ? String(jobs.length) : undefined} />
+      <CardHead icon="play" title={tr("workflowJobs")} link={jobs.length ? String(jobs.length) : undefined} />
       <div className="divide-y" style={{ borderColor: "var(--line2)" }}>
         {jobs.length ? (
           jobs.map((job) => (
@@ -936,7 +956,7 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
                 </IconBox>
                 <span className="min-w-0 flex-1">
                   <b className="block truncate text-[13px]">{job.job_key}</b>
-                  <small className="block truncate text-xs text-[var(--muted)]">{jobMeta(job)}</small>
+                  <small className="block truncate text-xs text-[var(--muted)]">{jobMeta(job, { tr, term })}</small>
                 </span>
                 <Chip value={job.state} pulse={["queued", "running"].includes(job.state)} />
               </button>
@@ -951,11 +971,11 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
                         </div>
                       ))
                     ) : (
-                      <span className="text-[#7d89a7]">暂无日志分段</span>
+                      <span className="text-[#7d89a7]">{tr("noLogSegmentsYet")}</span>
                     )}
                   </pre>
                   <div className="mt-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: "var(--line2)" }}>
-                    <b className="text-[var(--muted)]">产物</b>
+                    <b className="text-[var(--muted)]">{tr("artifacts")}</b>
                     {artifacts.length ? (
                       <div className="mt-1 space-y-1">
                         {artifacts.map((artifact) => (
@@ -963,13 +983,13 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
                             <span className="font-mono">{artifact.digest.slice(0, 12)}…</span>
                             <span>{artifact.media_type}</span>
                             <span className="text-[var(--muted)]">
-                              {Math.ceil(artifact.size / 1024)} KiB · 保留至 {time(artifact.retention_until)}
+                              {Math.ceil(artifact.size / 1024)} {tr("retentionUntil")} {time(artifact.retention_until)}
                             </span>
                           </div>
                         ))}
                       </div>
                     ) : (
-                      <div className="mt-1 text-[var(--muted)]">暂无已绑定产物</div>
+                      <div className="mt-1 text-[var(--muted)]">{tr("noLinkedArtifacts")}</div>
                     )}
                   </div>
                 </>
@@ -977,7 +997,7 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
             </div>
           ))
         ) : (
-          <Empty title="尚未生成 Workflow Job" detail="Run 绑定工作流后，矩阵实例和依赖状态会显示在这里。" />
+          <Empty title={tr("noWorkflowJobsYet")} detail={tr("matrixJobsAndDependencyStatusAppearOnce")} />
         )}
       </div>
     </div>
@@ -1044,10 +1064,11 @@ function RunActivity({
   api: Api;
   models: Resource<{ items: ModelSelection[] }>;
 }) {
+  const { tr, term, time } = useLanguage();
   const { run, events } = detail;
   const task = data.tasks.find((t) => t.id === run.task_id);
   const base = `/api/v1/runs/${encodeURIComponent(run.id)}`;
-  const [tab, setTab] = useState("现场");
+  const [tab, setTab] = useState<"live" | "logs" | "changes" | "checkpointsTab">("live");
   const [follow, setFollow] = useState(true);
   const [selected, setSelected] = useState<number>();
   const [checkpoint, setCheckpoint] = useState("");
@@ -1080,17 +1101,17 @@ function RunActivity({
   const checkpointHead = activity.findLast((e) => e.info.kind === "checkpoint.appended")?.info.checkpoint;
   const history = useResource<{ items: CommitSummary[] }>(
     api,
-    tab === "对话 / Checkpoint" ? `${base}/checkpoints/history` : undefined,
+    tab === "checkpointsTab" ? `${base}/checkpoints/history` : undefined,
     checkpointHead,
   );
   const commit = checkpoint || history.value?.items[0]?.id;
   const replay = useResource<{ files: Record<string, string> }>(
     api,
-    commit && tab === "对话 / Checkpoint" ? `${base}/checkpoints/${encodeURIComponent(commit)}` : undefined,
+    commit && tab === "checkpointsTab" ? `${base}/checkpoints/${encodeURIComponent(commit)}` : undefined,
   );
   const diff = useResource<DiffSummary>(
     api,
-    pr && tab === "变更" ? `/api/v1/pull-requests/${encodeURIComponent(pr)}/diff` : undefined,
+    pr && tab === "changes" ? `/api/v1/pull-requests/${encodeURIComponent(pr)}/diff` : undefined,
     `${published?.source_oid}:${run.state}`,
   );
   const tools = activity.filter((e) => e.info.kind === "tool.requested");
@@ -1112,16 +1133,16 @@ function RunActivity({
     if (follow && log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [follow, events, tab]);
   const failure =
-    tab === "变更" ? diff.error : tab === "对话 / Checkpoint" ? (history.error ?? replay.error) : undefined;
+    tab === "changes" ? diff.error : tab === "checkpointsTab" ? (history.error ?? replay.error) : undefined;
   return (
     <div className="mb-4 grid grid-cols-[228px_minmax(0,1fr)_264px] items-start gap-4 max-[1180px]:grid-cols-[208px_minmax(0,1fr)] max-[820px]:grid-cols-1">
       <section className="j-card">
-        <CardHead title="任务 / 时间线" icon="clock" />
+        <CardHead title={tr("taskTimeline")} icon="clock" />
         <div className="max-h-[440px] space-y-3 overflow-auto p-4 text-[13px] max-[820px]:max-h-48">
           {task?.description && <p className="whitespace-pre-wrap">{task.description}</p>}
           {group && (
             <div className="space-y-3 border-b border-[var(--line)] pb-3 [overflow-wrap:anywhere]">
-              <b>群组计划</b>
+              <b>{tr("groupPlan")}</b>
               {children.error && <p role="alert">{children.error}</p>}
               {children.value?.items.map((child) => {
                 const report = attempt.find((e) => e.info.kind === "child.finished" && e.info.data?.role === child.role)
@@ -1129,10 +1150,10 @@ function RunActivity({
                 return (
                   <div key={child.role} className="space-y-1">
                     <div className="flex flex-wrap items-center justify-between gap-1">
-                      <strong>{child.role}</strong>
+                      <strong>{term(child.role)}</strong>
                       <Chip value={child.state} />
                     </div>
-                    <p>{plan?.[child.role]?.brief ?? "等待任务拆分"}</p>
+                    <p>{plan?.[child.role]?.brief ?? tr("waitingForSubtasks")}</p>
                     {report && (
                       <p className="j-muted">
                         {report.summary}
@@ -1143,7 +1164,12 @@ function RunActivity({
                   </div>
                 );
               })}
-              {conflict?.length && <p className="text-[var(--bad)]">补丁冲突，需人工处理：{conflict.join("、")}</p>}
+              {conflict?.length && (
+                <p className="text-[var(--bad)]">
+                  {tr("patchConflictsNeedAttention")}
+                  {conflict.join(tr("listSeparator"))}
+                </p>
+              )}
             </div>
           )}
           {timeline.map((e) => (
@@ -1156,17 +1182,17 @@ function RunActivity({
       </section>
       <section className="j-card overflow-hidden">
         <div className="flex flex-wrap items-center gap-x-1 border-b border-[var(--line)] px-3">
-          {["现场", "日志", "变更", "对话 / Checkpoint"].map((label) => (
+          {(["live", "logs", "changes", "checkpointsTab"] as const).map((label) => (
             <button
               key={label}
               onClick={() => setTab(label)}
               aria-pressed={tab === label}
               className={`border-b-2 px-2 py-3 text-sm font-semibold ${tab === label ? "border-[var(--brand)] text-[var(--brand)]" : "border-transparent text-[var(--muted)]"}`}
             >
-              {label}
+              {tr(label)}
             </button>
           ))}
-          {["现场", "日志"].includes(tab) && (
+          {["live", "logs"].includes(tab) && (
             <label className="ml-auto flex items-center gap-2 py-2 text-xs">
               <input
                 type="checkbox"
@@ -1176,7 +1202,7 @@ function RunActivity({
                   setFollow(e.target.checked);
                 }}
               />
-              跟随 Agent
+              {tr("followAgent")}
             </label>
           )}
         </div>
@@ -1185,7 +1211,7 @@ function RunActivity({
             {failure}
           </p>
         )}
-        {tab === "现场" &&
+        {tab === "live" &&
           (tools.length ? (
             <div className="grid grid-cols-[155px_minmax(0,1fr)] max-[620px]:grid-cols-1">
               <div className="max-h-80 overflow-auto bg-[var(--bg2)] p-2 max-[620px]:max-h-32">
@@ -1200,7 +1226,7 @@ function RunActivity({
                   >
                     <b>
                       #{t.sequence} · {group && `${t.info.data?.call_id?.split(":")[0]} · `}
-                      {String(t.info.data?.name ?? "工具")}
+                      {String(t.info.data?.name ?? tr("tools"))}
                     </b>
                     <br />
                     {String(t.info.data?.args?.path ?? "")}
@@ -1208,49 +1234,58 @@ function RunActivity({
                 ))}
               </div>
               <div className="max-h-80 overflow-auto bg-[var(--code)] p-4 text-xs leading-6">
-                <b>调用参数</b>
+                <b>{tr("arguments")}</b>
                 <pre className="whitespace-pre-wrap">
                   {typeof args?.content === "string" ? args.content : JSON.stringify(args, null, 2)}
                 </pre>
-                <b>返回结果</b>
+                <b>{tr("result")}</b>
                 <pre className="whitespace-pre-wrap">
-                  {response ? (typeof output === "string" ? output : JSON.stringify(output, null, 2)) : "未收到结果"}
+                  {response
+                    ? typeof output === "string"
+                      ? output
+                      : JSON.stringify(output, null, 2)
+                    : tr("noResultReceived")}
                 </pre>
               </div>
             </div>
           ) : (
             <Empty
-              title="暂无工具调用"
-              detail={run.state === "Created" ? "此 Run 尚未派发。" : "此 Run 尚未记录工具调用。"}
+              title={tr("noToolCalls")}
+              detail={run.state === "Created" ? tr("thisRunHasNotBeenDispatched") : tr("noToolCallsRecordedYet")}
             />
           ))}
-        {["现场", "日志"].includes(tab) && (
+        {["live", "logs"].includes(tab) && (
           <div
             ref={log}
-            className={`j-scrollbar overflow-auto bg-[var(--term)] p-4 font-mono text-xs leading-6 text-[var(--term-text)] ${tab === "现场" ? "h-40" : "h-[420px]"}`}
+            className={`j-scrollbar overflow-auto bg-[var(--term)] p-4 font-mono text-xs leading-6 text-[var(--term-text)] ${tab === "live" ? "h-40" : "h-[420px]"}`}
           >
             {activity.map((e) => (
               <div key={e.sequence} className="whitespace-pre-wrap">
                 <span className="text-slate-400">
                   #{e.sequence} {time(e.created_at)}{" "}
                 </span>
-                {e.state} · {tab === "日志" ? e.message : e.info.kind}
+                {term(e.state)} ·{" "}
+                {tab === "logs"
+                  ? e.message
+                  : e.info.kind === "ui.transition"
+                    ? tr("uiAction", term(e.state))
+                    : term(e.info.kind)}
               </div>
             ))}
           </div>
         )}
-        {tab === "变更" &&
+        {tab === "changes" &&
           !failure &&
           (!pr ? (
-            <Empty title="尚无关联拉取请求" />
+            <Empty title={tr("noLinkedPullRequest")} />
           ) : diff.value ? (
             <pre className="max-h-[500px] overflow-auto bg-[var(--code)] p-4 font-mono text-xs leading-6">
-              {diff.value.patch || "当前分支无差异"}
+              {diff.value.patch || tr("noChangesOnThisBranch")}
             </pre>
           ) : (
-            <Empty title="正在读取差异…" />
+            <Empty title={tr("loadingDiff")} />
           ))}
-        {tab === "对话 / Checkpoint" && (
+        {tab === "checkpointsTab" && (
           <div className="space-y-3 p-4 text-sm">
             {messages.map((e) => (
               <p key={e.sequence} className="whitespace-pre-wrap rounded-lg bg-[var(--bg2)] p-3">
@@ -1260,7 +1295,7 @@ function RunActivity({
             {history.value?.items.length ? (
               <>
                 <select
-                  aria-label="选择 Checkpoint"
+                  aria-label={tr("selectCheckpoint")}
                   className="j-input"
                   value={commit}
                   onChange={(e) => setCheckpoint(e.target.value)}
@@ -1275,7 +1310,7 @@ function RunActivity({
                   <>
                     <select
                       className="j-input"
-                      aria-label="快照文件"
+                      aria-label={tr("snapshotFile")}
                       value={filename}
                       onChange={(e) => setFilename(e.target.value)}
                     >
@@ -1284,56 +1319,56 @@ function RunActivity({
                       ))}
                     </select>
                     <pre className="max-h-96 overflow-auto whitespace-pre-wrap bg-[var(--code)] p-3 text-xs leading-6">
-                      {replay.value.files[filename] || "空文件"}
+                      {replay.value.files[filename] || tr("emptyFile")}
                     </pre>
                   </>
                 ) : (
-                  !failure && <p>正在读取快照…</p>
+                  !failure && <p>{tr("loadingSnapshot")}</p>
                 )}
               </>
             ) : (
-              !failure && <Empty title={history.value ? "暂无 Checkpoint" : "正在读取历史…"} />
+              !failure && <Empty title={history.value ? tr("noCheckpoints") : tr("loadingHistory")} />
             )}
           </div>
         )}
       </section>
       <section className="j-card max-[1180px]:col-span-full">
-        <CardHead title="运行信息" icon="play" />
+        <CardHead title={tr("runDetails")} icon="play" />
         <dl className="grid grid-cols-[70px_minmax(0,1fr)] gap-2 p-4 text-[13px]">
-          <dt className="j-muted">工作机</dt>
-          <dd>{data.servers.find((s) => s.id === worker)?.name ?? String(worker ?? "未分配")}</dd>
-          <dt className="j-muted">模型快照</dt>
+          <dt className="j-muted">{tr("worker")}</dt>
+          <dd>{data.servers.find((s) => s.id === worker)?.name ?? String(worker ?? tr("unassigned"))}</dd>
+          <dt className="j-muted">{tr("modelSnapshot")}</dt>
           <dd>
             {models.value?.items.length
               ? models.value.items.map((m) => (
                   <p key={m.role}>
-                    {m.role} · {m.model}
+                    {term(m.role)} · {m.model}
                     <br />
                     <small>{m.harness}</small>
                   </p>
                 ))
               : models.value
-                ? "未绑定"
+                ? tr("notLinked")
                 : "—"}
           </dd>
-          <dt className="j-muted">返工</dt>
+          <dt className="j-muted">{tr("rework")}</dt>
           <dd>
             {run.rework_count} / {task?.max_rework ?? "—"}
           </dd>
-          <dt className="j-muted">审校策略</dt>
-          <dd>{task?.merge_policy ?? "—"}</dd>
+          <dt className="j-muted">{tr("reviewPolicy")}</dt>
+          <dd>{term(task?.merge_policy ?? "—")}</dd>
           {published?.source_oid && (
             <>
-              <dt className="j-muted">业务提交</dt>
+              <dt className="j-muted">{tr("codeCommit")}</dt>
               <dd className="font-mono">{String(published.source_oid)}</dd>
             </>
           )}
           {pr && (
             <>
-              <dt className="j-muted">分支</dt>
+              <dt className="j-muted">{tr("branches")}</dt>
               <dd className="font-mono">agent/{run.id}</dd>
               <a className="j-btn j-btn-sm col-span-full mt-2" href={`#/pr/${encodeURIComponent(pr)}`}>
-                查看关联 PR
+                {tr("viewPullRequest")}
               </a>
             </>
           )}
@@ -1345,6 +1380,7 @@ function RunActivity({
 
 type AutoConfig = { command: string[]; held: boolean };
 function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onConfirmed: () => void }) {
+  const { tr } = useLanguage();
   const [command, setCommand] = useState("");
   const [held, setHeld] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -1354,12 +1390,16 @@ function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onCo
     if (saving) return;
     const args = command.trim().split(/\r?\n/);
     if (!args[0] || args.length > 64 || args.some((a) => !a.trim())) {
-      setError("请输入程序名及参数，每行一项，最多 64 项。 ");
+      setError(tr("enterAProgramAndArgumentsOnePer"));
       return;
     }
     if (
       !window.confirm(
-        `确认启用自动合并？审校与必需测试通过后无需人工批准。\n命令确认后不可修改：${JSON.stringify(args)}\n${held ? "先挂起，需在 PR 中解除。" : "通过后将自动合并。"}`,
+        tr(
+          "confirmAutoMerge",
+          JSON.stringify(args),
+          held ? tr("putOnHoldUntilReleasedInThe") : tr("mergeAutomaticallyWhenChecksPass"),
+        ),
       )
     )
       return;
@@ -1376,13 +1416,11 @@ function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onCo
   }
   return (
     <form className="mt-4 space-y-3 border-t border-[var(--line)] pt-4 text-sm" onSubmit={confirm}>
-      <b>确认自动合并</b>
-      <p className="text-xs text-[var(--muted)]">
-        配置工作机必需测试。首行填程序名，其余每行一个参数，不经过 Shell。请勿填写密钥。
-      </p>
+      <b>{tr("confirmAutomaticMerging")}</b>
+      <p className="text-xs text-[var(--muted)]">{tr("setTheRequiredTestOnTheWorker")}</p>
       <textarea
         required
-        aria-label="必需测试命令"
+        aria-label={tr("requiredTestCommand")}
         className="j-input min-h-20 py-2 font-mono"
         placeholder={"python3\ntest_health.py"}
         value={command}
@@ -1390,7 +1428,7 @@ function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onCo
       />
       <label className="flex items-center gap-2">
         <input type="checkbox" checked={held} onChange={(e) => setHeld(e.target.checked)} />
-        先挂起，待管理员在 PR 解除后再测试和合并
+        {tr("holdTestingAndMergingUntilAnAdministrator")}
       </label>
       {error && (
         <p role="alert" className="text-[var(--bad)]">
@@ -1398,7 +1436,7 @@ function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onCo
         </p>
       )}
       <button className="j-btn j-btn-sm" disabled={saving || !command.trim()}>
-        锁定命令并确认
+        {tr("lockCommandAndConfirm")}
       </button>
     </form>
   );
@@ -1419,6 +1457,7 @@ function RunDetailPage({
   onTakeover: (id: string) => Promise<void>;
   onReturnTakeover: (id: string) => Promise<void>;
 }) {
+  const { tr, term, time } = useLanguage();
   const { run, events, jobs, takeover } = detail;
   const [busy, setBusy] = useState(false);
   async function act(action: () => Promise<void>) {
@@ -1464,15 +1503,18 @@ function RunDetailPage({
         <div className="flex items-start justify-between gap-4 max-[820px]:block">
           <div>
             <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
-              <span>Run</span>
+              <span>{tr("runLabel")}</span>
               <span>/</span>
-              <span className="font-mono">run-{shortId(run.id)}</span>
+              <span className="font-mono">
+                {tr("runIdPrefix")}
+                {shortId(run.id)}
+              </span>
               <Chip value={run.state} pulse={!terminal && !["Created", "Paused", "NeedsHuman"].includes(run.state)} />
-              <span className="j-chip">{task?.mode === "group" ? "群组" : "单 Agent"}</span>
+              <span className="j-chip">{task?.mode === "group" ? tr("group") : tr("singleAgent")}</span>
             </div>
-            <h1 className="text-xl font-bold">{task?.title ?? `Run ${shortId(run.id)}`}</h1>
+            <h1 className="text-xl font-bold">{task?.title ?? `${tr("runLabel")} ${shortId(run.id)}`}</h1>
             <p className="mt-1 text-sm text-[var(--muted)]">
-              {task ? `${task.repository_owner}/${task.repository_name}` : "未关联 Task"} · 更新于{" "}
+              {task ? `${task.repository_owner}/${task.repository_name}` : tr("noLinkedTask")} {tr("updated")}{" "}
               {time(run.updated_at)}
             </p>
           </div>
@@ -1483,7 +1525,7 @@ function RunDetailPage({
                 disabled={busy}
                 onClick={() => act(() => onTransition(run.id, "dispatch"))}
               >
-                派发 Agent
+                {tr("dispatchAgent")}
               </button>
             )}
             {canPause && (
@@ -1492,7 +1534,7 @@ function RunDetailPage({
                 disabled={busy}
                 onClick={() => act(() => onTransition(run.id, run.state === "Paused" ? "Queued" : "Paused"))}
               >
-                {run.state === "Paused" ? "恢复" : "暂停"}
+                {run.state === "Paused" ? tr("resume") : tr("pause")}
               </button>
             )}
             {canTakeover && (
@@ -1501,7 +1543,7 @@ function RunDetailPage({
                 disabled={busy}
                 onClick={() => act(() => onTakeover(run.id))}
               >
-                接管
+                {tr("takeOver")}
               </button>
             )}
             {takeoverActive && takeover.holder === data.identity?.user.username && (
@@ -1510,7 +1552,7 @@ function RunDetailPage({
                 disabled={busy}
                 onClick={() => act(() => onReturnTakeover(run.id))}
               >
-                归还工作区
+                {tr("returnWorkspace")}
               </button>
             )}
             {canCancel && (
@@ -1519,45 +1561,43 @@ function RunDetailPage({
                 disabled={busy}
                 onClick={() => act(() => onTransition(run.id, "Cancelled"))}
               >
-                取消
+                {tr("cancel")}
               </button>
             )}
           </div>
         </div>
         {detail.refreshError && (
           <p role="alert" className="mt-3 text-sm text-[var(--warn)]">
-            刷新失败，显示上次结果，将自动重试：{detail.refreshError}
+            {tr("refreshFailedShowingThePreviousResultAnd")}
+            {detail.refreshError}
           </p>
         )}
         {task?.mode === "group" &&
           ["Created", "Queued"].includes(run.state) &&
           !data.servers.some((s) => s.role === "worker" && s.status === "ready" && s.capacity >= 2) && (
-            <p className="mt-3 text-sm text-[var(--warn)]">
-              群组需要一台并发容量至少为 2 的就绪工作机。派发后将等待可用容量。
-            </p>
+            <p className="mt-3 text-sm text-[var(--warn)]">{tr("groupsNeedAReadyWorkerWithAt")}</p>
           )}
         {eligible &&
           isAuto &&
           (!dual ? (
-            <p className="mt-3 text-sm text-[var(--warn)]">
-              自动合并需要不同的工作和审校模型。请修改仓库绑定后重新创建任务。
-            </p>
+            <p className="mt-3 text-sm text-[var(--warn)]">{tr("automaticMergingRequiresSeparateCodingAndReview")}</p>
           ) : config.error ? (
             <p role="alert">
               {config.error}{" "}
               <button className="j-btn j-btn-sm" onClick={() => reloadConfig((v) => v + 1)}>
-                重试
+                {tr("retry")}
               </button>
             </p>
           ) : config.value?.configuration ? (
             <p className="mt-3 break-all text-xs">
-              自动合并已确认 · {config.value.configuration.held ? "先挂起" : "自动入队"} · 必需测试{" "}
+              {tr("automaticMergingConfirmed")}{" "}
+              {config.value.configuration.held ? tr("onHold") : tr("queueAutomatically")} {tr("requiredTest")}{" "}
               {JSON.stringify(config.value.configuration.command)}
             </p>
           ) : config.value ? (
             <AutoMergeSetup api={api} url={autoUrl} onConfirmed={() => reloadConfig((v) => v + 1)} />
           ) : (
-            <p>正在读取合并配置…</p>
+            <p>{tr("loadingMergeSettings")}</p>
           ))}
         {models.error && (
           <p className="mt-3 text-sm text-[var(--bad)]" role="alert">
@@ -1566,28 +1606,27 @@ function RunDetailPage({
         )}
         {run.state === "Created" && task && !models.error && models.value && !coder && (
           <p className="mt-3 text-sm text-[var(--muted)]">
-            此 Run 创建时未绑定工作模型。请在{" "}
+            {tr("noCodingModelWasLinkedWhenThis")}
             <a
               className="text-[var(--brand)]"
               href={"#/r/" + task.repository_owner + "~" + task.repository_name + "/settings"}
             >
-              仓库设置
-            </a>{" "}
-            中绑定模型后新建任务。
+              {tr("repositorySettings")}
+            </a>
+            {tr("linkAModelAndCreateANew")}
           </p>
         )}
         {canDispatch && !data.servers.some((s) => s.status === "ready" && s.role === "worker") && (
           <p className="mt-3 text-sm text-[var(--warn)]">
-            暂无就绪工作机。派发后将排队等待{" "}
+            {tr("waitingForWorker")}{" "}
             <a href="#/servers" className="underline">
-              服务器
+              {tr("openServers")}
             </a>
-            。
           </p>
         )}
         {takeoverActive && (
           <p className="mt-3 text-sm text-[var(--warn)]">
-            {takeover.holder} 正在接管，租约至 {time(takeover.expires_at)}
+            {takeover.holder} {tr("takeoverExpiry")} {time(takeover.expires_at)}
           </p>
         )}
         <div className="mt-6 flex items-start overflow-auto">
@@ -1612,7 +1651,7 @@ function RunDetailPage({
                   index + 1
                 )}
               </span>
-              {phase}
+              {term(phase)}
             </div>
           ))}
         </div>
@@ -1624,27 +1663,28 @@ function RunDetailPage({
 }
 
 function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () => void }) {
+  const { tr, term, time } = useLanguage();
   return (
     <>
       <PageHead
-        title="仓库"
-        description="代码、Issue、Pull Request 和 Agent 运行都围绕仓库组织。"
+        title={tr("repositories")}
+        description={tr("organizeCodeIssuesPullRequestsAndAgent")}
         action={
           <div className="flex flex-wrap gap-2">
             {data.identity && (
               <a className="j-btn" href="#/imports">
-                迁入仓库
+                {tr("importRepositories")}
               </a>
             )}
             <button className="j-btn j-btn-primary" onClick={onNewRepo}>
               <Icon name="plus" size={16} />
-              新建仓库
+              {tr("newRepository")}
             </button>
           </div>
         }
       />
       <div className="j-card">
-        <CardHead title="Repositories" />
+        <CardHead title={tr("repositoriesHeading")} />
         {data.repositories.length ? (
           data.repositories.map((repo) => (
             <a
@@ -1661,22 +1701,23 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
                   {repo.owner} / {repo.name}
                 </b>
                 <small className="text-xs text-[var(--muted)]">
-                  {repo.visibility} · 默认分支 {repo.default_branch} · 创建于 {time(repo.created_at)}
+                  {term(repo.visibility)} {tr("defaultBranch")} {repo.default_branch} {tr("created")}{" "}
+                  {time(repo.created_at)}
                 </small>
               </span>
               <span className="flex items-center gap-1 text-xs text-[var(--brand)]">
-                查看仓库 <Icon name="chevron" size={14} />
+                {tr("viewRepositoryLabel")} <Icon name="chevron" size={14} />
               </span>
             </a>
           ))
         ) : (
           <Empty
-            title="还没有仓库"
-            detail="创建第一个私有仓库，随后即可通过 Git Smart HTTP 推送。"
+            title={tr("noRepositoriesYet")}
+            detail={tr("createAPrivateRepositoryThenPushOver")}
             action={
               <button className="j-btn j-btn-primary j-btn-sm" onClick={onNewRepo}>
                 <Icon name="plus" size={15} />
-                新建仓库
+                {tr("newRepository")}
               </button>
             }
           />
@@ -1701,42 +1742,46 @@ function RepositoryPage({
   onModal: (modal: ModalName) => void;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
 }) {
+  const { tr, term } = useLanguage();
   const [repoSlug, tab = ""] = slug.split("/");
   const [owner, name] = decodeURIComponent(repoSlug).split("~");
   const [filter, setFilter] = useState("");
   const [proposed, setProposed] = useState<string>();
   const repo = data.repositories.find((item) => item.owner === owner && item.name === name);
-  if (!repo) return <Empty title="找不到该仓库" action={<a href="#/repos">返回仓库列表</a>} />;
+  if (!repo)
+    return <Empty title={tr("repositoryNotFound")} action={<a href="#/repos">{tr("backToRepositoriesLabel")}</a>} />;
   const tasks = data.tasks.filter((t) => t.repository_id === repo.id);
   const runs = data.runs.filter((r) => tasks.some((t) => t.id === r.task_id));
   const prCount = data.pullRequests.filter((p) => p.repository_id === repo.id).length;
   const tabs: [string, string][] = [
-    ["", "代码"],
-    ["issues", "Issue"],
-    ["pulls", "拉取请求"],
-    ["runs", "Run"],
-    ["commits", "提交"],
-    ["branches", "分支"],
-    ["settings", "设置"],
+    ["", tr("code")],
+    ["issues", tr("issues")],
+    ["pulls", tr("pullRequestsTab")],
+    ["runs", tr("runs")],
+    ["commits", tr("commitsLabel")],
+    ["branches", tr("branches")],
+    ["settings", tr("settings")],
   ];
   return (
     <>
       <div className="mb-2">
-        <div className="mb-1 text-xs text-[var(--brand)]">仓库 / {owner}</div>
+        <div className="mb-1 text-xs text-[var(--brand)]">
+          {tr("repositoryBreadcrumb")} {owner}
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <h1 className="flex items-center gap-2 text-[23px] font-bold">
             <Icon name="book" size={21} />
             {owner}/{name}
           </h1>
-          <span className="j-chip">{repo?.visibility ?? "private"}</span>
+          <span className="j-chip">{term(repo?.visibility ?? "private")}</span>
           <span className="ml-auto flex gap-2">
             <button className="j-btn j-btn-sm" onClick={() => onModal("clone")}>
               <Icon name="branch" size={15} />
-              克隆
+              {tr("clone")}
             </button>
             <button className="j-btn j-btn-sm j-btn-primary" onClick={onNewTask}>
               <Icon name="sparkle" size={15} />
-              新建 Task
+              {tr("newTask")}
             </button>
           </span>
         </div>
@@ -1758,7 +1803,7 @@ function RepositoryPage({
         <>
           <div className="mb-3 flex justify-end">
             <button className="j-btn j-btn-primary j-btn-sm" onClick={() => setProposed("")}>
-              新建拉取请求
+              {tr("newPullRequest")}
             </button>
           </div>
           <PullRequestList data={data} owner={owner} name={name} />
@@ -1809,6 +1854,7 @@ function NewPullRequest({
   onCreated: (pr: PullRequest) => void;
   onClose: () => void;
 }) {
+  const { tr } = useLanguage();
   const branches = useResource<{ items: BranchSummary[] }>(
     api,
     `/api/v1/repositories/${repo.owner}/${repo.name}/branches`,
@@ -1852,7 +1898,7 @@ function NewPullRequest({
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
       <form
         role="dialog"
-        aria-label="新建拉取请求"
+        aria-label={tr("newPullRequest")}
         className="j-card max-h-[92dvh] w-full max-w-[600px] space-y-4 overflow-auto p-5"
         onSubmit={create}
         onKeyDown={(e) => {
@@ -1860,7 +1906,7 @@ function NewPullRequest({
         }}
       >
         <h2 className="text-[17px] font-bold">
-          新建拉取请求 · {repo.owner}/{repo.name}
+          {tr("newPullRequestFor")} {repo.owner}/{repo.name}
         </h2>
         {branches.error || error ? (
           <p className="text-sm text-[var(--bad)]" role="alert">
@@ -1868,40 +1914,42 @@ function NewPullRequest({
           </p>
         ) : null}
         {!branches.value ? (
-          !branches.error && <p>正在读取分支…</p>
+          !branches.error && <p>{tr("loadingBranches")}</p>
         ) : choices.length < 2 ? (
-          <p>需要两个不同的非 Agent 分支。可先在代码页编辑并提交到新分支。</p>
+          <p>{tr("chooseTwoDifferentNonAgentBranchesYou")}</p>
         ) : (
           <>
             <div className="grid grid-cols-2 gap-3 max-[620px]:grid-cols-1">
-              <Field label="源分支">
+              <Field label={tr("sourceBranch")}>
                 <select className="j-input" required value={source} onChange={(e) => setSource(e.target.value)}>
-                  <option value="">选择分支</option>
+                  <option value="">{tr("selectBranch")}</option>
                   {options}
                 </select>
               </Field>
-              <Field label="目标分支">
+              <Field label={tr("targetBranch")}>
                 <select className="j-input" required value={target} onChange={(e) => setTarget(e.target.value)}>
-                  <option value="">选择分支</option>
+                  <option value="">{tr("selectBranch")}</option>
                   {options}
                 </select>
               </Field>
             </div>
-            {source === target && <p className="text-sm text-[var(--warn)]">请选择不同的源分支和目标分支。</p>}
-            <Field label="标题">
+            {source === target && (
+              <p className="text-sm text-[var(--warn)]">{tr("chooseDifferentSourceAndTargetBranches")}</p>
+            )}
+            <Field label={tr("title")}>
               <input className="j-input" required autoFocus name="title" maxLength={200} />
             </Field>
-            <Field label="描述">
+            <Field label={tr("description")}>
               <textarea className="j-input min-h-24 py-2" name="body" />
             </Field>
           </>
         )}
         <div className="flex justify-end gap-2">
           <button className="j-btn" disabled={busy} type="button" onClick={onClose}>
-            取消
+            {tr("cancel")}
           </button>
           <button className="j-btn j-btn-primary" type="submit" disabled={!valid || busy}>
-            创建
+            {tr("create")}
           </button>
         </div>
       </form>
@@ -1924,6 +1972,7 @@ function RepoCode({
   owner: string;
   name: string;
 }) {
+  const { tr, term, time } = useLanguage();
   const defaultRef = repo?.default_branch ?? "main";
   const [refName, setRefName] = useState(defaultRef);
   const [currentPath, setCurrentPath] = useState("");
@@ -1983,7 +2032,8 @@ function RepoCode({
       pendingFile.current?.abort();
     };
   }, [api, repositoryUrl, refName, currentPath, reload]);
-  const discard = () => !busy && (!editing || draft === file?.content || window.confirm("放弃未提交的修改？"));
+  const discard = () =>
+    !busy && (!editing || draft === file?.content || window.confirm(tr("discardUncommittedChanges")));
   function goToPath(path: string) {
     if (!discard()) return false;
     pendingFile.current?.abort();
@@ -2029,7 +2079,7 @@ function RepoCode({
           method: "POST",
           body: JSON.stringify({ name: "web/" + author + "-" + Date.now(), from_branch: refName }),
         });
-        if (created.object_id !== head) throw Error("原分支已更新，请保留草稿并重新加载后核对内容。");
+        if (created.object_id !== head) throw Error(tr("theBranchChangedSaveYourDraftAnd"));
         branch = created.name;
         setBranchItems((current) => current.concat(created));
       }
@@ -2065,7 +2115,7 @@ function RepoCode({
             className="j-input max-w-[220px]"
             value={refName}
             disabled={busy}
-            aria-label="当前分支"
+            aria-label={tr("currentBranch")}
             onChange={(event) => {
               if (goToPath("")) setRefName(event.target.value);
             }}
@@ -2082,7 +2132,7 @@ function RepoCode({
           {head && <span className="font-mono text-xs text-[var(--muted)]">{shortId(head)}</span>}
           {head && !protectedRef && !editing && (
             <button className="j-btn j-btn-primary j-btn-sm" onClick={() => propose(refName)}>
-              新建拉取请求
+              {tr("newPullRequest")}
             </button>
           )}
           <button
@@ -2092,7 +2142,7 @@ function RepoCode({
               if (goToPath(currentPath)) refresh((n) => n + 1);
             }}
           >
-            刷新
+            {tr("refresh")}
           </button>
         </div>
         <div className="mb-3 flex flex-wrap items-center gap-1 text-xs text-[var(--muted)]">
@@ -2115,7 +2165,7 @@ function RepoCode({
         <div className="j-card mb-4 overflow-hidden">
           {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
           {loading ? (
-            <Empty title="正在读取文件树…" />
+            <Empty title={tr("loadingFileTree")} />
           ) : entries.length ? (
             entries.map((entry) => (
               <button
@@ -2126,13 +2176,15 @@ function RepoCode({
               >
                 <Icon name={entry.kind === "tree" ? "folder" : "file"} size={16} />
                 <span className="font-semibold text-[var(--brand)]">{entry.name}</span>
-                <span className="ml-auto text-xs text-[var(--muted)]">{entry.kind === "tree" ? "目录" : "查看"}</span>
+                <span className="ml-auto text-xs text-[var(--muted)]">
+                  {entry.kind === "tree" ? tr("directory") : tr("view")}
+                </span>
               </button>
             ))
           ) : (
             <Empty
-              title={error ? "无法读取文件树" : head ? "目录为空" : "仓库还没有提交"}
-              detail={!head && !error ? "使用上方克隆地址，通过 Git 推送第一个提交。" : undefined}
+              title={error ? tr("cannotReadFileTree") : head ? tr("emptyDirectory") : tr("noCommitsYet")}
+              detail={!head && !error ? tr("useTheCloneUrlAboveToPush") : undefined}
             />
           )}
         </div>
@@ -2151,13 +2203,13 @@ function RepoCode({
                   setEditing(!editing);
                 }}
               >
-                {editing ? "取消" : "编辑"}
+                {editing ? tr("cancel") : tr("edit")}
               </button>
             </div>
             {commitError && <p className="px-[18px] py-2 text-sm text-[var(--bad)]">{commitError}</p>}
             {!editing && committed && (
               <p role="status" className="px-4 py-2 text-sm text-[var(--ok)]">
-                已提交 {shortId(committed)} 至 {refName}
+                {tr("committed")} {shortId(committed)} {tr("to")} {refName}
               </p>
             )}
             {editing ? (
@@ -2166,13 +2218,13 @@ function RepoCode({
                   className="min-h-[320px] w-full resize-y bg-[var(--code)] p-[18px] font-mono text-xs leading-6 outline-none"
                   value={draft}
                   disabled={busy}
-                  aria-label="编辑文件内容"
+                  aria-label={tr("editFileContents")}
                   onChange={(event) => setDraft(event.target.value)}
                 />
                 <div className="space-y-2 border-t p-[18px]" style={{ borderColor: "var(--line2)" }}>
                   <input
                     className="j-input"
-                    placeholder="提交信息"
+                    placeholder={tr("commitMessage")}
                     value={message}
                     onChange={(event) => setMessage(event.target.value)}
                   />
@@ -2181,7 +2233,7 @@ function RepoCode({
                     disabled={!message.trim() || !head || busy || draft === file.content}
                     onClick={() => void save()}
                   >
-                    {busy ? "提交中…" : protectedRef ? "创建分支并提交" : "提交到当前分支"}
+                    {busy ? tr("committing") : protectedRef ? tr("createBranchAndCommit") : tr("commitToCurrentBranch")}
                   </button>
                 </div>
               </>
@@ -2195,20 +2247,20 @@ function RepoCode({
       </div>
       <div className="flex flex-col gap-4">
         <div className="j-card">
-          <CardHead title="关于" />
+          <CardHead title={tr("about")} />
           <div className="space-y-3 p-[18px] text-sm">
             <p>
-              {repo?.visibility ?? "private"} · 默认分支 <b>{repo?.default_branch ?? "main"}</b>
+              {term(repo?.visibility ?? "private")} {tr("defaultBranch")} <b>{repo?.default_branch ?? "main"}</b>
             </p>
             <p className="text-xs text-[var(--muted)]">
-              {branchItems.length} 个分支 · 创建于 {time(repo?.created_at)}
+              {branchItems.length} {tr("branchesCreated")} {time(repo?.created_at)}
             </p>
           </div>
         </div>
         <div className="j-card">
-          <CardHead title="Agent" />
+          <CardHead title={tr("agent")} />
           <dl className="grid grid-cols-[1fr_auto] gap-2 px-[18px] py-4 text-[13px]">
-            <dt className="text-[var(--muted)]">Run 总数</dt>
+            <dt className="text-[var(--muted)]">{tr("totalRuns")}</dt>
             <dd className="m-0 font-semibold">
               {
                 data.runs.filter((run) =>
@@ -2234,6 +2286,7 @@ function RepositoryCommits({
   owner: string;
   name: string;
 }) {
+  const { tr, time } = useLanguage();
   const [refName, setRefName] = useState(defaultBranch);
   const [branches, setBranches] = useState<BranchSummary[]>([]);
   const [items, setItems] = useState<CommitSummary[]>([]);
@@ -2275,7 +2328,7 @@ function RepositoryCommits({
             <option>{defaultBranch}</option>
           )}
         </select>
-        <span className="text-xs text-[var(--muted)]">按分支读取真实提交历史</span>
+        <span className="text-xs text-[var(--muted)]">{tr("viewCommitHistoryByBranch")}</span>
       </div>
       <div className="j-card">
         {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
@@ -2294,7 +2347,7 @@ function RepositoryCommits({
             </div>
           ))
         ) : (
-          <Empty title="暂无提交" detail="推送提交后，历史会显示在这里。" />
+          <Empty title={tr("noCommits")} detail={tr("historyWillAppearAfterYouPushCommits")} />
         )}
       </div>
     </>
@@ -2309,6 +2362,7 @@ function RepositoryBranches({
   owner: string;
   name: string;
 }) {
+  const { tr } = useLanguage();
   const [items, setItems] = useState<BranchSummary[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -2318,7 +2372,7 @@ function RepositoryBranches({
       .then((result) => setItems(result.items))
       .catch((reason) => setError(String(reason)));
   }, [api, owner, name]);
-  if (error) return <Empty title="无法读取分支" detail={error} />;
+  if (error) return <Empty title={tr("cannotLoadBranches")} detail={error} />;
   return (
     <div className="j-card">
       {items.length ? (
@@ -2334,13 +2388,14 @@ function RepositoryBranches({
           </div>
         ))
       ) : (
-        <Empty title="暂无分支" detail="推送提交后，分支会显示在这里。" />
+        <Empty title={tr("noBranches")} detail={tr("branchesWillAppearAfterYouPushCommits")} />
       )}
     </div>
   );
 }
 
 function PullRequestList({ data, owner, name }: { data: DataState; owner: string; name: string }) {
+  const { tr, time } = useLanguage();
   const items = data.pullRequests.filter((pr) => pr.repository_owner === owner && pr.repository_name === name);
   return (
     <div className="j-card">
@@ -2360,7 +2415,7 @@ function PullRequestList({ data, owner, name }: { data: DataState; owner: string
                 {pr.original_number && `#${pr.original_number} · `}
                 {pr.title}
               </b>
-              {pr.source_provider && <small className="block text-[var(--muted)]">{attribution(pr)}</small>}
+              {pr.source_provider && <small className="block text-[var(--muted)]">{attribution(pr, tr)}</small>}
               <small className="text-xs text-[var(--muted)]">
                 {pr.source_branch} → {pr.target_branch} · {time(pr.updated_at)}
               </small>
@@ -2369,7 +2424,7 @@ function PullRequestList({ data, owner, name }: { data: DataState; owner: string
           </a>
         ))
       ) : (
-        <Empty title="暂无 Pull Request" detail="Agent 完成 Task 后，可以在这里查看变更和审校意见。" />
+        <Empty title={tr("noPullRequests")} detail={tr("changesAndReviewsAppearHereAfterAn")} />
       )}
     </div>
   );
@@ -2383,6 +2438,7 @@ function IssuesPage({
   owner: string;
   name: string;
 }) {
+  const { tr, time } = useLanguage();
   const [items, setItems] = useState<Issue[]>([]);
   const [selected, setSelected] = useState<Issue | null>(null);
   const [comments, setComments] = useState<IssueComment[]>([]);
@@ -2488,7 +2544,9 @@ function IssuesPage({
   return (
     <>
       <div className="mb-3 flex items-center justify-between gap-3">
-        <div className="text-sm text-[var(--muted)]">持久化 Issue · {items.length} 条</div>
+        <div className="text-sm text-[var(--muted)]">
+          {tr("issuesHeading")} {items.length} {tr("totalSuffix")}
+        </div>
         <button
           className="j-btn j-btn-primary j-btn-sm"
           onClick={() => {
@@ -2497,7 +2555,7 @@ function IssuesPage({
           }}
         >
           <Icon name="plus" size={15} />
-          新建 Issue
+          {tr("newIssue")}
         </button>
       </div>
       <div className="grid grid-cols-[minmax(0,1fr)_minmax(320px,0.9fr)] gap-4 max-[900px]:grid-cols-1">
@@ -2519,12 +2577,14 @@ function IssuesPage({
                   </b>
                   <span className="ml-auto text-xs text-[var(--muted)]">{time(issue.created_at)}</span>
                 </div>
-                <p className="mt-2 line-clamp-2 text-sm text-[var(--muted)]">{issue.body || "无描述"}</p>
-                <small className="mt-2 block text-xs text-[var(--faint)]">由 {attribution(issue)} 创建</small>
+                <p className="mt-2 line-clamp-2 text-sm text-[var(--muted)]">{issue.body || tr("noDescription")}</p>
+                <small className="mt-2 block text-xs text-[var(--faint)]">
+                  {tr("issueAuthor", attribution(issue, tr))}
+                </small>
               </button>
             ))
           ) : (
-            <Empty title="暂无 Issue" detail="记录问题、需求或与 Agent 任务相关的上下文。" />
+            <Empty title={tr("noIssues")} detail={tr("trackBugsRequestsOrContextForAgent")} />
           )}
         </div>
         {selected && (
@@ -2539,15 +2599,15 @@ function IssuesPage({
               </div>
               {selected.source_provider ? (
                 <a className="j-btn j-btn-sm" href={selected.source_url} target="_blank" rel="noreferrer">
-                  查看原文
+                  {tr("viewOriginal")}
                 </a>
               ) : (
                 <div className="flex gap-2">
                   <button className="j-btn j-btn-sm" onClick={() => setEditing((value) => !value)}>
-                    {editing ? "取消编辑" : "编辑"}
+                    {editing ? tr("cancelEdit") : tr("edit")}
                   </button>
                   <button className="j-btn j-btn-sm" onClick={toggleState}>
-                    {selected.state === "open" ? "关闭 Issue" : "重新打开"}
+                    {selected.state === "open" ? tr("closeIssue") : tr("reopen")}
                   </button>
                 </div>
               )}
@@ -2567,18 +2627,22 @@ function IssuesPage({
                   onChange={(event) => setBody(event.target.value)}
                 />
               ) : (
-                <p className="whitespace-pre-wrap text-sm text-[var(--muted)]">{selected.body || "无描述"}</p>
+                <p className="whitespace-pre-wrap text-sm text-[var(--muted)]">
+                  {selected.body || tr("noDescription")}
+                </p>
               )}
               {editing && (
                 <button className="j-btn j-btn-primary j-btn-sm" onClick={saveIssue}>
-                  保存修改
+                  {tr("saveChanges")}
                 </button>
               )}
               <div className="border-t pt-3" style={{ borderColor: "var(--line2)" }}>
-                <h3 className="text-sm font-semibold">评论 · {comments.length}</h3>
+                <h3 className="text-sm font-semibold">
+                  {tr("comments")} {comments.length}
+                </h3>
                 {comments.map((item) => (
                   <div className="mt-2 rounded-lg bg-[var(--bg2)] p-3 text-sm" key={item.id}>
-                    <b>{attribution(item)}</b>
+                    <b>{attribution(item, tr)}</b>
                     <small className="ml-2 text-xs text-[var(--muted)]">{time(item.created_at)}</small>
                     <p className="mt-1 whitespace-pre-wrap text-[var(--muted)]">{item.body}</p>
                   </div>
@@ -2588,10 +2652,10 @@ function IssuesPage({
                     className="j-input"
                     value={comment}
                     onChange={(event) => setComment(event.target.value)}
-                    placeholder="写一条评论"
+                    placeholder={tr("writeAComment")}
                   />
                   <button className="j-btn j-btn-sm" type="submit">
-                    发送
+                    {tr("send")}
                   </button>
                 </form>
               </div>
@@ -2603,7 +2667,7 @@ function IssuesPage({
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
           <form
             role="dialog"
-            aria-label="新建 Issue"
+            aria-label={tr("newIssue")}
             className="j-card max-h-[90dvh] w-full max-w-[560px] overflow-auto"
             onSubmit={submit}
             onKeyDown={(e) => {
@@ -2614,7 +2678,7 @@ function IssuesPage({
               className="flex items-center justify-between border-b px-6 py-[18px]"
               style={{ borderColor: "var(--line2)" }}
             >
-              <h2 className="text-[17px] font-bold">新建 Issue</h2>
+              <h2 className="text-[17px] font-bold">{tr("newIssue")}</h2>
               <button type="button" className="text-xl text-[var(--muted)]" onClick={() => setOpen(false)}>
                 ×
               </button>
@@ -2625,7 +2689,7 @@ function IssuesPage({
                   {error}
                 </p>
               )}
-              <Field label="标题">
+              <Field label={tr("title")}>
                 <input
                   className="j-input"
                   required
@@ -2634,7 +2698,7 @@ function IssuesPage({
                   autoFocus
                 />
               </Field>
-              <Field label="描述">
+              <Field label={tr("description")}>
                 <textarea
                   className="j-input min-h-32 py-2"
                   value={draftBody}
@@ -2644,10 +2708,10 @@ function IssuesPage({
             </div>
             <div className="flex justify-end gap-2 border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
               <button type="button" className="j-btn" onClick={() => setOpen(false)}>
-                取消
+                {tr("cancel")}
               </button>
               <button className="j-btn j-btn-primary" type="submit">
-                创建
+                {tr("create")}
               </button>
             </div>
           </form>
@@ -2657,6 +2721,7 @@ function IssuesPage({
   );
 }
 function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; api: Api }) {
+  const { tr } = useLanguage();
   const endpoint = `/api/v1/repositories/${repo.owner}/${repo.name}/models`;
   const [coder, setCoder] = useState("");
   const [reviewer, setReviewer] = useState("");
@@ -2705,26 +2770,25 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
   return (
     <div className="grid grid-cols-[minmax(240px,1fr)_2fr] gap-4 items-start max-[820px]:grid-cols-1">
       <div className="j-card">
-        <CardHead title="仓库设置" />
+        <CardHead title={tr("repositorySettings")} />
         <div className="space-y-5 p-[18px]">
           <div>
-            <h3 className="font-semibold">默认分支</h3>
+            <h3 className="font-semibold">{tr("defaultBranchLabel")}</h3>
             <p className="mt-1 text-sm text-[var(--muted)]">
-              当前仓库默认分支为 <b>{repo?.default_branch ?? "main"}</b>。
+              {tr("thisRepositorySDefaultBranchIs")} <b>{repo?.default_branch ?? "main"}</b>
+              {tr("period")}
             </p>
           </div>
           <div>
-            <h3 className="font-semibold">合并策略</h3>
-            <p className="mt-1 text-sm text-[var(--muted)]">
-              默认要求人工批准。自动合并需管理员为每个 Run 确认必需测试。
-            </p>
+            <h3 className="font-semibold">{tr("mergePolicy")}</h3>
+            <p className="mt-1 text-sm text-[var(--muted)]">{tr("manualApprovalIsRequiredByDefaultFor")}</p>
           </div>
         </div>
       </div>
       <form className="j-card" onSubmit={save} onChange={() => setSaved(false)}>
-        <CardHead title="Agent 模型" icon="cpu" link="管理模型" href="#/models" />
+        <CardHead title={tr("agentModels")} icon="cpu" link={tr("manageModels")} href="#/models" />
         <div className="space-y-4 p-5 text-sm">
-          <p className="text-[var(--muted)]">绑定仅用于新建的 Run。已有 Run 保留创建时的模型和 Harness。</p>
+          <p className="text-[var(--muted)]">{tr("changesApplyOnlyToNewRunsExisting")}</p>
           {error && (
             <p role="alert" className="text-[var(--bad)]">
               {error}
@@ -2732,16 +2796,16 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
           )}
           {!eligible.length ? (
             <Empty
-              title="没有可用的模型"
+              title={tr("noModelsAvailable")}
               action={
                 <a className="j-btn" href="#/models">
-                  前往添加模型
+                  {tr("addAModel")}
                 </a>
               }
             />
           ) : (
             <>
-              <Field label="工作 Agent">
+              <Field label={tr("codingAgent")}>
                 <select
                   required
                   disabled={busy}
@@ -2749,31 +2813,31 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
                   value={coder}
                   onChange={(e) => setCoder(e.target.value)}
                 >
-                  <option value="">选择模型</option>
+                  <option value="">{tr("selectModel")}</option>
                   {options}
                 </select>
               </Field>
-              <Field label="独立审校 Agent">
+              <Field label={tr("independentReviewer")}>
                 <select
                   disabled={busy}
                   className="j-input"
                   value={reviewer}
                   onChange={(e) => setReviewer(e.target.value)}
                 >
-                  <option value="">仅人工审校</option>
+                  <option value="">{tr("manualReviewOnly")}</option>
                   {options}
                 </select>
               </Field>
               {data.identity?.is_superadmin ? (
                 <button disabled={!coder || busy} className="j-btn j-btn-primary">
-                  保存绑定
+                  {tr("saveAssignments")}
                 </button>
               ) : (
-                <p>需要超级管理员登录后保存。</p>
+                <p>{tr("signInAsASuperAdministratorTo")}</p>
               )}
               {saved && (
                 <span role="status" className="ml-3 text-[var(--ok)]">
-                  绑定已保存
+                  {tr("assignmentsSaved")}
                 </span>
               )}
             </>
@@ -2799,6 +2863,7 @@ function PullRequestPage({
   onMerge: (id: string) => Promise<void>;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
 }) {
+  const { tr, term } = useLanguage();
   const [diff, setDiff] = useState<DiffSummary | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
   const pullRequestId = detail?.pullRequest.source_provider ? undefined : detail?.pullRequest.id;
@@ -2832,7 +2897,7 @@ function PullRequestPage({
         });
     return () => controller.abort();
   }, [api, pullRequestId, revision, open, candidate?.source_oid, candidate?.target_oid]);
-  if (!detail) return <Empty title="Pull Request 不存在" detail="请从仓库的 Pull Request 列表选择有效记录。" />;
+  if (!detail) return <Empty title={tr("pullRequestNotFound")} detail={tr("selectAValidPullRequestFromThe")} />;
   const { pullRequest: pr, reviews } = detail;
   if (pr.source_provider) return <HistoricalPull api={api} pr={pr} key={pr.id} />;
   const current = (r: Review) => !!diff && r.source_oid === diff.source_oid && r.target_oid === diff.target_oid;
@@ -2854,7 +2919,7 @@ function PullRequestPage({
     <>
       <div className="mb-4">
         <div className="mb-1 text-xs text-[var(--brand)]">
-          {pr.repository_owner}/{pr.repository_name} / Pull Request
+          {pr.repository_owner}/{pr.repository_name} {tr("pullRequest")}
         </div>
         <h1 className="text-[25px] font-bold">
           {pr.title} <span className="text-[var(--faint)]">#{shortId(pr.id)}</span>
@@ -2869,13 +2934,14 @@ function PullRequestPage({
       {pr.body && <p className="mb-4 whitespace-pre-wrap break-words text-sm">{pr.body}</p>}
       {detail.refreshError && (
         <p role="alert" className="mb-3 text-sm text-[var(--warn)]">
-          刷新失败，保留上次状态：{detail.refreshError}
+          {tr("refreshFailedShowingPreviousStatus")}
+          {detail.refreshError}
         </p>
       )}
       <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block">
         <div className="j-card overflow-hidden">
           <div className="j-card-head">
-            <h2 className="text-sm font-semibold">Git 变更</h2>
+            <h2 className="text-sm font-semibold">{tr("gitChanges")}</h2>
             <button
               disabled={busy}
               className="j-btn j-btn-sm"
@@ -2884,7 +2950,7 @@ function PullRequestPage({
                 refresh((n) => n + 1);
               }}
             >
-              刷新差异
+              {tr("refreshDiff")}
             </button>
           </div>
           {diffError && (
@@ -2894,15 +2960,17 @@ function PullRequestPage({
           )}
           {diff ? (
             <pre className="max-h-[620px] overflow-auto whitespace-pre-wrap bg-[var(--code)] p-[18px] font-mono text-xs leading-6">
-              {diff.patch || "源分支与目标分支没有文件差异。"}
+              {diff.patch || tr("noFileDifferencesBetweenTheseBranches")}
             </pre>
           ) : (
-            !diffError && <p className="px-[18px] py-8 text-center text-sm text-[var(--muted)]">正在读取分支差异…</p>
+            !diffError && (
+              <p className="px-[18px] py-8 text-center text-sm text-[var(--muted)]">{tr("loadingBranchDiff")}</p>
+            )
           )}
         </div>
         <div className="flex flex-col gap-4 max-[820px]:mt-4">
           <div className="j-card">
-            <CardHead title="门禁" />
+            <CardHead title={tr("mergeChecks")} />
             <div className="p-4 text-[13px]">
               {diff && (
                 <p className="font-mono">
@@ -2910,41 +2978,42 @@ function PullRequestPage({
                 </p>
               )}
               {!auto ? (
-                <p>{open ? "合并需要人工批准。任一分支更新后需重新审校。" : "拉取请求已结束。"}</p>
+                <p>{open ? tr("mergingRequiresManualApprovalChangesOnEither") : tr("thisPullRequestHasEnded")}</p>
               ) : (
                 <div className="mt-2 space-y-2">
                   <a className="text-[var(--brand)]" href={`#/run/${pool?.run_id}`}>
-                    自动合并池 · 查看 Run 与日志 →
+                    {tr("automaticMergeQueueViewRunAndLogs")}
                   </a>
                   <p role="status">
                     {!open
-                      ? "合并池已结束"
+                      ? tr("mergeQueueClosed")
                       : pool?.held
-                        ? "已挂起，合并池将跳过此 PR"
+                        ? tr("onHoldTheQueueWillSkipThis")
                         : pool?.state !== "Reviewing"
-                          ? `Run 状态：${pool?.state}`
+                          ? tr("runStatus", term(pool?.state))
                           : !candidate
-                            ? "等待独立审校通过"
+                            ? tr("waitingForIndependentApproval")
                             : candidate.job_state === "failed" || candidate.job_state === "cancelled"
-                              ? "必需测试未通过，等待重测"
+                              ? tr("requiredTestsFailedWaitingForRetest")
                               : candidate.position === 1
-                                ? "队列第 1 位 · 正在验证"
-                                : `队列第 ${candidate.position} 位 · 等待前序合并`}
+                                ? tr("firstInQueueVerifying")
+                                : tr("queuePosition", candidate.position)}
                   </p>
                   {candidate && (
                     <>
                       <p>
-                        必需测试：
-                        {candidate.job_state ? <Chip value={candidate.job_state} /> : "尚未安排"}
+                        {tr("requiredTests")}
+                        {candidate.job_state ? <Chip value={candidate.job_state} /> : tr("notScheduled")}
                       </p>
                       {candidate.job_id && (
                         <p className="font-mono text-xs">
-                          Job {shortId(candidate.job_id)} · tree {candidate.tree_oid && shortId(candidate.tree_oid)}
+                          {tr("job")} {shortId(candidate.job_id)} {tr("tree")}{" "}
+                          {candidate.tree_oid && shortId(candidate.tree_oid)}
                         </p>
                       )}
                       {diff &&
                         (candidate.source_oid !== diff.source_oid || candidate.target_oid !== diff.target_oid) && (
-                          <p className="text-[var(--warn)]">分支已变化，需重新核对差异和审校结果。</p>
+                          <p className="text-[var(--warn)]">{tr("branchesChangedReviewTheDiffAndApprovals")}</p>
                         )}
                     </>
                   )}
@@ -2955,14 +3024,14 @@ function PullRequestPage({
                         disabled={!diff || busy}
                         onClick={() => void decide("comment", pool?.held ? "/unhold" : "/hold")}
                       >
-                        {pool?.held ? "解除挂起" : "挂起"}
+                        {pool?.held ? tr("releaseHold") : tr("hold")}
                       </button>
                       <button
                         className="j-btn j-btn-sm"
                         disabled={!diff || busy || !candidate?.job_id}
                         onClick={() => void decide("comment", "/retest")}
                       >
-                        重新测试
+                        {tr("retest")}
                       </button>
                     </div>
                   )}
@@ -2971,7 +3040,7 @@ function PullRequestPage({
             </div>
           </div>
           <div className="j-card">
-            <CardHead title="审校意见" />
+            <CardHead title={tr("reviews")} />
             <div className="p-4 text-[13px]">
               {reviews.length ? (
                 reviews.map((r) => (
@@ -2980,14 +3049,16 @@ function PullRequestPage({
                     key={r.id}
                   >
                     <b>
-                      {r.reviewer} · {r.decision}
-                      {diff && !current(r) && " · 历史版本"}
+                      {r.reviewer} · {term(r.decision)}
+                      {diff && !current(r) && tr("olderVersion")}
                     </b>
-                    <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{r.body || "未填写说明"}</p>
+                    <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                      {r.body || tr("noDescriptionProvided")}
+                    </p>
                   </div>
                 ))
               ) : (
-                <Empty title="暂无审校意见" detail="提交审校后结果会显示在这里。" />
+                <Empty title={tr("noReviewsYet")} detail={tr("submittedReviewsWillAppearHere")} />
               )}
             </div>
           </div>
@@ -2995,8 +3066,8 @@ function PullRequestPage({
             <>
               <textarea
                 className="j-input"
-                aria-label="审校意见"
-                placeholder="填写审校意见"
+                aria-label={tr("reviews")}
+                placeholder={tr("writeAReview")}
                 value={comment}
                 onChange={(event) => setComment(event.target.value)}
               />
@@ -3007,7 +3078,7 @@ function PullRequestPage({
                   onClick={() => void decide("request_changes")}
                 >
                   <Icon name="alert" size={15} />
-                  请求修改
+                  {tr("requestChanges")}
                 </button>
                 {auto ? (
                   <button
@@ -3015,7 +3086,7 @@ function PullRequestPage({
                     disabled={!comment.trim() || !diff || busy}
                     onClick={() => void decide("comment")}
                   >
-                    评论
+                    {tr("comment")}
                   </button>
                 ) : (
                   <button
@@ -3024,7 +3095,7 @@ function PullRequestPage({
                     onClick={() => void decide("approve")}
                   >
                     <Icon name="check" size={15} />
-                    批准并合并
+                    {tr("approveAndMerge")}
                   </button>
                 )}
               </div>
@@ -3044,20 +3115,21 @@ function ServersPage({
   onAdd: () => void;
   onProbe: (id: string) => Promise<Probe>;
 }) {
+  const { tr } = useLanguage();
   return (
     <>
       <PageHead
-        title="服务器池"
-        description="通过 SSH 纳管，既可以作为 Agent 工作机，也可以作为部署目标。"
+        title={tr("serverPool")}
+        description={tr("connectOverSshToUseAServer")}
         action={
           data.identity?.is_superadmin && (
             <div className="flex flex-wrap gap-2">
               <a className="j-btn" href="#/servers/proxy">
-                域名与证书
+                {tr("domainsAndCertificates")}
               </a>
               <button className="j-btn j-btn-primary" onClick={onAdd}>
                 <Icon name="plus" size={16} />
-                添加服务器
+                {tr("addServer")}
               </button>
             </div>
           )
@@ -3076,17 +3148,15 @@ function ServersPage({
         ) : (
           <div className="j-card col-span-full">
             <Empty
-              title="还没有纳管服务器"
+              title={tr("noManagedServers")}
               detail={
-                data.identity?.is_superadmin
-                  ? "使用密码或私钥首次连接。Jewel 会自动读取服务器身份，并为每台服务器创建专用密钥。"
-                  : "请联系超级管理员添加服务器。"
+                data.identity?.is_superadmin ? tr("signInOnceWithAPasswordOr") : tr("askASuperAdministratorToAddA")
               }
               action={
                 data.identity?.is_superadmin && (
                   <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
                     <Icon name="plus" size={15} />
-                    添加第一台服务器
+                    {tr("addYourFirstServer")}
                   </button>
                 )
               }
@@ -3098,6 +3168,7 @@ function ServersPage({
   );
 }
 function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () => Promise<Probe>; admin: boolean }) {
+  const { tr, term } = useLanguage();
   const [expanded, setExpanded] = useState(false);
   const [result, setResult] = useState<Probe | null>(null);
   const [busy, setBusy] = useState(false);
@@ -3129,10 +3200,12 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
         {server.user}@{server.host}:{server.port}
       </div>
       <p className="text-xs text-[var(--muted)]">
-        {server.region || "未填写区域"} · {server.role}
+        {server.region || tr("noRegion")} · {term(server.role)}
       </p>
       <div className="flex flex-wrap gap-1.5">
-        <span className="j-chip">{server.host_key_confirmed ? "指纹已确认" : "待确认指纹"}</span>
+        <span className="j-chip">
+          {server.host_key_confirmed ? tr("identityVerified") : tr("awaitingVerification")}
+        </span>
         <span className="j-chip">SSH</span>
       </div>
       {server.host_key_fingerprint && (
@@ -3143,10 +3216,14 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
       {expanded && (
         <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs">
           <p>
-            并发容量：{server.capacity} · 标签：
-            {server.labels === "[]" ? "无" : server.labels}
+            {tr("concurrency")}
+            {server.capacity} {tr("labels")}
+            {server.labels === "[]" ? tr("noneLabel") : server.labels}
           </p>
-          <p>主机指纹：{server.host_key_fingerprint || "未设置"}</p>
+          <p>
+            {tr("hostFingerprint")}
+            {server.host_key_fingerprint || tr("notSet")}
+          </p>
           {result && (
             <pre className="max-h-64 overflow-auto whitespace-pre-wrap">
               {JSON.stringify({ node: result.node, link: result.link }, null, 2)}
@@ -3161,16 +3238,16 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
       )}
       <div className="grid grid-cols-2 gap-2">
         <button className="j-btn j-btn-sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-          {expanded ? "收起" : "详情"}
+          {expanded ? tr("collapse") : tr("details")}
         </button>
         {admin && (
           <button className="j-btn j-btn-sm" disabled={busy || !server.host_key_confirmed} onClick={probe}>
-            {busy ? "探测中…" : "探测能力"}
+            {busy ? tr("checking") : tr("checkCapabilities")}
           </button>
         )}
         {admin && server.role === "deploy" && server.status === "ready" && (
           <a className="j-btn j-btn-sm col-span-full" href={`#/servers/${server.id}/engine`}>
-            容器与镜像
+            {tr("containersAndImages")}
           </a>
         )}
       </div>
@@ -3185,6 +3262,7 @@ type ModelProbeResult = {
   usage?: { input_tokens: number; output_tokens: number };
 };
 function ModelProbe({ api, id }: { api: Api; id: string }) {
+  const { tr } = useLanguage();
   const [result, setResult] = useState<ModelProbeResult>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -3196,37 +3274,37 @@ function ModelProbe({ api, id }: { api: Api; id: string }) {
     try {
       setResult(await api<ModelProbeResult>(`/api/v1/models/${encodeURIComponent(id)}/probe`, { method: "POST" }));
     } catch (e) {
-      setError(String(e).includes("429") ? "测试过于频繁，请在 30 秒后重试。" : String(e));
+      setError(e instanceof ApiError && e.status === 429 ? tr("tooManyTestsTryAgainInSeconds") : String(e));
     } finally {
       setBusy(false);
     }
   }
   const messages: Record<string, string> = {
-    tool_call: "连接成功，工具调用有效",
-    text_only: "连接成功，仅返回文本",
-    truncated: "响应达到输出上限，无法确认工具调用",
-    rejected: `供应商拒绝请求（HTTP ${result?.status}）`,
-    invalid_response: "未收到有效的工具调用或文本",
-    unavailable: "无法连接模型服务，请检查端点和网络",
-    timeout: "模型在 30 秒内未响应",
-    oversized: "响应超出 128 KiB 限制",
+    tool_call: tr("connectedValidToolCallReceived"),
+    text_only: tr("connectedTextOnly"),
+    truncated: tr("outputLimitReachedToolCallUnconfirmed"),
+    rejected: tr("providerRejected", result?.status),
+    invalid_response: tr("noValidToolCallOrTextReceived"),
+    unavailable: tr("cannotReachTheModelServiceCheckThe"),
+    timeout: tr("noResponseWithinSeconds"),
+    oversized: tr("responseExceedsKib"),
   };
   return (
     <div className="space-y-2 text-xs text-[var(--muted)]">
       <button className="j-btn j-btn-sm w-full" disabled={busy} onClick={probe}>
-        {busy ? "测试中…" : "测试连接与工具调用"}
+        {busy ? tr("testing") : tr("testConnectionAndToolCalls")}
       </button>
-      <p>向供应商发送 1 次固定请求，最多输出 256 token。</p>
+      <p>{tr("sendsOneFixedRequestWithUpTo")}</p>
       <div role="status" aria-live="polite">
         {error && <p className="text-[var(--bad)]">{error}</p>}
         {result && (
           <>
             <p className={result.result === "tool_call" ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
-              {messages[result.result] ?? "未知响应"}
+              {messages[result.result] ?? tr("unknownResponse")}
             </p>
             <p>
-              {result.elapsed_ms} ms
-              {result.usage && ` · 输入 ${result.usage.input_tokens} / 输出 ${result.usage.output_tokens} token`}
+              {result.elapsed_ms} {tr("ms")}
+              {result.usage && tr("tokenUsage", result.usage.input_tokens, result.usage.output_tokens)}
             </p>
           </>
         )}
@@ -3247,15 +3325,16 @@ function ModelsPage({
   reload: () => Promise<void>;
   api: Api;
 }) {
+  const { tr, term, time } = useLanguage();
   return (
     <>
       <PageHead
-        title="模型与 Harness"
-        description="测试模型连接，评测工具与编辑格式。在仓库设置中绑定工作和审校模型。"
+        title={tr("modelsAndHarness")}
+        description={tr("testConnectionsAndEvaluateToolAndEditing")}
         action={
           <button className="j-btn j-btn-primary" onClick={onAdd}>
             <Icon name="plus" size={16} />
-            添加模型
+            {tr("addModel")}
           </button>
         }
       />
@@ -3275,31 +3354,31 @@ function ModelsPage({
                       className={`j-chip shrink-0 j-chip-${model.adaptation_status === "adapted" ? "ok" : model.adaptation_status === "needs_retest" ? "warn" : "run"}`}
                     >
                       {model.adaptation_status === "adapted"
-                        ? "已适配"
+                        ? tr("evaluated")
                         : model.adaptation_status === "needs_retest"
-                          ? "需复测"
-                          : "未适配"}
+                          ? tr("retestNeeded")
+                          : tr("notEvaluated")}
                     </span>
                   </div>
                   <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">模型</span>
+                    <span className="text-[var(--muted)]">{tr("model")}</span>
                     <b>{model.model}</b>
                   </div>
                   <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">作用域</span>
-                    <b>{model.scope}</b>
+                    <span className="text-[var(--muted)]">{tr("scope")}</span>
+                    <b>{term(model.scope)}</b>
                   </div>
                   <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">协议</span>
-                    <b>{model.protocol}</b>
+                    <span className="text-[var(--muted)]">{tr("protocol")}</span>
+                    <b>{term(model.protocol)}</b>
                   </div>
                   <div className="model-line flex justify-between text-xs">
                     <span className="text-[var(--muted)]">Harness</span>
                     <b>{model.harness}</b>
                   </div>
                   <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">密钥</span>
-                    <b>•••• {model.api_key_last4 || "未设置"}</b>
+                    <span className="text-[var(--muted)]">{tr("key")}</span>
+                    <b>•••• {model.api_key_last4 || tr("notSet")}</b>
                   </div>
                   {data.identity?.is_superadmin && <ModelProbe api={api} id={model.id} />}
                   <HarnessPanel
@@ -3317,12 +3396,12 @@ function ModelsPage({
         ) : (
           <div className="j-card col-span-full">
             <Empty
-              title="还没有模型配置"
-              detail="添加 OpenAI 兼容端点或其他适配器后，Task 才能选择模型。"
+              title={tr("noModelsConfigured")}
+              detail={tr("addAnOpenaiCompatibleEndpointOrAnother")}
               action={
                 <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
                   <Icon name="plus" size={15} />
-                  添加模型
+                  {tr("addModel")}
                 </button>
               }
             />
@@ -3334,24 +3413,27 @@ function ModelsPage({
 }
 
 function DeploymentsPage({ data }: { data: DataState }) {
+  const { tr, time } = useLanguage();
   return (
     <>
-      <PageHead title="部署中心" description="查看部署目标、健康检查和回滚记录。" />
+      <PageHead title={tr("deploymentsLabel")} description={tr("viewDeploymentTargetsHealthChecksAndRollbacks")} />
       <div className="j-card overflow-hidden">
         <div className="j-card-head">
-          <h2 className="text-sm font-semibold">部署历史</h2>
-          <span className="text-xs text-[var(--muted)]">{data.deployments.length} 条记录</span>
+          <h2 className="text-sm font-semibold">{tr("deploymentHistory")}</h2>
+          <span className="text-xs text-[var(--muted)]">
+            {data.deployments.length} {tr("records")}
+          </span>
         </div>
         {data.deployments.length ? (
           <div className="overflow-auto">
             <table className="w-full border-collapse text-sm">
               <thead>
                 <tr className="text-left text-xs text-[var(--faint)]">
-                  <th className="px-[18px] py-2.5">状态</th>
-                  <th className="px-[18px] py-2.5">Run</th>
-                  <th className="px-[18px] py-2.5">Revision</th>
-                  <th className="px-[18px] py-2.5">健康</th>
-                  <th className="px-[18px] py-2.5">更新时间</th>
+                  <th className="px-[18px] py-2.5">{tr("statusLabel")}</th>
+                  <th className="px-[18px] py-2.5">{tr("runLabel")}</th>
+                  <th className="px-[18px] py-2.5">{tr("revision")}</th>
+                  <th className="px-[18px] py-2.5">{tr("health")}</th>
+                  <th className="px-[18px] py-2.5">{tr("updatedLabel")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -3360,7 +3442,10 @@ function DeploymentsPage({ data }: { data: DataState }) {
                     <td className="px-[18px] py-3">
                       <Chip value={item.state} />
                     </td>
-                    <td className="px-[18px] py-3 font-mono text-xs">run-{shortId(item.run_id)}</td>
+                    <td className="px-[18px] py-3 font-mono text-xs">
+                      {tr("runIdPrefix")}
+                      {shortId(item.run_id)}
+                    </td>
                     <td className="px-[18px] py-3 font-mono text-xs">{item.revision.slice(0, 12)}</td>
                     <td className="px-[18px] py-3">
                       <Chip value={item.health} />
@@ -3372,7 +3457,7 @@ function DeploymentsPage({ data }: { data: DataState }) {
             </table>
           </div>
         ) : (
-          <Empty title="暂无部署记录" detail="Run 进入部署阶段后，目标和健康状态会显示在这里。" />
+          <Empty title={tr("noDeployments")} detail={tr("targetsAndHealthAppearOnceARun")} />
         )}
       </div>
     </>
@@ -3380,18 +3465,31 @@ function DeploymentsPage({ data }: { data: DataState }) {
 }
 
 function AdminPage({ data, api }: { data: DataState; api: Api }) {
+  const { tr, term } = useLanguage();
   return (
     <>
-      <PageHead title="管理" description={`Jewel ${data.status?.version} · 当前实例的用户和组织`} />
+      <PageHead title={tr("admin")} description={tr("instanceSummary", data.status?.version)} />
       <div className="mb-4 grid grid-cols-4 gap-3.5 max-[820px]:grid-cols-2">
-        <Metric icon="users" value={String(data.users.length)} label="用户" delta="持久化" />
-        <Metric icon="book" value={String(data.repositories.length)} label="仓库" delta="实例" kind="ok" />
-        <Metric icon="users" value={String(data.organizations.length)} label="组织" delta="" kind="warn" />
-        <Metric icon="shield" value="GPL" label="许可证" delta="v3-or-later" />
+        <Metric icon="users" value={String(data.users.length)} label={tr("users")} delta={tr("stored")} />
+        <Metric
+          icon="book"
+          value={String(data.repositories.length)}
+          label={tr("repositories")}
+          delta={tr("instance")}
+          kind="ok"
+        />
+        <Metric
+          icon="users"
+          value={String(data.organizations.length)}
+          label={tr("organizations")}
+          delta=""
+          kind="warn"
+        />
+        <Metric icon="shield" value="GPL" label={tr("license")} delta="v3-or-later" />
       </div>
       <div className="grid grid-cols-2 gap-4 max-[820px]:grid-cols-1">
         <div className="j-card">
-          <CardHead title="用户" />
+          <CardHead title={tr("users")} />
           <div className="p-[18px] text-sm">
             {data.users.length ? (
               data.users.map((user) => (
@@ -3406,18 +3504,18 @@ function AdminPage({ data, api }: { data: DataState; api: Api }) {
                   <span className="flex-1">
                     <b className="block">{user.display_name || user.username}</b>
                     <small className="text-xs text-[var(--muted)]">
-                      @{user.username} · {user.kind}
+                      @{user.username} · {term(user.kind)}
                     </small>
                   </span>
                 </div>
               ))
             ) : (
-              <Empty title="暂无用户记录" />
+              <Empty title={tr("noUsers")} />
             )}
           </div>
         </div>
         <div className="j-card">
-          <CardHead title="组织" />
+          <CardHead title={tr("organizations")} />
           <div className="space-y-4 p-[18px] text-sm">
             {data.organizations.length ? (
               data.organizations.map((org) => (
@@ -3426,7 +3524,7 @@ function AdminPage({ data, api }: { data: DataState; api: Api }) {
                 </p>
               ))
             ) : (
-              <Empty title="暂无组织" />
+              <Empty title={tr("noOrganizations")} />
             )}
           </div>
         </div>
@@ -3439,6 +3537,7 @@ function AdminPage({ data, api }: { data: DataState; api: Api }) {
 type GitKey = { id: string; title: string; fingerprint: string; created_at: string };
 
 function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
+  const { tr } = useLanguage();
   const [keys, setKeys] = useState<GitKey[]>([]);
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -3459,10 +3558,10 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
     return () => controller.abort();
   }, [load]);
   async function change(key?: GitKey, form?: FormData) {
-    if (key && !confirm(`移除“${key.title}”？使用这把公钥的新连接将无法访问仓库。`)) return;
+    if (key && !confirm(tr("removeKeyPrompt", key.title))) return;
     const public_key = String(form?.get("public_key") ?? "").trim();
     if (form && !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(public_key)) {
-      setError("请粘贴以 ssh-ed25519 开头的一行公钥，切勿填写私钥。");
+      setError(tr("pasteOnePublicKeyLineBeginningWith"));
       return;
     }
     setBusy(true);
@@ -3482,11 +3581,11 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
   }
   return (
     <section className="j-card min-w-0">
-      <CardHead title="SSH 公钥" />
+      <CardHead title={tr("sshPublicKeys")} />
       <div className="space-y-3 p-[18px] text-sm">
         <div className="flex flex-wrap items-center gap-3">
           <span className="flex-1 text-[var(--muted)]">
-            {enabled ? "使用 Ed25519 公钥克隆和推送仓库。" : "此实例尚未启用 Git SSH，可先登记公钥。"}
+            {enabled ? tr("cloneAndPushRepositoriesWithEdPublic") : tr("gitSshIsDisabledOnThisInstance")}
           </span>
           {!adding && (
             <button
@@ -3497,7 +3596,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
                 setAdding(true);
               }}
             >
-              添加公钥
+              {tr("addPublicKey")}
             </button>
           )}
         </div>
@@ -3508,7 +3607,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
               <div className="mt-1 font-mono text-xs text-[var(--muted)]">{key.fingerprint}</div>
             </div>
             <button className="j-btn j-btn-sm" disabled={busy} onClick={() => void change(key)}>
-              移除
+              {tr("remove")}
             </button>
           </div>
         ))}
@@ -3520,10 +3619,10 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
               void change(undefined, new FormData(event.currentTarget));
             }}
           >
-            <Field label="公钥名称">
-              <input name="title" className="j-input" required maxLength={80} placeholder="例如：工作电脑" />
+            <Field label={tr("keyName")}>
+              <input name="title" className="j-input" required maxLength={80} placeholder={tr("exampleWorkComputer")} />
             </Field>
-            <Field label="Ed25519 公钥">
+            <Field label={tr("edPublicKey")}>
               <textarea
                 name="public_key"
                 className="j-input font-mono text-xs"
@@ -3543,10 +3642,10 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
                   setError("");
                 }}
               >
-                取消
+                {tr("cancel")}
               </button>
               <button className="j-btn j-btn-sm j-btn-primary" disabled={busy}>
-                保存公钥
+                {tr("savePublicKey")}
               </button>
             </div>
           </form>
@@ -3580,6 +3679,7 @@ function SettingsPage({
   mustChangePassword: boolean;
   onChangePassword: (username: string, password: string) => void;
 }) {
+  const { tr } = useLanguage();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const submit = (event: FormEvent) => {
@@ -3588,25 +3688,23 @@ function SettingsPage({
   };
   return (
     <>
-      <PageHead title="个人设置" description="管理当前浏览器的连接和外观。" />
+      <PageHead title={tr("personalSettings")} description={tr("manageThisBrowserSConnectionAndAppearance")} />
       {mustChangePassword && (
         <form className="j-card mb-4 border-2 p-5" style={{ borderColor: "var(--warn)" }} onSubmit={submit}>
-          <h2 className="text-lg font-bold">首次登录需要修改账号和密码</h2>
-          <p className="mt-1 text-sm text-[var(--muted)]">
-            请设置新的管理员用户名和至少 12 位密码，完成后才能继续使用 Jewel。
-          </p>
+          <h2 className="text-lg font-bold">{tr("changeYourUsernameAndPasswordToContinue")}</h2>
+          <p className="mt-1 text-sm text-[var(--muted)]">{tr("chooseANewAdministratorUsernameAndA")}</p>
           <div className="mt-4 grid grid-cols-2 gap-3 max-[620px]:grid-cols-1">
-            <Field label="新用户名">
+            <Field label={tr("newUsername")}>
               <input
                 className="j-input"
                 required
                 minLength={3}
                 value={username}
                 onChange={(event) => setUsername(event.target.value)}
-                placeholder="例如 ly"
+                placeholder={tr("exampleLy")}
               />
             </Field>
-            <Field label="新密码">
+            <Field label={tr("newPassword")}>
               <input
                 className="j-input"
                 required
@@ -3614,18 +3712,18 @@ function SettingsPage({
                 type="password"
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
-                placeholder="至少 12 位"
+                placeholder={tr("atLeastCharacters")}
               />
             </Field>
           </div>
           <button className="j-btn j-btn-primary mt-4" type="submit">
-            保存新凭据
+            {tr("saveNewCredentials")}
           </button>
         </form>
       )}
       <div className="grid grid-cols-[190px_minmax(0,1fr)] gap-4 max-[820px]:grid-cols-1">
         <div className="j-card space-y-3 p-4 text-sm">
-          <b>{mustChangePassword ? "首次登录" : account}</b>
+          <b>{mustChangePassword ? tr("firstSignIn") : account}</b>
           <button
             className="j-btn j-btn-sm w-full"
             onClick={() => {
@@ -3634,27 +3732,27 @@ function SettingsPage({
               location.reload();
             }}
           >
-            退出此浏览器
+            {tr("signOutOfThisBrowser")}
           </button>
         </div>
         <div className="space-y-4">
           <div className="j-card">
-            <CardHead title="访问令牌" />
+            <CardHead title={tr("accessToken")} />
             <div className="flex items-center gap-3 p-[18px] text-sm">
-              <span className="flex-1">可改用部署令牌连接</span>
+              <span className="flex-1">{tr("useADeploymentTokenInstead")}</span>
               <button className="j-btn j-btn-sm" onClick={onToken}>
-                更新令牌
+                {tr("updateToken")}
               </button>
             </div>
           </div>
           {api && !mustChangePassword && <OAuthButtons api={api} link />}
           {api && !mustChangePassword && <GitKeys api={api} enabled={sshEnabled} />}
           <div className="j-card">
-            <CardHead title="外观" />
+            <CardHead title={tr("appearance")} />
             <div className="flex items-center gap-3 p-[18px] text-sm">
-              <span className="flex-1">主题</span>
+              <span className="flex-1">{tr("theme")}</span>
               <button className="j-btn j-btn-sm" onClick={onTheme}>
-                {theme === "dark" ? "深色" : "浅色"} · 切换
+                {theme === "dark" ? tr("dark") : tr("light")} {tr("switch")}
               </button>
             </div>
           </div>
@@ -3675,6 +3773,7 @@ function LoginPage({
   onToken: () => void;
   error: string | null;
 }) {
+  const { tr } = useLanguage();
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const submit = (event: FormEvent) => {
@@ -3684,11 +3783,11 @@ function LoginPage({
   return (
     <form className="j-card mx-auto mt-[12vh] max-w-[480px] p-8" onSubmit={submit}>
       <img src="/logo.svg" alt="Jewel" className="mx-auto mb-3 h-12 w-12 object-contain" />
-      <h1 className="text-center text-2xl font-bold">登录 Jewel</h1>
-      <p className="mt-1 text-center text-sm text-[var(--muted)]">使用本地管理员账号登录，首次登录后必须修改凭据。</p>
+      <h1 className="text-center text-2xl font-bold">{tr("signInToJewel")}</h1>
+      <p className="mt-1 text-center text-sm text-[var(--muted)]">{tr("useYourLocalAdministratorAccountChangeYour")}</p>
       {error && <div className="mt-4 rounded-lg bg-[var(--bad-soft)] px-3 py-2 text-sm text-[var(--bad)]">{error}</div>}
       <div className="mt-5 space-y-3">
-        <Field label="用户名">
+        <Field label={tr("username")}>
           <input
             className="j-input"
             required
@@ -3697,7 +3796,7 @@ function LoginPage({
             autoComplete="username"
           />
         </Field>
-        <Field label="密码">
+        <Field label={tr("password")}>
           <input
             className="j-input"
             required
@@ -3709,26 +3808,27 @@ function LoginPage({
         </Field>
       </div>
       <button className="j-btn j-btn-primary mt-5 w-full" type="submit">
-        登录
+        {tr("signIn")}
       </button>
       <OAuthButtons api={api} />
       <button className="j-btn mt-2 w-full" type="button" onClick={onToken}>
-        使用部署令牌连接
+        {tr("useADeploymentToken")}
       </button>
-      <p className="mt-4 text-center text-xs text-[var(--muted)]">令牌登录用于自动化脚本和维护操作。</p>
+      <p className="mt-4 text-center text-xs text-[var(--muted)]">{tr("tokenAccessIsIntendedForAutomationAnd")}</p>
     </form>
   );
 }
 function SetupPage({ onToken }: { onToken: () => void }) {
+  const { tr } = useLanguage();
   return (
     <div className="j-card mx-auto mt-12 max-w-[720px] p-6">
-      <h1 className="text-2xl font-bold">首次安装</h1>
-      <p className="mt-1 text-sm text-[var(--muted)]">创建管理员并确认主密钥后，开始使用 Jewel。</p>
+      <h1 className="text-2xl font-bold">{tr("initialSetup")}</h1>
+      <p className="mt-1 text-sm text-[var(--muted)]">{tr("createAnAdministratorAndConfirmTheMaster")}</p>
       <div className="mt-6 grid grid-cols-3 gap-3 max-[820px]:grid-cols-1">
         {[
-          ["1", "创建管理员", "设置本地登录账号"],
-          ["2", "保护主密钥", "主密钥只在服务端使用"],
-          ["3", "连接 API", "用令牌打开工作台"],
+          ["1", tr("createAdministrator"), tr("setUpALocalAccount")],
+          ["2", tr("protectTheMasterKey"), tr("theMasterKeyStaysOnTheServer")],
+          ["3", tr("connectToApi"), tr("openTheDashboardWithAToken")],
         ].map(([n, title, detail]) => (
           <div className="rounded-xl border p-4" style={{ borderColor: "var(--line)" }} key={n}>
             <b className="text-[var(--brand)]">{n}</b>
@@ -3738,20 +3838,21 @@ function SetupPage({ onToken }: { onToken: () => void }) {
         ))}
       </div>
       <button className="j-btn j-btn-primary mt-6" onClick={onToken}>
-        开始配置
+        {tr("startSetup")}
       </button>
     </div>
   );
 }
 function StatesPage() {
+  const { tr } = useLanguage();
   return (
     <>
-      <PageHead title="状态组件" description="用于验证空、加载、403、出错、离线和沙箱降级状态。" />
+      <PageHead title={tr("statusComponents")} description={tr("previewEmptyLoadingForbiddenErrorOfflineAnd")} />
       <div className="grid grid-cols-3 gap-4 max-[820px]:grid-cols-1">
         {[
-          ["空状态", "暂无数据", "创建第一个资源后会显示在这里。"],
-          ["403", "没有访问权限", "请联系管理员授予仓库或服务器权限。"],
-          ["离线", "API 暂时不可达", "检查服务状态和网络连接后重试。"],
+          [tr("empty"), tr("noData"), tr("yourFirstResourceWillAppearHere")],
+          ["403", tr("accessDenied"), tr("askAnAdministratorForRepositoryOrServer")],
+          [tr("offline"), tr("apiUnavailable"), tr("checkServiceStatusAndConnectivityThenRetry")],
         ].map(([label, title, detail]) => (
           <div className="j-card p-5" key={label}>
             <span className="j-chip j-chip-warn">{label}</span>
@@ -3775,41 +3876,40 @@ function TokenModal({
   onClose: () => void;
   onSave: () => void;
 }) {
+  const { tr } = useLanguage();
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
       <div
         role="dialog"
-        aria-label="连接 Jewel API"
+        aria-label={tr("connectToJewelApi")}
         className="j-card max-h-[90dvh] w-full max-w-[460px] overflow-auto"
       >
         <div
           className="flex items-center justify-between border-b px-6 py-[18px]"
           style={{ borderColor: "var(--line2)" }}
         >
-          <h2 className="text-[17px] font-bold">连接 Jewel API</h2>
+          <h2 className="text-[17px] font-bold">{tr("connectToJewelApi")}</h2>
           <button className="text-xl text-[var(--muted)]" onClick={onClose}>
             ×
           </button>
         </div>
         <div className="space-y-3 p-6">
-          <p className="text-sm text-[var(--muted)]">
-            当前服务启用了 Bearer 令牌保护。请输入部署时生成的令牌，令牌只保存到当前浏览器的 localStorage。
-          </p>
+          <p className="text-sm text-[var(--muted)]">{tr("enterTheBearerTokenGeneratedDuringDeployment")}</p>
           <input
             className="j-input font-mono text-xs"
             type="password"
             value={value}
             onChange={(event) => setValue(event.target.value)}
-            placeholder="部署令牌"
+            placeholder={tr("deploymentToken")}
             autoFocus
           />
         </div>
         <div className="flex justify-end gap-2 border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
           <button className="j-btn" onClick={onClose}>
-            取消
+            {tr("cancel")}
           </button>
           <button className="j-btn j-btn-primary" onClick={onSave} disabled={!value.trim()}>
-            保存并连接
+            {tr("saveAndConnect")}
           </button>
         </div>
       </div>
@@ -3828,6 +3928,7 @@ function UtilityModal({
   path: string;
   onClose: () => void;
 }) {
+  const { tr } = useLanguage();
   const [owner, repository] = type === "clone" ? decodeURIComponent(path.split("/")[2]).split("~") : ["", ""];
   const clonePath =
     owner && repository
@@ -3835,7 +3936,7 @@ function UtilityModal({
       : "/git/<owner>/<repository>.git";
   const cloneUrl = typeof window === "undefined" ? clonePath : `${window.location.origin}${clonePath}`;
   const ssh = data.status?.git_ssh;
-  const title = type === "clone" ? "克隆仓库" : "通知中心";
+  const title = type === "clone" ? tr("cloneRepository") : tr("notificationsLabel");
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
       <div role="dialog" aria-label={title} className="j-card max-h-[90dvh] w-full max-w-[520px] overflow-auto">
@@ -3844,13 +3945,13 @@ function UtilityModal({
           style={{ borderColor: "var(--line2)" }}
         >
           <h2 className="text-[17px] font-bold">{title}</h2>
-          <button className="text-xl text-[var(--muted)]" onClick={onClose} aria-label="关闭">
+          <button className="text-xl text-[var(--muted)]" onClick={onClose} aria-label={tr("close")}>
             ×
           </button>
         </div>
         {type === "clone" ? (
           <div className="space-y-4 p-6">
-            <p className="text-sm text-[var(--muted)]">推送首个提交后，请通过拉取请求更新默认分支。</p>
+            <p className="text-sm text-[var(--muted)]">{tr("afterTheFirstPushUpdateTheDefault")}</p>
             <div>
               <label className="mb-1.5 block text-xs font-semibold text-[var(--muted)]">
                 Git Smart HTTP
@@ -3862,7 +3963,7 @@ function UtilityModal({
                 />
               </label>
             </div>
-            <p className="text-xs text-[var(--faint)]">HTTP 请求需携带 Jewel Bearer 令牌。</p>
+            <p className="text-xs text-[var(--faint)]">{tr("httpRequestsRequireAJewelBearerToken")}</p>
             {ssh && owner && repository && (
               <div className="space-y-2">
                 <label className="block text-xs font-semibold text-[var(--muted)]">
@@ -3874,9 +3975,12 @@ function UtilityModal({
                     onFocus={(e) => e.target.select()}
                   />
                 </label>
-                <p className="break-all text-xs text-[var(--muted)]">主机指纹：{ssh.fingerprint}</p>
+                <p className="break-all text-xs text-[var(--muted)]">
+                  {tr("hostFingerprint")}
+                  {ssh.fingerprint}
+                </p>
                 <a href="#/settings" className="text-xs text-[var(--brand)]">
-                  管理 SSH 公钥
+                  {tr("manageSshPublicKeys")}
                 </a>
               </div>
             )}
@@ -3884,11 +3988,11 @@ function UtilityModal({
         ) : (
           <div className="p-6">
             <div className="rounded-xl bg-[var(--brand-soft)] p-4">
-              <b className="block">当前实例数据</b>
+              <b className="block">{tr("currentInstance")}</b>
               <p className="mt-1 text-sm text-[var(--muted)]">
                 {data.runs.filter((run) => run.state === "NeedsHuman").length
-                  ? "有 Run 等待人工处理。"
-                  : "暂无需要处理的通知。"}
+                  ? tr("aRunNeedsAttention")
+                  : tr("noNotificationsNeedAttention")}
               </p>
             </div>
             <div className="mt-4 space-y-2 text-sm" onClick={onClose}>
@@ -3902,7 +4006,7 @@ function UtilityModal({
                 style={{ borderColor: "var(--line)" }}
                 href="#/runs"
               >
-                <span>运行记录</span>
+                <span>{tr("runHistory")}</span>
                 <b>{data.runs.length}</b>
               </a>
               <a
@@ -3910,7 +4014,7 @@ function UtilityModal({
                 style={{ borderColor: "var(--line)" }}
                 href="#/deploys"
               >
-                <span>部署记录</span>
+                <span>{tr("deploymentHistoryLabel")}</span>
                 <b>{data.deployments.length}</b>
               </a>
             </div>
@@ -3918,7 +4022,7 @@ function UtilityModal({
         )}
         <div className="flex justify-end border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
           <button className="j-btn j-btn-primary" onClick={onClose}>
-            完成
+            {tr("done")}
           </button>
         </div>
       </div>
@@ -3949,6 +4053,7 @@ function FormModal({
   onClose: () => void;
   onSubmit: (payload: FormPayload) => void;
 }) {
+  const { tr } = useLanguage();
   const [values, setValues] = useState<Record<string, string | number | boolean>>({
     owner: data.identity?.user.username ?? "",
     name: "",
@@ -3994,7 +4099,7 @@ function FormModal({
         set("host_key_fingerprint", fingerprint);
         requestAnimationFrame(() => document.getElementById("server-identity")?.scrollIntoView({ block: "start" }));
       } catch (e) {
-        setIdentityError(e instanceof Error ? e.message : "无法读取服务器身份。");
+        setIdentityError(e instanceof Error ? e.message : tr("cannotReadServerIdentity"));
       } finally {
         setChecking(false);
       }
@@ -4020,7 +4125,13 @@ function FormModal({
     onSubmit(values);
   };
   const title =
-    type === "task" ? "新建 Task" : type === "repo" ? "新建仓库" : type === "server" ? "添加服务器" : "添加模型";
+    type === "task"
+      ? tr("newTask")
+      : type === "repo"
+        ? tr("newRepository")
+        : type === "server"
+          ? tr("addServer")
+          : tr("addModel");
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
       <form
@@ -4036,7 +4147,7 @@ function FormModal({
           <h2 className="text-[17px] font-bold">{title}</h2>
           <button
             type="button"
-            aria-label="关闭"
+            aria-label={tr("close")}
             disabled={saving}
             className="text-xl text-[var(--muted)]"
             onClick={onClose}
@@ -4047,7 +4158,7 @@ function FormModal({
         <div className="grid max-h-[calc(100vh-190px)] grid-cols-2 gap-4 overflow-auto p-6 max-[620px]:grid-cols-1">
           {type === "task" && (
             <>
-              <Field label="仓库">
+              <Field label={tr("repository")}>
                 <select
                   className="j-input"
                   value={String(values.repository)}
@@ -4058,49 +4169,49 @@ function FormModal({
                       {repo.owner}/{repo.name}
                     </option>
                   ))}
-                  {!data.repositories.length && <option value="">请先创建仓库</option>}
+                  {!data.repositories.length && <option value="">{tr("createARepositoryFirst")}</option>}
                 </select>
                 {!data.repositories.length && (
                   <a href="#/repos" className="text-[var(--brand)]">
-                    前往仓库
+                    {tr("goToRepositories")}
                   </a>
                 )}
               </Field>
-              <Field label="标题">
+              <Field label={tr("title")}>
                 <input
                   className="j-input"
                   required
                   value={String(values.title)}
                   onChange={(event) => set("title", event.target.value)}
-                  placeholder="例如：为 healthz 增加版本号"
+                  placeholder={tr("exampleAddAVersionToHealthz")}
                 />
               </Field>
-              <Field label="描述" full>
+              <Field label={tr("description")} full>
                 <textarea
                   className="j-input min-h-24 py-2"
                   value={String(values.description)}
                   onChange={(event) => set("description", event.target.value)}
                 />
               </Field>
-              <Field label="执行模式" full={values.mode !== "group"}>
+              <Field label={tr("executionMode")} full={values.mode !== "group"}>
                 <select
                   className="j-input"
                   value={String(values.mode ?? "single")}
                   onChange={(e) => set("mode", e.target.value)}
                 >
-                  <option value="single">单 Agent</option>
-                  <option value="group">群组 · 编码与测试并行</option>
+                  <option value="single">{tr("singleAgent")}</option>
+                  <option value="group">{tr("groupCodeAndTestInParallel")}</option>
                 </select>
-                {values.mode === "group" && <span>需要同一台工作机的两个空闲名额。</span>}
+                {values.mode === "group" && <span>{tr("requiresTwoFreeSlotsOnTheSame")}</span>}
               </Field>
               {values.mode === "group" && (
-                <Field label="测试 Agent 的 Harness">
+                <Field label={tr("testAgentHarness")}>
                   <select
                     className="j-input"
                     value={String(values.tester_harness ?? "")}
                     onChange={(e) => set("tester_harness", e.target.value)}
                   >
-                    <option value="">跟随工作模型</option>
+                    <option value="">{tr("useTheCodingModelSHarness")}</option>
                     {[
                       "jewel-native@1",
                       "minimal@1",
@@ -4115,33 +4226,33 @@ function FormModal({
                 </Field>
               )}
               {data.identity?.is_superadmin && (
-                <Field label="合并策略" full>
+                <Field label={tr("mergePolicy")} full>
                   <select
                     className="j-input"
                     value={String(values.merge_policy ?? "human_required")}
                     onChange={(e) => set("merge_policy", e.target.value)}
                   >
-                    <option value="human_required">人工批准（默认）</option>
-                    <option value="auto">自动合并（需在 Run 中再次确认）</option>
+                    <option value="human_required">{tr("manualApprovalDefault")}</option>
+                    <option value="auto">{tr("automaticMergeConfirmAgainInTheRun")}</option>
                   </select>
-                  {values.merge_policy === "auto" && <span>需要两个独立的工作和审校模型，以及工作机必需测试。</span>}
+                  {values.merge_policy === "auto" && <span>{tr("requiresSeparateCodingAndReviewModelsAnd")}</span>}
                 </Field>
               )}
             </>
           )}
           {type === "repo" && (
             <>
-              <Field label="所有者">
+              <Field label={tr("owner")}>
                 <input
                   className="j-input"
                   required
                   value={String(values.owner)}
                   pattern="[A-Za-z0-9_.\-]{1,100}"
-                  title="仅支持英文字母、数字、下划线、点和短横线"
+                  title={tr("useOnlyLettersNumbersUnderscoresDotsAnd")}
                   onChange={(event) => set("owner", event.target.value)}
                 />
               </Field>
-              <Field label="仓库名">
+              <Field label={tr("repositoryName")}>
                 <input
                   className="j-input"
                   required
@@ -4149,22 +4260,22 @@ function FormModal({
                   onChange={(event) => set("name", event.target.value)}
                 />
               </Field>
-              <Field label="可见性">
+              <Field label={tr("visibility")}>
                 <select
                   className="j-input"
                   value={String(values.visibility || "private")}
                   onChange={(event) => set("visibility", event.target.value)}
                 >
-                  <option>private</option>
-                  <option>internal</option>
-                  <option>public</option>
+                  <option value="private">{tr("privateVisibility")}</option>
+                  <option value="internal">{tr("internalVisibility")}</option>
+                  <option value="public">{tr("publicVisibility")}</option>
                 </select>
               </Field>
             </>
           )}
           {type === "server" && (
             <>
-              <Field label="名称">
+              <Field label={tr("name")}>
                 <input
                   className="j-input"
                   required
@@ -4172,10 +4283,10 @@ function FormModal({
                   onChange={(event) => set("name", event.target.value)}
                   placeholder="worker-a"
                   pattern="[A-Za-z0-9_.\-]{1,100}"
-                  title="仅支持英文字母、数字、下划线、点和短横线"
+                  title={tr("useOnlyLettersNumbersUnderscoresDotsAnd")}
                 />
               </Field>
-              <Field label="主机">
+              <Field label={tr("host")}>
                 <input
                   className="j-input"
                   required
@@ -4185,7 +4296,7 @@ function FormModal({
                   placeholder="10.0.0.11"
                 />
               </Field>
-              <Field label="SSH 端口">
+              <Field label={tr("sshPort")}>
                 <input
                   className="j-input"
                   type="number"
@@ -4197,7 +4308,7 @@ function FormModal({
                   onChange={(event) => set("port", Number(event.target.value))}
                 />
               </Field>
-              <Field label="用户">
+              <Field label={tr("users")}>
                 <input
                   className="j-input"
                   required
@@ -4207,17 +4318,17 @@ function FormModal({
                   placeholder="jewel"
                 />
               </Field>
-              <Field label="角色">
+              <Field label={tr("role")}>
                 <select
                   className="j-input"
                   value={String(values.role)}
                   onChange={(event) => set("role", event.target.value)}
                 >
-                  <option value="worker">Agent 工作机</option>
-                  <option value="deploy">部署目标</option>
+                  <option value="worker">{tr("agentWorker")}</option>
+                  <option value="deploy">{tr("deploymentTarget")}</option>
                 </select>
               </Field>
-              <Field label="区域">
+              <Field label={tr("region")}>
                 <input
                   className="j-input"
                   value={String(values.region)}
@@ -4226,7 +4337,7 @@ function FormModal({
                 />
               </Field>
               {values.role === "worker" && (
-                <Field label="并发容量" full>
+                <Field label={tr("concurrencyLabel")} full>
                   <input
                     className="j-input"
                     type="number"
@@ -4239,28 +4350,28 @@ function FormModal({
                 </Field>
               )}
               {values.role === "deploy" && (
-                <p className="col-span-full text-xs text-[var(--warn)]">
-                  加入 Docker 组等同于拥有主机 root 权限，建议使用 Rootless Docker 或 Podman。
-                </p>
+                <p className="col-span-full text-xs text-[var(--warn)]">{tr("membershipInTheDockerGroupGrantsRoot")}</p>
               )}
-              <Field label="SSH 登录方式" full>
+              <Field label={tr("sshSignInMethod")} full>
                 <select
                   className="j-input"
                   value={method}
                   onChange={(e) => setMethod(e.target.value)}
                   disabled={saving}
                 >
-                  <option value="password">密码登录</option>
-                  <option value="private_key">私钥登录</option>
+                  <option value="password">{tr("passwordLabel")}</option>
+                  <option value="private_key">{tr("privateKey")}</option>
                 </select>
               </Field>
               {identify ? (
-                <p className="col-span-full text-xs text-[var(--muted)]">先连接并核对服务器身份，再填写登录凭据。</p>
+                <p className="col-span-full text-xs text-[var(--muted)]">
+                  {tr("checkTheServerIdentityBeforeEnteringCredentials")}
+                </p>
               ) : (
                 <>
                   <div id="server-identity" className="col-span-full space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs">
-                    <b>服务器身份 · SSH 主机指纹</b>
-                    <p>这是服务器的身份标识。请与服务器控制台或管理员提供的指纹核对，防止连错主机。</p>
+                    <b>{tr("serverIdentitySshHostFingerprint")}</b>
+                    <p>{tr("compareThisFingerprintWithTheServerConsole")}</p>
                     <code className="block break-all">{values.host_key_fingerprint}</code>
                     <button
                       type="button"
@@ -4268,7 +4379,7 @@ function FormModal({
                       className="underline"
                       onClick={() => setValues((v) => ({ ...v, host_key_confirmed: false, host_key_fingerprint: "" }))}
                     >
-                      重新读取
+                      {tr("readAgain")}
                     </button>
                   </div>
                   <label className="col-span-full flex items-center gap-2 text-sm">
@@ -4278,36 +4389,33 @@ function FormModal({
                       required
                       onChange={(event) => set("host_key_confirmed", event.target.checked)}
                     />{" "}
-                    我已核对并确认主机指纹
+                    {tr("iVerifiedTheHostFingerprint")}
                   </label>
                   {method === "password" ? (
-                    <Field full label="SSH 密码">
+                    <Field full label={tr("sshPassword")}>
                       <input className="j-input" required type="password" autoComplete="off" name="password" />
                     </Field>
                   ) : (
                     <>
-                      <Field full label="SSH 私钥">
+                      <Field full label={tr("sshPrivateKey")}>
                         <textarea
                           className="j-input min-h-28 font-mono text-xs"
                           autoComplete="off"
                           spellCheck={false}
                           required
                           name="private_key"
-                          placeholder="粘贴完整的 OpenSSH 或 PEM 私钥"
+                          placeholder={tr("pasteTheCompleteOpensshOrPemPrivate")}
                         />
                       </Field>
-                      <Field full label="私钥口令（可选）">
+                      <Field full label={tr("privateKeyPassphraseOptional")}>
                         <input className="j-input" type="password" autoComplete="off" name="passphrase" />
                       </Field>
                     </>
                   )}
-                  <p className="col-span-full text-xs text-[var(--muted)]">
-                    登录凭据仅用于首次连接。Jewel 将专用公钥写入该账号的
-                    ~/.ssh/authorized_keys，之后使用专用密钥连接。能力探测需要安装 jewel-node。
-                  </p>
+                  <p className="col-span-full text-xs text-[var(--muted)]">{tr("credentialsAreUsedOnlyForTheFirst")}</p>
                   {!window.isSecureContext && (
                     <p role="alert" className="col-span-full text-xs text-[var(--bad)]">
-                      当前连接未加密。请通过 HTTPS 或本机 SSH 隧道打开 Jewel 后再提交凭据。
+                      {tr("thisConnectionIsNotEncryptedOpenJewel")}
                     </p>
                   )}
                 </>
@@ -4316,7 +4424,7 @@ function FormModal({
           )}
           {type === "model" && (
             <>
-              <Field label="名称">
+              <Field label={tr("name")}>
                 <input
                   className="j-input"
                   required
@@ -4324,10 +4432,10 @@ function FormModal({
                   onChange={(event) => set("name", event.target.value)}
                   placeholder="primary"
                   pattern="[A-Za-z0-9_.\-]{1,100}"
-                  title="仅支持英文字母、数字、下划线、点和短横线"
+                  title={tr("useOnlyLettersNumbersUnderscoresDotsAnd")}
                 />
               </Field>
-              <Field label="模型">
+              <Field label={tr("model")}>
                 <input
                   className="j-input"
                   required
@@ -4336,7 +4444,7 @@ function FormModal({
                   placeholder="gpt-4.1"
                 />
               </Field>
-              <Field label="Base URL" full>
+              <Field label={tr("baseUrl")} full>
                 <input
                   className="j-input"
                   required
@@ -4346,36 +4454,36 @@ function FormModal({
                   placeholder="https://api.example.com/v1"
                 />
               </Field>
-              <Field label="协议">
+              <Field label={tr("protocol")}>
                 <select
                   className="j-input"
                   value={String(values.protocol)}
                   onChange={(event) => set("protocol", event.target.value)}
                 >
-                  <option value="openai_compatible">OpenAI Compatible</option>
+                  <option value="openai_compatible">{tr("openaiCompatible")}</option>
                   <option value="anthropic">Anthropic</option>
                 </select>
               </Field>
-              <Field label="API Key">
+              <Field label={tr("apiKey")}>
                 <input
                   className="j-input"
                   type="password"
                   value={String(values.api_key)}
                   onChange={(event) => set("api_key", event.target.value)}
-                  placeholder="服务端加密保存"
+                  placeholder={tr("encryptedOnTheServer")}
                 />
               </Field>
-              <Field label="作用域" full>
+              <Field label={tr("scope")} full>
                 <select className="j-input" value={String(values.scope)} onChange={(e) => set("scope", e.target.value)}>
-                  <option value="instance">整个实例</option>
+                  <option value="instance">{tr("entireInstance")}</option>
                   {data.organizations.map((o) => (
                     <option key={o.id} value={`organization:${o.slug}`}>
-                      组织 · {o.name}
+                      {tr("organization")} {o.name}
                     </option>
                   ))}
                   {data.repositories.map((r) => (
                     <option key={r.id} value={`repository:${r.owner}/${r.name}`}>
-                      仓库 · {r.owner}/{r.name}
+                      {tr("repository")} · {r.owner}/{r.name}
                     </option>
                   ))}
                 </select>
@@ -4388,9 +4496,9 @@ function FormModal({
             {identityError || error}
           </p>
         )}
-        <div className="flex justify-end gap-2 border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
+        <div className="flex flex-wrap justify-end gap-2 border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
           <button type="button" disabled={saving} className="j-btn" onClick={onClose}>
-            取消
+            {tr("cancel")}
           </button>
           <button
             disabled={
@@ -4399,20 +4507,20 @@ function FormModal({
               (type === "task" && !values.repository) ||
               (type === "server" && !identify && !window.isSecureContext)
             }
-            className="j-btn j-btn-primary"
+            className="j-btn j-btn-primary max-[420px]:h-auto max-[420px]:min-h-9 max-[420px]:whitespace-normal"
             type="submit"
           >
             {checking
-              ? "连接中…"
+              ? tr("connecting")
               : identify
-                ? "读取服务器身份"
+                ? tr("readServerIdentity")
                 : saving
-                  ? "创建中…"
+                  ? tr("creating")
                   : type === "server"
-                    ? "登录并添加"
+                    ? tr("signInAndAdd")
                     : type === "model" && data.identity?.is_superadmin
-                      ? "保存并选择适配方案"
-                      : "创建"}
+                      ? tr("saveAndChooseAnEvaluationPlan")
+                      : tr("create")}
           </button>
         </div>
       </form>
@@ -4431,11 +4539,27 @@ function Field({ label, children, full = false }: { label: string; children: Rea
 }
 
 export default function JewelApp() {
+  return (
+    <LanguageProvider>
+      <Application />
+    </LanguageProvider>
+  );
+}
+function Application() {
+  const { tr, diagnostic } = useLanguage();
   const [path, setPath] = useState("/");
   const [data, setData] = useState<DataState>(EMPTY_DATA);
   const [detail, setDetail] = useState<DetailState>(null);
   const [prDetail, setPrDetail] = useState<PrDetailState>(null);
-  const [apiError, setApiError] = useState<string | null>(null);
+  const [failure, setApiError] = useState<Error | Message | null>(null);
+  const apiError =
+    failure instanceof ApiError && typeof failure.code === "string"
+      ? diagnostic(failure.code)
+      : failure instanceof Error
+        ? diagnostic(failure.message)
+        : failure
+          ? tr(failure)
+          : null;
   const [token, setToken] = useState("");
   const [tokenInput, setTokenInput] = useState("");
   const [modal, setModal] = useState<ModalName | null>(null);
@@ -4476,7 +4600,13 @@ export default function JewelApp() {
       early = window.jewelBootstrap?.(currentToken);
       delete window.jewelBootstrap;
     }
-    const response = (await early) ?? (await fetch(endpoint, { ...options, headers }));
+    const response =
+      (await early) ??
+      (await fetch(endpoint, { ...options, headers }).catch((error) => {
+        if (error instanceof TypeError) throw new ApiError("Failed to fetch", 0);
+        if (error?.name === "TimeoutError") throw new ApiError("signal timed out", 0);
+        throw error;
+      }));
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       if (
@@ -4492,7 +4622,7 @@ export default function JewelApp() {
         if (currentToken) localStorage.removeItem("jewel_token");
         window.location.hash = "/login";
       }
-      throw new Error(typeof body.error === "string" ? body.error : `HTTP ${response.status}`);
+      throw new ApiError(body.error, response.status);
     }
     return body as T;
   }, []);
@@ -4503,23 +4633,27 @@ export default function JewelApp() {
     try {
       const snapshot = await api<DataState>("/api/v1/bootstrap", { signal: AbortSignal.timeout(12000) });
       if (version !== loadVersion.current || session !== localStorage.getItem("jewel_token")) return;
-      if (!snapshot.status) throw new Error("加载失败，请重试。");
+      if (!snapshot.status) {
+        setApiError("couldNotLoadDataTryAgain");
+        return;
+      }
       setData(snapshot);
       setMustChangePassword(false);
       setApiError(null);
       if (window.location.hash === "#/login") window.location.hash = "/";
     } catch (error) {
       if (version !== loadVersion.current) return;
-      const message = error instanceof Error ? error.message : "API 请求失败";
-      const authenticationError = message.includes("authentication") || message.includes("401");
-      const passwordChangeRequired = message.includes("password change required");
+      const authenticationError = error instanceof ApiError && error.status === 401;
+      const passwordChangeRequired = error instanceof ApiError && error.code === "password change required";
       setMustChangePassword(passwordChangeRequired);
       setApiError(
         authenticationError
-          ? "请使用管理员账号登录，或使用部署令牌连接。"
+          ? "signInWithAnAdministratorAccountOr"
           : passwordChangeRequired
-            ? "请先修改首次登录凭据。"
-            : message,
+            ? "changeTheInitialCredentialsFirst"
+            : error instanceof Error
+              ? error
+              : "apiRequestFailed",
       );
       if (passwordChangeRequired && window.location.hash !== "#/settings") window.location.hash = "#/settings";
       else if (authenticationError && window.location.hash !== "#/login") window.location.hash = "#/login";
@@ -4582,7 +4716,7 @@ export default function JewelApp() {
     const storedTheme = localStorage.getItem("jewel_theme");
     setToken(storedToken);
     if (storedTheme === "dark") setTheme("dark");
-    const finish = finishOAuth(api);
+    const finish = finishOAuth(api, tr);
     readRoute();
     const changed = (event: StorageEvent) => {
       if (event.key === "jewel_token" || event.key === null) location.reload();
@@ -4592,7 +4726,7 @@ export default function JewelApp() {
     if (finish)
       void finish.catch(async (e) => {
         if (storedToken) await load();
-        setApiError(e instanceof Error ? e.message : "授权失败");
+        setApiError(e instanceof Error ? e : "authorizationFailed");
         setLoaded(true);
       });
     else if (storedToken) void load();
@@ -4698,7 +4832,7 @@ export default function JewelApp() {
       else if (window.location.hash === "#/login") window.location.hash = "#/";
       await load();
     } catch (error) {
-      setApiError(error instanceof Error ? error.message : "登录失败");
+      setApiError(error instanceof Error ? error : "signInFailed");
     }
   };
   const changePassword = async (username: string, password: string) => {
@@ -4709,7 +4843,7 @@ export default function JewelApp() {
       window.location.hash = "#/";
       await load();
     } catch (error) {
-      setApiError(error instanceof Error ? error.message : "修改凭据失败");
+      setApiError(error instanceof Error ? error : "couldNotUpdateCredentials");
     }
   };
   const submit = async (type: "task" | "repo" | "server" | "model", payload: FormPayload) => {
@@ -4726,12 +4860,12 @@ export default function JewelApp() {
             `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/models`,
           );
           const coder = bindings.items.find((m) => m.role === "coder");
-          if (!coder && payload.mode === "group") throw new Error("请先在仓库设置中绑定工作模型，再创建群组任务。");
+          if (!coder && payload.mode === "group") throw new Error(tr("assignACodingModelInRepositorySettings"));
           if (
             payload.merge_policy === "auto" &&
             (!coder || !bindings.items.some((m) => m.role === "reviewer" && m.model_id !== coder.model_id))
           )
-            throw new Error("请先在仓库设置中绑定不同的工作和审校模型，再选择自动合并。");
+            throw new Error(tr("assignDifferentCodingAndReviewModelsIn"));
         }
         const task = await api<Task>("/api/v1/tasks", {
           method: "POST",
@@ -4787,7 +4921,7 @@ export default function JewelApp() {
         try {
           await probeServer(row.id);
         } catch {
-          setApiError("已添加服务器，但能力探测失败。请确认已安装 ~/.jewel/bin/jewel-node 后重试。");
+          setApiError("serverAddedButTheCapabilityCheckFailed");
         }
         return;
       }
@@ -4799,24 +4933,24 @@ export default function JewelApp() {
       await load();
       window.location.hash = destination;
     } catch (error) {
-      setFormError(error instanceof Error ? error.message : "操作失败");
+      setFormError(error instanceof Error ? error.message : tr("operationFailed"));
     } finally {
       setSaving(false);
     }
   };
   const transition = async (id: string, state: string) => {
     try {
-      if (state === "Cancelled" && !window.confirm("确认取消此 Run？此操作无法撤销。")) return;
+      if (state === "Cancelled" && !window.confirm(tr("cancelThisRunThisCannotBeUndone"))) return;
       if (state === "dispatch") await api(`/api/v1/runs/${encodeURIComponent(id)}/dispatch`, { method: "POST" });
       else
         await api(`/api/v1/runs/${encodeURIComponent(id)}/transition`, {
           method: "POST",
-          body: JSON.stringify({ state, message: `界面操作：${state}` }),
+          body: JSON.stringify({ state, message: JSON.stringify({ kind: "ui.transition", state }) }),
         });
       await load();
       await loadRun(id);
     } catch (error) {
-      setApiError(error instanceof Error ? error.message : "状态更新失败");
+      setApiError(error instanceof Error ? error : "couldNotUpdateStatus");
     }
   };
   const takeover = async (id: string) => {
@@ -4828,11 +4962,11 @@ export default function JewelApp() {
       await load();
       await loadRun(id);
     } catch (error) {
-      setApiError(error instanceof Error ? error.message : "takeover failed");
+      setApiError(error instanceof Error ? error : "takeoverFailed");
     }
   };
   const returnTakeover = async (id: string) => {
-    const note = window.prompt("归还工作区，填写交接备注（可选）", "");
+    const note = window.prompt(tr("returnWorkspaceAddAnOptionalHandoffNote"), "");
     if (note === null) return;
     try {
       await api(`/api/v1/runs/${encodeURIComponent(id)}/takeover/return`, {
@@ -4842,7 +4976,7 @@ export default function JewelApp() {
       await load();
       await loadRun(id);
     } catch (error) {
-      setApiError(error instanceof Error ? error.message : "return failed");
+      setApiError(error instanceof Error ? error : "couldNotReturnWorkspace");
     }
   };
   const review = async (id: string, decision: string, body: string, { source_oid, target_oid }: DiffSummary) => {
@@ -4871,11 +5005,14 @@ export default function JewelApp() {
   if (loaded && !token)
     return (
       <main className="px-4">
+        <div className="flex justify-end pt-4">
+          <LanguagePicker />
+        </div>
         <LoginPage api={api} onLogin={login} onToken={() => setModal("token")} error={apiError} />
         {tokenDialog}
       </main>
     );
-  const username = data.identity?.user.username || (data.status ? "API 令牌" : "");
+  const username = data.identity?.user.username || (data.status ? tr("apiToken") : "");
   const settings = (
     <SettingsPage
       api={data.identity ? api : undefined}
@@ -4895,9 +5032,9 @@ export default function JewelApp() {
     >
       <span className="flex-1 break-words">{apiError}</span>
       <button className="j-btn j-btn-sm" onClick={() => void load()}>
-        刷新
+        {tr("refresh")}
       </button>
-      <button aria-label="关闭提示" onClick={() => setApiError(null)}>
+      <button aria-label={tr("dismiss")} onClick={() => setApiError(null)}>
         ×
       </button>
     </div>
@@ -4905,6 +5042,9 @@ export default function JewelApp() {
   if (mustChangePassword)
     return (
       <main className="mx-auto max-w-3xl p-5">
+        <div className="flex justify-end">
+          <LanguagePicker />
+        </div>
         {notice}
         {settings}
         {tokenDialog}
@@ -4917,7 +5057,7 @@ export default function JewelApp() {
     content = <RunsPage data={data} onNewTask={() => setModal("task")} filter={filter} setFilter={setFilter} />;
   else if (path.startsWith("/run/"))
     content = detailError ? (
-      <Empty title="无法读取 Run" detail={detailError} />
+      <Empty title={tr("cannotLoadRun")} detail={detailError} />
     ) : !detail || detail.run.id !== decodeURIComponent(path.slice(5)) ? (
       <PageSkeleton />
     ) : (
@@ -4952,7 +5092,7 @@ export default function JewelApp() {
   else if (path.startsWith("/pr/"))
     content =
       detailError && prDetail?.pullRequest.id !== decodeURIComponent(path.slice(4)) ? (
-        <Empty title="无法读取拉取请求" detail={detailError} />
+        <Empty title={tr("cannotLoadPullRequest")} detail={detailError} />
       ) : prDetail?.pullRequest.id !== decodeURIComponent(path.slice(4)) ? (
         <PageSkeleton />
       ) : (
@@ -4972,7 +5112,7 @@ export default function JewelApp() {
     content = data.identity?.is_superadmin ? (
       <ProxyPanel api={api} servers={data.servers} />
     ) : (
-      <Empty title="需要超级管理员权限" />
+      <Empty title={tr("superAdministratorAccessRequired")} />
     );
   else if (/^\/servers\/[^/]+\/engine$/.test(path)) {
     const server = data.servers.find((s) => s.id === path.split("/")[2] && s.role === "deploy");
@@ -4980,7 +5120,7 @@ export default function JewelApp() {
       server && data.identity?.is_superadmin ? (
         <EnginePanel key={server.id} server={server} api={api} />
       ) : (
-        <Empty title="无法访问部署机" detail="请检查服务器状态和管理员权限。" />
+        <Empty title={tr("cannotAccessDeploymentHost")} detail={tr("checkServerStatusAndAdministratorPermissions")} />
       );
   } else if (path === "/models" || /^\/models\/[^/]+\/adapt$/.test(path))
     content = (
@@ -4994,11 +5134,11 @@ export default function JewelApp() {
   else
     content = (
       <Empty
-        title="页面不存在"
-        detail="请从左侧导航返回工作台。"
+        title={tr("pageNotFound")}
+        detail={tr("returnToTheDashboardUsingTheNavigation")}
         action={
           <a className="j-btn j-btn-primary j-btn-sm" href="#/">
-            返回工作台
+            {tr("backToDashboard")}
           </a>
         }
       />

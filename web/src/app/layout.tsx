@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import "./globals.css";
 
-export const metadata: Metadata = { title: "Jewel", description: "Agent 编辑、审校、合并、部署一体化代码托管平台" };
+export const metadata: Metadata = { title: "Jewel", description: "集智能体编辑、审校、合并与部署于一体的代码托管平台" };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
@@ -13,6 +13,8 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
           (() => {
             try {
               const html = document.documentElement;
+              const locale = localStorage.getItem('jewel_locale');
+              if (locale === 'zh-TW' || locale === 'en') html.lang = locale;
               if (localStorage.jewel_theme === 'dark') html.dataset.theme = 'dark';
               const token = localStorage.getItem('jewel_token');
               if (!token || location.pathname !== '/') return;

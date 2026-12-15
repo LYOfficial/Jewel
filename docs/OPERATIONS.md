@@ -19,6 +19,14 @@ This builds images, runs a privileged nested demo Engine, checks the temporary
 project for fixture key leakage, then removes its volumes. The Compose acceptance
 workflow runs this suite for code pushes to main and on manual dispatch.
 
+## Interface language
+
+Use the language menu at the top right of the sign-in page or the workspace
+to choose 简体中文, 繁體中文 or English. This browser stores `jewel_locale`
+for the current origin and shares changes with its other tabs. Changing the
+language preserves form values and the current page. Repository content,
+user-written text and raw logs are displayed as supplied.
+
 ## Git over SSH
 
 Git SSH is off by default. Use a dedicated persistent OpenSSH host key,

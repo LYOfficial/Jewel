@@ -123,9 +123,10 @@ class Forge(oauth['Provider']):
                 self.send_header('Retry-After', '1')
                 self.end_headers()
                 return
-            return self.reply([dict(row, id=303, number=8, title='old PR', merged_at=WHEN,
-                                    head=dict(ref='deleted', sha=git(self.src, 'rev-parse', 'dev').decode().strip()),
-                                    base=dict(ref='trunk'))])
+            pull = dict(row, id=303, number=8, title='old PR', merged_at=WHEN,
+                        head=dict(ref='deleted', sha=git(self.src, 'rev-parse', 'dev').decode().strip()),
+                        base=dict(ref='trunk'))
+            return self.reply([pull, dict(pull, id=304, number=9, title='historic open PR', state='open', merged_at=None)])
         if suffix.endswith('/comments'):
             return self.reply([dict(id=401, user=OTHER, body='historic comment', created_at=WHEN)])
         if suffix.endswith('/reviews'):
@@ -198,8 +199,9 @@ def exercise(directory, admin):
         assert len(comments) == 1 and comments[0]['original_login'] == 'visitor' and not comments[0]['local_author']
         api(f'repositories/admin/one-{provider}/issues', dict(title='x', author='another'), admin, 422)
         pulls = [p for p in api('pull-requests', token=admin)['items'] if p['source_provider'] == provider]
-        assert len(pulls) == 2 and all(p['state'] == 'merged' and p['original_number'] == '8' for p in pulls)
-        pr = 'pull-requests/' + pulls[0]['id']
+        assert sorted((p['original_number'], p['state']) for p in pulls) == [('8', 'merged')]*2 + [('9', 'open')]*2
+        assert api('notifications', token=admin)['total'] == 0
+        pr = 'pull-requests/' + next(p['id'] for p in pulls if p['original_number'] == '8')
         assert len(api(pr + '/history', token=admin)['items']) == (3 if provider == 'github' else 1)
         api(pr + '/merge', {}, admin, 409)
         preview = api('import-jobs/preview', plan, admin)
@@ -209,7 +211,7 @@ def exercise(directory, admin):
         print(provider, 'personal + org, real Git refs, signatures, PR/Issue history, rate limits, attribution and idempotence OK')
     assert Forge.attempts[('api.github.com', '/repos/writer/one/issues')] == 1
     with sqlite3.connect(directory / 'jewel.db') as db:
-        for table in ['import_queue', 'import_pages', 'tasks', 'runs', 'jobs', 'reviews', 'deployments']:
+        for table in ['import_queue', 'import_pages', 'tasks', 'runs', 'jobs', 'reviews', 'deployments', 'notification_items']:
             assert db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0, table
         assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 4
     db.close()

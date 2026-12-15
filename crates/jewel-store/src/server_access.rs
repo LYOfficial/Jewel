@@ -55,6 +55,15 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
             SELECT 1 FROM authorized_run_servers a WHERE a.run_id=j.run_id AND a.user_id=j.delegated_by
             AND a.can_use AND (j.runner_server_id IS NULL OR j.runner_server_id=a.server_id))")
         .execute(pool).await?;
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS authorized_deployments AS
+        SELECT d.id AS deployment_id,g.user_id,p.run_id AS visible_run FROM deployments d
+        JOIN server_grants g ON g.server_id=d.server_id
+        LEFT JOIN personal_runs p ON p.run_id=d.run_id AND p.user_id=g.user_id
+        WHERE g.operate OR g.manage OR (g.deploy AND p.user_id IS NOT NULL)",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -172,14 +181,47 @@ impl Store {
     pub async fn visible_deployments(
         &self,
         auth: Option<&AuthUserRecord>,
-    ) -> Result<Vec<DeploymentRecord>, StoreError> {
+    ) -> Result<Vec<DeploymentRecord<Option<String>>>, StoreError> {
         // The instance automation token retains read access for release monitoring.
         let Some(user) = auth.filter(|u| !u.is_superadmin) else {
-            return self.deployments().await;
+            return Ok(
+                sqlx::query_as("SELECT * FROM deployments ORDER BY created_at DESC")
+                    .fetch_all(&self.pool)
+                    .await?,
+            );
         };
-        Ok(sqlx::query_as("SELECT d.* FROM deployments d JOIN server_grants g ON g.server_id=d.server_id
-            WHERE g.user_id=? AND (g.operate OR g.manage OR (g.deploy AND EXISTS(SELECT 1 FROM personal_runs p WHERE p.run_id=d.run_id AND p.user_id=g.user_id))) ORDER BY d.created_at DESC")
-            .bind(&user.user.id).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as(
+            "SELECT d.id,a.visible_run AS run_id,d.server_id,d.revision,d.state,d.health,d.rollback_revision,d.created_at,d.updated_at
+            FROM deployments d JOIN authorized_deployments a ON a.deployment_id=d.id
+            WHERE a.user_id=? ORDER BY d.created_at DESC",
+        )
+        .bind(&user.user.id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn visible_deployment(
+        &self,
+        id: &str,
+        auth: Option<&AuthUserRecord>,
+    ) -> Result<DeploymentRecord<Option<String>>, StoreError> {
+        let Some(user) = auth.filter(|u| !u.is_superadmin) else {
+            return sqlx::query_as("SELECT * FROM deployments WHERE id=?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(StoreError::NotFound);
+        };
+        sqlx::query_as(
+            "SELECT d.id,a.visible_run AS run_id,d.server_id,d.revision,d.state,d.health,d.rollback_revision,d.created_at,d.updated_at
+            FROM deployments d JOIN authorized_deployments a ON a.deployment_id=d.id
+            WHERE a.user_id=? AND d.id=?",
+        )
+        .bind(&user.user.id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)
     }
 
     pub async fn server_grant(&self, server: &str, user: &str) -> Result<ServerGrant, StoreError> {

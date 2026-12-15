@@ -33,6 +33,8 @@ pub use merge_pool::Candidate;
 mod merge_journal;
 pub use merge_journal::{MergeIntent, PreparedMerge};
 mod models;
+mod notifications;
+pub use notifications::{Inbox, Notification};
 mod oauth;
 mod path_approvals;
 pub use path_approvals::{MergePaths, PathApproval, PathPolicy};
@@ -324,9 +326,9 @@ pub struct RunChildRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
-pub struct DeploymentRecord {
+pub struct DeploymentRecord<RunId = String> {
     pub id: String,
-    pub run_id: String,
+    pub run_id: RunId,
     pub server_id: String,
     pub revision: String,
     pub state: String,
@@ -801,6 +803,7 @@ impl Store {
         git_access::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
+        notifications::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v5 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
@@ -1948,6 +1951,7 @@ impl Store {
             if auto {
                 sqlx::query("INSERT OR REPLACE INTO merge_signature_wait(pr_id,job_id) SELECT pr_id,job_id FROM merge_candidates WHERE pr_id=?")
                     .bind(id).execute(&mut *transaction).await?;
+                Self::notify_signers(&mut transaction, id, &approvals).await?;
                 transaction.commit().await?;
             }
             return Err(StoreError::PathApprovalRequired);
@@ -4809,6 +4813,43 @@ mod tests {
             Err(StoreError::PathApprovalRequired)
         ));
         assert!(store.merge_candidate(&prs[0]).await?.awaiting_signatures);
+        // Simulate a pre-inbox database with an existing successful check parked
+        // for signatures. Only the first upgrade may wake this candidate.
+        sqlx::raw_sql("DROP TRIGGER notify_run; DROP TRIGGER notify_job;
+            DROP TRIGGER notify_deployment; DROP TRIGGER notify_new_pull;
+            DROP TRIGGER notify_pull; DROP TRIGGER notify_signature; DROP TRIGGER retire_signature;
+            DROP TABLE notification_signers; DROP TABLE notification_reads; DROP TABLE notification_items;")
+            .execute(store.pool()).await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let candidate = store.merge_candidates().await?.remove(0);
+        assert_eq!(candidate.job_id.as_ref(), Some(&retry));
+        assert!(!candidate.awaiting_signatures);
+        assert!(matches!(
+            store
+                .merge_checked(&prs[0], "one", "base", Some("tree1"), &evidence, || panic!(
+                    "migration must not waive approval"
+                ))
+                .await,
+            Err(StoreError::PathApprovalRequired)
+        ));
+        let inbox = store.notifications(&admin, 1, 10, false).await?;
+        assert_eq!(inbox.total, 1);
+        assert_eq!(inbox.items[0].kind, "signature");
+        assert_eq!(inbox.items[0].resource, prs[0]);
+        assert_eq!(
+            store
+                .read_notifications(&admin, &[inbox.items[0].id.clone()])
+                .await?,
+            1
+        );
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.notifications(&admin, 1, 10, true).await?.unread, 0);
+        assert_eq!(
+            store.notifications(&admin, 1, 10, false).await?.items[0].id,
+            inbox.items[0].id
+        );
         assert_eq!(store.merge_candidates().await?[0].run_id, "two");
         store
             .create_review(
@@ -4824,6 +4865,13 @@ mod tests {
             )
             .await?;
         assert_eq!(store.merge_candidates().await?[0].run_id, "one");
+        assert_eq!(store.notifications(&admin, 1, 10, false).await?.total, 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notification_reads")
+                .fetch_one(store.pool())
+                .await?,
+            0
+        );
         store
             .merge_checked(&prs[0], "one", "base", Some("tree1"), &evidence, || {
                 Ok("newbase".into())

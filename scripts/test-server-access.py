@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Server grants, personal repository boundaries and first sign-in on a disposable instance."""
 import json
+import os
 import runpy
 import secrets
 import sqlite3
@@ -124,7 +125,12 @@ def check_path_approvals(directory, base, page, member, admin, user):
     assert [(r['username'], r['platform'], r['approved']) for r in diff['path_approvals']['items']] == [
         ('admin', True, False), ('alice', False, False)]
     url = base + '/#/pr/' + pr
-    member.goto(url)
+    item, = [i for i in api('notifications', token=user)['items'] if i['resource'] == pr]
+    assert item['kind'] == 'review' and item['unread']
+    member.goto(base + '/#/')
+    member.reload()
+    member.locator(f'a[href="#/pr/{pr}"]').filter(has_text=m['inboxReview']).click()
+    expect(member).to_have_url(url)
     expect(member.get_by_text(m['platformRule'], exact=True)).to_be_visible()
     with member.expect_response(base + '/api/v1/' + path + '/reviews') as review:
         member.get_by_role('button', name=m['terms']['approve'], exact=True).click()
@@ -144,11 +150,142 @@ def check_path_approvals(directory, base, page, member, admin, user):
     expect(page.locator('.j-diff-file h3').filter(has_text=m['binaryFile'])).to_have_count(2)
     expect(page.locator('.j-diff-line[data-side=target] code')).to_have_text('-unrelated/ @alice')
     assert git('--git-dir=' + str(repo), 'rev-parse', 'main^1') == before
+    assert all(i['resource'] != pr for i in api('notifications', token=user)['items'])
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         entry = json.loads(db.execute("SELECT event FROM audit_log WHERE event LIKE '%pull_request.merged%' ORDER BY id DESC LIMIT 1").fetchone()[0])
         assert entry['id'] == pr and len(entry['path_approvals']) == 2
         assert all(r['approved'] for r in entry['path_approvals'])
     print('Mobile path approvals: binary rename, rule deletion, missing approval, two signatures and merge audit OK')
+
+
+def check_notifications(directory, base, member, admin, user, manager, run, extra, job):
+    api('notifications', token=fixture['STATIC'], status=403)
+    api('notifications/read', dict(ids=['0'*32]), fixture['STATIC'], 403)
+    for query in ('page=0', 'limit=51', 'limit=0'):
+        api('notifications?' + query, token=user, status=400)
+    for ids in ([], ['bad'], ['0'*32]*51):
+        api('notifications/read', dict(ids=ids), user, 400)
+    # A completed dispatcher attempt in the disposable database, with the
+    # existing delegated job, its original workflow and its real grants.
+    job_id = job.split('/')[1]
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE jobs SET state='failed',finished_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
+    inbox = api('notifications', token=user)
+    assert inbox == api('bootstrap', token=user)['inbox']
+    assert inbox['unread'] == inbox['total'] == 2, inbox
+    first, second = inbox['items']
+    assert (first['kind'], first['resource'], first['run_id']) == ('job', job_id, run)
+    assert second['resource'] == extra and second['state'] == 'NeedsHuman'
+    assert api('notifications?limit=1&page=2', token=user)['items'] == [second]
+    assert api('notifications', token=manager)['total'] == 0
+    receipt = dict(ids=[first['id']])
+    assert not api('notifications/read', receipt, manager)['changed']
+    page = member.context.new_page()
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.goto(base)
+    bell = page.get_by_role('button', name=m['notifications'], exact=True)
+    expect(bell).to_have_attribute('title', m['inboxUnread'].format(2))
+    bell.click()
+    dialog = page.get_by_role('dialog', name=m['notificationsLabel'])
+    expect(dialog.get_by_role('link')).to_have_count(2)
+    route = base + '/api/v1/notifications?limit=10&page=1&unread=false'
+    page.route(route, lambda req: req.fulfill(status=503, json={}), times=1)
+    dialog.get_by_role('button', name=m['refresh']).click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['inboxRefreshFailed'])
+    expect(dialog.get_by_role('link')).to_have_count(0)
+    with page.expect_response(route) as restored:
+        page.context.set_offline(True)
+        page.context.set_offline(False)
+    assert restored.value.headers['cache-control'] == 'private, no-store'
+    expect(dialog.get_by_role('link')).to_have_count(2)
+    if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+        page.screenshot(path=Path(folder) / 'inbox-desktop.png')
+    dialog.get_by_role('button', name=m['inboxRead'] + ' · ' + first['title'], exact=True).click()
+    dialog.get_by_role('button', name=m['inboxUnread'].format(1)).click()
+    expect(dialog.get_by_role('link')).to_have_count(1)
+    assert not api('notifications/read', receipt, user)['changed']
+    assert api('notifications', token=admin)['unread'] == 2
+    dialog.get_by_role('button', name=m['inboxPageRead']).click()
+    expect(dialog.get_by_text(m['inboxEmpty'])).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(dialog).to_have_count(0)
+    expect(bell).to_be_focused()
+    page.reload()
+    expect(bell).to_have_attribute('title', m['inboxUnread'].format(0))
+    with page.expect_request(base + '/api/v1/' + job + '/logs/stream'):
+        page.locator(f'a[href="#/run/{run}?job={job_id}"]').click()
+    expect(page.locator('button[aria-expanded=true]').filter(has_text=first['title'])).to_be_visible()
+    page.close()
+    print('Inbox: authorized job link, pagination, receipts, reload, keyboard and cross-account isolation OK')
+
+
+def check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob):
+    permissions = 'servers/' + target + '/permissions'
+    api(permissions, grant(bob, operate=True), admin)
+    ids = []
+    for index in range(11):
+        deployment = api('deployments', dict(run_id=run, server_id=target, revision=f'release-{index}',
+                         rollback_revision='previous-release', health='failed'), admin, 201)['id']
+        ids.append(deployment)
+        api('deployments/' + deployment + '/state', dict(state='failed'), admin)
+    before = api('notifications', token=user)['items'][0]
+    api('deployments/' + ids[-1] + '/state', dict(state='rolled_back'), admin)
+    after = api('notifications', token=user)['items'][0]
+    assert before['id'] != after['id'] and after['state'] == 'rolled_back' and after['run_id'] == run
+    assert not api('notifications/read', dict(ids=[before['id']]), user)['changed']
+    operator = api('notifications', token=manager)
+    assert operator['total'] == 11 and all(i['run_id'] is None and i['kind'] == 'deployment' for i in operator['items'])
+    detail = 'deployments/' + ids[-1]
+    assert api(detail, token=manager)['run_id'] is None
+    assert api(detail, token=user)['run_id'] == run
+    assert all(d['run_id'] is None for d in api('deployments', token=manager)['items'])
+    assert all(d['run_id'] is None for d in api('bootstrap', token=manager)['deployments'])
+    page = member.context.new_page()
+    page.set_viewport_size(dict(width=360, height=740))
+    page.goto(base)
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        menu = page.get_by_role('button', name=messages['moreNavigation'])
+        menu.click()
+        if lang == 'zh-TW':
+            page.get_by_role('button', name=messages['switchTheme']).click()
+            expect(page.locator('html')).to_have_attribute('data-theme', 'dark')
+            menu.click()
+        page.get_by_role('button', name=messages['notifications']).click()
+        dialog = page.get_by_role('dialog')
+        expect(dialog.get_by_role('link')).to_have_count(10)
+        assert dialog.evaluate('el=>el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().bottom<=innerHeight')
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(folder) / f'inbox-{lang}.png')
+        dialog.get_by_role('button', name=messages['inboxNext']).click()
+        expect(dialog.get_by_role('link')).to_have_count(1)
+        dialog.get_by_role('button', name=messages['inboxPrevious']).click()
+        expect(dialog.locator(f'a[href="#/deploys/{ids[-1]}"]')).to_contain_text(messages['terms']['rolled_back'])
+        if lang != 'zh-CN':
+            page.keyboard.press('Escape')
+            expect(menu).to_be_focused()
+    page.route(base + '/api/v1/' + detail, lambda req: req.fulfill(status=503, json={}), times=1)
+    dialog.locator(f'a[href="#/deploys/{ids[-1]}"]').click()
+    page.get_by_role('button', name=m['retry'], exact=True).click()
+    expect(page.get_by_text('previous-release')).to_be_visible()
+    expect(page.locator(f'a[href="#/run/{run}"]')).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.locator('a[href="#/deploys"]').filter(has_text=m['deploymentHistory']).click()
+    cards = page.locator('a[href^="#/deploys/"]:visible')
+    expect(cards).to_have_count(11)
+    page.locator(f'a[href="#/deploys/{ids[-1]}"]:visible').click()
+    expect(page.get_by_text('previous-release')).to_be_visible()
+    api(permissions, grant(alice), admin)
+    api(permissions, grant(bob), admin)
+    page.reload()
+    expect(page.get_by_text(m['inboxExpired'])).to_be_visible()
+    page.close()
+    for token in (manager, user):
+        api(detail, token=token, status=404)
+        assert api('notifications', token=token)['total'] == 0
+        assert not api('notifications/read', dict(ids=[after['id']]), token)['changed']
+    print('Deployment inbox: replacement, rollback, operator scope, mobile paging, three locales and revocation OK')
 
 
 def exercise(directory, admin, password, browser):
@@ -312,6 +449,7 @@ def exercise(directory, admin, password, browser):
     print('Run audit actor, reason replay, rejected transition and external audit isolation OK')
     check_takeover(directory, base, page, member, path, admin, user, static, audit_user, alice)
     api(transitions, dict(state='NeedsHuman', message='inspect'), admin)
+    check_notifications(directory, base, member, admin, user, manager, run, extra, job)
     inspection = page.context.new_page()
     inspection.goto(base + '/#/run/' + extra)
     inspection.once('dialog', lambda d: d.accept())
@@ -326,6 +464,7 @@ def exercise(directory, admin, password, browser):
     for suffix in ('', '/logs', '/logs/stream', '/artifacts'):
         api(job + suffix, token=user, status=403)
     assert api(path + '/jobs', token=user)['items'] == []
+    assert api('notifications', token=user)['total'] == 0
     assert len(api(path + '/jobs', token=static)['items']) == 1
     assert not errors, errors
     print('Mobile grant and revoke, delegated presubmit and log visibility OK')
@@ -349,6 +488,8 @@ def exercise(directory, admin, password, browser):
     api(path + '/release', token=admin, status=404)
     print('Managed release binding and pre-merge revocation OK')
     check_path_approvals(directory, base, page, member, admin, user)
+    api(deploy_permissions, grant(alice, deploy=True), admin)
+    check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id)
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.

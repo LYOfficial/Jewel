@@ -182,6 +182,8 @@ async fn serve() -> Result<()> {
             get(bootstrap).layer(axum::Extension(status.clone())),
         )
         .route("/api/v1/status", get(move || async move { Json(status) }))
+        .route("/api/v1/notifications", get(notifications))
+        .route("/api/v1/notifications/read", post(read_notifications))
         .route("/_next/{*path}", get(next_asset))
         .route("/logo.svg", get(logo))
         .route("/favicon.ico", get(logo))
@@ -399,6 +401,7 @@ async fn serve() -> Result<()> {
             "/api/v1/deployments",
             get(list_deployments).post(create_deployment),
         )
+        .route("/api/v1/deployments/{id}", get(get_deployment))
         .route(
             "/api/v1/deployments/{id}/state",
             post(update_deployment_state),
@@ -662,6 +665,60 @@ async fn auth_me(State(store): State<Store>, headers: HeaderMap) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotificationQuery {
+    page: Option<u32>,
+    limit: Option<u32>,
+    unread: Option<bool>,
+}
+
+async fn notifications(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    Query(query): Query<NotificationQuery>,
+) -> Response {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    match store
+        .notifications(
+            &user.user.id,
+            query.page.unwrap_or(1),
+            query.limit.unwrap_or(12),
+            query.unread.unwrap_or(false),
+        )
+        .await
+    {
+        Ok(inbox) => ([(header::CACHE_CONTROL, "private, no-store")], Json(inbox)).into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadNotifications {
+    ids: Vec<String>,
+}
+
+async fn read_notifications(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    Json(input): Json<ReadNotifications>,
+) -> Response {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    match store.read_notifications(&user.user.id, &input.ids).await {
+        Ok(changed) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"changed":changed})),
+        )
+            .into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
 // Use the authenticated request identity and the same public records as the
 // list endpoints. One round trip, including on HTTP/1.1 with limited sockets.
 async fn bootstrap(
@@ -678,6 +735,15 @@ async fn bootstrap(
         store.visible_models(member),
         store.visible_deployments(identity.as_deref()),
         store.pull_requests(),
+        async {
+            match identity.as_deref() {
+                Some(user) => store
+                    .notifications(&user.user.id, 1, 5, false)
+                    .await
+                    .map(Some),
+                None => Ok(None),
+            }
+        },
         async {
             if member.is_some() {
                 Ok(vec![])
@@ -702,6 +768,7 @@ async fn bootstrap(
             models,
             deployments,
             mut pulls,
+            inbox,
             users,
             organizations,
         )) => {
@@ -716,7 +783,7 @@ async fn bootstrap(
                     json!({"identity":identity.map(|auth| auth.0), "status":status,
                 "repositories":repositories, "tasks":tasks, "runs":runs, "servers":servers,
                 "models":models, "deployments":deployments, "pullRequests":pulls,
-                "users":users, "organizations":organizations}),
+                "users":users, "organizations":organizations, "inbox":inbox}),
                 ),
             )
                 .into_response()
@@ -3670,6 +3737,17 @@ async fn list_deployments(
 ) -> impl IntoResponse {
     match store.visible_deployments(auth.as_deref()).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn get_deployment(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    Path(id): Path<String>,
+) -> Response {
+    match store.visible_deployment(&id, auth.as_deref()).await {
+        Ok(item) => ([(header::CACHE_CONTROL, "private, no-store")], Json(item)).into_response(),
         Err(error) => store_error(error),
     }
 }

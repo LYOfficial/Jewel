@@ -124,7 +124,10 @@ pub(super) async fn authorize(
         ["runs", id, ..] => store.task_for_run(id).await?.repository_owner == *owner,
         ["issues", id, ..] => store.issue(id).await?.repository_owner == *owner,
         ["pull-requests", id, ..] => store.pull_request(id).await?.repository_owner == *owner,
-        ["status" | "bootstrap" | "models" | "servers" | "deployments" | "runs"] => !write,
+        ["notifications", "read"] => write,
+        ["deployments", _] => !write,
+        ["status" | "bootstrap" | "models" | "servers" | "deployments" | "runs"
+        | "notifications"] => !write,
         ["tasks" | "repositories" | "pull-requests"] => true,
         ["auth" | "git-keys" | "ssh-keys" | "external-identities" | "import-jobs", ..] => true,
         _ => false,

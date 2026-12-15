@@ -33,6 +33,7 @@ import type { GroupEventData } from "./GroupHistory";
 import type { Anchor, DiffFile, Review } from "./ReviewDiff";
 import { PersonalKeys } from "./PersonalKeys";
 import { InstallApp, useInstallApp } from "./InstallApp";
+import { InboxDialog, InboxLink, useInbox, type Inbox } from "./Inbox";
 import { ProbeHistory } from "./ProbeHistory";
 import { MemberForm, ReleaseTarget, ServerAccess, type Grant } from "./ServerAccess";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
@@ -172,7 +173,7 @@ type Model = {
 };
 type Deployment = {
   id: string;
-  run_id: string;
+  run_id: string | null;
   server_id: string;
   revision: string;
   state: string;
@@ -229,6 +230,7 @@ type FormModalName = "task" | "repo" | "server" | "model";
 type ModalName = FormModalName | "token" | "clone" | "notifications";
 
 type DataState = {
+  inbox: Inbox | null;
   identity: Omit<AuthResult, "token"> | null;
   status: Status | null;
   repositories: Repository[];
@@ -266,6 +268,7 @@ type MergePool = {
 type PrDetailState = { pullRequest: PullRequest; reviews: Review[]; pool: MergePool; refreshError?: Error } | null;
 
 const EMPTY_DATA: DataState = {
+  inbox: null,
   identity: null,
   status: null,
   repositories: [],
@@ -525,8 +528,10 @@ function Layout({
 }) {
   const { tr } = useLanguage();
   const [menu, setMenu] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
   useEffect(() => setMenu(false), [path]);
   const avatar = Array.from(username)[0]?.toUpperCase() || "J";
+  const unread = data.inbox?.unread ?? 0;
   const active =
     path.startsWith("/r/") || path.startsWith("/imports")
       ? "/repos"
@@ -534,7 +539,9 @@ function Layout({
         ? "/runs"
         : path.startsWith("/pr")
           ? "/repos"
-          : path;
+          : path.startsWith("/deploys/")
+            ? "/deploys"
+            : path;
   return (
     <div className="grid min-h-screen grid-cols-[88px_minmax(0,1fr)] bg-[var(--bg)] max-[820px]:block">
       <aside
@@ -598,12 +605,16 @@ function Layout({
             }}
           >
             <button
-              className="grid h-9 w-9 place-items-center rounded-full bg-linear-to-br from-orange-300 to-pink-400 font-bold text-white"
+              ref={menuButton}
+              className="relative grid size-11 place-items-center rounded-full bg-linear-to-br from-orange-300 to-pink-400 font-bold text-white"
               onClick={() => setMenu(!menu)}
               aria-label={tr("moreNavigation")}
               aria-expanded={menu}
             >
               {avatar}
+              {unread > 0 && (
+                <i className="absolute right-0 top-0 size-2 rounded-full bg-[var(--bad)] ring-2 ring-[var(--card)]" />
+              )}
             </button>
             {menu && (
               <div
@@ -622,8 +633,15 @@ function Layout({
                     {tr("admin")}
                   </a>
                 )}
-                <button className="p-2 text-left" onClick={onNotifications}>
+                <button
+                  className="flex min-h-11 items-center justify-between p-2 text-left"
+                  onClick={() => {
+                    menuButton.current?.focus();
+                    onNotifications();
+                  }}
+                >
                   {tr("notifications")}
+                  {unread > 0 && <span className="j-chip j-chip-run">{tr("inboxUnread", unread)}</span>}
                 </button>
                 <button className="p-2 text-left" onClick={onTheme}>
                   {tr("switchTheme")}
@@ -640,12 +658,11 @@ function Layout({
               className="relative grid h-9 w-9 place-items-center rounded-[10px] border bg-[var(--card)] text-[var(--muted)]"
               style={{ borderColor: "var(--line)" }}
               aria-label={tr("notifications")}
+              title={tr("inboxUnread", unread)}
               onClick={onNotifications}
             >
               <Icon name="bell" size={18} />
-              {data.runs.some((r) => r.state === "NeedsHuman") && (
-                <i className="absolute right-1.5 top-1 h-1.5 w-1.5 rounded-full bg-[var(--bad)]" />
-              )}
+              {unread > 0 && <i className="absolute right-1.5 top-1 h-1.5 w-1.5 rounded-full bg-[var(--bad)]" />}
             </button>
             <button
               className="grid h-9 w-9 place-items-center rounded-[10px] border bg-[var(--card)] text-[var(--muted)]"
@@ -760,9 +777,21 @@ function PageSkeleton() {
   );
 }
 
-function Dashboard({ data, onNewTask, username }: { data: DataState; onNewTask: () => void; username: string }) {
+function Dashboard({
+  data,
+  onNewTask,
+  username,
+  notifications,
+  open,
+}: {
+  data: DataState;
+  onNewTask: () => void;
+  username: string;
+  notifications: ReturnType<typeof useInbox>;
+  open: () => void;
+}) {
   const { tr } = useLanguage();
-  const needs = data.runs.filter((run) => ["NeedsHuman", "Reviewing", "MergeConflict"].includes(run.state));
+  const needs = notifications.inbox?.items;
   const today = new Date().toDateString();
   const todayRuns = data.runs.filter((run) => parseDate(run.created_at).toDateString() === today).length;
   const mergedPrs = data.pullRequests.filter((pullRequest) => ["merged", "Merged"].includes(pullRequest.state)).length;
@@ -794,16 +823,40 @@ function Dashboard({ data, onNewTask, username }: { data: DataState; onNewTask: 
       </div>
       <div className="mb-4 grid grid-cols-[minmax(0,5fr)_minmax(0,6fr)] gap-4 max-[820px]:block">
         <div className="j-card max-[820px]:mb-4">
-          <CardHead
-            icon="alert"
-            title={tr("needsAttention")}
-            href="#/runs"
-            link={needs.length ? tr("viewAll") : undefined}
-          />
-          {needs.length ? (
-            needs.slice(0, 5).map((run) => <RunAttention key={run.id} run={run} data={data} />)
+          <div className="j-card-head">
+            <h2 className="flex items-center gap-2 text-sm font-semibold">
+              <Icon name="alert" size={17} />
+              {tr("needsAttention")}
+            </h2>
+            <button className="-my-3 min-h-11 text-xs font-semibold text-[var(--brand)]" onClick={open}>
+              {tr("viewAll")}
+            </button>
+          </div>
+          {needs?.length ? (
+            <div className="divide-y divide-[var(--line2)]">
+              {needs.map((item) => (
+                <InboxLink
+                  key={item.id}
+                  item={item}
+                  onOpen={() => {
+                    if (item.unread) void notifications.read([item.id]);
+                  }}
+                />
+              ))}
+            </div>
+          ) : !data.identity ? (
+            <Empty title={tr("inboxUnavailable")} />
+          ) : !needs ? (
+            <Empty
+              title={tr("inboxRefreshFailed")}
+              action={
+                <button className="j-btn" onClick={notifications.refresh}>
+                  {tr("retry")}
+                </button>
+              }
+            />
           ) : (
-            <Empty title={tr("noRunsNeedAttention")} detail={tr("tasksThatNeedReviewOrInterventionWill")} />
+            <Empty title={tr("noNotificationsNeedAttention")} detail={tr("tasksThatNeedReviewOrInterventionWill")} />
           )}
         </div>
         <div className="j-card">
@@ -882,28 +935,6 @@ function CardHead({ icon, title, link, href }: { icon?: IconName; title: string;
     </div>
   );
 }
-function RunAttention({ run, data }: { run: Run; data: DataState }) {
-  const { tr, time } = useLanguage();
-  const task = data.tasks.find((item) => item.id === run.task_id);
-  return (
-    <a
-      href={`#/run/${encodeURIComponent(run.id)}`}
-      className="flex items-center gap-3 border-b px-[18px] py-3 last:border-0 hover:bg-[var(--bg2)]"
-      style={{ borderColor: "var(--line2)" }}
-    >
-      <IconBox kind={statusKind(run.state)}>
-        <Icon name="hand" size={18} />
-      </IconBox>
-      <span className="min-w-0 flex-1">
-        <b className="block truncate text-[13px]">{task?.title ?? `${tr("runLabel")} ${shortId(run.id)}`}</b>
-        <small className="block truncate text-xs text-[var(--muted)]">
-          {task ? `${task.repository_owner}/${task.repository_name}` : tr("noLinkedTask")} · {time(run.updated_at)}
-        </small>
-      </span>
-      <Chip value={run.state} />
-    </a>
-  );
-}
 function RunRow({ run, data }: { run: Run; data: DataState }) {
   const { tr, time } = useLanguage();
   const task = data.tasks.find((item) => item.id === run.task_id);
@@ -940,19 +971,35 @@ function DeploymentLine({ deployments, servers }: { deployments: Deployment[]; s
     <div className="grid grid-cols-4 gap-2 px-[18px] py-5 max-[820px]:grid-cols-2">
       {deployments.map((deployment) => {
         const server = servers.find((item) => item.id === deployment.server_id);
-        const bad = ["failed", "rolled_back"].includes(deployment.state);
+        const kind = statusKind(deployment.state);
+        const color = kind === "ok" ? "text-[var(--ok)]" : kind === "bad" ? "text-[var(--bad)]" : "text-[var(--brand)]";
         return (
-          <div className="relative flex flex-col items-center gap-1.5 text-center" key={deployment.id}>
+          <a
+            href={`#/deploys/${encodeURIComponent(deployment.id)}`}
+            className="relative flex min-w-0 flex-col items-center gap-1.5 text-center"
+            key={deployment.id}
+          >
             <span
-              className={`z-[1] grid h-11 w-11 place-items-center rounded-full border-2 bg-[var(--card)] ${bad ? "border-[var(--bad)] text-[var(--bad)]" : "border-[var(--ok)] text-[var(--ok)]"}`}
+              className={`z-[1] grid h-11 w-11 place-items-center rounded-full border-2 border-current bg-[var(--card)] ${color}`}
             >
-              <Icon name={bad ? "rotate" : "check"} size={19} />
+              <Icon
+                name={
+                  deployment.state === "rolled_back"
+                    ? "rotate"
+                    : kind === "bad"
+                      ? "alert"
+                      : kind === "ok"
+                        ? "check"
+                        : "clock"
+                }
+                size={19}
+              />
             </span>
             <b className="text-[13px]">{server?.name ?? tr("serverId", shortId(deployment.server_id))}</b>
-            <small className={bad ? "text-[var(--bad)]" : "text-[var(--ok)]"}>
+            <small className={color}>
               {term(deployment.state)} · {time(deployment.updated_at)}
             </small>
-          </div>
+          </a>
         );
       })}
     </div>
@@ -1034,9 +1081,15 @@ function StreamNotice({ state }: { state?: ReplayState }) {
   );
 }
 
-function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, options?: RequestInit) => Promise<T> }) {
+function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: string }) {
   const { tr, term, time, diagnostic } = useLanguage();
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(() =>
+    jobs.some((job) => job.id === initial) ? initial : null,
+  );
+  const anchor = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    anchor.current?.scrollIntoView({ block: "center" });
+  }, []);
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [stream, setStream] = useState<ReplayState>();
   const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
@@ -1063,11 +1116,18 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
   return (
     <div className="j-card mb-4">
       <CardHead icon="play" title={tr("workflowJobs")} link={jobs.length ? String(jobs.length) : undefined} />
+      {initial && !jobs.some((job) => job.id === initial) && (
+        <p role="status" className="p-4 text-sm">
+          {tr("inboxExpired")}
+        </p>
+      )}
       <div className="divide-y" style={{ borderColor: "var(--line2)" }}>
         {jobs.length ? (
           jobs.map((job) => (
             <div className="px-[18px] py-3" style={{ borderColor: "var(--line2)" }} key={job.id}>
               <button
+                ref={job.id === initial ? anchor : undefined}
+                aria-expanded={selected === job.id}
                 className="flex w-full items-center gap-3 text-left"
                 onClick={() => {
                   setLogs([]);
@@ -1138,7 +1198,7 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
   );
 }
 
-type Resource<T> = { value?: T; error?: string };
+type Resource<T> = { value?: T; error?: string; status?: number };
 function useResource<T>(api: Api, url: string | undefined, revision?: string | number): Resource<T> {
   const errorText = useErrorText();
   const [snapshot, setSnapshot] = useState<{ key: string; value?: T; error?: Error }>({ key: "" });
@@ -1157,7 +1217,12 @@ function useResource<T>(api: Api, url: string | undefined, revision?: string | n
     return () => controller.abort();
   }, [api, key, url]);
   if (snapshot.key !== key) return {};
-  return snapshot.error ? { error: errorText(snapshot.error) } : { value: snapshot.value };
+  return snapshot.error
+    ? {
+        error: errorText(snapshot.error),
+        status: snapshot.error instanceof ApiError ? snapshot.error.status : undefined,
+      }
+    : { value: snapshot.value };
 }
 
 type Activity = {
@@ -1637,6 +1702,7 @@ function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onCo
 }
 
 function RunDetailPage({
+  initialJob,
   initialCheckpoint,
   detail,
   data,
@@ -1651,6 +1717,7 @@ function RunDetailPage({
   onTransition: (id: string, state: string) => Promise<void>;
   onTakeover: (id: string) => Promise<void>;
   onEndTakeover: (lease: RunTakeover, force: boolean) => Promise<void>;
+  initialJob: string;
   initialCheckpoint: string;
 }) {
   const { tr, term, time } = useLanguage();
@@ -1917,7 +1984,7 @@ function RunDetailPage({
         api={api}
         models={models}
       />
-      <WorkflowJobs jobs={jobs} api={api} />
+      <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} />
     </>
   );
 }
@@ -4002,8 +4069,70 @@ function ModelsPage({
   );
 }
 
-function DeploymentsPage({ data }: { data: DataState }) {
+function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: string }) {
   const { tr, time } = useLanguage();
+  const [revision, refresh] = useState(0);
+  const details = useResource<Deployment>(
+    api,
+    id ? `/api/v1/deployments/${encodeURIComponent(id)}` : undefined,
+    revision,
+  );
+  const selected = details.value;
+  if (id)
+    return (
+      <>
+        <a href="#/deploys" className="text-sm font-semibold text-[var(--brand)]">
+          ← {tr("deploymentHistory")}
+        </a>
+        <section className="j-card mt-4 max-w-3xl">
+          {!selected ? (
+            <Empty
+              title={details.status === 404 ? tr("inboxExpired") : (details.error ?? tr("loadingDetails"))}
+              action={
+                details.error && (
+                  <button className="j-btn" onClick={() => refresh((n) => n + 1)}>
+                    {tr("retry")}
+                  </button>
+                )
+              }
+            />
+          ) : (
+            <>
+              <div className="j-card-head">
+                <h2 className="text-base font-semibold">
+                  {data.servers.find((s) => s.id === selected.server_id)?.name ?? selected.server_id}
+                </h2>
+                <Chip value={selected.state} />
+              </div>
+              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-4 p-5 text-sm [&_dd]:wrap-anywhere [&_dt]:text-[var(--muted)]">
+                <dt>{tr("deploymentId")}</dt>
+                <dd className="font-mono">{selected.id}</dd>
+                <dt>{tr("revision")}</dt>
+                <dd className="font-mono">{selected.revision}</dd>
+                <dt>{tr("rollbackRevision")}</dt>
+                <dd className="font-mono">{selected.rollback_revision || "—"}</dd>
+                <dt>{tr("health")}</dt>
+                <dd>
+                  <Chip value={selected.health} />
+                </dd>
+                <dt>{tr("updatedLabel")}</dt>
+                <dd>{time(selected.updated_at)}</dd>
+                {selected.run_id && (
+                  <>
+                    <dt>{tr("runLabel")}</dt>
+                    <dd>
+                      <a className="text-[var(--brand)]" href={`#/run/${encodeURIComponent(selected.run_id)}`}>
+                        {shortId(selected.run_id)}
+                      </a>
+                    </dd>
+                  </>
+                )}
+              </dl>
+            </>
+          )}
+        </section>
+      </>
+    );
   return (
     <>
       <PageHead title={tr("deploymentsLabel")} description={tr("viewDeploymentTargetsHealthChecksAndRollbacks")} />
@@ -4015,37 +4144,66 @@ function DeploymentsPage({ data }: { data: DataState }) {
           </span>
         </div>
         {data.deployments.length ? (
-          <div className="overflow-auto">
-            <table className="w-full border-collapse text-sm">
-              <thead>
-                <tr className="text-left text-xs text-[var(--faint)]">
-                  <th className="px-[18px] py-2.5">{tr("statusLabel")}</th>
-                  <th className="px-[18px] py-2.5">{tr("runLabel")}</th>
-                  <th className="px-[18px] py-2.5">{tr("revision")}</th>
-                  <th className="px-[18px] py-2.5">{tr("health")}</th>
-                  <th className="px-[18px] py-2.5">{tr("updatedLabel")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.deployments.map((item) => (
-                  <tr className="border-t hover:bg-[var(--bg2)]" style={{ borderColor: "var(--line2)" }} key={item.id}>
-                    <td className="px-[18px] py-3">
-                      <Chip value={item.state} />
-                    </td>
-                    <td className="px-[18px] py-3 font-mono text-xs">
-                      {tr("runIdPrefix")}
-                      {shortId(item.run_id)}
-                    </td>
-                    <td className="px-[18px] py-3 font-mono text-xs">{item.revision.slice(0, 12)}</td>
-                    <td className="px-[18px] py-3">
-                      <Chip value={item.health} />
-                    </td>
-                    <td className="px-[18px] py-3 text-xs text-[var(--muted)]">{time(item.updated_at)}</td>
+          <>
+            <div className="hidden divide-y divide-[var(--line2)] max-[820px]:block">
+              {data.deployments.map((item) => (
+                <a
+                  key={item.id}
+                  href={`#/deploys/${encodeURIComponent(item.id)}`}
+                  className="block p-4 text-sm hover:bg-[var(--bg2)]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <b className="truncate">
+                      {data.servers.find((s) => s.id === item.server_id)?.name ?? shortId(item.server_id)}
+                    </b>
+                    <Chip value={item.state} />
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted)]">
+                    <code>{item.revision.slice(0, 12)}</code>
+                    <time>{time(item.updated_at)}</time>
+                  </div>
+                </a>
+              ))}
+            </div>
+            <div className="overflow-auto max-[820px]:hidden">
+              <table className="w-full border-collapse text-sm">
+                <thead>
+                  <tr className="text-left text-xs text-[var(--faint)]">
+                    <th className="px-[18px] py-2.5">{tr("statusLabel")}</th>
+                    <th className="px-[18px] py-2.5">{tr("runLabel")}</th>
+                    <th className="px-[18px] py-2.5">{tr("revision")}</th>
+                    <th className="px-[18px] py-2.5">{tr("health")}</th>
+                    <th className="px-[18px] py-2.5">{tr("updatedLabel")}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {data.deployments.map((item) => (
+                    <tr
+                      className="border-t hover:bg-[var(--bg2)]"
+                      style={{ borderColor: "var(--line2)" }}
+                      key={item.id}
+                    >
+                      <td className="px-[18px] py-3">
+                        <Chip value={item.state} />
+                      </td>
+                      <td className="px-[18px] py-3 font-mono text-xs">
+                        {item.run_id ? tr("runIdPrefix") + shortId(item.run_id) : "—"}
+                      </td>
+                      <td className="px-[18px] py-3 font-mono text-xs">
+                        <a className="text-[var(--brand)]" href={`#/deploys/${encodeURIComponent(item.id)}`}>
+                          {item.revision.slice(0, 12)}
+                        </a>
+                      </td>
+                      <td className="px-[18px] py-3">
+                        <Chip value={item.health} />
+                      </td>
+                      <td className="px-[18px] py-3 text-xs text-[var(--muted)]">{time(item.updated_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         ) : (
           <Empty title={tr("noDeployments")} detail={tr("targetsAndHealthAppearOnceARun")} />
         )}
@@ -4526,26 +4684,16 @@ function TokenModal({
   );
 }
 
-function UtilityModal({
-  type,
-  data,
-  path,
-  onClose,
-}: {
-  type: "clone" | "notifications";
-  data: DataState;
-  path: string;
-  onClose: () => void;
-}) {
+function CloneModal({ data, path, onClose }: { data: DataState; path: string; onClose: () => void }) {
   const { tr } = useLanguage();
-  const [owner, repository] = type === "clone" ? decodeURIComponent(path.split("/")[2]).split("~") : ["", ""];
+  const [owner, repository] = decodeURIComponent(path.split("/")[2]).split("~");
   const clonePath =
     owner && repository
       ? `/git/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}.git`
       : "/git/<owner>/<repository>.git";
   const cloneUrl = typeof window === "undefined" ? clonePath : `${window.location.origin}${clonePath}`;
   const ssh = data.status?.git_ssh;
-  const title = type === "clone" ? tr("cloneRepository") : tr("notificationsLabel");
+  const title = tr("cloneRepository");
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
       <div role="dialog" aria-label={title} className="j-card max-h-[90dvh] w-full max-w-[520px] overflow-auto">
@@ -4558,77 +4706,41 @@ function UtilityModal({
             ×
           </button>
         </div>
-        {type === "clone" ? (
-          <div className="space-y-4 p-6">
-            <p className="text-sm text-[var(--muted)]">{tr("afterTheFirstPushUpdateTheDefault")}</p>
-            <div>
-              <label className="mb-1.5 block text-xs font-semibold text-[var(--muted)]">
-                Git Smart HTTP
+        <div className="space-y-4 p-6">
+          <p className="text-sm text-[var(--muted)]">{tr("afterTheFirstPushUpdateTheDefault")}</p>
+          <div>
+            <label className="mb-1.5 block text-xs font-semibold text-[var(--muted)]">
+              Git Smart HTTP
+              <input
+                className="j-input mt-2 font-mono text-xs"
+                readOnly
+                value={cloneUrl}
+                onFocus={(e) => e.target.select()}
+              />
+            </label>
+          </div>
+          <p className="text-xs text-[var(--faint)]">{tr("httpRequestsRequireAJewelBearerToken")}</p>
+          {ssh && owner && repository && (
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-[var(--muted)]">
+                Git SSH
                 <input
-                  className="j-input mt-2 font-mono text-xs"
                   readOnly
-                  value={cloneUrl}
+                  className="j-input mt-2 font-mono text-xs"
+                  value={`ssh://git@${location.hostname}:${ssh.port}/${owner}/${repository}.git`}
                   onFocus={(e) => e.target.select()}
                 />
               </label>
-            </div>
-            <p className="text-xs text-[var(--faint)]">{tr("httpRequestsRequireAJewelBearerToken")}</p>
-            {ssh && owner && repository && (
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold text-[var(--muted)]">
-                  Git SSH
-                  <input
-                    readOnly
-                    className="j-input mt-2 font-mono text-xs"
-                    value={`ssh://git@${location.hostname}:${ssh.port}/${owner}/${repository}.git`}
-                    onFocus={(e) => e.target.select()}
-                  />
-                </label>
-                <p className="break-all text-xs text-[var(--muted)]">
-                  {tr("hostFingerprint")}
-                  {ssh.fingerprint}
-                </p>
-                <a href="#/settings" className="text-xs text-[var(--brand)]">
-                  {tr("manageSshPublicKeys")}
-                </a>
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="p-6">
-            <div className="rounded-xl bg-[var(--brand-soft)] p-4">
-              <b className="block">{tr("currentInstance")}</b>
-              <p className="mt-1 text-sm text-[var(--muted)]">
-                {data.runs.filter((run) => run.state === "NeedsHuman").length
-                  ? tr("aRunNeedsAttention")
-                  : tr("noNotificationsNeedAttention")}
+              <p className="break-all text-xs text-[var(--muted)]">
+                {tr("hostFingerprint")}
+                {ssh.fingerprint}
               </p>
-            </div>
-            <div className="mt-4 space-y-2 text-sm" onClick={onClose}>
-              {data.runs
-                .filter((r) => r.state === "NeedsHuman")
-                .map((r) => (
-                  <RunAttention run={r} data={data} key={r.id} />
-                ))}
-              <a
-                className="flex items-center justify-between rounded-lg border px-3 py-2 hover:bg-[var(--bg2)]"
-                style={{ borderColor: "var(--line)" }}
-                href="#/runs"
-              >
-                <span>{tr("runHistory")}</span>
-                <b>{data.runs.length}</b>
-              </a>
-              <a
-                className="flex items-center justify-between rounded-lg border px-3 py-2 hover:bg-[var(--bg2)]"
-                style={{ borderColor: "var(--line)" }}
-                href="#/deploys"
-              >
-                <span>{tr("deploymentHistoryLabel")}</span>
-                <b>{data.deployments.length}</b>
+              <a href="#/settings" className="text-xs text-[var(--brand)]">
+                {tr("manageSshPublicKeys")}
               </a>
             </div>
-          </div>
-        )}
+          )}
+        </div>
         <div className="flex justify-end border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
           <button className="j-btn j-btn-primary" onClick={onClose}>
             {tr("done")}
@@ -5144,6 +5256,7 @@ function Application() {
   const installation = useInstallApp();
   const [path, setPath] = useState("/");
   const [initialCheckpoint, setInitialCheckpoint] = useState("");
+  const [initialJob, setInitialJob] = useState("");
   const [data, setData] = useState<DataState>(EMPTY_DATA);
   const [detail, setDetail] = useState<DetailState>(null);
   const [prDetail, setPrDetail] = useState<PrDetailState>(null);
@@ -5167,6 +5280,7 @@ function Application() {
     const [rawPath, query] = window.location.hash.slice(1).split("?");
     const raw = rawPath || "/";
     const checkpoint = new URLSearchParams(query).get("checkpoint") ?? "";
+    setInitialJob(new URLSearchParams(query).get("job") ?? "");
     setInitialCheckpoint(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(checkpoint) ? checkpoint : "");
     try {
       decodeURIComponent(raw);
@@ -5219,6 +5333,7 @@ function Application() {
     return body as T;
   }, []);
 
+  const notifications = useInbox(api, data.inbox, modal === "notifications");
   const load = useCallback(async () => {
     const version = ++loadVersion.current;
     const session = localStorage.getItem("jewel_token");
@@ -5433,7 +5548,7 @@ function Application() {
     }
     setDetail(null);
     return undefined;
-  }, [api, loadRun, path, token, !!data.status, runRetry]);
+  }, [api, loadRun, path, token, !!data.status, runRetry, initialJob]);
   useEffect(() => {
     if (token && data.status && path.startsWith("/pr/")) void loadPr(decodeURIComponent(path.slice(4)));
     else setPrDetail(null);
@@ -5445,7 +5560,7 @@ function Application() {
       return;
     }
     const dismiss = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving) setModal(null);
+      if (e.key === "Escape" && !saving && modal !== "notifications") setModal(null);
     };
     document.body.style.overflow = "hidden";
     window.addEventListener("keydown", dismiss);
@@ -5729,7 +5844,16 @@ function Application() {
     );
   let content: ReactNode;
   if (!data.status) content = apiError ? null : <PageSkeleton />;
-  else if (path === "/") content = <Dashboard data={data} onNewTask={() => setModal("task")} username={username} />;
+  else if (path === "/")
+    content = (
+      <Dashboard
+        data={data}
+        notifications={notifications}
+        open={() => setModal("notifications")}
+        onNewTask={() => setModal("task")}
+        username={username}
+      />
+    );
   else if (path === "/runs")
     content = <RunsPage data={data} onNewTask={() => setModal("task")} filter={filter} setFilter={setFilter} />;
   else if (path.startsWith("/run/"))
@@ -5748,6 +5872,7 @@ function Application() {
     ) : (
       <RunDetailPage
         key={`${detail.run.id}:${initialCheckpoint}`}
+        initialJob={initialJob}
         initialCheckpoint={initialCheckpoint}
         detail={detail}
         data={data}
@@ -5813,7 +5938,8 @@ function Application() {
     content = (
       <ModelsPage api={api} data={data} setup={path.split("/")[2]} onAdd={() => setModal("model")} reload={load} />
     );
-  else if (path === "/deploys") content = <DeploymentsPage data={data} />;
+  else if (path === "/deploys" || path.startsWith("/deploys/"))
+    content = <DeploymentsPage data={data} api={api} id={path.split("/")[2]} />;
   else if (path === "/admin")
     content =
       data.identity?.is_superadmin === false ? (
@@ -5845,10 +5971,15 @@ function Application() {
       onNotifications={() => data.status && setModal("notifications")}
       onTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
       theme={theme}
-      data={data}
+      data={{ ...data, inbox: notifications.inbox }}
       username={username}
     >
       {notice}
+      {notifications.failed && modal !== "notifications" && (
+        <p role="alert" className="mb-4 text-sm text-[var(--bad)]">
+          {tr("inboxRefreshFailed")}
+        </p>
+      )}
       <PageBoundary key={path.startsWith("/r/") ? "/r" : path}>{content}</PageBoundary>
       {tokenDialog}
       {modal && ["task", "repo", "server", "model"].includes(modal) && (
@@ -5863,8 +5994,18 @@ function Application() {
           onSubmit={(payload) => void submit(modal as FormModalName, payload)}
         />
       )}
-      {(modal === "clone" || modal === "notifications") && (
-        <UtilityModal type={modal} data={data} path={path} onClose={() => setModal(null)} />
+      {modal === "clone" && <CloneModal data={data} path={path} onClose={() => setModal(null)} />}
+      {modal === "notifications" && (
+        <InboxDialog
+          key={data.identity?.user.id}
+          api={api}
+          enabled={!!data.identity}
+          read={notifications.read}
+          close={() => {
+            setModal(null);
+            void notifications.refresh();
+          }}
+        />
       )}
     </Layout>
   );

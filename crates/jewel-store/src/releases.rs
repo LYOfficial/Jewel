@@ -14,6 +14,7 @@ pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
         high_water INTEGER NOT NULL DEFAULT 0,
         resumed_at INTEGER NOT NULL, manifests INTEGER NOT NULL,
         rtt_us INTEGER, bytes_per_second INTEGER, estimate_ms INTEGER, elapsed_ms INTEGER,
+        pass_estimate_ms INTEGER, pass_elapsed_ms INTEGER, remaining_ms INTEGER,
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
     )
     .execute(pool)
@@ -24,6 +25,13 @@ pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
         sqlx::query("ALTER TABLE release_transfers ADD COLUMN high_water INTEGER NOT NULL DEFAULT 0")
             .execute(&mut *tx).await?;
         sqlx::query("UPDATE release_transfers SET high_water=confirmed").execute(&mut *tx).await?;
+    }
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info('release_transfers') WHERE name='pass_estimate_ms')")
+        .fetch_one(&mut *tx).await? {
+        sqlx::raw_sql("ALTER TABLE release_transfers ADD COLUMN pass_estimate_ms INTEGER;
+            ALTER TABLE release_transfers ADD COLUMN pass_elapsed_ms INTEGER;
+            ALTER TABLE release_transfers ADD COLUMN remaining_ms INTEGER;")
+            .execute(&mut *tx).await?;
     }
     tx.commit().await?;
     sqlx::query(
@@ -55,6 +63,9 @@ pub struct TransferProgress {
     pub bytes_per_second: Option<i64>,
     pub estimate_ms: Option<i64>,
     pub elapsed_ms: Option<i64>,
+    pub pass_estimate_ms: Option<i64>,
+    pub pass_elapsed_ms: Option<i64>,
+    pub remaining_ms: Option<i64>,
     pub updated_at: String,
 }
 
@@ -77,6 +88,7 @@ pub enum RelayUpdate {
         rtt_us: u64,
         bytes_per_second: u64,
         estimate_ms: u64,
+        remaining_ms: u64,
     },
     Confirmed {
         offset: u64,
@@ -278,22 +290,29 @@ impl Store {
                 sqlx::query("INSERT INTO release_transfers(deployment_id,digest,total,confirmed,resumed_at,manifests)
                     VALUES(?,?,?,?,?,1) ON CONFLICT(deployment_id) DO UPDATE SET
                     confirmed=excluded.confirmed,resumed_at=excluded.confirmed,manifests=manifests+1,
-                    estimate_ms=NULL,elapsed_ms=NULL,updated_at=CURRENT_TIMESTAMP
+                    estimate_ms=NULL,elapsed_ms=NULL,pass_estimate_ms=NULL,pass_elapsed_ms=NULL,remaining_ms=NULL,updated_at=CURRENT_TIMESTAMP
                     WHERE digest=excluded.digest AND total=excluded.total")
                     .bind(id).bind(digest).bind(total as i64).bind(received as i64).bind(received as i64)
                     .execute(&mut *tx).await?
             }
-            RelayUpdate::Sending { offset, rtt_us, bytes_per_second, estimate_ms } => {
-                sqlx::query("UPDATE release_transfers SET rtt_us=?,bytes_per_second=?,estimate_ms=?,elapsed_ms=NULL,updated_at=CURRENT_TIMESTAMP
-                    WHERE deployment_id=? AND digest=? AND confirmed=? AND confirmed<total")
-                    .bind(rtt_us as i64).bind(bytes_per_second as i64).bind(estimate_ms as i64)
-                    .bind(id).bind(digest).bind(offset as i64).execute(&mut *tx).await?
+            RelayUpdate::Sending { offset, rtt_us, bytes_per_second, estimate_ms, remaining_ms } => {
+                if estimate_ms == 0 || remaining_ms < estimate_ms || remaining_ms > i64::MAX as u64 {
+                    return Err(StoreError::InvalidValue("transfer estimate".into()));
+                }
+                sqlx::query("UPDATE release_transfers SET rtt_us=?,bytes_per_second=?,estimate_ms=?,elapsed_ms=NULL,
+                    pass_estimate_ms=coalesce(pass_estimate_ms,?),remaining_ms=?,updated_at=CURRENT_TIMESTAMP
+                    WHERE deployment_id=? AND digest=? AND confirmed=? AND confirmed<total
+                    AND (estimate_ms IS NULL OR elapsed_ms IS NOT NULL) AND (remaining_ms IS NULL OR remaining_ms=?)")
+                    .bind(rtt_us as i64).bind(bytes_per_second as i64).bind(estimate_ms as i64).bind(remaining_ms as i64).bind(remaining_ms as i64)
+                    .bind(id).bind(digest).bind(offset as i64).bind(remaining_ms as i64).execute(&mut *tx).await?
             }
             RelayUpdate::Confirmed { offset, end, elapsed_ms } => {
-                sqlx::query("UPDATE release_transfers SET confirmed=?,elapsed_ms=?,updated_at=CURRENT_TIMESTAMP
-                    WHERE deployment_id=? AND digest=? AND confirmed=? AND confirmed<? AND estimate_ms IS NOT NULL AND elapsed_ms IS NULL")
-                    .bind(end as i64).bind(elapsed_ms as i64).bind(id).bind(digest).bind(offset as i64)
-                    .bind(end as i64).execute(&mut *tx).await?
+                sqlx::query("UPDATE release_transfers SET confirmed=?,elapsed_ms=?,remaining_ms=remaining_ms-estimate_ms,
+                    pass_elapsed_ms=coalesce(pass_elapsed_ms,0)+?,updated_at=CURRENT_TIMESTAMP
+                    WHERE deployment_id=? AND digest=? AND confirmed=? AND confirmed<? AND estimate_ms IS NOT NULL AND elapsed_ms IS NULL
+                    AND (total=?)=(remaining_ms=estimate_ms)")
+                    .bind(end as i64).bind(elapsed_ms as i64).bind(elapsed_ms as i64).bind(id).bind(digest).bind(offset as i64)
+                    .bind(end as i64).bind(end as i64).execute(&mut *tx).await?
             }
         };
         if changed.rows_affected() != 1 {
@@ -720,6 +739,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transfer_timing_counts_receipts_once_and_resets_after_reconnect(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-timing-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        let manifest = |received| RelayUpdate::Manifest {
+            total: 100,
+            received,
+        };
+        let send = |offset, estimate_ms, remaining_ms| RelayUpdate::Sending {
+            offset,
+            estimate_ms,
+            remaining_ms,
+            rtt_us: 100,
+            bytes_per_second: 5000,
+        };
+        let ack = |offset, end, elapsed_ms| RelayUpdate::Confirmed {
+            offset,
+            end,
+            elapsed_ms,
+        };
+        store
+            .record_transfer("d1", "sha", manifest(10), "resume")
+            .await?;
+        store
+            .record_transfer("d1", "sha", send(10, 45, 60), "one")
+            .await?;
+        assert!(store
+            .record_transfer("d1", "sha", ack(10, 100, 2), "premature")
+            .await
+            .is_err());
+        store
+            .record_transfer("d1", "sha", ack(10, 80, 53), "receipt")
+            .await?;
+        assert!(store
+            .record_transfer("d1", "sha", ack(10, 80, 53), "duplicate")
+            .await
+            .is_err());
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let p = store
+            .visible_deployment("d1", None)
+            .await?
+            .transfer
+            .unwrap();
+        assert_eq!(
+            (p.pass_estimate_ms, p.pass_elapsed_ms, p.remaining_ms),
+            (Some(60), Some(53), Some(15))
+        );
+        assert!(store
+            .record_transfer("d1", "sha", send(80, 15, 16), "wrong")
+            .await
+            .is_err());
+        store
+            .record_transfer("d1", "sha", send(80, 15, 15), "two")
+            .await?;
+        store
+            .record_transfer("d1", "sha", ack(80, 100, 12), "done")
+            .await?;
+        let p = store
+            .visible_deployment("d1", None)
+            .await?
+            .transfer
+            .unwrap();
+        assert_eq!(
+            (p.pass_estimate_ms, p.pass_elapsed_ms, p.remaining_ms),
+            (Some(60), Some(65), Some(0))
+        );
+        store
+            .record_transfer("d1", "sha", manifest(100), "verified")
+            .await?;
+        let p = store
+            .visible_deployment("d1", None)
+            .await?
+            .transfer
+            .unwrap();
+        assert_eq!(
+            (p.pass_estimate_ms, p.pass_elapsed_ms, p.remaining_ms),
+            (None, None, None)
+        );
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn stalled_release_alerts_survive_restart_and_only_expire_before_execution(
     ) -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-retry-{}.db", uuid::Uuid::now_v7()));
@@ -762,9 +866,14 @@ mod tests {
             .read_notifications("admin", std::slice::from_ref(&alert.id))
             .await?;
         // Upgrade the previous snapshot format with a nonzero confirmed offset.
-        sqlx::query("ALTER TABLE release_transfers DROP COLUMN high_water")
-            .execute(store.pool())
-            .await?;
+        sqlx::raw_sql(
+            "ALTER TABLE release_transfers DROP COLUMN high_water;
+            ALTER TABLE release_transfers DROP COLUMN pass_estimate_ms;
+            ALTER TABLE release_transfers DROP COLUMN pass_elapsed_ms;
+            ALTER TABLE release_transfers DROP COLUMN remaining_ms;",
+        )
+        .execute(store.pool())
+        .await?;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
         store
@@ -783,6 +892,7 @@ mod tests {
                     rtt_us: 100,
                     bytes_per_second: 5000,
                     estimate_ms: 4,
+                    remaining_ms: 20,
                 },
                 "repeat prefix",
             )
@@ -1072,6 +1182,7 @@ mod tests {
                             rtt_us: 1500,
                             bytes_per_second: 4096,
                             estimate_ms: 75,
+                            remaining_ms: 75,
                         },
                         "send",
                     )

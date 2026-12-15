@@ -804,7 +804,8 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     cards = page.locator('a[href^="#/deploys/"]:visible')
     expect(cards).to_have_count(11)
     # Browser contract fixture. The SSH resume and rollback counters are checked in e2e-demo.sh.
-    transfer = dict(confirmed=524288, total=1048576, resumed_at=524288, manifests=2, rtt_us=200000,
+    transfer = dict(confirmed=524288, total=1048576, resumed_at=0, manifests=2, rtt_us=200000,
+                    pass_estimate_ms=3600, pass_elapsed_ms=2200, remaining_ms=1500,
                     bytes_per_second=131072, estimate_ms=1500, elapsed_ms=None, updated_at=original['updated_at'])
     retry = dict(failures=16, since=original['created_at'], retry_at=original['updated_at'], alerted=True)
     snapshot = dict(original, state='deploying', health='pending', release_phase='transferring', transfer=transfer, retry=retry)
@@ -819,6 +820,8 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
         expect(page.get_by_text(messages['relayTransferring'])).to_be_visible()
         expect(page.get_by_text(messages['terms']['release_stalled'])).to_be_visible()
         expect(page.get_by_text(messages['releaseResumeTransfer'])).to_be_visible()
+        expect(page.get_by_text(messages['relayPassEstimate'].format('3.6 ' + messages['s'].strip()))).to_be_visible()
+        expect(page.get_by_text(messages['relayRemaining'].format('1.5 ' + messages['s'].strip()))).to_have_count(0)
         expect(page.get_by_text('50%', exact=True)).to_be_visible()
         assert page.get_by_text('50%', exact=True).evaluate('e=>e.scrollWidth<=e.clientWidth && getComputedStyle(e).whiteSpace==="nowrap"')
         expect(page.locator('.j-new-task')).not_to_be_visible()
@@ -829,12 +832,16 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     page.route(url, lambda route: route.fulfill(status=503, json={}), times=1)
     expect(page.get_by_text(m['refreshFailedShowingThePreviousResultAnd'], exact=False)).to_be_visible(timeout=7000)
     expect(page.get_by_text('50%', exact=True)).to_be_visible()
+    snapshot.update(retry=None)
+    expect(page.get_by_text(m['relayRemaining'].format('1.5 ' + m['s']))).to_be_visible(timeout=7000)
+    snapshot.update(retry=retry)
     snapshot.update(release_phase='executing')
     retry.update(failures=1, alerted=False)
-    transfer.update(confirmed=1048576, elapsed_ms=1800)
+    transfer.update(confirmed=1048576, elapsed_ms=1800, pass_elapsed_ms=4000, remaining_ms=0)
     expect(page.get_by_text(m['relayExecuting'])).to_be_visible(timeout=7000)
     expect(page.get_by_text(m['releaseRetrying'])).to_be_visible()
     expect(page.get_by_text(m['releaseCheckJournal'])).to_be_visible()
+    expect(page.get_by_text(m['relayPassElapsed'].format('4 ' + m['s']), exact=True)).to_be_visible()
     snapshot.update(retry=None)
     expect(page.get_by_text(m['releaseRetrying'])).to_have_count(0, timeout=7000)
     expect(page.get_by_text('100%', exact=True)).to_be_visible()

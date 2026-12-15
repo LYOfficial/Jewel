@@ -216,7 +216,7 @@ async fn transfer(
             .result
             .context("target rejected release manifest")?,
     )?;
-    let mut offset = prepared.received;
+    let offset = prepared.received;
     anyhow::ensure!(
         prepared.digest == hash
             && offset <= total
@@ -235,49 +235,8 @@ async fn transfer(
             &format!("SSH archive {hash}: verified {offset}/{total} bytes on target"),
         )
         .await?;
-    let link = if prepared.complete {
-        None
-    } else {
-        Some(relay::measure(session, rate).await?)
-    };
-    for (index, chunk) in data[offset as usize..].chunks(RELAY_CHUNK).enumerate() {
-        let end = offset + chunk.len() as u64;
-        let compressed = zstd::bulk::compress(chunk, 1)?;
-        let (encoding, bytes) = if compressed.len() < chunk.len() {
-            ("zstd", compressed.as_slice())
-        } else {
-            ("identity", chunk)
-        };
-        let request = RpcRequest {
-            id: index as u64 + 2,
-            method: "artifact.put_chunk".into(),
-            params: json!({"digest":hash,"data":base64::engine::general_purpose::STANDARD.encode(bytes),"encoding":encoding,"offset":offset,"total_size":total,"complete":end==total}),
-        };
-        let link = link.as_ref().context("missing relay measurement")?;
-        let wire_size = jewel_node::encode_line(&request)?.len();
-        let deadline = link.deadline(wire_size);
-        let estimate = link.estimate(wire_size);
-        store.record_transfer(&deployment.id, &hash, RelayUpdate::Sending {
-            offset, rtt_us: link.rtt_us, bytes_per_second: link.bytes_per_second, estimate_ms: estimate.as_millis() as u64,
-        }, &json!({"event":"relay.sending","offset":offset,"link":link,"wire_bytes":wire_size,"estimate_ms":estimate.as_millis(),"deadline_ms":deadline.as_millis()}).to_string()).await?;
-        let started = std::time::Instant::now();
-        let response = session.request_paced(request, deadline, rate).await?;
-        let actual = started.elapsed().as_millis();
-        let ack: ArtifactPutChunkResponse =
-            serde_json::from_value(response.result.context("target rejected release chunk")?)?;
-        anyhow::ensure!(
-            ack.digest == hash && ack.received == end && ack.complete == (end == total),
-            "invalid transfer acknowledgement"
-        );
-        store
-            .record_transfer(
-                &deployment.id,
-                &hash,
-                RelayUpdate::Confirmed { offset, end, elapsed_ms: actual as u64 },
-                &format!("SSH archive {hash}: {end}/{total} bytes ({encoding}, {} transmitted before base64, {actual} ms)", bytes.len()),
-            )
-            .await?;
-        offset = end;
+    if !prepared.complete {
+        send_missing(store, session, &deployment.id, data, &hash, offset, rate).await?;
     }
     for step in request
         .plan
@@ -295,6 +254,66 @@ async fn transfer(
         );
     }
     Ok(request)
+}
+
+async fn send_missing(
+    store: &Store,
+    session: &mut NodeSession,
+    id: &str,
+    mut data: Vec<u8>,
+    hash: &str,
+    received: u64,
+    rate: relay::Rate,
+) -> Result<()> {
+    let total = data.len() as u64;
+    let link = relay::measure(session, rate).await?;
+    let digest = hash.to_owned();
+    let (data, chunks, link) = tokio::task::spawn_blocking(move || {
+        let chunks = relay::prepare_chunks(&mut data, &digest, received, &link)?;
+        Ok::<_, anyhow::Error>((data, chunks, link))
+    })
+    .await??;
+    let mut remaining_ms: u64 = chunks.iter().map(|chunk| chunk.estimate_ms).sum();
+    for chunk in chunks {
+        let (offset, end, estimate_ms) = (chunk.offset, chunk.end, chunk.estimate_ms);
+        let deadline = link.deadline(chunk.wire_bytes);
+        let request = chunk.request(&data);
+        let event = json!({"event":"relay.sending","offset":offset,"link":link,"wire_bytes":chunk.wire_bytes,
+            "estimate_ms":estimate_ms,"remaining_ms":remaining_ms,"deadline_ms":deadline.as_millis()});
+        store
+            .record_transfer(
+                id,
+                hash,
+                RelayUpdate::Sending {
+                    offset,
+                    rtt_us: link.rtt_us,
+                    bytes_per_second: link.bytes_per_second,
+                    estimate_ms,
+                    remaining_ms,
+                },
+                &event.to_string(),
+            )
+            .await?;
+        let started = std::time::Instant::now();
+        let response = session.request_paced(request, deadline, rate).await?;
+        let actual = started.elapsed().as_millis();
+        let ack: ArtifactPutChunkResponse =
+            serde_json::from_value(response.result.context("target rejected release chunk")?)?;
+        anyhow::ensure!(
+            ack.digest == hash && ack.received == end && ack.complete == (end == total),
+            "invalid transfer acknowledgement"
+        );
+        store
+            .record_transfer(
+                id,
+                hash,
+                RelayUpdate::Confirmed { offset, end, elapsed_ms: actual as u64 },
+                &format!("SSH archive {hash}: {end}/{total} bytes ({}, {} transmitted before base64, {actual} ms)", chunk.encoding,chunk.payload_bytes),
+            )
+            .await?;
+        remaining_ms -= estimate_ms;
+    }
+    Ok(())
 }
 
 async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> Result<()> {

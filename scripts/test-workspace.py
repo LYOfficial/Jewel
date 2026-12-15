@@ -214,6 +214,7 @@ def browser_handoff(browser, account):
     progress = page.get_by_role('progressbar', name=messages['relayConfirmed'])
     expect(progress).to_be_visible()
     assert progress.evaluate('p => p.value === p.max && p.max > 524288')
+    expect(page.get_by_text(messages['relayReused'])).to_be_visible()
     expect(page.locator(f'.j-deployment-detail a[href="#/run/{shipped}"]')).to_be_visible()
     print('Chromium: cross-region fallback, exact managed deployment link and confirmed transfer OK')
     page.goto(url + '/#/')

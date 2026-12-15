@@ -12,6 +12,9 @@ type Progress = {
   bytes_per_second: number | null;
   estimate_ms: number | null;
   elapsed_ms: number | null;
+  pass_estimate_ms: number | null;
+  pass_elapsed_ms: number | null;
+  remaining_ms: number | null;
   updated_at: string;
 };
 type Detail = Deployment & {
@@ -117,10 +120,11 @@ function RetryNotice({ retry, executing }: { retry: NonNullable<Detail["retry"]>
   );
 }
 
-function Transfer({ progress: p }: { progress: Progress }) {
+function Transfer({ progress: p, active }: { progress: Progress; active: boolean }) {
   const { tr, locale, time } = useLanguage();
   const format = (n: number) => n.toLocaleString(locale, { maximumFractionDigits: 2 });
   const percent = Math.floor((100 * p.confirmed) / p.total);
+  const duration = (ms: number) => (ms < 1000 ? `${format(ms)} ${tr("ms")}` : `${format(ms / 1000)} ${tr("s").trim()}`);
   return (
     <section className="mx-4 mt-4 space-y-2 rounded-xl bg-[var(--bg2)] p-4 text-xs text-[var(--muted)] tabular-nums">
       <div className="flex justify-between gap-2 text-sm font-semibold text-[var(--text)]">
@@ -137,11 +141,23 @@ function Transfer({ progress: p }: { progress: Progress }) {
         <span>{tr("handoffBytes", format(p.confirmed), format(p.total))}</span>
         <time>{time(p.updated_at)}</time>
       </div>
-      {p.manifests > 1 && <p>{tr("relayResume", p.manifests, format(p.resumed_at))}</p>}
+      {p.resumed_at === p.total ? (
+        <p className="font-semibold text-[var(--text)]">{tr("relayReused")}</p>
+      ) : p.pass_estimate_ms != null ? (
+        <div className="flex flex-wrap justify-between gap-x-4 gap-y-1 text-[var(--text)]">
+          <span>{tr("relayPassEstimate", duration(p.pass_estimate_ms))}</span>
+          {p.remaining_ms === 0 && p.pass_elapsed_ms != null ? (
+            <strong>{tr("relayPassElapsed", duration(p.pass_elapsed_ms))}</strong>
+          ) : active && p.remaining_ms != null ? (
+            <strong>{tr("relayRemaining", duration(p.remaining_ms))}</strong>
+          ) : null}
+        </div>
+      ) : null}
+      {(p.manifests > 1 || p.resumed_at > 0) && <p>{tr("relayResume", p.manifests, format(p.resumed_at))}</p>}
       {p.rtt_us !== null && p.bytes_per_second !== null && (
         <p>{tr("nodeLink", format(p.rtt_us / 1000), format(p.bytes_per_second / 1024))}</p>
       )}
-      {p.estimate_ms !== null && (
+      {p.estimate_ms !== null && (active || p.elapsed_ms !== null) && (
         <p>
           {p.elapsed_ms === null
             ? tr("relayEstimate", format(p.estimate_ms))
@@ -248,7 +264,9 @@ export default function DeploymentDetail({
               />
             )}
             {item.retry && <RetryNotice retry={item.retry} executing={item.release_phase === "executing"} />}
-            {item.transfer && <Transfer progress={item.transfer} />}
+            {item.transfer && (
+              <Transfer progress={item.transfer} active={item.release_phase === "transferring" && !item.retry} />
+            )}
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-4 p-5 text-sm [&_dd]:wrap-anywhere [&_dt]:text-[var(--muted)]">
               {item.release_phase && item.release_phase !== "finished" && item.release_phase !== "inspection" && (
                 <>

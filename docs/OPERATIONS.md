@@ -681,6 +681,13 @@ overhead and control messages. The `relay.sending` Run events contain the
 measured round-trip time, throughput, encoded size, estimate and deadline for
 each missing chunk. Acknowledgements include measured elapsed milliseconds.
 
+The deployment detail compares the estimate for the current pass with the
+sum of acknowledged upload times. Each missing chunk contributes one round
+trip plus its framed, optionally compressed size divided by measured throughput.
+The remaining estimate changes on receipts, not on a timer. On reconnect the
+target verifies its copy and a new estimate covers only missing data. Full
+reuse has no timing sample. These figures exclude retries and execution.
+
 On connection failure Jewel schedules a retry after 2, 4, 8, 16, then 30
 seconds, capped at 30 seconds. Allow for the two-second scheduler tick and
 individual request timeouts. The deployment detail shows the next scheduled

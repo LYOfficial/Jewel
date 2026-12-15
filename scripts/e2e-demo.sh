@@ -403,6 +403,7 @@ messages = [e["message"] for e in json.load(sys.stdin)["items"]]
 events = [m for m in messages if m.startswith("SSH archive ")]
 sent = [json.loads(m) for m in messages if "\"relay.sending\"" in m]
 assert [s["offset"] for s in sent]==[0,524288], sent
+assert sent[0]["remaining_ms"]>sent[0]["estimate_ms"] and sent[1]["remaining_ms"]==sent[1]["estimate_ms"], sent
 assert all(s["link"]["bytes_per_second"]<=131072 for s in sent), sent
 if sys.argv[1]=="1": assert all(s["link"]["rtt_us"]>=180000 for s in sent),sent
 print("Paced SSH relay:", sent)
@@ -415,6 +416,7 @@ api_curl -fsS "$BASE_URL/api/v1/deployments/$deployment_id" | python3 -c 'import
 d=json.load(sys.stdin); p=d["transfer"]
 assert d["release_phase"]=="finished" and d["state"]=="succeeded" and d["retry"] is None, d
 assert p["manifests"]==3 and p["confirmed"]==p["total"]==p["resumed_at"]>524288, p
+assert p["pass_estimate_ms"] is None and p["pass_elapsed_ms"] is None and p["remaining_ms"] is None, p
 assert p["estimate_ms"] is None and p["elapsed_ms"] is None and 0<p["bytes_per_second"]<=131072, p
 print("Target-confirmed SSH archive after lost replies:",p)'
 check_service() {
@@ -498,20 +500,25 @@ review approve 'exercise rollback on the isolated target'
 api_curl -fsS -X POST "$pr_api/merge" >/dev/null
 failure=$(wait_release "$failure_run_id" RolledBack)
 failed_deployment=$(printf '%s' "$failure" | json_field '["deployment_id"]')
-api_curl -fsS "$BASE_URL/api/v1/deployments/$failed_deployment" | python3 -c 'import json,sys
+rollback_detail=$(api_curl -fsS "$BASE_URL/api/v1/deployments/$failed_deployment")
+printf '%s' "$rollback_detail" | python3 -c 'import json,sys
 d=json.load(sys.stdin); p=d["transfer"]
 assert d["release_phase"]=="finished" and d["state"]=="rolled_back", d
 assert p["confirmed"]==p["total"] and p["manifests"]==1 and p["resumed_at"]==0, p
 assert p["elapsed_ms"]>=0 and p["estimate_ms"]>=0 and p["rtt_us"]>0, p
+assert p["remaining_ms"]==0 and p["pass_estimate_ms"]>p["estimate_ms"] and p["pass_elapsed_ms"]>p["elapsed_ms"],p
 print("Transfer completed before rollback:",p)'
 api_curl -fsS "$BASE_URL/api/v1/runs/$failure_run_id/events" | python3 -c 'import json,re,sys
 messages=[e["message"] for e in json.load(sys.stdin)["items"]]
 sent=[json.loads(m) for m in messages if "\"relay.sending\"" in m]
 elapsed=[int(match[1]) for m in messages if (match:=re.search(r"zstd, .*?, (\d+) ms",m))]
 assert len(elapsed)==len(sent)==2 and sent[0]["wire_bytes"]>300000, messages
+p=json.loads(sys.argv[1])["transfer"]
+assert p["pass_estimate_ms"]==sent[0]["remaining_ms"]==sum(s["estimate_ms"] for s in sent),p
+assert p["pass_elapsed_ms"]==sum(elapsed) and sent[1]["remaining_ms"]==sent[1]["estimate_ms"],p
 for chunk,ms in zip(sent,elapsed):
     assert ms+1 >= chunk["wire_bytes"]*1000/131072 and ms<chunk["deadline_ms"], (chunk,ms)
-    print("relay bytes, estimated ms, observed ms:",chunk["wire_bytes"], chunk["estimate_ms"],ms)'
+    print("relay bytes, estimated ms, observed ms:",chunk["wire_bytes"], chunk["estimate_ms"],ms)' "$rollback_detail"
 if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
   netem -s qdisc show dev eth0
   netem qdisc del dev eth0 root

@@ -144,6 +144,8 @@ During `inspection` the deployment stays `deploying` and the Run stays `Deployin
 
 `transfer.confirmed` and `total` count uncompressed archive bytes, not wire traffic. Sending a chunk does not advance the offset. Each validated manifest increments `manifests` and sets `resumed_at` and `confirmed` to the target's verified prefix, which can decrease after a target reset. `rtt_us` and `bytes_per_second` are the last link measurement. `estimate_ms` is for one framed chunk; `elapsed_ms` is null until its acknowledgement. Both times reset on a fresh manifest. `updated_at` is the UTC time of the latest transfer event. A fully transferred archive can still fail verification or roll back: check `state` and `health` separately.
 
+Each manifest starts a new transfer pass. `pass_estimate_ms` sums the estimated durations of all missing chunks at the start of that pass. `remaining_ms` includes the entire in-flight chunk until acknowledged and reaches zero on the last receipt. `pass_elapsed_ms` totals only acknowledged RPC times and is null before the first receipt. These three fields are null on legacy rows, before the first send or when `resumed_at == total` (full reuse). Times exclude archive creation, link probing, retry waits and deployment commands.
+
 ### Smart HTTP limits
 
 Git RPC accepts identity or gzip request bodies (including chunked HTTP).

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Measure the authenticated SSH data path, including framing and flow control.
 use anyhow::{ensure, Result};
-use jewel_node::RpcRequest;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use jewel_node::{RpcRequest, RELAY_CHUNK};
 use jewel_ssh::NodeSession;
 use serde_json::json;
 use std::num::NonZeroU32;
@@ -25,6 +26,68 @@ impl Link {
     pub fn deadline(&self, bytes: usize) -> Duration {
         (self.estimate(bytes) * 4 + Duration::from_secs(5)).max(Duration::from_secs(30))
     }
+}
+
+pub struct Chunk {
+    pub offset: u64,
+    pub end: u64,
+    pub encoding: &'static str,
+    pub payload_bytes: usize,
+    pub wire_bytes: usize,
+    pub estimate_ms: u64,
+    request: RpcRequest,
+}
+
+impl Chunk {
+    pub fn request(&self, archive: &[u8]) -> RpcRequest {
+        let start = self.offset as usize;
+        let mut request = self.request.clone();
+        request.params["data"] = STANDARD
+            .encode(&archive[start..start + self.payload_bytes])
+            .into();
+        request
+    }
+}
+
+/// Reuse the archive allocation after the target has validated its manifest.
+/// Only the current frame needs a base64 buffer, even for incompressible archives.
+pub fn prepare_chunks(
+    archive: &mut [u8],
+    digest: &str,
+    received: u64,
+    link: &Link,
+) -> Result<Vec<Chunk>> {
+    let total = archive.len() as u64;
+    let mut chunks = Vec::new();
+    let mut offset = received;
+    for data in archive[received as usize..].chunks_mut(RELAY_CHUNK) {
+        let end = offset + data.len() as u64;
+        let compressed = zstd::bulk::compress(data, 1)?;
+        let (encoding, payload_bytes) = if compressed.len() < data.len() {
+            data[..compressed.len()].copy_from_slice(&compressed);
+            ("zstd", compressed.len())
+        } else {
+            ("identity", data.len())
+        };
+        let request = RpcRequest {
+            id: chunks.len() as u64 + 2,
+            method: "artifact.put_chunk".into(),
+            params: json!({"digest":digest,"data":"","encoding":encoding,"offset":offset,"total_size":total,"complete":end==total}),
+        };
+        // The standard base64 alphabet needs no escaping in NDJSON.
+        let wire_bytes = jewel_node::encode_line(&request)?.len() + payload_bytes.div_ceil(3) * 4;
+        chunks.push(Chunk {
+            offset,
+            end,
+            encoding,
+            payload_bytes,
+            wire_bytes,
+            estimate_ms: link.estimate(wire_bytes).as_micros().div_ceil(1000) as u64,
+            request,
+        });
+        offset = end;
+    }
+    Ok(chunks)
 }
 
 pub async fn measure(session: &mut NodeSession, rate: Rate) -> Result<Link> {
@@ -68,5 +131,42 @@ mod tests {
         assert_eq!(link.estimate(512 * 1024), Duration::from_millis(64_200));
         assert!(link.deadline(512 * 1024) > Duration::from_secs(256));
         assert_eq!(link.deadline(50), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn resumed_budget_counts_only_missing_frames_including_compression_and_rtt() {
+        let link = Link {
+            rtt_us: 200_000,
+            bytes_per_second: 131072,
+        };
+        let mut data = vec![7; RELAY_CHUNK * 2];
+        data.extend_from_slice(b"tail!");
+        let original = data.clone();
+        let chunks = prepare_chunks(&mut data, "sha", RELAY_CHUNK as u64, &link).unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(&data[..RELAY_CHUNK], &original[..RELAY_CHUNK]);
+        assert_eq!(
+            (chunks[0].encoding, chunks[1].encoding),
+            ("zstd", "identity")
+        );
+        let mut ms = 0;
+        for chunk in chunks {
+            let request = chunk.request(&data);
+            assert_eq!(
+                jewel_node::encode_line(&request).unwrap().len(),
+                chunk.wire_bytes
+            );
+            let bytes = STANDARD
+                .decode(request.params["data"].as_str().unwrap())
+                .unwrap();
+            let decoded = if chunk.encoding == "zstd" {
+                zstd::bulk::decompress(&bytes, RELAY_CHUNK).unwrap()
+            } else {
+                bytes
+            };
+            assert_eq!(decoded, original[chunk.offset as usize..chunk.end as usize]);
+            ms += chunk.estimate_ms;
+        }
+        assert!((400..420).contains(&ms));
     }
 }

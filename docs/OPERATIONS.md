@@ -194,6 +194,21 @@ for the current origin and shares changes with its other tabs. Changing the
 language preserves form values and the current page. Repository content,
 user-written text and raw logs are displayed as supplied.
 
+## Install Jewel on a phone or desktop
+
+Open the site over HTTPS (loopback is also supported for local testing).
+In **Personal settings → Install Jewel**, use **Install** if the browser
+offers a native prompt, or use its menu or share sheet to add the site to
+the home screen. Serve `/sw.js` as JavaScript with revalidation enabled,
+and keep `/manifest.webmanifest` and `/assets/` accessible before login.
+
+After the first successful service worker activation, a network failure
+while opening `/` or a `/#/...` link displays a standalone retry page in
+the saved language and theme. It reloads the original link when the browser
+comes online. The worker stores no repository data, API responses or
+application bundles in Cache Storage. It does not queue edits or handle
+OAuth callbacks, query URLs, or server-generated error responses.
+
 ## Git over SSH
 
 Git SSH is off by default. Use a dedicated persistent OpenSSH host key,

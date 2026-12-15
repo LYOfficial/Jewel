@@ -4597,7 +4597,14 @@ async fn manifest() -> Response {
 
 async fn service_worker() -> Response {
     match WebAssets::get("sw.js") {
-        Some(file) => ([(header::CONTENT_TYPE, "text/javascript")], file.data).into_response(),
+        Some(file) => (
+            [
+                (header::CONTENT_TYPE, "text/javascript"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            file.data,
+        )
+            .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -4624,6 +4631,8 @@ async fn asset(Path(path): Path<String>) -> Response {
                 "text/javascript"
             } else if path.ends_with(".css") {
                 "text/css"
+            } else if path.ends_with(".png") {
+                "image/png"
             } else {
                 "application/octet-stream"
             };

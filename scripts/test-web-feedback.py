@@ -641,6 +641,65 @@ def check_review(page, directory, admin):
     print('Review report fixtures: severity groups, current-only jump, missing location and suggestion OK')
 
 
+def check_offline_app(page):
+    base = fixture['api'].__globals__['base']
+    url = base + '/#/settings'
+    page.goto(url)
+    expect(page.locator('#install-jewel')).to_be_visible()
+    page.wait_for_function('!!navigator.serviceWorker.controller')
+    worker = page.request.get(base + '/sw.js')
+    assert worker.ok and worker.headers['cache-control'] == 'no-cache'
+    expect(page.locator('link[rel=manifest]')).to_have_attribute('href', '/manifest.webmanifest')
+    manifest = page.request.get(base + '/manifest.webmanifest')
+    assert manifest.headers['content-type'].startswith('application/manifest+json')
+    app = manifest.json()
+    assert app['scope'] == app['start_url'] == '/' and app['display'] == 'standalone'
+    icons = dict((item['src'], item['sizes']) for item in app['icons'])
+    assert set(icons.values()) == {'192x192', '512x512'}
+    icons[page.locator('link[rel=apple-touch-icon]').get_attribute('href')] = '180x180'
+    for path, size in icons.items():
+        image = page.request.get(base + path)
+        assert image.headers['content-type'] == 'image/png' and image.body()[:8] == b'\x89PNG\r\n\x1a\n'
+        assert 'x'.join(str(int.from_bytes(image.body()[i:i+4], 'big')) for i in [16, 20]) == size
+    # Chrome checks the active manifest and its icons, without installing on the host.
+    cdp = page.context.new_cdp_session(page)
+    problems = cdp.send('Page.getInstallabilityErrors')['installabilityErrors']
+    cdp.detach()
+    assert not problems, problems
+    assert page.evaluate('caches.keys()') == []
+    page.evaluate('localStorage.jewel_theme="dark";localStorage.jewel_locale="zh-TW"')
+    try:
+        page.context.set_offline(True)
+        offline = page.reload()
+        assert offline.from_service_worker and offline.status == 503, offline.status
+        assert offline.headers['cache-control'] == 'no-store'
+        expect(page.locator('h1')).to_have_text(messages['zh-TW']['appOffline'])
+        expect(page.locator('html')).to_have_attribute('data-theme', 'dark')
+        assert page.url == url and not page.locator('script[src]').count()
+        for width, lang in [(1440, 'en'), (390, 'zh-TW'), (360, 'zh-CN')]:
+            page.set_viewport_size(dict(width=width, height=900 if width == 1440 else 844))
+            page.locator('select').select_option(lang)
+            expect(page.locator('h1')).to_have_text(messages[lang]['appOffline'])
+            expect(page.get_by_role('button', name=messages[lang]['retry'])).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            if os.getenv('JEWEL_UI_SCREENSHOTS'):
+                page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'offline-{width}.png')
+        assert page.evaluate('''async () => {
+            try { await fetch('/api/v1/bootstrap', {cache:'no-store'}); return false }
+            catch { return true }
+        }''')
+        with page.expect_response(lambda r: r.request.is_navigation_request() and r.status == 503):
+            page.get_by_role('button').click()
+        expect(page.locator('h1')).to_have_text(messages['zh-CN']['appOffline'])
+        assert page.evaluate('caches.keys()') == []
+    finally:
+        page.context.set_offline(False)
+    expect(page.locator('#install-jewel')).to_be_visible(timeout=10000)
+    assert page.url == url and page.evaluate('caches.keys()') == []
+    expect(page.locator('html')).to_have_attribute('lang', 'zh-CN')
+    print('Chrome installability, PNG icons, offline navigation, three locales, no private cache and automatic recovery OK')
+
+
 def check_logout(page, admin):
     api = fixture['api']
     base = api.__globals__['base']
@@ -659,15 +718,18 @@ def check_logout(page, admin):
 
 if __name__ == '__main__':
     with fixture['instance']() as (directory, admin, password), sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel='chrome')
+        # Chrome refuses installation in Playwright's default incognito context.
+        # Use a disposable regular profile, never the operator's browser data.
+        browser = playwright.chromium.launch_persistent_context('', channel='chrome')
         try:
-            page = browser.new_page()
+            page = browser.pages[0] if browser.pages else browser.new_page()
             exercise(page, fixture['api'].__globals__['base'], password)
             check_legacy_job(page, directory, admin)
             check_run_panels(page, directory, admin)
             check_group_history(page, directory, admin)
             check_review(page, directory, admin)
             check_lazy_routes(page)
+            check_offline_app(page)
             check_logout(page, admin)
         finally:
             browser.close()

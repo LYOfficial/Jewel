@@ -45,7 +45,19 @@ def exercise(root):
         with urlopen(base + '/readyz', timeout=5) as response:
             assert json.load(response)['status'] == 'ready'
         with urlopen(base + '/', timeout=5) as response:
-            assert b'Jewel' in response.read()
+            html = response.read()
+            assert b'Jewel' in html and b'/manifest.webmanifest' in html
+        with urlopen(base + '/sw.js', timeout=5) as response:
+            worker = response.read()
+            assert b'appReconnect' in worker and b'__JEWEL_' not in worker
+            assert response.headers['Cache-Control'] == 'no-cache'
+        with urlopen(base + '/manifest.webmanifest', timeout=5) as response:
+            icons = json.load(response)['icons']
+            assert {icon['sizes'] for icon in icons} == {'192x192', '512x512'}
+        for icon in icons:
+            assert icon['src'].startswith('/assets/')
+            with urlopen(base + icon['src'], timeout=5) as response:
+                assert response.headers.get_content_type() == 'image/png' and response.read(8) == b'\x89PNG\r\n\x1a\n'
         ident = compose(name, 'ps', '-q', 'jewel')
         record, = json.loads(subprocess.check_output(['docker', 'inspect', ident], env=env))
         host = record['HostConfig']

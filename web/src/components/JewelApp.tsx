@@ -32,6 +32,7 @@ import { collectTools } from "./toolHistory";
 import type { GroupEventData } from "./GroupHistory";
 import type { Anchor, DiffFile, Review } from "./ReviewDiff";
 import { PersonalKeys } from "./PersonalKeys";
+import { InstallApp, useInstallApp } from "./InstallApp";
 import { ProbeHistory } from "./ProbeHistory";
 import { MemberForm, ReleaseTarget, ServerAccess, type Grant } from "./ServerAccess";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
@@ -4251,6 +4252,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
 }
 
 function SettingsPage({
+  installation,
   member,
   api,
   sshEnabled,
@@ -4261,6 +4263,7 @@ function SettingsPage({
   mustChangePassword,
   onChangePassword,
 }: {
+  installation: ReturnType<typeof useInstallApp>;
   member: boolean;
   api?: Api;
   sshEnabled: boolean;
@@ -4352,6 +4355,7 @@ function SettingsPage({
           {api && !mustChangePassword && <OAuthButtons api={api} link />}
           {api && !mustChangePassword && <PersonalKeys api={api} />}
           {api && !mustChangePassword && <GitKeys api={api} enabled={sshEnabled} />}
+          <InstallApp {...installation} />
           <div className="j-card">
             <CardHead title={tr("appearance")} />
             <div className="flex items-center gap-3 p-[18px] text-sm">
@@ -5137,6 +5141,7 @@ export default function JewelApp() {
 }
 function Application() {
   const { tr } = useLanguage();
+  const installation = useInstallApp();
   const [path, setPath] = useState("/");
   const [initialCheckpoint, setInitialCheckpoint] = useState("");
   const [data, setData] = useState<DataState>(EMPTY_DATA);
@@ -5685,6 +5690,7 @@ function Application() {
   const username = data.identity?.user.username || (data.status ? tr("apiToken") : "");
   const settings = (
     <SettingsPage
+      installation={installation}
       member={data.identity?.is_superadmin === false}
       api={data.identity ? api : undefined}
       sshEnabled={!!data.status?.git_ssh}

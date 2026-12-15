@@ -58,6 +58,7 @@ mod agents;
 mod backup;
 mod checkpoints;
 mod enrollment;
+mod git_http;
 mod git_ssh;
 mod imports;
 mod merge_pool;
@@ -366,15 +367,15 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/deployments/{id}/cancel", post(cancel_deployment))
         .route("/api/v1/deployments/{id}/renew", post(renew_deployment))
-        .route("/git/{*path}", any(git_dispatch))
         .route("/assets/{*path}", get(asset))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            2 * 1024 * 1024,
+        ))
+        .route("/git/{*path}", any(git_dispatch))
         .layer(axum::Extension(proxy))
         .layer(axum::Extension(oauth::Flows::default()))
         .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(
-            2 * 1024 * 1024,
-        ))
         .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn_with_state(
             store.clone(),
@@ -956,54 +957,7 @@ async fn git_rpc(
         Ok(path) => path,
         Err(status) => return git_error(status),
     };
-    git_rpc_at(path, command, headers, body).await
-}
-
-async fn git_rpc_at(path: PathBuf, command: &str, headers: HeaderMap, body: Body) -> Response {
-    let payload = match to_bytes(body, 64 * 1024 * 1024).await {
-        Ok(payload) => payload,
-        Err(_) => return git_error(StatusCode::PAYLOAD_TOO_LARGE),
-    };
-    let Ok((mut process, _guard)) = git_ssh::pack(&path, command).await else {
-        return git_error(StatusCode::INTERNAL_SERVER_ERROR);
-    };
-    process
-        .args(["--stateless-rpc", "--"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    if let Some(protocol) = headers
-        .get("git-protocol")
-        .and_then(|value| value.to_str().ok())
-    {
-        process.env("GIT_PROTOCOL", protocol);
-    }
-    let mut child = match process.spawn() {
-        Ok(child) => child,
-        Err(_) => return git_error(StatusCode::INTERNAL_SERVER_ERROR),
-    };
-    let mut stdin = child.stdin.take().expect("piped git input");
-    let exchange = async move {
-        let send = async move { stdin.write_all(&payload).await };
-        let (_, output) = tokio::try_join!(send, child.wait_with_output())?;
-        Ok::<_, std::io::Error>(output)
-    };
-    match timeout(Duration::from_secs(120), exchange).await {
-        Ok(Ok(output)) if output.status.success() => {
-            let content_type =
-                HeaderValue::from_str(&format!("application/x-git-{command}-result"))
-                    .expect("static git result content type");
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, content_type)],
-                output.stdout,
-            )
-                .into_response()
-        }
-        _ => git_error(StatusCode::BAD_REQUEST),
-    }
+    git_http::rpc(path, command, headers, body).await
 }
 
 fn git_http_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode> {

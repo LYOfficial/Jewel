@@ -103,6 +103,19 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
 
+### Smart HTTP limits
+
+Git RPC accepts identity or gzip request bodies (including chunked HTTP).
+`git-receive-pack` allows 1 GiB per request, `git-upload-pack` 64 MiB for
+negotiation. Both limits apply before and after decoding. An unsupported
+encoding returns 415; an oversized body returns 413. Each upload is staged
+in an anonymous file on the data volume and validated before starting Git.
+Allow room for that file and Git's own object storage. The server allows up
+to eight concurrent pushes and 128 fetch RPCs, returning 503 when full.
+Request ingestion and Git execution each have a 600-second deadline. Pack
+responses stream with backpressure; a late error interrupts the stream.
+The ordinary API request limit remains 2 MiB.
+
 ### Domains and certificates
 
 All three endpoints require a superadmin session after password rotation. The list returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. `current` refers to the deployment; `active` reports route eligibility, not upstream health. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.

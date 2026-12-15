@@ -36,7 +36,9 @@ services:
   mock-llm:
     image: python:3.11-slim
     profiles: [demo]
-    command: ["python", "-m", "http.server", "8080"]
+    command: ["python", "-I", "/demo/model.py"]
+    volumes:
+      - ./scripts/demo-model.py:/demo/model.py:ro
     read_only: true
     tmpfs:
       - /tmp

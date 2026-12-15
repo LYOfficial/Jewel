@@ -57,6 +57,7 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
+mod agents;
 mod checkpoints;
 mod model_wire;
 mod relay;
@@ -240,6 +241,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}/dispatch", post(agents::dispatch))
         .route("/api/v1/runs/{id}/models", get(run_models))
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route(
@@ -343,6 +345,7 @@ async fn serve() -> Result<()> {
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
+    tokio::spawn(agents::scheduler(store.clone()));
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port: u16 = std::env::var("JEWEL_HTTP_PORT")
         .ok()
@@ -1000,14 +1003,18 @@ async fn git_info_refs(
         Some("git-receive-pack") => "git-receive-pack",
         _ => return git_error(StatusCode::BAD_REQUEST),
     };
+    let path = match git_http_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => return git_error(status),
+    };
+    advertise_git(path, service, headers).await
+}
+
+async fn advertise_git(path: PathBuf, service: &str, headers: HeaderMap) -> Response {
     let command = if service == "git-upload-pack" {
         "upload-pack"
     } else {
         "receive-pack"
-    };
-    let path = match git_http_path(&owner, &repo) {
-        Ok(path) => path,
-        Err(status) => return git_error(status),
     };
     let mut process = TokioCommand::new("git");
     process
@@ -1099,6 +1106,10 @@ async fn git_rpc(
         Ok(path) => path,
         Err(status) => return git_error(status),
     };
+    git_rpc_at(path, command, headers, body).await
+}
+
+async fn git_rpc_at(path: PathBuf, command: &str, headers: HeaderMap, body: Body) -> Response {
     let payload = match to_bytes(body, 64 * 1024 * 1024).await {
         Ok(payload) => payload,
         Err(_) => return git_error(StatusCode::PAYLOAD_TOO_LARGE),
@@ -1127,12 +1138,13 @@ async fn git_rpc(
         Ok(child) => child,
         Err(_) => return git_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(&payload).await.is_err() {
-            return git_error(StatusCode::BAD_REQUEST);
-        }
-    }
-    match timeout(Duration::from_secs(120), child.wait_with_output()).await {
+    let mut stdin = child.stdin.take().expect("piped git input");
+    let exchange = async move {
+        let send = async move { stdin.write_all(&payload).await };
+        let (_, output) = tokio::try_join!(send, child.wait_with_output())?;
+        Ok::<_, std::io::Error>(output)
+    };
+    match timeout(Duration::from_secs(120), exchange).await {
         Ok(Ok(output)) if output.status.success() => {
             let content_type =
                 HeaderValue::from_str(&format!("application/x-git-{command}-result"))

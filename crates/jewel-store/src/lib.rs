@@ -22,6 +22,8 @@ use sqlx::{
 use std::path::Path;
 use thiserror::Error;
 
+mod agents;
+pub use agents::AgentClaim;
 mod models;
 pub use models::ModelSelection;
 mod releases;
@@ -670,7 +672,8 @@ impl Store {
         )
         .execute(&pool)
         .await?;
-        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch AS SELECT j.id,
+        agents::migrate(&pool).await?;
+        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v2 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
                 AND (dep.job_key=need.value OR instr(dep.job_key, need.value || '[')=1)
@@ -680,7 +683,7 @@ impl Store {
                 AND (j.auto_assign=1 OR j.runner_server_id=s.id)
                 AND NOT EXISTS (SELECT 1 FROM json_each(j.required_labels) required
                     WHERE required.value NOT IN (SELECT value FROM json_each(s.labels)))
-                GROUP BY s.id HAVING COUNT(active.id) < s.capacity ORDER BY COUNT(active.id),s.id LIMIT 1) AS worker
+                GROUP BY s.id HAVING COUNT(active.id) + (SELECT count(*) FROM agent_dispatch a WHERE a.worker=s.id) < s.capacity ORDER BY COUNT(active.id),s.id LIMIT 1) AS worker
             FROM jobs j WHERE j.state='queued' AND j.attempts<j.max_attempts").execute(&pool).await?;
         sqlx::query("CREATE TRIGGER IF NOT EXISTS end_job_checkout AFTER UPDATE OF state ON jobs WHEN NEW.state <> 'running' BEGIN DELETE FROM job_tokens WHERE job_id=NEW.id; END").execute(&pool).await?;
         sqlx::query("DELETE FROM job_tokens WHERE expires_at <= CURRENT_TIMESTAMP OR job_id IN (SELECT id FROM jobs WHERE state <> 'running')").execute(&pool).await?;
@@ -1232,13 +1235,18 @@ impl Store {
                 .fetch_optional(&self.pool)
                 .await?
                 .ok_or(StoreError::NotFound)?;
-        sqlx::query("INSERT INTO pull_requests (id, repository_id, title, body, source_branch, target_branch) VALUES (?, ?, ?, ?, ?, ?)")
+        let inserted=sqlx::query("INSERT INTO pull_requests (id, repository_id, title, body, source_branch, target_branch)
+            SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+                SELECT 1 FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
+                WHERE t.repository_id=? AND 'agent/'||r.id=?)")
             .bind(id)
-            .bind(repository_id)
+            .bind(&repository_id)
             .bind(input.title)
             .bind(input.body)
             .bind(input.source_branch)
             .bind(input.target_branch)
+            .bind(&repository_id)
+            .bind(input.source_branch)
             .execute(&self.pool)
             .await
             .map_err(|error| match error {
@@ -1249,6 +1257,9 @@ impl Store {
                 }
                 other => StoreError::Database(other),
             })?;
+        if inserted.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
         self.pull_request(id).await
     }
 
@@ -1475,7 +1486,8 @@ impl Store {
             JOIN repositories repo ON repo.id=p.repository_id AND p.target_branch=repo.default_branch
             JOIN runs r ON r.id=substr(p.source_branch,7)
             JOIN tasks t ON t.id=r.task_id AND t.repository_id=p.repository_id
-            WHERE p.id=? AND p.source_branch='agent/'||r.id")
+            WHERE p.id=? AND p.source_branch='agent/'||r.id
+            AND NOT EXISTS (SELECT 1 FROM agent_dispatch a WHERE a.run_id=r.id AND a.pr_id IS NOT p.id)")
             .bind(id).fetch_optional(&mut **tx).await?)
     }
 
@@ -1545,10 +1557,22 @@ impl Store {
                         &reason,
                     )
                     .await?;
+                    // The native editor cannot resolve a three-way merge yet. Don't
+                    // leave a dispatched Run in Rework with no runnable attempt.
+                    let managed = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM agent_dispatch WHERE run_id=?)",
+                    )
+                    .bind(&run.id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
                     Self::transition_in(
                         &mut transaction,
                         &run.id,
-                        RunState::Rework,
+                        if managed {
+                            RunState::NeedsHuman
+                        } else {
+                            RunState::Rework
+                        },
                         "resolve conflicts and request a fresh review",
                     )
                     .await?;
@@ -2034,7 +2058,7 @@ impl Store {
     // Filter before LIMIT: an unavailable label or blocked dependency must not stall other jobs.
     pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT j.* FROM jobs j JOIN job_dispatch d ON d.id=j.id
+            "SELECT j.* FROM jobs j JOIN job_dispatch_v2 d ON d.id=j.id
              WHERE NOT d.blocked AND d.worker IS NOT NULL ORDER BY j.created_at,j.rowid LIMIT ?",
         )
         .bind(limit.clamp(1, 100))
@@ -2063,7 +2087,7 @@ impl Store {
             ));
         }
         let (blocked, worker): (bool, Option<String>) =
-            sqlx::query_as("SELECT blocked,worker FROM job_dispatch WHERE id=?")
+            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v2 WHERE id=?")
                 .bind(id)
                 .fetch_one(&mut *transaction)
                 .await?;
@@ -2692,7 +2716,7 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(sqlx::query_as(
-            "SELECT id, run_id, holder, status, expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? ORDER BY acquired_at DESC LIMIT 1",
+            "SELECT id, run_id, holder, status, expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? ORDER BY acquired_at DESC, rowid DESC LIMIT 1",
         )
         .bind(run_id)
         .fetch_optional(&self.pool)
@@ -2743,29 +2767,8 @@ impl Store {
             .bind(run_id).fetch_one(&mut *transaction).await? {
             return Err(StoreError::Conflict);
         }
-        let current_state = parse_run_state(&current.state)?;
-        jewel_core::transition(current_state, jewel_core::RunState::Paused)
-            .map_err(|error| StoreError::InvalidTransition(error.to_string()))?;
-        let sequence: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM run_events WHERE run_id = ?",
-        )
-        .bind(run_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        sqlx::query(
-            "UPDATE runs SET state = 'Paused', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-        )
-        .bind(run_id)
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query(
-            "INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, ?, 'Paused', ?)",
-        )
-        .bind(run_id)
-        .bind(sequence)
-        .bind(format!("agent paused for human takeover by {holder}"))
-        .execute(&mut *transaction)
-        .await?;
+        Self::transition_in(&mut transaction,run_id,jewel_core::RunState::Paused,
+            &serde_json::json!({"kind":"takeover.acquired","holder":holder,"takeover_id":takeover_id}).to_string()).await?;
         sqlx::query("INSERT INTO run_takeovers (id, run_id, holder, expires_at) VALUES (?, ?, ?, datetime('now', '+' || ? || ' seconds'))")
             .bind(takeover_id)
             .bind(run_id)
@@ -2810,23 +2813,9 @@ impl Store {
         .bind(run_id)
         .fetch_one(&mut *transaction)
         .await?;
-        jewel_core::transition(
-            parse_run_state(&current.state)?,
-            jewel_core::RunState::Working,
-        )
-        .map_err(|error| StoreError::InvalidTransition(error.to_string()))?;
-        let sequence: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM run_events WHERE run_id = ?",
-        )
-        .bind(run_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        sqlx::query(
-            "UPDATE runs SET state = 'Working', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-        )
-        .bind(run_id)
-        .execute(&mut *transaction)
-        .await?;
+        if current.state != "Paused" {
+            return Err(StoreError::Conflict);
+        }
         sqlx::query("UPDATE run_takeovers SET status = 'returned', returned_at = CURRENT_TIMESTAMP, note = ?, commit_id = ?, diff_summary = ? WHERE id = ? AND status = 'active'")
             .bind(note)
             .bind(commit_id)
@@ -2834,16 +2823,16 @@ impl Store {
             .bind(&takeover.id)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query(
-            "INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, ?, 'Working', ?)",
-        )
-        .bind(run_id)
-        .bind(sequence)
-        .bind(format!(
-            "human takeover returned; agent resumed with changes: {diff_summary}"
-        ))
-        .execute(&mut *transaction)
-        .await?;
+        let message=serde_json::json!({"kind":"takeover.returned","holder":holder,"takeover_id":takeover.id}).to_string();
+        if !Self::resume_agent(&mut transaction, run_id, &message).await? {
+            Self::transition_in(
+                &mut transaction,
+                run_id,
+                jewel_core::RunState::Working,
+                &message,
+            )
+            .await?;
+        }
         transaction.commit().await?;
         self.run_takeover(run_id).await?.ok_or(StoreError::NotFound)
     }
@@ -2855,6 +2844,26 @@ impl Store {
         message: &str,
     ) -> Result<RunRecord, StoreError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if next == jewel_core::RunState::Queued
+            && Self::resume_agent(&mut transaction, id, message).await?
+        {
+            transaction.commit().await?;
+            return self.run(id).await;
+        }
+        if !matches!(
+            next,
+            jewel_core::RunState::Paused
+                | jewel_core::RunState::Cancelled
+                | jewel_core::RunState::NeedsHuman
+        ) && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM agent_dispatch WHERE run_id=?)",
+        )
+        .bind(id)
+        .fetch_one(&mut *transaction)
+        .await?
+        {
+            return Err(StoreError::Conflict);
+        }
         if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM run_releases WHERE run_id = ? AND (deployment_id IS NOT NULL OR ?))")
             .bind(id).bind(matches!(next, jewel_core::RunState::Approved | jewel_core::RunState::Merging | jewel_core::RunState::Merged))
             .fetch_one(&mut *transaction).await? {
@@ -3646,6 +3655,194 @@ mod tests {
             .await
             .unwrap();
         store.update_server_status(name, "ready").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatched_agents_share_capacity_and_fence_stale_workers() -> Result<(), StoreError> {
+        use jewel_core::RunState;
+        let path = std::env::temp_dir().join(format!("jewel-dispatch-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        store
+            .create_repository("repo", "acme", "api", "main", "private")
+            .await?;
+        store
+            .create_task(
+                "task",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "Version",
+                    description: "",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 1,
+                },
+            )
+            .await?;
+        store.create_run("unbound", "task").await?;
+        assert!(store.enqueue_agent("unbound", "admin").await.is_err());
+        store
+            .create_model_profile(
+                "model",
+                &CreateModelProfileInput {
+                    name: "coder",
+                    base_url: "http://localhost",
+                    model: "coder",
+                    protocol: "openai_compatible",
+                    scope: "instance",
+                    harness: "minimal@1",
+                    adaptation_status: "unadapted",
+                    api_key_last4: "",
+                    api_key_ciphertext: "",
+                },
+            )
+            .await?;
+        store
+            .set_repository_models("acme", "api", "model", None, "admin")
+            .await?;
+        for id in ["first", "second"] {
+            store.create_run(id, "task").await?;
+            store.enqueue_agent(id, "admin").await?;
+            assert!(store.enqueue_agent(id, "admin").await.is_err());
+        }
+        assert!(store.claim_agent().await?.is_none());
+        ready_worker(&store, "worker", 1).await;
+        let (one, two) = tokio::try_join!(store.claim_agent(), store.claim_agent())?;
+        assert_ne!(one.is_some(), two.is_some());
+        let first = one.or(two).unwrap();
+        assert_eq!(first.run_id, "first");
+        store
+            .create_job(
+                "check",
+                &CreateJobInput {
+                    run_id: "first",
+                    workflow_name: "CI",
+                    job_key: "check",
+                    needs: "[]",
+                    matrix: "{}",
+                    commands: r#"[["echo","ok"]]"#,
+                    env: "{}",
+                    step_env: "[]",
+                    trust_level: "presubmit",
+                    runner_server_id: None,
+                    max_attempts: 1,
+                    required_labels: "[]",
+                },
+            )
+            .await?;
+        assert!(store.queued_jobs(10).await?.is_empty());
+        assert!(store.claim_job("check").await.is_err());
+        assert!(store
+            .transition_run("first", RunState::PrCreated, "skip")
+            .await
+            .is_err());
+        store.agent_event(&first, "started").await?;
+        store
+            .acquire_run_takeover("lock", "first", "maintainer", 60)
+            .await?;
+        assert!(store.agent_event(&first, "late").await.is_err());
+        assert!(store
+            .transition_run("first", RunState::Queued, "skip takeover")
+            .await
+            .is_err());
+        assert!(store
+            .publish_agent(&first, || panic!("late publication"))
+            .await
+            .is_err());
+        store.fail_agent(&first, "stopped").await?;
+        assert_eq!(store.run("first").await?.state, "Paused");
+        store.claim_job("check").await?;
+        assert!(store.claim_agent().await?.is_none());
+        store.cancel_job("check").await?;
+        let second = store.claim_agent().await?.unwrap();
+        store.agent_heartbeat(&second).await?;
+        sqlx::query("UPDATE agent_dispatch SET expires=CURRENT_TIMESTAMP WHERE run_id='second'")
+            .execute(store.pool())
+            .await?;
+        assert!(store.agent_heartbeat(&second).await.is_err());
+        store.recover_agents().await?;
+        store.recover_agents().await?;
+        assert_eq!(store.run("second").await?.state, "NeedsHuman");
+        assert!(store
+            .publish_agent(&second, || panic!("expired publication"))
+            .await
+            .is_err());
+        assert_eq!(
+            store
+                .run_events("second")
+                .await?
+                .iter()
+                .filter(|event| event.state == "NeedsHuman")
+                .count(),
+            1
+        );
+        store
+            .return_run_takeover("first", "maintainer", "resume", None, "edited")
+            .await?;
+        let resumed = store.claim_agent().await?.unwrap();
+        assert_ne!(resumed.attempt, first.attempt);
+        store
+            .transition_run("first", RunState::Paused, "pause")
+            .await?;
+        store
+            .transition_run("first", RunState::Queued, "resume before cleanup")
+            .await?;
+        assert!(store.claim_agent().await?.is_none());
+        store.fail_agent(&resumed, "drained").await?;
+        let resumed = store.claim_agent().await?.unwrap();
+        store
+            .publish_agent(&resumed, || Ok(("one".into(), "snapshot".into(), 0)))
+            .await?;
+        store
+            .acquire_run_takeover("review-lock", "first", "maintainer", 60)
+            .await?;
+        store
+            .return_run_takeover("first", "maintainer", "resume", None, "")
+            .await?;
+        assert_eq!(store.run("first").await?.state, "Reviewing");
+        assert!(store.claim_agent().await?.is_none());
+        let pr: String =
+            sqlx::query_scalar("SELECT pr_id FROM agent_dispatch WHERE run_id='first'")
+                .fetch_one(store.pool())
+                .await?;
+        store
+            .create_user(
+                "human",
+                &CreateUserInput {
+                    username: "reviewer",
+                    display_name: "Reviewer",
+                    kind: "human",
+                },
+            )
+            .await?;
+        store
+            .create_review(
+                "feedback",
+                &CreateReviewInput {
+                    pull_request_id: &pr,
+                    reviewer_id: "human",
+                    decision: "request_changes",
+                    source_oid: "one",
+                    target_oid: "base",
+                    body: "add tests",
+                },
+            )
+            .await?;
+        let retry = store.claim_agent().await?.unwrap();
+        assert_eq!(retry.pr_id.as_deref(), Some(pr.as_str()));
+        assert_eq!(store.run("first").await?.rework_count, 1);
+        store
+            .transition_run("first", RunState::Cancelled, "cancel")
+            .await?;
+        assert!(store
+            .publish_agent(&retry, || panic!("cancelled publication"))
+            .await
+            .is_err());
+        store.fail_agent(&retry, "drained").await?;
+        assert_eq!(store.run("first").await?.state, "Cancelled");
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

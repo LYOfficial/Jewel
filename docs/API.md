@@ -41,6 +41,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
+| POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single-agent Run with a pinned coder. Requires a superadmin session after password rotation. No body; returns 202. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run using a superadmin session after password rotation |
@@ -78,6 +79,14 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 Use `instance`, `organization:acme` (registered organization slug) or `repository:acme/api` as a profile's `scope`. Send `{"coder":"<profile-id>","reviewer":"<other-profile-id>"}` to replace both bindings; omit `reviewer` for a coder-only binding. Both profiles must match the repository and use `openai_compatible` or `anthropic`. An invalid replacement preserves the previous bindings.
 
 Creating a Run snapshots the bindings and records a `models.selected` event. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching profile selected for that Run; Runs created without bindings retain instance-profile access only. The selection does not start an Agent.
+
+### Native Agent dispatch
+
+Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, an installed `python3 -I -m jewel_agent.cli` and SSH loopback forwarding. Agent and Job attempts share worker capacity. Up to eight Agents can run concurrently, one per repository. An expired 120-second worker lease requires manual reconciliation.
+
+`agent.assigned` identifies the attempt. Native events include tool calls and results. The server verifies the live transcript against the checkpoint, updates `agent/<run_id>` and `refs/jewel/runs/<run_id>` in one Git transaction and emits `checkpoint.appended` and `agent.published` (PR ID and source SHA). A human `request_changes` automatically schedules another attempt on the same branch and PR, subject to the Task budget. A merge conflict on a dispatched Run goes to `NeedsHuman`.
+
+Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
 ### Job dispatch
 

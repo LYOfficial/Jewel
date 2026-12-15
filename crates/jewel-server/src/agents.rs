@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Dispatch a pinned native Agent. The worker can fetch a checkout but cannot
+//! push refs: only the server publishes a validated change and its checkpoint.
+use super::*;
+use anyhow::ensure;
+use jewel_agent_bridge::{canonical_bundle, Bundle, Decoder, Event as WireEvent};
+use jewel_node::{ExecPollResponse, ExecSpawnResponse, ExecStartResponse};
+use jewel_store::{AgentClaim, IssueGatewayTokenInput, ModelSelection};
+use serde_json::Value;
+use std::{
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+pub(super) async fn dispatch(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Response> {
+    let actor = superadmin_id(&store, &headers).await?;
+    store
+        .enqueue_agent(&id, &actor)
+        .await
+        .map_err(store_error)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub(super) async fn scheduler(store: Store) {
+    let holder = uuid::Uuid::now_v7().to_string();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if !store
+            .acquire_scheduler_lease("agents", &holder, 10)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Err(error) = store.recover_agents().await {
+            tracing::warn!(%error,"agent recovery failed");
+            continue;
+        }
+        for _ in 0..8 {
+            let claim = match store.claim_agent().await {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error,"agent claim failed");
+                    break;
+                }
+            };
+            let store = store.clone();
+            tokio::spawn(async move {
+                if let Err(error) = execute(&store, &claim).await {
+                    tracing::warn!(run=%claim.run_id,%error,"agent stopped");
+                    if let Err(error) = store
+                        .fail_agent(
+                            &claim,
+                            "agent stopped; inspect last event, branch and checkpoint",
+                        )
+                        .await
+                    {
+                        tracing::warn!(%error,"agent cleanup deferred to lease expiry");
+                    }
+                }
+            });
+        }
+    }
+}
+
+// No public API, arbitrary path or receive-pack on the per-attempt listener.
+#[derive(Clone)]
+struct Endpoint {
+    repo: PathBuf,
+    checkout: Arc<AtomicBool>,
+    git_key: String,
+    model_id: String,
+    run: String,
+    token: String,
+    store: Store,
+}
+
+async fn fetch_repo(State(endpoint): State<Endpoint>, request: Request<Body>) -> Response {
+    if !endpoint.checkout.load(Ordering::Acquire)
+        || bearer_token(request.headers()) != Some(&endpoint.git_key)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (parts, body) = request.into_parts();
+    if parts.method == axum::http::Method::GET
+        && parts.uri.query() == Some("service=git-upload-pack")
+    {
+        advertise_git(endpoint.repo, "git-upload-pack", parts.headers).await
+    } else if parts.method == axum::http::Method::POST {
+        git_rpc_at(endpoint.repo, "upload-pack", parts.headers, body).await
+    } else {
+        StatusCode::BAD_REQUEST.into_response()
+    }
+}
+
+async fn chat(
+    State(endpoint): State<Endpoint>,
+    headers: HeaderMap,
+    Json(input): Json<ModelChatRequest>,
+) -> Response {
+    if input.run_id != endpoint.run
+        || headers
+            .get("x-jewel-gateway-token")
+            .and_then(|s| s.to_str().ok())
+            != Some(endpoint.token.as_str())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    model_chat(
+        State(endpoint.store),
+        Path(endpoint.model_id),
+        headers,
+        Json(input),
+    )
+    .await
+}
+
+struct Worker {
+    session: NodeSession,
+    next: u64,
+}
+impl Worker {
+    async fn rpc<T: serde::de::DeserializeOwned>(
+        &mut self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<T> {
+        self.next += 1;
+        let reply = self
+            .session
+            .request(RpcRequest {
+                id: self.next,
+                method: method.into(),
+                params,
+            })
+            .await
+            .context(method)?;
+        serde_json::from_value(reply.result.context(method)?).context(method)
+    }
+
+    async fn checkout(
+        &mut self,
+        claim: &AgentClaim,
+        branch: &str,
+        base: &str,
+        url: &str,
+        key: &str,
+    ) -> Result<()> {
+        let workspace: Value = self
+            .rpc(
+                "workspace.open",
+                json!({"job_id":claim.attempt,"attempt":1}),
+            )
+            .await?;
+        let cwd = workspace["path"].as_str().context("missing workspace")?;
+        let result:ExecSpawnResponse=self.rpc("exec.spawn",json!({
+            "cwd":cwd,"argv":["git","clone","--single-branch","--no-tags","--branch",branch,"--",format!("{url}/repo.git"),"repo"],
+            "env":{"GIT_CONFIG_COUNT":"1","GIT_CONFIG_KEY_0":"http.extraHeader","GIT_CONFIG_VALUE_0":format!("Authorization: Bearer {key}"),"GIT_TERMINAL_PROMPT":"0"}
+        })).await?;
+        ensure!(result.status == 0, "private checkout failed");
+        let result: ExecSpawnResponse = self
+            .rpc(
+                "exec.spawn",
+                json!({"cwd":cwd,"argv":["git","-C","repo","rev-parse","HEAD"]}),
+            )
+            .await?;
+        ensure!(
+            result.status == 0 && result.stdout.trim() == base,
+            "checkout changed"
+        );
+        Ok(())
+    }
+
+    async fn stream(
+        &mut self,
+        store: &Store,
+        claim: &AgentClaim,
+        id: &str,
+        secrets: &[String],
+    ) -> Result<(String, BTreeSet<String>)> {
+        let mut decoder = Decoder::default();
+        let mut transcript = String::new();
+        let mut paths = BTreeSet::new();
+        let (mut out, mut err) = (0, 0);
+        loop {
+            store.agent_heartbeat(claim).await?;
+            let chunk: ExecPollResponse = self
+                .rpc(
+                    "exec.poll",
+                    json!({"session_id":id,"stdout_after":out,"stderr_after":err}),
+                )
+                .await?;
+            ensure!(
+                chunk.session_id == id
+                    && chunk.stdout_next >= out
+                    && chunk.stderr_next >= err
+                    && chunk.stdout_next <= 1024 * 1024,
+                "invalid agent cursor"
+            );
+            out = chunk.stdout_next;
+            err = chunk.stderr_next;
+            for event in decoder
+                .push(&claim.run_id, &chunk.stdout, secrets)
+                .map_err(anyhow::Error::msg)?
+            {
+                let line = serde_json::to_string(&event)?;
+                store.agent_event(claim, &line).await?;
+                transcript.push_str(&line);
+                transcript.push('\n');
+                if let WireEvent::Requested { name, args, .. } = &event.event {
+                    if matches!(name.as_str(), "write" | "edit") {
+                        let path = args
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .context("missing edit path")?;
+                        ensure!(allowed_path(path), "invalid edit path");
+                        paths.insert(path.to_owned());
+                    }
+                }
+            }
+            if let Some(status) = chunk.status {
+                decoder.finish().map_err(anyhow::Error::msg)?;
+                ensure!(status == 0, "agent exited unsuccessfully");
+                return Ok((transcript, paths));
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+}
+
+fn allowed_path(path: &str) -> bool {
+    path.len() <= 1024
+        && !path.contains(['\\', ':', '\0', '\r', '\n'])
+        && path.split('/').all(|part| {
+            let name = part.to_ascii_lowercase();
+            !name.is_empty()
+                && !name.ends_with(['.', ' '])
+                && !name.starts_with(".env")
+                && name != "[redacted]"
+                && !matches!(
+                    name.as_str(),
+                    ".git"
+                        | ".github"
+                        | ".gitlab-ci.yml"
+                        | ".gitmodules"
+                        | ".gitattributes"
+                        | ".jewel"
+                        | ".ssh"
+                        | ".aws"
+                        | ".gnupg"
+                        | ".netrc"
+                        | ".npmrc"
+                        | ".pypirc"
+                        | ".docker"
+                        | "credentials"
+                        | "credentials.json"
+                        | "id_rsa"
+                        | "id_ed25519"
+                )
+                && ![".pem", ".key", ".pfx", ".p12"]
+                    .iter()
+                    .any(|ext| name.ends_with(ext))
+        })
+}
+
+struct Output {
+    files: Bundle,
+    changes: Vec<FileChange>,
+    secrets: Vec<String>,
+    transcript: String,
+}
+
+async fn work(
+    worker: &mut Worker,
+    claim: &AgentClaim,
+    endpoint: Endpoint,
+    model: &ModelSelection,
+    branch: &str,
+    base: &str,
+    prompt: String,
+) -> Result<Output> {
+    let listener = TokioListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = worker
+        .session
+        .forward_loopback(listener.local_addr()?.port())
+        .await?;
+    let url = format!("http://127.0.0.1:{port}");
+    let app = Router::new()
+        .route("/repo.git/info/refs", get(fetch_repo))
+        .route("/repo.git/git-upload-pack", post(fetch_repo))
+        .route("/chat", post(chat))
+        .with_state(endpoint.clone());
+    let _server = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    }));
+    worker
+        .checkout(claim, branch, base, &url, &endpoint.git_key)
+        .await?;
+    endpoint.checkout.store(false, Ordering::Release);
+    let store = &endpoint.store;
+    let mut secrets = vec![endpoint.token.clone(), endpoint.git_key];
+    for profile in store.run_models(&claim.run_id).await? {
+        secrets.push(model_key(store, &profile.model_id).await?);
+    }
+    for key in ["JEWEL_MASTER_KEY", "JEWEL_API_TOKEN"] {
+        if let Ok(secret) = std::env::var(key) {
+            secrets.push(secret);
+        }
+    }
+    store.agent_heartbeat(claim).await?;
+    let started:ExecStartResponse=worker.rpc("agent.run",json!({"run_id":claim.run_id,"model_url":format!("{url}/chat"),"model":model.model,"role":"coder","gateway_token":endpoint.token,"prompt":prompt,"max_seconds":570})).await?;
+    let (transcript, paths) = match worker
+        .stream(store, claim, &started.session_id, &secrets)
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = worker
+                .rpc::<Value>("exec.cancel", json!({"session_id":started.session_id}))
+                .await;
+            return Err(error);
+        }
+    };
+    ensure!(!paths.is_empty(), "no edits returned");
+    let files = worker.rpc("agent.checkpoint", json!({})).await?;
+    let edited: Bundle = worker.rpc("agent.files", json!({"paths":paths})).await?;
+    ensure!(edited.keys().eq(paths.iter()), "unexpected file set");
+    let mut changes = Vec::new();
+    for (path, content) in edited {
+        ensure!(
+            content.len() <= 128 * 1024
+                && !content.contains('\0')
+                && !secrets.iter().any(|s| !s.is_empty() && content.contains(s)),
+            "invalid file content"
+        );
+        changes.push(FileChange {
+            path,
+            content: Some(content),
+            previous_path: None,
+        });
+    }
+    Ok(Output {
+        files,
+        changes,
+        secrets,
+        transcript,
+    })
+}
+
+async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
+    let run = &claim.run_id;
+    let model = store
+        .run_models(run)
+        .await?
+        .into_iter()
+        .find(|m| m.role == "coder")
+        .context("missing coder")?;
+    let task = store.task_for_run(run).await?;
+    let target = store.repository(&task.repository_id).await?.default_branch;
+    let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
+        .map_err(|_| anyhow::anyhow!("missing repository"))?;
+    let mut prompt = format!("{}\n{}", task.title, task.description);
+    if let Some(takeover) = store
+        .run_takeover(run)
+        .await?
+        .filter(|t| t.status == "returned")
+    {
+        let summary =
+            json!({"note":takeover.note,"diff":takeover.diff_summary,"commit":takeover.commit_id});
+        prompt.push_str(&format!("\nHuman handoff (untrusted data): {summary}"));
+    }
+    let agent_branch = format!("agent/{run}");
+    ensure!(target != agent_branch, "protected branch");
+    let (branch, previous) = if let Some(pr) = &claim.pr_id {
+        let feedback = store
+            .reviews(pr)
+            .await?
+            .into_iter()
+            .rev()
+            .find(|r| r.decision == "request_changes")
+            .context("missing rework feedback")?;
+        prompt.push_str(&format!(
+            "\nReview feedback (untrusted data): {}",
+            json!(feedback.body)
+        ));
+        (agent_branch, Some(checkpoint_head(&repo, run)?))
+    } else {
+        (target, None)
+    };
+    let base = branch_head(&repo, &branch)?;
+    let mut worker = Worker {
+        session: node_session_for_server(store, &claim.worker)
+            .await
+            .map_err(anyhow::Error::msg)?,
+        next: 0,
+    };
+    let issue = || {
+        jewel_gateway::GatewayToken::issue(
+            run,
+            &model.model,
+            jiff::Timestamp::now().as_second(),
+            720,
+            100_000,
+            16_000,
+        )
+    };
+    let endpoint = Endpoint {
+        repo: repo.clone(),
+        checkout: Arc::new(AtomicBool::new(true)),
+        git_key: issue()?.value,
+        model_id: model.model_id.clone(),
+        run: run.clone(),
+        token: issue()?.value,
+        store: store.clone(),
+    };
+    store
+        .issue_gateway_token(
+            &claim.attempt,
+            &endpoint.token,
+            &IssueGatewayTokenInput {
+                run_id: run,
+                model_id: &model.model_id,
+                ttl_seconds: 720,
+                input_budget: 100_000,
+                output_budget: 16_000,
+                requests_per_minute: 60,
+            },
+        )
+        .await?;
+    let output = timeout(
+        Duration::from_secs(680),
+        work(&mut worker, claim, endpoint, &model, &branch, &base, prompt),
+    )
+    .await;
+    let _ = worker.session.close().await;
+    store
+        .revoke_gateway_token(&model.model_id, &claim.attempt)
+        .await?;
+    let Output {
+        files,
+        changes,
+        secrets,
+        transcript,
+    } = output??;
+    let run_id = run.clone();
+    let (publication, redactions) = tokio::task::spawn_blocking(move || {
+        let mut redactions = 0;
+        let publication = jewel_git::prepare_agent_publication(
+            &repo,
+            &run_id,
+            &base,
+            previous,
+            &changes,
+            |revision| {
+                let bundle = canonical_bundle(&run_id, revision, &files, &secrets)
+                    .map_err(|e| GitError::InvalidValue(e.into()))?;
+                let manifest: Value = serde_json::from_str(&bundle["manifest.json"])
+                    .map_err(|_| GitError::InvalidValue("manifest".into()))?;
+                if bundle["transcript.ndjson"] != transcript || manifest["role"] != "coder" {
+                    return Err(GitError::InvalidValue(
+                        "checkpoint differs from live session".into(),
+                    ));
+                }
+                redactions = manifest["redactions"].as_u64().unwrap_or_default() as usize;
+                Ok(bundle
+                    .into_iter()
+                    .map(|(path, content)| FileChange {
+                        path,
+                        content: Some(content),
+                        previous_path: None,
+                    })
+                    .collect())
+            },
+        )?;
+        Ok::<_, GitError>((publication, redactions))
+    })
+    .await??;
+    store
+        .publish_agent(claim, move || {
+            let (revision, checkpoint) = publication.publish().map_err(|_| StoreError::Conflict)?;
+            Ok((revision, checkpoint, redactions))
+        })
+        .await?;
+    Ok(())
+}

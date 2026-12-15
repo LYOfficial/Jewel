@@ -241,6 +241,38 @@ pub fn append_checkpoint(
     {
         return Err(GitError::CasRejected);
     }
+    let result = prepare_checkpoint(repo, ref_name, current, files, message)?;
+    result.publish(
+        repo,
+        &format!("verify refs/heads/agent/{run_id} {business_commit}"),
+    )?;
+    Ok(result)
+}
+
+impl CheckpointResult {
+    fn publish(&self, repo: &Path, business_command: &str) -> Result<(), GitError> {
+        let write = match &self.previous_commit {
+            Some(old) => format!("update {} {} {old}", self.ref_name, self.commit_id),
+            None => format!("create {} {}", self.ref_name, self.commit_id),
+        };
+        let commands = format!("{business_command}\n{write}\n");
+        if !git_with_input(repo, &["update-ref", "--stdin"], &commands)?
+            .status
+            .success()
+        {
+            return Err(GitError::CasRejected);
+        }
+        Ok(())
+    }
+}
+
+fn prepare_checkpoint(
+    repo: &Path,
+    ref_name: String,
+    current: Option<String>,
+    files: &[FileChange],
+    message: &str,
+) -> Result<CheckpointResult, GitError> {
     for file in files {
         validate_relative_path(&file.path)?;
         if file.content.is_none() || file.path.len() > 256 {
@@ -291,18 +323,6 @@ pub fn append_checkpoint(
             ));
         }
         let commit_id = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
-        // Verify both heads under Git's ref locks, including creation of the first checkpoint.
-        let write = match &current {
-            Some(old) => format!("update {ref_name} {commit_id} {old}"),
-            None => format!("create {ref_name} {commit_id}"),
-        };
-        let commands = format!("verify refs/heads/agent/{run_id} {business_commit}\n{write}\n");
-        if !git_with_input(repo, &["update-ref", "--stdin"], &commands)?
-            .status
-            .success()
-        {
-            return Err(GitError::CasRejected);
-        }
         Ok(CheckpointResult {
             ref_name,
             commit_id,
@@ -341,6 +361,108 @@ pub fn commit_files_cas(
     if current_head != expected_head {
         return Err(GitError::CasRejected);
     }
+    let commit_id = prepare_commit(
+        repo,
+        expected_head,
+        message,
+        author_name,
+        author_email,
+        changes,
+    )?;
+    update_ref_cas(
+        repo,
+        &format!("refs/heads/{branch}"),
+        &commit_id,
+        Some(expected_head),
+    )?;
+    Ok(CommitResult {
+        commit_id,
+        branch: branch.to_owned(),
+        previous_head: expected_head.to_owned(),
+    })
+}
+
+/// Build objects before acquiring the database writer lock. Both refs move in
+/// one Git transaction, or neither moves if the worker saw a stale checkout.
+pub struct AgentPublication {
+    repo: PathBuf,
+    business_command: String,
+    revision: String,
+    checkpoint: CheckpointResult,
+}
+
+impl AgentPublication {
+    pub fn publish(self) -> Result<(String, String), GitError> {
+        self.checkpoint
+            .publish(&self.repo, &self.business_command)?;
+        Ok((self.revision, self.checkpoint.commit_id))
+    }
+}
+
+pub fn prepare_agent_publication(
+    repo: &Path,
+    run: &str,
+    base: &str,
+    previous: Option<String>,
+    changes: &[FileChange],
+    bundle: impl FnOnce(&str) -> Result<Vec<FileChange>, GitError>,
+) -> Result<AgentPublication, GitError> {
+    validate_checkpoint_run_id(run)?;
+    if !full_oid(base)
+        || previous.as_deref().is_some_and(|s| !full_oid(s))
+        || changes.is_empty()
+        || changes
+            .iter()
+            .any(|change| change.content.is_none() || change.previous_path.is_some())
+    {
+        return Err(GitError::InvalidValue("invalid agent changes".into()));
+    }
+    let revision = prepare_commit(
+        repo,
+        base,
+        &format!("Apply Agent changes for {run}"),
+        "Jewel Agent",
+        "agent@localhost",
+        changes,
+    )?;
+    if rev_parse(repo, &format!("{revision}^{{tree}}"))?
+        == rev_parse(repo, &format!("{base}^{{tree}}"))?
+    {
+        return Err(GitError::InvalidValue("empty agent diff".into()));
+    }
+    let files = bundle(&revision)?;
+    if files.is_empty() {
+        return Err(GitError::InvalidValue("missing checkpoint".into()));
+    }
+    let branch = format!("refs/heads/agent/{run}");
+    let business_command = if previous.is_some() {
+        format!("update {branch} {revision} {base}")
+    } else {
+        format!("create {branch} {revision}")
+    };
+    let checkpoint = prepare_checkpoint(
+        repo,
+        format!("refs/jewel/runs/{run}"),
+        previous,
+        &files,
+        &format!("Checkpoint for {revision}"),
+    )?;
+    Ok(AgentPublication {
+        repo: repo.into(),
+        business_command,
+        revision,
+        checkpoint,
+    })
+}
+
+fn prepare_commit(
+    repo: &Path,
+    expected_head: &str,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+    changes: &[FileChange],
+) -> Result<String, GitError> {
     for change in changes {
         validate_relative_path(&change.path)?;
         if let Some(previous_path) = &change.previous_path {
@@ -406,17 +528,7 @@ pub fn commit_files_cas(
             ));
         }
         let commit_id = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
-        update_ref_cas(
-            repo,
-            &format!("refs/heads/{branch}"),
-            &commit_id,
-            Some(expected_head),
-        )?;
-        Ok(CommitResult {
-            commit_id,
-            branch: branch.to_owned(),
-            previous_head: expected_head.to_owned(),
-        })
+        Ok(commit_id)
     })();
     let _ = std::fs::remove_file(&index_path);
     result
@@ -1019,6 +1131,49 @@ mod tests {
         assert!(verify_checkpoint(&repo, "run-1", business).is_err());
         assert!(verify_checkpoint(&repo, "run-1", "HEAD").is_err());
         assert_eq!(branch_head(&repo, "agent/run-1").unwrap(), business);
+        // Losing either CAS must preserve BOTH old heads, including on first publish.
+        let prepare = |base: &str, previous: Option<String>, content: &str| {
+            prepare_agent_publication(
+                &repo,
+                "run-2",
+                base,
+                previous,
+                &[FileChange {
+                    path: "version.txt".into(),
+                    content: Some(content.into()),
+                    previous_path: None,
+                }],
+                |revision| {
+                    Ok(vec![FileChange {
+                        path: "plan.md".into(),
+                        content: Some(revision.into()),
+                        previous_path: None,
+                    }])
+                },
+            )
+            .unwrap()
+        };
+        let late = prepare(business, None, "late");
+        let (source, snapshot) = prepare(business, None, "v1").publish().unwrap();
+        assert!(matches!(late.publish(), Err(GitError::CasRejected)));
+        assert_eq!(
+            read_blob(&repo, &snapshot, "plan.md", 1024).unwrap(),
+            source
+        );
+        let stale = prepare(&source, Some(first.commit_id), "stale");
+        assert!(matches!(stale.publish(), Err(GitError::CasRejected)));
+        assert_eq!(branch_head(&repo, "agent/run-2").unwrap(), source);
+        let stale = prepare(business, Some(snapshot.clone()), "stale");
+        assert!(matches!(stale.publish(), Err(GitError::CasRejected)));
+        assert_eq!(checkpoint_head(&repo, "run-2").unwrap(), snapshot);
+        let (revision, new_snapshot) = prepare(&source, Some(snapshot.clone()), "v2")
+            .publish()
+            .unwrap();
+        assert_eq!(rev_parse(&repo, &format!("{revision}^1")).unwrap(), source);
+        assert_eq!(
+            rev_parse(&repo, &format!("{new_snapshot}^1")).unwrap(),
+            snapshot
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

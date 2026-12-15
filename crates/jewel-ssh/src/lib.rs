@@ -188,7 +188,11 @@ pub enum SshClientError {
 struct ClientHandler {
     expected_fingerprint: String,
     observed_fingerprint: Arc<Mutex<Option<String>>>,
+    forward: Forward,
 }
+
+// A worker can reach only its per-attempt loopback HTTP router.
+type Forward = Arc<Mutex<Option<(u32, u16)>>>;
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
@@ -206,10 +210,46 @@ impl client::Handler for ClientHandler {
         }
         Ok(normalize_fingerprint(&actual) == self.expected_fingerprint)
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let forward = self.forward.lock().ok().and_then(|guard| *guard);
+        if let Some((remote, local)) = forward {
+            if connected_address == "127.0.0.1"
+                && originator_address == "127.0.0.1"
+                && connected_port == remote
+            {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    if let Ok(mut stream) =
+                        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, local)).await
+                    {
+                        let mut channel = channel.into_stream();
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(135),
+                            tokio::io::copy_bidirectional(&mut channel, &mut stream),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct NodeSession {
     channel: Channel<client::Msg>,
+    session: client::Handle<ClientHandler>,
+    forward: Forward,
 }
 
 impl NodeSession {
@@ -217,7 +257,9 @@ impl NodeSession {
         options.server.validate()?;
         let expected_fingerprint = normalize_fingerprint(&options.server.host_key_fingerprint);
         let observed_fingerprint = Arc::new(Mutex::new(None));
+        let forward = Arc::new(Mutex::new(None));
         let handler = ClientHandler {
+            forward: forward.clone(),
             expected_fingerprint: expected_fingerprint.clone(),
             observed_fingerprint: observed_fingerprint.clone(),
         };
@@ -260,7 +302,37 @@ impl NodeSession {
                 }
             }
         }
-        Ok(Self { channel })
+        Ok(Self {
+            channel,
+            session,
+            forward,
+        })
+    }
+
+    pub async fn forward_loopback(&mut self, local: u16) -> Result<u16, SshClientError> {
+        if local == 0
+            || self
+                .forward
+                .lock()
+                .map_err(|_| SshClientError::ChannelClosed)?
+                .is_some()
+        {
+            return Err(SshClientError::ResponseMismatch);
+        }
+        let remote = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.session.tcpip_forward("127.0.0.1", 0),
+        )
+        .await
+        .map_err(|_| SshClientError::Timeout)??;
+        if !(1..=65535).contains(&remote) {
+            return Err(SshClientError::ResponseMismatch);
+        }
+        *self
+            .forward
+            .lock()
+            .map_err(|_| SshClientError::ChannelClosed)? = Some((remote, local));
+        Ok(remote as u16)
     }
 
     pub async fn request(
@@ -314,8 +386,16 @@ impl NodeSession {
                 .ok_or(SshClientError::ChannelClosed)?;
             match message {
                 ChannelMsg::Data { data } => {
+                    if buffer.len() + data.len() > 8 * 1024 * 1024 {
+                        return Err(SshClientError::ResponseMismatch);
+                    }
+                    let previous = buffer.len();
                     buffer.extend_from_slice(data.as_ref());
-                    if let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+                    if let Some(newline) = buffer[previous..]
+                        .iter()
+                        .position(|byte| *byte == b'\n')
+                        .map(|i| previous + i)
+                    {
                         let line = String::from_utf8_lossy(&buffer[..newline]);
                         return decode_line(&line).map_err(SshClientError::Protocol);
                     }
@@ -330,6 +410,14 @@ impl NodeSession {
     }
 
     pub async fn close(&self) -> Result<(), SshClientError> {
+        let forward = self.forward.lock().ok().and_then(|mut guard| guard.take());
+        if let Some((port, _)) = forward {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.session.cancel_tcpip_forward("127.0.0.1", port),
+            )
+            .await;
+        }
         self.channel.close().await.map_err(SshClientError::Ssh)
     }
 }

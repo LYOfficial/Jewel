@@ -26,28 +26,6 @@ json_field() {
   python3 -c "import json,sys; value=json.load(sys.stdin); print(value${field})"
 }
 
-workflow() {
-  workflow_run_id=$1
-  workflow_action=$2
-  workflow_extra=${3:-}
-  workflow_body="{\"action\":\"$workflow_action\"${workflow_extra}}"
-  if ! result=$(api_curl --fail-with-body --silent --show-error -X POST -H 'content-type: application/json' \
-    -d "$workflow_body" "$BASE_URL/api/v1/runs/$workflow_run_id/workflow"); then
-    echo "Run $workflow_run_id action $workflow_action failed: $result" >&2
-    exit 1
-  fi
-  printf '%s\n' "$result"
-}
-
-advance_to_reviewing() {
-  review_run_id=$1
-  workflow "$review_run_id" advance >/dev/null
-  workflow "$review_run_id" advance >/dev/null
-  workflow "$review_run_id" advance >/dev/null
-  workflow "$review_run_id" advance >/dev/null
-  workflow "$review_run_id" advance >/dev/null
-}
-
 cleanup() {
   rm -rf -- "$demo_dir"
   if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
@@ -57,7 +35,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "[1/11] start Jewel and wait for readiness"
-docker compose up -d --build jewel >/dev/null
+docker compose up -d --build jewel mock-llm >/dev/null
 i=0
 until api_curl --fail --silent "$BASE_URL/healthz" >/dev/null; do
   i=$((i + 1))
@@ -176,27 +154,42 @@ wait_release() {
   printf '%s\n' "$result"
 }
 bind_release "$run_id"
-advance_to_reviewing "$run_id"
+base=$(git -C "$demo_dir" rev-parse HEAD)
+dispatch() {
+  run_api="$BASE_URL/api/v1/runs/$1"
+  curl -fsS -H "Authorization: Bearer $session" -X POST "$run_api/dispatch"
+}
+wait_review() {
+  i=0
+  while :; do
+    state=$(api_curl -fsS "$run_api" | json_field '["state"]')
+    [ "$state" != Reviewing ] || break
+    i=$((i+1))
+    if [ "$i" -ge 60 ] || [ "$state" = NeedsHuman ]; then
+      api_curl -fsS "$run_api/events" >&2
+      docker compose logs --tail 20 jewel mock-llm sshd-worker >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  api_curl -fsS "$run_api/events" | python3 -c 'import json,sys
+events=[json.loads(e["message"]) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
+published=[e for e in events if e.get("kind")=="agent.published"]
+assert len(published)==int(sys.argv[1]) and len({e["pull_request_id"] for e in published})==1
+assert sum(e.get("kind")=="run.finished" for e in events)==len(published)
+assert [e["worker"] for e in events if e.get("kind")=="agent.assigned"]==[sys.argv[2]]*len(published)
+checkpoint=[e for e in events if e.get("kind")=="checkpoint.appended"][-1]
+assert checkpoint["business_commit"]==published[-1]["source_oid"]
+print(json.dumps(dict(**published[-1], checkpoint=checkpoint["checkpoint"])))' "$1" "$worker_id"
+}
+dispatch "$run_id"
+published=$(wait_review 1)
+source=$(printf '%s' "$published" | json_field '["source_oid"]')
+pr_id=$(printf '%s' "$published" | json_field '["pull_request_id"]')
 
 echo "[6/11] force one review rejection, rework, then approve and merge"
-branch=$(api_curl -fsS -H 'content-type: application/json' -d '{"name":"agent/'"$run_id"'"}' "$repo_api/branches")
-base=$(printf '%s' "$branch" | json_field '["object_id"]')
-edit=$(python3 - "$run_id" "$base" <<'PY'
-import json, pathlib, sys
-original = pathlib.Path('scripts/demo-service/health.py').read_text()
-content = original.replace('{"status": "ok"}', '{"status": "ok", "version": 1}')
-assert content != original
-print(json.dumps(dict(branch='agent/' + sys.argv[1], expected_head=sys.argv[2], message='Add version',
-                      author_email='demo@localhost', changes=[dict(path='health.py', content=content)])))
-PY
-)
-commit=$(api_curl -fsS -H 'content-type: application/json' -d "$edit" "$repo_api/commit")
-source=$(printf '%s' "$commit" | json_field '["commit_id"]')
-pr=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"owner":"acme","repository":"e2e-api","title":"Add health version","source_branch":"agent/'"$run_id"'","target_branch":"main"}' \
-  "$BASE_URL/api/v1/pull-requests")
-pr_id=$(printf '%s' "$pr" | json_field '["id"]')
 pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
+api_curl -fsS "$pr_api/diff" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["source_oid"]==sys.argv[1] and "version" in d["patch"] and "test_health.py" not in d["patch"]' "$source"
 review() {
   curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
     -d '{"source_oid":"'"$source"'","target_oid":"'"$base"'","decision":"'"$1"'","body":"'"$2"'"}' "$pr_api/reviews" >/dev/null
@@ -206,11 +199,14 @@ code=$(api_curl -sS -o /dev/null -w '%{http_code}' -X POST "$pr_api/merge")
 test "$code" = 409 || { echo "Unapproved merge: expected HTTP 409, got $code" >&2; exit 1; }
 head=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
 test "$head" = "$base" || { echo "Unapproved merge: expected main=$base, got $head" >&2; exit 1; }
-api_curl -fsS "$BASE_URL/api/v1/runs/$run_id" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["state"]=="Rework" and r["rework_count"]==1, r'
-workflow "$run_id" advance >/dev/null
-commit=$(api_curl -fsS -H 'content-type: application/json' \
-  -d '{"branch":"agent/'"$run_id"'","expected_head":"'"$source"'","message":"Test version","author_email":"demo@localhost","changes":[{"path":"test_health.py","content":"from health import health\nassert health() == dict(status=\"ok\", version=1)\nprint(\"health version OK\")\n"}]}' "$repo_api/commit")
-source=$(printf '%s' "$commit" | json_field '["commit_id"]')
+first_source=$source
+published=$(wait_review 2)
+source=$(printf '%s' "$published" | json_field '["source_oid"]')
+test "$first_source" != "$source"
+checkpoint=$(printf '%s' "$published" | json_field '["checkpoint"]')
+api_curl -fsS "$run_api/checkpoints/$checkpoint" | python3 -c 'import json,sys; f=json.load(sys.stdin)["files"]; assert len(f)==5 and json.loads(f["manifest.json"])["business_commit"]==sys.argv[1] and "test_health.py" in f["tools.ndjson"] and "demo-secret" not in str(f)' "$source"
+api_curl -fsS "$run_api" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["state"]=="Reviewing" and r["rework_count"]==1,r'
+echo "Worker Agent published $first_source, reworked $source, checkpoint $checkpoint"
 echo 'Verify the exact PR commit on the SSH worker'
 jobs=$(api_curl -fsS -H 'content-type: application/json' \
   -d '{"workflow":"name: Presubmit\njobs:\n  health:\n    steps:\n      - uses: actions/checkout@v7\n        with:\n          ref: agent/'"$run_id"'\n      - run: test $(git rev-parse HEAD) = '"$source"' && python3 test_health.py\n"}' \
@@ -234,9 +230,16 @@ wait_job() {
 }
 wait_job
 api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
-workflow "$run_id" advance >/dev/null
-workflow "$run_id" advance >/dev/null
 review approve 'tests now included'
+# Both PRs must start at the original base. Merge the first one only after
+# the parallel Agent has published its independent change to the same line.
+conflict_task=$(api_curl -fsS -H 'content-type: application/json' \
+  -d '{"owner":"acme","repository":"e2e-api","title":"Parallel status change","description":"Change status to ready","max_rework":2}' \
+  "$BASE_URL/api/v1/tasks" | json_field '["id"]')
+conflict_run_id=$(api_curl -fsS -H 'content-type: application/json' -d '{}' \
+  "$BASE_URL/api/v1/tasks/$conflict_task/runs" | json_field '["id"]')
+dispatch "$conflict_run_id"
+parallel_change=$(wait_review 1)
 # Give only a short-lived test helper NET_ADMIN, in B's private network namespace.
 netem() {
   target=$(docker compose ps -q sshd-deploy)
@@ -316,25 +319,10 @@ api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys; out="".join(x["cont
 docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
 echo 'Postsubmit private checkout, clean retry, split log masking and workspace cleanup OK'
 
-echo "[8/11] detect a divergent Git change and send it back for rework"
-conflict_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"owner":"acme","repository":"e2e-api","title":"Conflict task","description":"conflict","max_rework":2}' \
-  "$BASE_URL/api/v1/tasks")
-conflict_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$conflict_task" | json_field '["id"]')/runs")
-conflict_run_id=$(printf '%s' "$conflict_run" | json_field '["id"]')
-advance_to_reviewing "$conflict_run_id"
-# The local clone still points at the original base, before the version PR landed.
-test "$(demo_git rev-parse HEAD)" = "$base"
-demo_git checkout -qb "agent/$conflict_run_id"
-sed -i 's/"status": "ok"/"status": "ready"/' "$demo_dir/health.py"
-demo_git -c user.name=Demo -c user.email=demo@localhost commit -qm 'Parallel status change' -- health.py
-demo_git push -q "$git_url" "agent/$conflict_run_id"
-source=$(demo_git rev-parse HEAD)
+echo "[8/11] escalate the parallel Agent's Git conflict for manual resolution"
+source=$(printf '%s' "$parallel_change" | json_field '["source_oid"]')
 base=$revision
-pr_id=$(api_curl -fsS -H 'content-type: application/json' \
-  -d '{"owner":"acme","repository":"e2e-api","title":"Parallel change","source_branch":"agent/'"$conflict_run_id"'","target_branch":"main"}' \
-  "$BASE_URL/api/v1/pull-requests" | json_field '["id"]')
+pr_id=$(printf '%s' "$parallel_change" | json_field '["pull_request_id"]')
 pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
 review approve 'verify conflict handling on the updated base'
 code=$(api_curl -sS -o "$demo_dir/conflict.json" -w '%{http_code}' -X POST "$pr_api/merge")
@@ -346,10 +334,10 @@ test "$(demo_git ls-remote "$git_url" "refs/heads/agent/$conflict_run_id" | cut 
 api_curl -fsS "$BASE_URL/api/v1/runs/$conflict_run_id/events" | python3 -c '
 import json,sys
 events=json.load(sys.stdin)["items"]
-assert [e["state"] for e in events[-2:]]==["MergeConflict","Rework"], events
+assert [e["state"] for e in events[-2:]]==["MergeConflict","NeedsHuman"], events
 d=json.loads(events[-2]["message"])
 assert (d["source_oid"],d["target_oid"],d["paths"])==(sys.argv[1],sys.argv[2],["health.py"]),d
-print("Git conflict on health.py: PR open, both refs unchanged, Run in Rework")' "$source" "$revision"
+print("Git conflict on health.py: PR open, both refs unchanged, Run in NeedsHuman")' "$source" "$revision"
 
 echo "[9/11] fail health, roll back, and create a follow-up Task"
 failure_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
@@ -360,20 +348,11 @@ failure_run=$(api_curl --fail --silent -X POST -H 'content-type: application/jso
   -d '{}' "$BASE_URL/api/v1/tasks/$failure_task_id/runs")
 failure_run_id=$(printf '%s' "$failure_run" | json_field '["id"]')
 bind_release "$failure_run_id"
-advance_to_reviewing "$failure_run_id"
+dispatch "$failure_run_id"
+broken=$(wait_review 1)
 base=$revision
-api_curl -fsS -H 'content-type: application/json' -d '{"name":"agent/'"$failure_run_id"'"}' "$repo_api/branches" >/dev/null
-broken=$(python3 - "$failure_run_id" "$base" <<'PY'
-import json, pathlib, sys
-content = pathlib.Path('scripts/demo-service/health.py').read_text().replace('send_response(200)', 'send_response(503)')
-print(json.dumps(dict(branch='agent/' + sys.argv[1], expected_head=sys.argv[2], message='Exercise health failure',
-                      author_email='demo@localhost', changes=[dict(path='health.py', content=content)])))
-PY
-)
-source=$(api_curl -fsS -H 'content-type: application/json' -d "$broken" "$repo_api/commit" | json_field '["commit_id"]')
-pr_id=$(api_curl -fsS -H 'content-type: application/json' \
-  -d '{"owner":"acme","repository":"e2e-api","title":"Exercise rollback","source_branch":"agent/'"$failure_run_id"'","target_branch":"main"}' \
-  "$BASE_URL/api/v1/pull-requests" | json_field '["id"]')
+source=$(printf '%s' "$broken" | json_field '["source_oid"]')
+pr_id=$(printf '%s' "$broken" | json_field '["pull_request_id"]')
 pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
 review approve 'exercise rollback on the isolated target'
 api_curl -fsS -X POST "$pr_api/merge" >/dev/null
@@ -395,7 +374,7 @@ api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys;
 check_service
 echo "HTTP 503 triggered rollback to $revision; follow-up task $follow_up"
 
-echo "[10/11] run group mode and verify two child Runs"
+echo "[10/11] verify group child records only (parallel execution pending)"
 group_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Parallel task","description":"two independent changes","mode":"group","max_rework":2}' \
   "$BASE_URL/api/v1/tasks")

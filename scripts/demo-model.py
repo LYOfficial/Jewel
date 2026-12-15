@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Deterministic OpenAI-compatible fixture. Only the Agent operates on Git files."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+
+
+def call(name, **arguments):
+    return {"role": "assistant", "tool_calls": [{
+        "type": "function", "id": "call_" + name,
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }]}
+
+
+def respond(messages):
+    prompt = next(m["content"] for m in messages if m["role"] == "user")
+    last = messages[-1]
+    if last["role"] == "user":
+        return call("read", path="health.py")
+    result = json.loads(last["content"])["untrusted_data"]
+    if last["tool_call_id"] == "call_read":
+        if prompt.startswith("Parallel status change\n"):
+            assert '{"status": "ok"}' in result
+            return call("edit", path="health.py", old='"status": "ok"', new='"status": "ready"')
+        if prompt.startswith("Failure task\n"):
+            assert '"version": 1' in result and 'send_response(200)' in result
+            return call("edit", path="health.py", old="send_response(200)", new="send_response(503)")
+        if "add a version test" in prompt:
+            assert '"version": 1' in result
+            return call("write", path="test_health.py", content=(
+                'from health import health\nassert health() == dict(status="ok", version=1)\n'
+                'print("health version OK")\n'))
+        assert '{"status": "ok"}' in result
+        return call("edit", path="health.py", old='{"status": "ok"}',
+                    new='{"status": "ok", "version": 1}')
+    assert result == "test_health.py" or result == {"path": "health.py", "replacements": 1}
+    return {"role": "assistant", "content": "Updated the health service."}
+
+
+class Provider(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer demo-secret":
+            return self.send_error(403)
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert data["model"] == "mock-agent" and "run_id" not in data
+        assert "x-jewel-gateway-token" not in self.headers
+        message = respond(data["messages"])
+        response = json.dumps({"choices": [{"message": message}],
+                               "usage": {"prompt_tokens": 23, "completion_tokens": 14}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", 8080), Provider).serve_forever()

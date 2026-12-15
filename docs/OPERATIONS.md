@@ -2,7 +2,7 @@
 
 ## Compose quick start
 
-On a **new** installation with Docker Compose v2, run from the repository root:
+On a **new** installation with Docker Compose v2 and BuildKit, run from the repository root:
 
 ```sh
 umask 077
@@ -28,6 +28,12 @@ The container runs as UID 10001, drops Linux capabilities, uses a read-only
 root filesystem, and writes only to the `/data` volume. It does not mount
 `docker.sock`.
 
+BuildKit caches npm downloads, the Cargo registry and release dependencies on
+the builder. Release targets use a locked per-architecture cache. When sources
+change, the build cleans workspace packages before compiling so older archive
+timestamps cannot mask changes to embedded Web assets or Python sources.
+The runtime image contains the installed binaries, not the build caches.
+
 For the isolated 16-scenario acceptance suite use a disposable Linux Docker
 host with Compose, `sch_netem`, Git, curl and Python 3. Run
 `JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
@@ -40,8 +46,9 @@ to check the stock service without demo overrides. Set `JEWEL_IMAGE` when
 testing a different local image. The check uses a temporary directory, its own
 loopback port and two randomly named Compose projects. It creates a private
 repository and a paused Run, then verifies login, commit identity and event
-history after restoring into the second project. Both test volumes are removed
-on exit.
+history after restoring into the second project. The first network is released
+before creating the second; the source volume is mounted read-only during
+restore. Both test volumes are removed on exit.
 
 For a single-client proxy comparison, add `JEWEL_E2E_BENCH_PROXY=1` to that
 command. Step 16 starts a non-root nginx baseline sharing only the deployment

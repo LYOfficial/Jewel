@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise locale changes against a disposable Jewel instance and Chromium."""
 import json
+import os
 import runpy
 import sqlite3
 import subprocess
@@ -98,6 +99,28 @@ def exercise(page, base, password):
     print('Immediate private key selector, generation, selection and personal vault removal OK')
 
 
+def check_lazy_routes(page):
+    base = fixture['api'].__globals__['base']
+    m = messages['zh-CN']
+    page.goto(base + '/#/repos')
+    link = page.get_by_role('link', name=m['importRepositories'], exact=True)
+    expect(link).to_be_visible()
+    # A stale, already-loaded shell may request a missing chunk after an upgrade.
+    chunks = base + '/_next/static/chunks/*.js'
+    page.route(chunks, lambda route: route.fulfill(status=404, body=''))
+    link.click()
+    alert = page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])
+    expect(alert).to_be_visible(timeout=10000)
+    page.locator('main nav a[href="#/repos"]').click()
+    expect(link).to_be_visible()
+    page.unroute(chunks)
+    link.click()
+    alert.get_by_role('button', name=m['refresh']).click()
+    expect(page.get_by_role('heading', name=m['importRepositories'])).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    print('Deferred import view: navigation after unavailable chunk and refresh recovery OK')
+
+
 def check_legacy_job(page, directory, admin):
     api = fixture['api']
     api('repositories', dict(owner='admin', name='jobs'), admin, 201)
@@ -115,6 +138,227 @@ def check_legacy_job(page, directory, admin):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     assert api('jobs/legacy', token=admin)['state'] == 'failed'
     print('Scheduler retired legacy job; mobile recovery diagnostics in all three languages OK')
+    check_reconnect(page, directory, admin, run)
+
+
+def check_reconnect(page, directory, admin, run):
+    api = fixture['api']
+    base = api.__globals__['base'] + '/api/v1/'
+    path = f'runs/{run}/events'
+    events = base + path
+    logs = base + 'jobs/legacy/logs/stream'
+    m = messages['zh-CN']
+    page.route(events, lambda r: r.fulfill(status=503, json={'error': 'Failed to fetch'}), times=1)
+    page.reload()
+    expect(page.get_by_text(m['cannotLoadRun'], exact=True)).to_be_visible()
+    with page.expect_request(events + '/stream') as initial:
+        page.get_by_role('button', name=m['retry'], exact=True).click()
+    last = api(path, token=admin)['items'][-1]['sequence']
+    assert initial.value.headers['last-event-id'] == str(last)
+    button = page.get_by_role('button').filter(has_text='check')
+    run_log = page.locator('.j-run-panels [role=region]')
+    expect(run_log.locator(f'[data-sequence="{last}"]')).to_have_count(1)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        first, = db.execute("SELECT coalesce(max(sequence),-1)+1 FROM job_logs WHERE job_id='legacy'").fetchone()
+        for i in range(4):
+            db.execute("INSERT INTO job_logs(job_id,sequence,stream,content) VALUES('legacy',?,'stdout',?)",
+                       (first+i, f'fragment-{i}'))
+    rows = api('jobs/legacy/logs', token=admin)['items']
+
+    def frame(row):
+        return f"id: {row['sequence']}\r\ndata: {json.dumps(row)}\r\n\r\n"
+
+    cursors = []
+
+    def interrupt(route):
+        cursors.append(route.request.headers.get('last-event-id'))
+        if len(cursors) == 1:
+            # Duplicate the last complete row, then close the socket halfway through the next.
+            body = ''.join(map(frame, rows[:first+1])) + frame(rows[first]) + frame(rows[first+1])[:24]
+        elif len(cursors) == 2:
+            body = frame(rows[first+2])  # Do not let a missing frame advance the cursor.
+        else:
+            return route.continue_()
+        route.fulfill(content_type='text/event-stream', body=body)
+
+    page.route(logs, interrupt)
+    button.click()
+    notice = page.get_by_text(m['streamRetrying'], exact=True)
+    expect(notice).to_be_visible()
+    expect(page.get_by_text('fragment-3', exact=False)).to_be_visible(timeout=10000)
+    assert cursors == [None, str(first), str(first)], cursors
+    job_log = page.locator('[role=region]').filter(has_text='fragment-0')
+    for i in range(4):
+        expect(job_log.locator(f'[data-sequence="{first+i}"]')).to_have_count(1)
+    page.unroute(logs, interrupt)
+    try:
+        page.context.set_offline(True)
+        expect(notice).to_have_count(2)
+        for lang, labels in messages.items():
+            page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+            expect(page.get_by_text(labels['streamRetrying'], exact=True)).to_have_count(2)
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            for i in range(3):
+                db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Created',?)",
+                           (run, last+1+i, f'offline-event-{i}'))
+                db.execute("INSERT INTO job_logs(job_id,sequence,stream,content) VALUES('legacy',?,'stdout',?)",
+                           (first+4+i, f'offline-log-{i}'))
+        expect(job_log).not_to_contain_text('offline-log')
+    finally:
+        with page.expect_request(events + '/stream') as resumed, page.expect_request(logs) as resumed_job:
+            page.context.set_offline(False)
+    assert resumed.value.headers['last-event-id'] == str(last)
+    assert resumed_job.value.headers['last-event-id'] == str(first+3)
+    expect(notice).to_have_count(0)
+    for i in range(3):
+        expect(run_log.locator(f'[data-sequence="{last+i+1}"]')).to_have_count(1)
+        expect(job_log.locator(f'[data-sequence="{first+i+4}"]')).to_have_count(1)
+    button.click()
+    page.route(logs, lambda r: r.fulfill(status=403), times=1)
+    button.click()
+    expect(page.get_by_text(m['streamStopped'], exact=True)).to_be_visible()
+    expect(job_log).to_have_count(0)
+    print('Run initial retry, truncated and skipped frames, offline Run/Job resume, deduplication and 403 stop OK')
+
+
+def check_run_panels(page, directory, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    task = api('tasks', dict(owner='admin', repository='jobs', title='回放文件修改与测试结果',
+               description='检查服务状态及对应的单元测试。'), admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+
+    def tool(name, args, result):
+        return [json.dumps(dict(kind='tool.' + kind, data=dict(name=name, **data))) for kind, data in
+                [('requested', dict(args=args)), ('result', dict(result=result))]]
+
+    def seed(rows):
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            last, = db.execute('SELECT max(sequence) FROM run_events WHERE run_id=?', (run,)).fetchone()
+            db.executemany('INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,?,?)',
+                           [(run, last+i, state, msg) for i, (state, msg) in enumerate(rows, 1)])
+            db.execute('UPDATE runs SET state=? WHERE id=?', (rows[-1][0], run))
+            return last + len(rows)
+
+    path = 'src/health.py'
+    text = 'def health():\n    return "ok"\n' + '\n'.join(f'# line {i}' for i in range(5000))
+    changes = tool('read', dict(path=path), 'old code') + tool('write', dict(path=path, content=text), path)
+    end = seed([('Queued', 'queue'), ('Planning', 'plan')] + [('Working', f'log {i}') for i in range(5000)] +
+               [('Working', msg) for msg in changes])
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.goto(base + '/#/run/' + run)
+    page.reload()
+    panels = page.locator('.j-run-panels')
+    grips = panels.get_by_role('separator')
+    code = panels.locator('.j-run-code')
+    logs = panels.get_by_role('region')
+    tabs = panels.locator('.j-run-tabs')
+    toggle = tabs.locator('.j-run-toggle')
+    follow = panels.get_by_role('switch')
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+
+    def capture(label):
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert tabs.evaluate('e => e.scrollWidth <= e.clientWidth'), label
+        if os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'run-{label}.png')
+
+    expect(grips).to_have_count(2)
+    expect(code).to_contain_text('def health():')
+    expect(logs.locator(f'[data-sequence="{end}"]')).to_be_in_viewport()
+    assert logs.locator('[data-index]').count() < 50 and code.locator('[data-change]').count() < 50
+    capture('desktop')
+    logs.focus()
+    logs.press('Home')
+    expect(follow).not_to_be_checked()
+    expect(logs.locator('[data-index="0"]')).to_be_in_viewport()
+    follow.check()
+    expect(logs.locator(f'[data-sequence="{end}"]')).to_be_in_viewport()
+    code.evaluate('e => e.scrollTop = e.scrollHeight')
+    expect(code).to_contain_text('line 4999')
+    box = grips.first.bounding_box()
+    x, y = box['x']+8, box['y']+55
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x+39, y, steps=5)
+    page.mouse.up()
+    expect(grips.first).to_have_attribute('aria-valuenow', '311')
+    grips.last.press('ArrowLeft')
+    expect(grips.last).to_have_attribute('aria-valuenow', '320')
+    toggle.first.click()
+    toggle.last.click()
+    page.reload()
+    expect(toggle.first).to_have_attribute('aria-expanded', 'false')
+    expect(toggle.last).to_have_attribute('aria-expanded', 'false')
+    toggle.first.click()
+    toggle.last.click()
+    expect(grips.first).to_have_attribute('aria-valuenow', '311')
+    expect(grips.last).to_have_attribute('aria-valuenow', '320')
+    grips.first.press('Enter')
+    grips.last.press('Enter')
+    panels.locator('.j-run-files button').first.click()
+    expect(follow).not_to_be_checked()
+    expect(code).to_contain_text('old code')
+    edit = tool('edit', dict(path=path, old='before', new='after'), dict(path=path, replacements=1))
+    end = seed([('Working', msg) for msg in edit])
+    expect(panels.locator('.j-run-files button')).to_have_count(3)
+    expect(code).to_contain_text('old code')
+    follow.click()
+    expect(code.locator('[data-change=removed]')).to_contain_text('before')
+    expect(code.locator('[data-change=added]')).to_contain_text('after')
+    page.locator('.j-run-steps button').nth(2).click()
+    expect(follow).not_to_be_checked()
+    expect(logs).to_contain_text('plan')
+    follow.click()
+    expect(logs.locator(f'[data-sequence="{end}"]')).to_be_in_viewport()
+    page.set_viewport_size(dict(width=820, height=1180))
+    expect(grips).to_have_count(1)
+    toggle.last.click()
+    expect(page.get_by_role('dialog')).to_be_visible()
+    capture('tablet')
+    page.keyboard.press('Escape')
+    expect(toggle.last).to_be_focused()
+    expect(page.get_by_role('dialog')).to_have_count(0)
+    page.get_by_role('button', name=messages['zh-CN']['switchTheme'], exact=True).click()
+    for width in (390, 375, 360):
+        page.set_viewport_size(dict(width=width, height=844))
+        expect(grips).to_have_count(0)
+        for lang, m in messages.items():
+            picker.select_option(lang)
+            toggle.first.click()
+            expect(page.locator('#run-timeline')).to_be_visible()
+            page.locator('.j-run-event').first.click()
+            expect(logs).to_contain_text('run created')
+            toggle.last.click()
+            expect(page.locator('#run-info')).to_be_visible()
+            tabs.get_by_role('button', name=m['live'], exact=True).click()
+            follow.check()
+            expect(code).to_contain_text('after')
+            assert tabs.locator('button').evaluate_all('bs => bs.every(b => b.offsetHeight>=44 && b.offsetWidth>=44)')
+            page.evaluate('scrollTo(0,0)')
+            capture(f'{width}-{lang}-dark')
+    seed([('Working', msg) for msg in tool('write', dict(path=path, content='rejected'), dict(error='blocked'))])
+    expect(panels.locator('.j-run-preview')).to_contain_text('blocked')
+    expect(code).to_have_count(0)
+    panels.locator('.j-run-tools select').select_option(index=2)
+    expect(code).to_contain_text('after')
+    page.set_viewport_size(dict(width=1440, height=900))
+    expect(grips).to_have_count(2)
+    capture('desktop-dark')
+    page.evaluate('localStorage.jewel_run_panels = "invalid"')
+    page.reload()
+    expect(grips.first).to_have_attribute('aria-valuenow', '272')
+    expect(grips.last).to_have_attribute('aria-valuenow', '304')
+    panels.locator('.j-run-files button').nth(1).click()
+    page.get_by_role('button', name=messages['zh-CN']['switchTheme'], exact=True).click()
+    page.set_viewport_size(dict(width=390, height=844))
+    expect(grips).to_have_count(0)
+    capture('phone')
+    page.set_viewport_size(dict(width=375, height=812))
+    assert not errors, errors
+    print('Run panels: pointer, keyboard, preferences, drawer, trilingual phone, 5000 events/lines, seek and SSE follow OK')
 
 
 def check_review(page, directory, admin):
@@ -132,11 +376,20 @@ def check_review(page, directory, admin):
                                         '-c', 'user.email=test@localhost', *args], text=True).strip()
 
     git('init', '-q', '-b', 'main')
-    git('commit', '-qm', 'base', '--allow-empty')
+    git('config', 'core.autocrlf', 'false')
+    (work / 'change').write_bytes(b'context\nbefore\n')
+    git('add', 'change')
+    git('commit', '-qm', 'base')
     target = git('rev-parse', 'HEAD')
     git('push', '-q', repo, 'main')
-    (work / 'change').write_text('visible after merge\n')
-    git('add', 'change')
+    (work / 'change').write_bytes(b'context\nvisible after merge\n')
+    (work / 'data.bin').write_bytes(b'\0\1\2')
+    (work / 'src').mkdir()
+    for i in range(197):
+        (work / 'src' / f'file {i:03}.py').write_bytes(f'version = {i}\n'.encode())
+    large = '测试 文件.txt'
+    (work / large).write_bytes(''.join(f'row {i}\n' for i in range(250)).encode())
+    git('add', '.')
     git('commit', '-qm', 'work')
     source = git('rev-parse', 'HEAD')
     branch = 'agent/' + run
@@ -158,6 +411,19 @@ def check_review(page, directory, admin):
                                   source_branch=branch, target_branch='main'), admin, 201)['id']
     path = 'pull-requests/' + pr
     assert 'publication' not in api(path, token=admin)  # User-supplied Markdown is insufficient.
+    diff = api(path + '/diff', token=admin)
+    assert len(diff['files']) == 200 and diff['files'][1]['binary']
+    assert diff['files'][-1]['path'] == large and diff['files'][-1]['additions'] == 250
+    anchor = dict(path='change', side='target', line=2)
+    note = dict(source_oid=source, target_oid=target, decision='comment', body='/hold', anchor=anchor)
+    for change in (dict(line=1), dict(line=3), dict(path='data.bin'), dict(side='base'), dict(path='missing')):
+        api(path + '/reviews', {**note, 'anchor': {**anchor, **change}}, admin, 422)
+    for change in (dict(decision='approve'), dict(decision='request_changes'), dict(body='  ')):
+        api(path + '/reviews', {**note, **change}, admin, 422)
+    api(path + '/reviews', {**note, 'source_oid': target}, admin, 409)
+    assert not api(path + '/reviews', token=admin)['items']
+    assert api(path + '/reviews', note, admin, 201)['anchor'] == anchor
+    assert not api(path + '/merge-pool', token=admin).get('held')
     # Seed only the scheduler's binding and transition in the disposable DB.
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute("INSERT INTO agent_dispatch(run_id,pr_id,phase) VALUES(?,?,'review')", (run, pr))
@@ -168,6 +434,15 @@ def check_review(page, directory, admin):
     files['plan.md'] = 'newer snapshot'
     second = snapshot(expected_commit=first)
     assert api(path, token=admin)['publication']['checkpoint'] == first != second
+    page.goto(base + '/#/run/' + run)
+    page.locator('.j-run-tabs').get_by_role('button', name=messages['zh-CN']['changes'], exact=True).click()
+    viewer = page.locator('.j-diff')
+    select = viewer.locator('select')
+    expect(select.locator('option')).to_have_count(200)
+    expect(viewer.locator('.j-diff-file')).to_have_count(6)
+    select.select_option(index=199)
+    expect(viewer.locator('.j-diff-line')).to_have_count(100)
+    expect(viewer.locator('.j-gutter button')).to_have_count(0)
     page.goto(base + '/#/pr/' + pr)
     page.reload()
     picker = page.locator('select:has(option[value="zh-TW"])').first
@@ -178,6 +453,37 @@ def check_review(page, directory, admin):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert page.locator('.j-review-actions').evaluate('e => getComputedStyle(e).position === "fixed" && e.getBoundingClientRect().bottom <= innerHeight - 60')
     m = messages['zh-CN']
+    expect(viewer.locator('.j-inline')).to_contain_text('/hold')
+    select.select_option(index=199)
+    next_lines = viewer.get_by_role('button', name=m['nextLines'])
+    next_lines.click()
+    next_lines.click()
+    last = viewer.locator('.j-diff-line').last
+    expect(last).to_contain_text('row 249')
+    last.get_by_role('button').click()
+    expect(page.get_by_role('button', name=m['approveAndMerge'])).to_be_disabled()
+    draft = viewer.get_by_role('textbox')
+    draft.fill('please verify the final row')
+    picker.select_option('en')
+    expect(draft).to_have_value('please verify the final row')
+    picker.select_option('zh-CN')
+    with page.expect_response(base + '/api/v1/' + path + '/reviews') as response:
+        viewer.get_by_role('button', name=m['send']).click()
+    assert response.value.status == 201
+    assert response.value.json()['anchor'] == dict(path=large, side='source', line=250)
+    expect(viewer.locator('.j-inline')).to_contain_text('please verify the final row')
+    select.select_option(index=0)
+    page.locator('.j-anchor').last.click()
+    expect(viewer.locator('[data-focus=true]')).to_contain_text('row 249')
+    expect(viewer.locator('[data-focus=true]')).to_be_in_viewport()
+    assert api(f'runs/{run}', token=admin)['state'] == 'Reviewing'
+    select.select_option(index=0)
+    if os.getenv('JEWEL_UI_SCREENSHOTS'):
+        for w, h in [(1440, 900), (390, 844)]:
+            page.set_viewport_size(dict(width=w, height=h))
+            page.evaluate('scrollTo(0,0)')
+            page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'pr-{w}.png')
+    print('200 files: bounded Run and PR views, binary, UTF-8, inline comments, exact side and navigation OK')
     page.get_by_role('link', name=m['checkpointLabel'] + ' ' + first[:8]).click()
     for _ in range(2):
         expect(page.get_by_label(m['selectCheckpoint'])).to_have_value(first)
@@ -188,14 +494,16 @@ def check_review(page, directory, admin):
     page.go_back()
     page.get_by_role('textbox', name=m['reviews']).fill('approved revision')
     page.get_by_role('button', name=m['approveAndMerge']).click()
-    expect(page.get_by_text(m['reviewedChanges'], exact=True)).to_be_visible()
+    expect(page.get_by_role('heading', name=m['reviewedChanges'])).to_be_visible()
     merged = api(f'runs/{run}', token=admin)
     assert merged['state'] == 'Merged' and not merged['can_control']
     api(f'runs/{run}/takeover', {}, admin, 409)
     api(f'runs/{run}/transition', dict(state='Cancelled'), admin, 409)
     git('--git-dir=' + str(repo), 'update-ref', '-d', 'refs/heads/' + branch)
     page.reload()
-    expect(page.locator('pre')).to_contain_text('+visible after merge')
+    expect(viewer).to_contain_text('+visible after merge')
+    expect(viewer.locator('.j-inline')).to_contain_text('/hold')
+    expect(viewer.locator('.j-gutter button')).to_have_count(0)
     assert m['olderVersion'].strip() not in page.locator('main').inner_text()
     diff = api(path + '/diff', token=admin)
     assert (diff['source_oid'], diff['target_oid']) == (source, target)
@@ -204,11 +512,36 @@ def check_review(page, directory, admin):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         actions = [json.loads(row[0]) for row in db.execute(
             'SELECT event FROM audit_log WHERE event LIKE ? ORDER BY id', ('%' + pr + '%',))]
-        review, merge = [a for a in actions if a.get('event') in ('pull_request.reviewed', 'pull_request.merged')]
+        assert sum(bool(a.get('inline')) for a in actions) == 2
+        review, merge = [a for a in actions if a.get('event') in ('pull_request.reviewed', 'pull_request.merged')
+                         and not a.get('inline')]
         assert review['decision'] == 'approve' and review['actor'] == merge['actor'] == actor
         assert (review['source_oid'], review['target_oid'], merge['merge_oid']) == (source, target, diff['merge_oid'])
-        assert 'approved revision' not in json.dumps(actions)
+        assert all(text not in json.dumps(actions) for text in ('approved revision', 'please verify the final row'))
     print('Mobile review, signed-in pinned checkpoint, merge and historical diff after branch deletion OK')
+    # Exercise the renderer with current and stale independent reports only after the real merge.
+    findings = [dict(severity='info', file='not-in-patch', line=1, message='outside', suggestion=''),
+                dict(severity='warning', file=large, line=249, message='inspect row', suggestion='review output')]
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT OR IGNORE INTO users(id,username,display_name,kind) VALUES "
+                   "('system:reviewer','jewel[reviewer]','Jewel Reviewer','agent')")
+        for oid in [target, source]:
+            report = dict(findings=findings, confidence=0.92, verdict='escalate')
+            db.execute("INSERT INTO reviews(id,pull_request_id,reviewer,decision,body) VALUES "
+                       "(?,?,'jewel[reviewer]','escalate',?)", (oid, pr, json.dumps(report)))
+            db.execute("INSERT INTO review_revisions VALUES (?,'system:reviewer',?,?)", (oid, oid, target))
+    page.reload()
+    expect(page.get_by_text(m['reviewConfidence'].replace('{0}', '92'))).to_have_count(2)
+    expect(page.get_by_text(m['olderVersion'].strip(), exact=False)).to_have_count(1)
+    locations = page.locator('.j-finding-group .j-anchor')
+    expect(locations).to_have_count(2)
+    locations.first.click()
+    expect(viewer.locator('[data-focus=true]')).to_contain_text('row 248')
+    expect(viewer.locator('.j-finding')).to_have_count(1)
+    expect(viewer.locator('.j-finding')).to_contain_text('review output')
+    locations.last.click()
+    expect(viewer.get_by_text(m['outsideDiff'])).to_be_in_viewport()
+    print('Review report fixtures: severity groups, current-only jump, missing location and suggestion OK')
 
 
 def check_logout(page, admin):
@@ -234,7 +567,9 @@ if __name__ == '__main__':
             page = browser.new_page()
             exercise(page, fixture['api'].__globals__['base'], password)
             check_legacy_job(page, directory, admin)
+            check_run_panels(page, directory, admin)
             check_review(page, directory, admin)
+            check_lazy_routes(page)
             check_logout(page, admin)
         finally:
             browser.close()

@@ -55,7 +55,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/pull-requests/{id}` | Read a Pull Request; a verified Agent publication adds `publication: {run_id, source_oid, checkpoint}` for the latest published revision |
 | GET | `/api/v1/pull-requests/{id}/diff` | Read the bounded Git diff. Open PRs compare live branch heads. Merged PRs replay the reviewed `source_oid` and `target_oid` and include `merge_oid`; 404 `reviewed_revisions_unavailable` if the pair was not recorded |
 | GET | `/api/v1/pull-requests/{id}/reviews` | List Pull Request reviews |
-| POST | `/api/v1/pull-requests/{id}/reviews` | Submit a review |
+| POST | `/api/v1/pull-requests/{id}/reviews` | Submit a revision-bound decision or [inline comment](#review-and-conflict-handling) |
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
 | GET, PUT | `/api/v1/repositories/{owner}/{repo}/path-approvals` | Superadministrator session only. Read or replace versioned [path approval rules](#path-approvals) |
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | Auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
@@ -226,11 +226,17 @@ Both scheduled and explicit execution claim a ready, host-key-confirmed worker w
 
 ### Review and conflict handling
 
+`GET /api/v1/pull-requests/{id}/diff` returns the unified `patch` (up to 2 MiB) and ordered `files` with `{path,start,additions,deletions,binary}`. `path` is the unquoted UTF-8 Git path. `start` is the zero-based line index in `patch`; stop before the next file's `start` or at the end. Renames appear as deletion and addition. A file type change can include two Git headers in one entry. Empty diffs have no entries. The reader rejects oversized output rather than returning a partial patch.
+
+For example, to comment on an added line, POST `{"source_oid":"<source commit>","target_oid":"<target commit>","decision":"comment","body":"Check the empty input case.","anchor":{"path":"src/lib.rs","side":"source","line":7}}` to `/reviews` with both exact OIDs from `/diff`. Use `target` for deleted lines. Lines are 1-based in the corresponding file, not offsets into the patch. A stale pair returns 409; an invalid position, binary file, unchanged line, blank body or anchored approval/rejection returns 422. Anchored comments never execute pool commands. The review list includes the anchor and both revisions; only show a note inline when **both** match the displayed diff. The audit record identifies the review, actor, pair and inline flag without copying the comment text.
+
 For a PR from `agent/<run_id>` into the same repository's default branch, a `request_changes` review while `Reviewing` sends the Run to `Rework`. Its event references the review and both Git revisions. Concurrent rejections in the same review round spend one attempt. A reviewed merge that conflicts returns HTTP 409 with `{"error":"merge conflict","paths":[...]}` (up to 64 paths, 512 characters each). Both branches and the open PR are preserved. Run events record `MergeConflict` and then `Rework`, or `NeedsHuman` if the Task's shared rework budget is exhausted. A changed branch requires fresh approval.
 
 ### Event replay
 
 Run events and Job logs use their persisted `sequence` as the SSE `id`, starting at `0`. Use `?after=N` for an exclusive cursor. On reconnect a nonempty `Last-Event-ID` header takes precedence over `after` and must be a nonnegative integer. The server drains historical pages before waiting for new records.
+
+The web client advances only after delivering complete, contiguous records. It ignores repeated records, reconnects from the last delivered sequence on gaps, truncation or 45 seconds without data or keep-alives, and retries after 1–30 seconds or immediately when connectivity returns. HTTP 400/401/403/404 stop the subscription. Import progress uses snapshots numbered from 1, not a persisted history of intermediate states.
 
 New `run.created` and `run.transition` audit rows reference the exact event (including its reason) by `run_id` and `sequence`. The server records the authenticated user ID, `api-token` for static automation or `system` for background schedulers. Treat the message as user content, not proof of who performed the action. `pull_request.reviewed` records the review ID, decision and revision pair; `pull_request.merged` records the merge actor separately from the approver. Existing rows without attribution remain historical.
 

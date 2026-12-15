@@ -4,6 +4,8 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
+mod review_diff;
+pub use review_diff::DiffFile;
 #[derive(Debug, Error)]
 pub enum GitError {
     #[error("repository path escapes the data directory")]
@@ -61,6 +63,7 @@ pub struct DiffSummary {
     pub source_oid: String,
     pub target_oid: String,
     pub patch: String,
+    pub files: Vec<DiffFile>,
 }
 
 #[derive(Debug, Clone)]
@@ -924,32 +927,14 @@ pub fn diff_revisions(
     if !full_oid(&source_oid) || !full_oid(&target_oid) || source_oid.len() != target_oid.len() {
         return Err(GitError::InvalidRef);
     }
-    let output = git_output(
-        repo,
-        "diff",
-        &[
-            "--no-ext-diff",
-            "--no-renames",
-            "--unified=3",
-            "--binary",
-            &target_oid,
-            &source_oid,
-            "--",
-        ],
-    )?;
-    if !output.status.success() {
-        return Err(GitError::NotFound);
-    }
-    if output.stdout.len() > max_bytes {
-        return Err(GitError::Operation("diff is too large to display".into()));
-    }
-    let patch = String::from_utf8(output.stdout).map_err(|_| GitError::NotText)?;
+    let (files, patch) = review_diff::read(repo, &target_oid, &source_oid, max_bytes)?;
     Ok(DiffSummary {
         source_branch: source_branch.to_owned(),
         target_branch: target_branch.to_owned(),
         source_oid,
         target_oid,
         patch,
+        files,
     })
 }
 

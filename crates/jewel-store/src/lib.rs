@@ -204,6 +204,14 @@ pub struct IssueCommentRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewAnchor {
+    pub path: String,
+    pub side: String,
+    pub line: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct ReviewRecord {
     pub id: String,
@@ -214,6 +222,8 @@ pub struct ReviewRecord {
     pub submitted_at: String,
     pub source_oid: Option<String>,
     pub target_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<sqlx::types::Json<ReviewAnchor>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -632,6 +642,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS pull_requests (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), reviewer TEXT NOT NULL, decision TEXT NOT NULL, body TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS review_revisions (review_id TEXT PRIMARY KEY REFERENCES reviews(id), reviewer_id TEXT NOT NULL REFERENCES users(id), source_oid TEXT NOT NULL, target_oid TEXT NOT NULL)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS review_anchors (review_id TEXT PRIMARY KEY REFERENCES review_revisions(review_id) ON DELETE CASCADE, anchor TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS reviews_by_pr ON reviews(pull_request_id)")
             .execute(&pool)
             .await?;
@@ -1720,6 +1731,24 @@ impl Store {
         id: &str,
         input: &CreateReviewInput<'_>,
     ) -> Result<ReviewRecord, StoreError> {
+        self.create_review_at(id, input, None).await
+    }
+
+    pub async fn create_review_at(
+        &self,
+        id: &str,
+        input: &CreateReviewInput<'_>,
+        anchor: Option<&ReviewAnchor>,
+    ) -> Result<ReviewRecord, StoreError> {
+        if anchor.is_some_and(|a| {
+            input.decision != "comment"
+                || input.body.trim().is_empty()
+                || a.path.is_empty()
+                || a.line == 0
+                || !matches!(a.side.as_str(), "source" | "target")
+        }) {
+            return Err(StoreError::InvalidValue("inline comment".into()));
+        }
         if input.source_oid.is_empty() || input.target_oid.is_empty() || input.body.len() > 100_000
         {
             return Err(StoreError::InvalidValue("review fields".into()));
@@ -1748,11 +1777,18 @@ impl Store {
         sqlx::query("INSERT INTO review_revisions (review_id, reviewer_id, source_oid, target_oid) VALUES (?, ?, ?, ?)")
             .bind(id).bind(&user.id).bind(input.source_oid).bind(input.target_oid)
             .execute(&mut *transaction).await?;
+        if let Some(anchor) = anchor {
+            sqlx::query("INSERT INTO review_anchors(review_id, anchor) VALUES (?, ?)")
+                .bind(id)
+                .bind(sqlx::types::Json(anchor))
+                .execute(&mut *transaction)
+                .await?;
+        }
         sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
             .bind(
                 serde_json::json!({"event":"pull_request.reviewed", "actor":user.id,
                 "review_id":id, "pull_request_id":input.pull_request_id, "decision":input.decision,
-                "source_oid":input.source_oid, "target_oid":input.target_oid})
+                "source_oid":input.source_oid, "target_oid":input.target_oid,"inline":anchor.is_some()})
                 .to_string(),
             )
             .execute(&mut *transaction)
@@ -1774,7 +1810,8 @@ impl Store {
                 }
             }
         }
-        if input.decision == "comment"
+        if anchor.is_none()
+            && input.decision == "comment"
             && matches!(input.body.trim(), "/hold" | "/unhold" | "/retest")
         {
             Self::pool_command(
@@ -1790,7 +1827,7 @@ impl Store {
     }
 
     pub async fn review(&self, id: &str) -> Result<ReviewRecord, StoreError> {
-        sqlx::query_as("SELECT r.*, v.source_oid, v.target_oid FROM reviews r LEFT JOIN review_revisions v ON v.review_id = r.id WHERE r.id = ?")
+        sqlx::query_as("SELECT r.*, v.source_oid, v.target_oid, a.anchor FROM reviews r LEFT JOIN review_revisions v ON v.review_id = r.id LEFT JOIN review_anchors a ON a.review_id=r.id WHERE r.id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -1799,7 +1836,7 @@ impl Store {
 
     pub async fn reviews(&self, pull_request_id: &str) -> Result<Vec<ReviewRecord>, StoreError> {
         self.pull_request(pull_request_id).await?;
-        Ok(sqlx::query_as("SELECT r.*, v.source_oid, v.target_oid FROM reviews r LEFT JOIN review_revisions v ON v.review_id = r.id WHERE r.pull_request_id = ? ORDER BY r.rowid")
+        Ok(sqlx::query_as("SELECT r.*, v.source_oid, v.target_oid, a.anchor FROM reviews r LEFT JOIN review_revisions v ON v.review_id = r.id LEFT JOIN review_anchors a ON a.review_id=r.id WHERE r.pull_request_id = ? ORDER BY r.rowid")
             .bind(pull_request_id)
             .fetch_all(&self.pool)
             .await?)

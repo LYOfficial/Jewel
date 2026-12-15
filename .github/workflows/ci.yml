@@ -21,6 +21,7 @@ jobs:
       - run: npm ci --no-audit
       - run: npm run check:locales
       - run: npm run build
+      - run: npm run check:bundle
       - run: npm run typecheck
       - run: npm audit --registry=https://registry.npmjs.org --audit-level=high
   rust:

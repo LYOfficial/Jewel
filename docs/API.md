@@ -98,7 +98,7 @@ alone does not return a new source snapshot.
 | POST | `/api/v1/jobs/{id}/retry` | Requeue a cancelled or failed Job within its attempt limit |
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
-| POST | `/api/v1/jobs/{id}/execute` | Execute a typed argv Job on its confirmed worker; secrets are denied outside postsubmit |
+| POST | `/api/v1/jobs/{id}/execute` | Execute an eligible manual Job in its worker sandbox; secrets and custom working directories are denied |
 | GET/POST | `/api/v1/ssh-keys` | Personal session only. List `{items,enabled}` or save `{method:"generate",title}` / `{method:"import",title,private_key,passphrase?}`. Returns only ID, title, fingerprint, public key and creation time. Up to 32 distinct keys per user. |
 | POST | `/api/v1/ssh-keys/{id}/remove` | Remove your own key from the vault. Other owners' IDs return 404. |
 | POST | `/api/v1/servers/identity` | `{host,port}` → `{fingerprint}` from SSH key exchange, without user authentication on the node. Compare with a trusted source. |

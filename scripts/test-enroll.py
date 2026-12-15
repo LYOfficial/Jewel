@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import traceback
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -103,6 +104,11 @@ def main(base, role, name, fingerprint):
     assert info['os'] == 'linux' and info['arch'] == compose(host, 'uname', '-m').strip()
     assert info['agent_runtime'] is True
     if role == 'worker':
+        if info.get('job_sandbox') != 1 and os.environ.get('GITHUB_ACTIONS') == 'true':
+            # Report only fixed capability bits, never the RPC payload or SSH arguments.
+            print('::error file=scripts/test-enroll.py::Offline sandbox probe failed; '
+                  f'bubblewrap={info.get("bubblewrap") is True}, user_namespace={info.get("user_namespace") is True}',
+                  file=sys.stderr)
         assert info['job_sandbox'] == 1, 'worker failed the offline sandbox probe'
     compose(host, 'python3', '-I', '-c', 'import importlib.util; assert importlib.util.find_spec("jewel_agent") is None')
     assert info['parallelism'] >= 1 and info['memory_total_bytes'] > 0 and info['disk_available_bytes'] > 0
@@ -165,4 +171,11 @@ def main(base, role, name, fingerprint):
 
 
 if __name__ == '__main__':
-    main(*sys.argv[1:])
+    try:
+        main(*sys.argv[1:])
+    except Exception as error:
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            line = next(f.lineno for f in reversed(traceback.extract_tb(error.__traceback__)) if f.filename == __file__)
+            print(f'::error file=scripts/test-enroll.py,line={line}::Node enrollment failed ({type(error).__name__})',
+                  file=sys.stderr)
+        raise

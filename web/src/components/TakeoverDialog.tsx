@@ -123,7 +123,7 @@ export default function TakeoverDialog({
           <code className="j-muted text-xs">{run.slice(0, 8)}</code>
         </header>
         <div className="space-y-3 p-[18px] text-sm leading-relaxed">
-          <div id="handoff-effect" className="space-y-2">
+          <div id="handoff-effect" className="space-y-2 [overflow-wrap:anywhere]">
             {acquire && <p>{tr("takeoverEffect")}</p>}
             {acquire && preview.attempt && (
               <p className="rounded-lg bg-[var(--warn-soft)] p-3">{tr("takeoverDiscard")}</p>

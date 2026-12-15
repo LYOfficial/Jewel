@@ -447,9 +447,19 @@ pub fn allows(role: Role, permission: Permission) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum RunState {
+macro_rules! run_states {
+    ($($state:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        pub enum RunState { $($state),+ }
+
+        impl RunState {
+            pub const ALL: &'static [Self] = &[$(Self::$state),+];
+        }
+    };
+}
+
+run_states! {
     Created,
     Queued,
     Planning,
@@ -473,6 +483,12 @@ pub enum RunState {
     NeedsHuman,
 }
 
+impl RunState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::RolledBack | Self::Cancelled)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DomainError {
     #[error("invalid run transition from {from:?} to {to:?}")]
@@ -481,60 +497,25 @@ pub enum DomainError {
 
 pub fn transition(from: RunState, to: RunState) -> Result<RunState, DomainError> {
     use RunState::*;
-    let allowed = matches!(
-        (from, to),
+    let allowed = match (from, to) {
+        (_, Paused | Cancelled | NeedsHuman) => !from.is_terminal() && from != to,
         (Created, Queued)
-            | (Queued, Planning)
-            | (Planning, Working)
-            | (Working, PrCreated)
-            | (PrCreated, Reviewing)
-            | (Reviewing, Rework)
-            | (Reviewing, Approved)
-            | (Reviewing, MergeConflict)
-            | (Rework, Working)
-            | (MergeConflict, Rework)
-            | (Approved, Merging)
-            | (Merging, Merged)
-            | (Merging, MergeConflict)
-            | (Merged, Deploying)
-            | (Deploying, Verifying)
-            | (Verifying, Succeeded)
-            | (Deploying, DeployFailed)
-            | (Verifying, VerifyFailed)
-            | (DeployFailed, RollingBack)
-            | (VerifyFailed, RollingBack)
-            | (RollingBack, RolledBack)
-            | (Created, Paused)
-            | (Queued, Paused)
-            | (Planning, Paused)
-            | (Working, Paused)
-            | (Reviewing, Paused)
-            | (Rework, Paused)
-            | (MergeConflict, Paused)
-            | (Approved, Paused)
-            | (Merging, Paused)
-            | (Merged, Paused)
-            | (Deploying, Paused)
-            | (Verifying, Paused)
-            | (DeployFailed, Paused)
-            | (VerifyFailed, Paused)
-            | (RollingBack, Paused)
-            | (NeedsHuman, Paused)
-            | (Paused, Queued)
-            | (Paused, Reviewing)
-            | (Paused, Cancelled)
-            | (Paused, Working)
-            | (Created, Cancelled)
-            | (Queued, Cancelled)
-            | (Planning, Cancelled)
-            | (Working, Cancelled)
-            | (Rework, Cancelled)
-            | (Reviewing, Cancelled)
-            | (Merging, NeedsHuman)
-            | (Deploying, NeedsHuman)
-            | (Verifying, NeedsHuman)
-            | (_, NeedsHuman)
-    );
+        | (Queued, Planning)
+        | (Planning | Rework, Working)
+        | (Working, PrCreated)
+        | (PrCreated, Reviewing)
+        | (Reviewing, Rework | Approved | MergeConflict)
+        | (MergeConflict, Rework)
+        | (Approved, Merging)
+        | (Merging, Merged | MergeConflict)
+        | (Merged, Deploying)
+        | (Deploying, Verifying | DeployFailed)
+        | (Verifying, Succeeded | VerifyFailed)
+        | (DeployFailed | VerifyFailed, RollingBack)
+        | (RollingBack, RolledBack)
+        | (Paused, Queued | Reviewing | Working) => true,
+        _ => false,
+    };
     allowed
         .then_some(to)
         .ok_or(DomainError::InvalidTransition { from, to })
@@ -560,8 +541,39 @@ mod tests {
         assert_eq!(RepoId::new().as_uuid().get_version_num(), 7);
     }
     #[test]
-    fn illegal_transition_is_rejected() {
-        assert!(transition(RunState::Created, RunState::Succeeded).is_err());
+    fn every_run_transition_obeys_lifecycle_and_gate_invariants() {
+        use RunState::*;
+        for &from in RunState::ALL {
+            for &to in RunState::ALL {
+                // Check the entry conditions of each destination, including
+                // every negative case, independently of the outgoing edges.
+                let allowed = match to {
+                    Created => false,
+                    Queued => matches!(from, Created | Paused),
+                    Planning => from == Queued,
+                    Working => matches!(from, Planning | Rework | Paused),
+                    PrCreated => from == Working,
+                    Reviewing => matches!(from, PrCreated | Paused),
+                    Rework => matches!(from, Reviewing | MergeConflict),
+                    MergeConflict => matches!(from, Reviewing | Merging),
+                    Approved => from == Reviewing,
+                    Merging => from == Approved,
+                    Merged => from == Merging,
+                    Deploying => from == Merged,
+                    Verifying | DeployFailed => from == Deploying,
+                    Succeeded | VerifyFailed => from == Verifying,
+                    RollingBack => matches!(from, DeployFailed | VerifyFailed),
+                    RolledBack => from == RollingBack,
+                    Paused | Cancelled | NeedsHuman => {
+                        !matches!(from, Succeeded | RolledBack | Cancelled) && from != to
+                    }
+                };
+                let expected = allowed
+                    .then_some(to)
+                    .ok_or(DomainError::InvalidTransition { from, to });
+                assert_eq!(transition(from, to), expected, "{from:?} -> {to:?}");
+            }
+        }
     }
     #[test]
     fn sensitive_values_are_redacted() {

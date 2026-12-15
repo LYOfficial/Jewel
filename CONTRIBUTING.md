@@ -21,11 +21,15 @@ npm --prefix web run build
 npm --prefix web run typecheck
 cargo fmt --all -- --check
 cargo build --workspace --locked
+cargo run --locked -p jewel-core --example run-state-machine -- --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 python scripts/test-agent-gateway.py
 python scripts/test-backup.py
 ```
+
+After changing Run transitions, omit `-- --check` to regenerate
+`docs/run-state-machine.md` and review the resulting table and diagram.
 
 The header check reads tracked Rust, Python and Web sources. Use the
 `SPDX-License-Identifier: GPL-3.0-or-later` comment on the first line or

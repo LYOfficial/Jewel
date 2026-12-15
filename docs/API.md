@@ -176,6 +176,8 @@ Follow `group.plan`, `child.started`, and `child.finished` for the assignments, 
 
 Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
+Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. A dispatched Run already merged cannot be taken over or cancelled; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
+
 ### Independent Agent review
 
 When the Run has a pinned `reviewer`, each native publication queues a read-only model request with a separate context and Gateway token. Evidence includes the task, bounded patch, checkpoint plan and usage, target `AGENTS.md` when present, and Run job states. No tool schemas or worker access are supplied. The reviewer emits `review.started` and `review.completed`; the latter includes `review_id`, `model_id`, `source_oid`, `target_oid`, `pull_request_id`, and `verdict`.

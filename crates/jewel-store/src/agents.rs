@@ -365,15 +365,22 @@ impl Store {
         run: &str,
         message: &str,
     ) -> Result<bool, StoreError> {
-        let phase:Option<String>=sqlx::query_scalar("UPDATE agent_dispatch SET phase=CASE phase WHEN 'paused_review' THEN 'review' ELSE 'queued' END,queued_at=CURRENT_TIMESTAMP
-            WHERE run_id=? AND phase IN ('paused','paused_review') RETURNING phase")
-            .bind(run).fetch_optional(&mut **tx).await?;
-        let Some(phase) = phase else { return Ok(false) };
-        let next = if phase == "review" {
-            RunState::Reviewing
-        } else {
-            RunState::Queued
+        let phase: Option<String> = sqlx::query_scalar(
+            "SELECT a.phase FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE r.id=? AND r.state='Paused'",
+        ).bind(run).fetch_optional(&mut **tx).await?;
+        let (next, phase) = match phase.as_deref() {
+            None => return Ok(false),
+            Some("paused_review") => (RunState::Reviewing, "review"),
+            Some("paused") => (RunState::Queued, "queued"),
+            // Returning a lease cannot restart a failed or revoked attempt.
+            Some("stopped") => (RunState::NeedsHuman, "stopped"),
+            _ => return Err(StoreError::Conflict),
         };
+        sqlx::query("UPDATE agent_dispatch SET phase=?,queued_at=CURRENT_TIMESTAMP WHERE run_id=?")
+            .bind(phase)
+            .bind(run)
+            .execute(&mut **tx)
+            .await?;
         Self::transition_in(tx, run, next, message).await?;
         Ok(true)
     }

@@ -3139,10 +3139,7 @@ impl Store {
         .fetch_optional(&mut *transaction)
         .await?
         .ok_or(StoreError::NotFound)?;
-        if matches!(
-            current.state.as_str(),
-            "Succeeded" | "RolledBack" | "Cancelled"
-        ) {
+        if parse_run_state(&current.state)?.is_terminal() {
             return Err(StoreError::InvalidTransition(
                 "terminal run cannot be taken over".into(),
             ));
@@ -3288,6 +3285,19 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         let current_state = parse_run_state(&current.state)?;
+        // A completed PR without a deployment binding stays Merged. A later
+        // control request cannot undo it or requeue its editor/reviewer.
+        if current_state == jewel_core::RunState::Merged
+            && next != jewel_core::RunState::Deploying
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM agent_dispatch WHERE run_id=?)",
+            )
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await?
+        {
+            return Err(StoreError::Conflict);
+        }
         jewel_core::transition(current_state, next)
             .map_err(|error| StoreError::InvalidTransition(error.to_string()))?;
         let exhausted = next == jewel_core::RunState::Rework
@@ -3323,6 +3333,20 @@ impl Store {
             .bind(id)
             .execute(&mut *transaction)
             .await?;
+        // A paused review has released its attempt but still owns the pending slot.
+        if current_state == jewel_core::RunState::Paused
+            && matches!(
+                next,
+                jewel_core::RunState::Cancelled | jewel_core::RunState::NeedsHuman
+            )
+        {
+            sqlx::query(
+                "UPDATE agent_reviews SET phase='obsolete' WHERE run_id=? AND phase='pending'",
+            )
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        }
         sqlx::query(
             "INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, ?, ?, ?)",
         )
@@ -3587,6 +3611,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 2);
+        store
+            .transition_run("run-1", jewel_core::RunState::Cancelled, "stop")
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .transition_run("run-1", jewel_core::RunState::NeedsHuman, "late failure")
+                .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert_eq!(store.run("run-1").await.unwrap().state, "Cancelled");
+        assert_eq!(store.run_events("run-1").await.unwrap().len(), 36);
         drop(store);
         let _ = std::fs::remove_file(path);
     }
@@ -4487,6 +4523,15 @@ mod tests {
                 Ok("newbase".into())
             })
             .await?;
+        assert!(store
+            .transition_run("one", jewel_core::RunState::Cancelled, "too late")
+            .await
+            .is_err());
+        assert!(store
+            .acquire_run_takeover("merged-lock", "one", "admin", 60)
+            .await
+            .is_err());
+        assert_eq!(store.run("one").await?.state, "Merged");
         let next = store.merge_candidates().await?.pop().unwrap();
         assert_eq!(next.run_id, "two");
         store.refresh_candidate(&next, "newbase").await?;
@@ -4500,6 +4545,39 @@ mod tests {
         assert!(current.job_id.is_none());
         assert!(store.schedule_presubmit(&next, "tree2").await.is_err());
         store.schedule_presubmit(&current, "tree3").await?;
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_paused_review_frees_the_review_slot() -> Result<(), StoreError> {
+        use jewel_core::RunState;
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store
+            .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+            .await?;
+        store.create_run("paused", "task").await?;
+        store.enqueue_agent("paused", "admin").await?;
+        let agent = store.claim_agent().await?.unwrap();
+        store
+            .publish_agent(&agent, || Ok(("one".into(), "snap".into(), 0)))
+            .await?;
+        let review = store.claim_review().await?.unwrap();
+        store
+            .transition_run("paused", RunState::Paused, "inspect")
+            .await?;
+        store
+            .transition_run("paused", RunState::Cancelled, "close")
+            .await?;
+        store.fail_review(&review).await?;
+        assert_eq!(store.run("paused").await?.state, "Cancelled");
+        let phase: String = sqlx::query_scalar("SELECT phase FROM agent_reviews WHERE id=?")
+            .bind(review.id)
+            .fetch_one(store.pool())
+            .await?;
+        assert_eq!(phase, "obsolete");
         store.pool().close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
@@ -4561,6 +4639,21 @@ mod tests {
             .await?;
         let run = store.run("run").await?;
         assert_eq!((run.state.as_str(), run.rework_count), ("NeedsHuman", 1));
+        store
+            .acquire_run_takeover("handoff", "run", "maintainer", 60)
+            .await?;
+        store
+            .return_run_takeover("run", "maintainer", "inspected", None, "")
+            .await?;
+        assert_eq!(store.run("run").await?.state, "NeedsHuman");
+        assert!(store
+            .transition_run("run", RunState::Queued, "retry")
+            .await
+            .is_err());
+        store
+            .transition_run("run", RunState::Cancelled, "close")
+            .await?;
+        assert_eq!(store.run("run").await?.state, "Cancelled");
         assert!(store.claim_agent().await?.is_none());
         assert!(store.claim_review().await?.is_none());
         assert_eq!(store.reviews(&first.pr_id).await?.len(), 2);

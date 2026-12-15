@@ -4,7 +4,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: jewel:local
+    image: ${JEWEL_IMAGE:-jewel:local}
     restart: unless-stopped
     ports:
       - "${JEWEL_HTTP_BIND:-127.0.0.1:3000}:3000"

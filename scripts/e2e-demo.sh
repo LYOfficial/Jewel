@@ -6,6 +6,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 BASE_URL=${JEWEL_E2E_URL:-http://127.0.0.1:3000}
 export COMPOSE_PROJECT_NAME="jewel-e2e-$$"
+export JEWEL_IMAGE="${JEWEL_E2E_IMAGE:-jewel:e2e}"
 export JEWEL_MASTER_KEY="$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 export JEWEL_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 
@@ -27,8 +28,12 @@ workflow() {
   workflow_action=$2
   workflow_extra=${3:-}
   workflow_body="{\"action\":\"$workflow_action\"${workflow_extra}}"
-  api_curl --fail --silent -X POST -H 'content-type: application/json' \
-    -d "$workflow_body" "$BASE_URL/api/v1/runs/$workflow_run_id/workflow"
+  if ! result=$(api_curl --fail-with-body --silent --show-error -X POST -H 'content-type: application/json' \
+    -d "$workflow_body" "$BASE_URL/api/v1/runs/$workflow_run_id/workflow"); then
+    echo "Run $workflow_run_id action $workflow_action failed: $result" >&2
+    exit 1
+  fi
+  printf '%s\n' "$result"
 }
 
 advance_to_reviewing() {
@@ -130,8 +135,10 @@ review() {
     -d '{"source_oid":"'"$source"'","target_oid":"'"$base"'","decision":"'"$1"'","body":"'"$2"'"}' "$pr_api/reviews" >/dev/null
 }
 review request_changes 'add a version test'
-test "$(api_curl -sS -o /dev/null -w '%{http_code}' -X POST "$pr_api/merge")" = 409
-test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)" = "$base"
+code=$(api_curl -sS -o /dev/null -w '%{http_code}' -X POST "$pr_api/merge")
+test "$code" = 409 || { echo "Unapproved merge: expected HTTP 409, got $code" >&2; exit 1; }
+head=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
+test "$head" = "$base" || { echo "Unapproved merge: expected main=$base, got $head" >&2; exit 1; }
 workflow "$run_id" request-changes >/dev/null
 workflow "$run_id" advance >/dev/null
 commit=$(api_curl -fsS -H 'content-type: application/json' \
@@ -144,7 +151,8 @@ workflow "$run_id" approve >/dev/null
 workflow "$run_id" advance ',"human_approved":true' >/dev/null
 merged=$(api_curl --fail --silent -X POST "$BASE_URL/api/v1/pull-requests/$pr_id/merge")
 printf '%s' "$merged" | grep -q 'merged'
-test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)" = "$base $source"
+parents=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)
+test "$parents" = "$base $source" || { echo "Expected parents $base $source, got $parents" >&2; exit 1; }
 revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
 workflow "$run_id" advance >/dev/null
 

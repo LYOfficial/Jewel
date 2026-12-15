@@ -1797,19 +1797,13 @@ impl Store {
         state: &str,
         message: &str,
     ) -> Result<(), StoreError> {
-        let sequence: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM run_events WHERE run_id = ?",
-        )
-        .bind(id)
-        .fetch_one(&self.pool)
-        .await?;
         sqlx::query(
-            "INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, ?, ?, ?)",
+            "INSERT INTO run_events (run_id, sequence, state, message) SELECT ?, COALESCE(MAX(sequence), -1) + 1, ?, ? FROM run_events WHERE run_id = ?",
         )
         .bind(id)
-        .bind(sequence)
         .bind(state)
         .bind(message)
+        .bind(id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1895,7 +1889,7 @@ impl Store {
     /// one SQLite transaction so multiple scheduler leaders cannot overbook a
     /// worker.
     pub async fn assign_job_worker(&self, id: &str) -> Result<Option<JobRecord>, StoreError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let job: JobRecord = sqlx::query_as(
             "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, required_labels, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
         )
@@ -1951,7 +1945,7 @@ impl Store {
     /// in the same transaction as the state change so two workers cannot run the
     /// same job or bypass a failed prerequisite.
     pub async fn claim_job(&self, id: &str) -> Result<JobRecord, StoreError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current: JobRecord = sqlx::query_as(
             "SELECT id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, required_labels, state, trust_level, runner_server_id, error, attempts, max_attempts, created_at, started_at, finished_at FROM jobs WHERE id = ?",
         )
@@ -2331,18 +2325,12 @@ impl Store {
             return Err(StoreError::InvalidValue("job log segment".into()));
         }
         self.job(job_id).await?;
-        let sequence: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM job_logs WHERE job_id = ?",
-        )
-        .bind(job_id)
-        .fetch_one(&self.pool)
-        .await?;
-        sqlx::query("INSERT INTO job_logs (job_id, sequence, stream, content) VALUES (?, ?, ?, ?)")
+        let sequence: i64 = sqlx::query_scalar("INSERT INTO job_logs (job_id, sequence, stream, content) SELECT ?, COALESCE(MAX(sequence), -1) + 1, ?, ? FROM job_logs WHERE job_id = ? RETURNING sequence")
             .bind(job_id)
-            .bind(sequence)
             .bind(stream)
             .bind(content)
-            .execute(&self.pool)
+            .bind(job_id)
+            .fetch_one(&self.pool)
             .await?;
         self.job_log(job_id, sequence).await
     }
@@ -2600,7 +2588,7 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("takeover lease or holder".into()));
         }
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE run_takeovers SET status = 'expired' WHERE run_id = ? AND status = 'active' AND expires_at <= CURRENT_TIMESTAMP")
             .bind(run_id)
             .execute(&mut *transaction)
@@ -2679,7 +2667,7 @@ impl Store {
         if holder.trim().is_empty() || note.len() > 20_000 || diff_summary.len() > 20_000 {
             return Err(StoreError::InvalidValue("takeover return fields".into()));
         }
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let takeover: RunTakeoverRecord = sqlx::query_as(
             "SELECT id, run_id, holder, status, expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? AND status = 'active' AND expires_at > CURRENT_TIMESTAMP LIMIT 1",
         )
@@ -2740,7 +2728,7 @@ impl Store {
         next: jewel_core::RunState,
         message: &str,
     ) -> Result<RunRecord, StoreError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current: RunRecord = sqlx::query_as(
             "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
         )
@@ -2785,6 +2773,9 @@ impl Store {
         .bind(message)
         .execute(&mut *transaction)
         .await?;
+        sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
+            .bind(serde_json::json!({"event":"run.transition", "run_id":id, "sequence":sequence, "from":current.state, "to":state}).to_string())
+            .execute(&mut *transaction).await?;
         if next == jewel_core::RunState::Working {
             sqlx::query("UPDATE run_children SET state = 'Working' WHERE run_id = ? AND state IN ('Planning', 'Rework')")
                 .bind(id)
@@ -2998,6 +2989,35 @@ mod tests {
             .transition_run("run-1", jewel_core::RunState::Succeeded, "invalid")
             .await
             .is_err());
+        let mut writers = tokio::task::JoinSet::new();
+        for i in 0..32 {
+            let writer = store.clone();
+            writers.spawn(async move {
+                writer
+                    .append_run_event("run-1", "Agent", &format!("event-{i}"))
+                    .await
+            });
+        }
+        store
+            .transition_run("run-1", jewel_core::RunState::Planning, "planning")
+            .await
+            .unwrap();
+        while let Some(result) = writers.join_next().await {
+            result.unwrap().unwrap();
+        }
+        let replay = store.run_events("run-1").await.unwrap();
+        assert_eq!(replay.len(), 35);
+        assert!(replay
+            .iter()
+            .enumerate()
+            .all(|(i, event)| event.sequence == i as i64));
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE json_extract(event, '$.run_id') = 'run-1'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
         drop(store);
         let _ = std::fs::remove_file(path);
     }

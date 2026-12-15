@@ -32,3 +32,7 @@ jobs:
           JEWEL_E2E_URL: http://127.0.0.1:33134
           JEWEL_E2E_NETEM: '1'
         run: sh scripts/e2e-demo.sh
+      - name: Verify a stock installation and restore to a new volume
+        env:
+          JEWEL_IMAGE: jewel:e2e
+        run: python3 scripts/test-compose-install.py

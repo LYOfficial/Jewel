@@ -71,6 +71,9 @@ pub struct Proxy {
     pub https: String,
     pub suffixes: Option<String>,
     pub addresses: Option<String>,
+    pub global_rps: u32,
+    pub domain_rps: u32,
+    pub hsts_seconds: Option<u32>,
 }
 
 impl Default for Proxy {
@@ -81,6 +84,9 @@ impl Default for Proxy {
             https: "127.0.0.1:8443".into(),
             suffixes: None,
             addresses: None,
+            global_rps: 0,
+            domain_rps: 0,
+            hsts_seconds: None,
         }
     }
 }
@@ -176,6 +182,10 @@ impl Settings {
                 "set git_ssh.host_key for Git SSH"
             );
         }
+        ensure!(
+            self.proxy.hsts_seconds.is_none_or(|age| age <= 63_072_000),
+            "invalid proxy.hsts_seconds"
+        );
         if self.proxy.enabled {
             ensure!(
                 self.http.public_base_url.is_some(),
@@ -248,6 +258,9 @@ const KEYS: &[&str] = &[
     "proxy.https",
     "proxy.suffixes",
     "proxy.addresses",
+    "proxy.global_rps",
+    "proxy.domain_rps",
+    "proxy.hsts_seconds",
     "acme.directory",
     "acme.root",
     "acme.agree_tos",
@@ -383,6 +396,9 @@ mod tests {
         for input in [
             "[http]\nport = 'private-value'",
             "[proxy]\nenabled = true",
+            "[proxy]\nhsts_seconds = 63072001",
+            "[proxy]\nglobal_rps = -1",
+            "[proxy]\ndomain_rps = 4294967296",
             "[http]\npublic_base_url = 'https://private-value@host'",
             "[data]\nmaster_key = 'private-value'",
             "api_token = 'private-value'",

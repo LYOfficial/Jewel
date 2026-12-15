@@ -22,9 +22,8 @@ RUN apt-get update \
     && apt-get install --no-install-recommends -y ca-certificates curl git openssh-client tini \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 jewel \
-    && useradd --system --uid 10001 --gid jewel --home-dir /data --create-home jewel \
-    && mkdir -p /data \
-    && chown -R jewel:jewel /data
+    && useradd --system --uid 10001 --gid jewel --home-dir /data --no-create-home jewel \
+    && install -d -m 0700 -o jewel -g jewel /data
 COPY --from=builder /src/target/release/jewel-server /usr/local/bin/jewel
 COPY --from=builder /src/target/release/jewel-node /usr/local/bin/jewel-node
 USER jewel

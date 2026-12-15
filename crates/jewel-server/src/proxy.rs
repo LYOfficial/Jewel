@@ -69,7 +69,11 @@ pub(super) async fn start(store: &Store) -> Result<Control> {
     };
     let manager = Arc::new(Manager {
         store: store.clone(),
-        engine: Arc::default(),
+        engine: Arc::new(Engine::new(
+            proxy.global_rps,
+            proxy.domain_rps,
+            proxy.hsts_seconds,
+        )),
         key: configured_master_key()?,
         suffixes,
         reserved,
@@ -206,6 +210,7 @@ impl Manager {
             let ssh = enrollment::options(&self.store, &s).await?;
             sites.push(Site {
                 hostname: r.hostname,
+                generation: r.generation,
                 port,
                 ssh,
                 certificate,
@@ -317,6 +322,13 @@ impl Manager {
     }
 }
 
+pub(super) fn totals(control: &Control) -> jewel_proxy::Totals {
+    control
+        .as_ref()
+        .map(|manager| manager.engine.totals())
+        .unwrap_or_default()
+}
+
 pub(super) async fn list(
     State(store): State<Store>,
     headers: HeaderMap,
@@ -340,16 +352,23 @@ pub(super) async fn list(
         .iter()
         .map(|r| {
             let mut v = json!(r);
-            v["active"] = json!(
-                r.enabled
-                    && r.current
-                    && manager.allowed(&r.hostname, r.port as u16)
-                    && manager.certificate(r).is_ok()
-            );
+            let traffic = manager.engine.traffic(&r.hostname, &r.generation);
+            v["active"] = json!(r.enabled && r.current && traffic.is_some());
+            v["traffic"] = json!(traffic.map(|t| json!({
+                "requests": t.totals.requests,
+                "errors_5xx": t.totals.errors_5xx,
+                "samples": t.samples,
+                "p95_us": t.p95_us,
+            })));
             v
         })
         .collect::<Vec<_>>();
-    Json(json!({"enabled":true,"suffixes":manager.suffixes,"acme":manager.acme,"directory":manager.directory,"targets":targets,"items":items})).into_response()
+    let policy = &config::get().proxy;
+    Json(json!({
+        "enabled":true,"suffixes":manager.suffixes,"acme":manager.acme,
+        "directory":manager.directory,"targets":targets,"items":items,
+        "global_rps":policy.global_rps,"domain_rps":policy.domain_rps,"hsts_seconds":policy.hsts_seconds
+    })).into_response()
 }
 
 pub(super) async fn proposals(

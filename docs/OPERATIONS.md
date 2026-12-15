@@ -35,6 +35,29 @@ This builds images, runs a privileged nested demo Engine, checks the temporary
 project for fixture key leakage, then removes its volumes. The Compose acceptance
 workflow runs this suite for code pushes to main and on manual dispatch.
 
+After `docker compose build jewel`, run `python3 scripts/test-compose-install.py`
+to check the stock service without demo overrides. Set `JEWEL_IMAGE` when
+testing a different local image. The check uses a temporary directory, its own
+loopback port and two randomly named Compose projects. It creates a private
+repository and a paused Run, then verifies login, commit identity and event
+history after restoring into the second project. Both test volumes are removed
+on exit.
+
+For a single-client proxy comparison, add `JEWEL_E2E_BENCH_PROXY=1` to that
+command. Step 16 starts a non-root nginx baseline sharing only the deployment
+container's network namespace, listening on `127.0.0.1:8081`. After traffic
+shaping has been removed, the same client on the deployment node reads the
+same release directly on loopback, through nginx, and through Jewel over
+HTTP and HTTPS. Only the Jewel routes include the Compose network round trip
+and SSH channel. All clients use HTTP/1.1 with connection reuse where available;
+the sample origin closes connections. Each route gets one untimed warm-up per
+path, 100 health requests and 20 downloads of 8 MiB. Each body is checked byte
+for byte. JSON lines report end-to-end p50/p95 in milliseconds, median deltas,
+time to response headers (`headers_p50_ms`), how many measured requests kept
+the same client socket (`reused`) and throughput over summed request time.
+This measures serial reads, not
+saturated throughput or performance over the public internet.
+
 ## Server configuration
 
 `serve`, `doctor`, `migrate`, `backup` and `restore` read the same settings at
@@ -342,9 +365,24 @@ Installation runs as the SSH user and creates `~/.jewel/bin/jewel-node`.
 The host needs compatible runtime libraries, a writable,
 executable home, `mktemp`, `sha256sum`, `grep` and `ln -T`. The installer
 checks SHA-256 and runs `node.health` before publishing the file with mode
-0700. Existing files are never replaced. If the connection drops, retry the
-capability check first. For upgrades, install a
-matching binary manually and check capabilities again. Workers need Git,
+0700. Initial installation never replaces existing files.
+
+To update, open **Details → Check for node updates** as a manager or super
+administrator. Compare both SHA-256 values: the bundled program may be older
+if the forge was rolled back. **Install bundled version and check capabilities**
+requires confirmation. This operation also needs `flock`, GNU `stat` and
+`mv -T`. Jewel checks the current digest again under a directory lock, keeps
+the original inode as `~/.jewel/bin/jewel-node.backup-<old SHA-256>` and renames
+the checked upload into place. Existing sessions keep their running binary;
+new sessions use the replacement. Avoid simultaneous manual file changes.
+
+If the connection drops or the follow-up probe fails, check the digests and
+capabilities again. A failed probe does not undo a completed replacement.
+To recover manually, verify the backup against the previous digest, copy it
+to a fresh file in the same directory with mode 0700, rename that file over
+`jewel-node`, and check capabilities. Backups are retained until manually removed.
+
+Workers need Git,
 Python 3.11+ (`python3`), and SSH loopback forwarding. The node includes
 the Python agent and Harness profiles. It extracts them outside the checkout
 for the SSH channel, runs with `-I -S -B`, and removes them on normal close.
@@ -389,6 +427,31 @@ Use a matching PEM chain and private key over HTTPS, or enable HTTP-01 after acc
 
 Requests are limited to 2 MiB and 16 concurrent requests per upstream. A 502 indicates an SSH or application connection failure; check the enrolled host key, SSH forwarding policy and application health. A 503 can indicate exhausted capacity; a 504 indicates response headers took over 30 seconds.
 
+To set application-wide defaults, restart with these optional `[proxy]` settings:
+
+```toml
+[proxy]
+global_rps = 1000
+domain_rps = 200
+hsts_seconds = 300
+```
+
+Merge these keys into the existing section. `global_rps` covers all loaded
+hostnames together. Each hostname also gets its own `domain_rps` bucket,
+even when several domains share a backend. Each limit defaults to 0 (off).
+Capacity is one second of traffic, replenished continuously. HTTP redirects,
+HTTPS requests and WebSocket handshakes consume capacity, not subsequent
+stream data, unknown hosts, ACME challenges or forge requests. Excess traffic
+gets 429 with `Retry-After: 1` before reading the body or contacting SSH.
+The counters are per process. Reloading an active host keeps its rate budget.
+
+`hsts_seconds` sets `Strict-Transport-Security` on HTTPS responses for all
+loaded TLS domains, replacing the upstream value. Omit the key to preserve
+upstream policy. Start with a short duration and confirm certificate renewal
+before increasing it (maximum 63,072,000 seconds). Before retiring HTTPS,
+set it to 0 and continue serving valid TLS so returning clients can clear
+their cached policy. Jewel never adds `includeSubDomains` or `preload`.
+
 ## Backup and restore
 
 Use a maintenance window. Stop the server and any external writers before
@@ -427,6 +490,13 @@ docker volume create jewel-restored
 docker run --rm -v jewel-restored:/data -v "$PWD/pre-upgrade:/backup:ro" \
   jewel:local restore --input /backup
 ```
+
+Older images populated new volumes with shell startup files. If restore rejects
+a seemingly fresh directory, use a current image and a **new** empty volume;
+keep the original volume intact. The backup directory must be readable by UID
+10001 inside the container. For a local snapshot kept on the original Docker
+volume, mount that volume read-only at `/original` instead of binding the host
+directory, and use `--input /original/backups/pre-upgrade`.
 
 Review `jewel.restored.toml` in the restored data directory. Adjust paths, host
 keys, public URLs, listeners and proxy policy for the new machine before copying
@@ -472,7 +542,7 @@ after restore, check the original key and snapshot together. Do not generate
 a replacement key to recover previously encrypted data.
 
 `/metrics` exposes instance-wide Prometheus aggregates without resource IDs.
-Except for the histogram, samples come from a single SQLite read snapshot.
+Except for the gateway histogram and proxy counters, samples come from a single SQLite read snapshot.
 
 - `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total` count
   records, not attempts. `jewel_runs_queued`, `jewel_jobs_queued` and
@@ -490,6 +560,13 @@ Except for the histogram, samples come from a single SQLite read snapshot.
   headers, transport failure or timeout, excluding local authorization, model
   probes and body streaming. The histogram resets on process restart. Example
   p95: `histogram_quantile(0.95, sum by (le) (rate(jewel_gateway_response_headers_seconds_bucket[5m])))`.
+- `jewel_proxy_requests_total` and `jewel_proxy_5xx_total` count responses for
+  matched routes since process start. These include redirects, application
+  responses and proxy errors. Unknown hosts, ACME challenges and TLS handshake
+  failures are excluded. No domain labels are exposed. Administrators can see
+  per-domain counters and P95 on **Domains and certificates**. Duration starts
+  at route selection and includes request body ingestion through response
+  headers, excluding subsequent downloads and WebSocket traffic.
 
 ## SSH archive delivery
 

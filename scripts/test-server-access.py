@@ -115,6 +115,12 @@ def exercise(directory, admin, password, browser):
     assert api(history, token=manager)['items'] == []
     api('servers/' + target + '/probe-history', token=manager, status=403)
     api('servers/' + worker + '/install-node', dict(confirm=True), user, 403)
+    update = 'servers/' + worker + '/node-update'
+    for actor in (user, static):
+        api(update, dict(action='check'), actor, 403)
+        api(update, dict(action='apply', confirm=True, installed_sha256='a'*64, bundled_sha256='b'*64), actor, 403)
+    api(update, dict(action='check'), manager, 400)
+    api('servers/' + target + '/node-update', dict(action='check'), manager, 403)
     api('servers/' + worker + '/docker', dict(method='info'), manager, 403)
     api('servers/' + worker + '/install-node', dict(confirm=False), manager, 400)
     api(path + '/dispatch', {}, user, 403)
@@ -197,7 +203,35 @@ def exercise(directory, admin, password, browser):
         messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
         expect(region.get_by_text(messages['errors']['probe_credentials'], exact=True)).to_have_count(4)
         expect(region.get_by_text(messages['probeSummary'].format(4, 0))).to_be_visible()
+        expect(card.get_by_role('button', name=messages['checkNodeUpdate'])).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    # Keep the browser contract separate from the two real SSH upgrades in test-enroll.py.
+    url = base + '/api/v1/servers/' + host + '/node-update'
+    hashes = dict(installed_sha256='a' * 64, bundled_sha256='b' * 64)
+    calls = []
+
+    def update_response(route):
+        calls.append(route.request.post_data_json)
+        if calls[-1]['action'] == 'check':
+            route.fulfill(json=dict(arch='x86_64', **hashes))
+        else:
+            route.fulfill(status=409, json=dict(error='node_update_changed'))
+
+    page.route(url, update_response)
+    card.get_by_role('button', name=m['checkNodeUpdate']).click()
+    expect(card.get_by_text(hashes['installed_sha256'])).to_be_visible()
+    expect(card.get_by_text(hashes['bundled_sha256'])).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    apply = card.get_by_role('button', name=m['applyNodeUpdate'])
+    page.once('dialog', lambda dialog: dialog.dismiss())
+    apply.click()
+    assert calls == [dict(action='check')]
+    page.once('dialog', lambda dialog: dialog.accept())
+    apply.click()
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['node_update_changed'])
+    expect(apply).to_have_count(0)
+    assert calls == [dict(action='check'), dict(action='apply', confirm=True, **hashes)]
+    print('Mobile node comparison, cancel, digest confirmation and stale result invalidation OK')
     assert not errors, errors
     print('Server-specific check history, 375px expansion and three localized failure states OK')
 

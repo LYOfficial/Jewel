@@ -10,6 +10,7 @@ export COMPOSE_FILE="docker-compose.yml:scripts/compose-demo.yml"
 demo_dir=$(mktemp -d)
 export JEWEL_IMAGE="${JEWEL_E2E_IMAGE:-jewel:e2e}"
 export JEWEL_RELAY_BYTES_PER_SECOND=131072
+export JEWEL_DEMO_DOMAIN_RPS=2000
 export JEWEL_MASTER_KEY="$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 export JEWEL_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 

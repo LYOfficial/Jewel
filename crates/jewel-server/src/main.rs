@@ -345,6 +345,10 @@ async fn serve() -> Result<()> {
             "/api/v1/servers/{id}/install-node",
             post(enrollment::install_node),
         )
+        .route(
+            "/api/v1/servers/{id}/node-update",
+            post(enrollment::update_node),
+        )
         .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route(
             "/api/v1/servers/{id}/permissions",

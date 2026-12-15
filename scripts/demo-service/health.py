@@ -9,6 +9,15 @@ def health():
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == '/download':
+            chunk = bytes(range(256)) * 256
+            self.send_response(200, 'OK')
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(128 * len(chunk)))
+            self.end_headers()
+            for _ in range(128):
+                self.wfile.write(chunk)
+            return
         if self.path == '/events':
             self.send_response(200, 'OK')
             self.send_header('Content-Type', 'text/event-stream')

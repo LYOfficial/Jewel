@@ -168,6 +168,17 @@ pub(super) struct InstallNode {
     confirm: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
+pub(super) enum UpdateNode {
+    Check {},
+    Apply {
+        confirm: bool,
+        installed_sha256: String,
+        bundled_sha256: String,
+    },
+}
+
 // Only fixed filenames beside the trusted server executable can be selected.
 async fn bundled_node(directory: &FsPath, arch: NodeArch) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
@@ -207,6 +218,7 @@ fn install_error(error: SshClientError) -> (StatusCode, &'static str) {
         ),
         SshClientError::RemoteExit(73) => (StatusCode::CONFLICT, "node_already_exists"),
         SshClientError::RemoteExit(74) => (StatusCode::UNPROCESSABLE_ENTITY, "node_incompatible"),
+        SshClientError::RemoteExit(75) => (StatusCode::CONFLICT, "node_update_changed"),
         _ => (StatusCode::BAD_GATEWAY, "node_install_failed"),
     }
 }
@@ -217,13 +229,32 @@ pub(super) async fn install_node(
     axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
     Json(request): Json<InstallNode>,
 ) -> Response {
+    publish_node(store, id, auth, request.confirm, None).await
+}
+
+pub(super) async fn update_node(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    Json(request): Json<UpdateNode>,
+) -> Response {
+    let confirmed = !matches!(request, UpdateNode::Apply { confirm: false, .. });
+    publish_node(store, id, auth, confirmed, Some(request)).await
+}
+
+async fn publish_node(
+    store: Store,
+    id: String,
+    auth: jewel_store::AuthUserRecord,
+    confirmed: bool,
+    update: Option<UpdateNode>,
+) -> Response {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let row = match store.server(&id).await {
         Ok(row) => row,
         Err(e) => return store_error(e),
     };
-    if !request.confirm || row.host_key_confirmed == 0 || row.host_key_fingerprint.trim().is_empty()
-    {
+    if !confirmed || row.host_key_confirmed == 0 || row.host_key_fingerprint.trim().is_empty() {
         return error(
             StatusCode::BAD_REQUEST,
             "node_install_confirmation_required",
@@ -239,13 +270,19 @@ pub(super) async fn install_node(
         Ok(options) => options,
         Err(e) => return store_error(e),
     };
-    let audit = |outcome: &str, arch: Option<&str>, digest: Option<&str>| {
-        json!({"event":"server.install_node", "server_id":id,
-        "actor":auth.user.id,"arch":arch,"sha256":digest,"outcome":outcome})
-        .to_string()
+    let event = match update {
+        None => "server.install_node",
+        Some(UpdateNode::Check {}) => "server.check_node_update",
+        Some(UpdateNode::Apply { .. }) => "server.update_node",
     };
+    let audit =
+        |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
+            json!({"event":event, "server_id":id, "previous_sha256":previous,
+        "actor":auth.user.id,"arch":arch,"sha256":digest,"outcome":outcome})
+            .to_string()
+        };
     if let Err(e) = store
-        .append_audit(&audit("checking_platform", None, None))
+        .append_audit(&audit("checking_platform", None, None, None))
         .await
     {
         return store_error(e);
@@ -254,7 +291,7 @@ pub(super) async fn install_node(
         Ok(installer) => installer,
         Err(e) => {
             let (status, code) = install_error(e);
-            if let Err(e) = store.append_audit(&audit(code, None, None)).await {
+            if let Err(e) = store.append_audit(&audit(code, None, None, None)).await {
                 return store_error(e);
             }
             return error(status, code);
@@ -269,7 +306,7 @@ pub(super) async fn install_node(
     let Ok(binary) = binary else {
         let code = "node_binary_unavailable";
         if let Err(e) = store
-            .append_audit(&audit(code, Some(arch.name()), None))
+            .append_audit(&audit(code, Some(arch.name()), None, None))
             .await
         {
             return store_error(e);
@@ -277,11 +314,69 @@ pub(super) async fn install_node(
         return error(StatusCode::SERVICE_UNAVAILABLE, code);
     };
     let digest = hex::encode(Sha256::digest(&binary));
-    let record = |outcome: &str| audit(outcome, Some(arch.name()), Some(&digest));
+    let previous = if let Some(request) = update {
+        let installed = match installer.installed_digest().await {
+            Ok(value) => value,
+            Err(e) => {
+                let (status, code) = install_error(e);
+                if let Err(e) = store
+                    .append_audit(&audit(code, Some(arch.name()), Some(&digest), None))
+                    .await
+                {
+                    return store_error(e);
+                }
+                return error(status, code);
+            }
+        };
+        let checked = |code| audit(code, Some(arch.name()), Some(&digest), Some(&installed));
+        match request {
+            UpdateNode::Check {} => {
+                if let Err(e) = store.append_audit(&checked("checked")).await {
+                    return store_error(e);
+                }
+                return Json(json!({"arch":arch.name(), "installed_sha256":installed, "bundled_sha256":digest})).into_response();
+            }
+            UpdateNode::Apply {
+                installed_sha256,
+                bundled_sha256,
+                ..
+            } if installed_sha256 == installed
+                && bundled_sha256 == digest
+                && installed != digest => {}
+            _ => {
+                let code = "node_update_changed";
+                if let Err(e) = store.append_audit(&checked(code)).await {
+                    return store_error(e);
+                }
+                return error(StatusCode::CONFLICT, code);
+            }
+        }
+        Some(installed)
+    } else {
+        None
+    };
+    if !auth.is_superadmin {
+        match store.server_grant(&id, &auth.user.id).await {
+            Ok(grant) if grant.manage => (),
+            _ => return store_error(StoreError::Forbidden),
+        }
+    }
+    let record = |outcome: &str| {
+        audit(
+            outcome,
+            Some(arch.name()),
+            Some(&digest),
+            previous.as_deref(),
+        )
+    };
     if let Err(e) = store.append_audit(&record("started")).await {
         return store_error(e);
     }
-    let (status, code) = match installer.install(&digest, binary).await {
+    let (status, code) = match installer
+        .install(&digest, binary, previous.as_deref())
+        .await
+    {
+        Ok(()) if previous.is_some() => (StatusCode::OK, "updated"),
         Ok(()) => (StatusCode::OK, "installed"),
         Err(e) => install_error(e),
     };

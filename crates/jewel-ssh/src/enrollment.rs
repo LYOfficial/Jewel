@@ -32,33 +32,47 @@ pub struct NodeInstaller {
     arch: NodeArch,
 }
 
+async fn inspect(
+    session: &client::Handle<ClientHandler>,
+    command: &'static [u8],
+) -> Result<Vec<u8>, SshClientError> {
+    let mut channel = session.channel_open_session().await?;
+    channel.exec(true, command).await?;
+    channel.eof().await?;
+    let mut output = Vec::new();
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } => {
+                if output.len() + data.len() > 128 {
+                    return Err(SshClientError::ResponseMismatch);
+                }
+                output.extend_from_slice(&data);
+            }
+            ChannelMsg::ExitStatus { exit_status: 0 } => return Ok(output),
+            ChannelMsg::ExitStatus { exit_status } => {
+                return Err(SshClientError::RemoteExit(exit_status))
+            }
+            ChannelMsg::Failure | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    Err(SshClientError::ChannelClosed)
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 impl NodeInstaller {
     pub async fn connect(options: SshConnectOptions) -> Result<Self, SshClientError> {
         tokio::time::timeout(DEADLINE, async {
             let (session, _) = authenticate(options, false).await?;
-            let mut channel = session.channel_open_session().await?;
-            channel.exec(true, b"uname -s && uname -m").await?;
-            channel.eof().await?;
-            let mut output = Vec::new();
-            while let Some(message) = channel.wait().await {
-                match message {
-                    ChannelMsg::Data { data } => {
-                        if output.len() + data.len() > 64 {
-                            return Err(SshClientError::ResponseMismatch);
-                        }
-                        output.extend_from_slice(&data);
-                    }
-                    ChannelMsg::ExitStatus { exit_status: 0 } => {
-                        let arch = NodeArch::from_uname(&output)?;
-                        return Ok(Self { session, arch });
-                    }
-                    ChannelMsg::ExitStatus { .. } | ChannelMsg::Failure | ChannelMsg::Close => {
-                        break
-                    }
-                    _ => {}
-                }
-            }
-            Err(SshClientError::ChannelClosed)
+            let output = inspect(&session, b"uname -s && uname -m").await?;
+            let arch = NodeArch::from_uname(&output)?;
+            Ok(Self { session, arch })
         })
         .await
         .map_err(|_| SshClientError::Timeout)?
@@ -68,10 +82,34 @@ impl NodeInstaller {
         self.arch
     }
 
-    /// Only the digest and the forge-supplied binary travel over stdin. A
-    /// failed or competing install cannot replace an existing executable.
-    pub async fn install(self, digest: &str, binary: Vec<u8>) -> Result<(), SshClientError> {
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+    pub async fn installed_digest(&self) -> Result<String, SshClientError> {
+        const CHECK: &[u8] = br#"set -eu
+cd "$HOME"
+test ! -L .jewel && test ! -L .jewel/bin || exit 75
+cd .jewel/bin || exit 75
+test ! -L jewel-node && test -f jewel-node && test -x jewel-node || exit 75
+test "$(stat -c %s jewel-node)" -le 67108864 || exit 75
+sha256sum jewel-node"#;
+        let output = tokio::time::timeout(DEADLINE, inspect(&self.session, CHECK))
+            .await
+            .map_err(|_| SshClientError::Timeout)??;
+        std::str::from_utf8(&output)
+            .ok()
+            .and_then(|text| text.strip_suffix("  jewel-node\n"))
+            .filter(|digest| valid_sha256(digest))
+            .map(str::to_owned)
+            .ok_or(SshClientError::ResponseMismatch)
+    }
+
+    /// An absent expected digest means create-only. Updates compare under a
+    /// directory lock after the upload; an open stdio session keeps its inode.
+    pub async fn install(
+        self,
+        digest: &str,
+        binary: Vec<u8>,
+        expected: Option<&str>,
+    ) -> Result<(), SshClientError> {
+        if !valid_sha256(digest) || expected.is_some_and(|s| !valid_sha256(s) || s == digest) {
             return Err(SshClientError::ResponseMismatch);
         }
         const INSTALL: &[u8] = br#"set -eu
@@ -82,21 +120,40 @@ test ! -L .jewel && test ! -L .jewel/bin || exit 1
 mkdir -p .jewel/bin
 cd .jewel/bin
 IFS= read -r digest
+IFS= read -r expected
 stage=$(mktemp ./.jewel-node.XXXXXXXX)
-trap 'rm -f "$stage"' EXIT
+trap 'rm -f "$stage" "$stage.old"' EXIT
 cat >"$stage"
 printf '%s  %s\n' "$digest" "$stage" | sha256sum -c - >/dev/null
-test ! -e jewel-node && test ! -L jewel-node || exit 73
 chmod 700 "$stage"
 printf '%s\n' '{"id":1,"method":"node.health","params":{}}' | "$stage" | grep -Fq '"status":"ok"' || exit 74
-ln -T "$stage" jewel-node || exit 73"#;
+if test -z "$expected"; then
+    ln -T "$stage" jewel-node || exit 73
+else
+    exec 9<.
+    flock -n 9 || exit 75
+    test ! -L jewel-node && test -f jewel-node && test -x jewel-node || exit 75
+    test "$(stat -c %s jewel-node)" -le 67108864 || exit 75
+    ln -T jewel-node "$stage.old"
+    printf '%s  %s\n' "$expected" "$stage.old" | sha256sum -c - >/dev/null || exit 75
+    backup="jewel-node.backup-$expected"
+    if ! ln -T "$stage.old" "$backup"; then
+        test ! -L "$backup" && test -f "$backup" || exit 75
+        printf '%s  %s\n' "$expected" "$backup" | sha256sum -c - >/dev/null || exit 75
+    fi
+    test ! -L jewel-node && test jewel-node -ef "$stage.old" || exit 75
+    mv -fT "$stage" jewel-node
+fi"#;
         tokio::time::timeout(Duration::from_secs(180), async {
             let channel = self.session.channel_open_session().await?;
             channel.exec(true, INSTALL).await?;
             let (mut reader, writer) = channel.split();
             let send = async {
                 writer
-                    .data_bytes(Bytes::from(format!("{digest}\n")))
+                    .data_bytes(Bytes::from(format!(
+                        "{digest}\n{}\n",
+                        expected.unwrap_or_default()
+                    )))
                     .await?;
                 writer.data_bytes(Bytes::from(binary)).await?;
                 writer.eof().await?;

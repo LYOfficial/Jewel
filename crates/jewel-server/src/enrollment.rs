@@ -15,6 +15,140 @@ pub(super) enum Login {
         private_key: String,
         passphrase: Option<String>,
     },
+    SavedKey {
+        key_id: String,
+    },
+}
+
+type Session = Option<axum::Extension<jewel_store::AuthUserRecord>>;
+
+fn owner(auth: &Session) -> Option<&str> {
+    auth.as_ref()
+        .filter(|a| a.user.kind == "human" && !a.must_change_password)
+        .map(|a| a.user.id.as_str())
+}
+
+pub(super) async fn list_keys(State(store): State<Store>, auth: Session) -> Response {
+    let Some(user) = owner(&auth) else {
+        return error(StatusCode::FORBIDDEN, "ssh_key_session");
+    };
+    match store.personal_keys(user).await {
+        Ok(items) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"items":items,"enabled":configured_master_key().is_ok()})),
+        )
+            .into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+pub(super) async fn remove_key(
+    State(store): State<Store>,
+    auth: Session,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(user) = owner(&auth) else {
+        return error(StatusCode::FORBIDDEN, "ssh_key_session");
+    };
+    match store.remove_personal_key(user, &id).await {
+        Ok(()) => Json(json!({"removed":true})).into_response(),
+        Err(StoreError::NotFound) => error(StatusCode::NOT_FOUND, "ssh_key_missing"),
+        Err(e) => store_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum KeyInput {
+    Generate {
+        title: String,
+    },
+    Import {
+        title: String,
+        private_key: String,
+        passphrase: Option<String>,
+    },
+}
+
+async fn parse_key(text: String, phrase: Option<String>) -> Result<PrivateKey, Response> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let invalid = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            "无法读取私钥，请检查密钥格式和口令。",
+        )
+    };
+    if text.len() > 65536 || phrase.as_ref().is_some_and(|s| s.len() > 4096) {
+        return Err(invalid());
+    }
+    let slot = SLOTS
+        .try_acquire()
+        .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "ssh_key_busy"))?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        keys::decode_secret_key(&text, phrase.as_deref().filter(|p| !p.is_empty()))
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or_else(invalid)
+}
+
+pub(super) async fn save_key(
+    State(store): State<Store>,
+    auth: Session,
+    Json(input): Json<KeyInput>,
+) -> Response {
+    let Some(user) = owner(&auth) else {
+        return error(StatusCode::FORBIDDEN, "ssh_key_session");
+    };
+    let Ok(master) = configured_master_key() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "ssh_key_master");
+    };
+    let (title, key) = match input {
+        KeyInput::Generate { title } => (
+            title,
+            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+                .map_err(|_| store_error(StoreError::Encryption)),
+        ),
+        KeyInput::Import {
+            title,
+            private_key,
+            passphrase,
+        } => (title, parse_key(private_key, passphrase).await),
+    };
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) {
+        return error(StatusCode::BAD_REQUEST, "ssh_key_title");
+    }
+    let mut key = match key {
+        Ok(key) => key,
+        Err(e) => return e,
+    };
+    key.set_comment("");
+    let (Ok(public), Ok(secret)) = (
+        key.public_key().to_openssh(),
+        key.to_openssh(LineEnding::LF),
+    ) else {
+        return store_error(StoreError::Encryption);
+    };
+    let fp = key
+        .public_key()
+        .fingerprint(keys::HashAlg::Sha256)
+        .to_string();
+    match store
+        .save_personal_key(user, title, &fp, &public, secret.as_bytes(), &master)
+        .await
+    {
+        Ok(row) => (
+            StatusCode::CREATED,
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(row),
+        )
+            .into_response(),
+        Err(StoreError::Conflict) => error(StatusCode::CONFLICT, "ssh_key_conflict"),
+        Err(e) => store_error(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -187,7 +321,7 @@ pub(super) async fn create(
         return error(StatusCode::BAD_REQUEST, "请核对并确认服务器身份。");
     }
     let Ok(master) = configured_master_key() else {
-        return store_error(StoreError::InvalidMasterKey);
+        return error(StatusCode::SERVICE_UNAVAILABLE, "ssh_key_master");
     };
     let bootstrap = match login {
         Login::Password { password } if !password.is_empty() && password.len() <= 4096 => {
@@ -196,19 +330,20 @@ pub(super) async fn create(
         Login::PrivateKey {
             private_key,
             passphrase,
-        } if private_key.len() <= 65536 => {
-            let parsed = tokio::task::spawn_blocking(move || {
-                keys::decode_secret_key(
-                    &private_key,
-                    passphrase.as_deref().filter(|p| !p.is_empty()),
-                )
-            })
-            .await;
-            let Ok(Ok(key)) = parsed else {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "无法读取私钥，请检查密钥格式和口令。",
-                );
+        } => match parse_key(private_key, passphrase).await {
+            Ok(key) => jewel_ssh::Login::PrivateKey(Arc::new(key)),
+            Err(e) => return e,
+        },
+        Login::SavedKey { key_id } => {
+            let secret = match store.personal_key(actor, &key_id, &master).await {
+                Ok(key) => key,
+                Err(StoreError::NotFound) => {
+                    return error(StatusCode::NOT_FOUND, "ssh_key_missing")
+                }
+                Err(e) => return store_error(e),
+            };
+            let Ok(key) = PrivateKey::from_openssh(&secret) else {
+                return store_error(StoreError::Encryption);
             };
             jewel_ssh::Login::PrivateKey(Arc::new(key))
         }

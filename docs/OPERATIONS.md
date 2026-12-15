@@ -152,7 +152,12 @@ As a super administrator, open Servers over HTTPS or through a local SSH tunnel.
 Use a dedicated account with a writable home directory and Ed25519 public-key
 authentication enabled. Enter its address, port and username. Compare the
 displayed SHA-256 fingerprint with the one from the host console or operator.
-Sign in once using its password or private key. The browser then requests a
+Choose a password or select a key from your personal vault. **New private key**
+imports a private key (with its passphrase if encrypted) or generates an
+Ed25519 pair. Copy the public key to the target account's `~/.ssh/authorized_keys`
+before using a newly generated pair. The same vault is in personal settings;
+the separate Git SSH listener is only for cloning and pushing repositories.
+Sign in once. The browser then requests a
 capability check. Only ready nodes run work.
 
 If the program is missing, choose **Install jewel-node and check capabilities**

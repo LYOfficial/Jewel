@@ -185,6 +185,11 @@ async fn serve() -> Result<()> {
         .route("/api/v1/auth/me", get(auth_me))
         .route("/api/v1/git-keys", get(git_ssh::list).post(git_ssh::add))
         .route("/api/v1/git-keys/{id}/remove", post(git_ssh::remove))
+        .route(
+            "/api/v1/ssh-keys",
+            get(enrollment::list_keys).post(enrollment::save_key),
+        )
+        .route("/api/v1/ssh-keys/{id}/remove", post(enrollment::remove_key))
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/change-password", post(auth_change_password))
         .route("/api/v1/audit", post(audit))

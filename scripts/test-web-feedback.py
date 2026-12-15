@@ -58,6 +58,33 @@ def exercise(page, base, password):
     assert calls.count(url + '/' + host) == 2 and calls.count(base + '/api/v1/bootstrap') == 1
     assert not errors, errors
     print('Saved locale on OAuth return, in-flight failure, success and no duplicate mutations OK')
+    picker.select_option('zh-CN')
+    m = messages['zh-CN']
+    page.goto(base + '/#/servers')
+    page.get_by_role('button', name=m['addServer'], exact=True).click()
+    dialog = page.get_by_role('dialog')
+    dialog.locator('select:has(option[value="private_key"])').select_option('private_key')
+    select = dialog.get_by_label(m['selectPersonalKey'])
+    expect(select).to_be_visible()
+    dialog.get_by_role('button', name=m['addPersonalKey']).click()
+    dialog.get_by_label(m['addPersonalKey'], exact=True).select_option('generate')
+    dialog.get_by_label(m['privateKeyTitle']).fill('fixture')
+    with page.expect_response(base + '/api/v1/ssh-keys') as response:
+        dialog.get_by_role('button', name=m['savePersonalKey']).click()
+    key = response.value.json()
+    assert response.value.status == 201 and key['public_key'].startswith('ssh-ed25519 ')
+    assert set(key) == {'id', 'title', 'fingerprint', 'public_key', 'created_at'}
+    expect(select).to_have_value(key['id'])
+    assert base + '/api/v1/servers/identity' not in calls
+    dialog.get_by_role('button', name=m['close'], exact=True).click()
+    page.goto(base + '/#/settings')
+    vault = page.locator('section').filter(has_text=m['personalKeyVault']).filter(has_text='fixture')
+    expect(vault.get_by_text(key['fingerprint'], exact=True)).to_be_visible()
+    page.once('dialog', lambda d: d.accept())
+    vault.get_by_role('button', name=m['remove']).click()
+    expect(vault).to_have_count(0)
+    assert not errors, errors
+    print('Immediate private key selector, generation, selection and personal vault removal OK')
 
 
 if __name__ == '__main__':

@@ -3,8 +3,13 @@
 SSH enrollment uses a verified host fingerprint before sending the one-time
 login. The forge installs a separate Ed25519 public key in the account's
 `~/.ssh/authorized_keys` and authenticates again before saving the server,
-encrypted dedicated key and audit entry together. The bootstrap password,
-private key and passphrase are not saved. Use TLS or a local tunnel for the
+encrypted dedicated key and audit entry together. The one-time login never
+saves a password, inline key or passphrase. Explicit imports and generated
+keys in the personal vault are separately encrypted using the master key,
+with the owner and key IDs as authenticated data. Only the owner can select
+or remove a key; the API never exports private material. Removing it does
+not remove remote public keys or affect existing dedicated connections.
+Use TLS or a local tunnel for the
 browser and API, and disable request body logging at the reverse proxy.
 After a crash or interrupted enrollment, check for an unused `jewel-<server-id>`
 key on the host. Remove the matching line on the host to revoke access.

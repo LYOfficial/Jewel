@@ -18,7 +18,8 @@ def main(base, role, name, fingerprint):
                                        input=data, text=True, timeout=20)
 
     def post(path, body, expected, auth=token):
-        request = Request(base + '/api/v1/servers' + path, json.dumps(body).encode(),
+        endpoint = path if path.startswith('/ssh-keys') else '/servers' + path
+        request = Request(base + '/api/v1' + endpoint, json.dumps(body).encode(),
                           {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + auth})
         try:
             response = urlopen(request, timeout=45)
@@ -58,6 +59,13 @@ def main(base, role, name, fingerprint):
         post('', dict(request, login=dict(login, password='wrong')), 502)
     else:
         post('', dict(request, login=dict(login, passphrase='wrong')), 400)
+        entry = dict(method='import', title='bootstrap', private_key=encrypted, passphrase=phrase)
+        post('/ssh-keys', entry, 403, os.environ['JEWEL_API_TOKEN'])
+        post('/ssh-keys', dict(entry, passphrase='wrong'), 400)
+        saved = post('/ssh-keys', entry, 201)
+        assert set(saved) == {'id', 'title', 'fingerprint', 'public_key', 'created_at'}
+        post('/ssh-keys', dict(entry, title='duplicate'), 409)
+        request['login'] = dict(method='saved_key', key_id=saved['id'])
     assert compose(host, 'cat', path) == before
     result = post('', request, 201)
     keys = compose(host, 'cat', path)
@@ -66,6 +74,9 @@ def main(base, role, name, fingerprint):
     assert compose(host, 'cat', path).split() == keys.split()
     if role == 'worker':
         compose(host, 'passwd', '-d', 'jewel')
+    else:
+        post('/ssh-keys/' + saved['id'] + '/remove', {}, 200)
+        post('', request, 404)
     node = '/home/jewel/.jewel/bin/jewel-node'
     install = '/' + result['id'] + '/install-node'
     post(install, dict(confirm=True), 403, os.environ['JEWEL_API_TOKEN'])

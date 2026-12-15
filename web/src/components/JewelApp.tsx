@@ -18,6 +18,7 @@ import { subscribe } from "./replay";
 import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
 import { ProxyPanel } from "./ProxyPanel";
+import { PersonalKeys } from "./PersonalKeys";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
 import { ImportPage, HistoricalPull, type Origin, attribution } from "./ImportPage";
 
@@ -3825,6 +3826,7 @@ function SettingsPage({
             </div>
           </div>
           {api && !mustChangePassword && <OAuthButtons api={api} link />}
+          {api && !mustChangePassword && <PersonalKeys api={api} />}
           {api && !mustChangePassword && <GitKeys api={api} enabled={sshEnabled} />}
           <div className="j-card">
             <CardHead title={tr("appearance")} />
@@ -4109,10 +4111,7 @@ function UtilityModal({
   );
 }
 
-type FormPayload = Record<
-  string,
-  string | number | boolean | { method: string; password?: string; private_key?: string; passphrase?: string }
->;
+type FormPayload = Record<string, string | number | boolean | { method: string; password?: string; key_id?: string }>;
 function FormModal({
   type,
   api,
@@ -4157,6 +4156,7 @@ function FormModal({
   const [checking, setChecking] = useState(false);
   const [identityError, setIdentityError] = useFeedback();
   const [method, setMethod] = useState("password");
+  const [keyId, setKeyId] = useState("");
   const set = (key: string, value: string | number | boolean) =>
     setValues((current) => ({
       ...current,
@@ -4166,7 +4166,7 @@ function FormModal({
   const identify = type === "server" && !values.host_key_fingerprint;
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (checking || saving) return;
+    if (checking || saving || (type === "server" && method === "private_key" && !keyId)) return;
     if (identify) {
       setIdentityError("");
       setChecking(true);
@@ -4190,11 +4190,7 @@ function FormModal({
       const login =
         method === "password"
           ? { method, password: String(form.get("password") ?? "") }
-          : {
-              method,
-              private_key: String(form.get("private_key") ?? ""),
-              passphrase: String(form.get("passphrase") ?? ""),
-            };
+          : { method: "saved_key", key_id: keyId };
       for (const input of event.currentTarget.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[name]")) {
         input.value = "";
       }
@@ -4435,13 +4431,19 @@ function FormModal({
                 <select
                   className="j-input"
                   value={method}
-                  onChange={(e) => setMethod(e.target.value)}
-                  disabled={saving}
+                  onChange={(e) => {
+                    setMethod(e.target.value);
+                    setKeyId("");
+                  }}
+                  disabled={saving || checking}
                 >
                   <option value="password">{tr("passwordLabel")}</option>
                   <option value="private_key">{tr("privateKey")}</option>
                 </select>
               </Field>
+              {method === "private_key" && (
+                <PersonalKeys api={api} selection={{ value: keyId, change: setKeyId, disabled: saving || checking }} />
+              )}
               {identify ? (
                 <p className="col-span-full text-xs text-[var(--muted)]">
                   {tr("checkTheServerIdentityBeforeEnteringCredentials")}
@@ -4470,29 +4472,13 @@ function FormModal({
                     />{" "}
                     {tr("iVerifiedTheHostFingerprint")}
                   </label>
-                  {method === "password" ? (
+                  {method === "password" && window.isSecureContext && (
                     <Field full label={tr("sshPassword")}>
                       <input className="j-input" required type="password" autoComplete="off" name="password" />
                     </Field>
-                  ) : (
-                    <>
-                      <Field full label={tr("sshPrivateKey")}>
-                        <textarea
-                          className="j-input min-h-28 font-mono text-xs"
-                          autoComplete="off"
-                          spellCheck={false}
-                          required
-                          name="private_key"
-                          placeholder={tr("pasteTheCompleteOpensshOrPemPrivate")}
-                        />
-                      </Field>
-                      <Field full label={tr("privateKeyPassphraseOptional")}>
-                        <input className="j-input" type="password" autoComplete="off" name="passphrase" />
-                      </Field>
-                    </>
                   )}
                   <p className="col-span-full text-xs text-[var(--muted)]">{tr("credentialsAreUsedOnlyForTheFirst")}</p>
-                  {!window.isSecureContext && (
+                  {method === "password" && !window.isSecureContext && (
                     <p role="alert" className="col-span-full text-xs text-[var(--bad)]">
                       {tr("thisConnectionIsNotEncryptedOpenJewel")}
                     </p>
@@ -4584,7 +4570,7 @@ function FormModal({
               saving ||
               checking ||
               (type === "task" && !values.repository) ||
-              (type === "server" && !identify && !window.isSecureContext)
+              (type === "server" && ((!identify && !window.isSecureContext) || (method === "private_key" && !keyId)))
             }
             className="j-btn j-btn-primary max-[420px]:h-auto max-[420px]:min-h-9 max-[420px]:whitespace-normal"
             type="submit"

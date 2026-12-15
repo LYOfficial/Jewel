@@ -39,7 +39,9 @@ pub use proxy::ProxyRoute;
 mod releases;
 pub use releases::{ManagedRelease, ReleaseOutcome};
 mod reviewer;
+mod ssh_keys;
 pub use reviewer::ReviewClaim;
+pub use ssh_keys::PersonalKey;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -715,6 +717,7 @@ impl Store {
         oauth::migrate(&pool).await?;
         imports::migrate(&pool).await?;
         git_access::migrate(&pool).await?;
+        ssh_keys::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v4 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name

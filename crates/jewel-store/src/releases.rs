@@ -367,6 +367,9 @@ mod tests {
             let id = store.release(run).await?.deployment_id.unwrap();
             let deploy = store.claim_deployment(&id).await?;
             assert_eq!(deploy.revision, run);
+            let protected = store.protected_revisions("target", 1).await?;
+            assert!(protected.iter().any(|r| r == run));
+            assert!(protected.iter().any(|r| r == "first"));
             assert_eq!(
                 deploy.rollback_revision.as_deref(),
                 (run != "first").then_some("first")
@@ -404,6 +407,8 @@ mod tests {
             }
         }
         assert_eq!(store.tasks().await?.len(), 5);
+        assert_eq!(store.protected_revisions("target", 1).await?, ["first"]);
+        assert!(store.protected_revisions("other", 1).await?.is_empty());
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

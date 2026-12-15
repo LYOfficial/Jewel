@@ -12,6 +12,22 @@ The container runs as UID 10001, drops Linux capabilities, uses a read-only
 root filesystem, and writes only to the `/data` volume. It does not mount
 `docker.sock`.
 
+## Deployment-node containers
+
+Install the matching `jewel-node` on the deployment target and probe it from
+the server pool. Access to a standard Docker socket (including membership in
+the `docker` group) is equivalent to root on that host. Prefer rootless Docker.
+Set `JEWEL_DOCKER_SOCKET` in the node's environment to an absolute socket path,
+or use `$XDG_RUNTIME_DIR/docker.sock` or `/var/run/docker.sock`. Probe results
+include `docker`, `docker_rootless` and `docker_rpc`. Never share this socket
+with Jewel, build workers or Agents. The operator and anyone able to label
+resources on that engine must be trusted.
+
+The E2E overlay uses a privileged, networkless, disposable Docker-in-Docker
+service. Its named socket volume is shared only with the simulated deployment
+node. Run the demo on a Linux Docker host supporting nested cgroups. Production
+Compose does not need this service.
+
 ## Backup and restore
 
 Stop the service before restoring. Backups contain `jewel.db`, bare repositories

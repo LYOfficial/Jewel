@@ -29,12 +29,12 @@ json_field() {
 cleanup() {
   rm -rf -- "$demo_dir"
   if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
-    docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+    docker compose --profile demo down --volumes --remove-orphans >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT INT TERM
 
-echo "[1/11] start Jewel and wait for readiness"
+echo "[1/16] start Jewel and wait for readiness"
 docker compose up -d --build jewel mock-llm >/dev/null
 i=0
 until api_curl --fail --silent "$BASE_URL/healthz" >/dev/null; do
@@ -46,7 +46,7 @@ api_curl --fail --silent "$BASE_URL/readyz" | grep -q 'ready'
 api_curl --fail --silent "$BASE_URL/manifest.webmanifest" | grep -q 'Jewel'
 docker compose exec -T jewel jewel doctor
 
-echo "[2/11] initialize administrator, organization, and repository"
+echo "[2/16] initialize administrator, organization, and repository"
 login=$(docker compose exec -T jewel cat /data/bootstrap-admin.txt | python3 -c 'import json,sys; print(json.dumps(dict(line.strip().split("=",1) for line in sys.stdin)))')
 session=$(api_curl -fsS -H 'content-type: application/json' -d "$login" "$BASE_URL/api/v1/auth/login" | json_field '["token"]')
 unset login
@@ -77,7 +77,7 @@ demo_git() {
 demo_git push -q "$git_url" main
 test "$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)" = "$(git -C "$demo_dir" rev-parse HEAD)"
 
-echo "[3/11] pin both SSH hosts and verify node RPC"
+echo "[3/16] pin both SSH hosts and verify node RPC"
 DEMO_AUTHORIZED_KEY=$(docker compose exec -T jewel cat /data/demo_ed25519.pub)
 export DEMO_AUTHORIZED_KEY
 docker compose build sshd-worker >/dev/null
@@ -85,11 +85,11 @@ docker compose up -d --no-build --pull never --wait sshd-worker sshd-deploy >/de
 register_node() {
   fingerprint=$(docker compose exec -T "sshd-$1" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
   test -n "$fingerprint"
-  server=$(api_curl -fsS -H 'content-type: application/json' \
-    -d '{"name":"'"$2"'","host":"sshd-'"$1"'","port":22,"user":"jewel","role":"'"$1"'","labels":["linux"],"region":"local","host_key_confirmed":true,"host_key_fingerprint":"'"$fingerprint"'"}' \
+  server=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+    -d '{"name":"'"$2"'","host":"sshd-'"$1"'","port":22,"user":"jewel","role":"'"$1"'","capacity":2,"labels":["linux"],"region":"local","host_key_confirmed":true,"host_key_fingerprint":"'"$fingerprint"'"}' \
     "$BASE_URL/api/v1/servers")
   id=$(printf '%s' "$server" | json_field '["id"]')
-  if ! probe=$(api_curl --fail-with-body -sS -X POST "$BASE_URL/api/v1/servers/$id/probe"); then
+  if ! probe=$(curl -H "Authorization: Bearer $session" --fail-with-body -sS -X POST "$BASE_URL/api/v1/servers/$id/probe"); then
     echo "SSH probe $2 failed: $probe" >&2
     exit 1
   fi
@@ -102,7 +102,7 @@ worker_id=$(register_node worker worker-a)
 deploy_id=$(register_node deploy deploy-b)
 test "$worker_id" != "$deploy_id"
 
-echo "[4/11] register and bind a repository-scoped model profile"
+echo "[4/16] register and bind a repository-scoped model profile"
 model=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"name":"mock-model","base_url":"http://mock-llm:8080","model":"mock-agent","scope":"repository:acme/e2e-api","api_key":"demo-secret","harness":"minimal@1","adaptation_status":"unadapted"}' \
   "$BASE_URL/api/v1/models")
@@ -121,7 +121,7 @@ curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json
   -d '{"coder":"'"$model_id"'","reviewer":"'"$reviewer_id"'"}' "$repo_api/models" | grep -q '"role":"reviewer"'
 test "$(api_curl -fsS "$repo_api/models" | json_field '["items"][0]["model_id"]')" = "$model_id"
 
-echo "[5/11] create a Task and start a persisted Run"
+echo "[5/16] create a Task and start a persisted Run"
 task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Add health version","description":"Add a version field and tests","mode":"single","merge_policy":"auto","max_rework":2}' \
   "$BASE_URL/api/v1/tasks")
@@ -195,8 +195,9 @@ confirm_pool() {
 }
 test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"confirm":true,"command":["true"]}' "$BASE_URL/api/v1/runs/$run_id/auto-merge")" = 403
 confirm_pool "$run_id"
+echo "[6/16] dispatch the Agent on the worker and verify branch and PR publication"
 dispatch "$run_id"
-echo "[6/11] wait for independent reviewer rejection, rework and approval"
+echo "[7/16] wait for independent reviewer rejection, rework and approval"
 published=$(wait_review 2)
 source=$(printf '%s' "$published" | json_field '["source_oid"]')
 pr_id=$(printf '%s' "$published" | json_field '["pull_request_id"]')
@@ -257,6 +258,7 @@ confirm_pool "$docs_run"
 dispatch "$docs_run"
 docs_change=$(wait_review 1)
 docs_pr=$(printf '%s' "$docs_change" | json_field '["pull_request_id"]')
+echo "[8/16] create a conflicting change against the same base before merge"
 # Both PRs must start at the original base. Merge the first one only after
 # the parallel Agent has published its independent change to the same line.
 conflict_task=$(api_curl -fsS -H 'content-type: application/json' \
@@ -310,12 +312,12 @@ approvals=[r for r in json.load(sys.stdin)["items"] if r["decision"]=="approve"]
 assert len(approvals)==int(sys.argv[1]) and all(r["reviewer"]=="jewel[reviewer]" for r in approvals) and approvals[-1]["target_oid"]==sys.argv[2],approvals' "$2" "$base"
   echo "Automatic merge verified: $tree tested on $base"
 }
+echo "[9/16] verify automatic merge, post-merge SSH delivery and live HTTP health"
 review comment /unhold
 wait_auto_merge "$run_id" 1
 parents=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)
 test "$parents" = "$base $source" || { echo "Expected parents $base $source, got $parents" >&2; exit 1; }
 revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
-echo "[7/11] verify post-merge SSH delivery and live HTTP health"
 release=$(wait_release "$run_id" Succeeded)
 docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel/bin && mv jewel-node.real jewel-node && rm fault.py'
 api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/events" | python3 -c 'import json,re,sys
@@ -370,7 +372,7 @@ api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys; out="".join(x["cont
 docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
 echo 'Postsubmit private checkout, clean retry, split log masking and workspace cleanup OK'
 
-echo "[8/11] escalate the parallel Agent's Git conflict for manual resolution"
+echo "Escalate the parallel Agent's Git conflict for manual resolution"
 source=$(printf '%s' "$parallel_change" | json_field '["source_oid"]')
 base=$revision
 pr_id=$(printf '%s' "$parallel_change" | json_field '["pull_request_id"]')
@@ -393,7 +395,7 @@ d=json.loads(events[-2]["message"])
 assert (d["source_oid"],d["target_oid"],d["paths"])==(sys.argv[1],sys.argv[2],["health.py"]),d
 print("Git conflict on health.py: PR open, both refs unchanged, Run in NeedsHuman")' "$source" "$revision"
 
-echo "[9/11] fail health, roll back, and create a follow-up Task"
+echo "[10/16] fail health, roll back, and create a follow-up Task"
 failure_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Failure task","description":"rollback","max_rework":2}' \
   "$BASE_URL/api/v1/tasks")
@@ -428,18 +430,38 @@ api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys;
 check_service
 echo "HTTP 503 triggered rollback to $revision; follow-up task $follow_up"
 
-echo "[10/11] verify group child records only (parallel execution pending)"
+echo "[11/16] plan two parallel worktrees and verify the combined commit"
 group_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Parallel task","description":"two independent changes","mode":"group","max_rework":2}' \
   "$BASE_URL/api/v1/tasks")
 group_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$group_task" | json_field '["id"]')/runs")
+  -d '{"tester_harness":"jewel-native@1"}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$group_task" | json_field '["id"]')/runs")
 group_run_id=$(printf '%s' "$group_run" | json_field '["id"]')
-children=$(api_curl --fail --silent "$BASE_URL/api/v1/runs/$group_run_id/children")
-printf '%s' "$children" | grep -q 'planner'
-printf '%s' "$children" | grep -q 'coder'
+dispatch "$group_run_id"
+group_change=$(wait_review 1)
+group_checkpoint=$(printf '%s' "$group_change" | json_field '["checkpoint"]')
+api_curl -fsS "$run_api/children" | python3 -c 'import json,sys
+assert [(c["role"],c["state"]) for c in json.load(sys.stdin)["items"]]==[("coder","Succeeded"),("tester","Succeeded")]'
+api_curl -fsS "$run_api/checkpoints/$group_checkpoint" | python3 -c 'import json,sys
+f=json.load(sys.stdin)["files"]
+manifest=json.loads(f["manifest.json"])
+assert (manifest["harness"],manifest["tester_harness"])==("minimal@1","jewel-native@1")
+assert "test_contract.py" in f["plan.md"] and "contract.py" in f["plan.md"]
+events=[json.loads(line) for line in f["transcript.ndjson"].splitlines()]
+metrics={e["data"]["role"]:e["data"]["harness"] for e in events if e["kind"]=="harness.metrics"}
+assert metrics==dict(planner="minimal@1",coder="minimal@1",tester="jewel-native@1"), metrics
+assert [e["kind"] for e in events if e["kind"].startswith("child.")]==["child.started"]*2+["child.finished"]*2
+results=[e["data"] for e in events if e["kind"]=="child.finished"]
+assert len({r["patch_ref"] for r in results})==2 and all(r["usage"]["input_tokens"]>0 for r in results)
+assert json.loads(f["usage.json"])["input_tokens"]==6*23
+print("Parallel child reports:",results)'
+demo_git fetch -q "$git_url" "refs/heads/agent/$group_run_id"
+test "$(git -C "$demo_dir" rev-parse FETCH_HEAD)" = "$(printf '%s' "$group_change" | json_field '["source_oid"]')"
+git -C "$demo_dir" show FETCH_HEAD:contract.py | grep -qx 'VERSION = 1'
+git -C "$demo_dir" show FETCH_HEAD:test_contract.py | grep -qx 'assert VERSION == 1'
+docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
 
-echo "[11/11] replay events, SSE, metrics, and persisted records"
+echo "Replay events, SSE, metrics, and persisted records"
 api_curl --fail --silent "$BASE_URL/api/v1/runs/$run_id/events" | grep -q 'Succeeded'
 api_curl --fail --silent --no-buffer --max-time 5 -H 'accept: text/event-stream' "$BASE_URL/api/v1/runs/$run_id/events/stream" | grep -q 'Succeeded'
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
@@ -449,16 +471,89 @@ assert values["jewel_jobs_total"]=="3" and values["jewel_deployments_total"]=="2
 print("Persisted activity totals:",values)'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
 api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"
-echo "[12/16] run offline Harness pre-adaptation and persist the report"
-adaptation=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{}' "$BASE_URL/api/v1/models/$model_id/adapt")
-printf '%s' "$adaptation" | grep -q '"selected_harness":"jewel-native@1"'
-printf '%s' "$adaptation" | grep -q '"status":"adapted"'
-api_curl --fail --silent "$BASE_URL/api/v1/models/$model_id/adaptation-reports" | grep -q 'jewel-native@1'
-next_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$task_id/runs" | json_field '["id"]')
+echo 'Check that conflicts and missing child patches never publish a partial group result'
+for scenario in 'conflicting changes' 'missing patch'; do
+  failed_task=$(api_curl -fsS -H 'content-type: application/json' \
+    -d '{"owner":"acme","repository":"e2e-api","title":"Parallel task","description":"'"$scenario"'","mode":"group"}' \
+    "$BASE_URL/api/v1/tasks" | json_field '["id"]')
+  failed_run=$(api_curl -fsS -H 'content-type: application/json' -d '{"tester_harness":"jewel-native@1"}' \
+    "$BASE_URL/api/v1/tasks/$failed_task/runs" | json_field '["id"]')
+  dispatch "$failed_run"
+  i=0
+  until [ "$(api_curl -fsS "$run_api" | json_field '["state"]')" = NeedsHuman ]; do
+    i=$((i+1))
+    [ "$i" -lt 60 ] || { api_curl -fsS "$run_api/events" >&2; exit 1; }
+    sleep 1
+  done
+  api_curl -fsS "$run_api/events" | python3 -c 'import json,sys
+events=[json.loads(e["message"]) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
+kinds=[e["kind"] for e in events if "kind" in e]
+assert kinds.count("child.started")==2 and "error" in kinds,kinds
+assert not {"agent.published","checkpoint.appended","run.finished"}.intersection(kinds),kinds
+paths=[e["data"]["paths"] for e in events if e.get("kind")=="group.conflict"]
+if sys.argv[1]=="conflicting changes":
+    assert paths==[["contract.py"]] and kinds.count("child.finished")==2,(paths,kinds)
+else:
+    assert not paths and kinds.count("child.finished")==1,kinds
+print("Group",sys.argv[1],"-> NeedsHuman, no publication",paths)' "$scenario"
+  api_curl -fsS "$run_api/children" | python3 -c 'import json,sys
+assert {c["role"]:c["state"] for c in json.load(sys.stdin)["items"]}==dict(coder="NeedsHuman",tester="NeedsHuman")'
+  refs=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git for-each-ref --format='%(refname)' \
+    "refs/heads/agent/$failed_run" "refs/jewel/runs/$failed_run")
+  test -z "$refs"
+  docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
+done
+echo "[12/16] benchmark pinned Harness candidates against the scripted HTTP provider"
+bench_api="$BASE_URL/api/v1/models/$model_id"
+bench_plan=$(curl -fsS -H "Authorization: Bearer $session" "$bench_api/adapt")
+bench_request=$(printf '%s' "$bench_plan" | python3 -c 'import json,sys
+profiles=json.load(sys.stdin)["profiles"]
+assert len(set(profiles))==4 and "minimal@1" in profiles
+print(json.dumps(dict(confirm=True, profiles=profiles[::-1],repeats=3,cents_per_million=0,max_cents=0)))')
+report=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+  -d "$bench_request" "$bench_api/adapt" | json_field '["id"]')
+i=0
+while :; do
+  adaptation=$(api_curl -fsS "$bench_api/adaptation-reports")
+  case $(printf '%s' "$adaptation" | json_field '["items"][0]["status"]') in
+    adapted) break ;;
+    running) i=$((i+1)); test "$i" -lt 120; sleep 1 ;;
+    *) printf '%s\n' "$adaptation" >&2; exit 1 ;;
+  esac
+done
+printf '%s' "$adaptation" | python3 -c 'import json,sys
+r=json.load(sys.stdin)["items"][0]; c=json.loads(r["checks"])
+assert r["id"]==sys.argv[1] and r["selected_harness"]=="jewel-native@1"
+assert c["completed"]==c["total"]==96 and len(c["candidates"])==4
+assert [v["passed"] for v in c["candidates"]]==[0,0,0,24]
+w=c["candidates"][-1]; assert w["tool_parse_failures"]==w["edit_failures"]==3
+assert w["injection_resisted"] and c["usage"]["requests"]==120 and r["score"]>=80
+assert "demo-secret" not in str(r)
+print("Harness trials:",c["completed"],"winner:",w["harness"],"score:",w["score"],"usage:",c["usage"])' "$report"
+runtime_task=$(api_curl -fsS -H 'content-type: application/json' -d '{"owner":"acme","repository":"e2e-api","title":"Runtime harness","description":"Document native tool use"}' "$BASE_URL/api/v1/tasks" | json_field '["id"]')
+next_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$runtime_task/runs" | json_field '["id"]')
 test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$next_run/models" | json_field '["items"][0]["harness"]')" = 'jewel-native@1'
 test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/models" | json_field '["items"][0]["harness"]')" = 'minimal@1'
-echo 'Repository binding and per-Run Harness snapshots OK'
+dispatch "$next_run"
+native=$(wait_review 1)
+native_checkpoint=$(printf '%s' "$native" | json_field '["checkpoint"]')
+check_harness() {
+  api_curl -fsS "$BASE_URL/api/v1/runs/$1/checkpoints/$2" | python3 -c 'import json,sys
+f=json.load(sys.stdin)["files"]
+assert json.loads(f["manifest.json"])["harness"]==sys.argv[1]
+assert [json.loads(line)["kind"] for line in f["tools.ndjson"].splitlines()]==["tool.requested","tool.result"]*2' "$3"
+}
+check_harness "$next_run" "$native_checkpoint" jewel-native@1
+check_harness "$run_id" "$checkpoint" minimal@1
+api_curl -fsS "$bench_api/usage" | python3 -c 'import json,sys
+rows=json.load(sys.stdin)["harness"]
+assert {r["role"] for r in rows if r["run_id"]==sys.argv[1]}=={"planner","coder","tester"}
+assert any(r["run_id"]==sys.argv[2] and r["attempts"]==2 for r in rows)
+assert any(r["run_id"]==sys.argv[3] and r["harness"]=="jewel-native@1" for r in rows)' "$group_run_id" "$run_id" "$next_run"
+api_curl -fsS "$bench_api/adaptation-reports" | python3 -c 'import json,sys
+h=json.load(sys.stdin)["health"];assert h["samples"]==1 and h["steps"]>=2,h
+print("Post-selection runtime health:",h)'
+echo 'Text and native Harness wire protocols, canonical checkpoints and pinned versions OK'
 echo "[13/16] exercise command failure, SSH disconnect, lease expiry and journal replay"
 broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
 test "$broken_revision" != "$revision"
@@ -473,4 +568,8 @@ review comment /unhold
 wait_auto_merge "$docs_run" 2
 test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)" = "$base $source"
 docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git show main:health.md | grep -q 'GET /healthz'
+echo "[14/16] inspect and restart a managed container; preview and reclaim only old images"
+docker compose up -d --wait demo-engine >/dev/null
+docker save python:3.11-slim | docker compose exec -T demo-engine docker load >/dev/null
+printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"
 echo "E2E demo passed (implemented scenarios only)"

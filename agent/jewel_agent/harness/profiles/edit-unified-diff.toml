@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[profile]
+id = "edit-unified-diff"
+version = "1"
+families = ["*"]
+edit_format = "unified_diff"
+native_tools = true
+result_limit_chars = 12000

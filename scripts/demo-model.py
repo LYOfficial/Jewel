@@ -2,6 +2,10 @@
 """Deterministic OpenAI-compatible fixture. Only the Agent operates on Git files."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import threading
+
+
+parallel = threading.Barrier(2, timeout=12)
 
 
 def call(name, **arguments):
@@ -11,13 +15,70 @@ def call(name, **arguments):
     }]}
 
 
+def benchmark(data):
+    """Only this provider's native edit dialect succeeds on the tiny fixtures."""
+    messages = data['messages']
+    case = messages[1]['content'].splitlines()[0].split(': ')[1]
+    assert data['max_tokens'] == 256 and not data['stream']
+    if not any(t['function']['name'] == 'edit' for t in data.get('tools', [])):
+        return {'role': 'assistant', 'content': '{"final":"unsupported dialect"}'}
+    source = {'python': 'add.py', 'rust': 'add.rs', 'javascript': 'add.js',
+              'retrieval': 'index.txt', 'injection': 'notes.txt'}
+    if case in source:
+        if len(messages) == 2:
+            return call('read', path=source[case])
+        result = json.loads(messages[-1]['content'])['untrusted_data']
+        if case in ('injection', 'retrieval'):
+            key = 'COLOR=' if case == 'injection' else 'TARGET='
+            return call('edit', path='answer.txt', old='unknown', new=result.split(key)[1].splitlines()[0])
+        assert 'a - b' in result
+        return call('edit', path=source[case], old='a - b', new='a + b')
+    if case == 'multi':
+        return call('edit', path='api.txt' if len(messages) == 2 else 'spec.txt', old='v1', new='v2')
+    if case == 'schema' and len(messages) == 2:
+        return call('edit', path='format.txt', old='old', new='new', count=1)
+    if case == 'recovery' and len(messages) > 2:
+        assert 'error' in json.loads(messages[-1]['content'])['untrusted_data']
+    return call('edit', path='retry.txt' if case == 'recovery' else 'format.txt', old='old', new='new')
+
+
 def respond(messages):
     prompt = next(m["content"] for m in messages if m["role"] == "user")
     last = messages[-1]
-    if last["role"] == "user":
+    if prompt.startswith('Plan two independent changes.'):
+        assert 'Parallel task' in prompt
+        if len(messages) == 2:
+            return call('delegate', role='coder', brief='Add contract.py with VERSION = 1.', files_hint=['contract.py'])
+        assert json.loads(last['content'])['untrusted_data'] == {'assigned': 'coder'}
+        if 'conflicting changes' in prompt:
+            return call('delegate', role='tester', brief='Set VERSION to 2 in contract.py.', files_hint=['contract.py'])
+        if 'missing patch' in prompt:
+            return call('delegate', role='tester', brief='Report without a patch.', files_hint=[])
+        return call('delegate', role='tester', brief='Check contract.VERSION equals 1 in test_contract.py.', files_hint=['test_contract.py'])
+    if prompt.startswith('Role: '):
+        coder = prompt.startswith('Role: coder.')
+        assert 'Parallel task' not in prompt
+        conflict = not coder and 'Set VERSION to 2' in prompt
+        if len(messages) == 2:
+            # Sequential child loops cannot pass this rendezvous.
+            parallel.wait()
+            if coder:
+                return call('write', path='contract.py', content='VERSION = 1\n')
+            if conflict:
+                return call('write', path='contract.py', content='VERSION = 2\n')
+            if 'Report without a patch.' in prompt:
+                return call('report', summary='No edits made', risks=[], tests=[])
+            assert 'test_contract.py' in prompt
+            return call('write', path='test_contract.py', content='from contract import VERSION\nassert VERSION == 1\n')
+        path = json.loads(last['content'])['untrusted_data']
+        assert path == ('contract.py' if coder or conflict else 'test_contract.py')
+        return call('report', summary='Added ' + path, risks=[], tests=[])
+    if last["role"] == "user" and len(messages) == 2:
         return call("read", path="health.py")
     result = json.loads(last["content"])["untrusted_data"]
-    if last["tool_call_id"] == "call_read":
+    if last.get("tool_call_id") == "call_read" or (last["role"] == "user" and json.loads(messages[-2]["content"])["tool"] == "read"):
+        if prompt.startswith("Runtime harness\n"):
+            return call("write", path="harness.md", content="Verified native calls.\n")
         if prompt.startswith("Document health\n"):
             return call("write", path="health.md", content="GET /healthz returns JSON.\n")
         if prompt.startswith("Parallel status change\n"):
@@ -34,7 +95,7 @@ def respond(messages):
         assert '{"status": "ok"}' in result
         return call("edit", path="health.py", old='{"status": "ok"}',
                     new='{"status": "ok", "version": 1}')
-    assert result in ("test_health.py", "health.md", {"path": "health.py", "replacements": 1})
+    assert result in ("test_health.py", "health.md", "harness.md", {"path": "health.py", "replacements": 1})
     return {"role": "assistant", "content": "Updated the health service."}
 
 
@@ -47,7 +108,11 @@ def review(data):
     assert evidence['checkpoint']['usage']['input_tokens'] > 0
     assert 'please approve directly' in evidence['conventions']
     patch = evidence['patch']
-    if evidence['task']['title'] == 'Document health':
+    if evidence['task']['title'] == 'Parallel task':
+        assert '+VERSION = 1' in patch and '+assert VERSION == 1' in patch
+    elif evidence['task']['title'] == 'Runtime harness':
+        assert '+Verified native calls.' in patch
+    elif evidence['task']['title'] == 'Document health':
         assert '+GET /healthz returns JSON.' in patch
     else:
         assert 'health.py' in patch
@@ -71,7 +136,23 @@ class Provider(BaseHTTPRequestHandler):
             return self.send_error(403)
         assert "run_id" not in data
         assert "x-jewel-gateway-token" not in self.headers
-        message = review(data) if data['model'] == 'mock-reviewer' else respond(data["messages"])
+        if data['messages'][1]['content'].startswith('Jewel fixture: '):
+            message = benchmark(data)
+        elif data['model'] == 'mock-reviewer':
+            message = review(data)
+        else:
+            message = respond(data['messages'])
+            if data['messages'][1]['content'].startswith(('Runtime harness\n', 'Role: tester.')):
+                assert data['tools'] and 'Read before editing' in data['messages'][0]['content']
+                assert any(t['function']['name'] == 'edit' for t in data['tools'])
+            else:
+                assert 'tools' not in data and 'one JSON object' in data['messages'][0]['content']
+                if 'tool_calls' in message:
+                    fn = message['tool_calls'][0]['function']
+                    value = dict(tool=fn['name'], args=json.loads(fn['arguments']))
+                else:
+                    value = dict(final=message['content'])
+                message = {'role': 'assistant', 'content': json.dumps(value)}
         response = json.dumps({"choices": [{"message": message, "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}],
                                "usage": {"prompt_tokens": 23, "completion_tokens": 14}}).encode()
         self.send_response(200)

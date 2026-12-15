@@ -3,6 +3,8 @@
 import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { subscribe } from "./replay";
+import { HarnessPanel } from "./HarnessPanel";
+import { EnginePanel } from "./EnginePanel";
 
 type Repository = {
   id: string;
@@ -85,15 +87,6 @@ type Model = {
   harness: string;
   adaptation_status: string;
   api_key_last4: string;
-};
-type AdaptationReport = {
-  id: string;
-  model_id: string;
-  selected_harness: string;
-  status: string;
-  score: number;
-  checks: string;
-  created_at: string;
 };
 type Deployment = {
   id: string;
@@ -986,6 +979,12 @@ type Activity = {
   source_oid?: string;
   checkpoint?: string;
   data?: {
+    coder?: { brief: string };
+    tester?: { brief: string };
+    role?: string;
+    summary?: string;
+    changed_files?: string[];
+    paths?: string[];
     name?: string;
     call_id?: string;
     args?: { path?: string; content?: string };
@@ -1024,6 +1023,24 @@ function RunActivity({
   const log = useRef<HTMLDivElement>(null);
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
   const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
+  const group = task?.mode === "group";
+  const children = useResource<{ items: { role: "coder" | "tester"; state: string }[] }>(
+    api,
+    group ? `${base}/children` : undefined,
+    events.at(-1)?.sequence,
+  );
+  const attempt = group
+    ? activity.slice(
+        Math.max(
+          0,
+          activity.findLastIndex(
+            (e) => ["agent.assigned", "agent.queued"].includes(e.info.kind) || e.state === "Rework",
+          ),
+        ),
+      )
+    : [];
+  const plan = attempt.find((e) => e.info.kind === "group.plan")?.info.data;
+  const conflict = attempt.find((e) => e.info.kind === "group.conflict")?.info.data?.paths;
   const published = activity.findLast((e) => e.info.kind === "agent.published")?.info;
   const pr =
     published?.pull_request_id ??
@@ -1070,6 +1087,33 @@ function RunActivity({
         <CardHead title="任务 / 时间线" icon="clock" />
         <div className="max-h-[440px] space-y-3 overflow-auto p-4 text-[13px] max-[820px]:max-h-48">
           {task?.description && <p className="whitespace-pre-wrap">{task.description}</p>}
+          {group && (
+            <div className="space-y-3 border-b border-[var(--line)] pb-3 [overflow-wrap:anywhere]">
+              <b>群组计划</b>
+              {children.error && <p role="alert">{children.error}</p>}
+              {children.value?.items.map((child) => {
+                const report = attempt.find((e) => e.info.kind === "child.finished" && e.info.data?.role === child.role)
+                  ?.info.data;
+                return (
+                  <div key={child.role} className="space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <strong>{child.role}</strong>
+                      <Chip value={child.state} />
+                    </div>
+                    <p>{plan?.[child.role]?.brief ?? "等待任务拆分"}</p>
+                    {report && (
+                      <p className="j-muted">
+                        {report.summary}
+                        <br />
+                        {report.changed_files?.join(" · ")}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+              {conflict?.length && <p className="text-[var(--bad)]">补丁冲突，需人工处理：{conflict.join("、")}</p>}
+            </div>
+          )}
           {timeline.map((e) => (
             <div key={e.sequence} className="flex flex-wrap items-center justify-between gap-1">
               <Chip value={e.state} />
@@ -1123,7 +1167,8 @@ function RunActivity({
                     className={`block w-full rounded-md p-2 text-left text-xs ${t === tool ? "bg-[var(--card)] text-[var(--brand)]" : ""}`}
                   >
                     <b>
-                      #{t.sequence} · {String(t.info.data?.name ?? "工具")}
+                      #{t.sequence} · {group && `${t.info.data?.call_id?.split(":")[0]} · `}
+                      {String(t.info.data?.name ?? "工具")}
                     </b>
                     <br />
                     {String(t.info.data?.args?.path ?? "")}
@@ -1362,7 +1407,7 @@ function RunDetailPage({
   const terminal = ["Succeeded", "RolledBack", "Cancelled"].includes(run.state);
   const takeoverActive = takeover?.status === "active";
   const isAuto = task?.merge_policy === "auto";
-  const eligible = run.state === "Created" && task?.mode === "single" && coder && data.identity?.is_superadmin;
+  const eligible = run.state === "Created" && task && coder && data.identity?.is_superadmin;
   const dual = models.value?.items.some(
     (m) => m.role === "reviewer" && m.model_id !== models.value?.items.find((c) => c.role === "coder")?.model_id,
   );
@@ -1452,6 +1497,13 @@ function RunDetailPage({
             刷新失败，显示上次结果，将自动重试：{detail.refreshError}
           </p>
         )}
+        {task?.mode === "group" &&
+          ["Created", "Queued"].includes(run.state) &&
+          !data.servers.some((s) => s.role === "worker" && s.status === "ready" && s.capacity >= 2) && (
+            <p className="mt-3 text-sm text-[var(--warn)]">
+              群组需要一台并发容量至少为 2 的就绪工作机。派发后将等待可用容量。
+            </p>
+          )}
         {eligible &&
           isAuto &&
           (!dual ? (
@@ -2943,27 +2995,40 @@ function ServersPage({
         title="服务器池"
         description="通过 SSH 纳管，既可以作为 Agent 工作机，也可以作为部署目标。"
         action={
-          <button className="j-btn j-btn-primary" onClick={onAdd}>
-            <Icon name="plus" size={16} />
-            添加服务器
-          </button>
+          data.identity?.is_superadmin && (
+            <button className="j-btn j-btn-primary" onClick={onAdd}>
+              <Icon name="plus" size={16} />
+              添加服务器
+            </button>
+          )
         }
       />
       <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
         {data.servers.length ? (
           data.servers.map((server) => (
-            <ServerCard server={server} onProbe={() => onProbe(server.id)} key={server.id} />
+            <ServerCard
+              server={server}
+              admin={!!data.identity?.is_superadmin}
+              onProbe={() => onProbe(server.id)}
+              key={server.id}
+            />
           ))
         ) : (
           <div className="j-card col-span-full">
             <Empty
               title="还没有纳管服务器"
-              detail="添加服务器时需要确认 SSH 主机指纹，随后再进行能力探测。"
+              detail={
+                data.identity?.is_superadmin
+                  ? "添加服务器时需要确认 SSH 主机指纹，随后再进行能力探测。"
+                  : "请联系超级管理员添加服务器。"
+              }
               action={
-                <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
-                  <Icon name="plus" size={15} />
-                  添加第一台服务器
-                </button>
+                data.identity?.is_superadmin && (
+                  <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
+                    <Icon name="plus" size={15} />
+                    添加第一台服务器
+                  </button>
+                )
               }
             />
           </div>
@@ -2972,7 +3037,7 @@ function ServersPage({
     </>
   );
 }
-function ServerCard({ server, onProbe }: { server: Server; onProbe: () => Promise<Probe> }) {
+function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () => Promise<Probe>; admin: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const [result, setResult] = useState<Probe | null>(null);
   const [busy, setBusy] = useState(false);
@@ -3037,9 +3102,16 @@ function ServerCard({ server, onProbe }: { server: Server; onProbe: () => Promis
         <button className="j-btn j-btn-sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? "收起" : "详情"}
         </button>
-        <button className="j-btn j-btn-sm" disabled={busy || !server.host_key_confirmed} onClick={probe}>
-          {busy ? "探测中…" : "探测能力"}
-        </button>
+        {admin && (
+          <button className="j-btn j-btn-sm" disabled={busy || !server.host_key_confirmed} onClick={probe}>
+            {busy ? "探测中…" : "探测能力"}
+          </button>
+        )}
+        {admin && server.role === "deploy" && server.status === "ready" && (
+          <a className="j-btn j-btn-sm col-span-full" href={`#/servers/${server.id}/engine`}>
+            容器与镜像
+          </a>
+        )}
       </div>
     </div>
   );
@@ -3104,21 +3176,21 @@ function ModelProbe({ api, id }: { api: Api; id: string }) {
 function ModelsPage({
   api,
   data,
+  setup,
   onAdd,
-  onAdapt,
-  reports,
+  reload,
 }: {
   data: DataState;
+  setup?: string;
   onAdd: () => void;
-  onAdapt: (id: string) => void;
-  reports: Record<string, AdaptationReport>;
+  reload: () => Promise<void>;
   api: Api;
 }) {
   return (
     <>
       <PageHead
         title="模型与 Harness"
-        description="测试模型连接，查看离线预适配报告。在仓库设置中绑定工作和审校模型。"
+        description="测试模型连接，评测工具与编辑格式。在仓库设置中绑定工作和审校模型。"
         action={
           <button className="j-btn j-btn-primary" onClick={onAdd}>
             <Icon name="plus" size={16} />
@@ -3128,58 +3200,59 @@ function ModelsPage({
       />
       <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
         {data.models.length ? (
-          data.models.map((model) => {
-            const report = reports[model.id];
-            return (
-              <div className="j-card flex flex-col gap-3 p-4" key={model.id}>
-                <div className="flex items-center justify-between">
-                  <h2 className="flex items-center gap-2 text-[15px] font-bold">
-                    <Icon name="cpu" size={18} />
-                    {model.name}
-                  </h2>
-                  <Chip value={model.adaptation_status} />
+          [...data.models]
+            .sort((a, b) => Number(b.id === setup) - Number(a.id === setup))
+            .map((model) => {
+              return (
+                <div className="j-card flex min-w-0 flex-col gap-3 p-4 [overflow-wrap:anywhere]" key={model.id}>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="flex min-w-0 items-center gap-2 text-[15px] font-bold">
+                      <Icon name="cpu" size={18} />
+                      {model.name}
+                    </h2>
+                    <span
+                      className={`j-chip shrink-0 j-chip-${model.adaptation_status === "adapted" ? "ok" : model.adaptation_status === "needs_retest" ? "warn" : "run"}`}
+                    >
+                      {model.adaptation_status === "adapted"
+                        ? "已适配"
+                        : model.adaptation_status === "needs_retest"
+                          ? "需复测"
+                          : "未适配"}
+                    </span>
+                  </div>
+                  <div className="model-line flex justify-between text-xs">
+                    <span className="text-[var(--muted)]">模型</span>
+                    <b>{model.model}</b>
+                  </div>
+                  <div className="model-line flex justify-between text-xs">
+                    <span className="text-[var(--muted)]">作用域</span>
+                    <b>{model.scope}</b>
+                  </div>
+                  <div className="model-line flex justify-between text-xs">
+                    <span className="text-[var(--muted)]">协议</span>
+                    <b>{model.protocol}</b>
+                  </div>
+                  <div className="model-line flex justify-between text-xs">
+                    <span className="text-[var(--muted)]">Harness</span>
+                    <b>{model.harness}</b>
+                  </div>
+                  <div className="model-line flex justify-between text-xs">
+                    <span className="text-[var(--muted)]">密钥</span>
+                    <b>•••• {model.api_key_last4 || "未设置"}</b>
+                  </div>
+                  {data.identity?.is_superadmin && <ModelProbe api={api} id={model.id} />}
+                  <HarnessPanel
+                    setup={setup === model.id}
+                    model={model}
+                    admin={!!data.identity?.is_superadmin}
+                    available={data.servers.some((s) => s.role === "worker" && s.status === "ready")}
+                    api={api}
+                    reload={reload}
+                    time={time}
+                  />
                 </div>
-                <div className="model-line flex justify-between text-xs">
-                  <span className="text-[var(--muted)]">模型</span>
-                  <b>{model.model}</b>
-                </div>
-                <div className="model-line flex justify-between text-xs">
-                  <span className="text-[var(--muted)]">作用域</span>
-                  <b>{model.scope}</b>
-                </div>
-                <div className="model-line flex justify-between text-xs">
-                  <span className="text-[var(--muted)]">协议</span>
-                  <b>{model.protocol}</b>
-                </div>
-                <div className="model-line flex justify-between text-xs">
-                  <span className="text-[var(--muted)]">Harness</span>
-                  <b>{model.harness}</b>
-                </div>
-                <div className="model-line flex justify-between text-xs">
-                  <span className="text-[var(--muted)]">密钥</span>
-                  <b>•••• {model.api_key_last4 || "未设置"}</b>
-                </div>
-                {report && (
-                  <details className="rounded-lg border px-3 py-2 text-xs" style={{ borderColor: "var(--line2)" }}>
-                    <summary className="cursor-pointer font-semibold text-[var(--brand)]">
-                      预适配报告 · {report.score}/3
-                    </summary>
-                    <p className="mt-2 text-[var(--muted)]">
-                      选择 {report.selected_harness} · {time(report.created_at)}
-                    </p>
-                    <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap text-[10px] text-[var(--muted)]">
-                      {report.checks}
-                    </pre>
-                  </details>
-                )}
-                {data.identity?.is_superadmin && <ModelProbe api={api} id={model.id} />}
-                <button className="j-btn j-btn-sm" onClick={() => onAdapt(model.id)}>
-                  <Icon name="sparkle" size={15} />
-                  运行离线预适配
-                </button>
-              </div>
-            );
-          })
+              );
+            })
         ) : (
           <div className="j-card col-span-full">
             <Empty
@@ -3747,6 +3820,38 @@ function FormModal({
                   onChange={(event) => set("description", event.target.value)}
                 />
               </Field>
+              <Field label="执行模式" full={values.mode !== "group"}>
+                <select
+                  className="j-input"
+                  value={String(values.mode ?? "single")}
+                  onChange={(e) => set("mode", e.target.value)}
+                >
+                  <option value="single">单 Agent</option>
+                  <option value="group">群组 · 编码与测试并行</option>
+                </select>
+                {values.mode === "group" && <span>需要同一台工作机的两个空闲名额。</span>}
+              </Field>
+              {values.mode === "group" && (
+                <Field label="测试 Agent 的 Harness">
+                  <select
+                    className="j-input"
+                    value={String(values.tester_harness ?? "")}
+                    onChange={(e) => set("tester_harness", e.target.value)}
+                  >
+                    <option value="">跟随工作模型</option>
+                    {[
+                      "jewel-native@1",
+                      "minimal@1",
+                      "text-tools@1",
+                      "edit-str-replace@1",
+                      "edit-apply-patch@1",
+                      "edit-unified-diff@1",
+                    ].map((h) => (
+                      <option key={h}>{h}</option>
+                    ))}
+                  </select>
+                </Field>
+              )}
               {data.identity?.is_superadmin && (
                 <Field label="合并策略" full>
                   <select
@@ -3854,6 +3959,24 @@ function FormModal({
                   placeholder="production"
                 />
               </Field>
+              {values.role === "worker" && (
+                <Field label="并发容量" full>
+                  <input
+                    className="j-input"
+                    type="number"
+                    min="1"
+                    max="1024"
+                    required
+                    value={String(values.capacity ?? 1)}
+                    onChange={(e) => set("capacity", Number(e.target.value))}
+                  />
+                </Field>
+              )}
+              {values.role === "deploy" && (
+                <p className="col-span-full text-xs text-[var(--warn)]">
+                  加入 Docker 组等同于拥有主机 root 权限，建议使用 Rootless Docker 或 Podman。
+                </p>
+              )}
               <Field label="主机指纹" full>
                 <input
                   className="j-input font-mono text-xs"
@@ -3957,7 +4080,7 @@ function FormModal({
             className="j-btn j-btn-primary"
             type="submit"
           >
-            {saving ? "创建中…" : "创建"}
+            {saving ? "创建中…" : type === "model" && data.identity?.is_superadmin ? "保存并选择适配方案" : "创建"}
           </button>
         </div>
       </form>
@@ -3993,7 +4116,6 @@ export default function JewelApp() {
   const runVersion = useRef(0);
   const prVersion = useRef(0);
   const [filter, setFilter] = useState("");
-  const [adaptationReports, setAdaptationReports] = useState<Record<string, AdaptationReport>>({});
   const [mustChangePassword, setMustChangePassword] = useState(false);
 
   const readRoute = useCallback(() => {
@@ -4058,26 +4180,7 @@ export default function JewelApp() {
         const result = results[index];
         return result.status === "fulfilled" ? (result.value as { items: T[] }).items : previous;
       };
-      const models = items<Model>(4);
-      const reportResults = await Promise.allSettled(
-        models.map((model) =>
-          api<{ items: AdaptationReport[] }>(`/api/v1/models/${encodeURIComponent(model.id)}/adaptation-reports`),
-        ),
-      );
-      const reports: Record<string, AdaptationReport> = {};
-      models.forEach((model, index) => {
-        const result = reportResults[index];
-        if (result.status === "fulfilled" && result.value.items[0]) reports[model.id] = result.value.items[0];
-      });
       if (version !== loadVersion.current || !localStorage.getItem("jewel_token")) return;
-      setAdaptationReports((previous) => {
-        if (results[4].status === "rejected") return previous;
-        const next = { ...reports };
-        models.forEach((model, i) => {
-          if (reportResults[i].status === "rejected" && previous[model.id]) next[model.id] = previous[model.id];
-        });
-        return next;
-      });
       setData((previous) => ({
         identity: results[8].status === "fulfilled" ? results[8].value.identity : null,
         status,
@@ -4097,7 +4200,6 @@ export default function JewelApp() {
           ? [["仓库", "任务", "Run", "服务器", "模型", "部署", "拉取请求", "用户", "账号", "组织"][i]]
           : [],
       );
-      if (reportResults.some((r) => r.status === "rejected")) failed.push("模型报告");
       setApiError(failed.length ? `加载失败：${failed.join("、")}。请刷新重试。` : null);
       if (window.location.hash === "#/login") window.location.hash = "/";
     } catch (error) {
@@ -4298,12 +4400,16 @@ export default function JewelApp() {
     try {
       if (type === "task") {
         const [owner, repository] = String(payload.repository || "").split("/");
-        if (payload.merge_policy === "auto") {
+        if (payload.merge_policy === "auto" || payload.mode === "group") {
           const bindings = await api<{ items: ModelSelection[] }>(
             `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/models`,
           );
           const coder = bindings.items.find((m) => m.role === "coder");
-          if (!coder || !bindings.items.some((m) => m.role === "reviewer" && m.model_id !== coder.model_id))
+          if (!coder && payload.mode === "group") throw new Error("请先在仓库设置中绑定工作模型，再创建群组任务。");
+          if (
+            payload.merge_policy === "auto" &&
+            (!coder || !bindings.items.some((m) => m.role === "reviewer" && m.model_id !== coder.model_id))
+          )
             throw new Error("请先在仓库设置中绑定不同的工作和审校模型，再选择自动合并。");
         }
         const task = await api<Task>("/api/v1/tasks", {
@@ -4313,12 +4419,17 @@ export default function JewelApp() {
             repository,
             title: payload.title,
             description: payload.description,
-            mode: "single",
+            mode: payload.mode ?? "single",
             merge_policy: payload.merge_policy ?? "human_required",
             max_rework: 2,
           }),
         });
-        const created = await api<Run>(`/api/v1/tasks/${task.id}/runs`, { method: "POST", body: "{}" });
+        const created = await api<Run>(`/api/v1/tasks/${task.id}/runs`, {
+          method: "POST",
+          body: JSON.stringify(
+            task.mode === "group" && payload.tester_harness ? { tester_harness: payload.tester_harness } : {},
+          ),
+        });
         destination = `#/run/${created.id}`;
       }
       if (type === "repo")
@@ -4332,7 +4443,10 @@ export default function JewelApp() {
           }),
         });
       if (type === "server") await api("/api/v1/servers", { method: "POST", body: JSON.stringify(payload) });
-      if (type === "model") await api("/api/v1/models", { method: "POST", body: JSON.stringify(payload) });
+      if (type === "model") {
+        const created = await api<Model>("/api/v1/models", { method: "POST", body: JSON.stringify(payload) });
+        if (data.identity?.is_superadmin) destination = `#/models/${created.id}/adapt`;
+      }
       setModal(null);
       await load();
       window.location.hash = destination;
@@ -4400,18 +4514,6 @@ export default function JewelApp() {
       return await api<Probe>(`/api/v1/servers/${encodeURIComponent(id)}/probe`, { method: "POST", body: "{}" });
     } finally {
       await load();
-    }
-  };
-  const adaptModel = async (id: string) => {
-    try {
-      const result = await api<{ report: AdaptationReport }>(`/api/v1/models/${encodeURIComponent(id)}/adapt`, {
-        method: "POST",
-        body: "{}",
-      });
-      setAdaptationReports((current) => ({ ...current, [id]: result.report }));
-      await load();
-    } catch (error) {
-      setApiError(error instanceof Error ? error.message : "模型预适配失败");
     }
   };
 
@@ -4514,15 +4616,17 @@ export default function JewelApp() {
       );
   else if (path === "/servers")
     content = <ServersPage data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
-  else if (path === "/models")
+  else if (/^\/servers\/[^/]+\/engine$/.test(path)) {
+    const server = data.servers.find((s) => s.id === path.split("/")[2] && s.role === "deploy");
+    content =
+      server && data.identity?.is_superadmin ? (
+        <EnginePanel key={server.id} server={server} api={api} />
+      ) : (
+        <Empty title="无法访问部署机" detail="请检查服务器状态和管理员权限。" />
+      );
+  } else if (path === "/models" || /^\/models\/[^/]+\/adapt$/.test(path))
     content = (
-      <ModelsPage
-        api={api}
-        data={data}
-        onAdd={() => setModal("model")}
-        onAdapt={adaptModel}
-        reports={adaptationReports}
-      />
+      <ModelsPage api={api} data={data} setup={path.split("/")[2]} onAdd={() => setModal("model")} reload={load} />
     );
   else if (path === "/deploys") content = <DeploymentsPage data={data} />;
   else if (path === "/admin") content = <AdminPage data={data} />;

@@ -41,10 +41,10 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | Auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
 | GET/POST | `/api/v1/runs/{id}/auto-merge` | Read `{configuration: null \| {command, held}}` or confirm automatic merge and pin the required command before dispatch (superadmin session) |
-| POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run |
+| POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run. Optional JSON `{"tester_harness":"jewel-native@1"}` for a group Task with a bound coder. |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
-| POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single-agent Run with a pinned coder. Requires a superadmin session after password rotation. No body; returns 202. |
+| POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Requires a superadmin session after password rotation. No body; returns 202. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run using a superadmin session after password rotation |
@@ -64,8 +64,15 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/jobs/{id}/execute` | Execute a typed argv Job on its confirmed worker; secrets are denied outside postsubmit |
 | GET/POST | `/api/v1/servers` | List or register a server-pool entry |
 | POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). |
+| POST | `/api/v1/servers/{id}/docker` | Superadmin session only. On a ready deployment node, submit a typed operation and receive `{ "docker": ... }`. See [container operations](#container-operations). |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
 | POST | `/api/v1/models/{id}/probe` | Superadmin session after password rotation; send one fixed connectivity and tool-call challenge to the configured model |
+| GET | `/api/v1/models/{id}/adapt` | Superadmin: available versions, recommended order, fixture count, limits and instance cost ceiling |
+| POST | `/api/v1/models/{id}/adapt` | Superadmin: reserve a ready worker slot, run the fixed fixture suite against this provider and return HTTP 202 with report `id` |
+| POST | `/api/v1/models/{id}/adapt/{report}/cancel` | Superadmin: stop further requests, preserve partial results and prevent selection |
+| GET | `/api/v1/models/{id}/adaptation-reports` | `items` newest first, plus current `health`. `checks` is a JSON string with options, progress, candidate results and usage. Legacy arrays are configuration checks only. |
+| GET | `/api/v1/models/{id}/usage` | Provider usage in `items` and `harness` counters by Run, role and pinned version, including the number of attempts |
+| PUT | `/api/v1/models/{id}/harness` | Superadmin: `{"harness":"minimal@1"}` overrides future Runs and resets adaptation status to `unadapted` |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node` |
@@ -78,17 +85,35 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
 
+### Container operations
+
+All POSTs under `/api/v1/servers` and `/api/v1/deployments` require a superadmin session after password rotation, including enrollment, probes and manual deployment plans. Automation tokens are denied.
+
+`POST /api/v1/servers/{id}/docker` accepts `{"method":"ps"}` on a ready, pinned `deploy` host. `info`, `ps`, `images.ls`, `volumes.ls` and `networks.ls` read the deployment Engine. Specifying a caller-controlled `managed` flag or `pins` is invalid.
+
+Use `resource` with the full 64-character lowercase container ID for `inspect`, `stats` or `logs` (`tail` defaults to 100, max 500; `since` is Unix seconds). Inspect returns environment names only. For `start`, `stop`, `restart`, `kill` and `rm`, also provide `confirmation` equal to the current container name without a leading slash. Only resources with complete Jewel management labels can be changed. Removal never forces deletion or removes volumes.
+
+`{"method":"images.prune","keep":5}` returns a dry run with `items`, `reclaimable` flags and `preview`. Repeat with the same `keep` (1–100) and the returned digest as `confirmation`. A stale preview returns 409. Success returns `removed` image IDs. Refresh after any interruption: partial progress is possible. See [ADR 0008](adr/0008-container-and-proxy-boundaries.md) for retention rules.
+
 ### Repository model selection
 
-The optional `probe` request has no parameters. It uses the Gateway's provider format and credentials, sends no repository data, never executes tools, and is limited to one request per profile per 30 seconds (HTTP 429), 256 output tokens, 30 seconds and 128 KiB. `result` is `tool_call`, `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. The audit record and response include `elapsed_ms` and available token counts, never the raw reply. This may incur provider charges and is separate from Run usage and offline adaptation.
+The optional `probe` request has no parameters. It uses the Gateway's provider format and credentials, sends no repository data, never executes tools, and is limited to one request per profile per 30 seconds (HTTP 429), 256 output tokens, 30 seconds and 128 KiB. `result` is `tool_call`, `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. The audit record and response include `elapsed_ms` and available token counts, never the raw reply. This may incur provider charges and is separate from Run usage and benchmark requests.
+
+For example, POST `{"confirm":true,"profiles":["jewel-native@1","minimal@1"],"repeats":3,"cents_per_million":50,"max_cents":48}` to `adapt`. Use 1–4 distinct available versions, 1–3 repeats, and the higher input/output price in whole US cents per million tokens. Use zero only for a free endpoint. The server checks the full estimate against the requested budget and `JEWEL_BENCH_MAX_CENTS` before starting. A busy profile or no ready capacity returns 409. Poll reports until `status` leaves `running`/`cancelling`. Only `adapted` applies a winner. See [ADR 0007](adr/0007-harness-adaptation.md) for scoring and limits.
 
 Use `instance`, `organization:acme` (registered organization slug) or `repository:acme/api` as a profile's `scope`. Send `{"coder":"<profile-id>","reviewer":"<other-profile-id>"}` to replace both bindings; omit `reviewer` for a coder-only binding. Both profiles must match the repository and use `openai_compatible` or `anthropic`. An invalid replacement preserves the previous bindings.
 
 Creating a Run snapshots the bindings and records a `models.selected` event. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching profile selected for that Run; Runs created without bindings retain instance-profile access only. The selection does not start an Agent.
 
+`health` counts `samples`, `steps`, `tool_parse_failures`, `edit_failures` and `loops` for up to 50 role attempts with the current Harness since the last selection. More than 10% parse failures over at least 20 steps flags `needs_retest`. Selection resets the window, not the usage history. A report with `usage.unsettled` may omit provider charges for an unanswered request.
+
 ### Native Agent dispatch
 
-Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, an installed `python3 -I -m jewel_agent.cli` and SSH loopback forwarding. Agent and Job attempts share worker capacity. Up to eight Agents can run concurrently, one per repository. An expired 120-second worker lease requires manual reconciliation.
+Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, an installed `python3 -I -m jewel_agent.cli` and SSH loopback forwarding. Agent and Job attempts share worker capacity. Agents use up to eight slots globally, one Run per repository. An expired 120-second worker lease requires manual reconciliation.
+
+Set `mode` to `group` on the Task. The Run reserves two free slots on a single worker. A read-only planner delegates to `coder` and `tester`. Both inherit the coder profile; only the tester's Harness version may be overridden when creating the Run. The three independent contexts receive separate input/output token budgets (20,000/2,000 for planning, 40,000/7,000 per child). The worker starts two detached worktrees at the same base, then cherry-picks both commits before returning the combined files. The total limit is 16 distinct edited files. Children must each produce a nonempty change.
+
+Follow `group.plan`, `child.started`, and `child.finished` for the assignments, pinned versions, changed files, risks, reported tests and usage. Tool IDs carry a role prefix. Child `patch_ref` values identify temporary worker commits; the combined `agent.published.source_oid` is the durable business commit. `Completed` means a child reported its patch; only joint publication marks the children `Succeeded`. On conflicting patches `group.conflict` lists the paths and the Run enters `NeedsHuman` without publishing partial results. Child reports are not platform test results.
 
 `agent.assigned` identifies the attempt. Native events include tool calls and results. The server verifies the live transcript against the checkpoint, updates `agent/<run_id>` and `refs/jewel/runs/<run_id>` in one Git transaction and emits `checkpoint.appended` and `agent.published` (PR ID and source SHA). A human `request_changes` automatically schedules another attempt on the same branch and PR, subject to the Task budget. A merge conflict on a dispatched Run goes to `NeedsHuman`.
 
@@ -102,7 +127,7 @@ When the Run has a pinned `reviewer`, each native publication queues a read-only
 
 ### Automatic merge pool
 
-The default Task policy remains `human_required`. For a single `auto` Task, bind distinct coder and reviewer profiles before creating the Run. A superadmin with a rotated password must POST `{"confirm":true,"command":["python3","test_health.py"],"held":true}` to the Run's `auto-merge` endpoint before dispatch. The command is a non-secret argument vector, runs on a worker and is immutable for this Run. A deployment token cannot confirm. A release binding is optional and separate.
+The default Task policy remains `human_required`. For an `auto` Task, bind distinct coder and reviewer profiles before creating the Run. A superadmin with a rotated password must POST `{"confirm":true,"command":["python3","test_health.py"],"held":true}` to the Run's `auto-merge` endpoint before dispatch. The command is a non-secret argument vector, runs on a worker and is immutable for this Run. A deployment token cannot confirm. A release binding is optional and separate.
 
 The PR's `merge-pool` endpoint returns `run_id: null` for manual PRs. For managed PRs it includes the current Run `state` and `held` flag even before approval or after the `candidate` has retired. A null candidate does not imply manual approval is allowed.
 

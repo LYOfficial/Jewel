@@ -32,11 +32,11 @@ use jewel_node::{
 };
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
-    CreateArtifactInput, CreateDeploymentInput, CreateExternalIdentityInput,
-    CreateHarnessAdaptationReportInput, CreateImportItemInput, CreateImportJobInput,
-    CreateIssueCommentInput, CreateIssueInput, CreateJobInput, CreateModelProfileInput,
-    CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput, CreateServerInput,
-    CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError, UpdateIssueInput,
+    CreateArtifactInput, CreateDeploymentInput, CreateExternalIdentityInput, CreateImportItemInput,
+    CreateImportJobInput, CreateIssueCommentInput, CreateIssueInput, CreateJobInput,
+    CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput,
+    CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError,
+    UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,7 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
+mod adaptation;
 mod agents;
 mod checkpoints;
 mod merge_pool;
@@ -126,6 +127,7 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    adaptation::flag_changes(&store).await?;
     if let Some(password) = store
         .ensure_bootstrap_admin()
         .await
@@ -308,7 +310,18 @@ async fn serve() -> Result<()> {
             "/api/v1/repositories/{owner}/{repo}/models",
             get(repository_models).put(set_repository_models),
         )
-        .route("/api/v1/models/{id}/adapt", post(adapt_model))
+        .route(
+            "/api/v1/models/{id}/adapt",
+            get(adaptation::plan).post(adaptation::start),
+        )
+        .route(
+            "/api/v1/models/{id}/adapt/{report}/cancel",
+            post(adaptation::cancel),
+        )
+        .route(
+            "/api/v1/models/{id}/harness",
+            axum::routing::put(adaptation::choose),
+        )
         .route("/api/v1/models/{id}/probe", post(model_probe::probe))
         .route("/api/v1/models/{id}/tokens", post(issue_model_token))
         .route(
@@ -359,6 +372,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     tokio::spawn(agents::scheduler(store.clone()));
+    tokio::spawn(adaptation::cleanup(store.clone()));
     tokio::spawn(reviewer::scheduler(store.clone()));
     tokio::spawn(merge_pool::scheduler(store.clone()));
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
@@ -468,6 +482,26 @@ async fn require_api_token(
                     StatusCode::UNAUTHORIZED,
                     [(header::WWW_AUTHENTICATE, "Bearer")],
                     Json(json!({ "error": "authentication required" })),
+                )
+                    .into_response();
+            }
+            // A deployment account may control a local Engine. Enrolling that host
+            // as a worker or submitting a raw plan must require the same authority.
+            let path = request.uri().path();
+            if request.method() == axum::http::Method::POST
+                && ["/api/v1/servers", "/api/v1/deployments"]
+                    .iter()
+                    .any(|base| {
+                        path == *base
+                            || path
+                                .strip_prefix(base)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                && !session_auth.as_ref().is_some_and(|auth| auth.is_superadmin)
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error":"需要超级管理员登录"})),
                 )
                     .into_response();
             }
@@ -1660,10 +1694,14 @@ struct CreateServerRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DockerActionRequest {
     method: String,
-    #[serde(flatten)]
-    params: DockerRpcParams,
+    resource: Option<String>,
+    confirmation: Option<String>,
+    keep: Option<u16>,
+    tail: Option<u16>,
+    since: Option<u64>,
 }
 
 fn normalize_docker_method(method: &str) -> Option<&'static str> {
@@ -1679,17 +1717,9 @@ fn normalize_docker_method(method: &str) -> Option<&'static str> {
         "kill" => "docker.kill",
         "rm" => "docker.rm",
         "images.ls" => "docker.images.ls",
-        "images.pull" => "docker.images.pull",
-        "images.tag" => "docker.images.tag",
-        "images.rm" => "docker.images.rm",
         "images.prune" => "docker.images.prune",
-        "exec" => "docker.exec",
         "volumes.ls" => "docker.volumes.ls",
-        "volumes.inspect" => "docker.volumes.inspect",
-        "volumes.usage" => "docker.volumes.usage",
-        "volumes.rm" => "docker.volumes.rm",
         "networks.ls" => "docker.networks.ls",
-        "df" => "docker.df",
         _ => return None,
     })
 }
@@ -1857,8 +1887,13 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
 async fn server_docker(
     State(store): State<Store>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<DockerActionRequest>,
 ) -> impl IntoResponse {
+    let actor = match superadmin_id(&store, &headers).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
     let method = match normalize_docker_method(&request.method) {
         Some(method) => method,
         None => {
@@ -1873,10 +1908,14 @@ async fn server_docker(
         Ok(server) => server,
         Err(error) => return store_error(error),
     };
-    if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
+    if server.role != "deploy"
+        || server.status != "ready"
+        || server.host_key_confirmed == 0
+        || server.host_key_fingerprint.trim().is_empty()
+    {
         return (
             StatusCode::CONFLICT,
-            Json(json!({"error": "host key fingerprint must be confirmed before docker actions"})),
+            Json(json!({"error": "请先确认部署机指纹并探测至就绪状态"})),
         )
             .into_response();
     }
@@ -1921,31 +1960,167 @@ async fn server_docker(
                 .into_response();
         }
     };
-    let node_response = session
+    // Older nodes used caller-provided ownership. Never issue a Docker RPC to one.
+    let capable = session
+        .request(RpcRequest {
+            id: 1,
+            method: "node.info".into(),
+            params: json!({}),
+        })
+        .await
+        .is_ok_and(|r| {
+            r.error.is_none()
+                && r.result
+                    .is_some_and(|v| v["docker_rpc"] == 2 && v["docker"] == true)
+        });
+    if !capable {
+        let _ = session.close().await;
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"请升级部署机 jewel-node 并检查本地 Docker Engine 套接字权限"})),
+        )
+            .into_response();
+    }
+    let pins = if matches!(method, "docker.images.ls" | "docker.images.prune") {
+        match store
+            .protected_revisions(&id, request.keep.unwrap_or(5))
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => return store_error(e),
+        }
+    } else {
+        vec![]
+    };
+    let target = request
+        .resource
+        .as_deref()
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()));
+    let action = uuid::Uuid::now_v7().to_string();
+    let audit = json!({"event":"docker.request","id":action,"actor":actor,"server":id,"method":method,"resource":target,"confirmed":request.confirmation.is_some(),"keep":request.keep});
+    if let Err(e) = store.append_audit(&audit.to_string()).await {
+        return store_error(e);
+    }
+    let params = DockerRpcParams {
+        resource: request.resource,
+        confirmation: request.confirmation,
+        tail: request.tail,
+        since: request.since,
+        keep: request.keep,
+        pins,
+    };
+    let reply = session
         .request(RpcRequest {
             id: 2,
             method: method.into(),
-            params: serde_json::to_value(request.params).unwrap_or_else(|_| json!({})),
+            params: json!(params),
         })
         .await;
     let _ = session.close().await;
-    match node_response {
-        Ok(response) if response.error.is_none() => (
-            StatusCode::OK,
-            Json(json!({"server": server, "docker": response.result})),
-        )
-            .into_response(),
-        Ok(response) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": response.error, "status": "degraded"})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": error.to_string(), "status": "degraded"})),
-        )
-            .into_response(),
+    let ok = reply
+        .as_ref()
+        .is_ok_and(|r| r.error.is_none() && r.result.is_some());
+    if let Err(e) = store
+        .append_audit(&json!({"event":"docker.result","id":action,"success":ok}).to_string())
+        .await
+    {
+        return store_error(e);
     }
+    let mut result = match reply {
+        Ok(r) if ok => r.result.unwrap_or_default(),
+        Ok(r) => {
+            let (code, msg) = match r.error.as_ref().map(|e| e.message.as_str()) {
+                Some("destructive operation requires an explicitly managed resource") => {
+                    (StatusCode::FORBIDDEN, "非受管资源不可操作")
+                }
+                Some("destructive operation requires administrator confirmation") => {
+                    (StatusCode::CONFLICT, "请输入完整容器名确认")
+                }
+                Some("image inventory changed; preview again") => {
+                    (StatusCode::CONFLICT, "镜像清单已变化，请重新预览")
+                }
+                _ => (
+                    StatusCode::BAD_GATEWAY,
+                    "部署机拒绝操作或 Docker Engine 请求失败，请刷新清单",
+                ),
+            };
+            return (code, Json(json!({"error":msg}))).into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error":"部署机连接中断，请刷新确认实际状态"})),
+            )
+                .into_response()
+        }
+    };
+    if method == "docker.logs" {
+        let profiles = match store.model_profiles().await {
+            Ok(rows) => rows,
+            Err(e) => return store_error(e),
+        };
+        let mut secrets: Vec<_> = ["JEWEL_API_TOKEN", "JEWEL_MASTER_KEY"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .collect();
+        for profile in profiles {
+            match model_key(&store, &profile.id).await {
+                Ok(key) => secrets.push(key),
+                Err(e) => return store_error(e),
+            }
+        }
+        let Some(logs) = result["logs"].as_str() else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        result = json!({"logs":mask_container_logs(logs,&secrets)});
+    }
+    Json(json!({"docker":result})).into_response()
+}
+
+fn mask_container_logs(logs: &str, secrets: &[String]) -> String {
+    let secrets: Vec<_> = secrets.iter().map(String::as_str).collect();
+    let text = redact_segment(&mut String::new(), logs, &secrets, true);
+    text.lines()
+        .map(|line| {
+            let normalized = line
+                .to_ascii_lowercase()
+                .replace([' ', '\t', '\'', '"'], "");
+            if jewel_agent_bridge::sensitive(line, &[])
+                || [
+                    "token:",
+                    "password:",
+                    "secret:",
+                    "api_key:",
+                    "api-key:",
+                    "authorization:",
+                    "token=",
+                    "password=",
+                    "secret=",
+                    "api_key=",
+                    "api-key=",
+                ]
+                .iter()
+                .any(|key| normalized.contains(key))
+            {
+                "[REDACTED]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn container_logs_mask_overlapping_keys_and_structured_credentials() {
+    let output = mask_container_logs(
+        "service ready\nkey-prefix-long\n{\"password\" : \"hidden\"}\nAuthorization: Bearer hidden\nfinished",
+        &["key-prefix".into(), "key-prefix-long".into()],
+    );
+    assert_eq!(
+        output,
+        "service ready\n[REDACTED]\n[REDACTED]\n[REDACTED]\nfinished"
+    );
 }
 
 #[derive(Debug, Deserialize)]
@@ -2052,6 +2227,13 @@ async fn create_model(
     State(store): State<Store>,
     Json(request): Json<CreateModelRequest>,
 ) -> impl IntoResponse {
+    if request.adaptation_status != "unadapted"
+        || !adaptation::available(&request.model, &request.harness)
+    {
+        return store_error(StoreError::InvalidValue(
+            "请选择可用的 Harness 版本，新模型状态必须为未适配".into(),
+        ));
+    }
     let id = uuid::Uuid::now_v7().to_string();
     let last4 = request
         .api_key
@@ -2112,85 +2294,6 @@ async fn model_key(store: &Store, id: &str) -> Result<String, StoreError> {
         .map_err(|_| StoreError::Encryption)?;
     let key = configured_master_key()?.open(&bytes, b"model-profile-api-key")?;
     String::from_utf8(key).map_err(|_| StoreError::Encryption)
-}
-
-async fn adapt_model(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    let model = match store.model_profile(&id).await {
-        Ok(model) => model,
-        Err(error) => return store_error(error),
-    };
-    let base_url_ok =
-        model.base_url.starts_with("http://") || model.base_url.starts_with("https://");
-    let model_name_ok = !model.model.trim().is_empty();
-    let protocol_ok = matches!(model.protocol.as_str(), "openai_compatible" | "anthropic");
-    let checks = json!([
-        {
-            "id": "base_url",
-            "passed": base_url_ok,
-            "message": if base_url_ok { "Base URL 使用受支持的 HTTP 协议" } else { "Base URL 必须使用 http 或 https" }
-        },
-        {
-            "id": "model_name",
-            "passed": model_name_ok,
-            "message": if model_name_ok { "模型标识已填写" } else { "模型标识为空" }
-        },
-        {
-            "id": "protocol",
-            "passed": protocol_ok,
-            "message": if protocol_ok { "协议属于已知适配器" } else { "协议暂不支持离线预适配" }
-        }
-    ]);
-    let score = [base_url_ok, model_name_ok, protocol_ok]
-        .into_iter()
-        .filter(|passed| *passed)
-        .count() as i64;
-    let selected_harness = if score == 3 {
-        "jewel-native@1"
-    } else if score == 2 {
-        "edit-apply-patch@1"
-    } else {
-        "minimal@1"
-    };
-    let status = if score == 3 {
-        "adapted"
-    } else {
-        "needs_retest"
-    };
-    let checks_text = match serde_json::to_string(&checks) {
-        Ok(value) => value,
-        Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
-    };
-    if let Err(error) = store
-        .update_model_adaptation(&id, selected_harness, status)
-        .await
-    {
-        return store_error(error);
-    }
-    let report_id = uuid::Uuid::now_v7().to_string();
-    let updated_model = match store.model_profile(&id).await {
-        Ok(model) => model,
-        Err(error) => return store_error(error),
-    };
-    match store
-        .create_harness_adaptation_report(
-            &report_id,
-            &CreateHarnessAdaptationReportInput {
-                model_id: &id,
-                selected_harness,
-                status,
-                score,
-                checks: &checks_text,
-            },
-        )
-        .await
-    {
-        Ok(report) => (
-            StatusCode::OK,
-            Json(json!({"model": updated_model, "report": report})),
-        )
-            .into_response(),
-        Err(error) => store_error(error),
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2292,8 +2395,8 @@ async fn revoke_model_token(
 }
 
 async fn model_usage(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.model_usage(&id).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+    match tokio::try_join!(store.model_usage(&id), store.harness_usage(&id)) {
+        Ok((items, harness)) => Json(json!({"items": items,"harness":harness})).into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -2425,8 +2528,11 @@ async fn list_adaptation_reports(
     State(store): State<Store>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match store.harness_adaptation_reports(&id).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+    match tokio::try_join!(
+        store.harness_adaptation_reports(&id),
+        store.harness_health(&id)
+    ) {
+        Ok((items, health)) => Json(json!({"items": items,"health":health})).into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -2691,9 +2797,23 @@ async fn merge_pull_request(
     }
 }
 
-async fn create_run(State(store): State<Store>, Path(task_id): Path<String>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RunOptions {
+    tester_harness: Option<String>,
+}
+
+async fn create_run(
+    State(store): State<Store>,
+    Path(task_id): Path<String>,
+    options: Option<Json<RunOptions>>,
+) -> impl IntoResponse {
     let id = uuid::Uuid::now_v7().to_string();
-    match store.create_run(&id, &task_id).await {
+    let Json(options) = options.unwrap_or_default();
+    match store
+        .create_run_with_tester(&id, &task_id, options.tester_harness.as_deref())
+        .await
+    {
         Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
         Err(error) => store_error(error),
     }

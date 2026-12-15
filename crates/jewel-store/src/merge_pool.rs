@@ -74,7 +74,7 @@ impl Store {
             SELECT r.id,?,? FROM runs r JOIN tasks t ON t.id=r.task_id
             JOIN run_models c ON c.run_id=r.id AND c.role='coder'
             JOIN run_models v ON v.run_id=r.id AND v.role='reviewer' AND v.model_id!=c.model_id
-            WHERE r.id=? AND r.state='Created' AND t.mode='single' AND t.merge_policy='auto'
+            WHERE r.id=? AND r.state='Created' AND t.mode IN ('single','group') AND t.merge_policy='auto'
             AND EXISTS (SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)",
         )
         .bind(json!(command).to_string())

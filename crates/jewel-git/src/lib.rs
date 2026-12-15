@@ -18,8 +18,8 @@ pub enum GitError {
     ProtectedBranch,
     #[error("agent token may only update the agent branch prefix")]
     AgentBranch,
-    #[error("merge has conflicts: {0}")]
-    MergeConflict(String),
+    #[error("merge conflicts in {0:?}")]
+    MergeConflict(Vec<String>),
     #[error("compare-and-swap update rejected")]
     CasRejected,
     #[error("invalid repository path")]
@@ -436,14 +436,45 @@ pub fn merge_bare_ref(
         return Err(GitError::CasRejected);
     }
     let preview = Command::new("git")
-        .args(["merge-tree", "--write-tree", &target, &source])
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            &target,
+            &source,
+        ])
         .current_dir(repo)
         .output()
         .map_err(|e| GitError::Operation(e.to_string()))?;
-    let stdout = String::from_utf8_lossy(&preview.stdout);
-    let tree = stdout.lines().next().unwrap_or_default().trim();
-    if !preview.status.success() || tree.len() != 40 || stdout.contains("CONFLICT") {
-        return Err(GitError::MergeConflict(stdout.trim().to_owned()));
+    // Only status 1 denotes a conflict. A Git failure must not spend a rework attempt.
+    if !matches!(preview.status.code(), Some(0 | 1)) {
+        return Err(GitError::Operation(
+            String::from_utf8_lossy(&preview.stderr).trim().to_owned(),
+        ));
+    }
+    let mut fields = preview.stdout.split(|byte| *byte == 0);
+    let tree = std::str::from_utf8(fields.next().unwrap_or_default())
+        .unwrap_or_default()
+        .trim();
+    if !matches!(tree.len(), 40 | 64) || !tree.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(GitError::Operation("invalid merge-tree result".into()));
+    }
+    if !preview.status.success() {
+        let verify = format!("verify {source_ref} {source}\nverify {target_ref} {target}\n");
+        if !git_with_input(repo, &["update-ref", "--stdin"], &verify)?
+            .status
+            .success()
+        {
+            return Err(GitError::CasRejected);
+        }
+        let paths = fields
+            .take_while(|path| !path.is_empty())
+            .take(64)
+            .map(|path| String::from_utf8_lossy(path).chars().take(512).collect())
+            .collect();
+        return Err(GitError::MergeConflict(paths));
     }
     let commit = Command::new("git")
         .args([
@@ -1104,7 +1135,27 @@ mod tests {
             Err(GitError::CasRejected)
         ));
         assert_eq!(branch_head(&repo, "main").unwrap(), diff.target_oid);
+        create_branch_cas(&repo, "parallel", "refs/heads/main").unwrap();
+        let parallel = commit_files_cas(
+            &repo,
+            "parallel",
+            &diff.target_oid,
+            "parallel edit",
+            "Demo",
+            "demo@localhost",
+            &[FileChange {
+                path: "README.md".into(),
+                content: Some("parallel\n".into()),
+                previous_path: None,
+            }],
+        )
+        .unwrap();
         let merged = merge(&diff.source_oid, &diff.target_oid).unwrap();
+        assert!(matches!(
+            merge_bare_ref(&repo, "parallel", "main", &parallel.commit_id, &merged, "conflicting change"),
+            Err(GitError::MergeConflict(paths)) if paths == ["README.md"]
+        ));
+        assert_eq!(branch_head(&repo, "parallel").unwrap(), parallel.commit_id);
         assert_eq!(branch_head(&repo, "main").unwrap(), merged);
         assert_eq!(
             run_git(&repo, &["show", "-s", "--format=%P", &merged], None)

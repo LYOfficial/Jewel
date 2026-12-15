@@ -1,5 +1,69 @@
 # Jewel 状态
 
+## 2026-12-15 部署租约、失败回滚与断线对账
+
+- **已实现**：节点以跨进程文件锁保护执行权与 journal，运行中检查取消及租约，命令失败或租约过期后按计划回滚并复验，Unix 下终止被中断命令的进程组。按失败阶段写 `DeployFailed` 或 `VerifyFailed`。服务端重连核对计划身份，缺失 journal 时阻止迟到的计划执行，失败回流到人工核查。
+- **未实现**：跨地域延迟、丢包和限速联测；目标持续离线时的恢复时限及告警。
+- **已知问题**：需同步更新节点以支持 `deploy.reconcile`。执行进程崩溃与 SSH 断线处理不同，无法确认现场时转人工；回滚命令需能处理部分完成的部署。
+- **测试结果**：工作区 build、82 项 Rust 测试、Clippy、fmt、双协议网关联调通过，`2b53a26` CI 成功。远端隔离 Compose 中，故障版本切换后分别注入退出码 7 和 SSH 断线，输出 `command verified rollback and journal replay OK`、`disconnect verified rollback and journal replay OK`，核对旧版 SHA、HTTP 版本、单次回滚记录与重复请求结果。未覆盖全部 16 项。
+- **演示命令**：`sh scripts/e2e-demo.sh`；`cargo test -p jewel-node deployment_reconciliation`。
+
+## 2026-12-15 Job 原子调度与重试隔离
+
+- **已实现**：排队查询先过滤依赖和可用机器再分页，领取事务内校验标签、容量与指纹并选机。每次尝试独占 SSH 通道和工作目录，旧尝试不能续心跳、写日志、领取检出令牌或覆盖结果。检出完成或离开运行态即撤销只读令牌，日志按输出流跨分片脱敏。
+- **未实现**：进程与网络沙箱、按信任级别隔离机器、受保护分支的凭据分发。
+- **已知问题**：工作机需同步升级以支持 `workspace.open`；节点异常退出时目录可能遗留。工作流 `env` 是普通配置。
+- **测试结果**：工作区 build、81 项 Rust 测试、Clippy、fmt、双协议 Agent 与 SSE 联调通过。远端隔离 Compose 输出 `Postsubmit private checkout, clean retry, split log masking and workspace cleanup OK`，并完成真实冲突与 HTTP 503 回滚。`96bc60a` CI 成功。
+- **演示命令**：`sh scripts/e2e-demo.sh`；`cargo test --locked -p jewel-store job`。
+
+## 2026-12-15 真实 PR 冲突与返工上限
+
+- **已实现**：匹配同仓库默认目标和 `agent/<run_id>` 的 PR 在人工打回后直接触发返工。Git 合并冲突按退出码判断，校验两端 SHA，保留开放 PR，记录冲突文件和两端版本。审校打回与冲突共享返工预算，超限进入 `NeedsHuman`。
+- **未实现**：自动修改冲突文件、重新派发 Agent 和合并池最新基线重测。
+- **已知问题**：冲突摘要限 64 条路径，每条 512 字符；Git 引用与 SQLite 间的异常中断恢复待完成。
+- **测试结果**：工作区 build、78 项 Rust 测试、Clippy、fmt 通过。远端隔离 Compose：`Git conflict on health.py: PR open, both refs unchanged, Run in Rework`，HTTP 503 回滚至 `80a5b90cc21301d9c0c93f574e88f8954b46239c`，`E2E demo passed`。`ae75301`、`a38610c` CI 均成功。
+- **演示命令**：`sh scripts/e2e-demo.sh`；`cargo test -p jewel-store review_and_conflict`。
+
+## 2026-12-15 Run 事件和 Job 日志续传
+
+- **已实现**：两条 SSE 流从序号 0 开始，共用 `Last-Event-ID` / `after` 排他游标，按 16 条分页读取；客户端断开后退出空闲轮询。Web 增量追加事件、订阅所选 Job 日志，遇断线按最后完整事件重连。
+- **未实现**：Agent 自动派发产生的结构化事件和检查点回放仍待接入。
+- **已知问题**：浏览器仍保留当前页已接收的日志，长任务需要后续增加渲染窗口。
+- **测试结果**：Rust 工作区 build、77 项测试、Clippy、fmt 和 Web 构建通过。Python 3.12 对真实 HTTP 服务输出 `Run and Job SSE first event + pagination + reconnect OK`，覆盖跨页、游标优先级、非法游标及 JSON 对照。Job 分段由离线测试写入 SQLite，实际工作机执行另由 Compose 演示验证。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `uv run --no-project --python 3.12 scripts/test-agent-gateway.py`。
+
+## 2026-12-15 合并后受管部署与健康失败回流
+
+- **已实现**：管理员为 Run 绑定已验钥部署机，固定默认分支 `.jewel/jewel.yml` 摘要。人工审批与双引用 CAS 合并后，服务端按目标串行派发合并提交的 Git 归档，SSH 分块传输并核验 SHA-256，按节点 journal 推进 Run。健康失败后执行回滚和二次健康检查；失败上下文与后续 Task 在同一事务写入。重复对账只生成一份 Task。
+- **未实现**：演示仍由脚本写代码、提交审校意见和请求合并；尚无合并池、真实并行子任务、跨地域故障注入和域名验证。这里实测的是 script 策略，非 Compose 应用部署。
+- **已知问题**：归档上限 64 MiB。节点无响应时优先查 journal，不重复下发切换；若下发前服务端崩溃导致 journal 缺失，仍需人工核查。租约过期与部署命令失败的自动回滚待补齐。
+- **测试结果**：工作区 build、77 项 Rust 测试、Clippy `-D warnings`、fmt 通过。远端隔离 Compose 实测 `HTTP 503 triggered rollback to 7a372e519edb0a6da52a56fd4209c7193dd21aba; follow-up task 01a27746-5a50-70b1-9e0f-9cfe788c2aff`、`E2E demo passed`。脚本核对回滚后的运行版本、HTTP 响应和后续 Task 原因。`0a65f06`、`4b96ec3` CI 成功。
+- **演示命令**：`JEWEL_HTTP_BIND=127.0.0.1:33127 JEWEL_E2E_URL=http://127.0.0.1:33127 sh scripts/e2e-demo.sh`。
+
+## 2026-12-15 前端依赖维护
+
+- **已实现**：按 Dependabot #8 升级 Autoprefixer 至 10.7.1，同步锁文件与静态导出。
+- **未实现**：其余跨主版本升级仍需兼容性验证。
+- **已知问题**：Next.js 重建会更新静态资源清单的构建 ID。
+- **测试结果**：`npm run build` 编译、类型检查、4 个静态页面生成和导出成功；`b90dd53` CI 成功。
+- **演示命令**：`npm --prefix web run build`。
+
+## 2026-12-15 双 SSH 节点与 PR 实测
+
+- **已实现**：默认要求 API 和 Git 认证；Job 令牌仅允许读取对应仓库，Smart HTTP 隐藏内部引用。`doctor` 检查真实写入、Git 退出码、HTTP 和嵌入资源。服务器登记后保持 pending，经固定指纹的 SSH `node.info` 探测后才标为 ready 并写入能力审计。演示推送含 Dockerfile 的示例服务，通过两个独立 sshd 容器验证工作机和部署机，在工作机检出 PR 分支、匹配提交 SHA 并执行 `test_health.py`。
+- **未实现**：脚本仍通过编辑 API 写入改动，测试结果由脚本检查，尚未接入自动审校和合并门禁；部署和回滚步骤仍手动推进。
+- **已知问题**：演示需要 Linux Docker Compose（支持 `!reset`）、Git、Python 3 和 curl。演示 SSH 节点只在隔离网络内可见。
+- **测试结果**：Rust build、76 项测试、Clippy、fmt、Python 3.12 双协议联调通过。远端隔离 Compose 输出四条 `doctor` 检查 ok、`Verify the exact PR commit on the SSH worker` 和 `E2E demo passed`；脚本同时断言持久化日志包含 `health version OK`。`0415a1f` CI 成功。
+- **演示命令**：`JEWEL_HTTP_BIND=127.0.0.1:33127 JEWEL_E2E_URL=http://127.0.0.1:33127 sh scripts/e2e-demo.sh`。
+
+## 2026-12-15 并发事件与状态审计
+
+- **已实现**：Run 事件和 Job 日志在单条 SQL 中分配序号并追加；状态迁移同时写入审计、事件与状态，接管和调度的读改写事务提前取得写锁。演示使用独立 `jewel:e2e` 镜像标签，并报告失败的工作流动作及 Git 双亲差异。
+- **未实现**：工作流动作仍由演示脚本调用，未完成自动部署及返工验收。
+- **已知问题**：旧脚本在第 6 步偶发无诊断退出，尚无证据确定是写锁竞争。
+- **测试结果**：Rust build、76 项测试、Clippy、fmt、脚本语法及远端 Compose 配置通过。并发测试中 32 个事件写入者与状态迁移并行，回放序号 0..34 连续、两条迁移审计入库。`612dfb4` CI 成功。
+- **演示命令**：`cargo test -p jewel-store repository_task_run_records_are_replayable`；`sh scripts/e2e-demo.sh`。
+
 ## 2026-12-15 Agent 与双协议网关联调
 
 - **已实现**：节点 Python 子进程在执行中逐条输出 NDJSON；网关按 Run 和模型校验请求头令牌，传递工具定义，转换 Anthropic 系统消息、调用与结果。按请求预扣并依据 JSON/SSE usage 对账；模型用量与撤销按模型过滤。暂停、接管、转人工和终止时撤销令牌。CI 引入真实子进程联调，升级 checkout、setup-python 至 v7。

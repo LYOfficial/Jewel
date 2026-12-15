@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,39 @@ class Provider(BaseHTTPRequestHandler):
             pass
 
 
+def assert_replay(base, path, expected):
+    def read(cursor=None, after=None):
+        headers = {"Authorization": f"Bearer {API}", "Accept": "text/event-stream"}
+        if cursor is not None:
+            headers["Last-Event-ID"] = str(cursor)
+        url = base + "/api/v1/" + path + "/stream"
+        if after is not None:
+            url += f"?after={after}"
+        start = (cursor if cursor is not None else after if after is not None else -1) + 1
+        with urlopen(Request(url, headers=headers), timeout=4) as response:
+            assert response.headers.get_content_type() == "text/event-stream"
+            for item in expected[start:]:
+                fields = {}
+                while True:
+                    line = response.readline()
+                    assert line, "SSE disconnected before replay completed"
+                    if not line.strip():
+                        break
+                    field, _, value = line.decode().partition(":")
+                    fields[field] = value.strip()
+                assert fields["id"] == str(item["sequence"]) and json.loads(fields["data"]) == item, fields
+    assert len(expected) > 16 and expected[0]["sequence"] == 0
+    read()
+    read(after=14)
+    read(cursor=15, after=0)
+    try:
+        read(cursor=-1)
+    except HTTPError as error:
+        assert error.code == 400
+    else:
+        raise AssertionError("negative SSE cursor accepted")
+
+
 def exercise(directory, provider, node, base):
     def api(path, body=None):
         req = Request(base + "/api/v1/" + path, None if body is None else json.dumps(body).encode(),
@@ -83,6 +117,21 @@ def exercise(directory, provider, node, base):
 
     api("repositories", {"owner": "acme", "name": "demo"})
     task = api("tasks", dict(owner="acme", repository="demo", title="version"))
+    run = api(f"tasks/{task['id']}/runs", {})["id"]
+    for _ in range(9):
+        for state in ("Paused", "Queued"):
+            api(f"runs/{run}/transition", dict(state=state, message="event\n续传"))
+    events = f"runs/{run}/events"
+    assert_replay(base, events, api(events)["items"])
+    job = api(f"runs/{run}/jobs", {"workflow": "jobs:\n  build:\n    steps:\n      - run: echo hello\n"})["items"][0]
+    # This offline fixture has no SSH worker. Seed persisted segments for the HTTP replay test.
+    with sqlite3.connect(next(directory.glob("*.db"))) as db:
+        db.executemany("INSERT INTO job_logs(job_id,sequence,stream,content) VALUES (?,?,'stdout',?)",
+                       [(job["id"], idx, f"line {idx}\n") for idx in range(19)])
+    db.close()
+    logs = f"jobs/{job['id']}/logs"
+    assert_replay(base, logs, api(logs)["items"])
+    print("Run and Job SSE first event + pagination + reconnect OK")
     for protocol, cancel in [("openai_compatible", False), ("anthropic", False), ("openai_compatible", True)]:
         started.clear()
         release.clear()

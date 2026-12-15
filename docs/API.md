@@ -1,8 +1,11 @@
 # HTTP API (current)
 
-Set `JEWEL_API_TOKEN` to require `Authorization: Bearer <token>` on `/api/*`
-and `/git/*` requests. Without a token, keep the service bound to a trusted
-loopback/private network.
+`/api/*` and `/git/*` require authentication even when `JEWEL_API_TOKEN` is
+unset. Use `Authorization: Bearer <session>` after `POST /api/v1/auth/login`
+and the initial password change. `GET /api/v1/auth/status` and login are public.
+`JEWEL_API_TOKEN` enables a separate automation credential. PR decisions require
+a human session. Job credentials are limited to their repository's Git fetches;
+gateway credentials apply only to the model chat endpoint for the bound Run.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -25,6 +28,7 @@ loopback/private network.
 | GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
 | GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
 | GET | `/api/v1/tasks` | List Tasks |
+| GET | `/api/v1/tasks/{id}` | Read a Task, including deployment failure context for a follow-up |
 | POST | `/api/v1/tasks` | Create a Task |
 | GET | `/api/v1/pull-requests` | List persisted Pull Requests |
 | POST | `/api/v1/pull-requests` | Create a Pull Request |
@@ -37,13 +41,21 @@ loopback/private network.
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
+| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run using a superadmin session after password rotation |
+| GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
+| GET | `/api/v1/jobs/{id}/logs/stream` | Stream persisted Job log segments as Server-Sent Events |
+| GET/POST | `/api/v1/runs/{id}/jobs` | List jobs or enqueue a workflow; request `labels` supplement `runs-on` |
+| GET | `/api/v1/jobs/{id}/logs` | Read persisted log segments after an optional exclusive `after` cursor |
+| POST | `/api/v1/jobs/{id}/cancel` | Cancel a queued or running Job. The legacy `/state` route accepts cancellation only. |
+| POST | `/api/v1/jobs/{id}/retry` | Requeue a cancelled or failed Job within its attempt limit |
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
 | POST | `/api/v1/jobs/{id}/execute` | Execute a typed argv Job on its confirmed worker; secrets are denied outside postsubmit |
 | GET/POST | `/api/v1/servers` | List or register a server-pool entry |
-| GET/POST | `/api/v1/models` | List or register a ModelProfile without storing an API key |
+| POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready |
+| GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node` |
@@ -56,5 +68,25 @@ loopback/private network.
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
 
-Git SSH, local account identity, CSRF protection, and per-user audit attribution
-remain pending. Use `JEWEL_API_TOKEN` and a private network for development.
+### Job dispatch
+
+Both scheduled and explicit execution claim a ready, host-key-confirmed worker with all required labels and available capacity. An explicit `runner_server_id` restricts the candidate set. All instances of each dependency in the workflow must succeed. Each attempt owns one SSH channel and a fresh node directory. Heartbeats, log writes, checkout grants and completion require that exact running attempt. Checkout uses a repository-scoped read grant, revoked at clone completion or when leaving `running`. Workflow `env` values are stored configuration, not a secret store.
+
+### Review and conflict handling
+
+For a PR from `agent/<run_id>` into the same repository's default branch, a `request_changes` review while `Reviewing` sends the Run to `Rework`. Its event references the review and both Git revisions. Concurrent rejections in the same review round spend one attempt. A reviewed merge that conflicts returns HTTP 409 with `{"error":"merge conflict","paths":[...]}` (up to 64 paths, 512 characters each). Both branches and the open PR are preserved. Run events record `MergeConflict` and then `Rework`, or `NeedsHuman` if the Task's shared rework budget is exhausted. A changed branch requires fresh approval.
+
+### Event replay
+
+Run events and Job logs use their persisted `sequence` as the SSE `id`, starting at `0`. Use `?after=N` for an exclusive cursor. On reconnect a nonempty `Last-Event-ID` header takes precedence over `after` and must be a nonnegative integer. The server drains historical pages before waiting for new records.
+
+### Managed releases
+
+Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
+
+The target receives a Git tar archive (up to 64 MiB) under its node state directory at `artifacts/$JEWEL_ARCHIVE_SHA256`. Commands receive that digest, `JEWEL_REVISION` and `JEWEL_ROLLBACK_REVISION` (empty on first delivery). The deployment commands must install the archive and preserve the last healthy revision. A verified rollback ends in `RolledBack`; a failed rollback or delivery requires human intervention. Read `follow_up_task_id` for the failed revision and diagnostic context. See `scripts/demo-service/.jewel/jewel.yml` and `scripts/demo-release.py` for the isolated demo.
+
+The controller reconnects with `deploy.reconcile` using the deployment ID, plan ID and revision. A missing journal is fenced against delayed delivery and reported as failure. This requires an upgraded node. The node checks the lease during commands and health checks, and refuses to extend expired leases. A deployment step failure or interruption can trigger rollback even before verification. The journal's `failure_phase` distinguishes `deploy` from `verify`. A standalone `cancel` can return `cancelling`; use `status` to observe `rolling_back`, `rolled_back` or failure. Only configure rollback steps that are safe after a partially executed deployment.
+
+Git-over-SSH transport, fine-grained repository permissions and complete per-user
+audit attribution remain pending.

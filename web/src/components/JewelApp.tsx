@@ -2,6 +2,7 @@
 
 import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, type IconName } from "./Icon";
+import { subscribe } from "./replay";
 
 type Repository = { id: string; owner: string; name: string; default_branch: string; visibility: string; created_at: string };
 type TreeEntry = { name: string; kind: string; mode: string; object_id: string };
@@ -144,20 +145,16 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T,>(endpoint: string, 
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
   useEffect(() => {
-    if (!selected) { setLogs([]); setArtifacts([]); return; }
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const [logResult, artifactResult] = await Promise.all([
-          api<{ items: JobLog[] }>(`/api/v1/jobs/${encodeURIComponent(selected)}/logs`),
-          api<{ items: JobArtifact[] }>(`/api/v1/jobs/${encodeURIComponent(selected)}/artifacts`),
-        ]);
-        if (!cancelled) { setLogs(logResult.items); setArtifacts(artifactResult.items); }
-      } catch { if (!cancelled) { setLogs([]); setArtifacts([]); } }
-    };
-    void load();
-    return () => { cancelled = true; };
-  }, [selected]);
+    setLogs([]);
+    setArtifacts([]);
+    if (!selected) return;
+    const url = `/api/v1/jobs/${encodeURIComponent(selected)}`;
+    const controller = new AbortController();
+    void api<{ items: JobArtifact[] }>(`${url}/artifacts`, { signal: controller.signal })
+      .then(({ items }) => { if (!controller.signal.aborted) setArtifacts(items); }).catch(() => {});
+    const stop = subscribe<JobLog>(`${url}/logs/stream`, -1, rows => setLogs(current => current.concat(rows)));
+    return () => { controller.abort(); stop(); };
+  }, [selected, api]);
   return <div className="j-card mb-4"><CardHead icon="play" title="Workflow Jobs" link={jobs.length ? String(jobs.length) : undefined} /><div className="divide-y" style={{ borderColor: "var(--line2)" }}>{jobs.length ? jobs.map((job) => <div className="px-[18px] py-3" style={{ borderColor: "var(--line2)" }} key={job.id}><button className="flex w-full items-center gap-3 text-left" onClick={() => setSelected(selected === job.id ? null : job.id)}><IconBox kind={statusKind(job.state)}><Icon name={job.state === "succeeded" ? "check" : job.state === "failed" ? "alert" : "play"} size={16} /></IconBox><span className="min-w-0 flex-1"><b className="block truncate text-[13px]">{job.job_key}</b><small className="block truncate text-xs text-[var(--muted)]">{jobMeta(job)}</small></span><Chip value={job.state} pulse={["queued", "running"].includes(job.state)} /></button>{selected === job.id && <><pre className="j-scrollbar mt-3 max-h-48 overflow-auto rounded-lg bg-[var(--term)] p-3 font-mono text-xs leading-6 text-[var(--term-text)]">{logs.length ? logs.map((log) => <div key={`${log.sequence}-${log.created_at}`}><span className="text-[#7d89a7]">{log.stream} </span>{log.content}</div>) : <span className="text-[#7d89a7]">暂无日志分段</span>}</pre><div className="mt-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: "var(--line2)" }}><b className="text-[var(--muted)]">产物</b>{artifacts.length ? <div className="mt-1 space-y-1">{artifacts.map((artifact) => <div className="flex flex-wrap gap-2" key={artifact.digest}><span className="font-mono">{artifact.digest.slice(0, 12)}…</span><span>{artifact.media_type}</span><span className="text-[var(--muted)]">{Math.ceil(artifact.size / 1024)} KiB · 保留至 {time(artifact.retention_until)}</span></div>)}</div> : <div className="mt-1 text-[var(--muted)]">暂无已绑定产物</div>}</div></>}</div>) : <Empty title="尚未生成 Workflow Job" detail="Run 绑定工作流后，矩阵实例和依赖状态会显示在这里。" />}</div></div>;
 }
 
@@ -396,8 +393,16 @@ export default function JewelApp() {
     }
   }, [api]);
 
-  const loadRun = useCallback(async (id: string) => {
-    try { const [run, events, jobs, takeover] = await Promise.all([api<Run>(`/api/v1/runs/${encodeURIComponent(id)}`), api<{ items: RunEvent[] }>(`/api/v1/runs/${encodeURIComponent(id)}/events`), api<{ items: Job[] }>(`/api/v1/runs/${encodeURIComponent(id)}/jobs`), api<{ takeover: RunTakeover | null }>(`/api/v1/runs/${encodeURIComponent(id)}/takeover`)]); setDetail({ run, events: events.items, jobs: jobs.items, takeover: takeover.takeover }); } catch { setDetail(null); }
+  const loadRun = useCallback(async (id: string, signal?: AbortSignal) => {
+    const url = `/api/v1/runs/${encodeURIComponent(id)}`;
+    try {
+      const [run, jobs, takeover] = await Promise.all([
+        api<Run>(url, { signal }), api<{ items: Job[] }>(`${url}/jobs`, { signal }),
+        api<{ takeover: RunTakeover | null }>(`${url}/takeover`, { signal }),
+      ]);
+      if (!signal?.aborted) setDetail(current => current?.run.id === id
+        ? { ...current, run, jobs: jobs.items, takeover: takeover.takeover } : current);
+    } catch { /* Keep the last snapshot while the stream reconnects. */ }
   }, [api]);
   const loadPr = useCallback(async (id: string) => {
     try { const [pullRequest, reviews] = await Promise.all([api<PullRequest>(`/api/v1/pull-requests/${encodeURIComponent(id)}`), api<{ items: Review[] }>(`/api/v1/pull-requests/${encodeURIComponent(id)}/reviews`)]); setPrDetail({ pullRequest, reviews: reviews.items }); } catch { setPrDetail(null); }
@@ -414,35 +419,33 @@ export default function JewelApp() {
   useEffect(() => {
     if (path.startsWith("/run/")) {
       const id = decodeURIComponent(path.slice(5));
-      void loadRun(id);
+      setDetail(null);
       const controller = new AbortController();
+      const { signal } = controller;
+      const url = `/api/v1/runs/${encodeURIComponent(id)}`;
+      let stop: (() => void) | undefined;
+      let refresh: number | undefined;
       void (async () => {
         try {
-          const headers = new Headers({ accept: "text/event-stream" });
-          const currentToken = localStorage.getItem("jewel_token");
-          if (currentToken) headers.set("authorization", `Bearer ${currentToken}`);
-          const response = await fetch(`/api/v1/runs/${encodeURIComponent(id)}/events/stream`, { headers, signal: controller.signal });
-          if (!response.ok || !response.body) return;
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = "";
-          while (!controller.signal.aborted) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            buffer += decoder.decode(chunk.value, { stream: true });
-            const lines = buffer.split("\n");
-            buffer = lines.pop() || "";
-            if (lines.some((line) => line.startsWith("data:"))) void loadRun(id);
-          }
-        } catch {
-          // The initial event list remains available if the stream disconnects.
-        }
+          const { items } = await api<{ items: RunEvent[] }>(`${url}/events`, { signal });
+          const run = await api<Run>(url, { signal });
+          if (signal.aborted) return;
+          setDetail({ run, events: items, jobs: [], takeover: null });
+          void loadRun(id, signal);
+          stop = subscribe<RunEvent>(`${url}/events/stream`, items.at(-1)?.sequence ?? -1, rows => {
+            setDetail(current => current?.run.id === id ? { ...current, events: current.events.concat(rows) } : current);
+            if (refresh === undefined) refresh = window.setTimeout(() => {
+              refresh = undefined;
+              void loadRun(id, signal);
+            }, 250);
+          });
+        } catch { if (!signal.aborted) setDetail(null); }
       })();
-      return () => controller.abort();
+      return () => { controller.abort(); stop?.(); window.clearTimeout(refresh); };
     }
     setDetail(null);
     return undefined;
-  }, [loadRun, path]);
+  }, [api, loadRun, path, token]);
   useEffect(() => { if (path.startsWith("/pr/")) void loadPr(decodeURIComponent(path.slice(4))); else setPrDetail(null); }, [loadPr, path]);
 
   const saveToken = () => { const next = tokenInput.trim(); localStorage.setItem("jewel_token", next); setToken(next); setModal(null); void load(); };

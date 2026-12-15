@@ -236,6 +236,27 @@ fn next_session_id() -> u128 {
         .as_nanos()
 }
 
+// Poll offsets are byte offsets. Leave an incomplete final codepoint for the next
+// poll so a split UTF-8 sequence cannot defeat the server's streaming redactor.
+fn poll_text(bytes: &[u8], after: usize, finished: bool) -> (String, u64) {
+    let mut end = bytes.len().min(after + 256 * 1024);
+    if !finished || end < bytes.len() {
+        let start = after.max(end.saturating_sub(3));
+        for i in start..end {
+            if bytes[i] >= 0xc2
+                && std::str::from_utf8(&bytes[i..end]).is_err_and(|e| e.error_len().is_none())
+            {
+                end = i;
+                break;
+            }
+        }
+    }
+    (
+        String::from_utf8_lossy(&bytes[after..end]).into_owned(),
+        end as u64,
+    )
+}
+
 async fn poll_exec_session(request: ExecPollRequest) -> Result<ExecPollResponse, NodeRequestError> {
     validate_session_id(&request.session_id)?;
     let session = exec_sessions()
@@ -252,14 +273,15 @@ async fn poll_exec_session(request: ExecPollRequest) -> Result<ExecPollResponse,
     let stderr_after = usize::try_from(request.stderr_after)
         .map_err(|_| NodeRequestError::InvalidParams("stderr_after is too large".into()))?
         .min(stderr.len());
-    let stdout_next = stdout.len() as u64;
-    let stderr_next = stderr.len() as u64;
     let status = *session.status.lock().await;
+    let (out, stdout_next) = poll_text(&stdout, stdout_after, status.is_some());
+    let (err, stderr_next) = poll_text(&stderr, stderr_after, status.is_some());
+    let drained = stdout_next == stdout.len() as u64 && stderr_next == stderr.len() as u64;
     let response = ExecPollResponse {
         session_id: request.session_id,
-        status,
-        stdout: String::from_utf8_lossy(&stdout[stdout_after..]).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr[stderr_after..]).into_owned(),
+        status: status.filter(|_| drained),
+        stdout: out,
+        stderr: err,
         stdout_next,
         stderr_next,
     };
@@ -695,6 +717,70 @@ pub async fn node_info() -> NodeInfo {
         bubblewrap: command_available("bwrap").await,
         docker: command_available("docker").await,
         podman: command_available("podman").await,
+    }
+}
+
+/// One stdio channel owns at most one attempt directory. No caller-supplied
+/// absolute path is accepted for cleanup, even on EOF or a write failure.
+#[derive(Default)]
+pub struct NodeConnection {
+    workspace: Option<PathBuf>,
+}
+
+impl NodeConnection {
+    fn open_workspace(
+        &mut self,
+        root: &Path,
+        job_id: &str,
+        attempt: u64,
+    ) -> Result<PathBuf, String> {
+        validate_session_id(job_id).map_err(|e| e.to_string())?;
+        if self.workspace.is_some() || !(1..=10).contains(&attempt) || !root.is_absolute() {
+            return Err("invalid or duplicate workspace".into());
+        }
+        let jobs = root.join("jobs");
+        std::fs::create_dir_all(&jobs).map_err(|e| e.to_string())?;
+        if jobs.is_symlink() {
+            return Err("invalid workspace root".into());
+        }
+        let path = jobs.join(format!("{job_id}-{attempt}-{}", next_session_id()));
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.recursive(false)
+            .create(&path)
+            .map_err(|e| e.to_string())?;
+        self.workspace = Some(path.clone());
+        Ok(path)
+    }
+
+    pub async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
+        if request.method != "workspace.open" {
+            return dispatch_request(request).await;
+        }
+        let job = request.params["job_id"].as_str().unwrap_or_default();
+        let attempt = request.params["attempt"].as_u64().unwrap_or_default();
+        match self.open_workspace(&node_state_root(), job, attempt) {
+            Ok(path) => RpcResponse {
+                id: request.id,
+                result: Some(serde_json::json!({"path":path})),
+                error: None,
+            },
+            Err(error) => invalid_params_response(request.id, error),
+        }
+    }
+}
+
+impl Drop for NodeConnection {
+    fn drop(&mut self) {
+        if let Some(path) = self.workspace.take() {
+            if !path.parent().is_some_and(Path::is_symlink) {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
     }
 }
 
@@ -2146,6 +2232,40 @@ mod tests {
         .await;
         assert_eq!(invalid.error.unwrap().code, -32000);
         drop(listener);
+    }
+
+    #[test]
+    fn attempt_workspaces_are_private_to_the_channel_and_cleaned_on_drop() {
+        let root = std::env::temp_dir().join(format!("jewel-worker-{}", next_session_id()));
+        let mut a = NodeConnection::default();
+        let mut b = NodeConnection::default();
+        assert!(a.open_workspace(&root, "../job", 1).is_err());
+        let first = a.open_workspace(&root, "job", 1).unwrap();
+        assert!(a.open_workspace(&root, "job", 2).is_err());
+        let second = b.open_workspace(&root, "job", 2).unwrap();
+        std::fs::write(first.join("old"), "old").unwrap();
+        assert!(!second.join("old").exists());
+        drop(a);
+        assert!(!first.exists() && second.is_dir());
+        drop(b);
+        assert!(!second.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn polling_preserves_multibyte_output_across_writes_and_pages() {
+        let text = format!("{}🔒字", "x".repeat(256 * 1024 - 2));
+        let bytes = text.as_bytes();
+        for n in 1..4 {
+            assert_eq!(
+                poll_text(&"🔒".as_bytes()[..n], 0, false),
+                (String::new(), 0)
+            );
+        }
+        let (first, offset) = poll_text(bytes, 0, true);
+        let (second, end) = poll_text(bytes, offset as usize, true);
+        assert_eq!(first + &second, text);
+        assert_eq!(end, bytes.len() as u64);
     }
 
     #[tokio::test]

@@ -104,7 +104,7 @@ register_node() {
   fingerprint=$(docker compose exec -T "sshd-$1" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
   test -n "$fingerprint"
   server=$(api_curl -fsS -H 'content-type: application/json' \
-    -d '{"name":"'"$2"'","host":"sshd-'"$1"'","port":22,"user":"jewel","role":"'"$1"'","region":"local","host_key_confirmed":true,"host_key_fingerprint":"'"$fingerprint"'"}' \
+    -d '{"name":"'"$2"'","host":"sshd-'"$1"'","port":22,"user":"jewel","role":"'"$1"'","labels":["linux"],"region":"local","host_key_confirmed":true,"host_key_fingerprint":"'"$fingerprint"'"}' \
     "$BASE_URL/api/v1/servers")
   id=$(printf '%s' "$server" | json_field '["id"]')
   if ! probe=$(api_curl --fail-with-body -sS -X POST "$BASE_URL/api/v1/servers/$id/probe"); then
@@ -206,21 +206,24 @@ echo 'Verify the exact PR commit on the SSH worker'
 jobs=$(api_curl -fsS -H 'content-type: application/json' \
   -d '{"workflow":"name: Presubmit\njobs:\n  health:\n    steps:\n      - uses: actions/checkout@v7\n        with:\n          ref: agent/'"$run_id"'\n      - run: test $(git rev-parse HEAD) = '"$source"' && python3 test_health.py\n"}' \
   "$BASE_URL/api/v1/runs/$run_id/jobs")
-job_id=$(printf '%s' "$jobs" | json_field '["items"][0]["id"]')
-job_api="$BASE_URL/api/v1/jobs/$job_id"
-i=0
-while :; do
-  job=$(api_curl -fsS "$job_api")
-  status=$(printf '%s' "$job" | json_field '["state"]')
-  case "$status" in
-    succeeded) break ;;
-    queued|running) i=$((i + 1)); [ "$i" -lt 60 ] && { sleep 1; continue; } ;;
-  esac
-  echo "Presubmit failed: $job" >&2
-  api_curl -fsS "$job_api/logs" >&2
-  exit 1
-done
-test "$(printf '%s' "$job" | json_field '["runner_server_id"]')" = "$worker_id"
+wait_job() {
+  job_id=$(printf '%s' "$jobs" | json_field '["items"][0]["id"]')
+  job_api="$BASE_URL/api/v1/jobs/$job_id"
+  i=0
+  while :; do
+    job=$(api_curl -fsS "$job_api")
+    status=$(printf '%s' "$job" | json_field '["state"]')
+    case "$status" in
+      succeeded) break ;;
+      queued|running) i=$((i + 1)); [ "$i" -lt 60 ] && { sleep 1; continue; } ;;
+    esac
+    echo "Job failed: $job" >&2
+    api_curl -fsS "$job_api/logs" >&2
+    exit 1
+  done
+  test "$(printf '%s' "$job" | json_field '["runner_server_id"]')" = "$worker_id"
+}
+wait_job
 api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
 workflow "$run_id" advance >/dev/null
 workflow "$run_id" advance >/dev/null
@@ -238,6 +241,39 @@ check_service() {
   docker compose exec -T sshd-deploy curl -fsS http://127.0.0.1:8080/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
 }
 check_service
+
+postsubmit=$(python3 - "$revision" "$worker_id" <<'PY'
+import json, sys
+workflow = '''name: Postsubmit
+jobs:
+  verify-merged:
+    runs-on: linux
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = REVISION
+          test -z "${GIT_CONFIG_VALUE_0:-}${JEWEL_API_TOKEN:-}"
+          test ! -e dirty
+          case "$PWD" in
+            *-1-*/repo) touch dirty; echo retrying; exit 1 ;;
+          esac
+          printf 'mask-'; sleep 1; printf 'example'
+          python3 test_health.py
+        env:
+          MASK: mask-example
+'''.replace('REVISION',sys.argv[1])
+print(json.dumps(dict(workflow=workflow,trust_level='postsubmit',runner_server_id=sys.argv[2])))
+PY
+)
+jobs=$(api_curl -fsS -H 'content-type: application/json' -d "$postsubmit" "$BASE_URL/api/v1/runs/$run_id/jobs")
+wait_job
+test "$(printf '%s' "$job" | json_field '["attempts"]')" = 2
+api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys; out="".join(x["content"] for x in json.load(sys.stdin)["items"]); assert "retrying" in out and "[REDACTED]health version OK" in out and "mask-example" not in out'
+docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
+echo 'Postsubmit private checkout, clean retry, split log masking and workspace cleanup OK'
 
 echo "[8/11] detect a divergent Git change and send it back for rework"
 conflict_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \

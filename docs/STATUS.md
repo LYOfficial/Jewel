@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 Job 原子调度与重试隔离
+
+- **已实现**：排队查询先过滤依赖和可用机器再分页，领取事务内校验标签、容量与指纹并选机。每次尝试独占 SSH 通道和工作目录，旧尝试不能续心跳、写日志、领取检出令牌或覆盖结果。检出完成或离开运行态即撤销只读令牌，日志按输出流跨分片脱敏。
+- **未实现**：进程与网络沙箱、按信任级别隔离机器、受保护分支的凭据分发。
+- **已知问题**：工作机需同步升级以支持 `workspace.open`；节点异常退出时目录可能遗留。工作流 `env` 是普通配置。
+- **测试结果**：工作区 build、81 项 Rust 测试、Clippy、fmt、双协议 Agent 与 SSE 联调通过。远端隔离 Compose 输出 `Postsubmit private checkout, clean retry, split log masking and workspace cleanup OK`，并完成真实冲突与 HTTP 503 回滚。`96bc60a` CI 成功。
+- **演示命令**：`sh scripts/e2e-demo.sh`；`cargo test --locked -p jewel-store job`。
+
 ## 2026-12-15 真实 PR 冲突与返工上限
 
 - **已实现**：匹配同仓库默认目标和 `agent/<run_id>` 的 PR 在人工打回后直接触发返工。Git 合并冲突按退出码判断，校验两端 SHA，保留开放 PR，记录冲突文件和两端版本。审校打回与冲突共享返工预算，超限进入 `NeedsHuman`。

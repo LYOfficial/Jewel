@@ -2708,6 +2708,11 @@ async fn create_run_jobs(
         .unwrap_or_else(|| "workflow".into());
     let mut created = Vec::new();
     for job in plan {
+        let mut labels = job.required_labels;
+        labels.extend(request.labels.iter().cloned());
+        labels.sort();
+        labels.dedup();
+        let labels = json!(labels).to_string();
         for instance in job.instances {
             let needs = match serde_json::to_string(&job.needs) {
                 Ok(needs) => needs,
@@ -2772,12 +2777,7 @@ async fn create_run_jobs(
                         commands: &commands,
                         env: &env,
                         step_env: &step_env,
-                        required_labels: &serde_json::to_string(if request.labels.is_empty() {
-                            &job.required_labels
-                        } else {
-                            &request.labels
-                        })
-                        .unwrap_or_else(|_| "[]".into()),
+                        required_labels: &labels,
                         trust_level: &request.trust_level,
                         runner_server_id: request.runner_server_id.as_deref(),
                         max_attempts: 3,
@@ -2808,8 +2808,6 @@ async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl Int
 #[derive(Debug, Deserialize)]
 struct JobStateRequest {
     state: String,
-    #[serde(default)]
-    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3008,8 +3006,8 @@ async fn node_session_for_server(store: &Store, server_id: &str) -> Result<NodeS
         .server(server_id)
         .await
         .map_err(|error| error.to_string())?;
-    if server.role != "worker" || server.host_key_confirmed == 0 {
-        return Err("artifact relay requires a confirmed worker server".into());
+    if server.role != "worker" || server.host_key_confirmed == 0 || server.status != "ready" {
+        return Err("a ready, confirmed worker is required".into());
     }
     let key_path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
         .map(PathBuf::from)
@@ -3110,10 +3108,12 @@ async fn update_job_state(
     Path(id): Path<String>,
     Json(request): Json<JobStateRequest>,
 ) -> impl IntoResponse {
-    match store
-        .update_job_state(&id, &request.state, request.error.as_deref())
-        .await
-    {
+    if request.state != "cancelled" {
+        return store_error(StoreError::InvalidTransition(
+            "only the dispatcher can publish execution results".into(),
+        ));
+    }
+    match store.cancel_job(&id).await {
         Ok(job) => (StatusCode::OK, Json(job)).into_response(),
         Err(error) => store_error(error),
     }
@@ -3143,7 +3143,7 @@ async fn cancel_job(State(store): State<Store>, Path(id): Path<String>) -> impl 
 async fn execute_job(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Json(request): Json<JobExecutionRequest>,
+    Json(mut request): Json<JobExecutionRequest>,
 ) -> impl IntoResponse {
     let job = match store.job(&id).await {
         Ok(job) => job,
@@ -3156,156 +3156,31 @@ async fn execute_job(
         )
             .into_response();
     }
-    if request.argv.is_empty() {
+    if request.argv.is_empty() || request.argv[0] == "__jewel_checkout__" {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "argv must contain a program"})),
         )
             .into_response();
     }
-    let server_id = match job.runner_server_id.as_deref() {
-        Some(server_id) => server_id,
-        None => {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({"error": "job has no runner server"})),
-            )
-                .into_response()
-        }
-    };
-    let server = match store.server(server_id).await {
-        Ok(server) => server,
+    request.step_env.clear();
+    if !request.allow_secrets {
+        request.env.clear();
+    }
+    let job = match store.claim_job(&id).await {
+        Ok(job) => job,
         Err(error) => return store_error(error),
     };
-    if server.role != "worker" || server.host_key_confirmed == 0 {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "runner must be a confirmed worker server"})),
-        )
-            .into_response();
-    }
-    let key_path = match std::env::var_os("JEWEL_SSH_PRIVATE_KEY") {
-        Some(path) => PathBuf::from(path),
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
-            )
-                .into_response()
-        }
-    };
-    let port = match u16::try_from(server.port) {
-        Ok(port) => port,
-        Err(_) => return store_error(StoreError::InvalidValue("server SSH port".into())),
-    };
-    let options = SshConnectOptions::with_default_timeout(
-        SshServer {
-            id: server.id.clone(),
-            host: server.host,
-            port,
-            user: server.user,
-            host_key_fingerprint: server.host_key_fingerprint,
-        },
-        key_path,
-    );
-    let mut session = match NodeSession::connect(options).await {
-        Ok(session) => session,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
-        }
-    };
-    if let Err(error) = store.claim_job(&id).await {
-        let _ = session.close().await;
-        return store_error(error);
-    }
-    let result = session
-        .request(RpcRequest {
-            id: 1,
-            method: "exec.spawn".into(),
-            params: json!({
-                "argv": request.argv,
-                "cwd": request.cwd,
-                "env": if request.allow_secrets { request.env.clone() } else { HashMap::new() },
-                "timeout_ms": 600_000_u64,
-            }),
-        })
-        .await;
-    let _ = session.close().await;
-    match result {
-        Ok(response) if response.error.is_none() => {
-            let result = response.result.clone();
-            if let Some(result_value) = result.as_ref() {
-                for (stream, key) in [("stdout", "stdout"), ("stderr", "stderr")] {
-                    if let Some(content) = result_value.get(key).and_then(serde_json::Value::as_str)
-                    {
-                        let secrets: Vec<&str> = request
-                            .env
-                            .values()
-                            .filter(|value| value.len() >= 4)
-                            .map(String::as_str)
-                            .collect();
-                        let content = redact_import_text(content, &secrets);
-                        if !content.is_empty() {
-                            let _ = store.append_job_log(&id, stream, &content).await;
-                        }
-                    }
-                }
-            }
-            let state = response
-                .result
-                .as_ref()
-                .and_then(|value| value.get("status"))
-                .and_then(serde_json::Value::as_i64)
-                .map_or(
-                    "failed",
-                    |status| if status == 0 { "succeeded" } else { "failed" },
-                );
-            let updated = store
-                .finish_job_attempt(&id, state == "succeeded", None)
-                .await
-                .map_err(store_error);
-            match updated {
-                Ok(job) => {
-                    (StatusCode::OK, Json(json!({"job": job, "result": result}))).into_response()
-                }
-                Err(error) => error,
-            }
-        }
-        Ok(response) => {
-            let _ = store
-                .finish_job_attempt(
-                    &id,
-                    false,
-                    response.error.as_ref().map(|error| error.message.as_str()),
-                )
-                .await;
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": response.error, "status": "failed"})),
-            )
-                .into_response()
-        }
-        Err(error) => {
-            let _ = store
-                .finish_job_attempt(&id, false, Some(&error.to_string()))
-                .await;
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": error.to_string(), "status": "failed"})),
-            )
-                .into_response()
-        }
+    let commands = vec![std::mem::take(&mut request.argv)];
+    // A disconnected HTTP client must not abandon the worker or its heartbeat.
+    match tokio::spawn(execute_job_claimed(store, job, commands, request, true)).await {
+        Ok(Ok((job, result))) => Json(json!({"job":job, "result":result})).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_GATEWAY, Json(json!({"error":error}))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
-/// Minimal in-process dispatcher. Jobs without an assigned worker stay queued;
-/// assigned jobs are claimed atomically and dispatched through the same SSH
-/// execution path as the explicit API. The dispatcher also requeues jobs whose
-/// heartbeat expired, making a process restart recoverable.
+/// Claim and dispatch only runnable jobs, recovering expired attempts after restart.
 async fn job_scheduler(store: Store) {
     let holder = format!("{}-{}", std::process::id(), uuid::Uuid::now_v7());
     let mut artifact_cleanup_ticks = 0_u8;
@@ -3326,14 +3201,6 @@ async fn job_scheduler(store: Store) {
         }
         if let Ok(jobs) = store.queued_jobs(16).await {
             for job in jobs {
-                let job = match if job.runner_server_id.is_none() {
-                    store.assign_job_worker(&job.id).await
-                } else {
-                    Ok(Some(job))
-                } {
-                    Ok(Some(job)) => job,
-                    Ok(None) | Err(_) => continue,
-                };
                 let commands: Vec<Vec<String>> =
                     match serde_json::from_str::<Vec<Vec<String>>>(&job.commands) {
                         Ok(commands) if !commands.is_empty() => commands,
@@ -3344,16 +3211,13 @@ async fn job_scheduler(store: Store) {
                             continue;
                         }
                     };
-                if commands.is_empty() {
-                    continue;
-                }
                 let env =
                     serde_json::from_str::<HashMap<String, String>>(&job.env).unwrap_or_default();
                 let step_env = serde_json::from_str::<Vec<HashMap<String, String>>>(&job.step_env)
                     .unwrap_or_default();
-                if store.claim_job(&job.id).await.is_err() {
+                let Ok(job) = store.claim_job(&job.id).await else {
                     continue;
-                }
+                };
                 let execution = JobExecutionRequest {
                     allow_secrets: job.trust_level == "postsubmit",
                     argv: Vec::new(),
@@ -3363,7 +3227,11 @@ async fn job_scheduler(store: Store) {
                 };
                 let execution_store = store.clone();
                 tokio::spawn(async move {
-                    let _ = execute_job_claimed(execution_store, job.id, commands, execution).await;
+                    if let Err(error) =
+                        execute_job_claimed(execution_store, job, commands, execution, false).await
+                    {
+                        tracing::warn!(%error, "job execution interrupted");
+                    }
                 });
             }
         }
@@ -3423,55 +3291,109 @@ async fn cleanup_expired_artifacts(store: &Store) {
     }
 }
 
+// Keep only an unfinished match between polls. stdout and stderr have separate tails.
+fn redact_segment(tail: &mut String, chunk: &str, secrets: &[&str], finished: bool) -> String {
+    tail.push_str(chunk);
+    let mut output = String::new();
+    let mut remaining = tail.as_str();
+    while !remaining.is_empty() {
+        if !finished
+            && secrets
+                .iter()
+                .any(|s| s.len() > remaining.len() && s.starts_with(remaining))
+        {
+            break;
+        }
+        if let Some(secret) = secrets
+            .iter()
+            .filter(|s| !s.is_empty() && remaining.starts_with(**s))
+            .max_by_key(|s| s.len())
+        {
+            output.push_str("[REDACTED]");
+            remaining = &remaining[secret.len()..];
+        } else {
+            let ch = remaining.chars().next().expect("nonempty log segment");
+            output.push(ch);
+            remaining = &remaining[ch.len_utf8()..];
+        }
+    }
+    tail.drain(..tail.len() - remaining.len());
+    output
+}
+
+#[test]
+fn log_redaction_spans_polls_and_preserves_partial_nonmatches() {
+    let secrets = ["key-prefix", "key-prefix-long", "密钥🔒"];
+    let line = "✅key-prefix-long密钥🔒key-prefix!key-pre";
+    for (cut, _) in line.char_indices() {
+        let mut tail = String::new();
+        let mut output = redact_segment(&mut tail, &line[..cut], &secrets, false);
+        output.push_str(&redact_segment(&mut tail, &line[cut..], &secrets, false));
+        output.push_str(&redact_segment(&mut tail, "", &secrets, true));
+        assert_eq!(output, "✅[REDACTED][REDACTED][REDACTED]!key-pre");
+        assert!(tail.is_empty());
+    }
+}
+
 async fn execute_job_claimed(
     store: Store,
-    id: String,
+    job: jewel_store::JobRecord,
     commands: Vec<Vec<String>>,
     request: JobExecutionRequest,
-) -> Result<(), String> {
-    let job = store.job(&id).await.map_err(|error| error.to_string())?;
-    let server_id = job
-        .runner_server_id
-        .ok_or_else(|| "job has no runner server".to_owned())?;
-    let server = store
-        .server(&server_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    if server.role != "worker" || server.host_key_confirmed == 0 {
-        let message = "runner must be a confirmed worker server".to_owned();
-        let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
-        return Err(message);
-    }
-    let key_path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
-        .map(PathBuf::from)
-        .ok_or_else(|| "JEWEL_SSH_PRIVATE_KEY is not configured".to_owned());
-    let key_path = match key_path {
-        Ok(path) => path,
-        Err(message) => {
-            let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
-            return Err(message);
-        }
-    };
-    let port = match u16::try_from(server.port) {
-        Ok(port) => port,
-        Err(_) => {
-            let message = "invalid SSH port".to_owned();
-            let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
-            return Err(message);
-        }
-    };
+    capture: bool,
+) -> Result<(jewel_store::JobRecord, jewel_node::ExecSpawnResponse), String> {
+    let attempt = job.attempts;
     let heartbeat_store = store.clone();
-    let heartbeat_id = id.clone();
+    let heartbeat_id = job.id.clone();
     let heartbeat_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
-            if heartbeat_store.heartbeat_job(&heartbeat_id).await.is_err() {
+            if heartbeat_store
+                .heartbeat_job(&heartbeat_id, attempt)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
     });
     let _heartbeat_guard = AbortOnDrop(heartbeat_task);
+    let result = async {
+        let server = job.runner_server_id.as_deref().ok_or("missing worker")?;
+        let mut session = node_session_for_server(&store, server).await?;
+        let result = run_job_steps(&store, &job, commands, request, &mut session, capture).await;
+        let _ = session.close().await;
+        result
+    }
+    .await;
+    let error = match &result {
+        Ok(output) if output.status == 0 => None,
+        Ok(output) => Some(format!("job command exited with status {}", output.status)),
+        Err(message) => Some(message.clone()),
+    };
+    let updated = store
+        .finish_job_attempt(&job.id, attempt, error.is_none(), error.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((updated, result?))
+}
+
+async fn run_job_steps(
+    store: &Store,
+    job: &jewel_store::JobRecord,
+    commands: Vec<Vec<String>>,
+    request: JobExecutionRequest,
+    session: &mut NodeSession,
+    capture: bool,
+) -> Result<jewel_node::ExecSpawnResponse, String> {
+    let id = job.id.as_str();
+    let attempt = job.attempts;
+    let mut output = jewel_node::ExecSpawnResponse {
+        status: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
     let task = store
         .task_for_run(&job.run_id)
         .await
@@ -3484,18 +3406,19 @@ async fn execute_job_claimed(
         "{public_base}/git/{}/{}.git",
         task.repository_owner, task.repository_name
     );
-    let checkout_token = if !request.allow_secrets {
-        store
-            .issue_job_git_token(&id, 600)
-            .await
-            .map_err(|error| error.to_string())?
-    } else {
-        String::new()
-    };
-    let checkout_root = format!("/tmp/jewel-jobs/{id}");
-    let mut working_cwd = request.cwd.clone();
+    let checkout_root = session
+        .request(RpcRequest {
+            id: 0,
+            method: "workspace.open".into(),
+            params: json!({"job_id":id,"attempt":attempt}),
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .result
+        .and_then(|v| v["path"].as_str().map(str::to_owned))
+        .ok_or("worker workspace unavailable")?;
+    let mut working_cwd = Some(request.cwd.clone().unwrap_or_else(|| checkout_root.clone()));
     let mut planned = Vec::new();
-    let mut step_index = 0_usize;
     for (index, argv) in commands.into_iter().enumerate() {
         if argv.first().map(String::as_str) == Some("__jewel_checkout__") {
             let reference = argv.get(1).cloned().unwrap_or_default();
@@ -3511,7 +3434,6 @@ async fn execute_job_claimed(
                 {
                     let message =
                         "actions/checkout path must be relative and stay inside the job workspace";
-                    let _ = store.finish_job_attempt(&id, false, Some(message)).await;
                     return Err(message.to_owned());
                 }
                 relative_path
@@ -3525,94 +3447,79 @@ async fn execute_job_claimed(
                 index,
                 vec!["mkdir".into(), "-p".into(), parent],
                 None,
-                request.env.clone(),
+                false,
+                HashMap::new(),
             ));
             let mut clone = vec!["git".into(), "clone".into(), "--single-branch".into()];
             if !reference.is_empty() {
                 clone.extend(["--branch".into(), reference]);
             }
-            clone.extend([clone_url.clone(), repo_dir.clone()]);
+            clone.extend(["--".into(), clone_url.clone(), repo_dir.clone()]);
             planned.push((
                 index,
                 clone,
                 Some(checkout_root.clone()),
-                request
-                    .step_env
-                    .get(step_index)
-                    .cloned()
-                    .unwrap_or_else(|| request.env.clone()),
+                true,
+                HashMap::new(),
             ));
             working_cwd = Some(repo_dir);
-            step_index += 1;
         } else {
             planned.push((
                 index,
                 argv,
                 working_cwd.clone(),
+                false,
                 request
                     .step_env
-                    .get(step_index)
+                    .get(index)
                     .cloned()
                     .unwrap_or_else(|| request.env.clone()),
             ));
-            step_index += 1;
         }
     }
-    for (index, argv, command_cwd, planned_env) in planned {
+    for (index, argv, command_cwd, checkout, planned_env) in planned {
         if argv.is_empty() {
             let message = format!("job command {index} is empty");
-            let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
             return Err(message);
         }
-        let mut session = match NodeSession::connect(SshConnectOptions::with_default_timeout(
-            SshServer {
-                id: server.id.clone(),
-                host: server.host.clone(),
-                port,
-                user: server.user.clone(),
-                host_key_fingerprint: server.host_key_fingerprint.clone(),
-            },
-            key_path.clone(),
-        ))
-        .await
+        if !store
+            .job_attempt_active(id, attempt)
+            .await
+            .map_err(|e| e.to_string())?
         {
-            Ok(session) => session,
-            Err(error) => {
-                let message = error.to_string();
-                let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
-                return Err(message);
-            }
-        };
-        if store.job_is_cancelled(&id).await.unwrap_or(false) {
-            let _ = session.close().await;
-            return Ok(());
+            return Err("job attempt no longer active".into());
         }
-        let step_env = planned_env;
-        let secrets: Vec<String> = step_env
-            .values()
-            .filter(|value| value.len() >= 4)
-            .cloned()
-            .collect();
-        // Checkout deliberately does not receive JEWEL_API_TOKEN or any other
-        // platform credential.  A private repository therefore needs an
-        // explicitly configured public/read-only Git transport for workers;
-        // never turn the service bearer token into a job secret.
-        let mut command_env = if request.allow_secrets {
-            step_env
-        } else {
-            HashMap::new()
-        };
-        if argv.first().map(String::as_str) == Some("git")
-            && argv.get(1).map(String::as_str) == Some("clone")
-            && !checkout_token.is_empty()
-        {
+        let mut command_env = planned_env;
+        let checkout_token = if checkout {
+            let token = store
+                .issue_job_git_token(id, attempt, 600)
+                .await
+                .map_err(|error| error.to_string())?;
+            command_env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
             command_env.insert("GIT_CONFIG_COUNT".into(), "1".into());
-            command_env.insert("GIT_CONFIG_KEY_0".into(), "http.extraHeader".into());
+            command_env.insert(
+                "GIT_CONFIG_KEY_0".into(),
+                format!("http.{clone_url}.extraHeader"),
+            );
             command_env.insert(
                 "GIT_CONFIG_VALUE_0".into(),
-                format!("Authorization: Bearer {checkout_token}"),
+                format!("Authorization: Bearer {token}"),
             );
-        }
+            Some(token)
+        } else {
+            None
+        };
+        let mut secrets: Vec<&str> = request
+            .env
+            .values()
+            .chain(request.step_env.iter().flat_map(|env| env.values()))
+            .filter(|value| !value.is_empty() && (capture || value.len() >= 4))
+            .map(String::as_str)
+            .collect();
+        secrets.extend(checkout_token.as_deref());
+        secrets.sort_unstable();
+        secrets.dedup();
+        let mut pending = [String::new(), String::new()];
         let result = session
             .request(RpcRequest {
                 id: index as u64 + 1,
@@ -3639,18 +3546,11 @@ async fn execute_job_claimed(
                 .unwrap_or_else(|| "node execution failed".into())),
             Err(error) => Err(error.to_string()),
         };
-        let session_id = match session_id {
-            Ok(session_id) => session_id,
-            Err(message) => {
-                let _ = session.close().await;
-                let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
-                return Err(message);
-            }
-        };
+        let session_id = session_id?;
         let mut stdout_after = 0_u64;
         let mut stderr_after = 0_u64;
         loop {
-            if store.job_is_cancelled(&id).await.unwrap_or(false) {
+            if !store.job_attempt_active(id, attempt).await.unwrap_or(false) {
                 let _ = session
                     .request(RpcRequest {
                         id: index as u64 + 10_000,
@@ -3658,8 +3558,7 @@ async fn execute_job_claimed(
                         params: json!({"session_id": &session_id}),
                     })
                     .await;
-                let _ = session.close().await;
-                return Ok(());
+                return Err("job attempt no longer active".into());
             }
             let response = session
                 .request(RpcRequest {
@@ -3679,28 +3578,37 @@ async fn execute_job_claimed(
                         .error
                         .map(|error| error.message)
                         .unwrap_or_else(|| "node execution poll failed".into());
-                    let _ = session.close().await;
-                    let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
                     return Err(message);
                 }
                 Err(error) => {
                     let message = error.to_string();
-                    let _ = session.close().await;
-                    let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
                     return Err(message);
                 }
             };
             if let Some(value) = response.result.as_ref() {
-                let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                for (stream, key) in [("stdout", "stdout"), ("stderr", "stderr")] {
-                    if let Some(content) = value.get(key).and_then(serde_json::Value::as_str) {
-                        let content = redact_import_text(content, &secret_refs);
-                        if !content.is_empty() {
-                            store
-                                .append_job_log(&id, stream, &content)
-                                .await
-                                .map_err(|error| error.to_string())?;
-                        }
+                let status = value.get("status").and_then(serde_json::Value::as_i64);
+                for (stream, tail) in ["stdout", "stderr"].into_iter().zip(&mut pending) {
+                    let chunk = value
+                        .get(stream)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let content = redact_segment(tail, chunk, &secrets, status.is_some());
+                    if capture {
+                        let target = if stream == "stdout" {
+                            &mut output.stdout
+                        } else {
+                            &mut output.stderr
+                        };
+                        target.push_str(&content);
+                    }
+                    let mut rest = content.as_str();
+                    while !rest.is_empty() {
+                        let end = rest.floor_char_boundary(1_048_576.min(rest.len()));
+                        store
+                            .append_job_log(id, attempt, stream, &rest[..end])
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        rest = &rest[end..];
                     }
                 }
                 stdout_after = value
@@ -3711,25 +3619,26 @@ async fn execute_job_claimed(
                     .get("stderr_next")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(stderr_after);
-                if let Some(status) = value.get("status").and_then(serde_json::Value::as_i64) {
-                    let _ = session.close().await;
+                if let Some(status) = status {
+                    if let Some(token) = &checkout_token {
+                        store
+                            .revoke_job_git_token(token)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
                     if status != 0 {
-                        let message = format!("job command {index} exited with status {status}");
-                        let _ = store.finish_job_attempt(&id, false, Some(&message)).await;
-                        return Err(message);
+                        output.status = i32::try_from(status).unwrap_or(-1);
+                        return Ok(output);
                     }
                     break;
                 }
+            } else {
+                return Err("missing worker poll result".into());
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
-    store
-        .finish_job_attempt(&id, true, None)
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(output)
 }
 
 #[derive(Debug, Deserialize)]

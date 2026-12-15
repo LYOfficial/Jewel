@@ -32,6 +32,15 @@ pub enum Event {
     },
     #[serde(rename = "message")]
     Message { text: String },
+    #[serde(rename = "harness.metrics")]
+    Metrics {
+        role: String,
+        harness: String,
+        steps: u32,
+        tool_parse_failures: u32,
+        edit_failures: u32,
+        loops: u32,
+    },
     #[serde(rename = "group.plan")]
     Plan {
         coder: Assignment,
@@ -173,6 +182,7 @@ pub struct Decoder {
     call: Option<(String, Option<String>)>,
     terminal: bool,
     children: Option<BTreeMap<String, ChildProgress>>,
+    measured: BTreeMap<String, u32>,
     pending_edit: Option<(String, String)>,
     conflict: bool,
     pub redactions: usize,
@@ -222,7 +232,10 @@ impl Decoder {
                             .as_deref()
                             .and_then(|id| id.split_once(':'))
                             .ok_or("missing child identity")?;
-                        if id.is_empty() || children.get(role).is_none_or(|c| c.finished) {
+                        if id.is_empty()
+                            || self.measured.contains_key(role)
+                            || children.get(role).is_none_or(|c| c.finished)
+                        {
                             return Err("inactive child");
                         }
                         if matches!(name.as_str(), "write" | "edit") {
@@ -232,6 +245,8 @@ impl Decoder {
                                 .ok_or("missing child path")?;
                             self.pending_edit = Some((role.to_owned(), path.to_owned()));
                         }
+                    } else if !self.measured.is_empty() {
+                        return Err("tool after metrics");
                     }
                     self.call = Some((name.clone(), call_id.clone()))
                 }
@@ -259,10 +274,37 @@ impl Decoder {
                     self.call = None
                 }
                 Event::Message { .. } if self.started && self.call.is_none() => {}
+                Event::Metrics {
+                    role,
+                    harness,
+                    steps,
+                    tool_parse_failures,
+                    edit_failures,
+                    loops,
+                } if self.started
+                    && self.call.is_none()
+                    && (1..=16).contains(steps)
+                    && !harness.is_empty()
+                    && harness.len() <= 128
+                    && *loops <= 1
+                    && u64::from(*tool_parse_failures)
+                        + u64::from(*edit_failures)
+                        + u64::from(*loops)
+                        <= u64::from(*steps) =>
+                {
+                    let active = match &self.children {
+                        None => matches!(role.as_str(), "planner" | "coder"),
+                        Some(children) => children.get(role).is_some_and(|c| !c.finished),
+                    };
+                    if !active || self.measured.insert(role.clone(), *steps).is_some() {
+                        return Err("invalid metrics role");
+                    }
+                }
                 Event::Plan { coder, tester }
                     if self.started
                         && self.call.is_none()
                         && self.children.is_none()
+                        && !self.measured.contains_key("coder")
                         && [coder, tester].iter().all(|v| {
                             !v.brief.trim().is_empty()
                                 && v.brief.len() <= 8000
@@ -312,7 +354,7 @@ impl Decoder {
                 Event::Conflict { .. } if self.children.is_some() && self.call.is_none() => {
                     self.conflict = true
                 }
-                Event::Finished { .. }
+                Event::Finished { steps, .. }
                     if self.started
                         && self.call.is_none()
                         && !self.conflict
@@ -320,6 +362,14 @@ impl Decoder {
                             c.len() == 2 && c.values().all(|child| child.finished)
                         }) =>
                 {
+                    // Old checkpoints contain no metrics. A new stream must cover every role.
+                    if !self.measured.is_empty()
+                        && (self.measured.len() != if self.children.is_some() { 3 } else { 1 }
+                            || !self.measured.contains_key("coder")
+                            || self.measured.values().copied().sum::<u32>() as u64 != *steps)
+                    {
+                        return Err("inconsistent metrics");
+                    }
                     self.terminal = true
                 }
                 _ => return Err("invalid agent event order"),

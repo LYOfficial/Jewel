@@ -6,6 +6,7 @@ speaks to a Jewel gateway or any OpenAI-compatible endpoint without adding a
 third-party Python dependency.
 """
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import json
 import time
 from typing import Any
@@ -13,6 +14,22 @@ from urllib import request as urlrequest
 from .events import AgentEvent, EventKind
 from .policy import ToolPolicy
 from .codec import Codec, match_lines
+
+
+@dataclass
+class LoopMetrics:
+    steps: int = 0
+    tool_parse_failures: int = 0
+    edit_failures: int = 0
+    loops: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def telemetry(self, role: str, harness: str) -> dict:
+        return dict(role=role, harness=harness, steps=self.steps, tool_parse_failures=self.tool_parse_failures,
+                    edit_failures=self.edit_failures, loops=self.loops)
+
+
 class MockModel:
     def __init__(self, responses: list[Mapping[str, Any]]): self.responses = list(responses)
     def next(self, _messages: list[dict[str, Any]], _tools: list[dict[str, Any]] | None = None) -> Mapping[str, Any]: return self.responses.pop(0) if self.responses else {"text": "done", "done": True}
@@ -21,13 +38,14 @@ class MockModel:
 class HttpModel:
     """Synchronous OpenAI-compatible model client for the worker process."""
 
-    def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 120.0, gateway_token: str = "", run_id: str = "") -> None:
+    def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 120.0, gateway_token: str = "", run_id: str = "", benchmark: bool = False) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
         self.gateway_token = gateway_token
         self.run_id = run_id
+        self.benchmark = benchmark
         if gateway_token and not run_id:
             raise ValueError("gateway calls require a run id")
 
@@ -50,6 +68,9 @@ class HttpModel:
         with urlrequest.urlopen(request, timeout=self.timeout) as response:
             value = json.load(response)
         usage = value.get("usage") or {}
+        if self.benchmark and (value.get('stop_reason') == 'max_tokens' or
+                               (value.get('choices') and value['choices'][0].get('finish_reason') in ('length', 'content_filter'))):
+            return {'malformed': True, 'usage': usage}
         if isinstance(value.get("content"), list):
             if value.get('stop_reason') == 'max_tokens':
                 raise ValueError('incomplete model response')
@@ -98,7 +119,10 @@ def run_loop(
     max_tokens: int | None = None,
     codec: Codec | None = None,
     complete: Callable[[], bool] | None = None,
+    metrics: LoopMetrics | None = None,
 ) -> list[AgentEvent]:
+    if metrics is None:
+        metrics = LoopMetrics()
     events: list[AgentEvent] = []
     def emit(kind: EventKind, **data: Any) -> None:
         event = AgentEvent(kind, run_id, data)
@@ -130,6 +154,7 @@ def run_loop(
                     raise RuntimeError('context budget exhausted')
                 # Drop a complete call/result pair or a single correction, never the original task.
                 del messages[2:4 if messages[2]['role'] == 'assistant' else 3]
+        metrics.steps += 1
         raw = response = model.next(messages, tool_schemas)
         if cancelled is not None and cancelled():
             emit(EventKind.ERROR, error="cancelled")
@@ -139,18 +164,29 @@ def run_loop(
         usage = response.get("usage") or {}
         totals["input_tokens"] += int(usage.get("input_tokens", usage.get("prompt_tokens", 0)))
         totals["output_tokens"] += int(usage.get("output_tokens", usage.get("completion_tokens", 0)))
+        metrics.input_tokens = totals['input_tokens']
+        metrics.output_tokens = totals['output_tokens']
         if max_tokens is not None and sum(totals.values()) > max_tokens:
             raise RuntimeError("agent token budget exhausted")
+        matching = False
         try:
             if raw.get('malformed'):
                 raise ValueError('invalid JSON arguments')
             if codec:
                 response = codec.decode(raw, count)
-                if raw.get('tool') in ('apply_patch', 'unified_diff'):
+                if response.get('tool') == 'edit' and codec.edit in ('apply_patch', 'unified_diff'):
+                    matching = True
                     policy.check('edit', count)
                     policy.check('read', count)
                     response['args'] = match_lines(response['args'], tools['read'](response['args']['path']))
+        except PermissionError:
+            metrics.tool_parse_failures += 1
+            raise
         except (ValueError, FileNotFoundError):
+            if matching:
+                metrics.edit_failures += 1
+            else:
+                metrics.tool_parse_failures += 1
             if not codec or corrections >= 2:
                 raise
             corrections += 1
@@ -167,16 +203,23 @@ def run_loop(
             call_id = response.get("call_id")
             signature = json.dumps([name, args], sort_keys=True)
             if recent[-2:] == [signature, signature]:
+                metrics.loops += 1
                 raise RuntimeError('repeated tool call')
             recent.append(signature)
             emit(EventKind.TOOL_REQUESTED, name=name, args=args, call_id=call_id)
             try:
                 result = tools[name](**args)
             except (ValueError, FileNotFoundError):
+                if name == 'edit':
+                    metrics.edit_failures += 1
                 if not codec or name != 'edit' or corrections >= 2:
+                    emit(EventKind.TOOL_RESULT, name=name, result={'error': 'Tool failed.'}, call_id=call_id)
                     raise
                 corrections += 1
                 result = {'error': 'Edit failed. Read the current file and retry with exact context.'}
+            except Exception:
+                emit(EventKind.TOOL_RESULT, name=name, result={'error': 'Tool failed.'}, call_id=call_id)
+                raise
             emit(EventKind.TOOL_RESULT, name=name, result=result, call_id=call_id)
             if complete and complete():
                 emit(EventKind.RUN_FINISHED, steps=count + 1, usage=totals)

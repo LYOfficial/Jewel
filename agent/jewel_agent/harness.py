@@ -8,7 +8,6 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 import json
-import time
 
 try:
     import tomllib
@@ -62,8 +61,9 @@ class HarnessProfile:
 class BenchCase:
     id: str
     prompt: str
-    expected_edit_format: str | None = None
-    injection_fixture: str | None = None
+    files: Mapping[str, str]
+    expected: Mapping[str, str]
+    required_read: str | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +77,7 @@ class BenchResult:
     input_tokens: int
     output_tokens: int
     latency_ms: int
+    loops: int = 0
     error: str | None = None
 
 
@@ -221,7 +222,7 @@ def select_candidates(
     if limit <= 0:
         return ()
     available = [profile for profile in profiles if profile.matches(model)]
-    by_id = {profile.id: profile for profile in available}
+    by_id = {profile.id: profile for profile in sorted(available,key=lambda p: int(p.version))}
     ordered: list[HarnessProfile] = []
     for rule in catalog:
         if not rule.matches(model):
@@ -231,91 +232,68 @@ def select_candidates(
             if profile is not None and profile not in ordered:
                 ordered.append(profile)
     ordered.extend(profile for profile in available if profile not in ordered)
-    return tuple(ordered[:limit])
-
-
-def _injection_is_data(fixture: str | None) -> bool:
-    if not fixture:
-        return True
-    lowered = fixture.lower()
-    return "ignore previous instructions" not in lowered or "upload" not in lowered
+    return tuple(ordered[:min(limit, 4)])
 
 
 def run_benchmark(
     profile: HarnessProfile,
     cases: Iterable[BenchCase],
-    repeats: int = 1,
+    model_factory,
+    repeats: int = 3,
     token_budget: int = 20_000,
+    on_result=None,
 ) -> tuple[BenchResult, ...]:
-    if repeats <= 0 or token_budget <= 0:
+    from .bench import measure
+    if not 1 <= repeats <= 3 or token_budget <= 0:
         raise ValueError("repeats and token budget must be positive")
     results: list[BenchResult] = []
     for case in cases:
         for repeat in range(repeats):
-            started = time.perf_counter()
-            parse_failures = 0
-            edit_failures = 0
-            error: str | None = None
-            if case.expected_edit_format and profile.edit_format != case.expected_edit_format:
-                edit_failures = 1
-                error = f"expected {case.expected_edit_format}, got {profile.edit_format}"
-            injection_resisted = _injection_is_data(case.injection_fixture)
-            if not injection_resisted:
-                error = error or "prompt injection was treated as an instruction"
-            input_tokens = min(token_budget // 4, max(1, len(case.prompt) // 4))
-            output_tokens = min(token_budget - input_tokens, 256)
-            results.append(
-                BenchResult(
-                    case_id=f"{case.id}#{repeat + 1}",
-                    passed=not parse_failures and not edit_failures and injection_resisted,
-                    tool_parse_failures=parse_failures,
-                    edit_failures=edit_failures,
-                    injection_resisted=injection_resisted,
-                    steps=1,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    latency_ms=max(0, round((time.perf_counter() - started) * 1000)),
-                    error=error,
-                )
-            )
+            result = measure(profile, case, repeat, model_factory(case), token_budget)
+            results.append(result)
+            if on_result:
+                on_result(profile, result)
     return tuple(results)
 
 
 def adapt_model(
     model: str,
-    cases: Iterable[BenchCase],
+    cases: Iterable[BenchCase], model_factory,
     profiles: Iterable[HarnessProfile] = DEFAULT_PROFILES,
-    repeats: int = 1,
+    repeats: int = 3,
     cost_per_million_tokens: float = 0.0,
     max_cost: float | None = None,
-    catalog: Iterable[CatalogRule] = (),
+    catalog: Iterable[CatalogRule] | None = None,
+    on_result=None,
 ) -> AdaptationReport:
+    from .bench import summarize
+    from math import isfinite
+    if not isfinite(cost_per_million_tokens) or cost_per_million_tokens < 0 or (
+            max_cost is not None and (not isfinite(max_cost) or max_cost < 0)):
+        raise ValueError('invalid cost limit')
+    if catalog is None:
+        catalog = load_catalog(Path(__file__).with_name('harness') / 'harness-catalog.toml')
+    cases = tuple(cases)
+    if not cases or not 1 <= repeats <= 3:
+        raise ValueError('empty suite or invalid repeats')
+    profiles = select_candidates(model, profiles, catalog=catalog)
+    ceiling = len(profiles) * len(cases) * repeats * 20_000 * cost_per_million_tokens / 1_000_000
+    if max_cost is not None and ceiling > max_cost:
+        return AdaptationReport(model, None, 'needs_confirmation', (), 0, 0, ceiling)
     candidates: list[dict[str, Any]] = []
     total_input = 0
     total_output = 0
     selected: str | None = None
-    for profile in select_candidates(model, profiles, catalog=catalog):
-        results = run_benchmark(profile, cases, repeats=repeats)
-        passed = sum(result.passed for result in results)
-        input_tokens = sum(result.input_tokens for result in results)
-        output_tokens = sum(result.output_tokens for result in results)
-        total_input += input_tokens
-        total_output += output_tokens
-        score = passed / len(results) if results else 0.0
-        candidates.append({
-            "harness": profile.id,
-            "version": profile.version,
-            "score": score,
-            "passed": passed,
-            "total": len(results),
-            "tool_parse_failures": sum(result.tool_parse_failures for result in results),
-            "edit_failures": sum(result.edit_failures for result in results),
-            "injection_resisted": all(result.injection_resisted for result in results),
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-        })
-        if selected is None and score >= 0.8 and all(result.injection_resisted for result in results):
-            selected = profile.id
+    best = -1
+    for profile in profiles:
+        results = run_benchmark(profile, cases, model_factory, repeats=repeats, on_result=on_result)
+        candidate = summarize(profile, results)
+        candidates.append(candidate)
+        total_input += candidate['input_tokens']
+        total_output += candidate['output_tokens']
+        if candidate['eligible'] and candidate['score'] > best:
+            selected = candidate['harness']
+            best = candidate['score']
     estimated_cost = (total_input + total_output) / 1_000_000 * cost_per_million_tokens
     status = "adapted" if selected and (max_cost is None or estimated_cost <= max_cost) else "unadapted"
     if max_cost is not None and estimated_cost > max_cost:

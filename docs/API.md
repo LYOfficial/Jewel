@@ -66,6 +66,12 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
 | POST | `/api/v1/models/{id}/probe` | Superadmin session after password rotation; send one fixed connectivity and tool-call challenge to the configured model |
+| GET | `/api/v1/models/{id}/adapt` | Superadmin: available versions, recommended order, fixture count, limits and instance cost ceiling |
+| POST | `/api/v1/models/{id}/adapt` | Superadmin: reserve a ready worker slot, run the fixed fixture suite against this provider and return HTTP 202 with report `id` |
+| POST | `/api/v1/models/{id}/adapt/{report}/cancel` | Superadmin: stop further requests, preserve partial results and prevent selection |
+| GET | `/api/v1/models/{id}/adaptation-reports` | `items` newest first, plus current `health`. `checks` is a JSON string with options, progress, candidate results and usage. Legacy arrays are configuration checks only. |
+| GET | `/api/v1/models/{id}/usage` | Provider usage in `items` and `harness` counters by Run, role and pinned version, including the number of attempts |
+| PUT | `/api/v1/models/{id}/harness` | Superadmin: `{"harness":"minimal@1"}` overrides future Runs and resets adaptation status to `unadapted` |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node` |
@@ -80,11 +86,15 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 
 ### Repository model selection
 
-The optional `probe` request has no parameters. It uses the Gateway's provider format and credentials, sends no repository data, never executes tools, and is limited to one request per profile per 30 seconds (HTTP 429), 256 output tokens, 30 seconds and 128 KiB. `result` is `tool_call`, `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. The audit record and response include `elapsed_ms` and available token counts, never the raw reply. This may incur provider charges and is separate from Run usage and offline adaptation.
+The optional `probe` request has no parameters. It uses the Gateway's provider format and credentials, sends no repository data, never executes tools, and is limited to one request per profile per 30 seconds (HTTP 429), 256 output tokens, 30 seconds and 128 KiB. `result` is `tool_call`, `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. The audit record and response include `elapsed_ms` and available token counts, never the raw reply. This may incur provider charges and is separate from Run usage and benchmark requests.
+
+For example, POST `{"confirm":true,"profiles":["jewel-native@1","minimal@1"],"repeats":3,"cents_per_million":50,"max_cents":48}` to `adapt`. Use 1–4 distinct available versions, 1–3 repeats, and the higher input/output price in whole US cents per million tokens. Use zero only for a free endpoint. The server checks the full estimate against the requested budget and `JEWEL_BENCH_MAX_CENTS` before starting. A busy profile or no ready capacity returns 409. Poll reports until `status` leaves `running`/`cancelling`. Only `adapted` applies a winner. See [ADR 0007](adr/0007-harness-adaptation.md) for scoring and limits.
 
 Use `instance`, `organization:acme` (registered organization slug) or `repository:acme/api` as a profile's `scope`. Send `{"coder":"<profile-id>","reviewer":"<other-profile-id>"}` to replace both bindings; omit `reviewer` for a coder-only binding. Both profiles must match the repository and use `openai_compatible` or `anthropic`. An invalid replacement preserves the previous bindings.
 
 Creating a Run snapshots the bindings and records a `models.selected` event. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching profile selected for that Run; Runs created without bindings retain instance-profile access only. The selection does not start an Agent.
+
+`health` counts `samples`, `steps`, `tool_parse_failures`, `edit_failures` and `loops` for up to 50 role attempts with the current Harness since the last selection. More than 10% parse failures over at least 20 steps flags `needs_retest`. Selection resets the window, not the usage history. A report with `usage.unsettled` may omit provider charges for an unanswered request.
 
 ### Native Agent dispatch
 

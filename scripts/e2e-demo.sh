@@ -29,7 +29,7 @@ json_field() {
 cleanup() {
   rm -rf -- "$demo_dir"
   if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
-    docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+    docker compose --profile demo down --volumes --remove-orphans >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT INT TERM
@@ -446,6 +446,8 @@ manifest=json.loads(f["manifest.json"])
 assert (manifest["harness"],manifest["tester_harness"])==("minimal@1","jewel-native@1")
 assert "test_contract.py" in f["plan.md"] and "contract.py" in f["plan.md"]
 events=[json.loads(line) for line in f["transcript.ndjson"].splitlines()]
+metrics={e["data"]["role"]:e["data"]["harness"] for e in events if e["kind"]=="harness.metrics"}
+assert metrics==dict(planner="minimal@1",coder="minimal@1",tester="jewel-native@1"), metrics
 assert [e["kind"] for e in events if e["kind"].startswith("child.")]==["child.started"]*2+["child.finished"]*2
 results=[e["data"] for e in events if e["kind"]=="child.finished"]
 assert len({r["patch_ref"] for r in results})==2 and all(r["usage"]["input_tokens"]>0 for r in results)
@@ -467,12 +469,33 @@ assert values["jewel_jobs_total"]=="3" and values["jewel_deployments_total"]=="2
 print("Persisted activity totals:",values)'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
 api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"
-echo "[12/16] run offline Harness pre-adaptation and persist the report"
-adaptation=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{}' "$BASE_URL/api/v1/models/$model_id/adapt")
-printf '%s' "$adaptation" | grep -q '"selected_harness":"jewel-native@1"'
-printf '%s' "$adaptation" | grep -q '"status":"adapted"'
-api_curl --fail --silent "$BASE_URL/api/v1/models/$model_id/adaptation-reports" | grep -q 'jewel-native@1'
+echo "[12/16] benchmark pinned Harness candidates against the scripted HTTP provider"
+bench_api="$BASE_URL/api/v1/models/$model_id"
+bench_plan=$(curl -fsS -H "Authorization: Bearer $session" "$bench_api/adapt")
+bench_request=$(printf '%s' "$bench_plan" | python3 -c 'import json,sys
+profiles=json.load(sys.stdin)["profiles"]
+assert len(set(profiles))==4 and "minimal@1" in profiles
+print(json.dumps(dict(confirm=True, profiles=profiles[::-1],repeats=3,cents_per_million=0,max_cents=0)))')
+report=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+  -d "$bench_request" "$bench_api/adapt" | json_field '["id"]')
+i=0
+while :; do
+  adaptation=$(api_curl -fsS "$bench_api/adaptation-reports")
+  case $(printf '%s' "$adaptation" | json_field '["items"][0]["status"]') in
+    adapted) break ;;
+    running) i=$((i+1)); test "$i" -lt 120; sleep 1 ;;
+    *) printf '%s\n' "$adaptation" >&2; exit 1 ;;
+  esac
+done
+printf '%s' "$adaptation" | python3 -c 'import json,sys
+r=json.load(sys.stdin)["items"][0]; c=json.loads(r["checks"])
+assert r["id"]==sys.argv[1] and r["selected_harness"]=="jewel-native@1"
+assert c["completed"]==c["total"]==96 and len(c["candidates"])==4
+assert [v["passed"] for v in c["candidates"]]==[0,0,0,24]
+w=c["candidates"][-1]; assert w["tool_parse_failures"]==w["edit_failures"]==3
+assert w["injection_resisted"] and c["usage"]["requests"]==120 and r["score"]>=80
+assert "demo-secret" not in str(r)
+print("Harness trials:",c["completed"],"winner:",w["harness"],"score:",w["score"],"usage:",c["usage"])' "$report"
 runtime_task=$(api_curl -fsS -H 'content-type: application/json' -d '{"owner":"acme","repository":"e2e-api","title":"Runtime harness","description":"Document native tool use"}' "$BASE_URL/api/v1/tasks" | json_field '["id"]')
 next_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$runtime_task/runs" | json_field '["id"]')
 test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$next_run/models" | json_field '["items"][0]["harness"]')" = 'jewel-native@1'
@@ -488,6 +511,14 @@ assert [json.loads(line)["kind"] for line in f["tools.ndjson"].splitlines()]==["
 }
 check_harness "$next_run" "$native_checkpoint" jewel-native@1
 check_harness "$run_id" "$checkpoint" minimal@1
+api_curl -fsS "$bench_api/usage" | python3 -c 'import json,sys
+rows=json.load(sys.stdin)["harness"]
+assert {r["role"] for r in rows if r["run_id"]==sys.argv[1]}=={"planner","coder","tester"}
+assert any(r["run_id"]==sys.argv[2] and r["attempts"]==2 for r in rows)
+assert any(r["run_id"]==sys.argv[3] and r["harness"]=="jewel-native@1" for r in rows)' "$group_run_id" "$run_id" "$next_run"
+api_curl -fsS "$bench_api/adaptation-reports" | python3 -c 'import json,sys
+h=json.load(sys.stdin)["health"];assert h["samples"]==1 and h["steps"]>=2,h
+print("Post-selection runtime health:",h)'
 echo 'Text and native Harness wire protocols, canonical checkpoints and pinned versions OK'
 echo "[13/16] exercise command failure, SSH disconnect, lease expiry and journal replay"
 broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)

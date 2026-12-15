@@ -177,6 +177,21 @@ def exercise(directory, provider, node, base):
     reviewer = register("reviewer", "organization:acme")['id']
     other = register("other", "repository:acme/other")['id']
     fallback = register("fallback", "instance")['id']
+    bench = f'models/{fallback}/adapt'
+    expect_error(403, bench)
+    plan = api(bench, token=admin)
+    assert len(plan['available']) >= 6 and len(plan['profiles']) == 4
+    trial = dict(confirm=True, repeats=3, profiles=plan['profiles'], cents_per_million=0, max_cents=0)
+    expect_error(403, bench, trial)
+    for change in [dict(confirm=False), dict(repeats=0), dict(cents_per_million=1),
+                   dict(profiles=['minimal@1']*2), dict(profiles=plan['available']), dict(profiles=['missing@1'])]:
+        expect_error(400, bench, {**trial, **change}, token=admin)
+    expect_error(409, bench, trial, token=admin)  # no worker
+    assert api(bench+'ation-reports')['items'] == []
+    harness = f'models/{fallback}/harness'
+    expect_error(403, harness, dict(harness='minimal@1'), method='PUT')
+    assert api(harness, dict(harness='minimal@1'), token=admin, method='PUT')['harness']=='minimal@1'
+    print('Harness admin, confirmation, cost, capacity and override checks OK')
     expect_error(403, models, dict(coder=reviewer), method="PUT")
     expect_error(409, f"models/{reviewer}/tokens", dict(run_id=run))
     previous = None
@@ -244,7 +259,8 @@ def exercise(directory, provider, node, base):
             if poll["status"] is not None:
                 assert poll["status"] == 0, output
                 assert [json.loads(line)["kind"] for line in output.splitlines()] == [
-                    "run.started", "tool.requested", "tool.result", "message", "run.finished"]
+                    "run.started", "tool.requested", "tool.result", "message", "harness.metrics", "run.finished"]
+                assert json.loads(output.splitlines()[-2])['data'] == dict(role='coder',harness='jewel-native@1',steps=2,tool_parse_failures=0,edit_failures=0,loops=0)
                 assert (work / "version.txt").read_text() == protocol
                 usage = api(path + "/usage")["items"]
                 assert usage == [dict(run_id=run, model_id=profile["id"], input_tokens=22, output_tokens=14, requests=2)], usage

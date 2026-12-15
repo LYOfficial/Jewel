@@ -10,7 +10,7 @@ from typing import Any
 
 from .checkpoint import redact, write_checkpoint
 from .events import AgentEvent, EventKind
-from .loop import HttpModel, MockModel, run_loop
+from .loop import HttpModel, LoopMetrics, MockModel, run_loop
 from .policy import ToolPolicy
 from .tools import WorkspaceTools
 from .codec import Codec
@@ -70,9 +70,20 @@ def main() -> int:
             from .group import run_group
             plan = run_group(task, tools.root, model, _schemas, emit)
         else:
-            run_loop(run_id, model, policy, mapping, prompt, int(task.get("max_steps", 16)),
-                     max_seconds=task.get("max_seconds"), max_tokens=task.get("max_tokens"),
-                     codec=codec, on_event=emit)
+            metrics = LoopMetrics()
+
+            def forward(event):
+                if event.kind != EventKind.RUN_FINISHED:
+                    emit(event)
+
+            try:
+                events = run_loop(run_id, model, policy, mapping, prompt, int(task.get("max_steps", 16)),
+                                  max_seconds=task.get("max_seconds"), max_tokens=task.get("max_tokens"),
+                                  codec=codec, on_event=forward, metrics=metrics)
+            finally:
+                if metrics.steps:
+                    emit(AgentEvent(EventKind.HARNESS_METRICS, run_id, metrics.telemetry('coder', harness)))
+            emit(events[-1])
         if task.get("checkpoint_dir"):
             write_checkpoint(task["checkpoint_dir"], {
                 "transcript": transcript, "tools": [e for e in transcript if e["kind"].startswith("tool.")],

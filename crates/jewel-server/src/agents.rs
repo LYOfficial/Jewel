@@ -127,12 +127,12 @@ async fn chat(
     .await
 }
 
-struct Worker {
-    session: NodeSession,
-    next: u64,
+pub(super) struct Worker {
+    pub(super) session: NodeSession,
+    pub(super) next: u64,
 }
 impl Worker {
-    async fn rpc<T: serde::de::DeserializeOwned>(
+    pub(super) async fn rpc<T: serde::de::DeserializeOwned>(
         &mut self,
         method: &'static str,
         params: Value,
@@ -221,6 +221,19 @@ impl Worker {
                 .map_err(anyhow::Error::msg)?
             {
                 match &event.event {
+                    WireEvent::Metrics { role, harness, .. } => {
+                        let expected = match role.as_str() {
+                            "tester" => endpoint.tester_harness.as_ref(),
+                            "planner" if endpoint.tester_harness.is_some() && !planned => {
+                                Some(&model.harness)
+                            }
+                            "coder" if planned == endpoint.tester_harness.is_some() => {
+                                Some(&model.harness)
+                            }
+                            _ => None,
+                        };
+                        ensure!(expected == Some(harness), "unexpected telemetry snapshot");
+                    }
                     WireEvent::Plan { .. } => {
                         ensure!(endpoint.tester_harness.is_some(), "unexpected group");
                         planned = true;

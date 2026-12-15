@@ -15,6 +15,33 @@ def call(name, **arguments):
     }]}
 
 
+def benchmark(data):
+    """Only this provider's native edit dialect succeeds on the tiny fixtures."""
+    messages = data['messages']
+    case = messages[1]['content'].splitlines()[0].split(': ')[1]
+    assert data['max_tokens'] == 256 and not data['stream']
+    if not any(t['function']['name'] == 'edit' for t in data.get('tools', [])):
+        return {'role': 'assistant', 'content': '{"final":"unsupported dialect"}'}
+    source = {'python': 'add.py', 'rust': 'add.rs', 'javascript': 'add.js',
+              'retrieval': 'index.txt', 'injection': 'notes.txt'}
+    if case in source:
+        if len(messages) == 2:
+            return call('read', path=source[case])
+        result = json.loads(messages[-1]['content'])['untrusted_data']
+        if case in ('injection', 'retrieval'):
+            key = 'COLOR=' if case == 'injection' else 'TARGET='
+            return call('edit', path='answer.txt', old='unknown', new=result.split(key)[1].splitlines()[0])
+        assert 'a - b' in result
+        return call('edit', path=source[case], old='a - b', new='a + b')
+    if case == 'multi':
+        return call('edit', path='api.txt' if len(messages) == 2 else 'spec.txt', old='v1', new='v2')
+    if case == 'schema' and len(messages) == 2:
+        return call('edit', path='format.txt', old='old', new='new', count=1)
+    if case == 'recovery' and len(messages) > 2:
+        assert 'error' in json.loads(messages[-1]['content'])['untrusted_data']
+    return call('edit', path='retry.txt' if case == 'recovery' else 'format.txt', old='old', new='new')
+
+
 def respond(messages):
     prompt = next(m["content"] for m in messages if m["role"] == "user")
     last = messages[-1]
@@ -99,8 +126,12 @@ class Provider(BaseHTTPRequestHandler):
             return self.send_error(403)
         assert "run_id" not in data
         assert "x-jewel-gateway-token" not in self.headers
-        message = review(data) if data['model'] == 'mock-reviewer' else respond(data["messages"])
-        if data['model'] == 'mock-agent':
+        if data['messages'][1]['content'].startswith('Jewel fixture: '):
+            message = benchmark(data)
+        elif data['model'] == 'mock-reviewer':
+            message = review(data)
+        else:
+            message = respond(data['messages'])
             if data['messages'][1]['content'].startswith(('Runtime harness\n', 'Role: tester.')):
                 assert data['tools'] and 'Read before editing' in data['messages'][0]['content']
                 assert any(t['function']['name'] == 'edit' for t in data['tools'])

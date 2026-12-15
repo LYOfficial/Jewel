@@ -10,7 +10,7 @@ import time
 from .codec import Codec
 from .events import AgentEvent, EventKind as Kind
 from .harness import pinned_profile
-from .loop import HttpModel, run_loop
+from .loop import HttpModel, LoopMetrics, run_loop
 from .policy import ToolPolicy
 from .tools import WorkspaceTools
 
@@ -58,9 +58,14 @@ def run_group(task, root, planner, schemas, emit):
                     emit(event)
                 pending = None
 
-        events = run_loop(run, model, ToolPolicy.from_names(mapping), mapping, prompt,
-                          codec=Codec(pinned_profile(harness), schemas(list(mapping))),
-                          max_seconds=deadline - time.monotonic(), on_event=forward, complete=done)
+        metrics = LoopMetrics()
+        try:
+            events = run_loop(run, model, ToolPolicy.from_names(mapping), mapping, prompt,
+                              codec=Codec(pinned_profile(harness), schemas(list(mapping))), metrics=metrics,
+                              max_seconds=deadline - time.monotonic(), on_event=forward, complete=done)
+        finally:
+            if metrics.steps:
+                send(Kind.HARNESS_METRICS, **metrics.telemetry(role, harness))
         if not done():
             raise ValueError('missing structured result')
         final = events[-1].data

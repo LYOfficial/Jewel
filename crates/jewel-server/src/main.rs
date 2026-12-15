@@ -32,11 +32,11 @@ use jewel_node::{
 };
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
-    CreateArtifactInput, CreateDeploymentInput, CreateExternalIdentityInput,
-    CreateHarnessAdaptationReportInput, CreateImportItemInput, CreateImportJobInput,
-    CreateIssueCommentInput, CreateIssueInput, CreateJobInput, CreateModelProfileInput,
-    CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput, CreateServerInput,
-    CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError, UpdateIssueInput,
+    CreateArtifactInput, CreateDeploymentInput, CreateExternalIdentityInput, CreateImportItemInput,
+    CreateImportJobInput, CreateIssueCommentInput, CreateIssueInput, CreateJobInput,
+    CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput,
+    CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError,
+    UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,7 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
+mod adaptation;
 mod agents;
 mod checkpoints;
 mod merge_pool;
@@ -126,6 +127,7 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    adaptation::flag_changes(&store).await?;
     if let Some(password) = store
         .ensure_bootstrap_admin()
         .await
@@ -308,7 +310,18 @@ async fn serve() -> Result<()> {
             "/api/v1/repositories/{owner}/{repo}/models",
             get(repository_models).put(set_repository_models),
         )
-        .route("/api/v1/models/{id}/adapt", post(adapt_model))
+        .route(
+            "/api/v1/models/{id}/adapt",
+            get(adaptation::plan).post(adaptation::start),
+        )
+        .route(
+            "/api/v1/models/{id}/adapt/{report}/cancel",
+            post(adaptation::cancel),
+        )
+        .route(
+            "/api/v1/models/{id}/harness",
+            axum::routing::put(adaptation::choose),
+        )
         .route("/api/v1/models/{id}/probe", post(model_probe::probe))
         .route("/api/v1/models/{id}/tokens", post(issue_model_token))
         .route(
@@ -359,6 +372,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     tokio::spawn(agents::scheduler(store.clone()));
+    tokio::spawn(adaptation::cleanup(store.clone()));
     tokio::spawn(reviewer::scheduler(store.clone()));
     tokio::spawn(merge_pool::scheduler(store.clone()));
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
@@ -2052,6 +2066,13 @@ async fn create_model(
     State(store): State<Store>,
     Json(request): Json<CreateModelRequest>,
 ) -> impl IntoResponse {
+    if request.adaptation_status != "unadapted"
+        || !adaptation::available(&request.model, &request.harness)
+    {
+        return store_error(StoreError::InvalidValue(
+            "请选择可用的 Harness 版本，新模型状态必须为未适配".into(),
+        ));
+    }
     let id = uuid::Uuid::now_v7().to_string();
     let last4 = request
         .api_key
@@ -2112,85 +2133,6 @@ async fn model_key(store: &Store, id: &str) -> Result<String, StoreError> {
         .map_err(|_| StoreError::Encryption)?;
     let key = configured_master_key()?.open(&bytes, b"model-profile-api-key")?;
     String::from_utf8(key).map_err(|_| StoreError::Encryption)
-}
-
-async fn adapt_model(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    let model = match store.model_profile(&id).await {
-        Ok(model) => model,
-        Err(error) => return store_error(error),
-    };
-    let base_url_ok =
-        model.base_url.starts_with("http://") || model.base_url.starts_with("https://");
-    let model_name_ok = !model.model.trim().is_empty();
-    let protocol_ok = matches!(model.protocol.as_str(), "openai_compatible" | "anthropic");
-    let checks = json!([
-        {
-            "id": "base_url",
-            "passed": base_url_ok,
-            "message": if base_url_ok { "Base URL 使用受支持的 HTTP 协议" } else { "Base URL 必须使用 http 或 https" }
-        },
-        {
-            "id": "model_name",
-            "passed": model_name_ok,
-            "message": if model_name_ok { "模型标识已填写" } else { "模型标识为空" }
-        },
-        {
-            "id": "protocol",
-            "passed": protocol_ok,
-            "message": if protocol_ok { "协议属于已知适配器" } else { "协议暂不支持离线预适配" }
-        }
-    ]);
-    let score = [base_url_ok, model_name_ok, protocol_ok]
-        .into_iter()
-        .filter(|passed| *passed)
-        .count() as i64;
-    let selected_harness = if score == 3 {
-        "jewel-native@1"
-    } else if score == 2 {
-        "edit-apply-patch@1"
-    } else {
-        "minimal@1"
-    };
-    let status = if score == 3 {
-        "adapted"
-    } else {
-        "needs_retest"
-    };
-    let checks_text = match serde_json::to_string(&checks) {
-        Ok(value) => value,
-        Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
-    };
-    if let Err(error) = store
-        .update_model_adaptation(&id, selected_harness, status)
-        .await
-    {
-        return store_error(error);
-    }
-    let report_id = uuid::Uuid::now_v7().to_string();
-    let updated_model = match store.model_profile(&id).await {
-        Ok(model) => model,
-        Err(error) => return store_error(error),
-    };
-    match store
-        .create_harness_adaptation_report(
-            &report_id,
-            &CreateHarnessAdaptationReportInput {
-                model_id: &id,
-                selected_harness,
-                status,
-                score,
-                checks: &checks_text,
-            },
-        )
-        .await
-    {
-        Ok(report) => (
-            StatusCode::OK,
-            Json(json!({"model": updated_model, "report": report})),
-        )
-            .into_response(),
-        Err(error) => store_error(error),
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2292,8 +2234,8 @@ async fn revoke_model_token(
 }
 
 async fn model_usage(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.model_usage(&id).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+    match tokio::try_join!(store.model_usage(&id), store.harness_usage(&id)) {
+        Ok((items, harness)) => Json(json!({"items": items,"harness":harness})).into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -2425,8 +2367,11 @@ async fn list_adaptation_reports(
     State(store): State<Store>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match store.harness_adaptation_reports(&id).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+    match tokio::try_join!(
+        store.harness_adaptation_reports(&id),
+        store.harness_health(&id)
+    ) {
+        Ok((items, health)) => Json(json!({"items": items,"health":health})).into_response(),
         Err(error) => store_error(error),
     }
 }

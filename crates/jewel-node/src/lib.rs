@@ -870,11 +870,16 @@ impl NodeConnection {
                 None => invalid_params_response(request.id, "invalid edited file".into()),
             };
         }
-        if request.method == "agent.run" {
+        if request.method == "agent.run" || request.method == "bench.run" {
             let Some(root) = &self.workspace else {
                 return invalid_params_response(request.id, "workspace required".into());
             };
-            let repo = root.join("repo");
+            let bench = request.method == "bench.run";
+            let repo = if bench {
+                root.clone()
+            } else {
+                root.join("repo")
+            };
             if !repo.is_dir() || repo.is_symlink() {
                 return invalid_params_response(request.id, "missing checkout".into());
             }
@@ -892,19 +897,29 @@ impl NodeConnection {
                 return invalid_params_response(request.id, "task too large".into());
             }
             let exec = ExecSpawnRequest {
-                argv: [
-                    "python3",
-                    "-I",
-                    "-m",
-                    "jewel_agent.cli",
-                    "run",
-                    "--task-file",
-                    "-",
-                ]
-                .map(String::from)
-                .into(),
+                argv: if bench {
+                    ["python3", "-I", "-m", "jewel_agent.bench"]
+                        .map(String::from)
+                        .into()
+                } else {
+                    [
+                        "python3",
+                        "-I",
+                        "-m",
+                        "jewel_agent.cli",
+                        "run",
+                        "--task-file",
+                        "-",
+                    ]
+                    .map(String::from)
+                    .into()
+                },
                 cwd: Some(repo.to_string_lossy().into_owned()),
-                env: BTreeMap::new(),
+                env: if bench {
+                    BTreeMap::from([("TMPDIR".into(), repo.to_string_lossy().into_owned())])
+                } else {
+                    BTreeMap::new()
+                },
                 timeout_ms: Some(600_000),
             };
             return match start_session(exec, Some(input)).await {

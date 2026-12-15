@@ -22,6 +22,7 @@ use sqlx::{
 use std::path::Path;
 use thiserror::Error;
 
+mod adaptation;
 mod agents;
 pub use agents::AgentClaim;
 mod merge_pool;
@@ -451,15 +452,6 @@ pub struct IssueGatewayTokenInput<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub struct CreateHarnessAdaptationReportInput<'a> {
-    pub model_id: &'a str,
-    pub selected_harness: &'a str,
-    pub status: &'a str,
-    pub score: i64,
-    pub checks: &'a str,
-}
-
-#[derive(Debug, Clone)]
 pub struct CreateDeploymentInput<'a> {
     pub run_id: &'a str,
     pub server_id: &'a str,
@@ -677,9 +669,10 @@ impl Store {
         .execute(&pool)
         .await?;
         agents::migrate(&pool).await?;
+        adaptation::migrate(&pool).await?;
         reviewer::migrate(&pool).await?;
         merge_pool::migrate(&pool).await?;
-        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v3 AS SELECT j.id,
+        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v4 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
                 AND (dep.job_key=need.value OR instr(dep.job_key, need.value || '[')=1)
@@ -689,7 +682,7 @@ impl Store {
                 AND (j.auto_assign=1 OR j.runner_server_id=s.id)
                 AND NOT EXISTS (SELECT 1 FROM json_each(j.required_labels) required
                     WHERE required.value NOT IN (SELECT value FROM json_each(s.labels)))
-                GROUP BY s.id HAVING COUNT(active.id) + (SELECT coalesce(sum(slots),0) FROM agent_slots a WHERE a.worker=s.id) < s.capacity ORDER BY COUNT(active.id),s.id LIMIT 1) AS worker
+                GROUP BY s.id HAVING COUNT(active.id) + (SELECT coalesce(sum(slots),0) FROM worker_slots a WHERE a.worker=s.id) < s.capacity ORDER BY COUNT(active.id),s.id LIMIT 1) AS worker
             FROM jobs j WHERE j.state='queued' AND j.attempts<j.max_attempts").execute(&pool).await?;
         sqlx::query("CREATE TRIGGER IF NOT EXISTS end_job_checkout AFTER UPDATE OF state ON jobs WHEN NEW.state <> 'running' BEGIN DELETE FROM job_tokens WHERE job_id=NEW.id; END").execute(&pool).await?;
         sqlx::query("DELETE FROM job_tokens WHERE expires_at <= CURRENT_TIMESTAMP OR job_id IN (SELECT id FROM jobs WHERE state <> 'running')").execute(&pool).await?;
@@ -1832,51 +1825,6 @@ impl Store {
             .await?)
     }
 
-    pub async fn update_model_adaptation(
-        &self,
-        id: &str,
-        harness: &str,
-        status: &str,
-    ) -> Result<ModelProfileRecord, StoreError> {
-        validate_harness_name(harness)?;
-        validate_name(status, "adaptation status")?;
-        let result = sqlx::query(
-            "UPDATE model_profiles SET harness = ?, adaptation_status = ? WHERE id = ?",
-        )
-        .bind(harness)
-        .bind(status)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound);
-        }
-        self.model_profile(id).await
-    }
-
-    pub async fn create_harness_adaptation_report(
-        &self,
-        id: &str,
-        input: &CreateHarnessAdaptationReportInput<'_>,
-    ) -> Result<HarnessAdaptationReportRecord, StoreError> {
-        self.model_profile(input.model_id).await?;
-        validate_harness_name(input.selected_harness)?;
-        validate_name(input.status, "adaptation status")?;
-        if input.score < 0 || input.checks.trim().is_empty() {
-            return Err(StoreError::InvalidValue("harness adaptation report".into()));
-        }
-        sqlx::query("INSERT INTO harness_adaptation_reports (id, model_id, selected_harness, status, score, checks) VALUES (?, ?, ?, ?, ?, ?)")
-            .bind(id)
-            .bind(input.model_id)
-            .bind(input.selected_harness)
-            .bind(input.status)
-            .bind(input.score)
-            .bind(input.checks)
-            .execute(&self.pool)
-            .await?;
-        self.harness_adaptation_report(id).await
-    }
-
     pub async fn harness_adaptation_report(
         &self,
         id: &str,
@@ -1893,7 +1841,7 @@ impl Store {
         model_id: &str,
     ) -> Result<Vec<HarnessAdaptationReportRecord>, StoreError> {
         self.model_profile(model_id).await?;
-        Ok(sqlx::query_as("SELECT id, model_id, selected_harness, status, score, checks, created_at FROM harness_adaptation_reports WHERE model_id = ? ORDER BY created_at DESC")
+        Ok(sqlx::query_as("SELECT id, model_id, selected_harness, status, score, checks, created_at FROM harness_adaptation_reports WHERE model_id = ? ORDER BY created_at DESC, rowid DESC")
             .bind(model_id)
             .fetch_all(&self.pool)
             .await?)
@@ -2113,7 +2061,7 @@ impl Store {
     // Filter before LIMIT: an unavailable label or blocked dependency must not stall other jobs.
     pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT j.* FROM jobs j JOIN job_dispatch_v3 d ON d.id=j.id
+            "SELECT j.* FROM jobs j JOIN job_dispatch_v4 d ON d.id=j.id
              WHERE NOT d.blocked AND d.worker IS NOT NULL ORDER BY j.created_at,j.rowid LIMIT ?",
         )
         .bind(limit.clamp(1, 100))
@@ -2142,7 +2090,7 @@ impl Store {
             ));
         }
         let (blocked, worker): (bool, Option<String>) =
-            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v3 WHERE id=?")
+            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v4 WHERE id=?")
                 .bind(id)
                 .fetch_one(&mut *transaction)
                 .await?;
@@ -3930,6 +3878,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn harness_health_tracks_pinned_attempts_and_resets_after_selection(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store
+            .set_repository_models("acme", "api", "model", None, "admin")
+            .await?;
+        sqlx::query("UPDATE tasks SET mode='group' WHERE id='task'")
+            .execute(store.pool())
+            .await?;
+        sqlx::query("UPDATE servers SET capacity=2")
+            .execute(store.pool())
+            .await?;
+        store
+            .create_run_with_tester("g", "task", Some("jewel-native@1"))
+            .await?;
+        store.enqueue_agent("g", "admin").await?;
+        let claim = store.claim_agent().await?.unwrap();
+        let metric = |role: &str, harness: &str| {
+            serde_json::json!({"kind":"harness.metrics","data":{"role":role,"harness":harness,"steps":10,"tool_parse_failures":2,"edit_failures":1,"loops":0}}).to_string()
+        };
+        assert!(store
+            .agent_event(&claim, &metric("tester", "minimal@1"))
+            .await
+            .is_err());
+        store
+            .agent_event(&claim, &metric("tester", "jewel-native@1"))
+            .await?;
+        store
+            .agent_event(&claim, &metric("planner", "minimal@1"))
+            .await?;
+        assert_eq!(store.harness_health("model").await?.steps, 10);
+        assert_ne!(
+            store.model_profile("model").await?.adaptation_status,
+            "needs_retest"
+        );
+        store
+            .agent_event(&claim, &metric("coder", "minimal@1"))
+            .await?;
+        assert!(store
+            .agent_event(&claim, &metric("coder", "minimal@1"))
+            .await
+            .is_err());
+        assert_eq!(store.harness_health("model").await?.tool_parse_failures, 4);
+        assert_eq!(
+            store.model_profile("model").await?.adaptation_status,
+            "needs_retest"
+        );
+        store
+            .override_harness("model", "jewel-native@1", "admin")
+            .await?;
+        assert_eq!(store.harness_health("model").await?.samples, 0);
+        assert_eq!(store.harness_usage("model").await?.len(), 3);
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn group_reserves_two_slots_and_requires_both_live_results() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         store
@@ -4721,55 +4728,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn harness_adaptation_reports_update_model_selection() {
-        let path = std::env::temp_dir().join(format!("jewel-harness-{}.db", uuid::Uuid::now_v7()));
-        let store = Store::connect(&path).await.unwrap();
-        let model = store
-            .create_model_profile(
-                "model-1",
-                &CreateModelProfileInput {
-                    name: "mock",
-                    base_url: "http://mock-llm:8080",
-                    model: "mock-agent",
-                    protocol: "openai_compatible",
-                    scope: "instance",
-                    harness: "minimal@1",
-                    adaptation_status: "unadapted",
-                    api_key_last4: "cret",
-                    api_key_ciphertext: "",
-                },
-            )
+    async fn trials_reserve_capacity_and_cancel_before_late_publication() -> Result<(), StoreError>
+    {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store
+            .set_repository_models("acme", "api", "model", None, "admin")
+            .await?;
+        store.create_run("before", "task").await?;
+        store.enqueue_agent("before", "admin").await?;
+        store.start_trial("model", "first", "admin", "{}").await?;
+        assert!(store.claim_agent().await?.is_none());
+        assert!(store
+            .start_trial("critic", "second", "admin", "{}")
             .await
-            .unwrap();
-        let updated = store
-            .update_model_adaptation(&model.id, "jewel-native@1", "adapted")
+            .is_err());
+        assert!(store
+            .override_harness("model", "jewel-native@1", "admin")
             .await
-            .unwrap();
-        assert_eq!(updated.harness, "jewel-native@1");
-        let report = store
-            .create_harness_adaptation_report(
-                "report-1",
-                &CreateHarnessAdaptationReportInput {
-                    model_id: &model.id,
-                    selected_harness: &updated.harness,
-                    status: &updated.adaptation_status,
-                    score: 3,
-                    checks: "[{\"id\":\"protocol\",\"passed\":true}]",
-                },
-            )
+            .is_err());
+        assert!(store
+            .cancel_trial("critic", "first", "admin")
             .await
-            .unwrap();
-        assert_eq!(report.score, 3);
+            .is_err());
+        store.cancel_trial("model", "first", "admin").await?;
+        assert!(!store.trial_active("first").await?);
+        store
+            .finish_trial("first", "adapted", Some("jewel-native@1"), 95, "{}")
+            .await?;
         assert_eq!(
-            store
-                .harness_adaptation_reports(&model.id)
-                .await
-                .unwrap()
-                .len(),
-            1
+            store.harness_adaptation_report("first").await?.status,
+            "cancelled"
         );
-        drop(store);
+        assert_eq!(store.model_profile("model").await?.harness, "minimal@1");
+        store.start_trial("model", "next", "admin", "{}").await?;
+        store
+            .finish_trial("next", "adapted", Some("jewel-native@1"), 95, "{}")
+            .await?;
+        store.create_run("after", "task").await?;
+        assert_eq!(store.run_models("before").await?[0].harness, "minimal@1");
+        assert_eq!(
+            store.run_models("after").await?[0].harness,
+            "jewel-native@1"
+        );
+        assert!(store.claim_agent().await?.is_some());
+        store.pool().close().await;
         let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_trial_keeps_partial_results_and_cannot_replace_newer_selection(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 2).await;
+        store.start_trial("model", "old", "admin", "{}").await?;
+        assert!(store
+            .start_trial("model", "duplicate", "admin", "{}")
+            .await
+            .is_err());
+        store.trial_progress("old", r#"{"completed":2}"#).await?;
+        sqlx::query("UPDATE harness_trials SET expires=CURRENT_TIMESTAMP")
+            .execute(store.pool())
+            .await?;
+        store.start_trial("model", "new", "admin", "{}").await?;
+        let old = store.harness_adaptation_report("old").await?;
+        assert_eq!(old.status, "interrupted");
+        assert_eq!(old.checks, r#"{"completed":2}"#);
+        assert!(store
+            .finish_trial("old", "adapted", Some("jewel-native@1"), 97, "{}")
+            .await
+            .is_err());
+        store
+            .finish_trial("new", "needs_retest", None, 0, "{}")
+            .await?;
+        let model = store.model_profile("model").await?;
+        assert_eq!(model.harness, "minimal@1");
+        assert_eq!(model.adaptation_status, "needs_retest");
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

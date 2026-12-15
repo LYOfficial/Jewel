@@ -9,6 +9,7 @@ class EventKind(str, Enum):
     TOOL_REQUESTED = "tool.requested"
     TOOL_RESULT = "tool.result"
     RUN_FINISHED = "run.finished"
+    HARNESS_METRICS = "harness.metrics"
     GROUP_PLAN = "group.plan"
     CHILD_STARTED = "child.started"
     CHILD_FINISHED = "child.finished"

@@ -79,13 +79,13 @@ impl Store {
     pub async fn claim_agent(&self) -> Result<Option<AgentClaim>, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let pair:Option<(String,String)>=sqlx::query_as("WITH available AS (
-            SELECT s.id,s.capacity-count(j.id)-coalesce((SELECT sum(slots) FROM agent_slots WHERE worker=s.id),0) AS free
+            SELECT s.id,s.capacity-count(j.id)-coalesce((SELECT sum(slots) FROM worker_slots WHERE worker=s.id),0) AS free
             FROM servers s LEFT JOIN jobs j ON j.runner_server_id=s.id AND j.state='running'
             WHERE s.role='worker' AND s.status='ready' AND s.host_key_confirmed=1 GROUP BY s.id)
             SELECT a.run_id,w.id FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
             JOIN available w ON w.free >= CASE t.mode WHEN 'group' THEN 2 ELSE 1 END
             WHERE a.phase='queued' AND a.worker IS NULL AND r.state IN ('Queued','Rework')
-            AND (SELECT coalesce(sum(slots),0) FROM agent_slots) + CASE t.mode WHEN 'group' THEN 2 ELSE 1 END <= 8 AND NOT EXISTS (
+            AND (SELECT coalesce(sum(slots),0) FROM worker_slots) + CASE t.mode WHEN 'group' THEN 2 ELSE 1 END <= 8 AND NOT EXISTS (
               SELECT 1 FROM agent_dispatch x JOIN runs xr ON x.run_id=xr.id JOIN tasks xt ON xt.id=xr.task_id
               WHERE x.worker IS NOT NULL AND xt.repository_id=t.repository_id)
             ORDER BY a.queued_at,a.rowid,w.free DESC,w.id LIMIT 1").fetch_optional(&mut *tx).await?;
@@ -141,6 +141,19 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         if let Ok(event) = serde_json::from_str::<serde_json::Value>(message) {
+            if event["kind"] == "harness.metrics" {
+                let data = &event["data"];
+                let model:String=sqlx::query_scalar("INSERT INTO harness_metrics(model_id,run_id,attempt,role,harness,steps,tool_parse_failures,edit_failures,loops)
+                    SELECT model_id,run_id,?,?,harness,?,?,?,? FROM run_models WHERE run_id=?
+                    AND role=CASE ? WHEN 'planner' THEN 'coder' ELSE ? END AND harness=? RETURNING model_id")
+                    .bind(&claim.attempt).bind(data["role"].as_str()).bind(data["steps"].as_i64())
+                    .bind(data["tool_parse_failures"].as_i64()).bind(data["edit_failures"].as_i64()).bind(data["loops"].as_i64())
+                    .bind(&claim.run_id).bind(data["role"].as_str()).bind(data["role"].as_str()).bind(data["harness"].as_str())
+                    .fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+                sqlx::query("UPDATE model_profiles SET adaptation_status='needs_retest' WHERE id=? AND harness=?
+                    AND EXISTS(SELECT 1 FROM harness_health WHERE model_id=? AND steps>=20 AND tool_parse_failures*10>steps)")
+                    .bind(&model).bind(data["harness"].as_str()).bind(&model).execute(&mut *tx).await?;
+            }
             let transition = match event["kind"].as_str() {
                 Some("child.started") => Some(("Planning", "Working")),
                 Some("child.finished") => Some(("Working", "Completed")),

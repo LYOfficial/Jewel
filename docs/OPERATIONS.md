@@ -35,6 +35,19 @@ This builds images, runs a privileged nested demo Engine, checks the temporary
 project for fixture key leakage, then removes its volumes. The Compose acceptance
 workflow runs this suite for code pushes to main and on manual dispatch.
 
+For a single-client proxy comparison, add `JEWEL_E2E_BENCH_PROXY=1` to that
+command. Step 16 starts a non-root nginx baseline sharing only the deployment
+container's network namespace, listening on `127.0.0.1:8081`. After traffic
+shaping has been removed, the same client on the deployment node reads the
+same release directly on loopback, through nginx, and through Jewel over
+HTTP and HTTPS. Only the Jewel routes include the Compose network round trip
+and SSH channel. All clients use HTTP/1.1 with connection reuse where available;
+the sample origin closes connections. Each route gets one untimed warm-up per
+path, 100 health requests and 20 downloads of 8 MiB. Each body is checked byte
+for byte. JSON lines report end-to-end p50/p95 in milliseconds, median deltas
+and throughput over summed request time. This measures serial reads, not
+saturated throughput or performance over the public internet.
+
 ## Server configuration
 
 `serve`, `doctor`, `migrate`, `backup` and `restore` read the same settings at

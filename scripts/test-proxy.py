@@ -2,6 +2,7 @@
 """Validate the demo release via real Pebble, rustls and the enrolled deployment host."""
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -104,6 +105,10 @@ print('ok')
             change('plain.app.test', 'enable')
         assert client.communicate(timeout=30)[0].strip() == b'ok' and client.returncode == 0
     print('200 HTTPS requests across 18 route updates: OK')
+    if os.environ.get('JEWEL_E2E_BENCH_PROXY') == '1':
+        compose('up', '-d', '--no-deps', '--wait', 'bench-nginx')
+        print(compose('exec', '-T', 'sshd-deploy', 'python3', '-I', '-', root,
+                      data=Path(__file__).with_name('bench-proxy.py').read_bytes()))
     change('plain.app.test', 'disable')
     assert http('plain.app.test') == '404' and json.loads(https('/healthz')) == health
     change('plain.app.test', 'enable')

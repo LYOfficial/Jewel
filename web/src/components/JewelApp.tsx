@@ -19,6 +19,7 @@ import { subscribe } from "./replay";
 import { RunPanels, type RunTab } from "./RunPanels";
 import { VirtualLog } from "./VirtualLog";
 import { collectTools, RunTools } from "./RunTools";
+import { ReviewBody, ReviewDiff, type Anchor, type DiffFile, type Review } from "./ReviewDiff";
 import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
 import { ProxyPanel } from "./ProxyPanel";
@@ -196,16 +197,7 @@ type DiffSummary = {
   source_oid: string;
   target_oid: string;
   patch: string;
-};
-type Review = {
-  id: string;
-  pull_request_id: string;
-  reviewer: string;
-  decision: string;
-  body: string;
-  submitted_at: string;
-  source_oid: string | null;
-  target_oid: string | null;
+  files: DiffFile[];
 };
 type Status = { name: string; status: string; version: string; git_ssh?: { port: number; fingerprint: string } | null };
 type User = { id: string; username: string; display_name: string; kind: string; created_at: string };
@@ -1346,9 +1338,7 @@ function RunActivity({
         (!pr ? (
           <Empty title={tr("noLinkedPullRequest")} />
         ) : diff.value ? (
-          <pre className="max-h-[500px] overflow-auto bg-[var(--code)] p-4 font-mono text-xs leading-6">
-            {diff.value.patch || tr("noChangesOnThisBranch")}
-          </pre>
+          <ReviewDiff diff={diff.value} key={`${diff.value.source_oid}:${diff.value.target_oid}`} />
         ) : (
           <Empty title={tr("loadingDiff")} />
         ))}
@@ -3097,7 +3087,7 @@ function PullRequestPage({
   admin: boolean;
   username?: string;
   reload: (id: string) => Promise<void>;
-  onReview: (id: string, decision: string, body: string, revision: DiffSummary) => Promise<void>;
+  onReview: (id: string, decision: string, body: string, revision: DiffSummary, anchor?: Anchor) => Promise<void>;
   onMerge: (id: string) => Promise<void>;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
 }) {
@@ -3105,6 +3095,8 @@ function PullRequestPage({
   const [diff, setDiff] = useState<DiffSummary | null>(null);
   const errorText = useErrorText();
   const [diffError, setDiffError] = useFeedback();
+  const [jump, setJump] = useState<Anchor>();
+  const [editing, setEditing] = useState(false);
   const pullRequestId = detail?.pullRequest.source_provider ? undefined : detail?.pullRequest.id;
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
@@ -3114,15 +3106,17 @@ function PullRequestPage({
   const candidate = pool?.candidate;
   const open = detail?.pullRequest.state === "open";
   useEffect(() => {
-    if (!auto || !open || !pullRequestId || busy) return;
+    if (!auto || !open || !pullRequestId || busy || editing) return;
     const timer = window.setInterval(() => {
       if (!document.hidden) void reload(pullRequestId);
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [auto, open, pullRequestId, busy, reload]);
+  }, [auto, open, pullRequestId, busy, editing, reload]);
   useEffect(() => {
     const controller = new AbortController();
     setDiff(null);
+    setJump(undefined);
+    setEditing(false);
     setDiffError(null);
     if (pullRequestId)
       void api<DiffSummary>(`/api/v1/pull-requests/${encodeURIComponent(pullRequestId)}/diff`, {
@@ -3143,7 +3137,7 @@ function PullRequestPage({
     candidate?.source_oid,
     candidate?.target_oid,
     candidate?.awaiting_signatures,
-    detail?.reviews.length,
+    detail?.reviews.filter((r) => !r.anchor).length,
   ]);
   if (!detail) return <Empty title={tr("pullRequestNotFound")} detail={tr("selectAValidPullRequestFromThe")} />;
   const { pullRequest: pr, reviews } = detail;
@@ -3157,7 +3151,7 @@ function PullRequestPage({
   const signatureOnly = auto || pending.some((r) => r.username !== username);
   const canSign = pending.some((r) => r.username === username);
   const decide = async (decision: string, command?: string) => {
-    if (!diff || busy) return;
+    if (!diff || busy || editing) return;
     setBusy(true);
     try {
       setDiffError(null);
@@ -3222,19 +3216,30 @@ function PullRequestPage({
         </p>
       )}
       <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block">
-        <div className="j-card overflow-hidden">
+        <div className="j-card self-start overflow-hidden">
           <div className="j-card-head">
-            <h2 className="text-sm font-semibold">{tr(diff?.merge_oid ? "reviewedChanges" : "gitChanges")}</h2>
-            <button
-              disabled={busy}
-              className="j-btn j-btn-sm"
-              onClick={() => {
-                void reload(pr.id);
-                refresh((n) => n + 1);
-              }}
-            >
-              {tr("refreshDiff")}
-            </button>
+            <h2 className="flex items-center gap-2 text-sm font-semibold">
+              <Icon name="file" size={16} />
+              {tr(diff?.merge_oid ? "reviewedChanges" : "changedFiles")}
+              {diff && <span className="j-chip">{diff.files.length}</span>}
+            </h2>
+            <div className="flex items-center gap-3">
+              {diff && (
+                <span className="font-mono text-xs text-[var(--muted)] max-[820px]:hidden">
+                  +{diff.files.reduce((n, f) => n + f.additions, 0)} −{diff.files.reduce((n, f) => n + f.deletions, 0)}
+                </span>
+              )}
+              <button
+                disabled={busy || editing}
+                className="j-btn j-btn-sm j-diff-refresh"
+                onClick={() => {
+                  void reload(pr.id);
+                  refresh((n) => n + 1);
+                }}
+              >
+                {tr("refreshDiff")}
+              </button>
+            </div>
           </div>
           {diffError && (
             <p role="alert" className="px-[18px] py-3 text-sm text-[var(--bad)]">
@@ -3242,9 +3247,26 @@ function PullRequestPage({
             </p>
           )}
           {diff ? (
-            <pre className="max-h-[620px] overflow-auto bg-[var(--code)] p-[18px] font-mono text-xs leading-6">
-              {diff.patch || tr("noFileDifferencesBetweenTheseBranches")}
-            </pre>
+            <ReviewDiff
+              key={`${diff.source_oid}:${diff.target_oid}`}
+              diff={diff}
+              reviews={reviews.filter(current)}
+              jump={jump}
+              busy={busy}
+              onEditing={setEditing}
+              send={
+                open
+                  ? async (anchor, body) => {
+                      setBusy(true);
+                      try {
+                        await onReview(pr.id, "comment", body, diff, anchor);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }
+                  : undefined
+              }
+            />
           ) : (
             !diffError && (
               <p className="px-[18px] py-8 text-center text-sm text-[var(--muted)]">{tr("loadingBranchDiff")}</p>
@@ -3253,7 +3275,7 @@ function PullRequestPage({
         </div>
         <div className="flex flex-col gap-4 max-[820px]:mt-4">
           <div className="j-card">
-            <CardHead title={tr("mergeChecks")} />
+            <CardHead icon="shield" title={tr("mergeChecks")} />
             <div className="p-4 text-[13px]">
               {diff && (
                 <p className="font-mono" title={`${diff.source_oid} → ${diff.target_oid}`}>
@@ -3333,14 +3355,14 @@ function PullRequestPage({
                     <div className="flex flex-wrap gap-2">
                       <button
                         className="j-btn j-btn-sm"
-                        disabled={!diff || busy}
+                        disabled={!diff || busy || editing}
                         onClick={() => void decide("comment", pool?.held ? "/unhold" : "/hold")}
                       >
                         {pool?.held ? tr("releaseHold") : tr("hold")}
                       </button>
                       <button
                         className="j-btn j-btn-sm"
-                        disabled={!diff || busy || !candidate?.job_id}
+                        disabled={!diff || busy || editing || !candidate?.job_id}
                         onClick={() => void decide("comment", "/retest")}
                       >
                         {tr("retest")}
@@ -3352,21 +3374,19 @@ function PullRequestPage({
             </div>
           </div>
           <div className="j-card">
-            <CardHead title={tr("reviews")} />
+            <CardHead icon="eye" title={tr("reviews")} />
             <div className="p-4 text-[13px]">
               {reviews.length ? (
                 reviews.map((r) => (
                   <div
-                    className={`mt-2 rounded-lg p-3 ${r.decision === "approve" && current(r) ? "bg-[var(--ok-soft)]" : "bg-[var(--warn-soft)]"}`}
+                    className={`mb-2 rounded-lg p-3 last:mb-0 ${!current(r) || r.decision === "comment" ? "bg-[var(--bg2)]" : r.decision === "approve" ? "bg-[var(--ok-soft)]" : "bg-[var(--warn-soft)]"}`}
                     key={r.id}
                   >
                     <b>
-                      {r.reviewer} · {term(r.decision)}
+                      {r.reviewer === "jewel[reviewer]" ? tr("independentReviewer") : r.reviewer} · {term(r.decision)}
                       {diff && !current(r) && tr("olderVersion")}
                     </b>
-                    <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
-                      {r.body || tr("noDescriptionProvided")}
-                    </p>
+                    <ReviewBody review={r} jump={current(r) && !editing ? (a) => setJump({ ...a }) : undefined} />
                   </div>
                 ))
               ) : (
@@ -3377,13 +3397,13 @@ function PullRequestPage({
           {pr.state === "open" && (
             <>
               <textarea
-                className="j-input"
+                className="j-input min-h-24 py-2 text-sm"
                 aria-label={tr("reviews")}
                 placeholder={tr("writeAReview")}
                 value={comment}
                 onChange={(event) => setComment(event.target.value)}
               />
-              <div className="j-review-actions flex gap-2">
+              <fieldset disabled={editing} className="j-review-actions flex min-w-0 gap-2">
                 <button
                   className="j-btn j-btn-danger flex-1"
                   disabled={!diff || busy}
@@ -3410,7 +3430,7 @@ function PullRequestPage({
                     {signatureOnly ? term("approve") : tr("approveAndMerge")}
                   </button>
                 )}
-              </div>
+              </fieldset>
             </>
           )}
         </div>
@@ -5472,10 +5492,16 @@ function Application() {
       await loadRun(id);
     }
   };
-  const review = async (id: string, decision: string, body: string, { source_oid, target_oid }: DiffSummary) => {
+  const review = async (
+    id: string,
+    decision: string,
+    body: string,
+    { source_oid, target_oid }: DiffSummary,
+    anchor?: Anchor,
+  ) => {
     await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/reviews`, {
       method: "POST",
-      body: JSON.stringify({ source_oid, target_oid, decision, body }),
+      body: JSON.stringify({ source_oid, target_oid, decision, body, anchor }),
     });
     await loadPr(id);
   };

@@ -55,7 +55,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/pull-requests/{id}` | Read a Pull Request; a verified Agent publication adds `publication: {run_id, source_oid, checkpoint}` for the latest published revision |
 | GET | `/api/v1/pull-requests/{id}/diff` | Read the bounded Git diff. Open PRs compare live branch heads. Merged PRs replay the reviewed `source_oid` and `target_oid` and include `merge_oid`; 404 `reviewed_revisions_unavailable` if the pair was not recorded |
 | GET | `/api/v1/pull-requests/{id}/reviews` | List Pull Request reviews |
-| POST | `/api/v1/pull-requests/{id}/reviews` | Submit a review |
+| POST | `/api/v1/pull-requests/{id}/reviews` | Submit a revision-bound decision or [inline comment](#review-and-conflict-handling) |
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
 | GET, PUT | `/api/v1/repositories/{owner}/{repo}/path-approvals` | Superadministrator session only. Read or replace versioned [path approval rules](#path-approvals) |
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | Auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
@@ -225,6 +225,10 @@ After Agent approval, the pool selects one candidate per repository and target. 
 Both scheduled and explicit execution claim a ready, host-key-confirmed worker with all required labels and available capacity. An explicit `runner_server_id` restricts the candidate set. All instances of each dependency in the workflow must succeed. Each attempt owns one SSH channel and a fresh node directory. Heartbeats, log writes, checkout grants and completion require that exact running attempt. Checkout uses a repository-scoped read grant, revoked at clone completion or when leaving `running`. Workflow `env` values are stored configuration, not a secret store.
 
 ### Review and conflict handling
+
+`GET /api/v1/pull-requests/{id}/diff` returns the unified `patch` (up to 2 MiB) and ordered `files` with `{path,start,additions,deletions,binary}`. `path` is the unquoted UTF-8 Git path. `start` is the zero-based line index in `patch`; stop before the next file's `start` or at the end. Renames appear as deletion and addition. A file type change can include two Git headers in one entry. Empty diffs have no entries. The reader rejects oversized output rather than returning a partial patch.
+
+For example, to comment on an added line, POST `{"source_oid":"<source commit>","target_oid":"<target commit>","decision":"comment","body":"Check the empty input case.","anchor":{"path":"src/lib.rs","side":"source","line":7}}` to `/reviews` with both exact OIDs from `/diff`. Use `target` for deleted lines. Lines are 1-based in the corresponding file, not offsets into the patch. A stale pair returns 409; an invalid position, binary file, unchanged line, blank body or anchored approval/rejection returns 422. Anchored comments never execute pool commands. The review list includes the anchor and both revisions; only show a note inline when **both** match the displayed diff. The audit record identifies the review, actor, pair and inline flag without copying the comment text.
 
 For a PR from `agent/<run_id>` into the same repository's default branch, a `request_changes` review while `Reviewing` sends the Run to `Rework`. Its event references the review and both Git revisions. Concurrent rejections in the same review round spend one attempt. A reviewed merge that conflicts returns HTTP 409 with `{"error":"merge conflict","paths":[...]}` (up to 64 paths, 512 characters each). Both branches and the open PR are preserved. Run events record `MergeConflict` and then `Rework`, or `NeedsHuman` if the Task's shared rework budget is exhausted. A changed branch requires fresh approval.
 

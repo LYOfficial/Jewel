@@ -139,7 +139,10 @@ def check_path_approvals(directory, base, page, member, admin, user):
         expect(page.get_by_text(messages['platformRule'], exact=True)).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.get_by_role('button', name=m['approveAndMerge']).click()
-    expect(page.get_by_text(m['reviewedChanges'], exact=True)).to_be_visible()
+    expect(page.get_by_role('heading', name=m['reviewedChanges'] + ' 3', exact=True)).to_be_visible()
+    expect(page.locator('.j-diff-file')).to_have_count(3)
+    expect(page.locator('.j-diff-file h3').filter(has_text=m['binaryFile'])).to_have_count(2)
+    expect(page.locator('.j-diff-line[data-side=target] code')).to_have_text('-unrelated/ @alice')
     assert git('--git-dir=' + str(repo), 'rev-parse', 'main^1') == before
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         entry = json.loads(db.execute("SELECT event FROM audit_log WHERE event LIKE '%pull_request.merged%' ORDER BY id DESC LIMIT 1").fetchone()[0])

@@ -273,11 +273,20 @@ def check_review(page, directory, admin):
                                         '-c', 'user.email=test@localhost', *args], text=True).strip()
 
     git('init', '-q', '-b', 'main')
-    git('commit', '-qm', 'base', '--allow-empty')
+    git('config', 'core.autocrlf', 'false')
+    (work / 'change').write_bytes(b'context\nbefore\n')
+    git('add', 'change')
+    git('commit', '-qm', 'base')
     target = git('rev-parse', 'HEAD')
     git('push', '-q', repo, 'main')
-    (work / 'change').write_text('visible after merge\n')
-    git('add', 'change')
+    (work / 'change').write_bytes(b'context\nvisible after merge\n')
+    (work / 'data.bin').write_bytes(b'\0\1\2')
+    (work / 'src').mkdir()
+    for i in range(197):
+        (work / 'src' / f'file {i:03}.py').write_bytes(f'version = {i}\n'.encode())
+    large = '测试 文件.txt'
+    (work / large).write_bytes(''.join(f'row {i}\n' for i in range(250)).encode())
+    git('add', '.')
     git('commit', '-qm', 'work')
     source = git('rev-parse', 'HEAD')
     branch = 'agent/' + run
@@ -299,6 +308,19 @@ def check_review(page, directory, admin):
                                   source_branch=branch, target_branch='main'), admin, 201)['id']
     path = 'pull-requests/' + pr
     assert 'publication' not in api(path, token=admin)  # User-supplied Markdown is insufficient.
+    diff = api(path + '/diff', token=admin)
+    assert len(diff['files']) == 200 and diff['files'][1]['binary']
+    assert diff['files'][-1]['path'] == large and diff['files'][-1]['additions'] == 250
+    anchor = dict(path='change', side='target', line=2)
+    note = dict(source_oid=source, target_oid=target, decision='comment', body='/hold', anchor=anchor)
+    for change in (dict(line=1), dict(line=3), dict(path='data.bin'), dict(side='base'), dict(path='missing')):
+        api(path + '/reviews', {**note, 'anchor': {**anchor, **change}}, admin, 422)
+    for change in (dict(decision='approve'), dict(decision='request_changes'), dict(body='  ')):
+        api(path + '/reviews', {**note, **change}, admin, 422)
+    api(path + '/reviews', {**note, 'source_oid': target}, admin, 409)
+    assert not api(path + '/reviews', token=admin)['items']
+    assert api(path + '/reviews', note, admin, 201)['anchor'] == anchor
+    assert not api(path + '/merge-pool', token=admin).get('held')
     # Seed only the scheduler's binding and transition in the disposable DB.
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute("INSERT INTO agent_dispatch(run_id,pr_id,phase) VALUES(?,?,'review')", (run, pr))
@@ -309,6 +331,15 @@ def check_review(page, directory, admin):
     files['plan.md'] = 'newer snapshot'
     second = snapshot(expected_commit=first)
     assert api(path, token=admin)['publication']['checkpoint'] == first != second
+    page.goto(base + '/#/run/' + run)
+    page.locator('.j-run-tabs').get_by_role('button', name=messages['zh-CN']['changes'], exact=True).click()
+    viewer = page.locator('.j-diff')
+    select = viewer.locator('select')
+    expect(select.locator('option')).to_have_count(200)
+    expect(viewer.locator('.j-diff-file')).to_have_count(6)
+    select.select_option(index=199)
+    expect(viewer.locator('.j-diff-line')).to_have_count(100)
+    expect(viewer.locator('.j-gutter button')).to_have_count(0)
     page.goto(base + '/#/pr/' + pr)
     page.reload()
     picker = page.locator('select:has(option[value="zh-TW"])').first
@@ -319,6 +350,37 @@ def check_review(page, directory, admin):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert page.locator('.j-review-actions').evaluate('e => getComputedStyle(e).position === "fixed" && e.getBoundingClientRect().bottom <= innerHeight - 60')
     m = messages['zh-CN']
+    expect(viewer.locator('.j-inline')).to_contain_text('/hold')
+    select.select_option(index=199)
+    next_lines = viewer.get_by_role('button', name=m['nextLines'])
+    next_lines.click()
+    next_lines.click()
+    last = viewer.locator('.j-diff-line').last
+    expect(last).to_contain_text('row 249')
+    last.get_by_role('button').click()
+    expect(page.get_by_role('button', name=m['approveAndMerge'])).to_be_disabled()
+    draft = viewer.get_by_role('textbox')
+    draft.fill('please verify the final row')
+    picker.select_option('en')
+    expect(draft).to_have_value('please verify the final row')
+    picker.select_option('zh-CN')
+    with page.expect_response(base + '/api/v1/' + path + '/reviews') as response:
+        viewer.get_by_role('button', name=m['send']).click()
+    assert response.value.status == 201
+    assert response.value.json()['anchor'] == dict(path=large, side='source', line=250)
+    expect(viewer.locator('.j-inline')).to_contain_text('please verify the final row')
+    select.select_option(index=0)
+    page.locator('.j-anchor').last.click()
+    expect(viewer.locator('[data-focus=true]')).to_contain_text('row 249')
+    expect(viewer.locator('[data-focus=true]')).to_be_in_viewport()
+    assert api(f'runs/{run}', token=admin)['state'] == 'Reviewing'
+    select.select_option(index=0)
+    if os.getenv('JEWEL_UI_SCREENSHOTS'):
+        for w, h in [(1440, 900), (390, 844)]:
+            page.set_viewport_size(dict(width=w, height=h))
+            page.evaluate('scrollTo(0,0)')
+            page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'pr-{w}.png')
+    print('200 files: bounded Run and PR views, binary, UTF-8, inline comments, exact side and navigation OK')
     page.get_by_role('link', name=m['checkpointLabel'] + ' ' + first[:8]).click()
     for _ in range(2):
         expect(page.get_by_label(m['selectCheckpoint'])).to_have_value(first)
@@ -329,14 +391,16 @@ def check_review(page, directory, admin):
     page.go_back()
     page.get_by_role('textbox', name=m['reviews']).fill('approved revision')
     page.get_by_role('button', name=m['approveAndMerge']).click()
-    expect(page.get_by_text(m['reviewedChanges'], exact=True)).to_be_visible()
+    expect(page.get_by_role('heading', name=m['reviewedChanges'])).to_be_visible()
     merged = api(f'runs/{run}', token=admin)
     assert merged['state'] == 'Merged' and not merged['can_control']
     api(f'runs/{run}/takeover', {}, admin, 409)
     api(f'runs/{run}/transition', dict(state='Cancelled'), admin, 409)
     git('--git-dir=' + str(repo), 'update-ref', '-d', 'refs/heads/' + branch)
     page.reload()
-    expect(page.locator('pre')).to_contain_text('+visible after merge')
+    expect(viewer).to_contain_text('+visible after merge')
+    expect(viewer.locator('.j-inline')).to_contain_text('/hold')
+    expect(viewer.locator('.j-gutter button')).to_have_count(0)
     assert m['olderVersion'].strip() not in page.locator('main').inner_text()
     diff = api(path + '/diff', token=admin)
     assert (diff['source_oid'], diff['target_oid']) == (source, target)
@@ -345,11 +409,36 @@ def check_review(page, directory, admin):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         actions = [json.loads(row[0]) for row in db.execute(
             'SELECT event FROM audit_log WHERE event LIKE ? ORDER BY id', ('%' + pr + '%',))]
-        review, merge = [a for a in actions if a.get('event') in ('pull_request.reviewed', 'pull_request.merged')]
+        assert sum(bool(a.get('inline')) for a in actions) == 2
+        review, merge = [a for a in actions if a.get('event') in ('pull_request.reviewed', 'pull_request.merged')
+                         and not a.get('inline')]
         assert review['decision'] == 'approve' and review['actor'] == merge['actor'] == actor
         assert (review['source_oid'], review['target_oid'], merge['merge_oid']) == (source, target, diff['merge_oid'])
-        assert 'approved revision' not in json.dumps(actions)
+        assert all(text not in json.dumps(actions) for text in ('approved revision', 'please verify the final row'))
     print('Mobile review, signed-in pinned checkpoint, merge and historical diff after branch deletion OK')
+    # Exercise the renderer with current and stale independent reports only after the real merge.
+    findings = [dict(severity='info', file='not-in-patch', line=1, message='outside', suggestion=''),
+                dict(severity='warning', file=large, line=249, message='inspect row', suggestion='review output')]
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT OR IGNORE INTO users(id,username,display_name,kind) VALUES "
+                   "('system:reviewer','jewel[reviewer]','Jewel Reviewer','agent')")
+        for oid in [target, source]:
+            report = dict(findings=findings, confidence=0.92, verdict='escalate')
+            db.execute("INSERT INTO reviews(id,pull_request_id,reviewer,decision,body) VALUES "
+                       "(?,?,'jewel[reviewer]','escalate',?)", (oid, pr, json.dumps(report)))
+            db.execute("INSERT INTO review_revisions VALUES (?,'system:reviewer',?,?)", (oid, oid, target))
+    page.reload()
+    expect(page.get_by_text(m['reviewConfidence'].replace('{0}', '92'))).to_have_count(2)
+    expect(page.get_by_text(m['olderVersion'].strip(), exact=False)).to_have_count(1)
+    locations = page.locator('.j-finding-group .j-anchor')
+    expect(locations).to_have_count(2)
+    locations.first.click()
+    expect(viewer.locator('[data-focus=true]')).to_contain_text('row 248')
+    expect(viewer.locator('.j-finding')).to_have_count(1)
+    expect(viewer.locator('.j-finding')).to_contain_text('review output')
+    locations.last.click()
+    expect(viewer.get_by_text(m['outsideDiff'])).to_be_in_viewport()
+    print('Review report fixtures: severity groups, current-only jump, missing location and suggestion OK')
 
 
 def check_logout(page, admin):

@@ -2357,6 +2357,8 @@ async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> imp
     }
 }
 
+const PR_DIFF_LIMIT: usize = 2 * 1024 * 1024;
+
 async fn pull_request_diff(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2399,15 +2401,20 @@ async fn pull_request_diff(
         None
     };
     match tokio::task::spawn_blocking(move || {
-        const LIMIT: usize = 2 * 1024 * 1024;
         let source = &pull_request.source_branch;
         let target = &pull_request.target_branch;
         if let Some((before, base, merged)) = revisions {
-            let diff =
-                jewel_git::diff_revisions(&repository_path, source, target, before, base, LIMIT)?;
+            let diff = jewel_git::diff_revisions(
+                &repository_path,
+                source,
+                target,
+                before,
+                base,
+                PR_DIFF_LIMIT,
+            )?;
             Ok((diff, Some(merged), repository_path))
         } else {
-            diff_branches(&repository_path, source, target, LIMIT)
+            diff_branches(&repository_path, source, target, PR_DIFF_LIMIT)
                 .map(|diff| (diff, None, repository_path))
         }
     })
@@ -2438,6 +2445,7 @@ struct CreateReviewRequest {
     decision: String,
     #[serde(default)]
     body: String,
+    anchor: Option<jewel_store::ReviewAnchor>,
 }
 
 async fn create_review(
@@ -2460,16 +2468,47 @@ async fn create_review(
         }
         Err(error) => return store_error(error),
     };
-    let (_, _, source, target) = match pull_request_heads(&store, &id).await {
+    let (pr, repo, source, target) = match pull_request_heads(&store, &id).await {
         Ok(heads) => heads,
         Err(response) => return response,
     };
     if request.source_oid != source || request.target_oid != target {
         return git_edit_error(GitError::CasRejected);
     }
+    if let Some(anchor) = request.anchor.clone() {
+        if request.decision != "comment" || request.body.trim().is_empty() {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
+        let before = source.clone();
+        let base = target.clone();
+        match tokio::task::spawn_blocking(move || {
+            let diff = jewel_git::diff_revisions(
+                &repo,
+                &pr.source_branch,
+                &pr.target_branch,
+                before,
+                base,
+                PR_DIFF_LIMIT,
+            )?;
+            Ok::<_, GitError>(diff.changed_line(&anchor.path, &anchor.side, anchor.line))
+        })
+        .await
+        {
+            Ok(Ok(true)) => (),
+            Ok(Ok(false)) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"error":"invalid_review_anchor"})),
+                )
+                    .into_response()
+            }
+            Ok(Err(err)) => return git_edit_error(err),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
     let review_id = uuid::Uuid::now_v7().to_string();
     match store
-        .create_review(
+        .create_review_at(
             &review_id,
             &CreateReviewInput {
                 pull_request_id: &id,
@@ -2479,6 +2518,7 @@ async fn create_review(
                 decision: &request.decision,
                 body: &request.body,
             },
+            request.anchor.as_ref(),
         )
         .await
     {

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """No external network: local TLS, real Smart HTTP, signed Git history and SQLite."""
 import base64
-import json
-import os
 from pathlib import Path
 import runpy
 import secrets

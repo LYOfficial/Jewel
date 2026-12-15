@@ -1,5 +1,11 @@
 # Jewel 状态
 
+## 2026-12-15 M0/M7 · 源码与依赖检查
+
+- **已实现**：CI 增加 Python Ruff、源码许可证头和显式 TypeScript 类型检查；Rust 测试与 Clippy 强制使用锁文件。Dependabot 增加每周 Dockerfile 更新。补充贡献指南，明确自动生成文件范围和复验命令。
+- **测试结果与演示命令**：`python scripts/check-headers.py` 检查 107 个源码文件；`ruff check agent scripts`、22 项 Python 测试、108 项 Rust 测试、Clippy、fmt、类型检查及 1075 条三语词条通过。Windows 首次构建因迁入回归占用可执行文件失败，待回归通过后重新构建成功。双协议网关及检查点回归通过，`npm outdated` 为空、`npm audit` 报告 0 项。公开依赖更新请求为空。
+- **未实现与已知问题**：未认证接口无法读取仓库私有 Dependabot 告警；镜像检查及双架构静态发行待验收。
+
 ## 2026-12-15 M0/M7 · 安装和恢复自检
 
 - **已实现**：`jewel doctor` 识别真实合并操作所需的 Git 2.38+，检查中断恢复标记、配置的监听地址、主密钥和 SQLite。新目录使用隔离临时库试迁移；已有库以只读事务检查运行表，并按每类首条密文核对主密钥。无效 HTTP 端口不再悄悄回落到 3000。

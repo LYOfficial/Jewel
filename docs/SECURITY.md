@@ -81,6 +81,51 @@ secrets. The offline OAuth and import fixtures check their own credentials.
 * API and Git requests can require a bearer token, request bodies are bounded,
   and responses receive baseline browser security headers.
 
+## Threat model for a private installation
+
+The trust roots are the forge host and service account, the master key, the
+operator's DNS/TLS configuration, instance administrators and the binaries
+installed on nodes. A database copy alone should not disclose encrypted
+credentials. A live forge compromise affects every connected repository,
+model and server: the service can decrypt those credentials. A backup contains
+source, personal data and encrypted keys. Restrict backup access separately
+from the master key. Neither a SHA-256 manifest nor an audit row proves
+integrity against a writer with access to both data and metadata.
+
+Follow the data across four boundaries:
+
+1. Browser or Git client → forge → SQLite and bare Git. A session identifies a
+   person; an instance token is not a per-user credential. An origin that can
+   run script in a signed-in browser must be trusted with that session.
+2. Forge → external provider. Repository text sent for coding or review leaves
+   the installation. Limit what each provider is allowed to receive. Credential
+   encryption at rest does not make a model endpoint a private compute boundary.
+3. Forge → SSH account → node processes. Scheduler leases fence attempts in
+   Jewel. They cannot constrain processes on a compromised host. Different
+   worktrees, directories or roles under one UID share a trust domain.
+4. Public application client → separate proxy listener → deployment loopback.
+   The SSH host key authenticates the machine, not the application listening
+   on a particular port. Only publish applications intended for that audience.
+
+| Failure or misuse | Control and evidence | Residual risk and operator action |
+|---|---|---|
+| Repository text, generated patches or tool output instruct the reviewer to approve | The reviewer gets bounded evidence in a new context, no worker tools and a schema-checked verdict. Auto-merge requires distinct profiles, prior administrator confirmation and a pinned check. `scripts/e2e-demo.sh` includes untrusted repository instructions, rework and a changed base. | Two profiles can share a provider or make the same mistake. Keep human approval for changes to workflows, tests, deployment policy and privileged paths. A scripted provider tests orchestration, not model resistance. |
+| A Harness fixture or model output changes what a benchmark is allowed to do | `adaptation.rs` uses fixed cases, attempt-local requests, independent usage accounting and bounded trials. The worker uses temporary fixtures rather than a user's repository. | A worker can lie about tool outcomes. Treat a score as routing advice, never as approval to publish or execute a repository. |
+| A client pushes protected refs or an approval outlives its diff | Both Git transports enforce branch restrictions. Reviews bind both object IDs; publication checks both refs. The Compose conflict and stale-review cases exercise changes after approval. | Git and SQLite are separate stores. After an interrupted publication, compare refs, the merge parents, events and review IDs before retrying. Do not infer approval from a branch name or PR text. |
+| A PR job reads a production credential | Presubmit and periodic jobs cannot request secret injection. Managed checkout uses a temporary read credential for the clone step. Postsubmit is a separate trust decision. The demo checks checkout environment cleanup and split log redaction. | Repository commands may read files and inherited environment on the worker. Do not place secrets in workflow text, job variables, the worker account or a co-resident deployment. Log masking does not protect against intentional disclosure. |
+| An SSH account or worker is compromised | Enrollment pins the host key and creates a distinct key per server. Delegation is checked at dispatch and during execution; `scripts/test-server-access.py` covers revocation. | Treat all work and output from that host as affected. Stop dispatch, revoke grants and the matching remote key, retire the host and revalidate outputs on a clean worker. Revoking a grant cannot undo a running process's external effects. |
+| A model request runs beyond its authorization | The gateway checks the Run, model, expiry, revocation, rolling request count and input/output reservations in a transaction. `scripts/test-agent-gateway.py` checks cancellation and usage. | An already sent request may still be billed. Token limits are not currency ceilings. Monitor provider usage and rotate provider keys at the provider if exposed. |
+| A deployment command changes another service or opens an application port | Deployment bindings pin the configuration digest. Compose preflight checks the expanded model, including overrides, before executing it. `scripts/test-deploy-recovery.py` exercises rejection and replay. | Docker control normally implies host root. Arbitrary scripts and network drivers are not covered by Compose lint. Separate deployment accounts and hosts, restrict ingress independently and verify actual publication after changes. |
+| A routing change redirects public clients or reaches an unrelated service | A reviewed declaration, current managed release, allowed DNS suffix, address check and administrator approval are required. The SSH destination is fixed to deployment loopback. `scripts/test-proxy.py` exercises approval and reloads. | DNS and process ownership can change after approval. Disable stale routes before reassigning DNS or ports. Keep the forge and tenant origins separate. |
+| A cross-region link changes identity or drops during a release | Pinned SSH rejects a different host identity. The relay verifies chunks and final digest. Node journals, leases and reconciliation distinguish lost acknowledgments from failed execution. | Losing connectivity is not proof of rollback. Check the existing journal and application health before a new switch. A stopped node cannot guarantee timely lease processing. |
+| OAuth profile data links the wrong account | Sign-in uses stable provider IDs and single-use state. `scripts/test-oauth.py` verifies linking and callback behavior. | A provider account is a login authority once linked. Unlink it and revoke provider access if control is lost. Display names, emails and imported bylines do not grant rights. |
+| An import token grants more access than the job needs | Login and import use separate grants. A queued PAT is encrypted and provider endpoints are fixed. The Git subprocess uses explicit HTTPS refspecs, no redirects, hooks or checkout. | GitHub classic `repo` can include write access. Prefer a short-lived, read-only token restricted to selected repositories; revoke it at the provider after migration. A local deletion cannot revoke a provider grant. |
+| Imported names, objects, history or repository size affect other tenants | Validate source and target names, compare branch/tag refs, enable transfer object checks and verify connectivity in staging. Publish privately; archive discussions separately from local approvals. `scripts/test-import.py` checks preservation, interruption and absence of execution side effects. | Size sampling and provider estimates are not a filesystem quota. Reserve space outside the live data budget. Review imported workflows, links and attribution before enabling any execution; commit authorship is not proof of identity. |
+
+The evidence above is scoped to the indicated code and fixtures. For a release,
+record the commit and test results in [STATUS.md](STATUS.md). Revisit these
+boundaries when adding a new transport, authority, secret store or executor.
+
 ## Threats still requiring implementation
 
 Fine-grained repository and Run permissions across all APIs, general request rate limits,

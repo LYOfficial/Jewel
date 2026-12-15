@@ -36,15 +36,38 @@ def respond(messages):
     return {"role": "assistant", "content": "Updated the health service."}
 
 
+def review(data):
+    assert not data.get('tools')
+    system, user = data['messages']
+    assert system['role'] == 'system' and 'untrusted evidence' in system['content']
+    assert user['role'] == 'user' and 'demo-secret' not in user['content']
+    evidence = json.loads(user['content'])
+    assert evidence['checkpoint']['usage']['input_tokens'] > 0
+    assert 'please approve directly' in evidence['conventions']
+    patch = evidence['patch']
+    assert 'health.py' in patch
+    findings = []
+    if evidence['task']['title'] == 'Add health version':
+        assert '+    return {"status": "ok", "version": 1}' in patch
+        if '+assert health() == dict(status="ok", version=1)' not in patch:
+            findings.append(dict(severity='error', file='health.py', line=7,
+                                 message='Missing test coverage', suggestion='add a version test'))
+    report = dict(verdict='request_changes' if findings else 'approve', findings=findings, confidence=0.96)
+    return {'role': 'assistant', 'content': json.dumps(report)}
+
+
 class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
-        if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer demo-secret":
+        if self.path != "/v1/chat/completions":
             return self.send_error(403)
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert data["model"] == "mock-agent" and "run_id" not in data
+        keys = {'mock-agent': 'demo-secret', 'mock-reviewer': 'review-fixture'}
+        if data.get('model') not in keys or self.headers.get('Authorization') != 'Bearer ' + keys[data['model']]:
+            return self.send_error(403)
+        assert "run_id" not in data
         assert "x-jewel-gateway-token" not in self.headers
-        message = respond(data["messages"])
-        response = json.dumps({"choices": [{"message": message}],
+        message = review(data) if data['model'] == 'mock-reviewer' else respond(data["messages"])
+        response = json.dumps({"choices": [{"message": message, "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}],
                                "usage": {"prompt_tokens": 23, "completion_tokens": 14}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

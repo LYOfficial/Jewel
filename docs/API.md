@@ -88,6 +88,12 @@ Bind the repository model **before** creating the Run. Dispatch once and follow 
 
 Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
+### Independent Agent review
+
+When the Run has a pinned `reviewer`, each native publication queues a read-only model request with a separate context and Gateway token. Evidence includes the task, bounded patch, checkpoint plan and usage, target `AGENTS.md` when present, and Run job states. No tool schemas or worker access are supplied. The reviewer emits `review.started` and `review.completed`; the latter includes `review_id`, `model_id`, `source_oid`, `target_oid`, `pull_request_id`, and `verdict`.
+
+`GET /api/v1/pull-requests/{id}/reviews` returns the `jewel[reviewer]` entry with the serialized report in `body`: `{"verdict":"request_changes","findings":[{"severity":"error","file":"health.py","line":7,"message":"Missing coverage","suggestion":"Add a test"}],"confidence":0.96}`. A request for changes consumes the existing rework budget; escalation, invalid output, timeout or a revision change during review sends the Run to `NeedsHuman`. An Agent approval cannot satisfy a human signature. A merge attempted with human approval for a new target but an old Agent approval returns 409 and queues a fresh review.
+
 ### Job dispatch
 
 Both scheduled and explicit execution claim a ready, host-key-confirmed worker with all required labels and available capacity. An explicit `runner_server_id` restricts the candidate set. All instances of each dependency in the workflow must succeed. Each attempt owns one SSH channel and a fresh node directory. Heartbeats, log writes, checkout grants and completion require that exact running attempt. Checkout uses a repository-scoped read grant, revoked at clone completion or when leaving `running`. Workflow `env` values are stored configuration, not a secret store.

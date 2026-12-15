@@ -62,6 +62,7 @@ mod checkpoints;
 mod model_wire;
 mod relay;
 mod releases;
+mod reviewer;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -346,6 +347,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     tokio::spawn(agents::scheduler(store.clone()));
+    tokio::spawn(reviewer::scheduler(store.clone()));
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port: u16 = std::env::var("JEWEL_HTTP_PORT")
         .ok()

@@ -52,7 +52,7 @@ pub struct AgentEvent {
     pub event: Event,
 }
 
-fn sensitive(text: &str, secrets: &[String]) -> bool {
+pub fn sensitive(text: &str, secrets: &[String]) -> bool {
     if secrets
         .iter()
         .any(|secret| !secret.is_empty() && text.contains(secret))

@@ -28,6 +28,8 @@ mod models;
 pub use models::ModelSelection;
 mod releases;
 pub use releases::{ManagedRelease, ReleaseOutcome};
+mod reviewer;
+pub use reviewer::ReviewClaim;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -673,6 +675,7 @@ impl Store {
         .execute(&pool)
         .await?;
         agents::migrate(&pool).await?;
+        reviewer::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v2 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
@@ -1529,6 +1532,12 @@ impl Store {
         use jewel_core::RunState;
         let run = Self::pr_run(&mut transaction, id).await?;
         if let Some(run) = &run {
+            if !Self::review_ready(&mut transaction, run, id, source_oid, target_oid).await? {
+                transaction.commit().await?;
+                return Err(StoreError::InvalidTransition(
+                    "current revisions require Agent review".into(),
+                ));
+            }
             Self::transition_in(
                 &mut transaction,
                 &run.id,
@@ -3657,9 +3666,7 @@ mod tests {
         store.update_server_status(name, "ready").await.unwrap();
     }
 
-    #[tokio::test]
-    async fn dispatched_agents_share_capacity_and_fence_stale_workers() -> Result<(), StoreError> {
-        use jewel_core::RunState;
+    async fn dispatch_fixture() -> Result<(Store, std::path::PathBuf), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-dispatch-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await?;
         store
@@ -3679,24 +3686,97 @@ mod tests {
                 },
             )
             .await?;
+        for id in ["model", "critic"] {
+            store
+                .create_model_profile(
+                    id,
+                    &CreateModelProfileInput {
+                        name: id,
+                        base_url: "http://localhost",
+                        model: "coder",
+                        protocol: "openai_compatible",
+                        scope: "instance",
+                        harness: "minimal@1",
+                        adaptation_status: "unadapted",
+                        api_key_last4: "",
+                        api_key_ciphertext: "",
+                    },
+                )
+                .await?;
+        }
+        Ok((store, path))
+    }
+
+    #[tokio::test]
+    async fn reviewer_fences_stale_attempts_and_respects_rework_budget() -> Result<(), StoreError> {
+        use jewel_core::RunState;
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store
+            .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+            .await?;
+        store.create_run("run", "task").await?;
+        store
+            .set_repository_models("acme", "api", "model", None, "admin")
+            .await?;
+        store.enqueue_agent("run", "admin").await?;
+        let agent = store.claim_agent().await?.unwrap();
+        store
+            .publish_agent(&agent, || Ok(("one".into(), "snap1".into(), 0)))
+            .await?;
+        let (a, b) = tokio::try_join!(store.claim_review(), store.claim_review())?;
+        assert_ne!(a.is_some(), b.is_some());
+        let old = a.or(b).unwrap();
+        assert_eq!(old.model_id, "critic");
+        store
+            .transition_run("run", RunState::Paused, "pause")
+            .await?;
+        assert!(store.claim_review().await?.is_none());
+        store
+            .transition_run("run", RunState::Queued, "resume")
+            .await?;
+        let first = store.claim_review().await?.unwrap();
+        assert_ne!(first.attempt, old.attempt);
+        let changes = serde_json::json!({"verdict":"request_changes","findings":[{"message":"missing tests"}],"confidence":0.9});
+        assert!(store
+            .finish_review(&old, "base", &changes, || panic!("stale attempt"))
+            .await
+            .is_err());
+        store.fail_review(&old).await?;
+        assert!(store
+            .finish_review(&first, "base", &changes, || false)
+            .await
+            .is_err());
+        assert!(store.reviews(&first.pr_id).await?.is_empty());
+        store
+            .finish_review(&first, "base", &changes, || true)
+            .await?;
+        assert_eq!(store.run("run").await?.state, "Rework");
+        let retry = store.claim_agent().await?.unwrap();
+        store
+            .publish_agent(&retry, || Ok(("two".into(), "snap2".into(), 0)))
+            .await?;
+        let second = store.claim_review().await?.unwrap();
+        assert_eq!(second.pr_id, first.pr_id);
+        store
+            .finish_review(&second, "base", &changes, || true)
+            .await?;
+        let run = store.run("run").await?;
+        assert_eq!((run.state.as_str(), run.rework_count), ("NeedsHuman", 1));
+        assert!(store.claim_agent().await?.is_none());
+        assert!(store.claim_review().await?.is_none());
+        assert_eq!(store.reviews(&first.pr_id).await?.len(), 2);
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dispatched_agents_share_capacity_and_fence_stale_workers() -> Result<(), StoreError> {
+        use jewel_core::RunState;
+        let (store, path) = dispatch_fixture().await?;
         store.create_run("unbound", "task").await?;
         assert!(store.enqueue_agent("unbound", "admin").await.is_err());
-        store
-            .create_model_profile(
-                "model",
-                &CreateModelProfileInput {
-                    name: "coder",
-                    base_url: "http://localhost",
-                    model: "coder",
-                    protocol: "openai_compatible",
-                    scope: "instance",
-                    harness: "minimal@1",
-                    adaptation_status: "unadapted",
-                    api_key_last4: "",
-                    api_key_ciphertext: "",
-                },
-            )
-            .await?;
         store
             .set_repository_models("acme", "api", "model", None, "admin")
             .await?;

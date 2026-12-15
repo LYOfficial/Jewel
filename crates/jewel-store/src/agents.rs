@@ -192,6 +192,17 @@ impl Store {
         )
         .await?;
         Self::transition_in(&mut tx, run, RunState::Reviewing, "awaiting review").await?;
+        sqlx::query(
+            "INSERT INTO agent_reviews(id,run_id,pr_id,model_id,source_oid,checkpoint)
+            SELECT ?,run_id,?,model_id,?,? FROM run_models WHERE run_id=? AND role='reviewer'",
+        )
+        .bind(uuid::Uuid::now_v7().to_string())
+        .bind(&pr)
+        .bind(&revision)
+        .bind(&checkpoint)
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }

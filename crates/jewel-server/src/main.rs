@@ -165,6 +165,7 @@ async fn serve() -> Result<()> {
             }),
         )
         .route("/api/v1/auth/status", get(auth_status))
+        .route("/api/v1/auth/me", get(auth_me))
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/change-password", post(auth_change_password))
         .route("/api/v1/audit", post(audit))
@@ -518,6 +519,16 @@ async fn auth_status(State(store): State<Store>) -> impl IntoResponse {
             "login_available": true
         }))
         .into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn auth_me(State(store): State<Store>, headers: HeaderMap) -> Response {
+    match store
+        .session_auth_user(bearer_token(&headers).unwrap_or_default())
+        .await
+    {
+        Ok(identity) => Json(json!({"identity":identity})).into_response(),
         Err(error) => store_error(error),
     }
 }

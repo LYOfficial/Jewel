@@ -13,6 +13,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/readyz` | Storage-ready JSON |
 | GET | `/metrics` | Public Prometheus text: `jewel_up`, `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total`. Counts persisted records in one SQLite snapshot; retries are part of one Job. Returns 503 if the snapshot fails. |
 | GET | `/api/v1/status` | Build and development status |
+| GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Initial password changes must be completed first. |
 | POST | `/api/v1/audit` | Append a JSON audit event |
 | GET/POST | `/api/v1/users` | List or create local user records |
 | GET/POST | `/api/v1/external-identities` | List or record a verified GitHub/Gitee identity link |

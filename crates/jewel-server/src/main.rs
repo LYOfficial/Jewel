@@ -51,7 +51,7 @@ use tokio::{
     time::{timeout, Duration},
 };
 use tokio_stream::wrappers::ReceiverStream;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::cors::CorsLayer;
 
 mod adaptation;
 mod agents;
@@ -61,6 +61,7 @@ mod enrollment;
 mod git_http;
 mod git_ssh;
 mod imports;
+mod logging;
 mod merge_pool;
 mod metrics;
 mod model_probe;
@@ -111,7 +112,7 @@ async fn main() -> Result<()> {
     if let Ok(value) = std::env::var("JEWEL_IMPORT_ASKPASS") {
         return imports::askpass(value);
     }
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    logging::init();
     match Cli::parse().command {
         Command::GenMasterKey => println!("{}", MasterKey::generate().to_base64()),
         Command::Doctor => doctor().await?,
@@ -392,12 +393,12 @@ async fn serve() -> Result<()> {
         .layer(axum::Extension(proxy))
         .layer(axum::Extension(oauth::Flows::default()))
         .layer(CorsLayer::new())
-        .layer(TraceLayer::new_for_http())
         .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn_with_state(
             store.clone(),
             require_api_token,
         ))
+        .layer(axum::middleware::from_fn(logging::access))
         .with_state(store.clone());
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });

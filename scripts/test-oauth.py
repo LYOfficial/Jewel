@@ -236,7 +236,31 @@ def check_shell_cache(admin):
     print('HTML revalidation, version changes and non-cacheable OAuth/dashboard data OK')
 
 
+def check_service_log(directory):
+    marker = secrets.token_hex(24)
+    headers = {'X-Request-ID': marker, 'Authorization': 'Bearer ' + marker}
+    with urlopen(Request(base + '/oauth/github/callback?code=' + marker, headers=headers), timeout=5) as response:
+        callback = response.headers['X-Request-ID']
+    try:
+        urlopen(Request(base + '/api/v1/runs/' + marker, headers=headers), timeout=5)
+        raise AssertionError('expected authentication failure')
+    except HTTPError as denied:
+        assert denied.code == 401
+        failed = denied.headers['X-Request-ID']
+    assert callback and failed and callback != failed
+    output = (directory / 'server.log').read_text(encoding='utf8')
+    assert marker not in output and STATIC not in output
+    records = [json.loads(line) for line in output.splitlines()]
+    requests = {r['request_id']: r for r in records if r['message'] == 'HTTP response'}
+    assert requests[callback]['route'] == 'fallback' and requests[callback]['status'] == 200
+    assert requests[failed]['route'] == '/api/v1/runs/{id}' and requests[failed]['status'] == 401
+    assert requests[failed]['method'] == 'GET' and requests[failed]['elapsed_us'] >= 0
+    assert any(r['route'] == '/api/v1/auth/login' and r['method'] == 'POST' for r in requests.values())
+    print('Structured logs correlate authentication failures without URL parameters, headers or bodies OK')
+
+
 if __name__ == '__main__':
     with instance() as (directory, admin, _):
         check_shell_cache(admin)
         exercise(directory, admin)
+        check_service_log(directory)

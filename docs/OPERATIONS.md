@@ -272,6 +272,16 @@ after a local debug build to exercise crash recovery and a full restore.
 
 ## Diagnostics
 
+`jewel serve` emits one JSON object per tracing event on stdout. Match an HTTP
+response's `X-Request-ID` to the `request_id` in `docker compose logs --no-log-prefix jewel`.
+Jewel generates the ID itself, including on authentication failures. Access
+records include the method, route template (or `fallback`), status and time to
+response headers in `elapsed_us`. They exclude request headers, concrete paths,
+query strings, bodies and raw error chains. Successful health, readiness,
+metrics and hashed asset requests are omitted. The built-in application proxy
+logs response status and `elapsed_ms` separately. Set log rotation in the host
+or container runtime. Keep query strings out of external proxy logs too.
+
 The scheduler checks for abandoned jobs with a 120-second grace period.
 Jobs with an expired heartbeat and saved commands follow the normal retry budget.
 Older running records without a heartbeat are failed after the grace period,

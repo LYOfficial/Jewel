@@ -221,29 +221,25 @@ pub fn update_ref_cas(
 pub fn append_checkpoint(
     repo: &Path,
     run_id: &str,
+    business_commit: &str,
     files: &[FileChange],
     message: &str,
     expected_old: Option<&str>,
 ) -> Result<CheckpointResult, GitError> {
-    if run_id.is_empty()
-        || run_id.len() > 128
-        || !run_id
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-        || files.is_empty()
-        || message.trim().is_empty()
-    {
+    validate_checkpoint_run_id(run_id)?;
+    if files.is_empty() || message.trim().is_empty() || !full_oid(business_commit) {
         return Err(GitError::InvalidValue("invalid checkpoint input".into()));
     }
     let ref_name = format!("refs/jewel/runs/{run_id}");
-    let current = rev_parse(repo, &ref_name).ok();
-    if current.as_deref() != expected_old {
+    let current = match rev_parse(repo, &ref_name) {
+        Ok(head) => Some(head),
+        Err(GitError::NotFound) => None,
+        Err(error) => return Err(error),
+    };
+    if current.as_deref() != expected_old
+        || branch_head(repo, &format!("agent/{run_id}"))? != business_commit
+    {
         return Err(GitError::CasRejected);
-    }
-    if let Some(expected_old) = expected_old {
-        if current.as_deref() != Some(expected_old) {
-            return Err(GitError::CasRejected);
-        }
     }
     for file in files {
         validate_relative_path(&file.path)?;
@@ -262,11 +258,8 @@ pub fn append_checkpoint(
         std::env::temp_dir().join(format!("jewel-checkpoint-{}", uuid::Uuid::now_v7()));
     let index = index_path.to_string_lossy().into_owned();
     let result = (|| {
-        if let Some(parent) = current.as_deref() {
-            run_git(repo, &["read-tree", parent], Some((&index, "")))?;
-        } else {
-            run_git(repo, &["read-tree", "--empty"], Some((&index, "")))?;
-        }
+        // Each bundle is a snapshot. Never inherit files from legacy checkpoints.
+        run_git(repo, &["read-tree", "--empty"], Some((&index, "")))?;
         for file in files {
             let content = file.content.as_deref().ok_or(GitError::InvalidPath)?;
             let blob = hash_blob(repo, content)?;
@@ -298,7 +291,18 @@ pub fn append_checkpoint(
             ));
         }
         let commit_id = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
-        update_ref_cas(repo, &ref_name, &commit_id, current.as_deref())?;
+        // Verify both heads under Git's ref locks, including creation of the first checkpoint.
+        let write = match &current {
+            Some(old) => format!("update {ref_name} {commit_id} {old}"),
+            None => format!("create {ref_name} {commit_id}"),
+        };
+        let commands = format!("verify refs/heads/agent/{run_id} {business_commit}\n{write}\n");
+        if !git_with_input(repo, &["update-ref", "--stdin"], &commands)?
+            .status
+            .success()
+        {
+            return Err(GitError::CasRejected);
+        }
         Ok(CheckpointResult {
             ref_name,
             commit_id,
@@ -732,6 +736,26 @@ pub fn checkpoint_head(repo: &Path, run_id: &str) -> Result<String, GitError> {
     rev_parse(repo, &format!("refs/jewel/runs/{run_id}"))
 }
 
+fn full_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Only resolve canonical commit IDs on this Run's private, linear chain.
+pub fn verify_checkpoint(repo: &Path, run_id: &str, commit: &str) -> Result<(), GitError> {
+    if !full_oid(commit) {
+        return Err(GitError::InvalidRef);
+    }
+    let head = checkpoint_head(repo, run_id)?;
+    if head.len() != commit.len()
+        || !git_output(repo, "merge-base", &["--is-ancestor", commit, &head])?
+            .status
+            .success()
+    {
+        return Err(GitError::NotFound);
+    }
+    Ok(())
+}
+
 pub fn checkpoint_history(
     repo: &Path,
     run_id: &str,
@@ -928,9 +952,29 @@ mod tests {
             .unwrap()
             .status
             .success());
+        let tree = git_with_input(&repo, &["mktree"], "").unwrap();
+        let tree = String::from_utf8(tree.stdout).unwrap();
+        let business = run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@localhost",
+                "commit-tree",
+                tree.trim(),
+                "-m",
+                "business",
+            ],
+            None,
+        )
+        .unwrap();
+        let business = business.trim();
+        create_branch_cas(&repo, "agent/run-1", business).unwrap();
         let first = append_checkpoint(
             &repo,
             "run-1",
+            business,
             &[FileChange {
                 path: "transcript.ndjson".into(),
                 content: Some("{\"text\":\"safe\"}\n".into()),
@@ -943,6 +987,7 @@ mod tests {
         assert!(append_checkpoint(
             &repo,
             "run-1",
+            business,
             &[FileChange {
                 path: "plan.md".into(),
                 content: Some("plan".into()),
@@ -955,6 +1000,7 @@ mod tests {
         let second = append_checkpoint(
             &repo,
             "run-1",
+            business,
             &[FileChange {
                 path: "plan.md".into(),
                 content: Some("plan".into()),
@@ -969,6 +1015,10 @@ mod tests {
             Some(first.commit_id.as_str())
         );
         assert_eq!(second.ref_name, "refs/jewel/runs/run-1");
+        verify_checkpoint(&repo, "run-1", &first.commit_id).unwrap();
+        assert!(verify_checkpoint(&repo, "run-1", business).is_err());
+        assert!(verify_checkpoint(&repo, "run-1", "HEAD").is_err());
+        assert_eq!(branch_head(&repo, "agent/run-1").unwrap(), business);
         std::fs::remove_dir_all(root).unwrap();
     }
 

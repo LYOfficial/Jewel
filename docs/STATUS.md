@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 Agent 检查点与回放
+
+- **已实现**：增量解析原生 NDJSON，校验 Run、事件顺序、工具配对与用量。五文件检查点在服务端再次脱敏、重建工具记录，绑定业务 SHA。Git 同时校验业务分支与私有链头；支持按 Run 读取历史和回放。事件与审计同事务写入。
+- **未实现**：服务端自动派发后回传、保留策略和历史包迁移；本次联调由测试端提交 Agent 工作区并上传文件。
+- **已知问题**：Git 引用与 SQLite 无跨库事务，写入间中断仍需对账。高熵和关键字检测可能误遮盖普通文本。
+- **测试结果**：工作区 build、86 项 Rust 测试、Clippy、fmt 通过。Python 3.12 联调在 OpenAI 兼容和 Anthropic 两条路径均输出 `Git checkpoint replay + redaction + dual CAS + Run isolation OK`，覆盖旧头拒绝、跨 Run 拒绝和旧版回放。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `uv run --no-project --python 3.12 scripts/test-agent-gateway.py`。
+
 ## 2026-12-15 Web 构建链升级
 
 - **已实现**：升级 Next.js 16.5.1、React/DOM 19.3.1、TypeScript 7、Tailwind CSS 4.3.5 及配套类型。迁移 PostCSS 插件和基础样式层，更新嵌入式静态导出，CI 增加 Node 22 构建与依赖审计。
@@ -13,7 +21,7 @@
 - **已实现**：`/metrics` 从同一 SQLite 快照获取 Run、Job 与部署记录总数，存储不可用时返回 503。重试不重复计数。
 - **未实现**：队列等待时间、耗时分布和告警规则。
 - **已知问题**：统计口径为库内记录；恢复较旧备份会使计数回退。
-- **测试结果**：build、85 项 Rust 测试、Clippy、fmt 和双协议联调通过。空库与新建 Run、Job 后的 HTTP 读数分别为 `0/0/0` 和 `1/1/0`。
+- **测试结果**：build、Clippy、fmt 和双协议联调通过。空库与新建 Run、Job 后的 HTTP 读数分别为 `0/0/0` 和 `1/1/0`；远端隔离 Compose 实测 `4/2/2`，同时验证弱网续传和 HTTP 503 回滚。
 - **演示命令**：`uv run --no-project --python 3.12 scripts/test-agent-gateway.py`；`curl http://127.0.0.1:3000/metrics`。
 
 ## 2026-12-15 SSH 弱网交付与部署恢复

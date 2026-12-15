@@ -1391,6 +1391,7 @@ dependencies = [
  "clap",
  "hex",
  "jewel-actions",
+ "jewel-agent-bridge",
  "jewel-core",
  "jewel-gateway",
  "jewel-git",

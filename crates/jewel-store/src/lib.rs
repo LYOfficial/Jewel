@@ -1930,6 +1930,20 @@ impl Store {
         self.deployment(id).await
     }
 
+    pub async fn record_checkpoint(&self, id: &str, event: &str) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO run_events(run_id,sequence,state,message)
+            SELECT id, (SELECT coalesce(max(sequence), -1)+1 FROM run_events WHERE run_id=r.id), state, ?
+            FROM runs r WHERE id=?")
+            .bind(event).bind(id).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(event)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn append_run_event(
         &self,
         id: &str,

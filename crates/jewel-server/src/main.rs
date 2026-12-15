@@ -57,6 +57,7 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
+mod checkpoints;
 mod model_wire;
 mod relay;
 mod releases;
@@ -247,7 +248,11 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/runs/{id}/events", get(run_events_json))
         .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
-        .route("/api/v1/runs/{id}/checkpoints", post(append_run_checkpoint))
+        .route("/api/v1/runs/{id}/checkpoints", post(checkpoints::append))
+        .route(
+            "/api/v1/runs/{id}/checkpoints/{commit}",
+            get(checkpoints::replay),
+        )
         .route(
             "/api/v1/runs/{id}/checkpoints/history",
             get(list_run_checkpoints),
@@ -2060,6 +2065,18 @@ fn encrypt_model_key(value: &str) -> Result<String, StoreError> {
         .map(|ciphertext| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext))
 }
 
+async fn model_key(store: &Store, id: &str) -> Result<String, StoreError> {
+    let ciphertext = store.model_api_key_ciphertext(id).await?;
+    if ciphertext.is_empty() {
+        return Ok(String::new());
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(ciphertext)
+        .map_err(|_| StoreError::Encryption)?;
+    let key = configured_master_key()?.open(&bytes, b"model-profile-api-key")?;
+    String::from_utf8(key).map_err(|_| StoreError::Encryption)
+}
+
 async fn adapt_model(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
     let model = match store.model_profile(&id).await {
         Ok(model) => model,
@@ -2277,28 +2294,9 @@ async fn model_chat(
         Ok(body) => body,
         Err(reason) => return store_error(StoreError::InvalidValue(reason.into())),
     };
-    let ciphertext = match store.model_api_key_ciphertext(&id).await {
+    let api_key = match model_key(&store, &id).await {
         Ok(value) => value,
         Err(error) => return store_error(error),
-    };
-    let api_key = if ciphertext.is_empty() {
-        String::new()
-    } else {
-        let master_key = match configured_master_key() {
-            Ok(key) => key,
-            Err(error) => return store_error(error),
-        };
-        let bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(ciphertext) {
-            Ok(bytes) => bytes,
-            Err(_) => return store_error(StoreError::Encryption),
-        };
-        match master_key.open(&bytes, b"model-profile-api-key") {
-            Ok(value) => match String::from_utf8(value) {
-                Ok(key) => key,
-                Err(_) => return store_error(StoreError::Encryption),
-            },
-            Err(error) => return store_error(error),
-        }
     };
     let input_tokens = body.to_string().len().div_ceil(4) as i64;
     let usage_id = match store
@@ -4287,72 +4285,6 @@ struct TransitionRequest {
     state: RunState,
     #[serde(default)]
     message: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct CheckpointFileRequest {
-    path: String,
-    content: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AppendCheckpointRequest {
-    files: Vec<CheckpointFileRequest>,
-    message: String,
-    #[serde(default)]
-    expected_commit: Option<String>,
-}
-
-async fn append_run_checkpoint(
-    State(store): State<Store>,
-    Path(id): Path<String>,
-    Json(request): Json<AppendCheckpointRequest>,
-) -> impl IntoResponse {
-    if request.files.is_empty() || request.files.len() > 16 {
-        return git_edit_error(GitError::InvalidValue("checkpoint files".into()));
-    }
-    let task = match store.task_for_run(&id).await {
-        Ok(task) => task,
-        Err(error) => return store_error(error),
-    };
-    let repository = match bare_repo_path(
-        data_path().parent().unwrap_or_else(|| FsPath::new("data")),
-        &task.repository_owner,
-        &task.repository_name,
-    ) {
-        Ok(path) => path,
-        Err(error) => return git_edit_error(error),
-    };
-    let files = request
-        .files
-        .into_iter()
-        .map(|file| FileChange {
-            path: file.path,
-            content: Some(file.content),
-            previous_path: None,
-        })
-        .collect::<Vec<_>>();
-    let result = match append_checkpoint(
-        &repository,
-        &id,
-        &files,
-        &request.message,
-        request.expected_commit.as_deref(),
-    ) {
-        Ok(result) => result,
-        Err(error) => return git_edit_error(error),
-    };
-    if let Err(error) = store
-        .append_run_event(
-            &id,
-            "Working",
-            &format!("checkpoint appended: {}", result.commit_id),
-        )
-        .await
-    {
-        return store_error(error);
-    }
-    (StatusCode::CREATED, Json(result)).into_response()
 }
 
 async fn list_run_checkpoints(

@@ -51,8 +51,9 @@ echo "[2/16] initialize administrator, organization, and repository"
 login=$(docker compose exec -T jewel cat /data/bootstrap-admin.txt | python3 -c 'import json,sys; print(json.dumps(dict(line.strip().split("=",1) for line in sys.stdin)))')
 session=$(api_curl -fsS -H 'content-type: application/json' -d "$login" "$BASE_URL/api/v1/auth/login" | json_field '["token"]')
 unset login
-admin=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
-  -d "$(python3 -c 'import json,secrets; print(json.dumps(dict(username="admin",password=secrets.token_hex(24))))')" \
+account=$(python3 -c 'import json,secrets; print(json.dumps(dict(username="admin",password=secrets.token_hex(24))))')
+admin=$(printf '%s' "$account" | curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+  --data-binary @- \
   "$BASE_URL/api/v1/auth/change-password")
 org=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"name":"Acme","slug":"acme"}' "$BASE_URL/api/v1/organizations")
@@ -608,7 +609,8 @@ assert {c["role"]:c["state"] for c in json.load(sys.stdin)["items"]}==dict(coder
   docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
   check_child_diffs "$scenario"
 done
-printf '%s\n' "$session" | python3 scripts/test-workspace.py "$BASE_URL"
+printf '%s\n' "$session" "$account" | python3 scripts/test-workspace.py "$BASE_URL"
+unset account
 echo "[12/16] benchmark pinned Harness candidates against the scripted HTTP provider"
 bench_api="$BASE_URL/api/v1/models/$model_id"
 bench_plan=$(curl -fsS -H "Authorization: Bearer $session" "$bench_api/adapt")

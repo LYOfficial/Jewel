@@ -24,7 +24,7 @@ def api(path, body=None, status=200, token=session):
         response = error
     with response:
         assert response.status == status, (path, response.status, status)
-        if path.endswith('/file') and status == 200:
+        if path.endswith(('/file', '/commit')) and status == 200:
             assert response.headers['Cache-Control'] == 'private, no-store'
         raw = response.read()
         return json.loads(raw) if raw else None
@@ -44,15 +44,20 @@ def wait_for(read):
     raise AssertionError('timed out waiting for handoff: ' + str(api(run)))
 
 
-task = api('tasks', dict(owner='acme', repository='e2e-api', title='Workspace handoff',
-                         description='Preserve the intermediate test edit'), 201)
-run = 'runs/' + api('tasks/' + task['id'] + '/runs', {}, 201)['id']
-api(run + '/dispatch', {}, 202)
-compose('mock-llm', 'python', '-c', '''import time,pathlib
+def start():
+    task = api('tasks', dict(owner='acme', repository='e2e-api', title='Workspace handoff',
+                             description='Preserve the intermediate test edit', merge_policy='agent_plus_human'), 201)
+    path = 'runs/' + api('tasks/' + task['id'] + '/runs', {}, 201)['id']
+    api(path + '/dispatch', {}, 202)
+    compose('mock-llm', 'python', '-c', '''import time,pathlib
 deadline=time.monotonic()+30
 while not pathlib.Path('/tmp/handoff').exists():
     assert time.monotonic()<deadline
     time.sleep(.1)''')
+    return path
+
+
+run = start()
 preview = api(run)['takeover_preview']
 attempt = preview['attempt']
 root = '/home/jewel/.jewel/jobs/'
@@ -93,3 +98,63 @@ try:
 finally:
     compose('mock-llm', 'rm', '-f', '/tmp/handoff')
 print('Stopped single Agent, edited same SSH checkout, digest conflict, lease fencing and cleanup OK')
+
+
+def git(*args):
+    return compose('jewel', 'git', '-C', '/data/repos/acme/e2e-api.git', *args).strip()
+
+
+def events_of(kind):
+    events = (json.loads(e['message']) for e in api(run + '/events')['items'] if e['message'].startswith('{'))
+    return [e for e in events if e.get('kind') == kind]
+
+
+run = start()
+lock = run + '/takeover'
+try:
+    preview = api(run)['takeover_preview']
+    lease = api(lock, dict(expected=preview), 201)['takeover']['id']
+    workspace = wait_for(lambda: api(lock).get('workspace'))
+    base = git('rev-parse', 'main')
+    assert workspace['base'] == base
+    request = dict(takeover_id=lease, attempt=preview['attempt'], path='test_health.py')
+    file = api(lock + '/file', request)
+    assert file['content'] == pending
+    saved = api(lock + '/file', dict(request, content=edited, expected_sha256=file['sha256']))
+    submit = dict(workspace, files={'test_health.py': saved['sha256']},
+                  note='Keep the human edit', message='Verify the health test')
+    commit = lock + '/commit'
+    api(commit, submit, 403, static)
+    api(commit, dict(submit, base='0' * 40), 409)
+    api(commit, dict(submit, files={'test_health.py': file['sha256']}), 409)
+    api(commit, dict(submit, files={'.git/config': file['sha256']}), 422)
+    api(commit, dict(submit, files={}), 422)
+    api(commit, dict(submit, holder='other'), 422)
+    assert not events_of('workspace.committed')
+    result = api(commit, submit)
+    returned = result['takeover']
+    human = returned['commit_id']
+    assert returned['status'] == 'returned' and returned['diff_summary'] == 'test_health.py +1 -1'
+    assert git('log', '-1', '--format=%an|%cn|%s|%P', human) == f'admin|admin|Verify the health test|{base}'
+    assert git('show', human + ':test_health.py') == edited.strip()
+    assert git('rev-parse', f'refs/jewel/handoffs/{lease}/{human}') == human
+    api(commit, submit, 409)
+    api(lock + '/file', request, 409)
+finally:
+    compose('mock-llm', 'rm', '-f', '/tmp/handoff')
+
+review, = wait_for(lambda: events_of('review.completed'))
+assert review['verdict'] == 'approve'
+assert api(run)['rework_count'] == 0 and api(run)['state'] == 'Reviewing'
+first, second = events_of('agent.checkout')
+assert first['attempt'] != second['attempt'] and [first['data']['base'], second['data']['base']] == [base, human]
+record, = events_of('workspace.committed')
+assert record['commit_id'] == human and record['attempt'] == first['attempt']
+published, = events_of('agent.published')
+checkpoint, = events_of('checkpoint.appended')
+source = published['source_oid']
+assert source == checkpoint['business_commit'] == git('rev-parse', 'agent/' + run.split('/')[1])
+assert git('rev-parse', source + '^') == human and git('rev-parse', 'main') == base
+assert git('show', source + ':test_health.py') == edited.strip()
+assert git('diff', '--name-only', human, source) == 'handoff.md'
+print('Human Git parent, private checkout, fresh attempt, combined review and single publication OK')

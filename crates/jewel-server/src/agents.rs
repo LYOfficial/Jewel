@@ -730,7 +730,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     }
     let agent_branch = format!("agent/{run}");
     ensure!(target != agent_branch, "protected branch");
-    let (branch, previous) = if let Some(pr) = &claim.pr_id {
+    let (mut branch, previous) = if let Some(pr) = &claim.pr_id {
         let feedback = store
             .reviews(pr)
             .await?
@@ -746,7 +746,29 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     } else {
         (target, None)
     };
-    let base = branch_head(&repo, &branch)?;
+    let pending = store.pending_handoff(run).await?;
+    let mut checkout_repo = repo.clone();
+    let mut view = None;
+    let base = if let Some(h) = &pending {
+        if previous.is_some() {
+            ensure!(
+                branch_head(&repo, &branch)? == h.original,
+                "PR head moved during takeover"
+            );
+        }
+        let dir = tempfile::tempdir()?;
+        checkout_repo =
+            jewel_git::handoff_checkout(&repo, dir.path(), &h.takeover_id, &h.revision)?;
+        view = Some(dir);
+        branch = "handoff".into();
+        prompt.push_str(&format!(
+            "\nThe checked out HEAD includes human commit {}. Preserve it and continue the task.",
+            h.revision
+        ));
+        h.revision.clone()
+    } else {
+        branch_head(&repo, &branch)?
+    };
     let mut worker = Worker {
         session: node_session_for_server(store, &claim.worker)
             .await
@@ -771,7 +793,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     }
     let endpoint = Endpoint {
         attempt: claim.attempt.clone(),
-        repo: repo.clone(),
+        repo: checkout_repo,
         checkout: Arc::new(AtomicBool::new(true)),
         git_key: issue()?.value,
         model_id: model.model_id.clone(),
@@ -820,6 +842,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     .await;
     // The private listener has been dropped. A human lease can outlive the
     // execution deadline and must not extend any model or checkout credential.
+    drop(view);
     for id in issued {
         store.revoke_gateway_token(&model.model_id, &id).await?;
     }
@@ -877,6 +900,10 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
                     .collect())
             },
         )?;
+        let publication = match pending {
+            Some(h) => publication.after_handoff(&h.original)?,
+            None => publication,
+        };
         Ok::<_, GitError>((publication, redactions))
     })
     .await??;

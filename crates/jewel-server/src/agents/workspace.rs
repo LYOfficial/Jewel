@@ -74,7 +74,16 @@ pub(in crate::agents) async fn hold(
                 if op.reply.is_closed() { continue; }
                 let active = store.workspace_attempt(&claim.run_id,&lease,&op.actor).await?;
                 if active.as_ref() != Some(&claim.attempt) { break; }
-                let response = timeout(Duration::from_secs(8), access(worker,store,claim,&op,secrets)).await??;
+                if let Input::Commit(input) = &op.input {
+                    let response = jewel_store::with_request_actor(op.actor.clone(),
+                        commit_and_return(worker,store,claim,&op,input,base,secrets)).await?;
+                    let returned=response.status().is_success();
+                    let _=op.reply.send(response);
+                    if returned {break;}
+                    continue;
+                }
+                let Input::File(input) = &op.input else { unreachable!() };
+                let response = timeout(Duration::from_secs(8), access(worker,store,claim,&op.actor,input,secrets)).await??;
                 if store.workspace_attempt(&claim.run_id,&lease,&op.actor).await?.as_ref() != Some(&claim.attempt) { break; }
                 let _ = op.reply.send(response);
             }
@@ -104,8 +113,122 @@ pub(crate) struct FileRequest {
 
 struct Operation {
     actor: String,
-    input: FileRequest,
+    holder: String,
+    input: Input,
     reply: oneshot::Sender<Response>,
+}
+
+enum Input {
+    File(FileRequest),
+    Commit(CommitRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CommitRequest {
+    takeover_id: String,
+    attempt: String,
+    base: String,
+    files: BTreeMap<String, String>,
+    message: String,
+    #[serde(default)]
+    note: String,
+}
+
+fn valid_file(path: &str, sha: &str) -> bool {
+    allowed_path(path)
+        && !path.chars().any(char::is_control)
+        && sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn commit_and_return(
+    worker: &mut Worker,
+    store: &Store,
+    claim: &AgentClaim,
+    op: &Operation,
+    input: &CommitRequest,
+    base: &str,
+    secrets: &[String],
+) -> Result<Response> {
+    if input.base != base {
+        return Ok(changed());
+    }
+    if !safe(&input.message, secrets) || !safe(&input.note, secrets) {
+        return Ok(invalid());
+    }
+    let mut changes = Vec::new();
+    let lease = &input.takeover_id;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    for (path, sha) in &input.files {
+        if !safe(path, secrets) {
+            return Ok(invalid());
+        }
+        let read: Value = tokio::time::timeout_at(
+            deadline,
+            worker.rpc("workspace.file", json!({"takeover_id":lease,"path":path})),
+        )
+        .await??;
+        let Some(text) = read["content"].as_str().filter(|v| safe(v, secrets)) else {
+            return Ok(invalid());
+        };
+        if read["path"] != *path || read["sha256"] != *sha || digest(text) != *sha {
+            return Ok(changed());
+        }
+        changes.push(FileChange {
+            path: path.clone(),
+            content: Some(text.into()),
+            previous_path: None,
+        });
+    }
+    let task = store.task_for_run(&claim.run_id).await?;
+    let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
+        .map_err(|_| StoreError::NotFound)?;
+    let (parent, holder, message) = (
+        base.to_owned(),
+        op.holder.clone(),
+        input.message.trim().to_owned(),
+    );
+    let Ok(commit) = tokio::task::spawn_blocking(move || {
+        jewel_git::prepare_handoff(&repo, &parent, &holder, &message, &changes)
+    })
+    .await?
+    else {
+        return Ok(invalid());
+    };
+    let summary = commit
+        .files
+        .iter()
+        .map(|f| format!("{} +{} -{}", f.path, f.additions, f.deletions))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if op.reply.is_closed() {
+        return Ok(changed());
+    }
+    let handoff = jewel_store::WorkspaceReturn {
+        lease,
+        holder: &op.holder,
+        note: &input.note,
+        base,
+        revision: &commit.revision,
+        summary: &summary,
+    };
+    let result = store
+        .return_workspace(claim, handoff, |branch, original| {
+            commit
+                .pin(lease, branch, original)
+                .map_err(|_| StoreError::Conflict)
+        })
+        .await;
+    Ok(match result {
+        Ok(takeover) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"takeover":takeover,"files":commit.files})),
+        )
+            .into_response(),
+        Err(StoreError::Conflict) => changed(),
+        Err(e) => store_error(e),
+    })
 }
 
 fn invalid() -> Response {
@@ -138,10 +261,10 @@ async fn access(
     worker: &mut Worker,
     store: &Store,
     claim: &AgentClaim,
-    op: &Operation,
+    actor: &str,
+    input: &FileRequest,
     secrets: &[String],
 ) -> Result<Response> {
-    let input = &op.input;
     if !safe(&input.path, secrets) || input.content.as_ref().is_some_and(|v| !safe(v, secrets)) {
         return Ok(invalid());
     }
@@ -164,9 +287,9 @@ async fn access(
     }
     if input.content.is_some() {
         let event = json!({"kind":"workspace.saved","takeover_id":input.takeover_id,"attempt":claim.attempt,
-            "actor":op.actor,"path":input.path,"previous":input.expected_sha256,"sha256":sha});
+            "actor":actor,"path":input.path,"previous":input.expected_sha256,"sha256":sha});
         store
-            .workspace_event(claim, &input.takeover_id, Some(&op.actor), &event)
+            .workspace_event(claim, &input.takeover_id, Some(actor), &event)
             .await?;
     }
     Ok((
@@ -182,39 +305,63 @@ pub(crate) async fn file(
     auth: server_access::Session,
     Json(input): Json<FileRequest>,
 ) -> Response {
-    let Some(user) = auth else {
-        return store_error(StoreError::Forbidden);
-    };
-    let actor = user.user.id.clone();
-    match store
-        .workspace_attempt(&run, &input.takeover_id, &actor)
-        .await
-    {
-        Ok(Some(attempt)) if attempt == input.attempt => (),
-        Err(e) => return store_error(e),
-        _ => return changed(),
-    }
-    if !allowed_path(&input.path)
+    if input.content.is_some() != input.expected_sha256.is_some()
+        || !allowed_path(&input.path)
         || input.path.chars().any(char::is_control)
-        || input.content.is_some() != input.expected_sha256.is_some()
         || input
             .expected_sha256
             .as_ref()
-            .is_some_and(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .is_some_and(|s| !valid_file(&input.path, s))
         || input.content.as_ref().is_some_and(|s| s.len() > 128 * 1024)
     {
         return invalid();
     }
+    submit(store, run, auth, Input::File(input)).await
+}
+
+pub(crate) async fn commit(
+    State(store): State<Store>,
+    Path(run): Path<String>,
+    auth: server_access::Session,
+    Json(input): Json<CommitRequest>,
+) -> Response {
+    if !(1..=16).contains(&input.files.len())
+        || input.files.iter().any(|(p, s)| !valid_file(p, s))
+        || input.message.trim().is_empty()
+        || input.message.len() > 500
+        || input.message.chars().any(char::is_control)
+        || input.note.len() > 20_000
+    {
+        return invalid();
+    }
+    submit(store, run, auth, Input::Commit(input)).await
+}
+
+async fn submit(store: Store, run: String, auth: server_access::Session, input: Input) -> Response {
+    let Some(user) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    let actor = user.user.id.clone();
+    let (lease, expected) = match &input {
+        Input::File(f) => (&f.takeover_id, &f.attempt),
+        Input::Commit(c) => (&c.takeover_id, &c.attempt),
+    };
+    match store.workspace_attempt(&run, lease, &actor).await {
+        Ok(Some(attempt)) if attempt == *expected => (),
+        Err(e) => return store_error(e),
+        _ => return changed(),
+    }
     let tx = sessions()
         .lock()
         .unwrap()
-        .get(&input.takeover_id)
-        .filter(|h| h.attempt == input.attempt)
+        .get(lease)
+        .filter(|h| h.attempt == *expected)
         .map(|h| h.tx.clone());
     let Some(tx) = tx else { return changed() };
     let (reply, rx) = oneshot::channel();
     match tx.try_send(Operation {
         actor,
+        holder: user.user.username.clone(),
         input,
         reply,
     }) {

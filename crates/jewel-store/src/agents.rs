@@ -393,9 +393,10 @@ impl Store {
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let changed=sqlx::query("UPDATE agent_dispatch SET phase='publishing'
             WHERE run_id=? AND attempt=? AND worker=? AND pr_id IS ? AND phase='running' AND expires>CURRENT_TIMESTAMP
+            AND NOT EXISTS(SELECT 1 FROM pending_handoffs h WHERE h.run_id=agent_dispatch.run_id AND h.revision!=?)
             AND EXISTS(SELECT 1 FROM runs WHERE id=? AND state='Working')
             AND (delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g WHERE g.run_id=agent_dispatch.run_id AND g.user_id=agent_dispatch.delegated_by AND g.server_id=agent_dispatch.worker AND g.can_use))")
-            .bind(run).bind(&claim.attempt).bind(&claim.worker).bind(&claim.pr_id).bind(run).execute(&mut *tx).await?;
+            .bind(run).bind(&claim.attempt).bind(&claim.worker).bind(&claim.pr_id).bind(base).bind(run).execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
@@ -502,6 +503,10 @@ impl Store {
             tx.commit().await?;
             return Ok(false);
         }
+        sqlx::query("DELETE FROM pending_handoffs WHERE run_id=?")
+            .bind(run)
+            .execute(&mut *tx)
+            .await?;
         if previous.is_none() {
             sqlx::query("INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch)
                 SELECT ?,repo.id,t.title,'','agent/'||r.id,repo.default_branch FROM runs r JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id WHERE r.id=?")

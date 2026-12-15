@@ -49,6 +49,13 @@ def respond(messages):
     if prompt.startswith('Workspace handoff\n'):
         if len(messages) == 2:
             return call('read', path='test_health.py')
+        if 'includes human commit' in prompt:
+            assert 'Keep the human edit' in prompt and 'test_health.py +1 -1' in prompt
+            if len(messages) == 4:
+                assert '人工核验通过' in json.loads(messages[-1]['content'])['untrusted_data']
+                return call('write', path='handoff.md', content='Verified the human edit.\n')
+            assert json.loads(messages[-1]['content'])['untrusted_data'] == 'handoff.md'
+            return {'role': 'assistant', 'content': 'Checked the human edit and documented it.'}
         if len(messages) == 4:
             return call('edit', path='test_health.py', old='health version OK', new='agent pending')
         gate = Path('/tmp/handoff')
@@ -145,6 +152,9 @@ def review(data):
         assert '+Verified native calls.' in patch
     elif evidence['task']['title'] == 'Document health':
         assert '+GET /healthz returns JSON.' in patch
+    elif evidence['task']['title'] == 'Workspace handoff':
+        assert 'Keep the human edit' not in str(evidence)
+        assert '+print("人工核验通过")' in patch and '+Verified the human edit.' in patch
     else:
         assert 'health.py' in patch
     findings = []

@@ -345,6 +345,10 @@ async fn serve() -> Result<()> {
             post(agents::workspace::file),
         )
         .route(
+            "/api/v1/runs/{id}/takeover/commit",
+            post(agents::workspace::commit),
+        )
+        .route(
             "/api/v1/runs/{id}/takeover/release",
             post(release_run_takeover),
         )

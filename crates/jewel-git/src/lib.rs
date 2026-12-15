@@ -4,7 +4,9 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
+mod handoff;
 mod review_diff;
+pub use handoff::{handoff_checkout, prepare_handoff, HandoffCommit};
 pub use review_diff::{child_diff, DiffFile};
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -441,6 +443,37 @@ pub struct AgentPublication {
 }
 
 impl AgentPublication {
+    /// The new commit still has the human checkout as its parent. Only the
+    /// expected public PR head differs, and only on rework.
+    pub fn after_handoff(mut self, original: &str) -> Result<Self, GitError> {
+        check_oid(original)?;
+        if !git_output(
+            &self.repo,
+            "--no-replace-objects",
+            &["merge-base", "--is-ancestor", original, &self.base],
+        )?
+        .status
+        .success()
+        {
+            return Err(GitError::CasRejected);
+        }
+        if rev_parse(&self.repo, &format!("{}^{{tree}}", self.revision))?
+            == rev_parse(&self.repo, &format!("{original}^{{tree}}"))?
+        {
+            return Err(GitError::InvalidValue("empty combined diff".into()));
+        }
+        if self.checkpoint.previous_commit.is_some() {
+            let run = self
+                .checkpoint
+                .ref_name
+                .strip_prefix("refs/jewel/runs/")
+                .ok_or(GitError::InvalidRef)?;
+            self.business_command =
+                format!("update refs/heads/agent/{run} {} {original}", self.revision);
+        }
+        Ok(self)
+    }
+
     pub fn revision(&self) -> &str {
         &self.revision
     }

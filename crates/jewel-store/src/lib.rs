@@ -28,6 +28,7 @@ mod git_access;
 mod guidance;
 mod handoff;
 pub use guidance::Guidance;
+pub use handoff::{PendingHandoff, WorkspaceReturn};
 pub mod imports;
 pub use agents::{AgentClaim, PublicationIntent, TakeoverPreview};
 pub use git_access::GitKey;
@@ -3421,6 +3422,29 @@ impl Store {
             return Err(StoreError::InvalidValue("takeover return fields".into()));
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let takeover = Self::return_in(
+            &mut transaction,
+            run_id,
+            takeover_id,
+            holder,
+            note,
+            commit_id,
+            diff_summary,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(takeover)
+    }
+
+    async fn return_in(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run_id: &str,
+        takeover_id: &str,
+        holder: &str,
+        note: &str,
+        commit_id: Option<&str>,
+        diff_summary: &str,
+    ) -> Result<RunTakeoverRecord, StoreError> {
         let takeover: RunTakeoverRecord = sqlx::query_as("UPDATE run_takeovers SET status = 'returned', returned_at = CURRENT_TIMESTAMP, note = ?, commit_id = ?, diff_summary = ?
             WHERE id=? AND run_id=? AND holder=? AND actor=? AND status='active' AND expires_at>CURRENT_TIMESTAMP
             AND EXISTS(SELECT 1 FROM runs WHERE id=run_id AND state='Paused') RETURNING *")
@@ -3428,18 +3452,12 @@ impl Store {
             .bind(commit_id)
             .bind(diff_summary)
             .bind(takeover_id).bind(run_id).bind(holder).bind(audit_actor())
-            .fetch_optional(&mut *transaction).await?.ok_or(StoreError::Conflict)?;
+            .fetch_optional(&mut **transaction).await?.ok_or(StoreError::Conflict)?;
         let message=serde_json::json!({"kind":"takeover.returned","holder":holder,"takeover_id":takeover.id}).to_string();
-        if !Self::resume_agent(&mut transaction, run_id, &message, true).await? {
-            Self::transition_in(
-                &mut transaction,
-                run_id,
-                jewel_core::RunState::Working,
-                &message,
-            )
-            .await?;
+        if !Self::resume_agent(transaction, run_id, &message, true).await? {
+            Self::transition_in(transaction, run_id, jewel_core::RunState::Working, &message)
+                .await?;
         }
-        transaction.commit().await?;
         Ok(takeover)
     }
 
@@ -4607,6 +4625,100 @@ mod tests {
                 .await?;
         }
         Ok((store, path))
+    }
+
+    #[tokio::test]
+    async fn handoffs_survive_repeated_interruptions_and_only_publish_once(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store.ensure_bootstrap_admin().await?;
+        let actor: String =
+            sqlx::query_scalar("UPDATE auth_accounts SET must_change_password=0 RETURNING user_id")
+                .fetch_one(store.pool())
+                .await?;
+        store
+            .set_repository_models("acme", "api", "model", None, &actor)
+            .await?;
+        store.create_run("live", "task").await?;
+        store.enqueue_agent("live", &actor).await?;
+        for (lease, base, revision) in [("one", "start", "human1"), ("two", "human1", "human2")] {
+            let claim = store.claim_agent().await?.unwrap();
+            let preview = store.takeover_preview("live").await?.unwrap();
+            with_request_actor(
+                actor.clone(),
+                store.acquire_checked_takeover(lease, "live", "admin", 60, Some(&preview)),
+            )
+            .await?;
+            let input = || WorkspaceReturn {
+                lease,
+                holder: "admin",
+                note: "keep",
+                base,
+                revision,
+                summary: "file +1 -1",
+            };
+            assert!(with_request_actor(
+                "other".into(),
+                store.return_workspace(&claim, input(), |_, _| panic!())
+            )
+            .await
+            .is_err());
+            assert!(with_request_actor(
+                actor.clone(),
+                store.return_workspace(&claim, input(), |_, _| Err(StoreError::Conflict))
+            )
+            .await
+            .is_err());
+            assert_eq!(store.run_takeover("live").await?.unwrap().status, "active");
+            let result = with_request_actor(
+                actor.clone(),
+                store.return_workspace(&claim, input(), |branch, original| {
+                    assert_eq!((branch, original), ("main", "start"));
+                    Ok(())
+                }),
+            )
+            .await?;
+            assert_eq!(result.commit_id.as_deref(), Some(revision));
+            assert!(with_request_actor(
+                actor.clone(),
+                store.return_workspace(&claim, input(), |_, _| panic!())
+            )
+            .await
+            .is_err());
+            assert!(store.claim_agent().await?.is_none());
+            assert!(store.agent_event(&claim, "late").await.is_err());
+            store.fail_agent(&claim, "detached").await?;
+            assert_eq!(
+                store.pending_handoff("live").await?.unwrap().revision,
+                revision
+            );
+        }
+        let claim = store.claim_agent().await?.unwrap();
+        assert!(store
+            .prepare_publication(&claim, "human1", None, "wrong", "checkpoint", 0)
+            .await
+            .is_err());
+        store
+            .prepare_publication(&claim, "human2", None, "final", "checkpoint", 0)
+            .await?;
+        assert!(
+            store
+                .resolve_publication(&claim.attempt, true, |_| Ok(true))
+                .await?
+        );
+        assert!(
+            !store
+                .resolve_publication(&claim.attempt, true, |_| panic!())
+                .await?
+        );
+        assert!(store.pending_handoff("live").await?.is_none());
+        let run = store.run("live").await?;
+        assert_eq!((run.state.as_str(), run.rework_count), ("Reviewing", 0));
+        assert_eq!(store.pull_requests().await?.len(), 1);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

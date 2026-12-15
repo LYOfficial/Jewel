@@ -1,5 +1,11 @@
 # Jewel 状态
 
+## 2026-12-16 M6/M7 · Web 依赖补丁
+
+- **已实现**：更新 Next.js 至 16.5.2，移除旧的 sharp 覆盖项，锁定上游依赖 0.35.6 并重新导出静态资源。
+- **未实现与已知问题**：公开拉取请求列表为空；未获授权的 GitHub API 无法查看私有 Dependabot 告警。`b123288` 的 CI 通过，Compose 工作流被后续提交替代，208 同版验收已通过。
+- **测试结果与演示命令**：在 `web/` 执行 `npm ci`、`npm run build`、`npm run typecheck`、`npm run check:locales`、`npm run check:bundle` 与 `node --check dist/sw.js` 通过，首屏脚本 gzip 298198 字节；npm 官方源审计为 0，`npm outdated --json` 为空。`scripts/test-web-feedback.py`、`scripts/test-server-access.py` 和 `scripts/test-web-network.py` 通过，慢网骨架 1172 ms，静默流 46.34 秒恢复。
+
 ## 2026-12-16 M2/M5 · 节点停止回执与管道异常
 
 - **已实现**：区分输出流正常结束与读取失败，重试被中断的读取。标准输出与错误输出都成功读至末尾，且进程清理成功后，才返回执行终态或确认工作区已停止。达到输出保留上限后仍继续读取。

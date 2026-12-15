@@ -57,6 +57,7 @@ class Provider(BaseHTTPRequestHandler):
         else:
             assert self.path == "/v1/chat/completions" and self.headers["Authorization"] == f"Bearer {KEY}"
             assert data["tools"][0]["function"]["name"] == "write"
+        assert data['max_tokens'] == 256, 'public Gateway default changed'
         messages = data["messages"]
         args = {"path": "version.txt", "content": data["model"]}
         if messages[-1]["role"] == "user" and isinstance(messages[-1]["content"], str):

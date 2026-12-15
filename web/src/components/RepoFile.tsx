@@ -222,11 +222,16 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   const dirty = new Set(changed.map((t) => t.path));
   const [preview, setPreview] = useState(false);
   const activeTab = useRef<HTMLButtonElement>(null);
+  const focusTab = useRef(false);
   const [stats, setStats] = useState(new Map<string, { added: number; removed: number; precise: boolean }>());
   const counts = changed.map((t) => stats.get(t.path));
   const modified = !!(changed.length || message || details);
   useEffect(() => () => pending.current?.abort(), []);
   useLayoutEffect(() => {
+    // Finish keyboard navigation in the selection commit. A later animation
+    // frame could steal focus back from an already active editor.
+    if (focusTab.current) activeTab.current?.focus({ preventScroll: true });
+    focusTab.current = false;
     activeTab.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [selected]);
   useEffect(() => {
@@ -432,8 +437,8 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
                     )[event.key];
                     if (typeof next !== "number") return;
                     event.preventDefault();
+                    focusTab.current = tabs[next].path !== selected;
                     activate(tabs[next].path);
-                    requestAnimationFrame(() => activeTab.current?.focus());
                   }}
                 >
                   <span className="truncate">{tab.path.split("/").pop()}</span>

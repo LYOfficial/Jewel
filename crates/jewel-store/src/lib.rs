@@ -25,8 +25,10 @@ use thiserror::Error;
 mod adaptation;
 mod agents;
 mod git_access;
+mod guidance;
+pub use guidance::Guidance;
 pub mod imports;
-pub use agents::AgentClaim;
+pub use agents::{AgentClaim, PublicationIntent, TakeoverPreview};
 pub use git_access::GitKey;
 mod merge_pool;
 pub use merge_pool::Candidate;
@@ -803,6 +805,7 @@ impl Store {
         git_access::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
+        guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v5 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
@@ -3216,7 +3219,7 @@ impl Store {
         {
             return Ok(false);
         }
-        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases WHERE run_id=?1 AND deployment_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=?1)")
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases WHERE run_id=?1 AND deployment_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=?1) AND NOT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=?1)")
             .bind(&run.id).fetch_one(&self.pool).await?)
     }
 
@@ -3311,6 +3314,23 @@ impl Store {
         holder: &str,
         lease_seconds: u64,
     ) -> Result<RunTakeoverRecord, StoreError> {
+        self.acquire_checked_takeover(takeover_id, run_id, holder, lease_seconds, None)
+            .await
+    }
+
+    pub async fn takeover_preview(&self, run: &str) -> Result<Option<TakeoverPreview>, StoreError> {
+        let mut db = self.pool.acquire().await?;
+        TakeoverPreview::read(&mut db, run).await
+    }
+
+    pub async fn acquire_checked_takeover(
+        &self,
+        takeover_id: &str,
+        run_id: &str,
+        holder: &str,
+        lease_seconds: u64,
+        expected: Option<&TakeoverPreview>,
+    ) -> Result<RunTakeoverRecord, StoreError> {
         if holder.trim().is_empty()
             || holder.len() > 200
             || lease_seconds == 0
@@ -3320,6 +3340,15 @@ impl Store {
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::expire_takeover(&mut transaction, run_id).await?;
+        if let Some(expected) = expected {
+            if TakeoverPreview::read(&mut transaction, run_id)
+                .await?
+                .as_ref()
+                != Some(expected)
+            {
+                return Err(StoreError::Conflict);
+            }
+        }
         let current: RunRecord = sqlx::query_as(
             "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
         )
@@ -3449,7 +3478,14 @@ impl Store {
         next: jewel_core::RunState,
         message: &str,
     ) -> Result<(), StoreError> {
-        if Self::merge_pending(tx, id).await? {
+        if Self::merge_pending(tx, id).await?
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=?)",
+            )
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?
+        {
             return Err(StoreError::Conflict);
         }
         Self::expire_takeover(tx, id).await?;
@@ -4500,6 +4536,30 @@ mod tests {
         Ok(())
     }
 
+    async fn publish_fixture(
+        store: &Store,
+        claim: &super::AgentClaim,
+        revision: &str,
+        checkpoint: &str,
+    ) -> Result<(), StoreError> {
+        store
+            .prepare_publication(
+                claim,
+                "base",
+                claim.pr_id.as_ref().map(|_| "prior"),
+                revision,
+                checkpoint,
+                0,
+            )
+            .await?;
+        assert!(
+            store
+                .resolve_publication(&claim.attempt, false, |_| Ok(true))
+                .await?
+        );
+        Ok(())
+    }
+
     async fn dispatch_fixture() -> Result<(Store, std::path::PathBuf), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-dispatch-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await?;
@@ -4676,14 +4736,29 @@ mod tests {
         assert!(store.job_attempt_active("job", 1).await?);
         let token = store.issue_job_git_token("job", 1, 60).await?;
         assert!(store.job_git_token_allows(&token, "acme", "api").await?);
+        let mut guide = Guidance {
+            attempt: claim.attempt.clone(),
+            role: "tester".into(),
+            request_id: uuid::Uuid::now_v7().to_string(),
+            text: "Check the boundary".into(),
+        };
+        assert!(store.guide_agent("run", &member, &guide).await.is_err());
+        guide.role = "coder".into();
+        store.guide_agent("run", &member, &guide).await?;
         store.set_server_grant("b", &admin, &none).await?;
+        guide.request_id = uuid::Uuid::now_v7().to_string();
+        assert!(store.guide_agent("run", &member, &guide).await.is_err());
+        assert!(store
+            .model_guidance("run", &claim.attempt, "coder")
+            .await?
+            .is_empty());
         assert!(store.agent_heartbeat(&claim).await.is_err());
         assert!(!store.job_attempt_active("job", 1).await?);
         assert!(!store.job_git_token_allows(&token, "acme", "api").await?);
         store.set_server_grant("b", &admin, &use_b).await?;
         assert_eq!(store.run("run").await?.state, "NeedsHuman");
         assert!(store
-            .publish_agent(&claim, || panic!("revoked publication"))
+            .prepare_publication(&claim, "base", None, "revision", "snapshot", 0)
             .await
             .is_err());
         assert_eq!(store.job("job").await?.state, "cancelled");
@@ -4696,6 +4771,32 @@ mod tests {
         assert!(store.set_server_grant("b", &admin, &none).await.is_err());
         assert_eq!(store.server_grant("b", "acme").await?, use_b);
         assert!(store.job_attempt_active("job", 2).await?);
+        sqlx::query("DROP TRIGGER fail_audit")
+            .execute(store.pool())
+            .await?;
+        store.fail_agent(&claim, "drained").await?;
+        store.create_run("pending", "task").await?;
+        store.enqueue_agent_for("pending", "acme", true).await?;
+        let next = store.claim_agent().await?.unwrap();
+        store
+            .prepare_publication(&next, "base", None, "revision", "checkpoint", 0)
+            .await?;
+        store.set_server_grant("b", &admin, &none).await?;
+        store.set_server_grant("b", &admin, &use_b).await?;
+        assert_eq!(
+            store.pending_publications(false).await?,
+            [next.attempt.as_str()]
+        );
+        assert!(store
+            .resolve_publication(&next.attempt, false, |_| panic!("revoked publisher"))
+            .await
+            .is_err());
+        assert!(
+            !store
+                .resolve_publication(&next.attempt, true, |_| Ok(false))
+                .await?
+        );
+        assert_eq!(store.run("pending").await?.state, "NeedsHuman");
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
@@ -4732,9 +4833,7 @@ mod tests {
                 .is_err());
             store.enqueue_agent(id, &admin).await?;
             let agent = store.claim_agent().await?.unwrap();
-            store
-                .publish_agent(&agent, || Ok((id.into(), "snapshot".into(), 0)))
-                .await?;
+            publish_fixture(&store, &agent, id, "snapshot").await?;
             let claim = store.claim_review().await?.unwrap();
             store
                 .finish_review(&claim, "base", &verdict, || true)
@@ -4905,6 +5004,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_recovery_fences_late_writes_and_hands_off_once() -> Result<(), StoreError>
+    {
+        use jewel_core::RunState;
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store
+            .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+            .await?;
+        for id in ["aborted", "interrupted"] {
+            store.create_run(id, "task").await?;
+            store.enqueue_agent(id, "admin").await?;
+            let claim = store.claim_agent().await?.unwrap();
+            store
+                .prepare_publication(&claim, "base", None, "first", "snapshot", 2)
+                .await?;
+            assert!(!store.run_allows_control(&store.run(id).await?).await?);
+            assert!(store
+                .transition_run(id, RunState::Cancelled, "late")
+                .await
+                .is_err());
+            assert!(store
+                .acquire_run_takeover("lease", id, "maintainer", 60)
+                .await
+                .is_err());
+            assert!(store.agent_event(&claim, "late").await.is_err());
+            let attempt = &claim.attempt;
+            if id == "aborted" {
+                sqlx::query("UPDATE agent_dispatch SET expires=CURRENT_TIMESTAMP WHERE run_id=?")
+                    .bind(id)
+                    .execute(store.pool())
+                    .await?;
+                store.recover_agents().await?;
+                assert!(store
+                    .resolve_publication(attempt, false, |_| panic!("expired"))
+                    .await
+                    .is_err());
+                assert!(
+                    !store
+                        .resolve_publication(attempt, true, |_| Ok(false))
+                        .await?
+                );
+                assert!(store
+                    .resolve_publication(attempt, false, |_| panic!("late publisher"))
+                    .await
+                    .is_err());
+                assert_eq!(store.run(id).await?.state, "NeedsHuman");
+                assert!(store.claim_review().await?.is_none());
+                continue;
+            }
+            sqlx::query("CREATE TRIGGER interrupt_review BEFORE INSERT ON agent_reviews BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+            let published = std::cell::Cell::new(false);
+            assert!(store
+                .resolve_publication(attempt, false, |intent| {
+                    assert_eq!(intent.revision, "first");
+                    published.set(true);
+                    Ok(true)
+                })
+                .await
+                .is_err());
+            assert!(published.get());
+            store.fail_agent(&claim, "aborted").await?;
+            assert_eq!(store.run(id).await?.state, "Working");
+            assert_eq!(store.pending_publications(true).await?, [attempt.as_str()]);
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pull_requests")
+                    .fetch_one(store.pool())
+                    .await?,
+                0
+            );
+            sqlx::query("DROP TRIGGER interrupt_review")
+                .execute(store.pool())
+                .await?;
+        }
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let attempt = &store.pending_publications(true).await?[0];
+        assert!(store
+            .resolve_publication(attempt, true, |_| Err(StoreError::Conflict))
+            .await
+            .is_err());
+        let (a, b) = tokio::try_join!(
+            store.resolve_publication(attempt, true, |_| Ok(true)),
+            store.resolve_publication(attempt, true, |_| Ok(true))
+        )?;
+        assert_ne!(a, b);
+        let review = store.claim_review().await?.unwrap();
+        assert!(store.claim_review().await?.is_none());
+        assert_eq!(
+            store.pull_publication(&review.pr_id).await?.unwrap()["source_oid"],
+            "first"
+        );
+        let verdict = serde_json::json!({"verdict":"request_changes","findings":[{"message":"missing tests"}],"confidence":0.9});
+        store
+            .finish_review(&review, "base", &verdict, || true)
+            .await?;
+        let retry = store.claim_agent().await?.unwrap();
+        store
+            .prepare_publication(&retry, "first", Some("snapshot"), "second", "snapshot2", 0)
+            .await?;
+        assert!(
+            store
+                .resolve_publication(&retry.attempt, true, |intent| {
+                    assert_eq!(intent.previous.as_deref(), Some("snapshot"));
+                    Ok(true)
+                })
+                .await?
+        );
+        let next = store.claim_review().await?.unwrap();
+        assert_eq!(review.pr_id, next.pr_id);
+        assert_eq!(
+            store.pull_publication(&next.pr_id).await?.unwrap()["source_oid"],
+            "second"
+        );
+        assert!(store.pending_publications(true).await?.is_empty());
+        assert_eq!(
+            store
+                .run_events("interrupted")
+                .await?
+                .iter()
+                .filter(|e| e.state == "PrCreated")
+                .count(),
+            2
+        );
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelling_a_paused_review_frees_the_review_slot() -> Result<(), StoreError> {
         use jewel_core::RunState;
         let (store, path) = dispatch_fixture().await?;
@@ -4915,9 +5143,7 @@ mod tests {
         store.create_run("paused", "task").await?;
         store.enqueue_agent("paused", "admin").await?;
         let agent = store.claim_agent().await?.unwrap();
-        store
-            .publish_agent(&agent, || Ok(("one".into(), "snap".into(), 0)))
-            .await?;
+        publish_fixture(&store, &agent, "one", "snap").await?;
         let review = store.claim_review().await?.unwrap();
         store
             .transition_run("paused", RunState::Paused, "inspect")
@@ -4951,9 +5177,7 @@ mod tests {
             .await?;
         store.enqueue_agent("run", "admin").await?;
         let agent = store.claim_agent().await?.unwrap();
-        store
-            .publish_agent(&agent, || Ok(("one".into(), "snap1".into(), 0)))
-            .await?;
+        publish_fixture(&store, &agent, "one", "snap1").await?;
         let (a, b) = tokio::try_join!(store.claim_review(), store.claim_review())?;
         assert_ne!(a.is_some(), b.is_some());
         let old = a.or(b).unwrap();
@@ -4983,9 +5207,7 @@ mod tests {
             .await?;
         assert_eq!(store.run("run").await?.state, "Rework");
         let retry = store.claim_agent().await?.unwrap();
-        store
-            .publish_agent(&retry, || Ok(("two".into(), "snap2".into(), 0)))
-            .await?;
+        publish_fixture(&store, &retry, "two", "snap2").await?;
         let second = store.claim_review().await?.unwrap();
         assert_eq!(second.pr_id, first.pr_id);
         store
@@ -5090,6 +5312,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guidance_fences_roles_attempts_and_inflight_responses() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let admin = AuthUserRecord {
+            user: store
+                .create_user(
+                    "admin",
+                    &CreateUserInput {
+                        username: "admin",
+                        display_name: "Admin",
+                        kind: "human",
+                    },
+                )
+                .await?,
+            is_superadmin: true,
+            must_change_password: false,
+        };
+        store
+            .set_repository_models("acme", "api", "model", None, "admin")
+            .await?;
+        sqlx::query("UPDATE tasks SET mode='group' WHERE id='task'")
+            .execute(store.pool())
+            .await?;
+        store
+            .create_run_with_tester("g", "task", Some("jewel-native@1"))
+            .await?;
+        ready_worker(&store, "worker", 2).await;
+        store.enqueue_agent("g", "admin").await?;
+        assert!(store.guidance_targets("g").await?.is_empty());
+        let claim = store.claim_agent().await?.unwrap();
+        let attempt = &claim.attempt;
+        assert_eq!(store.guidance_targets("g").await?.len(), 3);
+        let mut input = Guidance {
+            attempt: attempt.clone(),
+            role: "tester".into(),
+            request_id: uuid::Uuid::now_v7().to_string(),
+            text: "Check zero".into(),
+        };
+        let (first, retry) = tokio::try_join!(
+            store.guide_agent("g", &admin, &input),
+            store.guide_agent("g", &admin, &input)
+        )?;
+        assert_eq!(first, retry);
+        input.text = "Check negatives".into();
+        assert!(store.guide_agent("g", &admin, &input).await.is_err());
+        input.request_id = uuid::Uuid::now_v7().to_string();
+        let second = store.guide_agent("g", &admin, &input).await?;
+        for role in ["coder", "planner", "reviewer"] {
+            assert!(store.model_guidance("g", attempt, role).await?.is_empty());
+        }
+        tokio::try_join!(
+            store.acknowledge_guidance("g", attempt, "tester", first),
+            store.acknowledge_guidance("g", attempt, "tester", first)
+        )?;
+        assert_eq!(
+            store.model_guidance("g", attempt, "tester").await?,
+            vec![
+                (first, "Check zero".into(), true),
+                (second, "Check negatives".into(), false)
+            ]
+        );
+        store.agent_event(&claim,r#"{"kind":"harness.metrics","data":{"role":"tester","harness":"jewel-native@1","steps":2,"tool_parse_failures":0,"edit_failures":0,"loops":0}}"#).await?;
+        input.request_id = uuid::Uuid::now_v7().to_string();
+        assert!(store.guide_agent("g", &admin, &input).await.is_err());
+        input.role = "coder".into();
+        for _ in 2..8 {
+            input.request_id = uuid::Uuid::now_v7().to_string();
+            store.guide_agent("g", &admin, &input).await?;
+        }
+        input.request_id = uuid::Uuid::now_v7().to_string();
+        assert!(store.guide_agent("g", &admin, &input).await.is_err());
+        store.acquire_run_takeover("lock", "g", "admin", 60).await?;
+        store
+            .acknowledge_guidance("g", attempt, "coder", i64::MAX)
+            .await?;
+        store.fail_agent(&claim, "stopped").await?;
+        store
+            .return_run_takeover("g", "lock", "admin", "resume", None, "")
+            .await?;
+        let next = store.claim_agent().await?.unwrap();
+        assert_ne!(next.attempt, claim.attempt);
+        assert!(store.guide_agent("g", &admin, &input).await.is_err());
+        for id in [attempt, &next.attempt] {
+            assert!(store.model_guidance("g", id, "coder").await?.is_empty());
+        }
+        let events = store.run_events("g").await?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.message.contains("guidance.responded"))
+                .count(),
+            1
+        );
+        assert!(events
+            .iter()
+            .enumerate()
+            .all(|(i, e)| e.sequence == i as i64));
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn group_reserves_two_slots_and_requires_both_live_results() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         store
@@ -5137,7 +5461,7 @@ mod tests {
         assert!(store.claim_job("check").await.is_err());
         for role in ["tester", "coder"] {
             assert!(store
-                .publish_agent(&claim, || panic!("partial group"))
+                .prepare_publication(&claim, "base", None, "revision", "snapshot", 0)
                 .await
                 .is_err());
             for kind in ["child.started", "child.finished"] {
@@ -5148,18 +5472,18 @@ mod tests {
                     serde_json::json!({"role":role,"source_oid":"revision","patch":"+child"});
                 let wrong = serde_json::json!({"role":role,"source_oid":"stale"});
                 assert!(store
-                    .agent_event_with_diff(&claim, &event, Some(&wrong))
+                    .agent_event_with_snapshot(&claim, &event, Some(&wrong))
                     .await
                     .is_err());
                 let snapshot = (kind == "child.finished").then_some(&diff);
                 store
-                    .agent_event_with_diff(&claim, &event, snapshot)
+                    .agent_event_with_snapshot(&claim, &event, snapshot)
                     .await?;
                 let events = store.run_events("g").await?;
                 let last = events.last().unwrap();
                 assert_eq!(last.message, event);
                 assert!(store
-                    .agent_event_with_diff(&claim, &event, snapshot)
+                    .agent_event_with_snapshot(&claim, &event, snapshot)
                     .await
                     .is_err());
                 assert!(store.child_diff("g", last.sequence + 1).await.is_err());
@@ -5170,9 +5494,7 @@ mod tests {
                 );
             }
         }
-        store
-            .publish_agent(&claim, || Ok(("revision".into(), "snapshot".into(), 0)))
-            .await?;
+        publish_fixture(&store, &claim, "revision", "snapshot").await?;
         assert!(store
             .run_children("g")
             .await?
@@ -5199,11 +5521,21 @@ mod tests {
             assert!(store.enqueue_agent(id, "admin").await.is_err());
         }
         assert!(store.claim_agent().await?.is_none());
+        let queued = store.takeover_preview("first").await?.unwrap();
         ready_worker(&store, "worker", 1).await;
         let (one, two) = tokio::try_join!(store.claim_agent(), store.claim_agent())?;
         assert_ne!(one.is_some(), two.is_some());
         let first = one.or(two).unwrap();
         assert_eq!(first.run_id, "first");
+        assert!(matches!(
+            store
+                .acquire_checked_takeover("late", "first", "maintainer", 60, Some(&queued))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        let preview = store.takeover_preview("first").await?.unwrap();
+        assert_eq!(preview.attempt.as_deref(), Some(first.attempt.as_str()));
+        assert_eq!(preview.return_state, RunState::Queued);
         store
             .create_job(
                 "check",
@@ -5230,8 +5562,27 @@ mod tests {
             .await
             .is_err());
         store.agent_event(&first, "started").await?;
+        let result = r#"{"kind":"tool.result","data":{"name":"edit","result":{"path":"file","sha256":"hash"}}}"#;
+        let mut edit = serde_json::json!({"path":"file","sha256":"hash","attempt":"stale"});
+        assert!(store
+            .agent_event_with_snapshot(&first, result, Some(&edit))
+            .await
+            .is_err());
+        edit["attempt"] = serde_json::json!(first.attempt);
         store
-            .acquire_run_takeover("lock", "first", "maintainer", 60)
+            .agent_event_with_snapshot(&first, result, Some(&edit))
+            .await?;
+        let events = store.run_events(&first.run_id).await?;
+        let seq = events.last().unwrap().sequence;
+        assert_eq!(events[events.len() - 2].message, "started");
+        assert_eq!(
+            store.edit_snapshot(&first.run_id, seq).await?,
+            edit.to_string()
+        );
+        assert!(store.edit_snapshot("other", seq).await.is_err());
+        assert!(store.child_diff(&first.run_id, seq).await.is_err());
+        store
+            .acquire_checked_takeover("lock", "first", "maintainer", 60, Some(&preview))
             .await?;
         assert!(store.agent_event(&first, "late").await.is_err());
         assert!(store
@@ -5239,7 +5590,7 @@ mod tests {
             .await
             .is_err());
         assert!(store
-            .publish_agent(&first, || panic!("late publication"))
+            .prepare_publication(&first, "base", None, "revision", "snapshot", 0)
             .await
             .is_err());
         store.fail_agent(&first, "stopped").await?;
@@ -5256,8 +5607,16 @@ mod tests {
         store.recover_agents().await?;
         store.recover_agents().await?;
         assert_eq!(store.run("second").await?.state, "NeedsHuman");
+        assert_eq!(
+            store
+                .takeover_preview("second")
+                .await?
+                .unwrap()
+                .return_state,
+            RunState::NeedsHuman
+        );
         assert!(store
-            .publish_agent(&second, || panic!("expired publication"))
+            .prepare_publication(&second, "base", None, "revision", "snapshot", 0)
             .await
             .is_err());
         assert_eq!(
@@ -5274,6 +5633,12 @@ mod tests {
             .await?;
         let resumed = store.claim_agent().await?.unwrap();
         assert_ne!(resumed.attempt, first.attempt);
+        assert!(matches!(
+            store
+                .acquire_checked_takeover("stale", "first", "maintainer", 60, Some(&preview))
+                .await,
+            Err(StoreError::Conflict)
+        ));
         store
             .transition_run("first", RunState::Paused, "pause")
             .await?;
@@ -5283,9 +5648,11 @@ mod tests {
         assert!(store.claim_agent().await?.is_none());
         store.fail_agent(&resumed, "drained").await?;
         let resumed = store.claim_agent().await?.unwrap();
-        store
-            .publish_agent(&resumed, || Ok(("one".into(), "snapshot".into(), 0)))
-            .await?;
+        publish_fixture(&store, &resumed, "one", "snapshot").await?;
+        assert_eq!(
+            store.takeover_preview("first").await?.unwrap().return_state,
+            RunState::Reviewing
+        );
         store
             .acquire_run_takeover("review-lock", "first", "maintainer", 60)
             .await?;
@@ -5333,7 +5700,7 @@ mod tests {
             .transition_run("first", RunState::Cancelled, "cancel")
             .await?;
         assert!(store
-            .publish_agent(&retry, || panic!("cancelled publication"))
+            .prepare_publication(&retry, "one", Some("snapshot"), "revision", "snapshot2", 0)
             .await
             .is_err());
         store.fail_agent(&retry, "drained").await?;

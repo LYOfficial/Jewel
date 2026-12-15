@@ -2,6 +2,7 @@
 """Constrained workspace tools used by the native Agent runtime."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -67,7 +68,9 @@ class WorkspaceTools:
         if len(content) + (len(new) - len(old)) * count > 128 * 1024:
             raise ValueError('edit too large')
         self.write(path, content.replace(old, new, count))
-        return {"path": path, "replacements": count}
+        # Bind the receipt to the text actually read back from this role's worktree.
+        digest = hashlib.sha256(self.read(path).encode()).hexdigest()
+        return {"path": path, "replacements": count, "sha256": digest}
 
     def _files(self):
         for root, dirs, files in os.walk(self.root, followlinks=False):

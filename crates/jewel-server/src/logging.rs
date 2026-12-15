@@ -52,6 +52,7 @@ impl Visit for Fields {
                 | "method"
                 | "route"
                 | "run"
+                | "publication_attempt"
                 | "report"
                 | "usage_id"
                 | "server_id"

@@ -1,12 +1,67 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A dispatch reserves its peak worker slots until its SSH session is closed. Never replay
-//! a lost publish: an expired executor needs reconciliation by a human.
+//! Keep the dispatch reserved until its SSH session is closed and the exact Git
+//! publication is accounted for. Never publish a second time during recovery.
 use super::{Store, StoreError};
 use jewel_core::RunState;
 use serde_json::json;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct TakeoverPreview {
+    pub state: String,
+    pub return_state: RunState,
+    pub rework_count: i64,
+    pub attempt: Option<String>,
+    pub previous_lease: Option<String>,
+}
+
+// Project the same outcome before and after the pause_agent trigger runs.
+fn return_target(phase: Option<&str>) -> Result<(RunState, Option<&'static str>), StoreError> {
+    match phase {
+        None => Ok((RunState::Working, None)),
+        Some("review" | "paused_review") => Ok((RunState::Reviewing, Some("review"))),
+        Some("queued" | "running" | "paused") => Ok((RunState::Queued, Some("queued"))),
+        Some("stopped") => Ok((RunState::NeedsHuman, Some("stopped"))),
+        _ => Err(StoreError::Conflict),
+    }
+}
+
+impl TakeoverPreview {
+    pub(super) async fn read(
+        db: &mut SqliteConnection,
+        run: &str,
+    ) -> Result<Option<Self>, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            state: String,
+            phase: Option<String>,
+            rework_count: i64,
+            attempt: Option<String>,
+            previous_lease: Option<String>,
+        }
+        let row = sqlx::query_as::<_, Row>("SELECT r.state,r.rework_count,a.phase,
+            CASE WHEN a.phase='running' THEN a.attempt END AS attempt,
+            (SELECT id FROM run_takeovers WHERE run_id=r.id ORDER BY rowid DESC LIMIT 1) AS previous_lease
+            FROM runs r LEFT JOIN agent_dispatch a ON a.run_id=r.id WHERE r.id=?")
+            .bind(run).fetch_optional(db).await?.ok_or(StoreError::NotFound)?;
+        let Ok((return_state, _)) = return_target(row.phase.as_deref()) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            state: row.state,
+            return_state,
+            rework_count: row.rework_count,
+            attempt: row.attempt,
+            previous_lease: row.previous_lease,
+        }))
+    }
+}
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS edit_snapshots (
+        run_id TEXT NOT NULL, sequence INTEGER NOT NULL, snapshot TEXT NOT NULL,
+        PRIMARY KEY(run_id,sequence), FOREIGN KEY(run_id,sequence) REFERENCES run_events(run_id,sequence) ON DELETE CASCADE)")
+        .execute(pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS child_diffs (
         run_id TEXT NOT NULL, sequence INTEGER NOT NULL, diff TEXT NOT NULL,
         PRIMARY KEY(run_id,sequence), FOREIGN KEY(run_id,sequence) REFERENCES run_events(run_id,sequence) ON DELETE CASCADE)")
@@ -18,6 +73,15 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         .execute(pool).await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS dispatch_by_pr ON agent_dispatch(pr_id) WHERE pr_id IS NOT NULL")
         .execute(pool).await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS publication_intents (
+        attempt TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE REFERENCES agent_dispatch(run_id),
+        pr_id TEXT NOT NULL UNIQUE, target TEXT NOT NULL, base TEXT NOT NULL, previous TEXT,
+        revision TEXT NOT NULL, checkpoint TEXT NOT NULL, redactions INTEGER NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query(
         "CREATE VIEW IF NOT EXISTS agent_slots AS
         SELECT a.worker, a.run_id, CASE t.mode WHEN 'group' THEN 2 ELSE 1 END AS slots
@@ -51,9 +115,23 @@ pub struct AgentClaim {
     pub pr_id: Option<String>,
 }
 
+#[derive(sqlx::FromRow)]
+pub struct PublicationIntent {
+    pub run_id: String,
+    pub owner: String,
+    pub repository: String,
+    pub base: String,
+    pub previous: Option<String>,
+    pub revision: String,
+    pub checkpoint: String,
+    pr_id: String,
+    redactions: i64,
+    active: bool,
+}
+
 impl Store {
     /// Only trust the dispatch binding and the two events written together by
-    /// publish_agent. A branch name or a user-supplied PR body is not evidence.
+    /// resolve_publication. A branch name or a user-supplied PR body is not evidence.
     pub async fn pull_publication(
         &self,
         pr: &str,
@@ -194,7 +272,7 @@ impl Store {
     }
 
     pub async fn agent_event(&self, claim: &AgentClaim, message: &str) -> Result<(), StoreError> {
-        self.agent_event_with_diff(claim, message, None).await
+        self.agent_event_with_snapshot(claim, message, None).await
     }
 
     pub async fn child_diff(&self, run: &str, sequence: i64) -> Result<String, StoreError> {
@@ -206,13 +284,21 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    // Attach a bounded, optional snapshot to the exact finish event. This keeps
-    // patches out of log/SSE replay and preserves previous attempts on rework.
-    pub async fn agent_event_with_diff(
+    pub async fn edit_snapshot(&self, run: &str, sequence: i64) -> Result<String, StoreError> {
+        sqlx::query_scalar("SELECT snapshot FROM edit_snapshots WHERE run_id=? AND sequence=?")
+            .bind(run)
+            .bind(sequence)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    // Attach evidence to the exact result/finish event without inflating log/SSE replay.
+    pub async fn agent_event_with_snapshot(
         &self,
         claim: &AgentClaim,
         message: &str,
-        diff: Option<&serde_json::Value>,
+        snapshot: Option<&serde_json::Value>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let sequence:i64=sqlx::query_scalar("INSERT INTO run_events(run_id,sequence,state,message)
@@ -220,17 +306,31 @@ impl Store {
             FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE a.run_id=? AND attempt=? AND phase='running' AND r.state='Working' AND expires>CURRENT_TIMESTAMP RETURNING sequence")
             .bind(message).bind(&claim.run_id).bind(&claim.attempt).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
         let event = serde_json::from_str::<serde_json::Value>(message).unwrap_or_default();
-        if let Some(diff) = diff {
-            if event["kind"] != "child.finished"
-                || diff["source_oid"] != event["data"]["patch_ref"]
-                || diff["role"] != event["data"]["role"]
-            {
-                return Err(StoreError::Conflict);
-            }
-            sqlx::query("INSERT INTO child_diffs(run_id,sequence,diff) VALUES(?,?,?)")
+        if let Some(snapshot) = snapshot {
+            let data = &event["data"];
+            let query = match event["kind"].as_str() {
+                Some("child.finished")
+                    if snapshot["source_oid"] == data["patch_ref"]
+                        && snapshot["role"] == data["role"] =>
+                {
+                    "INSERT INTO child_diffs(run_id,sequence,diff) VALUES(?,?,?)"
+                }
+                Some("tool.result")
+                    if data["name"] == "edit"
+                        && snapshot["sha256"].is_string()
+                        && snapshot["sha256"] == data["result"]["sha256"]
+                        && snapshot["path"].is_string()
+                        && snapshot["path"] == data["result"]["path"]
+                        && snapshot["attempt"] == claim.attempt =>
+                {
+                    "INSERT INTO edit_snapshots(run_id,sequence,snapshot) VALUES(?,?,?)"
+                }
+                _ => return Err(StoreError::Conflict),
+            };
+            sqlx::query(query)
                 .bind(&claim.run_id)
                 .bind(sequence)
-                .bind(diff.to_string())
+                .bind(snapshot.to_string())
                 .execute(&mut *tx)
                 .await?;
         }
@@ -272,42 +372,43 @@ impl Store {
         Ok(())
     }
 
-    /// Serialize the final Git compare-and-swap with cancellation and takeover.
-    pub async fn publish_agent(
+    /// Reserve the exact commit pair and PR before Git can change either ref.
+    pub async fn prepare_publication(
         &self,
         claim: &AgentClaim,
-        publish: impl FnOnce() -> Result<(String, String, usize), StoreError>,
+        base: &str,
+        previous: Option<&str>,
+        revision: &str,
+        checkpoint: &str,
+        redactions: usize,
     ) -> Result<(), StoreError> {
+        if previous.is_some() != claim.pr_id.is_some() {
+            return Err(StoreError::Conflict);
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let run = &claim.run_id;
         let pr = claim
             .pr_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
-        let changed=sqlx::query("UPDATE agent_dispatch SET phase='review',worker=NULL,expires=NULL,attempt=NULL
-            WHERE run_id=? AND attempt=? AND phase='running' AND expires>CURRENT_TIMESTAMP AND EXISTS(SELECT 1 FROM runs WHERE id=? AND state='Working')")
-            .bind(run).bind(&claim.attempt).bind(run).execute(&mut *tx).await?;
+        let changed=sqlx::query("UPDATE agent_dispatch SET phase='publishing'
+            WHERE run_id=? AND attempt=? AND worker=? AND pr_id IS ? AND phase='running' AND expires>CURRENT_TIMESTAMP
+            AND EXISTS(SELECT 1 FROM runs WHERE id=? AND state='Working')
+            AND (delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g WHERE g.run_id=agent_dispatch.run_id AND g.user_id=agent_dispatch.delegated_by AND g.server_id=agent_dispatch.worker AND g.can_use))")
+            .bind(run).bind(&claim.attempt).bind(&claim.worker).bind(&claim.pr_id).bind(run).execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
-        if claim.pr_id.is_none() {
-            sqlx::query("INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch)
-                SELECT ?,repo.id,t.title,'','agent/'||r.id,repo.default_branch FROM runs r JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id WHERE r.id=?")
-                .bind(&pr).bind(run).execute(&mut *tx).await?;
-            sqlx::query("UPDATE agent_dispatch SET pr_id=? WHERE run_id=?")
+        if claim.pr_id.is_some()
+            && (Self::pr_run(&mut tx, &pr)
+                .await?
+                .is_none_or(|r| r.id != *run)
+                || !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM pull_requests WHERE id=? AND state='open')",
+                )
                 .bind(&pr)
-                .bind(run)
-                .execute(&mut *tx)
-                .await?;
-        } else if Self::pr_run(&mut tx, &pr)
-            .await?
-            .is_none_or(|r| r.id != *run)
-            || !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM pull_requests WHERE id=? AND state='open')",
-            )
-            .bind(&pr)
-            .fetch_one(&mut *tx)
-            .await?
+                .fetch_one(&mut *tx)
+                .await?)
         {
             return Err(StoreError::Conflict);
         }
@@ -320,7 +421,97 @@ impl Store {
         {
             return Err(StoreError::Conflict);
         }
-        let (revision, checkpoint, redactions) = publish()?;
+        let inserted = sqlx::query("INSERT INTO publication_intents(attempt,run_id,pr_id,target,base,previous,revision,checkpoint,redactions)
+            SELECT ?,r.id,?,repo.default_branch,?,?,?,?,? FROM runs r JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id WHERE r.id=?")
+            .bind(&claim.attempt).bind(&pr).bind(base).bind(previous).bind(revision).bind(checkpoint).bind(redactions as i64).bind(run).execute(&mut *tx).await?;
+        if inserted.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn pending_publications(&self, startup: bool) -> Result<Vec<String>, StoreError> {
+        Ok(sqlx::query_scalar("SELECT attempt FROM publication_intents WHERE ? OR revoked OR created_at<=datetime('now','-30 seconds') ORDER BY rowid")
+            .bind(startup).fetch_all(&self.pool).await?)
+    }
+
+    /// A lost SQLite commit rolls back the entire handoff, including the intent
+    /// deletion. The recovery callback may only inspect Git and fence late CAS.
+    pub async fn resolve_publication(
+        &self,
+        attempt: &str,
+        recovery: bool,
+        resolve: impl FnOnce(&PublicationIntent) -> Result<bool, StoreError>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let intent: Option<PublicationIntent> = sqlx::query_as("SELECT i.*,repo.owner,repo.name repository,
+            (NOT i.revoked AND a.expires>CURRENT_TIMESTAMP AND (a.delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g
+             WHERE g.run_id=a.run_id AND g.user_id=a.delegated_by AND g.server_id=a.worker AND g.can_use))) active
+            FROM publication_intents i JOIN agent_dispatch a ON a.run_id=i.run_id AND a.attempt=i.attempt
+            JOIN runs r ON r.id=i.run_id JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id
+            WHERE i.attempt=? AND a.phase='publishing' AND r.state='Working' AND repo.default_branch=i.target
+              AND ((a.pr_id IS NULL AND i.previous IS NULL) OR (i.previous IS NOT NULL AND a.pr_id=i.pr_id AND EXISTS(
+              SELECT 1 FROM pull_requests p WHERE p.id=i.pr_id AND p.repository_id=repo.id AND p.state='open'
+              AND p.source_branch='agent/'||r.id AND p.target_branch=i.target)))")
+            .bind(attempt).fetch_optional(&mut *tx).await?;
+        let Some(intent) = intent else {
+            if recovery
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM publication_intents WHERE attempt=?)",
+                )
+                .bind(attempt)
+                .fetch_one(&mut *tx)
+                .await?
+            {
+                return Ok(false);
+            }
+            return Err(StoreError::Conflict);
+        };
+        if !recovery && !intent.active {
+            return Err(StoreError::Conflict);
+        }
+        let published = resolve(&intent)?;
+        let PublicationIntent {
+            run_id,
+            pr_id: pr,
+            revision,
+            checkpoint,
+            redactions,
+            previous,
+            ..
+        } = intent;
+        let run = &run_id;
+        sqlx::query("DELETE FROM publication_intents WHERE attempt=?")
+            .bind(attempt)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE agent_dispatch SET phase=?,worker=NULL,expires=NULL,attempt=NULL WHERE run_id=?")
+            .bind(if published {"review"} else {"stopped"}).bind(run).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES(?)").bind(json!({"kind":"agent.publication_resolved","run_id":run,
+            "attempt":attempt,"published":published,"recovered":recovery,"revision":revision,"checkpoint":checkpoint,"pr_id":pr}).to_string())
+            .execute(&mut *tx).await?;
+        if !published {
+            Self::transition_in(
+                &mut tx,
+                run,
+                RunState::NeedsHuman,
+                "agent stopped; inspect last event, branch and checkpoint",
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(false);
+        }
+        if previous.is_none() {
+            sqlx::query("INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch)
+                SELECT ?,repo.id,t.title,'','agent/'||r.id,repo.default_branch FROM runs r JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id WHERE r.id=?")
+                .bind(&pr).bind(run).execute(&mut *tx).await?;
+            sqlx::query("UPDATE agent_dispatch SET pr_id=? WHERE run_id=?")
+                .bind(&pr)
+                .bind(run)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query(
             "UPDATE run_children SET state='Succeeded' WHERE run_id=? AND state='Completed'",
         )
@@ -361,7 +552,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn fail_agent(&self, claim: &AgentClaim, reason: &str) -> Result<(), StoreError> {
@@ -373,6 +564,9 @@ impl Store {
         .bind(&claim.attempt)
         .fetch_optional(&mut *tx)
         .await?;
+        if active.as_deref() == Some("publishing") {
+            return Ok(());
+        }
         if active.as_deref() == Some("running") {
             Self::transition_in(&mut tx, &claim.run_id, RunState::NeedsHuman, reason).await?;
         }
@@ -392,7 +586,7 @@ impl Store {
             }
             tx.commit().await?;
         }
-        let expired:Vec<AgentClaim>=sqlx::query_as("SELECT run_id,attempt,worker,pr_id FROM agent_dispatch WHERE worker IS NOT NULL AND expires<=CURRENT_TIMESTAMP").fetch_all(&self.pool).await?;
+        let expired:Vec<AgentClaim>=sqlx::query_as("SELECT run_id,attempt,worker,pr_id FROM agent_dispatch WHERE worker IS NOT NULL AND phase!='publishing' AND expires<=CURRENT_TIMESTAMP").fetch_all(&self.pool).await?;
         for claim in expired {
             self.fail_agent(
                 &claim,
@@ -421,17 +615,18 @@ impl Store {
         let phase: Option<String> = sqlx::query_scalar(
             "SELECT a.phase FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE r.id=? AND r.state='Paused'",
         ).bind(run).fetch_optional(&mut **tx).await?;
-        let (next, phase) = match phase.as_deref() {
-            None => return Ok(false),
-            Some("paused_review") => (RunState::Reviewing, "review"),
-            Some("paused") => (RunState::Queued, "queued"),
-            // Returning a lease cannot restart a failed or revoked attempt.
-            Some("stopped") if returning => (RunState::NeedsHuman, "stopped"),
-            Some("stopped") => {
-                return Err(StoreError::InvalidTransition("dispatch stopped".into()))
-            }
-            _ => return Err(StoreError::Conflict),
+        if !matches!(
+            phase.as_deref(),
+            None | Some("paused_review" | "paused" | "stopped")
+        ) {
+            return Err(StoreError::Conflict);
+        }
+        let (next, Some(phase)) = return_target(phase.as_deref())? else {
+            return Ok(false);
         };
+        if !returning && next == RunState::NeedsHuman {
+            return Err(StoreError::InvalidTransition("dispatch stopped".into()));
+        }
         sqlx::query("UPDATE agent_dispatch SET phase=?,queued_at=CURRENT_TIMESTAMP WHERE run_id=?")
             .bind(phase)
             .bind(run)

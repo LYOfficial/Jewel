@@ -18,6 +18,88 @@ api = fixture['api']
 m = json.loads((ROOT / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
 
 
+def check_guidance(directory, base, member, worker, user, manager, alice):
+    task = api('tasks', dict(owner='alice', repository='demo', title='Check roles', mode='group'), user, 201)
+    run = api(f"tasks/{task['id']}/runs", {}, user, 201)['id']
+    path = 'runs/' + run
+    api(path + '/dispatch', {}, user, 202)
+    # Simulate only the assignment, without connecting to a real SSH server.
+    attempt = secrets.token_hex(16)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE runs SET state='Working' WHERE id=?", (run,))
+        db.execute("""UPDATE agent_dispatch SET phase='running',worker=?,attempt=?,expires=datetime('now','+120 seconds')
+                   WHERE run_id=?""", (worker, attempt, run))
+        db.execute("""INSERT INTO run_events(run_id,sequence,state,message)
+                   SELECT ?,max(sequence)+1,'Working',? FROM run_events WHERE run_id=?""",
+                   (run, json.dumps(dict(kind='agent.assigned', worker=worker, attempt=attempt)), run))
+    endpoint = path + '/guidance'
+    api(path + '/edits/1', token=manager, status=403)
+    api(path + '/edits/1', token=user, status=404)
+    assert api(path, token=user)['guidance'] == dict(attempt=attempt, roles=['coder', 'planner', 'tester'])
+    assert 'guidance' not in api(path, token=fixture['STATIC'])
+    body = dict(attempt=attempt, role='tester', text='补充负数测试', request_id=secrets.token_hex(16))
+    for actor in (manager, fixture['STATIC']):
+        api(endpoint, body, actor, 403)
+    for change in (dict(text=' '), dict(text='X'*501), dict(text='first\nsecond'), dict(role='reviewer')):
+        assert api(endpoint, body | change, user, 400)['error'] == 'guidance_invalid'
+    api(endpoint, dict(body, attempt='stale'), user, 409)
+    page = member.context.new_page()
+    page.set_viewport_size(dict(width=375, height=812))
+    page.goto(base + '/#/run/' + run)
+    box = page.get_by_role('textbox', name=m['guidanceLabel'])
+    page.get_by_role('combobox', name=m['role'], exact=True).select_option('tester')
+    expect(page.locator('.j-new-task')).to_be_hidden()
+    box.fill('password=invalid')
+    box.press('Enter')
+    expect(page.get_by_text(m['errors']['guidance_invalid'])).to_be_visible()
+    expect(box).to_have_value('password=invalid')
+    box.fill(body['text'])
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        msg = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(page.get_by_role('textbox', name=msg['guidanceLabel'])).to_have_value(body['text'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    url = base + '/api/v1/' + endpoint
+    with page.expect_response(url) as queued:
+        box.press('Enter')
+    request = queued.value.request.post_data_json
+    assert request == dict(body, request_id=request['request_id'])
+    receipt = queued.value.json()
+    assert queued.value.status == 202 and api(endpoint, request, user, 202) == receipt
+    api(endpoint, dict(request, role='coder'), user, 409)
+    expect(box).to_have_value('')
+    expect(page.get_by_role('combobox', name=m['role'], exact=True)).to_have_value('tester')
+    status = page.locator('section[aria-label="' + m['guidanceLabel'] + '"] [role=status]')
+    expect(status).to_contain_text(body['text'])
+    expect(status).to_contain_text(m['terms']['guidance.queued'])
+    if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+        for width in (375, 1440):
+            page.set_viewport_size(dict(width=width, height=900))
+            if width == 1440:
+                page.evaluate('document.documentElement.dataset.theme="dark"')
+            box.evaluate('e=>e.scrollIntoView({block:"center"})')
+            page.screenshot(path=Path(folder) / f'guidance-{width}.png')
+    box.fill('不要转交下一轮')
+    page.get_by_role('button', name=m['takeOver'], exact=True).click()
+    expect(page.get_by_role('dialog')).to_contain_text(m['takeoverDiscard'])
+    page.keyboard.press('Escape')
+    expect(page.get_by_role('dialog')).to_have_count(0)
+    api(path + '/transition', dict(state='Cancelled', message='done'), user)
+    expect(status).to_contain_text(m['guideUnconfirmed'])
+    expect(page.get_by_text('不要转交下一轮', exact=False)).to_be_visible()
+    expect(box).to_have_count(0)
+    api(endpoint, body, user, 409)
+    page.reload()
+    expect(status).to_contain_text(m['guideUnconfirmed'])
+    page.close()
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        audit, = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE event LIKE '%guidance.queued%'")]
+        assert audit['actor'] == alice and audit['sequence'] == receipt['sequence'] and body['text'] not in str(audit)
+        rows = [e for e, in db.execute('SELECT message FROM run_events WHERE run_id=?', (run,))]
+        assert 'password=' not in str(rows) and sum('guidance.queued' in e for e in rows) == 1
+    print('Guidance: mobile role selection, three locales, idempotency, authorization, stale drafts and replay OK')
+
+
 def check_takeover(directory, base, admin_page, member, path, admin, user, static, audit_user, alice):
     lease = path + '/takeover'
     url = base + '/#/run/' + path.split('/')[1]
@@ -25,13 +107,40 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
     for actor in (admin, static):
         api(lease, dict(holder='alice'), actor, 403)
     member.goto(url)
+    preview = api(path, token=user)['takeover_preview']
+    assert preview['return_state'] == 'Queued' and preview['previous_lease'] is None
+    assert 'takeover_preview' not in api(path, token=static)
+    api(lease, dict(expected=dict(preview, return_state='Reviewing')), user, 409)
+    dialog = member.get_by_role('dialog')
+    picker = member.locator('select:has(option[value="zh-TW"])').first
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        picker.select_option(lang)
+        take = member.get_by_role('button', name=messages['takeOver'], exact=True)
+        take.click()
+        expect(dialog).to_contain_text(messages['handoffQueued'])
+        expect(dialog).not_to_contain_text(messages['takeoverDiscard'])
+        assert dialog.evaluate('e=>e.scrollWidth<=e.clientWidth')
+        member.keyboard.press('Escape')
+        expect(take).to_be_focused()
+    assert api(lease, token=user)['takeover'] is None
+    take.click()
+    if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+        for width, height in ((1440, 900), (390, 844)):
+            member.set_viewport_size(dict(width=width, height=height))
+            expect(dialog).to_be_visible()
+            member.screenshot(path=Path(folder) / f'takeover-{width}.png')
+        member.set_viewport_size(dict(width=375, height=812))
     with member.expect_response(lambda r: r.url == base + '/api/v1/' + lease and r.request.method == 'POST') as created:
-        member.get_by_role('button', name=m['takeOver'], exact=True).click()
+        dialog.get_by_role('button', name=m['confirmTakeover']).click()
+    assert created.value.request.post_data_json == dict(lease_seconds=1800, expected=preview)
     first = created.value.json()['takeover']
     assert created.value.status == 201 and first['holder'] == 'alice'
     assert not api(path, token=user)['can_resume']
     expect(member.get_by_role('button', name=m['returnWorkspace'])).to_be_visible()
     expect(member.get_by_role('button', name=m['releaseTakeover'])).to_have_count(0)
+    member.get_by_role('button', name=m['returnWorkspace']).click()
+    dialog.get_by_role('textbox').fill('保留旧交接草稿')
     old = dict(takeover_id=first['id'])
     api(lease, {}, admin, 409)
     api(lease + '/return', old, admin, 409)
@@ -42,12 +151,22 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
     release = page.get_by_role('button', name=m['releaseTakeover'])
     expect(release).to_be_visible()
     expect(page.get_by_role('button', name=m['returnWorkspace'])).to_have_count(0)
-    page.once('dialog', lambda dialog: dialog.dismiss())
     release.click()
+    force = page.get_by_role('dialog')
+    force.get_by_role('button', name=m['cancel']).click()
     assert api(lease, token=user)['takeover']['status'] == 'active'
     reason = '等待确认修改内容'
-    page.once('dialog', lambda dialog: dialog.accept(reason))
     release.click()
+    submit = force.get_by_role('button', name=m['releaseTakeover'])
+    for invalid in ('   ', '中'*667):
+        force.get_by_role('textbox').fill(invalid)
+        expect(submit).to_be_disabled()
+    force.get_by_role('textbox').fill(reason)
+    submit.click()
+    expect(force).to_have_count(0)
+    expect(dialog.get_by_role('alert')).to_have_text(m['handoffChanged'], timeout=15000)
+    expect(dialog.get_by_role('textbox')).to_have_value('保留旧交接草稿')
+    expect(dialog.get_by_role('button', name=m['confirmHandoff'])).to_be_disabled()
     expect(page.get_by_text(reason, exact=False).first).to_be_visible()
     expect(page.get_by_text(m['stillPaused'], exact=False)).to_be_visible()
     assert api(path, token=user)['state'] == 'Paused'
@@ -59,16 +178,28 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
         expect(page.get_by_text(messages['stillPaused'], exact=False)).to_be_visible()
         expect(page.get_by_role('button', name=messages['resume'], exact=True)).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    second = api(lease, {}, user, 201)['takeover']
+    paused = api(path, token=user)['takeover_preview']
+    assert paused['previous_lease'] == first['id']
+    api(lease, dict(expected=dict(paused, previous_lease=None)), user, 409)
+    second = api(lease, dict(expected=paused), user, 201)['takeover']
     assert second['id'] != old['takeover_id']
     assert api(lease + '/return', old, user, 409)['error'] == 'takeover_changed'
     api(lease + '/release', dict(old, reason='stale'), admin, 409)
     member.reload()
-    member.once('dialog', lambda dialog: dialog.accept('checked'))
+    member.get_by_role('button', name=m['returnWorkspace']).click()
+    note = 'checked\n保留原有测试'
+    dialog.get_by_role('textbox').fill(note)
+    if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+        member.evaluate('document.documentElement.dataset.theme="dark"')
+        member.screenshot(path=Path(folder) / 'handoff-375.png')
+        member.evaluate('document.documentElement.dataset.theme="light"')
     with member.expect_response(base + '/api/v1/' + lease + '/return') as returned:
-        member.get_by_role('button', name=m['returnWorkspace']).click()
+        dialog.get_by_role('button', name=m['confirmHandoff']).click()
     result = returned.value.json()['takeover']
-    assert result['id'] == second['id'] and result['note'] == 'checked'
+    assert result['id'] == second['id'] and result['note'] == note
+    expect(dialog).to_have_count(0)
+    member.locator('summary').filter(has_text='alice').click()
+    expect(member.get_by_text('保留原有测试', exact=False)).to_be_visible()
     assert api(path, token=user)['state'] == 'Queued'
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         rows = db.execute('''SELECT actor,status FROM run_takeovers WHERE run_id=? ORDER BY rowid''',
@@ -452,6 +583,7 @@ def exercise(directory, admin, password, browser):
                                           ('%client.submitted%',)).fetchone()[0])
         assert submitted['actor'] == 'api-token' and submitted['payload']['run_id'] == extra
     print('Run audit actor, reason replay, rejected transition and external audit isolation OK')
+    check_guidance(directory, base, member, worker, user, manager, alice)
     check_takeover(directory, base, page, member, path, admin, user, static, audit_user, alice)
     api(transitions, dict(state='NeedsHuman', message='inspect'), admin)
     check_notifications(directory, base, member, admin, user, manager, run, extra, job)

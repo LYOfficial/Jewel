@@ -50,6 +50,7 @@ impl Store {
         let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest, delegated_by)
             SELECT r.id, s.id, ?, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
             AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=r.id)
+            AND NOT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=r.id)
             AND s.id = ? AND s.role = 'deploy' AND s.status = 'ready' AND s.host_key_confirmed = 1")
             .bind(digest).bind(delegated.then_some(actor)).bind(run).bind(server).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {

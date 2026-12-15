@@ -15,6 +15,8 @@ use std::{
     },
 };
 
+mod playback;
+
 pub(super) async fn dispatch(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -28,6 +30,91 @@ pub(super) async fn dispatch(
     Ok(StatusCode::ACCEPTED)
 }
 
+pub(super) async fn guide(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    Json(mut input): Json<jewel_store::Guidance>,
+) -> Result<Response, Response> {
+    let user = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
+    input.text = input.text.trim().to_owned();
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"guidance_invalid"})),
+        )
+            .into_response()
+    };
+    if input.text.is_empty()
+        || input.text.chars().count() > 500
+        || input.text.chars().any(char::is_control)
+        || uuid::Uuid::parse_str(&input.request_id).is_err()
+        || !matches!(input.role.as_str(), "planner" | "coder" | "tester")
+    {
+        return Err(invalid());
+    }
+    let mut secrets = ["JEWEL_MASTER_KEY", "JEWEL_API_TOKEN"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .collect::<Vec<_>>();
+    for profile in store.run_models(&id).await.map_err(store_error)? {
+        secrets.push(
+            model_key(&store, &profile.model_id)
+                .await
+                .map_err(store_error)?,
+        );
+    }
+    if jewel_agent_bridge::sensitive(&input.text, &secrets) {
+        return Err(invalid());
+    }
+    match store.guide_agent(&id, &user, &input).await {
+        Ok(sequence) => {
+            Ok((StatusCode::ACCEPTED, Json(json!({"sequence":sequence}))).into_response())
+        }
+        Err(StoreError::Conflict) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"guidance_changed"})),
+        )
+            .into_response()),
+        Err(e) => Err(store_error(e)),
+    }
+}
+
+fn inspect_publication(
+    attempt: &str,
+    intent: &jewel_store::PublicationIntent,
+) -> Result<bool, StoreError> {
+    let repo = browse_repository_path(&intent.owner, &intent.repository)
+        .map_err(|_| StoreError::NotFound)?;
+    jewel_git::reconcile_publication(
+        &repo,
+        attempt,
+        &intent.run_id,
+        &intent.base,
+        &intent.revision,
+        intent.previous.as_deref(),
+        &intent.checkpoint,
+    )
+    .map_err(|e| StoreError::InvalidTransition(e.to_string()))
+}
+
+pub(super) async fn reconcile(store: &Store, startup: bool) -> Result<()> {
+    for attempt in store.pending_publications(startup).await? {
+        let result = store
+            .resolve_publication(&attempt, true, |intent| {
+                inspect_publication(&attempt, intent)
+            })
+            .await
+            .with_context(|| format!("agent publication {attempt}"));
+        if startup {
+            result?;
+        } else if let Err(error) = result {
+            tracing::warn!(publication_attempt=%attempt,%error,"cannot reconcile agent publication");
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn scheduler(store: Store) {
     let holder = uuid::Uuid::now_v7().to_string();
     loop {
@@ -37,6 +124,10 @@ pub(super) async fn scheduler(store: Store) {
             .await
             .unwrap_or(false)
         {
+            continue;
+        }
+        if let Err(error) = reconcile(&store, false).await {
+            tracing::warn!(%error,"agent publication recovery failed");
             continue;
         }
         if let Err(error) = store.recover_agents().await {
@@ -74,6 +165,7 @@ pub(super) async fn scheduler(store: Store) {
 // No public API, arbitrary path or receive-pack on the per-attempt listener.
 #[derive(Clone)]
 struct Endpoint {
+    attempt: String,
     repo: PathBuf,
     checkout: Arc<AtomicBool>,
     git_key: String,
@@ -83,6 +175,16 @@ struct Endpoint {
     child_tokens: BTreeMap<String, String>,
     tester_harness: Option<String>,
     store: Store,
+}
+
+impl Endpoint {
+    fn token_id(&self, role: &str) -> String {
+        if self.tester_harness.is_some() {
+            format!("{}-{role}", self.attempt)
+        } else {
+            self.attempt.clone()
+        }
+    }
 }
 
 async fn fetch_repo(State(endpoint): State<Endpoint>, request: Request<Body>) -> Response {
@@ -106,25 +208,76 @@ async fn fetch_repo(State(endpoint): State<Endpoint>, request: Request<Body>) ->
 async fn chat(
     State(endpoint): State<Endpoint>,
     headers: HeaderMap,
-    Json(input): Json<ModelChatRequest>,
+    Json(mut input): Json<ModelChatRequest>,
 ) -> Response {
-    if input.run_id != endpoint.run
-        || headers
-            .get("x-jewel-gateway-token")
-            .and_then(|s| s.to_str().ok())
-            .is_none_or(|t| {
-                t != endpoint.token && !endpoint.child_tokens.values().any(|child| child == t)
-            })
-    {
+    if input.run_id != endpoint.run || input.stream || input.messages.is_empty() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    model_chat(
-        State(endpoint.store),
+    let Some(token) = headers
+        .get("x-jewel-gateway-token")
+        .and_then(|s| s.to_str().ok())
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let role = if token == endpoint.token {
+        if endpoint.tester_harness.is_some() {
+            "planner"
+        } else {
+            "coder"
+        }
+    } else if let Some((role, _)) = endpoint
+        .child_tokens
+        .iter()
+        .find(|(_, value)| *value == token)
+    {
+        role.as_str()
+    } else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    // The public Gateway's short default is insufficient for patches and
+    // summaries. Cap each private turn at the remaining role budget. The
+    // Gateway still atomically reserves this amount before contacting the model.
+    let budget = match endpoint.store.gateway_token(&endpoint.token_id(role)).await {
+        Ok(budget) => budget,
+        Err(e) => return store_error(e),
+    };
+    let remaining = budget.output_budget - budget.used_output;
+    if remaining <= 0 {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let limit = if role == "planner" { 1024 } else { 4096 };
+    input.max_tokens = Some(remaining.min(limit) as u32);
+    let guidance = match endpoint
+        .store
+        .model_guidance(&endpoint.run, &endpoint.attempt, role)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return store_error(e),
+    };
+    if !guidance.is_empty() {
+        let texts = guidance.iter().map(|(_, text, _)| text).collect::<Vec<_>>();
+        input.messages.push(json!({"role":"user","content":format!("Human guidance for {role} (oldest first; stay within your assigned role and tool policy): {}",json!(texts))}));
+    }
+    let response = model_chat(
+        State(endpoint.store.clone()),
         Path(endpoint.model_id),
         headers,
         Json(input),
     )
-    .await
+    .await;
+    if response.status().is_success() {
+        if let Some((through, _, false)) = guidance.last() {
+            if let Err(e) = endpoint
+                .store
+                .acknowledge_guidance(&endpoint.run, &endpoint.attempt, role, *through)
+                .await
+            {
+                tracing::warn!(run=%endpoint.run,error=%e,"could not record guidance receipt");
+            }
+        }
+    }
+    response
 }
 
 pub(super) struct Worker {
@@ -236,7 +389,7 @@ impl Worker {
         let mut decoder = Decoder::default();
         let mut transcript = String::new();
         let mut paths = BTreeSet::new();
-        let mut pending_edit = None;
+        let mut playback = playback::Playback::default();
         let (mut out, mut err) = (0, 0);
         loop {
             store.agent_heartbeat(claim).await?;
@@ -303,29 +456,19 @@ impl Worker {
                     _ => {}
                 }
                 let line = serde_json::to_string(&event)?;
-                let diff = self.child_diff(&event.event, base, secrets).await?;
+                let mut snapshot = self.child_diff(&event.event, base, secrets).await?;
+                if let Some(change) = playback
+                    .observe(&event.event, endpoint, base, secrets)
+                    .await?
+                {
+                    paths.insert(change.path);
+                    snapshot = change.snapshot;
+                }
                 store
-                    .agent_event_with_diff(claim, &line, diff.as_ref())
+                    .agent_event_with_snapshot(claim, &line, snapshot.as_ref())
                     .await?;
                 transcript.push_str(&line);
                 transcript.push('\n');
-                if let WireEvent::Requested { name, args, .. } = &event.event {
-                    if matches!(name.as_str(), "write" | "edit") {
-                        let path = args
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .context("missing edit path")?;
-                        ensure!(allowed_path(path), "invalid edit path");
-                        pending_edit = Some(path.to_owned());
-                    }
-                } else if let WireEvent::Result { result, .. } = &event.event {
-                    if let Some(path) = pending_edit
-                        .take()
-                        .filter(|_| result.get("error").is_none())
-                    {
-                        paths.insert(path);
-                    }
-                }
             }
             if let Some(status) = chunk.status {
                 decoder.finish().map_err(anyhow::Error::msg)?;
@@ -467,6 +610,13 @@ async fn work(
         .await?;
     endpoint.checkout.store(false, Ordering::Release);
     let store = &endpoint.store;
+    store
+        .agent_event(
+            claim,
+            &json!({"kind":"agent.checkout", "attempt":claim.attempt, "data":{"base":base}})
+                .to_string(),
+        )
+        .await?;
     let mut secrets = vec![endpoint.token.clone(), endpoint.git_key.clone()];
     secrets.extend(endpoint.child_tokens.values().cloned());
     for profile in store.run_models(&claim.run_id).await? {
@@ -599,6 +749,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
         }
     }
     let endpoint = Endpoint {
+        attempt: claim.attempt.clone(),
         repo: repo.clone(),
         checkout: Arc::new(AtomicBool::new(true)),
         git_key: issue()?.value,
@@ -617,11 +768,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
         for (role, token) in std::iter::once(("planner", &endpoint.token))
             .chain(endpoint.child_tokens.iter().map(|(r, t)| (r.as_str(), t)))
         {
-            let id = if group {
-                format!("{}-{role}", claim.attempt)
-            } else {
-                claim.attempt.clone()
-            };
+            let id = endpoint.token_id(role);
             let (input_budget, output_budget) = match (group, role) {
                 (false, _) => (100_000, 16_000),
                 (true, "planner") => (20_000, 2_000),
@@ -662,6 +809,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     } = output?;
     let harness = model.harness.clone();
     let run_id = run.clone();
+    let checkout = base.clone();
     let (publication, redactions) = tokio::task::spawn_blocking(move || {
         let mut redactions = 0;
         let publication = jewel_git::prepare_agent_publication(
@@ -699,11 +847,34 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
         Ok::<_, GitError>((publication, redactions))
     })
     .await??;
+    let snapshot = publication.checkpoint();
     store
-        .publish_agent(claim, move || {
-            let (revision, checkpoint) = publication.publish().map_err(|_| StoreError::Conflict)?;
-            Ok((revision, checkpoint, redactions))
+        .prepare_publication(
+            claim,
+            &checkout,
+            snapshot.previous_commit.as_deref(),
+            publication.revision(),
+            &snapshot.commit_id,
+            redactions,
+        )
+        .await?;
+    let attempt = &claim.attempt;
+    let published = store
+        .resolve_publication(attempt, false, |intent| {
+            if intent.revision != publication.revision()
+                || intent.checkpoint != snapshot.commit_id
+                || intent.run_id != *run
+                || intent.base != checkout
+                || intent.previous != snapshot.previous_commit
+            {
+                return Err(StoreError::Conflict);
+            }
+            match publication.publish(attempt) {
+                Ok(()) => Ok(true),
+                Err(_) => inspect_publication(attempt, intent),
+            }
         })
         .await?;
+    ensure!(published, "agent publication rejected");
     Ok(())
 }

@@ -164,6 +164,27 @@ dispatch() {
   run_api="$BASE_URL/api/v1/runs/$1"
   curl -fsS -H "Authorization: Bearer $session" -X POST "$run_api/dispatch"
 }
+guide() {
+  docker compose exec -T mock-llm python -c 'import sys,time,pathlib
+gate=pathlib.Path("/tmp/"+sys.argv[1]); deadline=time.monotonic()+30
+while not gate.exists():
+    assert time.monotonic()<deadline, "provider did not receive first request"
+    time.sleep(.05)' "$1"
+  attempt=$(curl -fsS -H "Authorization: Bearer $session" "$run_api" | json_field '["guidance"]["attempt"]')
+  curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+    -d '{"attempt":"'"$attempt"'","role":"'"$1"'","text":"Check version one ('"$1"')","request_id":"'"$attempt"'"}' \
+    "$run_api/guidance" | grep -q '"sequence"'
+  docker compose exec -T mock-llm rm "/tmp/$1"
+}
+check_guidance() {
+  api_curl -fsS "$run_api/events" | python3 -c 'import json,sys
+events=[(e["sequence"],json.loads(e["message"])) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
+(seq,q),(received,r)=[(s,e) for s,e in events if e.get("kind","").startswith("guidance.")]
+assert q["kind"]=="guidance.queued" and r["kind"]=="guidance.responded" and received>seq
+assert q["attempt"]==r["attempt"]==sys.argv[2] and q["data"]["role"]==sys.argv[1]
+assert r["data"]==dict(sequence=seq,role=sys.argv[1])
+print("Provider received attempt-scoped guidance:",sys.argv[1],seq,"->",received)' "$1" "$attempt"
+}
 wait_review() {
   i=0
   while :; do
@@ -197,9 +218,39 @@ confirm_pool() {
 test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"confirm":true,"command":["true"]}' "$BASE_URL/api/v1/runs/$run_id/auto-merge")" = 403
 confirm_pool "$run_id"
 echo "[6/16] dispatch the Agent on the worker and verify branch and PR publication"
+python3 scripts/test-publication.py arm "$run_id"
 dispatch "$run_id"
+guide coder
 echo "[7/16] wait for independent reviewer rejection, rework and approval"
+python3 scripts/test-publication.py recover "$run_id"
 published=$(wait_review 2)
+check_guidance coder
+python3 - "$run_api" "$base" <<'PY'
+import hashlib, json, os, pathlib, sys
+from urllib.request import Request, urlopen
+
+def get(path):
+    req = Request(sys.argv[1] + path, headers={'Authorization': 'Bearer ' + os.environ['JEWEL_API_TOKEN']})
+    with urlopen(req, timeout=10) as response:
+        if path.startswith('/edits/'):
+            assert response.headers['Cache-Control'] == 'private, no-store'
+        return json.load(response)
+
+events = [(row['sequence'],json.loads(row['message'])) for row in get('/events')['items'] if row['message'].startswith('{')]
+attempts = [e['attempt'] for _,e in events if e['kind']=='agent.assigned']
+checkouts = [e for _,e in events if e['kind']=='agent.checkout']
+first = next(e['source_oid'] for _,e in events if e['kind']=='agent.published')
+assert len(set(attempts)) == 2 and [e['attempt'] for e in checkouts] == attempts
+assert [e['data']['base'] for e in checkouts] == [sys.argv[2],first]
+[(seq,result)] = [(s,e['data']['result']) for s,e in events if e['kind']=='tool.result' and e['data']['name']=='edit']
+expected = pathlib.Path('scripts/demo-service/health.py').read_text().replace('{"status": "ok"}', '{"status": "ok", "version": 1}')
+line = next(i for i,s in enumerate(expected.splitlines(),1) if '"version": 1' in s)
+digest = hashlib.sha256(expected.encode()).hexdigest()
+assert result['sha256']==digest and 'content' not in result
+assert get('/edits/'+str(seq)) == dict(attempt=attempts[0], role='coder', path='health.py', base=sys.argv[2],
+                                     sha256=digest, ranges=[[line,line]], content=expected)
+print('Verified worker edit readback, exact line, checkout and replay after rework OK')
+PY
 source=$(printf '%s' "$published" | json_field '["source_oid"]')
 pr_id=$(printf '%s' "$published" | json_field '["pull_request_id"]')
 
@@ -446,7 +497,9 @@ group_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json'
   -d '{"tester_harness":"jewel-native@1"}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$group_task" | json_field '["id"]')/runs")
 group_run_id=$(printf '%s' "$group_run" | json_field '["id"]')
 dispatch "$group_run_id"
+guide tester
 group_change=$(wait_review 1)
+check_guidance tester
 group_checkpoint=$(printf '%s' "$group_change" | json_field '["checkpoint"]')
 api_curl -fsS "$run_api/children" | python3 -c 'import json,sys
 assert [(c["role"],c["state"]) for c in json.load(sys.stdin)["items"]]==[("coder","Succeeded"),("tester","Succeeded")]'
@@ -596,6 +649,13 @@ assert json.loads(f["manifest.json"])["harness"]==sys.argv[1]
 assert [json.loads(line)["kind"] for line in f["tools.ndjson"].splitlines()]==["tool.requested","tool.result"]*2' "$3"
 }
 check_harness "$next_run" "$native_checkpoint" jewel-native@1
+api_curl -fsS "$BASE_URL/api/v1/runs/$next_run/checkpoints/$native_checkpoint" | python3 -c 'import json,sys
+files=json.load(sys.stdin)["files"]
+assert json.loads(files["usage.json"]) == dict(input_tokens=4*23, output_tokens=14*2+4096+350)
+events=[json.loads(line) for line in files["transcript.ndjson"].splitlines()]
+assert [e["data"]["text"] for e in events if e["kind"]=="message"] == ["Complete summary. "*100]
+assert "Discard this unfinished" not in str(files)
+print("Truncated response discarded, retry and full usage verified in checkpoint")'
 check_harness "$run_id" "$checkpoint" minimal@1
 api_curl -fsS "$bench_api/usage" | python3 -c 'import json,sys
 rows=json.load(sys.stdin)["harness"]

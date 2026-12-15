@@ -30,6 +30,7 @@ import { subscribe, type ReplayState } from "./replay";
 import { RunPanels, type RunTab } from "./RunPanels";
 import { collectTools } from "./toolHistory";
 import type { GroupEventData } from "./GroupHistory";
+import type { TakeoverAction, TakeoverPreview } from "./TakeoverDialog";
 import type { Anchor, DiffFile, Review } from "./ReviewDiff";
 import { PersonalKeys } from "./PersonalKeys";
 import { InstallApp, useInstallApp } from "./InstallApp";
@@ -44,6 +45,8 @@ const VirtualLog = lazy(() =>
   import("./VirtualLog").then((m) => ({ default: m.VirtualLog })),
 ) as typeof import("./VirtualLog").VirtualLog;
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
+const RunGuidance = lazy(() => import("./RunGuidance"));
+const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const RepoFile = lazy(() => import("./RepoFile"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
@@ -114,6 +117,8 @@ type Run = {
   updated_at: string;
   can_control?: boolean;
   can_resume?: boolean;
+  takeover_preview?: TakeoverPreview;
+  guidance?: { attempt: string; roles: string[] };
 };
 type RunEvent = { sequence: number; state: string; message: string; created_at: string };
 type RunTakeover = {
@@ -1233,13 +1238,17 @@ function useResource<T>(api: Api, url: string | undefined, revision?: string | n
 
 type Activity = {
   kind: string;
+  author?: string;
+  attempt?: string;
   reason?: string;
   worker?: string;
   pull_request_id?: string;
   source_oid?: string;
   checkpoint?: string;
   data?: GroupEventData & {
+    error?: string;
     name?: string;
+    sequence?: number;
     call_id?: string;
     args?: { path?: string; content?: string };
     text?: string;
@@ -1283,6 +1292,7 @@ function RunActivity({
   const [tab, setTab] = useState<RunTab>(initialCheckpoint ? "checkpointsTab" : "live");
   const [follow, setFollow] = useState(true);
   const [selected, setSelected] = useState<number>();
+  const [browsing, setBrowsing] = useState("");
   const [roleFilter, setRoleFilter] = useState("");
   const [patchSequence, setPatchSequence] = useState<number>();
   const [diffRetry, setDiffRetry] = useState(0);
@@ -1292,6 +1302,7 @@ function RunActivity({
   const [side, setSide] = useState<"timeline" | "info">();
   const panel = useRef<HTMLDivElement>(null);
   function replayFrom(position: { index: number }) {
+    setBrowsing("");
     setRoleFilter("");
     setSelected(
       activity.slice(0, position.index + 1).findLast((e) => e.info.kind === "tool.requested")?.sequence ??
@@ -1309,6 +1320,11 @@ function RunActivity({
     if (jump) panel.current?.scrollIntoView({ block: "nearest" });
   }, [jump]);
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
+  const guidance = useMemo(
+    () =>
+      activity.filter((e) => e.state === "Working" && ["guidance.queued", "guidance.responded"].includes(e.info.kind)),
+    [activity],
+  );
   const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
   const group = task?.mode === "group";
   // Tool calls do not change child states. Avoid unmounting open reports on each log append.
@@ -1361,7 +1377,7 @@ function RunActivity({
     tab === "changes" ? diffUrl : undefined,
     contribution ? diffRetry : `${published?.source_oid}:${run.state}:${diffRetry}`,
   );
-  const allTools = useMemo(() => collectTools(activity), [activity]);
+  const { tools: allTools, checkout } = useMemo(() => collectTools(activity), [activity]);
   const first = attempt[0]?.sequence ?? 0;
   const tools = roleFilter
     ? allTools.filter(
@@ -1386,14 +1402,24 @@ function RunActivity({
     const index = logRows.findIndex((row) => row.sequence === jump.index);
     return index < 0 ? undefined : { index };
   }, [jump, roleFilter, logRows]);
-  const tool = follow ? tools.at(-1) : tools.find((e) => e.sequence === selected);
-  const args = tool?.args;
+  const tool = follow
+    ? tools.findLast((t) => !checkout || t.checkout === checkout)
+    : tools.find((e) => e.sequence === selected);
+  const tree = tool ? tool.checkout : checkout;
+  const livePath = browsing || String(tool?.args?.path ?? "");
   function changeFollow(enabled: boolean) {
+    if (enabled) setBrowsing("");
     setSelected(tool?.sequence);
     setJump(undefined);
     setFollow(enabled);
   }
   const messages = activity.filter((e) => e.info.kind === "message" && typeof e.info.data?.text === "string");
+  const lastOutcome = activity.findLast(
+    (e) =>
+      ["error", "agent.assigned", "agent.queued", "run.started", "agent.published"].includes(e.info.kind) ||
+      e.state === "Rework",
+  )?.info;
+  const modelError = lastOutcome?.kind === "error" && lastOutcome.data?.error;
   const timeline = activity.filter((row, i) => row.state !== activity[i - 1]?.state);
   const failure =
     tab === "changes" ? diff.error : tab === "checkpointsTab" ? (history.error ?? replay.error) : undefined;
@@ -1443,6 +1469,7 @@ function RunActivity({
                 });
               }}
               select={(sequence, role) => {
+                setBrowsing("");
                 setRoleFilter(role);
                 setSide(undefined);
                 setTab("live");
@@ -1458,6 +1485,11 @@ function RunActivity({
   );
   const activityPanel = (
     <>
+      {(modelError === "ModelOutputTruncated" || modelError === "ModelOutputFiltered") && (
+        <p role="alert" className="p-3 text-sm text-[var(--bad)]">
+          {term(modelError)}
+        </p>
+      )}
       {group && ["live", "logs"].includes(tab) && (
         <div className="j-group-filter" role="group" aria-label={tr("role")}>
           {["", "planner", "coder", "tester"].map((role) => (
@@ -1479,8 +1511,8 @@ function RunActivity({
         <div className="flex items-center justify-between gap-2 border-b border-[var(--line2)] px-4">
           <span className="flex min-w-0 items-center gap-2 text-xs font-semibold">
             <Icon name={tab === "live" ? "file" : "terminal"} size={15} />
-            <span className="truncate font-mono" title={tab === "live" ? String(args?.path ?? "") : undefined}>
-              {tab === "logs" ? tr("logs") : String(args?.path ?? "") || (tool?.name ? term(tool.name) : tr("tools"))}
+            <span className="truncate font-mono" title={tab === "live" ? livePath : undefined}>
+              {tab === "logs" ? tr("logs") : livePath || (tool?.name ? term(tool.name) : tr("tools"))}
             </span>
           </span>
           <label className="j-run-follow shrink-0">
@@ -1531,12 +1563,26 @@ function RunActivity({
         </p>
       )}
       {tab === "live" &&
-        (tool ? (
+        (tool || tree ? (
           <RunTools
+            api={api}
+            base={base}
+            repo={
+              task &&
+              `/api/v1/repositories/${encodeURIComponent(task.repository_owner)}/${encodeURIComponent(task.repository_name)}`
+            }
+            checkout={tree}
+            filter={roleFilter}
+            browsing={browsing}
+            browse={(path) => {
+              changeFollow(false);
+              setBrowsing(path);
+            }}
             tools={tools}
             tool={tool}
             group={group}
             select={(seq) => {
+              setBrowsing("");
               setSelected(seq);
               setFollow(false);
               setJump({ index: seq });
@@ -1566,12 +1612,39 @@ function RunActivity({
                 #{e.sequence} {time(e.created_at)}{" "}
               </span>
               {term(e.state)} · {tab === "logs" ? e.message : activityLabel(e.info.kind, e.state, { tr, term })}
+              {tab === "live" &&
+                e.state === "Working" &&
+                e.info.kind === "guidance.queued" &&
+                typeof e.info.data?.text === "string" && (
+                  <span className="break-all">
+                    {" "}
+                    · {String(e.info.author)} → {term(String(e.info.data.role))} · {e.info.data.text}
+                  </span>
+                )}
+              {tab === "live" && e.state === "Working" && e.info.kind === "guidance.responded" && (
+                <span> · #{String(e.info.data?.sequence)}</span>
+              )}
               {tab === "live" && e.info.kind === "takeover.released" && typeof e.info.reason === "string" && (
                 <span className="break-all"> · {e.info.reason}</span>
               )}
             </>
           )}
         />
+      )}
+      {(run.guidance || guidance.length > 0 || worker) && (
+        <div hidden={tab !== "live"}>
+          <Suspense fallback={null}>
+            <RunGuidance
+              key={run.id}
+              api={api}
+              url={`${base}/guidance`}
+              target={run.guidance}
+              events={guidance}
+              group={group}
+              filter={roleFilter}
+            />
+          </Suspense>
+        </div>
       )}
       {tab === "changes" &&
         !failure &&
@@ -1770,15 +1843,13 @@ function RunDetailPage({
   data,
   api,
   onTransition,
-  onTakeover,
-  onEndTakeover,
+  refreshTakeover,
 }: {
   detail: NonNullable<DetailState>;
   data: DataState;
   api: <T>(endpoint: string, options?: RequestInit) => Promise<T>;
   onTransition: (id: string, state: string) => Promise<void>;
-  onTakeover: (id: string) => Promise<void>;
-  onEndTakeover: (lease: RunTakeover, force: boolean) => Promise<void>;
+  refreshTakeover: () => Promise<void>;
   initialJob: string;
   initialCheckpoint: string;
 }) {
@@ -1803,6 +1874,8 @@ function RunDetailPage({
   );
   const terminal = ["Succeeded", "RolledBack", "Cancelled"].includes(run.state);
   const takeoverActive = takeover?.status === "active";
+  const preview = run.takeover_preview;
+  const [handoff, setHandoff] = useState<TakeoverAction>();
   const isAuto = task?.merge_policy === "auto";
   const admin = !!data.identity?.is_superadmin;
   const workers = data.servers.filter((s) => s.role === "worker" && (admin || s.permissions?.can_use));
@@ -1823,7 +1896,7 @@ function RunDetailPage({
   const canCancel = canControl && !takeoverActive;
   const canPause =
     canCancel && (run.state === "Paused" ? run.can_resume : !["Created", "NeedsHuman"].includes(run.state));
-  const canTakeover = canCancel && data.identity && run.state !== "Created";
+  const canTakeover = canCancel && data.identity && preview && preview.previous_lease === (takeover?.id ?? null);
   const [seek, setSeek] = useState<{ index: number }>();
   const phases = useMemo(() => {
     const positions = new Map<number, number>();
@@ -1892,20 +1965,24 @@ function RunDetailPage({
                 {run.state === "Paused" ? tr("resume") : tr("pause")}
               </button>
             )}
-            {canControl && takeoverActive && takeover.holder === data.identity?.user.username && (
-              <button
-                className="j-btn j-btn-sm j-btn-warn"
-                disabled={busy}
-                onClick={() => act(() => onEndTakeover(takeover, false))}
-              >
-                {tr("returnWorkspace")}
-              </button>
-            )}
-            {admin && takeoverActive && (
+            {canControl &&
+              preview &&
+              takeoverActive &&
+              preview.previous_lease === takeover.id &&
+              takeover.holder === data.identity?.user.username && (
+                <button
+                  className="j-btn j-btn-sm j-btn-warn"
+                  disabled={busy}
+                  onClick={() => setHandoff({ kind: "return", lease: takeover, preview })}
+                >
+                  {tr("returnWorkspace")}
+                </button>
+              )}
+            {admin && preview && takeoverActive && preview.previous_lease === takeover.id && (
               <button
                 className="j-btn j-btn-sm j-btn-danger"
                 disabled={busy}
-                onClick={() => act(() => onEndTakeover(takeover, true))}
+                onClick={() => setHandoff({ kind: "release", lease: takeover, preview })}
               >
                 {tr("releaseTakeover")}
               </button>
@@ -1924,7 +2001,7 @@ function RunDetailPage({
               <button
                 className="j-btn j-btn-sm j-btn-warn"
                 disabled={busy}
-                onClick={() => act(() => onTakeover(run.id))}
+                onClick={() => setHandoff({ kind: "acquire", preview })}
               >
                 <Icon name="hand" size={15} />
                 {tr("takeOver")}
@@ -1995,9 +2072,23 @@ function RunDetailPage({
           </p>
         )}
         {takeoverActive && (
-          <p className="mt-3 break-all text-sm text-[var(--warn)]">
-            {takeover.holder} {tr("takeoverExpiry")} {time(takeover.expires_at)}
+          <p
+            role="status"
+            className="mt-3 flex items-center gap-2 rounded-[10px] bg-[var(--warn-soft)] px-3 py-2 text-sm"
+          >
+            <Icon name="hand" size={16} />
+            <span>
+              <strong>{takeover.holder}</strong> {tr("takeoverExpiry")} {time(takeover.expires_at)}
+            </span>
           </p>
+        )}
+        {takeover?.status === "returned" && takeover.note && (
+          <details className="mt-3 rounded-[10px] bg-[var(--bg2)] px-3 py-2 text-sm">
+            <summary className="cursor-pointer">
+              {tr("handoffHistory", takeover.holder, time(takeover.returned_at ?? undefined))}
+            </summary>
+            <p className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap">{takeover.note}</p>
+          </details>
         )}
         {run.state === "Paused" && (takeover?.status === "released" || takeover?.status === "expired") && (
           <p role="status" className="mt-3 text-sm text-[var(--warn)]">
@@ -2047,6 +2138,19 @@ function RunDetailPage({
         models={models}
       />
       <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} />
+      {handoff && (
+        <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
+          <TakeoverDialog
+            action={handoff}
+            active={takeoverActive ? takeover.id : undefined}
+            current={preview}
+            run={run.id}
+            api={api}
+            refresh={refreshTakeover}
+            close={() => setHandoff(undefined)}
+          />
+        </Suspense>
+      )}
     </>
   );
 }
@@ -5759,39 +5863,6 @@ function Application() {
       setApiError(error instanceof Error ? error : "couldNotUpdateStatus");
     }
   };
-  const takeover = async (id: string) => {
-    try {
-      await api(`/api/v1/runs/${encodeURIComponent(id)}/takeover`, {
-        method: "POST",
-        body: JSON.stringify({ lease_seconds: 1800 }),
-      });
-      await load();
-    } catch (error) {
-      setApiError(error instanceof Error ? error : "takeoverFailed");
-    } finally {
-      await loadRun(id);
-    }
-  };
-  const endTakeover = async (lease: RunTakeover, force: boolean) => {
-    const id = lease.run_id;
-    const note = window.prompt(
-      force ? tr("releaseTakeoverReason", lease.holder) : tr("returnWorkspaceAddAnOptionalHandoffNote"),
-      "",
-    );
-    if (note === null) return;
-    if (force && !note.trim()) return setApiError("releaseReasonRequired");
-    try {
-      await api(`/api/v1/runs/${encodeURIComponent(id)}/takeover/${force ? "release" : "return"}`, {
-        method: "POST",
-        body: JSON.stringify({ takeover_id: lease.id, ...(force ? { reason: note } : { note }) }),
-      });
-      await load();
-    } catch (error) {
-      setApiError(error instanceof Error ? error : "couldNotReturnWorkspace");
-    } finally {
-      await loadRun(id);
-    }
-  };
   const review = async (
     id: string,
     decision: string,
@@ -5922,8 +5993,9 @@ function Application() {
         data={data}
         api={api}
         onTransition={transition}
-        onTakeover={takeover}
-        onEndTakeover={endTakeover}
+        refreshTakeover={async () => {
+          await Promise.all([loadRun(detail.run.id), load()]);
+        }}
       />
     );
   else if (path === "/repos") content = <RepositoriesPage data={data} onNewRepo={() => setModal("repo")} />;

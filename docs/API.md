@@ -78,9 +78,11 @@ alone does not return a new source snapshot.
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
 | POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Superadmin or personal repository owner with worker use rights. No body; returns 202. |
+| POST | `/api/v1/runs/{id}/guidance` | Queue `{attempt, role, request_id, text}` for an active native role. Personal session only. Returns 202 `{sequence}`. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
+| GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event, with Run read access. |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run as superadmin or personal repository owner with deployment rights on this target. |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
@@ -185,6 +187,10 @@ Creating a Run snapshots the bindings and records a `models.selected` event. Reb
 
 ### Native Agent dispatch
 
+The private worker Gateway caps each response at 4,096 output tokens for coding and testing or 1,024 for planning, further reduced to the role's remaining output budget. A single Agent has a 100,000/16,000 input/output budget. The public chat endpoint still defaults to 256 output tokens. Harness evaluation and the connectivity probe use their own 256-token limit.
+
+Updated workers discard OpenAI `length` and Anthropic `max_tokens` responses, including otherwise valid tool calls. Each role loop can request one shorter response within the existing step, time and token limits. The discarded turn counts toward usage. A further truncation or truncation on the last step produces `error` with `data.error: ModelOutputTruncated`. OpenAI `content_filter` yields `ModelOutputFiltered` immediately. No partial reply is executed or included in the checkpoint transcript.
+
 Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, Python 3.11+ and SSH loopback forwarding. `node.info.agent_runtime` verifies that the embedded runtime loads; absent/null means unknown. Evaluations check this capability before sending model requests. Failed reports expose a bounded `checks.failure` diagnostic code, not the worker's stderr. Agent and Job attempts share worker capacity. Agents use up to eight slots globally, one Run per repository. An expired 120-second worker lease requires manual reconciliation.
 
 Set `mode` to `group` on the Task. The Run reserves two free slots on a single worker. A read-only planner delegates to `coder` and `tester`. Both inherit the coder profile; only the tester's Harness version may be overridden when creating the Run. The three independent contexts receive separate input/output token budgets (20,000/2,000 for planning, 40,000/7,000 per child). The worker starts two detached worktrees at the same base, then cherry-picks both commits before returning the combined files. The total limit is 16 distinct edited files. Children must each produce a nonempty change.
@@ -195,9 +201,27 @@ Use the enclosing Run event's `sequence` (not its position in the checkpoint tra
 
 `agent.assigned` identifies the attempt. Native events include tool calls and results. The server verifies the live transcript against the checkpoint, updates `agent/<run_id>` and `refs/jewel/runs/<run_id>` in one Git transaction and emits `checkpoint.appended` and `agent.published` (PR ID and source SHA). A human `request_changes` automatically schedules another attempt on the same branch and PR, subject to the Task budget. A merge conflict on a dispatched Run goes to `NeedsHuman`.
 
+Run controls, takeover and new release bindings are unavailable while a native publication is pending. If publication is interrupted, wait for [reconciliation](OPERATIONS.md#interrupted-agent-publications) and read the Run and PR again. The recorded source and checkpoint identify the published pair even if a branch later advances. A recovered attempt does not create a second PR or a duplicate reviewer request.
+
 Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
 Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. A direct `Queued` request cannot restart a stopped dispatch. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. After `Merged` only deployment may advance the Run; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
+
+### Worktree playback
+
+After the worker confirms the checked-out HEAD, `agent.checkout` carries `attempt` and `data.base` (full commit ID). Pair with the preceding `agent.assigned` and use the repository tree and blob endpoints with `ref_name` set to this ID. Group tools belong to the role prefix in `call_id`. Overlay only successful writes and edits up to the selected point in that attempt and role. A failed operation never supersedes an earlier successful one.
+
+For native `edit`, the worker reads back UTF-8 text with normalized newlines and records `result.sha256` in `tool.result`. The server replays literal replacements on the pinned Git file or the previous result of that role. When the full text matches the digest, the edits endpoint returns `{attempt, base, role, path, content, sha256, ranges}` with `Cache-Control: private, no-store`. Ranges are inclusive, one-based post-edit line spans. A deletion anchors to a remaining adjacent line when possible. Use the result event sequence, not the request sequence. The snapshot is stored separately from SSE and checkpoint data.
+
+Missing receipts, sensitive text, unsupported replacements, digest mismatches, old workers and size limits can leave no snapshot (404). Show the recorded fragment rather than a newer branch version. Limits: 128 KiB text, 1024 replacements per operation and 4 MiB of serialized snapshots per attempt. Successful `write` calls already carry full text in the request and return the path. These views cover native tools, not arbitrary shell changes.
+
+### Live guidance
+
+During `Working`, Run detail can include `guidance: {attempt, roles}` for a signed-in superadmin or the personal owner who dispatched the Run. Use the exact attempt and one listed role (`coder` for single; `planner`, `coder` or `tester` for groups). The worker lease and applicable use grant must remain valid. A group can be guided before the child starts; a role closes on its final Harness metrics. The independent reviewer is never a recipient.
+
+Supply a fresh UUID `request_id` and 1–500 characters of single-line `text` (8 KiB request limit). The message is visible to Run readers. Invalid or potentially sensitive text returns 400 `guidance_invalid`. Repeating the same request for the same user and attempt returns its original sequence. Changed payload under that ID, unavailable target or exceeding eight messages across all roles in one attempt returns 409 `guidance_changed`.
+
+`guidance.queued` carries `attempt`, `author` and `data: {role, text}`. The private Agent gateway adds ordered guidance as user input to each subsequent request for this role before budget authorization. A successful non-streaming JSON response records one `guidance.responded` event per newly included message with `data: {role, sequence}` referencing the queued event. This confirms a provider response, not compliance. A request already in flight cannot acknowledge newer messages. If there is no subsequent response before the attempt ends, no receipt is guaranteed. Guidance is not forwarded to another attempt on resume or rework. Use Run events or SSE for replay; these server events are separate from the worker checkpoint transcript.
 
 ### Human takeover
 
@@ -206,9 +230,11 @@ Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starti
 | Method | Path under `/api/v1/runs/{id}` | Contract |
 |---|---|---|
 | GET | `/takeover` | Latest `takeover` or `null`; status is `active`, `returned`, `expired` or `released` |
-| POST | `/takeover` | `{ "lease_seconds": 1800 }` (default 1800, range 1–86400); 201 returns `takeover.id` and pauses the Run if necessary |
+| POST | `/takeover` | `{ "lease_seconds": 1800, "expected": … }` (default 1800, range 1–86400); 201 returns `takeover.id` and pauses the Run if necessary |
 | POST | `/takeover/return` | `{ "takeover_id": "…", "note": "…" }`; only the same user can return this exact active lease. Optional `note`, `diff_summary` and `commit_id` are user input, not verified Git evidence |
 | POST | `/takeover/release` | Superadministrator only: `{ "takeover_id": "…", "reason": "…" }`. A trimmed reason of 1–2000 UTF-8 bytes is required and visible in the Run timeline |
+
+For interactive confirmation, use `takeover_preview` from `GET /api/v1/runs/{id}` for a signed-in controller. Pass it unchanged as `expected` on acquisition. The server compares `state`, `return_state`, `rework_count`, the running `attempt` and the most recent lease ID (`previous_lease`, possibly null) inside the acquisition transaction. A mismatch yields 409 `takeover_changed`; reload and confirm again. Ordinary tool events do not invalidate the preview. Older clients may omit `expected`. The preview does not grant permission or replace the active lease check.
 
 Omit `holder` on acquisition and return; if provided, it must match the authenticated username. A changed, expired or previously returned lease yields 409 `takeover_changed`. A legacy lease with no recorded user ID must expire or be released by an administrator. Expiry and forced release leave the Run paused, preserve its rework count and do not deliver a handoff to the Agent. A new lease may be acquired while paused. Lease-only events carry an audit reference to the same Run event sequence; expiry is attributed to `system`.
 

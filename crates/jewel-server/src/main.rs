@@ -147,6 +147,9 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    agents::reconcile(&store, true)
+        .await
+        .context("reconcile interrupted agent publications")?;
     merge_pool::reconcile(&store, true)
         .await
         .context("reconcile interrupted PR merges")?;
@@ -302,8 +305,13 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/dispatch", post(agents::dispatch))
+        .route(
+            "/api/v1/runs/{id}/guidance",
+            post(agents::guide).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
         .route("/api/v1/runs/{id}/models", get(run_models))
         .route("/api/v1/runs/{id}/children", get(run_children))
+        .route("/api/v1/runs/{id}/edits/{sequence}", get(run_edit_snapshot))
         .route(
             "/api/v1/runs/{id}/children/diff/{sequence}",
             get(run_child_diff),
@@ -2686,7 +2694,18 @@ async fn run_child_diff(
     State(store): State<Store>,
     Path((id, sequence)): Path<(String, i64)>,
 ) -> Response {
-    match store.child_diff(&id, sequence).await {
+    run_snapshot(store.child_diff(&id, sequence).await)
+}
+
+async fn run_edit_snapshot(
+    State(store): State<Store>,
+    Path((id, sequence)): Path<(String, i64)>,
+) -> Response {
+    run_snapshot(store.edit_snapshot(&id, sequence).await)
+}
+
+fn run_snapshot(snapshot: Result<String, StoreError>) -> Response {
+    match snapshot {
         Ok(diff) => (
             [
                 (header::CACHE_CONTROL, "private, no-store"),
@@ -2727,6 +2746,24 @@ async fn get_run(
             };
             let control = allowed && store.run_allows_control(&run).await.unwrap_or(false);
             detail["can_control"] = json!(control);
+            if control && auth.is_some() && run.state != "Created" {
+                match store.takeover_preview(&id).await {
+                    Ok(Some(preview)) if preview.state == run.state => {
+                        detail["takeover_preview"] = json!(preview)
+                    }
+                    Ok(_) => (),
+                    Err(error) => return store_error(error),
+                }
+            }
+            if control && auth.is_some() && run.state == "Working" {
+                match store.guidance_targets(&id).await {
+                    Ok(targets) if !targets.is_empty() => {
+                        detail["guidance"] = json!({"attempt": targets[0].0, "roles": targets.iter().map(|t|&t.1).collect::<Vec<_>>()});
+                    }
+                    Ok(_) => (),
+                    Err(error) => return store_error(error),
+                }
+            }
             if run.state == "Paused" {
                 detail["can_resume"] =
                     json!(control && store.can_resume_run(&id).await.unwrap_or(false));
@@ -4388,6 +4425,7 @@ async fn list_run_checkpoints(
 #[derive(Debug, Deserialize)]
 struct AcquireTakeoverRequest {
     holder: Option<String>,
+    expected: Option<jewel_store::TakeoverPreview>,
     #[serde(default = "default_takeover_lease")]
     lease_seconds: u64,
 }
@@ -4471,11 +4509,12 @@ async fn acquire_run_takeover(
         return store_error(StoreError::Forbidden);
     }
     match store
-        .acquire_run_takeover(
+        .acquire_checked_takeover(
             &uuid::Uuid::now_v7().to_string(),
             &id,
             &user.user.username,
             request.lease_seconds,
+            request.expected.as_ref(),
         )
         .await
     {

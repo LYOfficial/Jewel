@@ -41,6 +41,8 @@ declare global {
   }
 }
 type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
+type NodeUpdate = { installed_sha256: string; bundled_sha256: string };
+type ProbeAction = "probe" | "install" | NodeUpdate;
 type Probe = {
   node: {
     os: string;
@@ -3237,7 +3239,7 @@ function ServersPage({
   api: Api;
   data: DataState;
   onAdd: () => void;
-  onProbe: (id: string, install?: boolean) => Promise<Probe>;
+  onProbe: (id: string, action: ProbeAction) => Promise<Probe>;
 }) {
   const { tr } = useLanguage();
   return (
@@ -3266,7 +3268,7 @@ function ServersPage({
               api={api}
               server={server}
               admin={!!data.identity?.is_superadmin}
-              onProbe={(install) => onProbe(server.id, install)}
+              onProbe={(action) => onProbe(server.id, action)}
               key={server.id}
             />
           ))
@@ -3300,7 +3302,7 @@ function ServerCard({
 }: {
   api: Api;
   server: Server;
-  onProbe: (install: boolean) => Promise<Probe>;
+  onProbe: (action: ProbeAction) => Promise<Probe>;
   admin: boolean;
 }) {
   const { tr, term, time, locale } = useLanguage();
@@ -3312,15 +3314,29 @@ function ServerCard({
   const result = server.last_probe ?? latest;
   const gib = (value?: number | null) =>
     value == null ? "—" : `${(value / 2 ** 30).toLocaleString(locale, { maximumFractionDigits: 2 })} GiB`;
-  const [busy, setBusy] = useState<"probe" | "install" | null>(null);
+  const [busy, setBusy] = useState<"probe" | "install" | "check" | "apply" | null>(null);
+  const [update, setUpdate] = useState<NodeUpdate>();
   const [error, setError] = useFeedback();
-  async function probe(install = false) {
-    if (install && !window.confirm(tr("confirmNodeInstall", `${server.user}@${server.host}:${server.port}`))) return;
-    setBusy(install ? "install" : "probe");
+  async function probe(action: ProbeAction | "check" = "probe") {
+    const host = `${server.user}@${server.host}:${server.port}`;
+    if (action === "install" && !window.confirm(tr("confirmNodeInstall", host))) return;
+    if (typeof action === "object" && !window.confirm(tr("confirmNodeUpdate", host))) return;
+    setBusy(typeof action === "object" ? "apply" : action);
+    setUpdate(undefined);
     setError("");
     setExpanded(true);
     try {
-      setLatest(await onProbe(install));
+      if (action === "check") {
+        setUpdate(
+          await api<NodeUpdate>(`/api/v1/servers/${encodeURIComponent(server.id)}/node-update`, {
+            method: "POST",
+            body: JSON.stringify({ action: "check" }),
+          }),
+        );
+      } else {
+        setLatest(await onProbe(action));
+        if (typeof action === "object") setUpdate({ ...action, installed_sha256: action.bundled_sha256 });
+      }
     } catch (e) {
       setError(asError(e));
     } finally {
@@ -3427,6 +3443,32 @@ function ServerCard({
               )}
             </div>
           )}
+          {manage && !!server.host_key_confirmed && (
+            <div className="space-y-2">
+              <button className="j-btn j-btn-sm" disabled={!!busy} onClick={() => probe("check")}>
+                {busy === "check" ? tr("checking") : busy === "apply" ? tr("nodeUpdating") : tr("checkNodeUpdate")}
+              </button>
+              {update && (
+                <div role="status" className="space-y-2">
+                  <p>
+                    {tr("installedNodeHash")} <code>{update.installed_sha256}</code>
+                  </p>
+                  {update.installed_sha256 === update.bundled_sha256 ? (
+                    <p>{tr("nodeMatches")}</p>
+                  ) : (
+                    <>
+                      <p>
+                        {tr("bundledNodeHash")} <code>{update.bundled_sha256}</code>
+                      </p>
+                      <button className="j-btn j-btn-sm j-btn-primary" disabled={!!busy} onClick={() => probe(update)}>
+                        {tr("applyNodeUpdate")}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           {(manage || operate) && !busy && <ProbeHistory api={api} server={server} />}
           {error && (
             <p role="alert" className="text-[var(--bad)]">
@@ -3445,7 +3487,7 @@ function ServerCard({
           </button>
         )}
         {manage && !!server.host_key_confirmed && !online && (
-          <button className="j-btn j-btn-sm col-span-full" disabled={!!busy} onClick={() => probe(true)}>
+          <button className="j-btn j-btn-sm col-span-full" disabled={!!busy} onClick={() => probe("install")}>
             {busy === "install" ? tr("nodeInstalling") : tr("installNode")}
           </button>
         )}
@@ -5247,11 +5289,23 @@ function Application() {
     await load();
     await loadPr(id);
   };
-  const probeServer = async (id: string, install = false) => {
+  const probeServer = async (id: string, action: ProbeAction = "probe") => {
+    const endpoint = typeof action === "object" ? "node-update" : action === "install" ? "install-node" : "probe";
+    const body =
+      typeof action === "object"
+        ? {
+            action: "apply",
+            confirm: true,
+            installed_sha256: action.installed_sha256,
+            bundled_sha256: action.bundled_sha256,
+          }
+        : action === "install"
+          ? { confirm: true }
+          : {};
     try {
-      return await api<Probe>(`/api/v1/servers/${encodeURIComponent(id)}/${install ? "install-node" : "probe"}`, {
+      return await api<Probe>(`/api/v1/servers/${encodeURIComponent(id)}/${endpoint}`, {
         method: "POST",
-        body: JSON.stringify(install ? { confirm: true } : {}),
+        body: JSON.stringify(body),
       });
     } finally {
       await load();

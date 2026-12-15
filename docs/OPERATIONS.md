@@ -357,9 +357,24 @@ Installation runs as the SSH user and creates `~/.jewel/bin/jewel-node`.
 The host needs compatible runtime libraries, a writable,
 executable home, `mktemp`, `sha256sum`, `grep` and `ln -T`. The installer
 checks SHA-256 and runs `node.health` before publishing the file with mode
-0700. Existing files are never replaced. If the connection drops, retry the
-capability check first. For upgrades, install a
-matching binary manually and check capabilities again. Workers need Git,
+0700. Initial installation never replaces existing files.
+
+To update, open **Details → Check for node updates** as a manager or super
+administrator. Compare both SHA-256 values: the bundled program may be older
+if the forge was rolled back. **Install bundled version and check capabilities**
+requires confirmation. This operation also needs `flock`, GNU `stat` and
+`mv -T`. Jewel checks the current digest again under a directory lock, keeps
+the original inode as `~/.jewel/bin/jewel-node.backup-<old SHA-256>` and renames
+the checked upload into place. Existing sessions keep their running binary;
+new sessions use the replacement. Avoid simultaneous manual file changes.
+
+If the connection drops or the follow-up probe fails, check the digests and
+capabilities again. A failed probe does not undo a completed replacement.
+To recover manually, verify the backup against the previous digest, copy it
+to a fresh file in the same directory with mode 0700, rename that file over
+`jewel-node`, and check capabilities. Backups are retained until manually removed.
+
+Workers need Git,
 Python 3.11+ (`python3`), and SSH loopback forwarding. The node includes
 the Python agent and Harness profiles. It extracts them outside the checkout
 for the SSH channel, runs with `-I -S -B`, and removes them on normal close.

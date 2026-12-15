@@ -109,6 +109,37 @@ def main(base, role, name, fingerprint):
     post(install, dict(confirm=True), 409)
     assert compose(host, 'stat', '-c', '%i', node) == inode
     assert compose(host, 'sha256sum', node).split()[0] == expected
+    update = '/' + result['id'] + '/node-update'
+    post(update, dict(action='check'), 403, os.environ['JEWEL_API_TOKEN'])
+    current = post(update, dict(action='check'), 200)
+    assert current == dict(arch=info['arch'], installed_sha256=expected, bundled_sha256=expected)
+    apply = dict(action='apply', confirm=True, installed_sha256=expected, bundled_sha256=expected)
+    post(update, apply, 409)
+    assert compose(host, 'stat', '-c', '%i', node) == inode
+    # Give the disposable node a distinct digest without changing its ELF program.
+    compose(host, 'sh', '-ec', 'printf demo >> "$1"', 'sh', node)
+    previous = compose(host, 'sha256sum', node).split()[0]
+    assert post(update, dict(action='check'), 200) == dict(current, installed_sha256=previous)
+    post(update, apply, 409)
+    apply['installed_sha256'] = previous
+    post(update, dict(apply, confirm=False), 400)
+    post(update, dict(apply, bundled_sha256='0' * 64), 409)
+    backup = node + '.backup-' + previous
+    compose(host, 'ln', '-s', node, backup)
+    assert post(update, apply, 409)['error'] == 'node_update_changed'
+    compose(host, 'unlink', backup)
+    assert compose(host, 'stat', '-c', '%i', node) == inode
+    probe = post(update, apply, 200)
+    assert probe['server']['status'] == 'ready' and probe['node']['agent_runtime'] is True
+    assert compose(host, 'stat', '-c', '%a %U', node).strip() == '700 jewel'
+    assert compose(host, 'stat', '-c', '%i', node) != inode
+    assert compose(host, 'stat', '-c', '%i', backup) == inode
+    assert compose(host, 'sha256sum', backup).split()[0] == previous
+    assert compose(host, 'sha256sum', node).split()[0] == expected
+    post(update, apply, 409)
+    assert post(update, dict(action='check'), 200) == current
+    compose(host, 'unlink', backup)
+    print(role, 'node update: digest checks, backup conflict, atomic replacement and replay refusal OK', file=sys.stderr)
     if role == 'worker':
         # Interrupt the node only in the disposable container; retain the
         # successful snapshot until the manual check in e2e-demo recovers it.

@@ -82,11 +82,12 @@ pub(super) async fn authorize(
     }
     let parts: Vec<_> = route.split('/').collect();
     match parts.as_slice() {
-        ["servers", id, action @ ("probe" | "probe-history" | "install-node" | "docker")] => {
+        ["servers", id, action @ ("probe" | "probe-history" | "install-node" | "node-update" | "docker")] =>
+        {
             let user = auth.ok_or(StoreError::Forbidden)?;
             let grant = store.server_grant(id, &user.user.id).await?;
             let ok = match *action {
-                "install-node" => grant.manage,
+                "install-node" | "node-update" => grant.manage,
                 "docker" => grant.operate,
                 _ => grant.manage || grant.operate,
             };

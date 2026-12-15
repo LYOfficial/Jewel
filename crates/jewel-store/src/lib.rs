@@ -1879,6 +1879,21 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
+    /// Protect current/previous successful releases independently of image build time.
+    pub async fn protected_revisions(
+        &self,
+        server: &str,
+        keep: u16,
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(sqlx::query_scalar("WITH recent AS (SELECT d.revision,d.rollback_revision,
+            row_number() OVER(PARTITION BY t.repository_id ORDER BY d.rowid DESC) AS pos
+            FROM deployments d JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
+            WHERE d.server_id=? AND d.state='succeeded')
+            SELECT revision FROM recent WHERE pos<=? UNION SELECT rollback_revision FROM recent WHERE pos=1 AND rollback_revision IS NOT NULL
+            UNION SELECT revision FROM deployments WHERE server_id=? AND state IN ('queued','deploying','verifying')")
+            .bind(server).bind(i64::from(keep.max(2))).bind(server).fetch_all(&self.pool).await?)
+    }
+
     pub async fn deployments(&self) -> Result<Vec<DeploymentRecord>, StoreError> {
         Ok(sqlx::query_as("SELECT id, run_id, server_id, revision, state, health, rollback_revision, created_at, updated_at FROM deployments ORDER BY created_at DESC")
             .fetch_all(&self.pool)

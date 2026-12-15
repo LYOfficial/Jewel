@@ -12,12 +12,18 @@
 
 ## 结论
 
-采用第二项。`jewel-node` 只接受枚举化 Docker 方法，破坏性动作要求受管资源和精确确认。`jewel-proxy` 只接受已纳管服务器加端口的上游，域名默认受允许后缀限制，转发头由平台重写。Jewel 服务端不挂载 `docker.sock`。
+采用第二项。`jewel-node` 使用 reqwest 直接访问部署机本地 Docker Engine API v1.44 的 Unix socket，关闭 HTTP 代理和重定向。仅节点本地可设置套接字路径；不接收调用者指定的 URL、原始请求体或 CLI 参数。Compose 另用固定参数数组，尚未开放远程操作。Jewel 服务端和工作机不挂载 `docker.sock`。
+
+服务端验证已改密超级管理员会话、部署机角色、就绪状态、SSH 指纹和节点协议 `docker_rpc=2`。不向旧节点降级。操作前后以同一请求 ID 记录审计，不写入日志内容或确认文本。只读检查返回必要字段，环境变量仅返回名称。日志先按 Docker 帧拼接，再按模型密钥、平台密钥和常见凭据格式遮盖。
+
+节点用完整容器 ID 查验实际标签，隐藏 `io.jewel.sandbox=true`。受管资源要求 `io.jewel.managed=true` 及非空的 `io.jewel.repo`、`io.jewel.env`、`io.jewel.deployment`。变更还需精确匹配容器名。标签是部署机管理员的信任边界，并非平台签名；不应与能直接操作 Docker 的不可信用户共享该节点。
+
+回收只处理单一完整 Git SHA 标签与 `io.jewel.revision` 匹配的受管镜像。按仓库和环境保留最近 N 个，额外保护平台正在发布、最近成功、回滚和标签钉住的版本。已停止容器和沙箱引用也阻止回收。预览摘要覆盖保留数及有序清单，确认时重新查询；按 digest 逐个非强制删除，不递归删除父镜像或卷。并非跨 Docker 和 SQLite 的原子事务，操作中断需刷新后再次预览。
 
 ## 代价
 
-类型化接口覆盖速度慢于任意命令，但可以为每个动作写权限、审计和回归测试。Docker Engine、Compose 和 SSH 传输仍需后续适配器实现。
+类型化接口覆盖速度慢于任意命令，但可以为每个动作写权限、审计和回归测试。单次 Engine 响应上限 2 MiB；日志和指标按需轮询。Podman 兼容性、细分授权、终端和镜像仓库待验证。参考 JewelDocker 的交互思路，独立实现 Rust 协议与 Web 组件，没有移植其 GPL-3.0 代码。
 
 ## 待确认
 
-是否在 v1 选择 Docker Engine API 还是兼容 socket，等 M2/M3 真实节点 spike 后确认。
+代理引擎、证书和热更新另做 M10 实验。当前 `jewel-proxy` 只提供路由快照和校验基础。

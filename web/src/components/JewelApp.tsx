@@ -4,6 +4,7 @@ import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState
 import { Icon, type IconName } from "./Icon";
 import { subscribe } from "./replay";
 import { HarnessPanel } from "./HarnessPanel";
+import { EnginePanel } from "./EnginePanel";
 
 type Repository = {
   id: string;
@@ -2994,27 +2995,40 @@ function ServersPage({
         title="服务器池"
         description="通过 SSH 纳管，既可以作为 Agent 工作机，也可以作为部署目标。"
         action={
-          <button className="j-btn j-btn-primary" onClick={onAdd}>
-            <Icon name="plus" size={16} />
-            添加服务器
-          </button>
+          data.identity?.is_superadmin && (
+            <button className="j-btn j-btn-primary" onClick={onAdd}>
+              <Icon name="plus" size={16} />
+              添加服务器
+            </button>
+          )
         }
       />
       <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
         {data.servers.length ? (
           data.servers.map((server) => (
-            <ServerCard server={server} onProbe={() => onProbe(server.id)} key={server.id} />
+            <ServerCard
+              server={server}
+              admin={!!data.identity?.is_superadmin}
+              onProbe={() => onProbe(server.id)}
+              key={server.id}
+            />
           ))
         ) : (
           <div className="j-card col-span-full">
             <Empty
               title="还没有纳管服务器"
-              detail="添加服务器时需要确认 SSH 主机指纹，随后再进行能力探测。"
+              detail={
+                data.identity?.is_superadmin
+                  ? "添加服务器时需要确认 SSH 主机指纹，随后再进行能力探测。"
+                  : "请联系超级管理员添加服务器。"
+              }
               action={
-                <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
-                  <Icon name="plus" size={15} />
-                  添加第一台服务器
-                </button>
+                data.identity?.is_superadmin && (
+                  <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
+                    <Icon name="plus" size={15} />
+                    添加第一台服务器
+                  </button>
+                )
               }
             />
           </div>
@@ -3023,7 +3037,7 @@ function ServersPage({
     </>
   );
 }
-function ServerCard({ server, onProbe }: { server: Server; onProbe: () => Promise<Probe> }) {
+function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () => Promise<Probe>; admin: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const [result, setResult] = useState<Probe | null>(null);
   const [busy, setBusy] = useState(false);
@@ -3088,9 +3102,16 @@ function ServerCard({ server, onProbe }: { server: Server; onProbe: () => Promis
         <button className="j-btn j-btn-sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? "收起" : "详情"}
         </button>
-        <button className="j-btn j-btn-sm" disabled={busy || !server.host_key_confirmed} onClick={probe}>
-          {busy ? "探测中…" : "探测能力"}
-        </button>
+        {admin && (
+          <button className="j-btn j-btn-sm" disabled={busy || !server.host_key_confirmed} onClick={probe}>
+            {busy ? "探测中…" : "探测能力"}
+          </button>
+        )}
+        {admin && server.role === "deploy" && server.status === "ready" && (
+          <a className="j-btn j-btn-sm col-span-full" href={`#/servers/${server.id}/engine`}>
+            容器与镜像
+          </a>
+        )}
       </div>
     </div>
   );
@@ -3951,6 +3972,11 @@ function FormModal({
                   />
                 </Field>
               )}
+              {values.role === "deploy" && (
+                <p className="col-span-full text-xs text-[var(--warn)]">
+                  加入 Docker 组等同于拥有主机 root 权限，建议使用 Rootless Docker 或 Podman。
+                </p>
+              )}
               <Field label="主机指纹" full>
                 <input
                   className="j-input font-mono text-xs"
@@ -4590,7 +4616,15 @@ export default function JewelApp() {
       );
   else if (path === "/servers")
     content = <ServersPage data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
-  else if (path === "/models" || /^\/models\/[^/]+\/adapt$/.test(path))
+  else if (/^\/servers\/[^/]+\/engine$/.test(path)) {
+    const server = data.servers.find((s) => s.id === path.split("/")[2] && s.role === "deploy");
+    content =
+      server && data.identity?.is_superadmin ? (
+        <EnginePanel key={server.id} server={server} api={api} />
+      ) : (
+        <Empty title="无法访问部署机" detail="请检查服务器状态和管理员权限。" />
+      );
+  } else if (path === "/models" || /^\/models\/[^/]+\/adapt$/.test(path))
     content = (
       <ModelsPage api={api} data={data} setup={path.split("/")[2]} onAdd={() => setModal("model")} reload={load} />
     );

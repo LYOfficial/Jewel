@@ -16,6 +16,8 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, Mutex};
 
+mod engine;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest<T = serde_json::Value> {
     pub id: u64,
@@ -368,6 +370,8 @@ pub struct NodeInfo {
     pub git: bool,
     pub bubblewrap: bool,
     pub docker: bool,
+    pub docker_rootless: Option<bool>,
+    pub docker_rpc: u8,
     pub podman: bool,
 }
 
@@ -764,17 +768,20 @@ async fn command_available(program: &str) -> bool {
         Duration::from_secs(2),
     )
     .await
-    .is_ok()
+    .is_ok_and(|result| result.status == 0)
 }
 
 pub async fn node_info() -> NodeInfo {
+    let docker_rootless = engine::probe().await;
     NodeInfo {
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         hostname: std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into()),
         git: command_available("git").await,
         bubblewrap: command_available("bwrap").await,
-        docker: command_available("docker").await,
+        docker: docker_rootless.is_some(),
+        docker_rootless,
+        docker_rpc: 2,
         podman: command_available("podman").await,
     }
 }
@@ -1190,27 +1197,10 @@ pub async fn dispatch_request(
                     }
                 }
             };
-            let docker_request = DockerRequest {
-                method: docker_method,
-                resource: params.resource,
-                managed: params.managed,
-                confirmation: params.confirmation,
-            };
-            let command = match docker_command(&docker_request) {
-                Ok(command) => command,
+            match engine::execute(docker_method, params).await {
+                Ok(value) => Ok(value),
                 Err(error) => return docker_policy_error_response(id, error),
-            };
-            execute_command(command, Duration::from_secs(60))
-                .await
-                .and_then(|output| {
-                    serde_json::to_value(DockerCommandResponse {
-                        status: output.status,
-                        stdout: output.stdout,
-                        stderr: output.stderr,
-                    })
-                    .map_err(|_| CommandExecutionError::InvalidUtf8)
-                })
-                .map_err(NodeRequestError::from)
+            }
         }
         "deploy.plan" => {
             let params: DeployPlanRequest = match serde_json::from_value(request.params) {
@@ -2209,59 +2199,6 @@ pub enum ComposePolicyError {
     UnsafeProjectName,
 }
 
-pub fn docker_command(request: &DockerRequest) -> Result<DockerCommand, DockerPolicyError> {
-    validate_docker_request(request)?;
-    let (subcommand, needs_resource) = match request.method {
-        DockerMethod::Info => ("info", false),
-        DockerMethod::Ps => ("ps", false),
-        DockerMethod::Inspect => ("inspect", true),
-        DockerMethod::Logs => ("logs", true),
-        DockerMethod::Stats => ("stats", true),
-        DockerMethod::Start => ("start", true),
-        DockerMethod::Stop => ("stop", true),
-        DockerMethod::Restart => ("restart", true),
-        DockerMethod::Kill => ("kill", true),
-        DockerMethod::Remove => ("rm", true),
-        DockerMethod::Exec => ("exec", true),
-        DockerMethod::ImagesList => ("images", false),
-        DockerMethod::ImagesPull => ("pull", true),
-        DockerMethod::ImagesTag => ("tag", true),
-        DockerMethod::ImagesRemove => ("rmi", true),
-        DockerMethod::ImagesPrune => ("image prune", false),
-        DockerMethod::VolumesList => ("volume ls", false),
-        DockerMethod::VolumesInspect => ("volume inspect", true),
-        DockerMethod::VolumesUsage => ("volume inspect", true),
-        DockerMethod::VolumesRemove => ("volume rm", true),
-        DockerMethod::NetworksList => ("network ls", false),
-        DockerMethod::DiskUsage => ("system df", false),
-    };
-    let mut args = vec!["--log-level=error".into()];
-    args.extend(subcommand.split_whitespace().map(str::to_owned));
-    if request.method == DockerMethod::ImagesPrune {
-        args.push("--force".into());
-    }
-    if request.method == DockerMethod::Ps || request.method == DockerMethod::ImagesList {
-        args.push("--format".into());
-        args.push("{{json .}}".into());
-    }
-    if request.method == DockerMethod::Logs {
-        args.extend(["--tail".into(), "100".into()]);
-    }
-    if request.method == DockerMethod::Stats {
-        args.push("--no-stream".into());
-    }
-    if needs_resource {
-        if let Some(resource) = request.resource.as_deref() {
-            args.push("--".into());
-            args.push(resource.to_owned());
-        }
-    }
-    Ok(DockerCommand {
-        program: "docker".into(),
-        args,
-    })
-}
-
 pub fn compose_command(
     project_root: &Path,
     project_dir: &Path,
@@ -2316,46 +2253,21 @@ pub fn compose_command(
     })
 }
 
-impl DockerMethod {
-    pub const fn is_destructive(self) -> bool {
-        matches!(
-            self,
-            Self::Stop
-                | Self::Restart
-                | Self::Kill
-                | Self::Remove
-                | Self::ImagesRemove
-                | Self::ImagesPrune
-                | Self::VolumesRemove
-        )
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DockerRequest {
-    pub method: DockerMethod,
-    pub resource: Option<String>,
-    #[serde(default)]
-    pub managed: bool,
-    #[serde(default)]
-    pub confirmation: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct DockerRpcParams {
     #[serde(default)]
     pub resource: Option<String>,
     #[serde(default)]
-    pub managed: bool,
+    pub tail: Option<u16>,
+    #[serde(default)]
+    pub since: Option<u64>,
+    #[serde(default)]
+    pub keep: Option<u16>,
+    #[serde(default)]
+    pub pins: Vec<String>,
     #[serde(default)]
     pub confirmation: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DockerCommandResponse {
-    pub status: i32,
-    pub stdout: String,
-    pub stderr: String,
 }
 
 fn docker_method_name(method: &str) -> Option<DockerMethod> {
@@ -2395,6 +2307,12 @@ pub enum DockerPermission {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DockerPolicyError {
+    #[error("Docker Engine unavailable or request failed")]
+    Engine,
+    #[error("Docker operation is not enabled")]
+    Disabled,
+    #[error("image inventory changed; preview again")]
+    StalePreview,
     #[error("docker resource name is required")]
     MissingResource,
     #[error("docker resource name is unsafe")]
@@ -2403,37 +2321,6 @@ pub enum DockerPolicyError {
     UnmanagedResource,
     #[error("destructive operation requires administrator confirmation")]
     ConfirmationRequired,
-}
-
-pub fn validate_docker_request(request: &DockerRequest) -> Result<(), DockerPolicyError> {
-    if request.method == DockerMethod::Info
-        || request.method == DockerMethod::Ps
-        || request.method == DockerMethod::ImagesList
-        || request.method == DockerMethod::VolumesList
-        || request.method == DockerMethod::NetworksList
-        || request.method == DockerMethod::DiskUsage
-    {
-        return Ok(());
-    }
-    let resource = request
-        .resource
-        .as_deref()
-        .ok_or(DockerPolicyError::MissingResource)?;
-    if resource.is_empty()
-        || resource.len() > 128
-        || resource.contains(['/', '\\', '\0'])
-        || resource == "."
-        || resource == ".."
-    {
-        return Err(DockerPolicyError::UnsafeResource);
-    }
-    if request.method.is_destructive() && !request.managed {
-        return Err(DockerPolicyError::UnmanagedResource);
-    }
-    if request.method.is_destructive() && request.confirmation.as_deref() != Some(resource) {
-        return Err(DockerPolicyError::ConfirmationRequired);
-    }
-    Ok(())
 }
 
 pub fn redact_log(value: &str, secrets: &[&str]) -> String {
@@ -2555,54 +2442,10 @@ mod tests {
     }
 
     #[test]
-    fn unmanaged_destructive_docker_action_is_rejected() {
-        let request = DockerRequest {
-            method: DockerMethod::Remove,
-            resource: Some("app".into()),
-            managed: false,
-            confirmation: Some("app".into()),
-        };
-        assert_eq!(
-            validate_docker_request(&request),
-            Err(DockerPolicyError::UnmanagedResource)
-        );
-    }
-
-    #[test]
-    fn destructive_action_requires_exact_confirmation() {
-        let request = DockerRequest {
-            method: DockerMethod::ImagesPrune,
-            resource: Some("old-image".into()),
-            managed: true,
-            confirmation: Some("other".into()),
-        };
-        assert_eq!(
-            validate_docker_request(&request),
-            Err(DockerPolicyError::ConfirmationRequired)
-        );
-    }
-
-    #[test]
     fn logs_redact_registered_secrets() {
         assert_eq!(redact_log("token=abc", &["abc"]), "token=[REDACTED]");
         assert!(!validate_loopback_port("0.0.0.0", 8080));
         assert!(validate_loopback_port("127.0.0.1", 8080));
-    }
-
-    #[test]
-    fn docker_commands_use_fixed_subcommands_and_delimit_resources() {
-        let request = DockerRequest {
-            method: DockerMethod::Logs,
-            resource: Some("web".into()),
-            managed: true,
-            confirmation: None,
-        };
-        let command = docker_command(&request).unwrap();
-        assert_eq!(command.program, "docker");
-        assert_eq!(
-            command.args,
-            vec!["--log-level=error", "logs", "--tail", "100", "--", "web"]
-        );
     }
 
     #[test]

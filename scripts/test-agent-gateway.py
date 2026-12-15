@@ -168,6 +168,12 @@ def exercise(directory, provider, node, base):
     bootstrap = (directory / "bootstrap-admin.txt").read_text().splitlines()
     admin = api("auth/login", dict(line.split("=", 1) for line in bootstrap))["token"]
     api("auth/change-password", dict(username="admin", password=secrets.token_hex(24)), token=admin)
+    expect_error(403, 'servers/unknown/docker', dict(method='ps'))
+    expect_error(403, 'servers', dict(name='worker', host='localhost', user='jewel'))
+    expect_error(403, 'servers/unknown/probe', {})
+    expect_error(403, 'deployments/unknown/execute', dict(plan=dict(plan_id='plan', revision='main', steps=[])))
+    expect_error(400, 'servers/unknown/docker', dict(method='exec'), token=admin)
+    expect_error(422, 'servers/unknown/docker', dict(method='rm', managed=True), token=admin)
     api("organizations", dict(name="Acme", slug="acme"))
     models = "repositories/acme/demo/models"
     def register(name, scope, protocol="openai_compatible"):

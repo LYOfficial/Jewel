@@ -62,6 +62,7 @@ mod git_http;
 mod git_ssh;
 mod imports;
 mod merge_pool;
+mod metrics;
 mod model_probe;
 mod model_wire;
 mod oauth;
@@ -176,8 +177,8 @@ async fn serve() -> Result<()> {
         .route("/api/v1/proxy/{host}", post(proxy::change))
         .route("/api/v1/deployments/{id}/expose", get(proxy::proposals))
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
-        .route("/readyz", get(|| async { Json(json!({"status":"ready"})) }))
-        .route("/metrics", get(metrics))
+        .route("/readyz", get(metrics::ready))
+        .route("/metrics", get(metrics::scrape))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
         .route("/api/v1/auth/status", get(auth_status))
@@ -720,25 +721,6 @@ async fn auth_change_password(
             .into_response(),
         Err(error) => store_error(error),
     }
-}
-
-async fn metrics(State(store): State<Store>) -> Response {
-    let Ok((runs, jobs, deployments)) = store.activity_counts().await else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "jewel_up 0\n").into_response();
-    };
-    (
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; version=0.0.4"),
-        )],
-        format!(
-            "# TYPE jewel_up gauge\njewel_up 1\n\
-             # TYPE jewel_runs_total counter\njewel_runs_total {runs}\n\
-             # TYPE jewel_jobs_total counter\njewel_jobs_total {jobs}\n\
-             # TYPE jewel_deployments_total counter\njewel_deployments_total {deployments}\n"
-        ),
-    )
-        .into_response()
 }
 
 async fn audit(
@@ -2176,7 +2158,10 @@ async fn model_chat(
         Ok(request) => request,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
-    match timeout(Duration::from_secs(120), outbound.send()).await {
+    let start = std::time::Instant::now();
+    let response = timeout(Duration::from_secs(120), outbound.send()).await;
+    metrics::observe_gateway(start.elapsed());
+    match response {
         Ok(Ok(response)) if !response.status().is_success() => {
             let status = response.status();
             if let Err(error) = store.settle_gateway_usage(&usage_id, 0, 0).await {

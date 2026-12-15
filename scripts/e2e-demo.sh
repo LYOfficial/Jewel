@@ -467,6 +467,9 @@ api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
 assert values["jewel_jobs_total"]=="3" and values["jewel_deployments_total"]=="2", values
+assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
+assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values
+assert int(values["jewel_gateway_requests_total"])>0 and int(values["jewel_gateway_input_tokens"])>0, values
 print("Persisted activity totals:",values)'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
 api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"

@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Public Prometheus aggregates. No user-controlled labels or resource IDs.
+use super::*;
+use std::{fmt::Write, sync::Mutex};
+
+const BOUNDS_MS: [u64; 10] = [50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000];
+
+#[derive(Clone, Copy)]
+struct Latency {
+    buckets: [u64; BOUNDS_MS.len() + 1],
+    sum: Duration,
+}
+
+static GATEWAY: Mutex<Latency> = Mutex::new(Latency {
+    buckets: [0; BOUNDS_MS.len() + 1],
+    sum: Duration::ZERO,
+});
+
+// Measure up to response headers (or transport error/timeout), independent
+// of client-side backpressure and the lifetime of streaming responses.
+pub(super) fn observe_gateway(elapsed: Duration) {
+    let index = BOUNDS_MS.partition_point(|ms| Duration::from_millis(*ms) < elapsed);
+    let mut latency = GATEWAY.lock().unwrap();
+    latency.buckets[index] += 1;
+    latency.sum += elapsed;
+}
+
+impl Latency {
+    fn render(self, out: &mut String) {
+        let name = "jewel_gateway_response_headers_seconds";
+        writeln!(out, "# TYPE {name} histogram").unwrap();
+        let mut count = 0;
+        for (i, bucket) in self.buckets.iter().enumerate() {
+            count += bucket;
+            let le = BOUNDS_MS
+                .get(i)
+                .map_or_else(|| "+Inf".to_owned(), |ms| (*ms as f64 / 1000.).to_string());
+            writeln!(out, "{name}_bucket{{le=\"{le}\"}} {count}").unwrap();
+        }
+        writeln!(
+            out,
+            "{name}_sum {}\n{name}_count {count}",
+            self.sum.as_secs_f64()
+        )
+        .unwrap();
+    }
+}
+
+pub(super) async fn ready(State(store): State<Store>) -> Response {
+    let (code, status) = match timeout(Duration::from_secs(2), store.check_ready()).await {
+        Ok(Ok(())) => (StatusCode::OK, "ready"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    };
+    (
+        code,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"status": status})),
+    )
+        .into_response()
+}
+
+pub(super) async fn scrape(State(store): State<Store>) -> Response {
+    let Ok(s) = store.activity_counts().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "jewel_up 0\n").into_response();
+    };
+    let mut out = String::new();
+    for (name, kind, value) in [
+        ("up", "gauge", 1),
+        ("runs_total", "counter", s.runs),
+        ("runs_queued", "gauge", s.queued_runs),
+        ("jobs_total", "counter", s.jobs),
+        ("jobs_queued", "gauge", s.queued_jobs),
+        ("jobs_running", "gauge", s.running_jobs),
+        ("deployments_total", "counter", s.deployments),
+        ("deployments_finished", "gauge", s.finished),
+        ("deployments_succeeded", "gauge", s.succeeded),
+        ("servers", "gauge", s.servers),
+        ("servers_ready", "gauge", s.ready),
+        ("gateway_requests_total", "counter", s.requests),
+        ("gateway_input_tokens", "gauge", s.input_tokens),
+        ("gateway_output_tokens", "gauge", s.output_tokens),
+    ] {
+        writeln!(out, "# TYPE jewel_{name} {kind}\njewel_{name} {value}").unwrap();
+    }
+    for (name, numerator, denominator) in [
+        ("deployment_success_ratio", s.succeeded, s.finished),
+        ("server_ready_ratio", s.ready, s.servers),
+    ] {
+        // 0/0 = NaN, not a false outage on an empty instance.
+        let ratio = numerator as f64 / denominator as f64;
+        writeln!(out, "# TYPE jewel_{name} gauge\njewel_{name} {ratio}").unwrap();
+    }
+    let snapshot = *GATEWAY.lock().unwrap();
+    snapshot.render(&mut out);
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; version=0.0.4"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        out,
+    )
+        .into_response()
+}

@@ -230,6 +230,26 @@ Use `docker compose ps`, `docker compose logs jewel`, `/healthz`, `/readyz`, and
 `/metrics`. `jewel doctor` checks Git, data directory permissions, and the
 default HTTP port.
 
+`/metrics` exposes instance-wide Prometheus aggregates without resource IDs.
+Except for the histogram, samples come from a single SQLite read snapshot.
+
+- `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total` count
+  records, not attempts. `jewel_runs_queued`, `jewel_jobs_queued` and
+  `jewel_jobs_running` count records currently in each state, including
+  queued jobs waiting for dependencies or workers.
+- `jewel_deployment_success_ratio` divides `jewel_deployments_succeeded` by
+  `jewel_deployments_finished` (succeeded, failed or rolled back).
+  `jewel_server_ready_ratio` divides `jewel_servers_ready` by `jewel_servers`
+  using the last recorded status, not a network probe at scrape time. Both
+  report `NaN` without a denominator.
+- `jewel_gateway_requests_total` counts authorized gateway reservations.
+  `jewel_gateway_input_tokens` and `jewel_gateway_output_tokens` are gauges:
+  they include outstanding reservations and can decrease at settlement.
+- `jewel_gateway_response_headers_seconds` measures time to provider response
+  headers, transport failure or timeout, excluding local authorization, model
+  probes and body streaming. The histogram resets on process restart. Example
+  p95: `histogram_quantile(0.95, sum by (le) (rate(jewel_gateway_response_headers_seconds_bucket[5m])))`.
+
 ## SSH archive delivery
 
 Upgrade `jewel-node` with the server. `JEWEL_RELAY_BYTES_PER_SECOND` limits each

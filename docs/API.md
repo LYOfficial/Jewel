@@ -11,8 +11,8 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/healthz` | Process health JSON |
-| GET | `/readyz` | Storage-ready JSON |
-| GET | `/metrics` | Public Prometheus text: `jewel_up`, `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total`. Counts persisted records in one SQLite snapshot; retries are part of one Job. Returns 503 if the snapshot fails. |
+| GET | `/readyz` | Reads the Run table via the SQLite pool. Returns `{"status":"ready"}` or HTTP 503 `{"status":"unavailable"}` on error or a two-second timeout. |
+| GET | `/metrics` | Public Prometheus text: [activity, queues, readiness, deployment outcomes and gateway latency and usage](OPERATIONS.md#diagnostics). Returns 503 if the SQLite snapshot fails. |
 | GET | `/api/v1/status` | Build status and `git_ssh`: `null` or `{port,fingerprint}` |
 | GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity and resource lists. |
 | GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |

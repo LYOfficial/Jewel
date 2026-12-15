@@ -254,6 +254,23 @@ pub struct GatewayUsageSummary {
     pub requests: i64,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+pub struct ActivityCounts {
+    pub runs: i64,
+    pub queued_runs: i64,
+    pub jobs: i64,
+    pub queued_jobs: i64,
+    pub running_jobs: i64,
+    pub deployments: i64,
+    pub finished: i64,
+    pub succeeded: i64,
+    pub servers: i64,
+    pub ready: i64,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct HarnessAdaptationReportRecord {
     pub id: String,
@@ -713,11 +730,29 @@ impl Store {
         &self.pool
     }
 
+    /// Exercise the pool and the migrated schema without scanning the history.
+    pub async fn check_ready(&self) -> Result<(), StoreError> {
+        sqlx::query("SELECT state FROM runs LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// A single read snapshot, with no repository, user or job identifiers.
-    pub async fn activity_counts(&self) -> Result<(i64, i64, i64), StoreError> {
+    pub async fn activity_counts(&self) -> Result<ActivityCounts, StoreError> {
+        // Aggregate each table independently. Per-token balances include live
+        // reservations and are reconciled in the same transaction as usage.
         Ok(sqlx::query_as(
-            "SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM jobs),
-                    (SELECT count(*) FROM deployments)",
+            "SELECT * FROM
+             (SELECT count(*) runs, count(*) FILTER (WHERE state='Queued') queued_runs FROM runs)
+             CROSS JOIN (SELECT count(*) jobs, count(*) FILTER (WHERE state='queued') queued_jobs,
+                         count(*) FILTER (WHERE state='running') running_jobs FROM jobs)
+             CROSS JOIN (SELECT count(*) deployments, count(*) FILTER (WHERE state='succeeded') succeeded,
+                         count(*) FILTER (WHERE state IN ('succeeded','failed','rolled_back')) finished FROM deployments)
+             CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE status='ready') ready FROM servers)
+             CROSS JOIN (SELECT coalesce(sum(request_count),0) requests,
+                         coalesce(sum(used_input),0) input_tokens, coalesce(sum(used_output),0) output_tokens
+                         FROM gateway_tokens)",
         )
         .fetch_one(&self.pool)
         .await?)

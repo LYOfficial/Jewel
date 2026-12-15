@@ -2,6 +2,8 @@
 """Exercise locale changes against a disposable Jewel instance and Chromium."""
 import json
 import runpy
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -87,10 +89,31 @@ def exercise(page, base, password):
     print('Immediate private key selector, generation, selection and personal vault removal OK')
 
 
+def check_legacy_job(page, directory, admin):
+    api = fixture['api']
+    api('repositories', dict(owner='admin', name='jobs'), admin, 201)
+    task = api('tasks', dict(owner='admin', repository='jobs', title='Recovery'), admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,state,created_at) "
+                   "VALUES('legacy',?,'CI','check','presubmit','running',datetime('now','-2 hours'))", (run,))
+    page.set_viewport_size(dict(width=375, height=812))
+    page.goto(api.__globals__['base'] + '/#/run/' + run)
+    page.reload()
+    for lang, m in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_text(m['errors']['job has no commands'], exact=True)).to_be_visible(timeout=12000)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert api('jobs/legacy', token=admin)['state'] == 'failed'
+    print('Scheduler retired legacy job; mobile recovery diagnostics in all three languages OK')
+
+
 if __name__ == '__main__':
-    with fixture['instance']() as (_, _, password), sync_playwright() as playwright:
+    with fixture['instance']() as (directory, admin, password), sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel='chrome')
         try:
-            exercise(browser.new_page(), fixture['api'].__globals__['base'], password)
+            page = browser.new_page()
+            exercise(page, fixture['api'].__globals__['base'], password)
+            check_legacy_job(page, directory, admin)
         finally:
             browser.close()

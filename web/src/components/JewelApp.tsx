@@ -955,7 +955,7 @@ function RunsPage({
 }
 
 function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, options?: RequestInit) => Promise<T> }) {
-  const { tr, term, time } = useLanguage();
+  const { tr, term, time, diagnostic } = useLanguage();
   const [selected, setSelected] = useState<string | null>(null);
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
@@ -999,6 +999,9 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
                 </span>
                 <Chip value={job.state} pulse={["queued", "running"].includes(job.state)} />
               </button>
+              {job.error && diagnostic(job.error) !== job.error && (
+                <p className="mt-2 text-xs text-[var(--muted)]">{diagnostic(job.error)}</p>
+              )}
               {selected === job.id && (
                 <>
                   <pre className="j-scrollbar mt-3 max-h-48 overflow-auto rounded-lg bg-[var(--term)] p-3 font-mono text-xs leading-6 text-[var(--term-text)]">

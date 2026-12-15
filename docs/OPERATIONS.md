@@ -272,6 +272,15 @@ after a local debug build to exercise crash recovery and a full restore.
 
 ## Diagnostics
 
+The scheduler checks for abandoned jobs with a 120-second grace period.
+Jobs with an expired heartbeat and saved commands follow the normal retry budget.
+Older running records without a heartbeat are failed after the grace period,
+measured from the recorded start or creation time. Verify any external effects
+before a manual retry. Legacy queued jobs with no saved commands are cancelled
+even if their dependencies are blocked. Recreate these from the original workflow.
+The scheduler keeps the rows and logs, records `job.legacy_recovered` in the audit
+log, and invalidates checkout grants when leaving the running state.
+
 Use `docker compose ps`, `docker compose logs jewel`, `/healthz`, `/readyz`, and
 `/metrics`. `jewel doctor` checks Git, data directory permissions, and the
 default HTTP port.

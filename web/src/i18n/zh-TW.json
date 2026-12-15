@@ -928,6 +928,10 @@
   "errors": {
     "server_access_denied": "沒有權限執行此操作，請聯絡管理員。",
     "worker access revoked": "工作機使用權限已撤銷。",
+    "job has no commands": "此作業沒有儲存執行命令，請從工作流程重新建立。",
+    "job has no heartbeat": "作業缺少心跳記錄，已停止自動重試。請先核對工作機上的執行結果。",
+    "dispatcher heartbeat expired": "排程器心跳已逾時。",
+    "cancelled by operator": "操作人員已取消作業。",
     "namespace_taken": "該名稱已被帳號、組織或儲存庫占用，請更換使用者名稱。",
     "invalid run transition: release already bound or target not ready": "已綁定部署目標，或所選主機尚未就緒。",
     "bench_no_requests": "沒有送出模型請求。請重新探測工作機，檢查節點版本、智慧體執行環境與 SSH 轉送。",

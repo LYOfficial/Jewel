@@ -928,6 +928,10 @@
   "errors": {
     "server_access_denied": "You do not have permission to do this. Contact your administrator.",
     "worker access revoked": "Worker access was revoked.",
+    "job has no commands": "No commands were saved for this job. Recreate it from the workflow.",
+    "job has no heartbeat": "No heartbeat was recorded. Automatic retries stopped. Check the worker before retrying.",
+    "dispatcher heartbeat expired": "The dispatcher heartbeat expired.",
+    "cancelled by operator": "An operator cancelled the job.",
     "namespace_taken": "An account, organization or repository already uses that name. Choose another username.",
     "invalid run transition: release already bound or target not ready": "The release is already bound or the selected host is not ready.",
     "bench_no_requests": "No model requests were sent. Check the worker's node version, agent runtime and SSH forwarding, then probe it again.",

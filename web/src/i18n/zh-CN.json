@@ -372,6 +372,8 @@
   "singleAgent": "单智能体",
   "updated": "· 更新于",
   "dispatchAgent": "派发智能体",
+  "autoChecks": "提交合并请求和返工后自动运行仓库检查",
+  "discoveringChecks": "正在匹配工作流，检查结果将自动更新。",
   "resume": "恢复",
   "pause": "暂停",
   "takeOver": "接管",

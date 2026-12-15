@@ -18,14 +18,34 @@ use std::{
 mod playback;
 pub(super) mod workspace;
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct DispatchOptions {
+    auto_checks: bool,
+}
+
 pub(super) async fn dispatch(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    body: axum::body::Bytes,
 ) -> Result<StatusCode, Response> {
     let actor = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
+    // Older clients send an empty POST, sometimes with a JSON content type.
+    let options = if body.is_empty() {
+        DispatchOptions::default()
+    } else {
+        Json::<DispatchOptions>::from_bytes(&body)
+            .map_err(IntoResponse::into_response)?
+            .0
+    };
     store
-        .enqueue_agent_for(&id, &actor.user.id, !actor.is_superadmin)
+        .dispatch_agent(
+            &id,
+            &actor.user.id,
+            !actor.is_superadmin,
+            options.auto_checks,
+        )
         .await
         .map_err(store_error)?;
     Ok(StatusCode::ACCEPTED)
@@ -744,7 +764,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
         ));
         (agent_branch, Some(checkpoint_head(&repo, run)?))
     } else {
-        (target, None)
+        (target.clone(), None)
     };
     let pending = store.pending_handoff(run).await?;
     let mut checkout_repo = repo.clone();
@@ -866,7 +886,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     let harness = model.harness.clone();
     let run_id = run.clone();
     let checkout = base.clone();
-    let (publication, redactions) = tokio::task::spawn_blocking(move || {
+    let (publication, redactions, target_oid) = tokio::task::spawn_blocking(move || {
         let mut redactions = 0;
         let publication = jewel_git::prepare_agent_publication(
             &repo,
@@ -904,18 +924,24 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
             Some(h) => publication.after_handoff(&h.original)?,
             None => publication,
         };
-        Ok::<_, GitError>((publication, redactions))
+        // Rework and human handoffs have a checkout unrelated to the current
+        // target tip. Save the real target before publication, including for recovery.
+        let target_oid = branch_head(&repo, &target)?;
+        Ok::<_, GitError>((publication, redactions, target_oid))
     })
     .await??;
     let snapshot = publication.checkpoint();
     store
-        .prepare_publication(
+        .reserve_publication(
             claim,
-            &checkout,
-            snapshot.previous_commit.as_deref(),
-            publication.revision(),
-            &snapshot.commit_id,
-            redactions,
+            jewel_store::PublicationSnapshot {
+                base: &checkout,
+                previous: snapshot.previous_commit.as_deref(),
+                revision: publication.revision(),
+                checkpoint: &snapshot.commit_id,
+                redactions,
+                target_oid: Some(&target_oid),
+            },
         )
         .await?;
     let attempt = &claim.attempt;

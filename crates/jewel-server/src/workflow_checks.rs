@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Manual presubmit checks use the target definition and an immutable PR source.
+//! Manual and publication-triggered presubmits use the target definition and an immutable PR source.
 use super::*;
 use jewel_actions::{workflow_paths, WorkflowJobPlan};
-use jewel_store::{CheckSource, PullRequestRecord};
+use jewel_store::{CheckSource, PendingCheck, PullRequestRecord};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +100,7 @@ impl Snapshot {
             target_oid: self.target.clone(),
             path: path.to_owned(),
             batch: uuid::Uuid::now_v7().to_string(),
+            publication: None,
         };
         let run = self
             .pr
@@ -108,6 +109,116 @@ impl Snapshot {
             .unwrap_or_default();
         let rows = workflow_rows(&workflow, path, &[], Some((&check, run)))?;
         Ok((check, rows))
+    }
+}
+
+async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
+    let snapshot = Snapshot::load(store, &event.pr_id)
+        .await
+        .map_err(|_| anyhow::anyhow!("cannot load check snapshot"))?;
+    if snapshot.pr.state != "open"
+        || snapshot.source != event.source_oid
+        || snapshot.target != event.target_oid
+    {
+        return Ok("stale");
+    }
+    let (snapshot, batches, outcome) =
+        tokio::task::spawn_blocking(move || -> Result<_, GitError> {
+            let files = snapshot.files()?;
+            let mut batches = Vec::new();
+            let mut outcome = "no_match";
+            if !files.is_empty() {
+                let changes = jewel_git::pull_request_paths(
+                    &snapshot.repo,
+                    &snapshot.target,
+                    &snapshot.source,
+                )?;
+                let (mut jobs, mut bytes) = (0, 0);
+                for path in files {
+                    match snapshot.plan(&path, &changes) {
+                        Ok((check, rows)) => {
+                            jobs += rows.len();
+                            bytes += rows.iter().map(|r| r.size(&path)).sum::<usize>();
+                            if jobs > 256 || bytes > 8 * 1024 * 1024 {
+                                return Ok((snapshot, Vec::new(), "limit_exceeded"));
+                            }
+                            batches.push((check, rows));
+                            if outcome == "no_match" {
+                                outcome = "matched";
+                            }
+                        }
+                        Err(reason)
+                            if matches!(reason.as_str(), "event_mismatch" | "paths_mismatch") =>
+                        {
+                            continue
+                        }
+                        Err(_) => outcome = "invalid_definition",
+                    }
+                }
+            }
+            Ok((snapshot, batches, outcome))
+        })
+        .await??;
+    if !batches.is_empty() {
+        let current = tokio::task::spawn_blocking(move || -> Result<_, GitError> {
+            Ok(
+                branch_head(&snapshot.repo, &snapshot.pr.source_branch)? == snapshot.source
+                    && branch_head(&snapshot.repo, &snapshot.pr.target_branch)? == snapshot.target,
+            )
+        })
+        .await??;
+        if !current {
+            return Ok("stale");
+        }
+    }
+    for (mut check, rows) in batches {
+        check.publication = Some(event.attempt.clone());
+        let batch = WorkflowBatch {
+            name: &check.path,
+            rows,
+            trust: "presubmit",
+            runner: None,
+            source: Some(&check),
+        };
+        match jewel_store::with_request_actor(
+            event.actor.clone(),
+            batch.persist(store, &event.run_id, event.delegated_by.as_deref()),
+        )
+        .await
+        {
+            Ok(_) | Err(StoreError::Conflict) => (),
+            Err(StoreError::Forbidden) => return Ok("ineligible"),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(outcome)
+}
+
+pub(super) async fn scheduler(store: Store) {
+    let holder = uuid::Uuid::now_v7().to_string();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let events = match store.pending_checks().await {
+            Ok(events) if !events.is_empty() => events,
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(%error, "cannot list pending checks");
+                continue;
+            }
+        };
+        if !store
+            .acquire_scheduler_lease("workflow_checks", &holder, 30)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        for event in events {
+            let outcome = discover(&store, &event).await.unwrap_or("unavailable");
+            if let Err(error) = store.finish_check_event(&event, outcome).await {
+                tracing::warn!(%error, attempt=%event.attempt, "cannot acknowledge workflow discovery");
+            }
+        }
     }
 }
 
@@ -125,11 +236,11 @@ pub(super) async fn list(
 ) -> Result<Json<serde_json::Value>, Response> {
     let snapshot = Snapshot::load(&store, &id).await?;
     let member = server_access::member(&auth).map(|u| u.user.id.as_str());
-    let checks = store
+    let (checks, pending) = store
         .workflow_checks(&id, &snapshot.source, &snapshot.target, member)
         .await
         .map_err(store_error)?;
-    let mut response = json!({"source_oid":snapshot.source,"target_oid":snapshot.target,"items":checks,"workflows":[],"dispatch":"closed"});
+    let mut response = json!({"source_oid":snapshot.source,"target_oid":snapshot.target,"items":checks,"workflows":[],"dispatch":"closed","discovery_pending":pending && snapshot.pr.state == "open"});
     if snapshot.pr.state == "open" {
         response["dispatch"] = json!(store
             .workflow_check_access(&id, member)

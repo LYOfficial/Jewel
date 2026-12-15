@@ -183,6 +183,7 @@ finally:
     compose('mock-llm', 'rm', '-f', '/tmp/handoff')
 
 verify_publication(base, returned)
+assert not api(run + '/jobs')['items'] and not events_of('agent.queued')[0]['auto_checks']
 print('Human Git parent, private checkout, fresh attempt, combined review and single publication OK')
 
 
@@ -234,9 +235,12 @@ def browser_handoff(browser, account):
     endpoint = url + '/api/v1/' + run
     page.wait_for_url(url + '/#/run/' + run.split('/')[1])
     assert created.value.request.post_data_json['preview']['models'] == api(run + '/models')['items']
+    toggle = page.get_by_role('checkbox', name=messages['autoChecks'])
+    expect(toggle).not_to_be_checked()
+    toggle.check()
     with page.expect_response(endpoint + '/dispatch') as dispatched:
         button('dispatchAgent').click()
-    assert dispatched.value.status == 202
+    assert dispatched.value.status == 202 and dispatched.value.request.post_data_json == dict(auto_checks=True)
     wait_for_provider()
     expect(page.locator('.j-run-code [data-change=added]')).to_contain_text('print("agent pending")', timeout=15000)
     preview = api(run)['takeover_preview']
@@ -285,6 +289,13 @@ def browser_handoff(browser, account):
     verify_publication(base, returned)
     expect(page.locator('.j-run-code')).to_contain_text('Verified the human edit.')
     expect(button('workspaceEdit')).to_have_count(0)
+    published, = events_of('agent.published')
+    checks = 'pull-requests/' + published['pull_request_id'] + '/checks?results_only=true'
+    wait_for(lambda: not api(checks)['discovery_pending'])
+    result = api(checks)
+    assert result['source_oid'] == published['source_oid'] and result['target_oid'] == base
+    assert len(result['items']) == 3
+    wait_for(lambda: all(row['state'] == 'succeeded' for row in api(checks)['items']))
     assert not errors, errors
     page.close()
     print('Chromium: login, atomic task, live edit, same SSH checkout, reviewed Git handoff and resumption OK')

@@ -28,7 +28,8 @@ import {
 import { Icon, type IconName } from "./Icon";
 import { subscribe, type ReplayState } from "./replay";
 import { saveSession, sessionToken } from "./session";
-import { RunPanels, type RunTab } from "./RunPanels";
+import type { RunTab } from "./RunPanels";
+import "./run-panels.css";
 import { collectTools } from "./toolHistory";
 import type { GroupEventData } from "./GroupHistory";
 import type { TakeoverAction, TakeoverPreview } from "./TakeoverDialog";
@@ -44,6 +45,8 @@ import { type Origin, attribution } from "./attribution";
 const VirtualLog = lazy(() =>
   import("./VirtualLog").then((m) => ({ default: m.VirtualLog })),
 ) as typeof import("./VirtualLog").VirtualLog;
+const loadPanels = () => import("./RunPanels").then((m) => ({ default: m.RunPanels }));
+const RunPanels = lazy(loadPanels);
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
 const RunGuidance = lazy(() => import("./RunGuidance"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
@@ -1887,7 +1890,7 @@ function RunDetailPage({
   detail: NonNullable<DetailState>;
   data: DataState;
   api: <T>(endpoint: string, options?: RequestInit) => Promise<T>;
-  onTransition: (id: string, state: string) => Promise<void>;
+  onTransition: (id: string, state: string, autoChecks?: boolean) => Promise<void>;
   refreshTakeover: () => Promise<void>;
   initialJob: string;
   initialCheckpoint: string;
@@ -1941,6 +1944,7 @@ function RunDetailPage({
     configVersion,
   );
   const canDispatch = eligible && (!isAuto || !!config.value?.configuration);
+  const [autoChecks, setAutoChecks] = useState(false);
   const canControl = run.can_control && !terminal && run.state !== "Merged";
   const canCancel = canControl && !takeoverActive;
   const canPause =
@@ -2002,13 +2006,25 @@ function RunDetailPage({
               </button>
             )}
             {canDispatch && (
-              <button
-                className="j-btn j-btn-sm j-btn-primary"
-                disabled={busy}
-                onClick={() => act(() => onTransition(run.id, "dispatch"))}
-              >
-                {tr("dispatchAgent")}
-              </button>
+              <>
+                <label className="flex cursor-pointer items-center gap-2 text-[13px] max-[820px]:min-h-11 max-[820px]:w-full">
+                  <input
+                    type="checkbox"
+                    className="size-4 accent-[var(--brand)]"
+                    checked={autoChecks}
+                    disabled={busy}
+                    onChange={(e) => setAutoChecks(e.target.checked)}
+                  />
+                  {tr("autoChecks")}
+                </label>
+                <button
+                  className="j-btn j-btn-sm j-btn-primary"
+                  disabled={busy}
+                  onClick={() => act(() => onTransition(run.id, "dispatch", autoChecks))}
+                >
+                  {tr("dispatchAgent")}
+                </button>
+              </>
             )}
             {canPause && (
               <button
@@ -5614,6 +5630,7 @@ function Application() {
   }, [api, path, token, !!data.status, data.servers]);
   useEffect(() => {
     if (token && data.status && path.startsWith("/run/")) {
+      void loadPanels().catch(() => {});
       const id = decodeURIComponent(path.slice(5));
       setDetail(null);
       setDetailError("");
@@ -5807,10 +5824,14 @@ function Application() {
       setSaving(false);
     }
   };
-  const transition = async (id: string, state: string) => {
+  const transition = async (id: string, state: string, autoChecks = false) => {
     try {
       if (state === "Cancelled" && !window.confirm(tr("cancelThisRunThisCannotBeUndone"))) return;
-      if (state === "dispatch") await api(`/api/v1/runs/${encodeURIComponent(id)}/dispatch`, { method: "POST" });
+      if (state === "dispatch")
+        await api(`/api/v1/runs/${encodeURIComponent(id)}/dispatch`, {
+          method: "POST",
+          body: JSON.stringify({ auto_checks: autoChecks }),
+        });
       else
         await api(`/api/v1/runs/${encodeURIComponent(id)}/transition`, {
           method: "POST",

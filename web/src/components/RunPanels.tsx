@@ -2,7 +2,6 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { useLanguage } from "../i18n";
 import { Icon } from "./Icon";
-import "./run-panels.css";
 
 const tabs = ["live", "logs", "changes", "checkpointsTab"] as const;
 export type RunTab = (typeof tabs)[number];

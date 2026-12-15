@@ -30,7 +30,7 @@ mod handoff;
 pub use guidance::Guidance;
 pub use handoff::{PendingHandoff, WorkspaceReturn};
 pub mod imports;
-pub use agents::{AgentClaim, PublicationIntent, TakeoverPreview};
+pub use agents::{AgentClaim, PublicationIntent, PublicationSnapshot, TakeoverPreview};
 pub use git_access::GitKey;
 mod merge_pool;
 pub use merge_pool::Candidate;
@@ -59,7 +59,7 @@ mod workflow_checks;
 pub use reviewer::ReviewClaim;
 pub use ssh_keys::PersonalKey;
 pub use task_runs::TaskPreview;
-pub use workflow_checks::{CheckSource, WorkflowCheck};
+pub use workflow_checks::{CheckSource, PendingCheck, WorkflowCheck};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -2585,9 +2585,6 @@ impl Store {
                 .map_err(|_| StoreError::InvalidValue("job step environment".into()))?;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(check) = source {
-            check.validate(&mut tx, first).await?;
-        }
         if let Some(user) = delegated_by {
             server_access::check_run_server(
                 &mut tx,
@@ -2597,6 +2594,9 @@ impl Store {
                 false,
             )
             .await?;
+        }
+        if let Some(check) = source {
+            check.validate(&mut tx, first, delegated_by).await?;
         }
         if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM servers WHERE id=?))")
             .bind(first.run_id).bind(first.runner_server_id).bind(first.runner_server_id).fetch_one(&mut *tx).await? {
@@ -5409,12 +5409,24 @@ mod tests {
         store
             .set_repository_models("acme", "api", "model", Some("critic"), "admin")
             .await?;
+        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)")
+            .execute(store.pool()).await?;
         for id in ["aborted", "interrupted"] {
             store.create_run(id, "task").await?;
-            store.enqueue_agent(id, "admin").await?;
+            store.dispatch_agent(id, "admin", false, true).await?;
             let claim = store.claim_agent().await?.unwrap();
             store
-                .prepare_publication(&claim, "base", None, "first", "snapshot", 2)
+                .reserve_publication(
+                    &claim,
+                    PublicationSnapshot {
+                        base: "base",
+                        previous: None,
+                        revision: "first",
+                        checkpoint: "snapshot",
+                        redactions: 2,
+                        target_oid: Some("base"),
+                    },
+                )
                 .await?;
             assert!(!store.run_allows_control(&store.run(id).await?).await?);
             assert!(store
@@ -5461,6 +5473,7 @@ mod tests {
                 .await
                 .is_err());
             assert!(published.get());
+            assert!(store.pending_checks().await?.is_empty());
             store.fail_agent(&claim, "aborted").await?;
             assert_eq!(store.run(id).await?.state, "Working");
             assert_eq!(store.pending_publications(true).await?, [attempt.as_str()]);
@@ -5486,6 +5499,12 @@ mod tests {
             store.resolve_publication(attempt, true, |_| Ok(true))
         )?;
         assert_ne!(a, b);
+        let events = store.pending_checks().await?;
+        assert_eq!(events.len(), 1);
+        let original = &events[0];
+        assert_eq!(&original.attempt, attempt);
+        assert_eq!(original.source_oid, "first");
+        assert_eq!(original.target_oid, "base");
         let review = store.claim_review().await?.unwrap();
         assert!(store.claim_review().await?.is_none());
         assert_eq!(
@@ -5498,7 +5517,17 @@ mod tests {
             .await?;
         let retry = store.claim_agent().await?.unwrap();
         store
-            .prepare_publication(&retry, "first", Some("snapshot"), "second", "snapshot2", 0)
+            .reserve_publication(
+                &retry,
+                PublicationSnapshot {
+                    base: "first",
+                    previous: Some("snapshot"),
+                    revision: "second",
+                    checkpoint: "snapshot2",
+                    redactions: 0,
+                    target_oid: Some("new-base"),
+                },
+            )
             .await?;
         assert!(
             store
@@ -5515,6 +5544,95 @@ mod tests {
             "second"
         );
         assert!(store.pending_publications(true).await?.is_empty());
+        store.finish_check_event(original, "stale").await?;
+        let events = store.pending_checks().await?;
+        assert_eq!(events.len(), 1);
+        let current = &events[0];
+        assert_eq!(current.attempt, retry.attempt);
+        assert_eq!(current.source_oid, "second");
+        assert_eq!(current.target_oid, "new-base");
+        let mut check = CheckSource {
+            pr_id: review.pr_id.clone(),
+            source_oid: current.source_oid.clone(),
+            target_oid: current.target_oid.clone(),
+            path: ".jewel/workflows/test.yml".into(),
+            batch: "batch".into(),
+            publication: Some(original.attempt.clone()),
+        };
+        let jobs = [(
+            "one",
+            CreateJobInput {
+                skipped: false,
+                run_id: "interrupted",
+                workflow_name: ".jewel/workflows/test.yml",
+                job_key: "batch:test",
+                needs: "[]",
+                matrix: "{}",
+                commands: r#"[["true"]]"#,
+                env: "{}",
+                step_env: "[]",
+                required_labels: "[]",
+                trust_level: "presubmit",
+                runner_server_id: None,
+                max_attempts: 1,
+            },
+        )];
+        assert!(matches!(
+            with_request_actor(
+                "admin".into(),
+                store.enqueue_jobs(&jobs, None, Some(&check))
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
+        check.publication = Some(current.attempt.clone());
+        assert!(matches!(
+            store.enqueue_jobs(&jobs, None, Some(&check)).await,
+            Err(StoreError::Forbidden)
+        ));
+        with_request_actor(
+            "admin".into(),
+            store.enqueue_jobs(&jobs, None, Some(&check)),
+        )
+        .await?;
+        store.finish_check_event(current, "unavailable").await?;
+        store.finish_check_event(current, "unavailable").await?;
+        store.finish_check_event(current, "stale").await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT failures FROM pending_checks")
+                .fetch_one(store.pool())
+                .await?,
+            1
+        );
+        let different = [(
+            "two",
+            CreateJobInput {
+                job_key: "batch:renamed",
+                ..jobs[0].1.clone()
+            },
+        )];
+        assert!(matches!(
+            with_request_actor(
+                "admin".into(),
+                store.enqueue_jobs(&different, None, Some(&check))
+            )
+            .await,
+            Err(StoreError::Conflict)
+        ));
+        sqlx::query("UPDATE pending_checks SET due=CURRENT_TIMESTAMP")
+            .execute(store.pool())
+            .await?;
+        let retry_event = store.pending_checks().await?.pop().unwrap();
+        store.finish_check_event(&retry_event, "matched").await?;
+        store.finish_check_event(&retry_event, "matched").await?;
+        assert!(store.pending_checks().await?.is_empty());
+        assert_eq!(store.jobs_for_run("interrupted").await?.len(), 1);
+        for kind in ["workflow.discovery", "workflow.requested"] {
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE event->>'$.event'=? AND event->>'$.actor'='admin'")
+                .bind(kind).fetch_one(store.pool()).await?, 1);
+        }
         assert_eq!(
             store
                 .run_events("interrupted")

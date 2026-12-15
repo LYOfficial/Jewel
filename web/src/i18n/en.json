@@ -372,6 +372,8 @@
   "singleAgent": "Single agent",
   "updated": "· Updated ",
   "dispatchAgent": "Dispatch agent",
+  "autoChecks": "Run repository checks when the agent opens or updates the pull request",
+  "discoveringChecks": "Matching workflows. Check results will update automatically.",
   "resume": "Resume",
   "pause": "Pause",
   "takeOver": "Take over",

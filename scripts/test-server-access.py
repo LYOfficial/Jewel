@@ -7,6 +7,7 @@ import runpy
 import secrets
 import sqlite3
 import subprocess
+import time
 from contextlib import closing
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -782,7 +783,122 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     expect(links).to_have_count(0)
     assert not api(path, token=user)['items'] and len(api(path, token=admin)['items']) == 3
     api(f'jobs/{job}/logs', token=user, status=403)
-    page.close()
+    api(permissions, grant(alice, can_use=True), admin)
+    auto = api(f'tasks/{task}/runs', {}, user, 201)['id']
+    dispatch = f'runs/{auto}/dispatch'
+    for invalid in [dict(auto_checks='true'), dict(auto_checks=True, actor=alice)]:
+        api(dispatch, invalid, user, 422)
+    page.goto(base + '/#/run/' + auto)
+    page.reload()
+    toggle = page.get_by_role('checkbox', name=m['autoChecks'])
+    expect(toggle).not_to_be_checked()
+    toggle.check()
+    for lang, width in [('en', 360), ('zh-TW', 390), ('zh-CN', 1440)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=850))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_role('checkbox', name=messages['autoChecks'])).to_be_checked()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with page.expect_response(base + '/api/v1/' + dispatch) as accepted:
+        page.get_by_role('button', name=m['dispatchAgent']).click()
+    assert accepted.value.status == 202 and accepted.value.request.post_data_json == dict(auto_checks=True)
+    api(dispatch, {}, user, 409)
+    branch = 'agent/' + auto
+    git('push', '-q', repo, 'HEAD:refs/heads/' + branch)
+    auto_pr = secrets.token_hex(16)
+    checks = f'pull-requests/{auto_pr}/checks'
+    # The disposable worker cannot run an agent. Seed its publication at the
+    # outbox boundary and hold discovery until the first empty UI read.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        assert db.execute('SELECT run_id,actor FROM check_subscriptions').fetchall() == [(auto, alice)]
+        with db:
+            db.execute('''INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch)
+                          SELECT ?,repository_id,title,'',?,target_branch FROM pull_requests WHERE id=?''',
+                       (auto_pr, branch, pr))
+            db.execute("UPDATE runs SET state='Reviewing' WHERE id=?", (auto,))
+            db.execute("UPDATE agent_dispatch SET phase='review',pr_id=? WHERE run_id=?", (auto_pr, auto))
+
+        def publish(attempt, head, into):
+            with db:
+                db.execute('''INSERT INTO pending_checks(attempt,run_id,pr_id,source_oid,target_oid,due)
+                              VALUES(?,?,?,?,?,'2099-01-01')''', (attempt, auto, auto_pr, head, into))
+
+        def discover(attempt, outcome):
+            with db:
+                db.execute('UPDATE pending_checks SET due=CURRENT_TIMESTAMP WHERE attempt=?', (attempt,))
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                row = db.execute('''SELECT event FROM audit_log WHERE json_valid(event)
+                    AND event->>'$.event'='workflow.discovery' AND event->>'$.publication'=?''', (attempt,)).fetchone()
+                if row:
+                    receipt = json.loads(row[0])
+                    assert receipt['actor'] == alice and receipt['outcome'] == outcome, receipt
+                    return
+                time.sleep(.15)
+            raise TimeoutError(attempt)
+
+        publish('stale', source, target)
+        assert not api(checks + '?results_only=true', token=user)['discovery_pending']
+        discover('stale', 'stale')
+        publish('revoked', body['source_oid'], target)
+        api(permissions, grant(alice), admin)
+        assert not api(checks + '?results_only=true', token=user)['discovery_pending']
+        discover('revoked', 'ineligible')
+        assert not api(checks, token=admin)['items']
+        api(permissions, grant(alice, can_use=True), admin)
+        publish('matching', body['source_oid'], target)
+        page.goto(base + '/#/pr/' + auto_pr)
+        expect(panel.get_by_text(m['discoveringChecks'])).to_be_visible()
+        expect(start).to_have_count(0)
+        draft.fill('Review during discovery')
+        discover('matching', 'matched')
+        expect(links).to_have_count(3, timeout=10000)
+        expect(panel.get_by_text(m['discoveringChecks'])).to_have_count(0)
+        expect(draft).to_have_value('Review during discovery')
+        assert db.execute('SELECT DISTINCT delegated_by FROM jobs WHERE run_id=?', (auto,)).fetchall() == [(alice,)]
+        api(checks, body, user, 409)
+        page.close()
+
+        # Each definition is individually legal. Aggregate limits apply before
+        # inserting any graph, even the small matching ci.yml from above.
+        git('checkout', '-q', '--detach', target)
+        for kind, count, padding in [('instances', 130, 0), ('bytes', 80, 60000), ('invalid', 0, 0)]:
+            matrix = f'on: pull_request\njobs:\n  large:\n    matrix: {{n: {list(range(count))}}}\n'
+            matrix += '    steps: [{run: echo ok' + 'x' * padding + '}]\n'
+            for name in ['a', 'b']:
+                (work / f'.github/workflows/{name}.yml').write_text(matrix, encoding='utf8')
+            git('add', '.')
+            git('commit', '-qm', kind)
+            git('push', '-q', repo, 'HEAD:refs/heads/main')
+            target = git('rev-parse', 'HEAD')
+            publish(kind, body['source_oid'], target)
+            discover(kind, 'limit_exceeded' if count else 'invalid_definition')
+            result = api(checks, token=user)
+            assert sum(f['matches'] for f in result['workflows']) == (3 if count else 1), result
+            assert len(result['items']) == (0 if count else 3) and not result['discovery_pending']
+
+        # A temporarily missing ref must be retried, then acknowledged once.
+        git('push', '-q', repo, ':refs/heads/' + branch)
+        publish('unavailable', body['source_oid'], target)
+        for failure in range(1, 6):
+            with db:
+                db.execute('UPDATE pending_checks SET due=CURRENT_TIMESTAMP WHERE run_id=?', (auto,))
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                row = db.execute('SELECT failures,unixepoch(due)-unixepoch() FROM pending_checks WHERE run_id=?',
+                                 (auto,)).fetchone()
+                if row and row[0] == failure:
+                    assert 2**(failure-1)-1 <= row[1] <= 2**(failure-1), row
+                    break
+                time.sleep(.05)
+            else:
+                raise TimeoutError((failure, row))
+        discover('unavailable', 'unavailable')
+        assert not db.execute('SELECT 1 FROM pending_checks WHERE run_id=?', (auto,)).fetchall()
+        git('push', '-q', repo, body['source_oid'] + ':refs/heads/' + branch)
+        api(permissions, grant(alice), admin)
+    print('Opt-in dispatch, stale publication, revoked grant, automatic matrix and discovery polling OK')
+    print('Aggregate instance and byte budgets, invalid definitions and bounded Git retries OK')
     print('PR checks: current pair, retained review, trilingual matrix results, exact log link and revoked access OK')
 
 

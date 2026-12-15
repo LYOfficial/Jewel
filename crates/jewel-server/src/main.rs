@@ -470,6 +470,7 @@ async fn serve() -> Result<()> {
         .with_state(store.clone());
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
+    tokio::spawn(workflow_checks::scheduler(store.clone()));
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     tokio::spawn(agents::scheduler(store.clone()));
     tokio::spawn(adaptation::cleanup(store.clone()));
@@ -2953,18 +2954,7 @@ fn workflow_rows(
         let step_env = json!(job.command_env).to_string();
         let instance = job.instance;
         let matrix = json!(instance.matrix).to_string();
-        expanded_bytes += workflow_name.len()
-            + instance.key.len()
-            + labels.len()
-            + needs.len()
-            + commands.len()
-            + env.len()
-            + step_env.len()
-            + matrix.len();
-        if rows.len() >= 256 || expanded_bytes > 8 * 1024 * 1024 {
-            return Err("expanded workflow exceeds 256 jobs or 8 MiB".into());
-        }
-        rows.push(WorkflowRow {
+        let row = WorkflowRow {
             id: uuid::Uuid::now_v7().to_string(),
             key: instance.key,
             matrix,
@@ -2974,7 +2964,12 @@ fn workflow_rows(
             env,
             step_env,
             skipped: job.skipped,
-        });
+        };
+        expanded_bytes += row.size(workflow_name);
+        if rows.len() >= 256 || expanded_bytes > 8 * 1024 * 1024 {
+            return Err("expanded workflow exceeds 256 jobs or 8 MiB".into());
+        }
+        rows.push(row);
     }
     Ok(rows)
 }
@@ -2988,7 +2983,12 @@ struct WorkflowBatch<'a> {
 }
 
 impl WorkflowBatch<'_> {
-    async fn enqueue(self, store: &Store, run_id: &str, delegated_by: Option<&str>) -> Response {
+    async fn persist(
+        &self,
+        store: &Store,
+        run_id: &str,
+        delegated_by: Option<&str>,
+    ) -> Result<Vec<jewel_store::JobRecord>, StoreError> {
         let jobs = self
             .rows
             .iter()
@@ -3013,7 +3013,11 @@ impl WorkflowBatch<'_> {
                 )
             })
             .collect::<Vec<_>>();
-        match store.enqueue_jobs(&jobs, delegated_by, self.source).await {
+        store.enqueue_jobs(&jobs, delegated_by, self.source).await
+    }
+
+    async fn enqueue(self, store: &Store, run_id: &str, delegated_by: Option<&str>) -> Response {
+        match self.persist(store, run_id, delegated_by).await {
             Ok(created) => (
                 StatusCode::CREATED,
                 Json(json!({"workflow": self.name, "items": created})),
@@ -3039,6 +3043,19 @@ struct WorkflowRow {
     commands: String,
     env: String,
     step_env: String,
+}
+
+impl WorkflowRow {
+    fn size(&self, name: &str) -> usize {
+        name.len()
+            + self.key.len()
+            + self.labels.len()
+            + self.needs.len()
+            + self.commands.len()
+            + self.env.len()
+            + self.step_env.len()
+            + self.matrix.len()
+    }
 }
 
 async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {

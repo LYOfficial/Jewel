@@ -372,6 +372,8 @@
   "singleAgent": "單智能代理",
   "updated": "· 更新於",
   "dispatchAgent": "派發智能代理",
+  "autoChecks": "提交合併請求和返工後自動執行儲存庫檢查",
+  "discoveringChecks": "正在比對工作流程，檢查結果將自動更新。",
   "resume": "恢復",
   "pause": "暫停",
   "takeOver": "接管",

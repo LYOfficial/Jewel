@@ -439,7 +439,7 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     checks = f"pull-requests/{pr['id']}/checks"
     preview = api(checks)
     assert preview['workflow_changed'] and not preview['items']
-    assert preview['dispatch'] == 'available'
+    assert preview['dispatch'] == 'available' and not preview['discovery_pending']
     reasons = {f['path']: f['reason'] for f in preview['workflows']}
     assert [f['path'] for f in preview['workflows'] if f['matches']] == [ci], preview
     assert reasons[docs] == 'paths_mismatch' and reasons[other] == 'event_mismatch'
@@ -454,6 +454,7 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     rows = api(checks, request)['items']
     assert len(rows) == 3 and 'unreviewed' not in str(rows)
     compact = api(checks + '?results_only=true')
+    assert not compact['discovery_pending']
     assert compact['items'] == api(checks)['items'] and not compact['workflows'] and 'workflow_changed' not in compact
     assert all(row['trust_level'] == 'presubmit' for row in rows)
     assert json.loads(rows[0]['commands'])[:2] == [['__jewel_checkout__', branch, '', 'pinned'], ['git', 'checkout', '--detach', head]]

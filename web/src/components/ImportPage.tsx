@@ -1,22 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { asError, useFeedback, useLanguage, type Translator } from "../i18n";
+import { asError, useFeedback, useLanguage } from "../i18n";
+import { type Origin, attribution } from "./attribution";
 import { useEffect, useState } from "react";
 import { subscribe } from "./replay";
 
 type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
-export type Origin = {
-  source_provider?: string;
-  original_number?: string;
-  original_login?: string;
-  local_author?: string;
-  source_url?: string;
-  author?: string;
-};
-export function attribution(row: Origin, tr: Translator["tr"]) {
-  return row.source_provider
-    ? `${row.source_provider} · @${row.original_login} · ${row.local_author ? tr("linkedAuthor", row.local_author) : tr("unclaimed")}`
-    : row.author;
-}
 type Note = Origin & { kind: string; body: string; created_at: string; detail: string };
 type Pull = Origin & {
   id: string;

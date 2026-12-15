@@ -354,6 +354,7 @@
   "groupsNeedAReadyWorkerWithAt": "群組需要一臺併發容量至少為 2 的就緒工作機。派發後將等待可用容量。",
   "automaticMergingRequiresSeparateCodingAndReview": "自動合併需要不同的工作和審校模型。請修改倉庫綁定後重新建立任務。",
   "retry": "重試",
+  "pageLoadFailed": "頁面載入失敗，請檢查網路後重新整理頁面。",
   "automaticMergingConfirmed": "自動合併已確認 ·",
   "onHold": "先掛起",
   "queueAutomatically": "自動入隊",

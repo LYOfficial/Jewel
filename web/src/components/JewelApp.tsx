@@ -13,21 +13,41 @@ import {
   ApiError,
   parseDate,
 } from "../i18n";
-import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  FormEvent,
+  ReactNode,
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Icon, type IconName } from "./Icon";
 import { subscribe } from "./replay";
 import { RunPanels, type RunTab } from "./RunPanels";
-import { VirtualLog } from "./VirtualLog";
-import { collectTools, RunTools } from "./RunTools";
-import { ReviewBody, ReviewDiff, type Anchor, type DiffFile, type Review } from "./ReviewDiff";
-import { HarnessPanel } from "./HarnessPanel";
-import { EnginePanel } from "./EnginePanel";
-import { ProxyPanel } from "./ProxyPanel";
+import { collectTools } from "./toolHistory";
+import type { Anchor, DiffFile, Review } from "./ReviewDiff";
 import { PersonalKeys } from "./PersonalKeys";
 import { ProbeHistory } from "./ProbeHistory";
 import { MemberForm, ReleaseTarget, ServerAccess, type Grant } from "./ServerAccess";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
-import { ImportPage, HistoricalPull, type Origin, attribution } from "./ImportPage";
+import { type Origin, attribution } from "./attribution";
+
+// Preserve the generic row type across React.lazy's component boundary.
+const VirtualLog = lazy(() =>
+  import("./VirtualLog").then((m) => ({ default: m.VirtualLog })),
+) as typeof import("./VirtualLog").VirtualLog;
+const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
+const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
+const ReviewBody = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewBody })));
+const HarnessPanel = lazy(() => import("./HarnessPanel").then((m) => ({ default: m.HarnessPanel })));
+const EnginePanel = lazy(() => import("./EnginePanel").then((m) => ({ default: m.EnginePanel })));
+const ProxyPanel = lazy(() => import("./ProxyPanel").then((m) => ({ default: m.ProxyPanel })));
+const ImportPage = lazy(() => import("./ImportPage").then((m) => ({ default: m.ImportPage })));
+const HistoricalPull = lazy(() => import("./ImportPage").then((m) => ({ default: m.HistoricalPull })));
 
 type Repository = {
   id: string;
@@ -685,6 +705,34 @@ function Empty({ title, detail, action }: { title: string; detail?: string; acti
   );
 }
 
+// An already-open tab may request a retired chunk after a server upgrade.
+// Keep navigation usable and let the user decide when to reload the page.
+class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    return this.state.failed ? <PageFailure /> : <Suspense fallback={<PageSkeleton />}>{this.props.children}</Suspense>;
+  }
+}
+
+function PageFailure() {
+  const { tr } = useLanguage();
+  return (
+    <div role="alert" className="j-card">
+      <Empty
+        title={tr("pageLoadFailed")}
+        action={
+          <button className="j-btn" onClick={() => window.location.reload()}>
+            {tr("refresh")}
+          </button>
+        }
+      />
+    </div>
+  );
+}
+
 function PageSkeleton() {
   return (
     <div aria-busy="true" className="space-y-4 motion-safe:animate-pulse">
@@ -1338,7 +1386,9 @@ function RunActivity({
         (!pr ? (
           <Empty title={tr("noLinkedPullRequest")} />
         ) : diff.value ? (
-          <ReviewDiff diff={diff.value} key={`${diff.value.source_oid}:${diff.value.target_oid}`} />
+          <Suspense fallback={<p className="j-muted p-4 text-sm">{tr("loadingDiff")}</p>}>
+            <ReviewDiff diff={diff.value} key={`${diff.value.source_oid}:${diff.value.target_oid}`} />
+          </Suspense>
         ) : (
           <Empty title={tr("loadingDiff")} />
         ))}
@@ -5699,7 +5749,7 @@ function Application() {
       username={username}
     >
       {notice}
-      {content}
+      <PageBoundary key={path.startsWith("/r/") ? "/r" : path}>{content}</PageBoundary>
       {tokenDialog}
       {modal && ["task", "repo", "server", "model"].includes(modal) && (
         <FormModal

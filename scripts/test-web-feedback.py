@@ -99,6 +99,28 @@ def exercise(page, base, password):
     print('Immediate private key selector, generation, selection and personal vault removal OK')
 
 
+def check_lazy_routes(page):
+    base = fixture['api'].__globals__['base']
+    m = messages['zh-CN']
+    page.goto(base + '/#/repos')
+    link = page.get_by_role('link', name=m['importRepositories'], exact=True)
+    expect(link).to_be_visible()
+    # A stale, already-loaded shell may request a missing chunk after an upgrade.
+    chunks = base + '/_next/static/chunks/*.js'
+    page.route(chunks, lambda route: route.fulfill(status=404, body=''))
+    link.click()
+    alert = page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])
+    expect(alert).to_be_visible(timeout=10000)
+    page.locator('main nav a[href="#/repos"]').click()
+    expect(link).to_be_visible()
+    page.unroute(chunks)
+    link.click()
+    alert.get_by_role('button', name=m['refresh']).click()
+    expect(page.get_by_role('heading', name=m['importRepositories'])).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    print('Deferred import view: navigation after unavailable chunk and refresh recovery OK')
+
+
 def check_legacy_job(page, directory, admin):
     api = fixture['api']
     api('repositories', dict(owner='admin', name='jobs'), admin, 201)
@@ -466,6 +488,7 @@ if __name__ == '__main__':
             check_legacy_job(page, directory, admin)
             check_run_panels(page, directory, admin)
             check_review(page, directory, admin)
+            check_lazy_routes(page)
             check_logout(page, admin)
         finally:
             browser.close()

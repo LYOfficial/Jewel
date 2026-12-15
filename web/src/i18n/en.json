@@ -354,6 +354,7 @@
   "groupsNeedAReadyWorkerWithAt": "Groups need a ready worker with at least two slots. Dispatched runs wait for capacity.",
   "automaticMergingRequiresSeparateCodingAndReview": "Automatic merging requires separate coding and review models. Update the repository settings and recreate the task.",
   "retry": "Retry",
+  "pageLoadFailed": "This page could not load. Check your connection and refresh.",
   "automaticMergingConfirmed": "Automatic merging confirmed ·",
   "onHold": "On hold",
   "queueAutomatically": "Queue automatically",

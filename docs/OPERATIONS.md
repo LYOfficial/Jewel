@@ -153,8 +153,18 @@ Use a dedicated account with a writable home directory and Ed25519 public-key
 authentication enabled. Enter its address, port and username. Compare the
 displayed SHA-256 fingerprint with the one from the host console or operator.
 Sign in once using its password or private key. The browser then requests a
-capability check. Install the matching `~/.jewel/bin/jewel-node` executable on
-the host first, or retry the check after installation. Only ready nodes run work.
+capability check. Only ready nodes run work.
+
+If the program is missing, choose **Install jewel-node and check capabilities**
+on the server card. This copies the Linux executable next to the running forge
+binary (included in the Docker image) into `~/.jewel/bin/jewel-node` as the
+SSH user. The host needs compatible CPU and runtime libraries, a writable,
+executable home, `mktemp`, `sha256sum`, `grep` and `ln -T`. The installer
+checks SHA-256 and runs `node.health` before publishing the file with mode
+0700. Existing files are never replaced. If the connection drops, retry the
+capability check first. For upgrades or a different architecture, install a
+matching binary manually and check capabilities again. Git and the Python
+agent runtime are separate worker prerequisites.
 
 Keep `JEWEL_MASTER_KEY` stable across restarts and restores. Servers registered
 without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.

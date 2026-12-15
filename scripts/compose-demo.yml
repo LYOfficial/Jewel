@@ -29,8 +29,6 @@ services:
     build:
       context: .
       dockerfile: scripts/Dockerfile.demo-node
-      args:
-        JEWEL_IMAGE: ${JEWEL_IMAGE:-jewel:e2e}
     image: jewel:demo-node
     environment:
       DEMO_AUTHORIZED_KEY: ${DEMO_AUTHORIZED_KEY:-}

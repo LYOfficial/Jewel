@@ -2,6 +2,7 @@
 use super::*;
 use jewel_ssh::{Enrollment, LoopbackSession, SshClientError};
 use russh::keys::{self, ssh_key::LineEnding, Algorithm, PrivateKey};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -25,6 +26,89 @@ pub(super) struct Target {
 
 fn error(status: StatusCode, text: &str) -> Response {
     (status, Json(json!({"error": text}))).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InstallNode {
+    confirm: bool,
+}
+
+// Never accept a binary, URL, path or command from the client. The Linux
+// release ships the matching executable next to the server in a trusted dir.
+async fn bundled_node() -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const MAX: u64 = 64 * 1024 * 1024;
+    let path = std::env::current_exe()?.with_file_name("jewel-node");
+    let metadata = tokio::fs::symlink_metadata(&path).await?;
+    anyhow::ensure!(metadata.is_file() && metadata.len() <= MAX);
+    let mut data = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(MAX + 1)
+        .read_to_end(&mut data)
+        .await?;
+    anyhow::ensure!(data.len() <= MAX as usize && data.starts_with(b"\x7fELF"));
+    Ok(data)
+}
+
+pub(super) async fn install_node(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    Json(request): Json<InstallNode>,
+) -> Response {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let row = match store.server(&id).await {
+        Ok(row) => row,
+        Err(e) => return store_error(e),
+    };
+    if !request.confirm || row.host_key_confirmed == 0 || row.host_key_fingerprint.trim().is_empty()
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "node_install_confirmation_required",
+        );
+    }
+    let Ok(_slot) = SLOTS.try_acquire() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "node_install_busy");
+    };
+    let options = match options(&store, &row).await {
+        Ok(options) => options,
+        Err(e) => return store_error(e),
+    };
+    let Ok(binary) = bundled_node().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node_binary_unavailable");
+    };
+    let digest = hex::encode(Sha256::digest(&binary));
+    let audit = |outcome: &str| {
+        json!({"event":"server.install_node", "server_id":id,
+        "actor":auth.user.id,"sha256":digest,"outcome":outcome})
+        .to_string()
+    };
+    if let Err(e) = store.append_audit(&audit("started")).await {
+        return store_error(e);
+    }
+    let result = jewel_ssh::install_node(options, &digest, binary).await;
+    let (status, code) = match result {
+        Ok(()) => (StatusCode::OK, "installed"),
+        Err(SshClientError::FingerprintMismatch { .. }) => (
+            StatusCode::CONFLICT,
+            "服务器身份已变化，已中止登录，请重新核对。",
+        ),
+        Err(SshClientError::RemoteExit(73)) => (StatusCode::CONFLICT, "node_already_exists"),
+        Err(SshClientError::RemoteExit(74)) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "node_incompatible")
+        }
+        Err(_) => (StatusCode::BAD_GATEWAY, "node_install_failed"),
+    };
+    if let Err(e) = store.append_audit(&audit(code)).await {
+        return store_error(e);
+    }
+    if status != StatusCode::OK {
+        return error(status, code);
+    }
+    probe_server(State(store), Path(id)).await.into_response()
 }
 
 fn valid(host: &str, port: u16) -> bool {

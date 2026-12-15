@@ -34,7 +34,18 @@ declare global {
   }
 }
 type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
-type Probe = { node: unknown; link: unknown };
+type Probe = {
+  node: {
+    os: string;
+    arch: string;
+    version?: string;
+    git: boolean;
+    docker: boolean;
+    podman: boolean;
+    bubblewrap: boolean;
+  };
+  link: { rtt_us: number; bytes_per_second: number } | null;
+};
 type CommitSummary = { id: string; author_name: string; author_email: string; authored_at: string; subject: string };
 type BranchSummary = { name: string; object_id: string; subject: string };
 type Task = {
@@ -3113,7 +3124,7 @@ function ServersPage({
 }: {
   data: DataState;
   onAdd: () => void;
-  onProbe: (id: string) => Promise<Probe>;
+  onProbe: (id: string, install?: boolean) => Promise<Probe>;
 }) {
   const { tr } = useLanguage();
   return (
@@ -3141,7 +3152,7 @@ function ServersPage({
             <ServerCard
               server={server}
               admin={!!data.identity?.is_superadmin}
-              onProbe={() => onProbe(server.id)}
+              onProbe={(install) => onProbe(server.id, install)}
               key={server.id}
             />
           ))
@@ -3167,23 +3178,32 @@ function ServersPage({
     </>
   );
 }
-function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () => Promise<Probe>; admin: boolean }) {
-  const { tr, term } = useLanguage();
+function ServerCard({
+  server,
+  onProbe,
+  admin,
+}: {
+  server: Server;
+  onProbe: (install: boolean) => Promise<Probe>;
+  admin: boolean;
+}) {
+  const { tr, term, diagnostic } = useLanguage();
   const [expanded, setExpanded] = useState(false);
   const [result, setResult] = useState<Probe | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"probe" | "install" | null>(null);
   const [error, setError] = useState("");
-  async function probe() {
-    setBusy(true);
+  async function probe(install = false) {
+    if (install && !window.confirm(tr("confirmNodeInstall", `${server.user}@${server.host}:${server.port}`))) return;
+    setBusy(install ? "install" : "probe");
     setError("");
     setExpanded(true);
     setResult(null);
     try {
-      setResult(await onProbe());
+      setResult(await onProbe(install));
     } catch (e) {
-      setError(String(e));
+      setError(e instanceof ApiError && typeof e.code === "string" ? e.code : String(e));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
   const online = statusKind(server.status) === "ok" || server.status === "online";
@@ -3214,7 +3234,7 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
         </p>
       )}
       {expanded && (
-        <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs">
+        <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs [overflow-wrap:anywhere]">
           <p>
             {tr("concurrency")}
             {server.capacity} {tr("labels")}
@@ -3225,13 +3245,38 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
             {server.host_key_fingerprint || tr("notSet")}
           </p>
           {result && (
-            <pre className="max-h-64 overflow-auto whitespace-pre-wrap">
-              {JSON.stringify({ node: result.node, link: result.link }, null, 2)}
-            </pre>
+            <div className="space-y-2" role="status">
+              <p>
+                jewel-node {result.node.version || "—"} · {result.node.os} / {result.node.arch}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ["Git", result.node.git],
+                    ["Docker", result.node.docker],
+                    ["Podman", result.node.podman],
+                    ["Bubblewrap", result.node.bubblewrap],
+                  ] as const
+                ).map(([label, present]) => (
+                  <span key={label} className="j-chip">
+                    {label} · {present ? tr("nodeDetected") : tr("nodeNotDetected")}
+                  </span>
+                ))}
+              </div>
+              {result.link && (
+                <p>
+                  {tr(
+                    "nodeLink",
+                    (result.link.rtt_us / 1000).toFixed(1),
+                    (result.link.bytes_per_second / 1024).toFixed(1),
+                  )}
+                </p>
+              )}
+            </div>
           )}
           {error && (
             <p role="alert" className="text-[var(--bad)]">
-              {error}
+              {diagnostic(error)}
             </p>
           )}
         </div>
@@ -3241,8 +3286,13 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
           {expanded ? tr("collapse") : tr("details")}
         </button>
         {admin && (
-          <button className="j-btn j-btn-sm" disabled={busy || !server.host_key_confirmed} onClick={probe}>
-            {busy ? tr("checking") : tr("checkCapabilities")}
+          <button className="j-btn j-btn-sm" disabled={!!busy || !server.host_key_confirmed} onClick={() => probe()}>
+            {busy === "probe" ? tr("checking") : tr("checkCapabilities")}
+          </button>
+        )}
+        {admin && !!server.host_key_confirmed && !online && (
+          <button className="j-btn j-btn-sm col-span-full" disabled={!!busy} onClick={() => probe(true)}>
+            {busy === "install" ? tr("nodeInstalling") : tr("installNode")}
           </button>
         )}
         {admin && server.role === "deploy" && server.status === "ready" && (
@@ -4991,9 +5041,12 @@ function Application() {
     await load();
     await loadPr(id);
   };
-  const probeServer = async (id: string) => {
+  const probeServer = async (id: string, install = false) => {
     try {
-      return await api<Probe>(`/api/v1/servers/${encodeURIComponent(id)}/probe`, { method: "POST", body: "{}" });
+      return await api<Probe>(`/api/v1/servers/${encodeURIComponent(id)}/${install ? "install-node" : "probe"}`, {
+        method: "POST",
+        body: JSON.stringify(install ? { confirm: true } : {}),
+      });
     } finally {
       await load();
     }

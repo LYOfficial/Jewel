@@ -320,6 +320,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/identity", post(enrollment::identity))
         .route("/api/v1/servers/{id}/probe", post(probe_server))
+        .route(
+            "/api/v1/servers/{id}/install-node",
+            post(enrollment::install_node),
+        )
         .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route("/api/v1/models", get(list_models).post(create_model))
         .route(

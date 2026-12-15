@@ -83,6 +83,7 @@ export DEMO_AUTHORIZED_KEY
 docker compose build sshd-worker >/dev/null
 docker compose up -d --no-build --pull never --wait sshd-worker sshd-deploy >/dev/null
 export DEMO_WORKER_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export DEMO_KEY_PHRASE="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 register_node() {
   fingerprint=$(docker compose exec -T "sshd-$1" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
   test -n "$fingerprint"

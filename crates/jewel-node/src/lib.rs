@@ -365,6 +365,8 @@ async fn cancel_exec_session(
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeInfo {
+    #[serde(default)]
+    pub version: String,
     pub os: String,
     pub arch: String,
     pub hostname: String,
@@ -756,6 +758,7 @@ async fn command_available(program: &str) -> bool {
 pub async fn node_info() -> NodeInfo {
     let docker_rootless = engine::probe().await;
     NodeInfo {
+        version: env!("CARGO_PKG_VERSION").into(),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         hostname: std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into()),

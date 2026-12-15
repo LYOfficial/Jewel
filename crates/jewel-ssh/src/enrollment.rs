@@ -3,6 +3,64 @@ use super::*;
 
 const DEADLINE: Duration = Duration::from_secs(15);
 
+/// Install only the forge-supplied node. Send the digest and binary as stdin,
+/// never as SSH command arguments. A failed or competing install cannot replace
+/// an existing node. Running the staged binary also checks OS/ABI compatibility.
+pub async fn install_node(
+    options: SshConnectOptions,
+    digest: &str,
+    binary: Vec<u8>,
+) -> Result<(), SshClientError> {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(SshClientError::ResponseMismatch);
+    }
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let (session, _) = authenticate(options, false).await?;
+        let channel = session.channel_open_session().await?;
+        channel.exec(true, br#"set -eu
+umask 077
+cd "$HOME"
+test "$(uname -s)" = Linux
+test ! -L .jewel && test ! -L .jewel/bin || exit 1
+mkdir -p .jewel/bin
+cd .jewel/bin
+IFS= read -r digest
+stage=$(mktemp ./.jewel-node.XXXXXXXX)
+trap 'rm -f "$stage"' EXIT
+cat >"$stage"
+printf '%s  %s\n' "$digest" "$stage" | sha256sum -c - >/dev/null
+test ! -e jewel-node && test ! -L jewel-node || exit 73
+chmod 700 "$stage"
+printf '%s\n' '{"id":1,"method":"node.health","params":{}}' | "$stage" | grep -Fq '"status":"ok"' || exit 74
+ln -T "$stage" jewel-node || exit 73"#).await?;
+        let (mut reader, writer) = channel.split();
+        let send = async {
+            writer.data_bytes(Bytes::from(format!("{digest}\n"))).await?;
+            writer.data_bytes(Bytes::from(binary)).await?;
+            writer.eof().await?;
+            Ok::<(), SshClientError>(())
+        };
+        tokio::try_join!(send, exit_status(&mut reader))?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| SshClientError::Timeout)?
+}
+
+async fn exit_status(channel: &mut russh::ChannelReadHalf) -> Result<(), SshClientError> {
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::ExitStatus { exit_status: 0 } => return Ok(()),
+            ChannelMsg::ExitStatus { exit_status } => {
+                return Err(SshClientError::RemoteExit(exit_status))
+            }
+            ChannelMsg::Failure | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    Err(SshClientError::ChannelClosed)
+}
+
 // Reject the key at key exchange: this connection never authenticates.
 pub async fn host_identity(host: &str, port: u16) -> Result<String, SshClientError> {
     let observed = Arc::new(Mutex::new(None));
@@ -102,23 +160,13 @@ mv "$file" authorized_keys"#,
 
     async fn run(&self, command: &'static [u8]) -> Result<(), SshClientError> {
         tokio::time::timeout(DEADLINE, async {
-            let mut channel = self.session.channel_open_session().await?;
+            let channel = self.session.channel_open_session().await?;
             channel.exec(true, command).await?;
             channel
                 .data_bytes(Bytes::from(format!("{}\n", self.line)))
                 .await?;
             channel.eof().await?;
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::ExitStatus { exit_status: 0 } => return Ok(()),
-                    ChannelMsg::ExitStatus { exit_status } => {
-                        return Err(SshClientError::RemoteExit(exit_status))
-                    }
-                    ChannelMsg::Failure | ChannelMsg::Close => break,
-                    _ => {}
-                }
-            }
-            Err(SshClientError::ChannelClosed)
+            exit_status(&mut channel.split().0).await
         })
         .await
         .map_err(|_| SshClientError::Timeout)?

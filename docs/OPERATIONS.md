@@ -35,6 +35,14 @@ This builds images, runs a privileged nested demo Engine, checks the temporary
 project for fixture key leakage, then removes its volumes. The Compose acceptance
 workflow runs this suite for code pushes to main and on manual dispatch.
 
+After `docker compose build jewel`, run `python3 scripts/test-compose-install.py`
+to check the stock service without demo overrides. Set `JEWEL_IMAGE` when
+testing a different local image. The check uses a temporary directory, its own
+loopback port and two randomly named Compose projects. It creates a private
+repository and a paused Run, then verifies login, commit identity and event
+history after restoring into the second project. Both test volumes are removed
+on exit.
+
 For a single-client proxy comparison, add `JEWEL_E2E_BENCH_PROXY=1` to that
 command. Step 16 starts a non-root nginx baseline sharing only the deployment
 container's network namespace, listening on `127.0.0.1:8081`. After traffic
@@ -482,6 +490,13 @@ docker volume create jewel-restored
 docker run --rm -v jewel-restored:/data -v "$PWD/pre-upgrade:/backup:ro" \
   jewel:local restore --input /backup
 ```
+
+Older images populated new volumes with shell startup files. If restore rejects
+a seemingly fresh directory, use a current image and a **new** empty volume;
+keep the original volume intact. The backup directory must be readable by UID
+10001 inside the container. For a local snapshot kept on the original Docker
+volume, mount that volume read-only at `/original` instead of binding the host
+directory, and use `--input /original/backups/pre-upgrade`.
 
 Review `jewel.restored.toml` in the restored data directory. Adjust paths, host
 keys, public URLs, listeners and proxy policy for the new machine before copying

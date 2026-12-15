@@ -169,6 +169,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/status", get(move || async move { Json(status) }))
         .route("/_next/{*path}", get(next_asset))
         .route("/logo.svg", get(logo))
+        .route("/favicon.ico", get(logo))
         .fallback(get(index))
         .layer(tower_http::compression::CompressionLayer::new())
         .route("/api/v1/proxy", get(proxy::list).post(proxy::create))
@@ -4396,23 +4397,40 @@ fn store_error(error: StoreError) -> Response {
     (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
-async fn index() -> Response {
-    match WebAssets::get("index.html") {
-        Some(file) => (
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            file.data,
-        )
-            .into_response(),
-        None => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            "<h1>Jewel</h1>",
-        )
-            .into_response(),
+// Only the public, account-independent shell can be revalidated. OAuth
+// callbacks and other fallback URLs may carry sensitive query parameters.
+async fn index(uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    let Some(file) = WebAssets::get("index.html") else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let html = [(header::CONTENT_TYPE, "text/html; charset=utf-8")];
+    if uri.path() != "/" || uri.query().is_some() {
+        return (html, [(header::CACHE_CONTROL, "no-store")], file.data).into_response();
     }
+    // A weak tag also identifies tower-http's gzip representation.
+    let hash = format!("\"{}\"", hex::encode(file.metadata.sha256_hash()));
+    let unchanged = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == hash);
+    let mut response = if unchanged {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (html, file.data).into_response()
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::ETAG, format!("W/{hash}").parse().unwrap());
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    if unchanged {
+        headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    response
 }
 
 async fn manifest() -> Response {

@@ -37,13 +37,9 @@ pub(super) async fn bind(
     headers: HeaderMap,
     Json(request): Json<BindRelease>,
 ) -> Response {
-    let actor = match store
-        .session_auth_user(bearer_token(&headers).unwrap_or_default())
-        .await
-    {
-        Ok(Some(auth)) if auth.is_superadmin && !auth.must_change_password => auth.user.id,
-        Ok(_) => return StatusCode::FORBIDDEN.into_response(),
-        Err(error) => return store_error(error),
+    let actor = match superadmin_id(&store, &headers).await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let task = match store.task_for_run(&run).await {
         Ok(task) => task,

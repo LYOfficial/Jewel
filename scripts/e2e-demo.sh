@@ -119,9 +119,9 @@ worker_id=$(register_node worker worker-a)
 deploy_id=$(register_node deploy deploy-b)
 test "$worker_id" != "$deploy_id"
 
-echo "[4/11] register an encrypted model profile"
+echo "[4/11] register and bind a repository-scoped model profile"
 model=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"name":"mock-model","base_url":"http://mock-llm:8080","model":"mock-agent","api_key":"demo-secret","harness":"jewel-native@1","adaptation_status":"unadapted"}' \
+  -d '{"name":"mock-model","base_url":"http://mock-llm:8080","model":"mock-agent","scope":"repository:acme/e2e-api","api_key":"demo-secret","harness":"minimal@1","adaptation_status":"unadapted"}' \
   "$BASE_URL/api/v1/models")
 model_id=$(printf '%s' "$model" | json_field '["id"]')
 printf '%s' "$model" | grep -q '"api_key_last4":"cret"'
@@ -129,6 +129,11 @@ if printf '%s' "$model" | grep -q 'demo-secret'; then
   echo 'model secret leaked' >&2
   exit 1
 fi
+
+repo_api="$BASE_URL/api/v1/repositories/acme/e2e-api"
+curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -X PUT \
+  -d '{"coder":"'"$model_id"'"}' "$repo_api/models" | grep -q '"role":"coder"'
+test "$(api_curl -fsS "$repo_api/models" | json_field '["items"][0]["model_id"]')" = "$model_id"
 
 echo "[5/11] create a Task and start a persisted Run"
 task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
@@ -138,6 +143,7 @@ task_id=$(printf '%s' "$task" | json_field '["id"]')
 run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{}' "$BASE_URL/api/v1/tasks/$task_id/runs")
 run_id=$(printf '%s' "$run" | json_field '["id"]')
+test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/models" | json_field '["items"][0]["model_id"]')" = "$model_id"
 bind_release() {
   curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
     -d '{"server_id":"'"$deploy_id"'"}' "$BASE_URL/api/v1/runs/$1/release" | grep -q '"phase":"bound"'
@@ -169,7 +175,6 @@ bind_release "$run_id"
 advance_to_reviewing "$run_id"
 
 echo "[6/11] force one review rejection, rework, then approve and merge"
-repo_api="$BASE_URL/api/v1/repositories/acme/e2e-api"
 branch=$(api_curl -fsS -H 'content-type: application/json' -d '{"name":"agent/'"$run_id"'"}' "$repo_api/branches")
 base=$(printf '%s' "$branch" | json_field '["object_id"]')
 edit=$(python3 - "$run_id" "$base" <<'PY'
@@ -365,6 +370,10 @@ adaptation=$(api_curl --fail --silent -X POST -H 'content-type: application/json
 printf '%s' "$adaptation" | grep -q '"selected_harness":"jewel-native@1"'
 printf '%s' "$adaptation" | grep -q '"status":"adapted"'
 api_curl --fail --silent "$BASE_URL/api/v1/models/$model_id/adaptation-reports" | grep -q 'jewel-native@1'
+next_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$task_id/runs" | json_field '["id"]')
+test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$next_run/models" | json_field '["items"][0]["harness"]')" = 'jewel-native@1'
+test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/models" | json_field '["items"][0]["harness"]')" = 'minimal@1'
+echo 'Repository binding and per-Run Harness snapshots OK'
 echo "[13/16] exercise command failure, SSH disconnect, lease expiry and journal replay"
 broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
 test "$broken_revision" != "$revision"

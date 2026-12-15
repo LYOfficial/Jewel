@@ -102,11 +102,19 @@ def assert_replay(base, path, expected):
 
 
 def exercise(directory, provider, node, base):
-    def api(path, body=None):
+    def api(path, body=None, *, token=API, method=None):
         req = Request(base + "/api/v1/" + path, None if body is None else json.dumps(body).encode(),
-                      {"Authorization": f"Bearer {API}", "Content-Type": "application/json"})
+                      {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, method=method)
         with urlopen(req, timeout=10) as result:
             return json.load(result)
+
+    def expect_error(status, *args, **kwargs):
+        try:
+            api(*args, **kwargs)
+        except HTTPError as error:
+            assert error.code == status, error.code
+        else:
+            raise AssertionError(f"expected HTTP {status} from {args[0]}")
 
     def rpc(method, **params):
         node.stdin.write(json.dumps(dict(id=1, method=method, params=params)) + "\n")
@@ -132,12 +140,40 @@ def exercise(directory, provider, node, base):
     logs = f"jobs/{job['id']}/logs"
     assert_replay(base, logs, api(logs)["items"])
     print("Run and Job SSE first event + pagination + reconnect OK")
-    for protocol, cancel in [("openai_compatible", False), ("anthropic", False), ("openai_compatible", True)]:
+    bootstrap = (directory / "bootstrap-admin.txt").read_text().splitlines()
+    admin = api("auth/login", dict(line.split("=", 1) for line in bootstrap))["token"]
+    api("auth/change-password", dict(username="admin", password=secrets.token_hex(24)), token=admin)
+    api("organizations", dict(name="Acme", slug="acme"))
+    models = "repositories/acme/demo/models"
+    def register(name, scope, protocol="openai_compatible"):
+        return api("models", dict(name=name, model=protocol, scope=scope, protocol=protocol,
+                   base_url=f"http://127.0.0.1:{provider.server_port}/v1", api_key=KEY))
+
+    reviewer = register("reviewer", "organization:acme")['id']
+    other = register("other", "repository:acme/other")['id']
+    fallback = register("fallback", "instance")['id']
+    expect_error(403, models, dict(coder=reviewer), method="PUT")
+    expect_error(409, f"models/{reviewer}/tokens", dict(run_id=run))
+    previous = None
+    for index, (protocol, cancel) in enumerate([("openai_compatible", False), ("anthropic", False), ("openai_compatible", True)]):
         started.clear()
         release.clear()
+        profile = register(f"test-{index}", "repository:acme/demo", protocol)
+        selected = api(models, dict(coder=profile['id'], reviewer=reviewer), token=admin, method="PUT")
+        assert [m['role'] for m in selected['items']] == ['coder', 'reviewer']
+        expect_error(400, models, dict(coder=fallback, reviewer=other), token=admin, method="PUT")
+        assert api(models) == selected
+        if previous:
+            assert api(f"runs/{run}/models") == previous
+            expect_error(409, f"models/{profile['id']}/tokens", dict(run_id=run))
         run = api(f"tasks/{task['id']}/runs", {})["id"]
-        profile = api("models", dict(name=f"test-{run}", model=protocol, protocol=protocol,
-                                     base_url=f"http://127.0.0.1:{provider.server_port}/v1", api_key=KEY))
+        previous = api(f"runs/{run}/models")
+        assert previous == selected
+        event = json.loads(api(f"runs/{run}/events")['items'][1]['message'])
+        assert event == dict(kind='models.selected', models=selected['items'], run_id=run)
+        assert 'api_key' not in str(event) and 'base_url' not in str(event)
+        expect_error(409, f"models/{fallback}/tokens", dict(run_id=run))
+        expect_error(409, f"models/{other}/tokens", dict(run_id=run))
         path = f"models/{profile['id']}"
         token = api(path + "/tokens", {"run_id": run})["token"]
         work = directory / run
@@ -188,6 +224,7 @@ def exercise(directory, provider, node, base):
         else:
             raise TimeoutError("agent session timed out")
         print(protocol, "cancelled" if cancel else "write + usage + checkpoint", "OK")
+    print("Repository model scopes, atomic replacement, Run snapshots and gateway selection OK")
 
 
 def main():

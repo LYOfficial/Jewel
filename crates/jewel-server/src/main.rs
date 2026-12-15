@@ -237,6 +237,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}/models", get(run_models))
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route(
             "/api/v1/runs/{id}/release",
@@ -282,6 +283,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/servers/{id}/probe", post(probe_server))
         .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route("/api/v1/models", get(list_models).post(create_model))
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/models",
+            get(repository_models).put(set_repository_models),
+        )
         .route("/api/v1/models/{id}/adapt", post(adapt_model))
         .route("/api/v1/models/{id}/tokens", post(issue_model_token))
         .route(
@@ -1913,6 +1918,66 @@ fn default_harness() -> String {
 
 fn default_adaptation_status() -> String {
     "unadapted".into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepositoryModels {
+    coder: String,
+    reviewer: Option<String>,
+}
+
+async fn superadmin_id(store: &Store, headers: &HeaderMap) -> Result<String, Response> {
+    match store
+        .session_auth_user(bearer_token(headers).unwrap_or_default())
+        .await
+    {
+        Ok(Some(auth)) if auth.is_superadmin && !auth.must_change_password => Ok(auth.user.id),
+        Ok(_) => Err(StatusCode::FORBIDDEN.into_response()),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+async fn set_repository_models(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<RepositoryModels>,
+) -> Response {
+    let actor = match superadmin_id(&store, &headers).await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match store
+        .set_repository_models(
+            &owner,
+            &repo,
+            &input.coder,
+            input.reviewer.as_deref(),
+            &actor,
+        )
+        .await
+    {
+        Ok(items) => Json(json!({"items":items})).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn repository_models(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+) -> Response {
+    match store.repository_models(&owner, &repo).await {
+        Ok(items) => Json(json!({"items":items})).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn run_models(State(store): State<Store>, Path(id): Path<String>) -> Response {
+    match store.run_models(&id).await {
+        Ok(items) => Json(json!({"items":items})).into_response(),
+        Err(error) => store_error(error),
+    }
 }
 
 async fn list_models(State(store): State<Store>) -> impl IntoResponse {

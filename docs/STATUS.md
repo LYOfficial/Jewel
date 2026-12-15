@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 仓库角色模型与 Run 快照
+
+- **已实现**：已改密超级管理员可为仓库原子绑定工作和审校模型。校验实例、组织和仓库作用域；创建 Run 时固定模型、协议和 Harness，记录事件和审计。签发网关令牌时校验 Run 的模型范围。
+- **未实现**：个人作用域、自动解析优先级、按角色自动启动 Agent 和运行时应用 Harness。
+- **已知问题**：未绑定的 Run 只允许实例级模型；旧的非标准 scope 不参与选择。模型列表仍是实例级视图。
+- **测试结果**：工作区 build、82 项 Rust 测试、Clippy、fmt 通过。Python 3.12 联调输出 `Repository model scopes, atomic replacement, Run snapshots and gateway selection OK`，覆盖越界绑定回滚、切换模型后旧 Run 保持原选择，以及双协议实际网关调用。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `python scripts/test-agent-gateway.py` 或 `sh scripts/e2e-demo.sh`。
+
 ## 2026-12-15 部署租约、失败回滚与断线对账
 
 - **已实现**：节点以跨进程文件锁保护执行权与 journal，运行中检查取消及租约，命令失败或租约过期后按计划回滚并复验，Unix 下终止被中断命令的进程组。按失败阶段写 `DeployFailed` 或 `VerifyFailed`。服务端重连核对计划身份，缺失 journal 时阻止迟到的计划执行，失败回流到人工核查。

@@ -2,6 +2,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -eu
 
+# Expose only the failing source location in public Actions annotations. The
+# command itself can contain a transient login or a generated fixture key.
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${BASH_VERSION:-}" ]; then
+  set -E
+  trap 'printf "::error file=scripts/e2e-demo.sh,line=%s::Compose acceptance exited with status %s\n" "$LINENO" "$?" >&2' ERR
+fi
+
+fail() {
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    printf '::error file=scripts/e2e-demo.sh,line=%s::Compose acceptance assertion failed\n' "$1" >&2
+  fi
+  exit 1
+}
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 BASE_URL=${JEWEL_E2E_URL:-http://127.0.0.1:3000}
@@ -40,7 +54,7 @@ docker compose up -d --build jewel mock-llm >/dev/null
 i=0
 until api_curl --fail --silent "$BASE_URL/healthz" >/dev/null; do
   i=$((i + 1))
-  [ "$i" -lt 90 ] || { echo "Jewel did not become healthy" >&2; exit 1; }
+  [ "$i" -lt 90 ] || { echo "Jewel did not become healthy" >&2; fail "${LINENO:-1}"; }
   sleep 1
 done
 api_curl --fail --silent "$BASE_URL/readyz" | grep -q 'ready'
@@ -93,7 +107,7 @@ register_node() {
   id=$(printf '%s' "$server" | json_field '["id"]')
   if ! probe=$(curl -H "Authorization: Bearer $session" --fail-with-body -sS -X POST "$BASE_URL/api/v1/servers/$id/probe"); then
     echo "SSH probe $2 failed: $probe" >&2
-    exit 1
+    fail "${LINENO:-1}"
   fi
   test "$(printf '%s' "$probe" | json_field '["server"]["status"]')" = ready
   test "$(printf '%s' "$probe" | json_field '["node"]["git"]')" = True
@@ -112,7 +126,7 @@ model_id=$(printf '%s' "$model" | json_field '["id"]')
 printf '%s' "$model" | grep -q '"api_key_last4":"cret"'
 if printf '%s' "$model" | grep -q 'demo-secret'; then
   echo 'model secret leaked' >&2
-  exit 1
+  fail "${LINENO:-1}"
 fi
 
 repo_api="$BASE_URL/api/v1/repositories/acme/e2e-api"
@@ -146,7 +160,7 @@ wait_release() {
     if [ "$i" -ge 150 ]; then
       echo "Release stalled: $result" >&2
       api_curl -fsS "$BASE_URL/api/v1/runs/$1/events" >&2
-      exit 1
+      fail "${LINENO:-1}"
     fi
     sleep 1
   done
@@ -155,7 +169,7 @@ wait_release() {
     echo "Expected $2, got $actual" >&2
     api_curl -fsS "$BASE_URL/api/v1/runs/$1/events" >&2
     docker compose exec -T sshd-deploy cat /home/jewel/.jewel/health.log >&2 || true
-    exit 1
+    fail "${LINENO:-1}"
   fi
   printf '%s\n' "$result"
 }
@@ -198,7 +212,7 @@ sys.exit(not (len(verdicts)==int(sys.argv[1]) and verdicts[-1]["verdict"]=="appr
     if [ "$i" -ge 60 ] || [ "$state" = NeedsHuman ]; then
       api_curl -fsS "$run_api/events" >&2
       docker compose logs --tail 20 jewel mock-llm sshd-worker >&2
-      exit 1
+      fail "${LINENO:-1}"
     fi
     sleep 1
   done
@@ -272,9 +286,9 @@ review() {
     -d '{"source_oid":"'"$source"'","target_oid":"'"$base"'","decision":"'"$1"'","body":"'"$2"'"}' "$pr_api/reviews" >/dev/null
 }
 code=$(api_curl -sS -o /dev/null -w '%{http_code}' -X POST "$pr_api/merge")
-test "$code" = 409 || { echo "Unapproved merge: expected HTTP 409, got $code" >&2; exit 1; }
+test "$code" = 409 || { echo "Unapproved merge: expected HTTP 409, got $code" >&2; fail "${LINENO:-1}"; }
 head=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
-test "$head" = "$base" || { echo "Unapproved merge: expected main=$base, got $head" >&2; exit 1; }
+test "$head" = "$base" || { echo "Unapproved merge: expected main=$base, got $head" >&2; fail "${LINENO:-1}"; }
 test "$first_source" != "$source"
 checkpoint=$(printf '%s' "$published" | json_field '["checkpoint"]')
 api_curl -fsS "$run_api/checkpoints/$checkpoint" | python3 -c 'import json,sys; f=json.load(sys.stdin)["files"]; assert len(f)==5 and json.loads(f["manifest.json"])["business_commit"]==sys.argv[1] and "test_health.py" in f["tools.ndjson"] and "demo-secret" not in str(f)' "$source"
@@ -297,7 +311,7 @@ wait_job() {
     esac
     echo "Job failed: $job" >&2
     api_curl -fsS "$job_api/logs" >&2
-    exit 1
+    fail "${LINENO:-1}"
   done
   test "$(printf '%s' "$job" | json_field '["runner_server_id"]')" = "$worker_id"
 }
@@ -352,7 +366,7 @@ wait_auto_merge() {
       api_curl -fsS "$BASE_URL/api/v1/runs/$1/events" >&2
       api_curl -fsS "$BASE_URL/api/v1/runs/$1/jobs" >&2
       docker compose logs --tail 15 jewel mock-llm >&2
-      exit 1
+      fail "${LINENO:-1}"
     fi
     sleep 1
   done
@@ -375,7 +389,7 @@ echo "[9/16] verify automatic merge, post-merge SSH delivery and live HTTP healt
 review comment /unhold
 wait_auto_merge "$run_id" 1
 parents=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)
-test "$parents" = "$base $source" || { echo "Expected parents $base $source, got $parents" >&2; exit 1; }
+test "$parents" = "$base $source" || { echo "Expected parents $base $source, got $parents" >&2; fail "${LINENO:-1}"; }
 revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
 api_curl -fsS "$pr_api/diff" | python3 -c 'import sys,json
 d=json.load(sys.stdin); assert [d[k] for k in ("source_oid","target_oid","merge_oid")]==sys.argv[1:] and "test_health.py" in d["patch"]' "$source" "$base" "$revision"
@@ -389,7 +403,7 @@ if d["release_phase"]!="executing" or not r or r["failures"]<2: sys.exit(1)
 assert not r["alerted"] and r["since"]<r["retry_at"] and d["state"]=="deploying",d
 print("Unconfirmed switch: journal-only retry",r)'; do
   i=$((i+1))
-  [ "$i" -lt 120 ] || { echo 'Journal retry did not appear' >&2; exit 1; }
+  [ "$i" -lt 120 ] || { echo 'Journal retry did not appear' >&2; fail "${LINENO:-1}"; }
   sleep 1
 done
 api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_retrying 1'
@@ -626,7 +640,7 @@ for scenario in 'conflicting changes' 'missing patch'; do
   i=0
   until [ "$(api_curl -fsS "$run_api" | json_field '["state"]')" = NeedsHuman ]; do
     i=$((i+1))
-    [ "$i" -lt 60 ] || { api_curl -fsS "$run_api/events" >&2; exit 1; }
+    [ "$i" -lt 60 ] || { api_curl -fsS "$run_api/events" >&2; fail "${LINENO:-1}"; }
     sleep 1
   done
   api_curl -fsS "$run_api/events" | python3 -c 'import json,sys
@@ -664,7 +678,7 @@ while :; do
   case $(printf '%s' "$adaptation" | json_field '["items"][0]["status"]') in
     adapted) break ;;
     running) i=$((i+1)); test "$i" -lt 120; sleep 1 ;;
-    *) printf '%s\n' "$adaptation" >&2; exit 1 ;;
+    *) printf '%s\n' "$adaptation" >&2; fail "${LINENO:-1}" ;;
   esac
 done
 printf '%s' "$adaptation" | python3 -c 'import json,sys
@@ -723,7 +737,7 @@ review comment /unhold
 i=0
 until api_curl -fsS "$pr_api/merge-pool" | grep -q '"awaiting_signatures":true'; do
   i=$((i+1))
-  [ "$i" -lt 75 ] || { api_curl -fsS "$pr_api/merge-pool" >&2; exit 1; }
+  [ "$i" -lt 75 ] || { api_curl -fsS "$pr_api/merge-pool" >&2; fail "${LINENO:-1}"; }
   sleep 1
 done
 test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse main)" = "$base"
@@ -740,7 +754,7 @@ detail="$BASE_URL/api/v1/deployments/$interrupted"
 i=0
 until api_curl -fsS "$detail" | grep -q '"release_phase":"inspection"'; do
   i=$((i+1))
-  [ "$i" -lt 90 ] || { api_curl -fsS "$detail" >&2; exit 1; }
+  [ "$i" -lt 90 ] || { api_curl -fsS "$detail" >&2; fail "${LINENO:-1}"; }
   sleep 1
 done
 api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_interrupted 1'

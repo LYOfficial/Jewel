@@ -58,6 +58,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 mod model_wire;
+mod releases;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -232,10 +233,15 @@ async fn serve() -> Result<()> {
             get(list_reviews).post(create_review),
         )
         .route("/api/v1/pull-requests/{id}/merge", post(merge_pull_request))
+        .route("/api/v1/tasks/{id}", get(get_task))
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/children", get(run_children))
+        .route(
+            "/api/v1/runs/{id}/release",
+            get(releases::get).post(releases::bind),
+        )
         .route("/api/v1/runs/{id}/events", get(run_events_json))
         .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
         .route("/api/v1/runs/{id}/checkpoints", post(append_run_checkpoint))
@@ -324,6 +330,7 @@ async fn serve() -> Result<()> {
         .with_state(store.clone());
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
+    tokio::spawn(releases::scheduler(store.clone()));
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port: u16 = std::env::var("JEWEL_HTTP_PORT")
         .ok()
@@ -2359,6 +2366,13 @@ async fn list_tasks(State(store): State<Store>) -> impl IntoResponse {
     }
 }
 
+async fn get_task(State(store): State<Store>, Path(id): Path<String>) -> Response {
+    match store.task(&id).await {
+        Ok(task) => Json(task).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
 async fn create_task(
     State(store): State<Store>,
     Json(request): Json<CreateTaskRequest>,
@@ -4000,6 +4014,9 @@ async fn execute_deployment(
     Path(id): Path<String>,
     Json(request): Json<ExecuteDeploymentRequest>,
 ) -> impl IntoResponse {
+    if store.is_managed_deployment(&id).await.unwrap_or(true) {
+        return StatusCode::CONFLICT.into_response();
+    }
     let (deployment, _server, mut session) = match deployment_node_session(&store, &id).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -4132,6 +4149,13 @@ async fn deployment_node_control<T: Serialize>(
     method: &str,
     params: T,
 ) -> Response {
+    let managed = match store.is_managed_deployment(id).await {
+        Ok(value) => value,
+        Err(error) => return store_error(error),
+    };
+    if managed && method != "deploy.status" {
+        return StatusCode::CONFLICT.into_response();
+    }
     let (deployment, _server, mut session) = match deployment_node_session(store, id).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -4146,6 +4170,10 @@ async fn deployment_node_control<T: Serialize>(
     let _ = session.close().await;
     match response {
         Ok(response) if response.error.is_none() => {
+            if managed {
+                return Json(json!({"deployment":deployment,"node":response.result}))
+                    .into_response();
+            }
             if let Some(state) = response
                 .result
                 .as_ref()
@@ -4188,6 +4216,9 @@ async fn update_deployment_state(
     Path(id): Path<String>,
     Json(request): Json<DeploymentStateRequest>,
 ) -> impl IntoResponse {
+    if store.is_managed_deployment(&id).await.unwrap_or(true) {
+        return StatusCode::CONFLICT.into_response();
+    }
     match store.update_deployment_state(&id, &request.state).await {
         Ok(item) => (StatusCode::OK, Json(item)).into_response(),
         Err(error) => store_error(error),

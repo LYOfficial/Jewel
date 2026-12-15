@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A release is bound before merge. Only the reviewed merge transaction can queue it.
+use super::{Store, StoreError};
+use jewel_core::RunState;
+use serde::Serialize;
+use sqlx::{Sqlite, Transaction};
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ManagedRelease {
+    pub run_id: String,
+    pub server_id: String,
+    pub config_digest: String,
+    pub deployment_id: Option<String>,
+    pub follow_up_task_id: Option<String>,
+    pub phase: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    Healthy,
+    RolledBack,
+    RollbackFailed,
+    Failed,
+}
+
+impl Store {
+    pub async fn bind_release(
+        &self,
+        run: &str,
+        server: &str,
+        digest: &str,
+        actor: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest)
+            SELECT r.id, s.id, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
+            AND s.id = ? AND s.role = 'deploy' AND s.status = 'ready' AND s.host_key_confirmed = 1")
+            .bind(digest).bind(run).bind(server).execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::InvalidTransition(
+                "release already bound or target not ready".into(),
+            ));
+        }
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(serde_json::json!({"event":"release.bound","actor":actor,"run_id":run,"server_id":server,"config_digest":digest}).to_string())
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn release(&self, run: &str) -> Result<ManagedRelease, StoreError> {
+        sqlx::query_as("SELECT * FROM run_releases WHERE run_id = ?")
+            .bind(run)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn is_managed_deployment(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run_releases WHERE deployment_id = ?)")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(super) async fn prepare_release(
+        tx: &mut Transaction<'_, Sqlite>,
+        pr: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let binding: Option<(String,String)> = sqlx::query_as("SELECT b.run_id,b.server_id FROM run_releases b
+            JOIN runs r ON r.id=b.run_id JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id
+            JOIN pull_requests p ON p.repository_id=repo.id AND p.target_branch=repo.default_branch AND p.source_branch='agent/'||r.id
+            WHERE p.id=? AND b.phase='bound'").bind(pr).fetch_optional(&mut **tx).await?;
+        if let Some((run, _)) = &binding {
+            Self::transition_in(
+                tx,
+                run,
+                RunState::Approved,
+                "PR approved for current source and target",
+            )
+            .await?;
+            Self::transition_in(tx, run, RunState::Merging, "publishing reviewed PR").await?;
+        }
+        Ok(binding)
+    }
+
+    pub(super) async fn queue_release(
+        tx: &mut Transaction<'_, Sqlite>,
+        run: &str,
+        server: &str,
+        revision: &str,
+    ) -> Result<(), StoreError> {
+        let id = uuid::Uuid::now_v7().to_string();
+        Self::transition_in(
+            tx,
+            run,
+            RunState::Merged,
+            &format!("merged {revision}; deployment {id} queued"),
+        )
+        .await?;
+        sqlx::query("INSERT INTO deployments(id, run_id, server_id, revision, state, health) VALUES (?, ?, ?, ?, 'queued', 'pending')")
+            .bind(&id).bind(run).bind(server).bind(revision).execute(&mut **tx).await?;
+        sqlx::query("UPDATE run_releases SET deployment_id=?, phase='queued' WHERE run_id=?")
+            .bind(id)
+            .bind(run)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn pending_releases(&self) -> Result<Vec<ManagedRelease>, StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT b.* FROM run_releases b JOIN deployments d ON d.id=b.deployment_id
+            WHERE b.phase IN ('queued','executing','transferring') ORDER BY d.rowid",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn start_release_plan(&self, id: &str) -> Result<(), StoreError> {
+        let updated = sqlx::query("UPDATE run_releases SET phase='executing' WHERE deployment_id=? AND phase='transferring'")
+            .bind(id).execute(&self.pool).await?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    pub async fn finish_release(
+        &self,
+        id: &str,
+        outcome: ReleaseOutcome,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let binding: ManagedRelease =
+            sqlx::query_as("SELECT * FROM run_releases WHERE deployment_id=?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if binding.phase == "finished" {
+            return Ok(());
+        }
+        if binding.phase != "executing"
+            && !(binding.phase == "transferring" && outcome == ReleaseOutcome::Failed)
+        {
+            return Err(StoreError::Conflict);
+        }
+        let run = &binding.run_id;
+        let (state, health) = match outcome {
+            ReleaseOutcome::Healthy => ("succeeded", "healthy"),
+            ReleaseOutcome::RolledBack => ("rolled_back", "failed"),
+            _ => ("failed", "failed"),
+        };
+        let mut follow_up = None;
+        if outcome == ReleaseOutcome::Failed {
+            Self::transition_in(&mut tx, run, RunState::DeployFailed, reason).await?;
+            Self::transition_in(
+                &mut tx,
+                run,
+                RunState::NeedsHuman,
+                "deployment did not complete; verify target",
+            )
+            .await?;
+        } else {
+            Self::transition_in(
+                &mut tx,
+                run,
+                RunState::Verifying,
+                "node reported health check result",
+            )
+            .await?;
+            if outcome == ReleaseOutcome::Healthy {
+                Self::transition_in(
+                    &mut tx,
+                    run,
+                    RunState::Succeeded,
+                    "deployment health check passed",
+                )
+                .await?;
+            } else {
+                Self::transition_in(&mut tx, run, RunState::VerifyFailed, reason).await?;
+                Self::transition_in(
+                    &mut tx,
+                    run,
+                    RunState::RollingBack,
+                    "node attempted rollback",
+                )
+                .await?;
+                if outcome == ReleaseOutcome::RolledBack {
+                    Self::transition_in(
+                        &mut tx,
+                        run,
+                        RunState::RolledBack,
+                        "rollback health check passed",
+                    )
+                    .await?;
+                } else {
+                    Self::transition_in(
+                        &mut tx,
+                        run,
+                        RunState::NeedsHuman,
+                        "rollback failed; inspect target",
+                    )
+                    .await?;
+                }
+            }
+        }
+        if outcome != ReleaseOutcome::Healthy {
+            let task_id = uuid::Uuid::now_v7().to_string();
+            sqlx::query("INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework)
+                SELECT ?,t.repository_id,'Investigate failed deployment',json_object('deployment_id',d.id,'run_id',r.id,'revision',d.revision,'server_id',d.server_id,'rollback_revision',d.rollback_revision,'result',?,'reason',?,'checkpoint_ref','refs/jewel/runs/'||r.id),'single','human_required',t.max_rework
+                FROM deployments d JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id WHERE d.id=?")
+                .bind(&task_id).bind(format!("{outcome:?}")).bind(reason).bind(id).execute(&mut *tx).await?;
+            follow_up = Some(task_id);
+        }
+        sqlx::query(
+            "UPDATE deployments SET state=?, health=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        )
+        .bind(state)
+        .bind(health)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE run_releases SET phase='finished', follow_up_task_id=? WHERE deployment_id=?",
+        )
+        .bind(follow_up)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CreatePullRequestInput, CreateReviewInput, CreateServerInput, CreateTaskInput,
+        CreateUserInput,
+    };
+
+    #[tokio::test]
+    async fn release_requires_publication_and_reconciles_failure_only_once(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-release-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        store
+            .create_repository("repo", "acme", "api", "main", "private")
+            .await?;
+        store
+            .create_user(
+                "admin",
+                &CreateUserInput {
+                    username: "admin",
+                    display_name: "Admin",
+                    kind: "human",
+                },
+            )
+            .await?;
+        store
+            .create_task(
+                "task",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "Publish",
+                    description: "Ship",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 2,
+                },
+            )
+            .await?;
+        store
+            .create_server(
+                "target",
+                &CreateServerInput {
+                    name: "deploy",
+                    host: "localhost",
+                    port: 22,
+                    user: "jewel",
+                    role: "deploy",
+                    region: "test",
+                    host_key_confirmed: true,
+                    host_key_fingerprint: "SHA256:test",
+                    labels: "[]",
+                    capacity: 1,
+                },
+            )
+            .await?;
+        store.create_run("first", "task").await?;
+        assert!(store
+            .bind_release("first", "target", "digest", "admin")
+            .await
+            .is_err());
+        store.update_server_status("target", "ready").await?;
+        for (run, outcome) in [
+            ("first", ReleaseOutcome::Healthy),
+            ("second", ReleaseOutcome::RolledBack),
+            ("third", ReleaseOutcome::RollbackFailed),
+            ("fourth", ReleaseOutcome::Failed),
+        ] {
+            if run != "first" {
+                store.create_run(run, "task").await?;
+            }
+            store.bind_release(run, "target", "digest", "admin").await?;
+            for next in [
+                RunState::Queued,
+                RunState::Planning,
+                RunState::Working,
+                RunState::PrCreated,
+                RunState::Reviewing,
+            ] {
+                store.transition_run(run, next, "start").await?;
+            }
+            assert!(store
+                .transition_run(run, RunState::Approved, "manual")
+                .await
+                .is_err());
+            store
+                .create_pull_request(
+                    run,
+                    &CreatePullRequestInput {
+                        owner: "acme",
+                        repository: "api",
+                        title: "Release",
+                        body: "",
+                        source_branch: &format!("agent/{run}"),
+                        target_branch: "main",
+                    },
+                )
+                .await?;
+            store
+                .create_review(
+                    run,
+                    &CreateReviewInput {
+                        pull_request_id: run,
+                        reviewer_id: "admin",
+                        decision: "approve",
+                        body: "Ship",
+                        source_oid: "source",
+                        target_oid: "target",
+                    },
+                )
+                .await?;
+            assert!(store
+                .merge_pull_request(run, "source", "target", || Err(StoreError::Conflict))
+                .await
+                .is_err());
+            assert_eq!(store.run(run).await?.state, "Reviewing");
+            assert!(store.pending_releases().await?.is_empty());
+            store
+                .merge_pull_request(run, "source", "target", || Ok(run.to_owned()))
+                .await?;
+            let id = store.release(run).await?.deployment_id.unwrap();
+            let deploy = store.claim_deployment(&id).await?;
+            assert_eq!(deploy.revision, run);
+            assert_eq!(
+                deploy.rollback_revision.as_deref(),
+                (run != "first").then_some("first")
+            );
+            assert!(store.claim_deployment(&id).await.is_err());
+            assert!(store
+                .finish_release(&id, ReleaseOutcome::Healthy, "premature")
+                .await
+                .is_err());
+            if outcome != ReleaseOutcome::Failed {
+                store.start_release_plan(&id).await?;
+            }
+            let (a, b) = tokio::join!(
+                store.finish_release(&id, outcome, "health status"),
+                store.finish_release(&id, outcome, "health status")
+            );
+            a?;
+            b?;
+            let binding = store.release(run).await?;
+            assert_eq!(binding.phase, "finished");
+            assert_eq!(
+                binding.follow_up_task_id.is_some(),
+                outcome != ReleaseOutcome::Healthy
+            );
+            let expected = match outcome {
+                ReleaseOutcome::Healthy => "Succeeded",
+                ReleaseOutcome::RolledBack => "RolledBack",
+                _ => "NeedsHuman",
+            };
+            assert_eq!(store.run(run).await?.state, expected);
+        }
+        assert_eq!(store.tasks().await?.len(), 4);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+}

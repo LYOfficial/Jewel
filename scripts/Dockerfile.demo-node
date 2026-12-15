@@ -9,4 +9,5 @@ RUN apt-get update && apt-get install --no-install-recommends -y openssh-server 
 COPY --from=binaries /usr/local/bin/jewel-node /home/jewel/.jewel/bin/jewel-node
 COPY agent/jewel_agent /usr/lib/python3/dist-packages/jewel_agent
 COPY scripts/demo-sshd.sh /usr/local/bin/demo-sshd
+COPY scripts/demo-release.py /usr/local/bin/demo-release
 ENTRYPOINT ["sh", "/usr/local/bin/demo-sshd"]

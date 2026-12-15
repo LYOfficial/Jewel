@@ -23,6 +23,9 @@ use sqlx::{
 use std::path::Path;
 use thiserror::Error;
 
+mod releases;
+pub use releases::{ManagedRelease, ReleaseOutcome};
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("database error: {0}")]
@@ -594,6 +597,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS harness_adaptation_reports (id TEXT PRIMARY KEY, model_id TEXT NOT NULL REFERENCES model_profiles(id), selected_harness TEXT NOT NULL, status TEXT NOT NULL, score INTEGER NOT NULL, checks TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS run_releases (run_id TEXT PRIMARY KEY REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), config_digest TEXT NOT NULL, deployment_id TEXT UNIQUE REFERENCES deployments(id), follow_up_task_id TEXT UNIQUE REFERENCES tasks(id), phase TEXT NOT NULL DEFAULT 'bound')").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', commands TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}', step_env TEXT NOT NULL DEFAULT '[]', required_labels TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1, heartbeat_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_logs (job_id TEXT NOT NULL REFERENCES jobs(id), sequence INTEGER NOT NULL, stream TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS artifacts (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL, retention_until TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
@@ -1442,7 +1446,11 @@ impl Store {
             .bind(id)
             .execute(&mut *transaction)
             .await?;
+        let release = Self::prepare_release(&mut transaction, id).await?;
         let merge_oid = publish()?;
+        if let Some((run_id, server_id)) = release {
+            Self::queue_release(&mut transaction, &run_id, &server_id, &merge_oid).await?;
+        }
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
             .bind(serde_json::json!({"event":"pull_request.merged", "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid}).to_string())
             .execute(&mut *transaction).await?;
@@ -1754,7 +1762,7 @@ impl Store {
     /// deployment at a time; later requests remain observable as queued and
     /// can be retried after the active deployment reaches a terminal state.
     pub async fn claim_deployment(&self, id: &str) -> Result<DeploymentRecord, StoreError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current: DeploymentRecord = sqlx::query_as(
             "SELECT id, run_id, server_id, revision, state, health, rollback_revision, created_at, updated_at FROM deployments WHERE id = ?",
         )
@@ -1784,6 +1792,19 @@ impl Store {
         .bind(id)
         .execute(&mut *transaction)
         .await?;
+        let managed = sqlx::query("UPDATE run_releases SET phase = 'transferring' WHERE deployment_id = ? AND phase = 'queued'")
+            .bind(id).execute(&mut *transaction).await?;
+        if managed.rows_affected() == 1 {
+            sqlx::query("UPDATE deployments SET rollback_revision=(SELECT d.revision FROM deployments d JOIN run_releases b ON b.deployment_id=d.id JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id WHERE d.server_id=? AND d.state='succeeded' AND t.repository_id=(SELECT t.repository_id FROM tasks t JOIN runs r ON r.task_id=t.id WHERE r.id=?) ORDER BY d.rowid DESC LIMIT 1) WHERE id=?")
+                .bind(&current.server_id).bind(&current.run_id).bind(id).execute(&mut *transaction).await?;
+            Self::transition_in(
+                &mut transaction,
+                &current.run_id,
+                jewel_core::RunState::Deploying,
+                "SSH transfer: Git archive, SHA-256 verified chunks",
+            )
+            .await?;
+        }
         transaction.commit().await?;
         self.deployment(id).await
     }
@@ -2611,7 +2632,8 @@ impl Store {
         .bind(run_id)
         .fetch_optional(&mut *transaction)
         .await?;
-        if active.is_some() {
+        if active.is_some() || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM run_releases WHERE run_id=? AND deployment_id IS NOT NULL)")
+            .bind(run_id).fetch_one(&mut *transaction).await? {
             return Err(StoreError::Conflict);
         }
         let current_state = parse_run_state(&current.state)?;
@@ -2726,6 +2748,23 @@ impl Store {
         message: &str,
     ) -> Result<RunRecord, StoreError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM run_releases WHERE run_id = ? AND (deployment_id IS NOT NULL OR ?))")
+            .bind(id).bind(matches!(next, jewel_core::RunState::Approved | jewel_core::RunState::Merging | jewel_core::RunState::Merged))
+            .fetch_one(&mut *transaction).await? {
+            return Err(StoreError::InvalidTransition("managed release requires PR merge and node verification".into()));
+        }
+        Self::transition_in(&mut transaction, id, next, message).await?;
+        transaction.commit().await?;
+        self.run(id).await
+    }
+
+    async fn transition_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+        next: jewel_core::RunState,
+        message: &str,
+    ) -> Result<(), StoreError> {
+        let transaction = &mut **tx;
         let current: RunRecord = sqlx::query_as(
             "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
         )
@@ -2787,8 +2826,7 @@ impl Store {
                 .execute(&mut *transaction)
                 .await?;
         }
-        transaction.commit().await?;
-        self.run(id).await
+        Ok(())
     }
 }
 

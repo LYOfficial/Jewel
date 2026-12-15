@@ -28,6 +28,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
 | GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
 | GET | `/api/v1/tasks` | List Tasks |
+| GET | `/api/v1/tasks/{id}` | Read a Task, including deployment failure context for a follow-up |
 | POST | `/api/v1/tasks` | Create a Task |
 | GET | `/api/v1/pull-requests` | List persisted Pull Requests |
 | POST | `/api/v1/pull-requests` | Create a Pull Request |
@@ -40,6 +41,8 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
+| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run using a superadmin session after password rotation |
+| GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
@@ -59,6 +62,12 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/git/{owner}/{repo}[.git]/git-upload-pack` | Git Smart HTTP fetch transport |
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
+
+### Managed releases
+
+Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
+
+The target receives a Git tar archive (up to 64 MiB) under its node state directory at `artifacts/$JEWEL_ARCHIVE_SHA256`. Commands receive that digest, `JEWEL_REVISION` and `JEWEL_ROLLBACK_REVISION` (empty on first delivery). The deployment commands must install the archive and preserve the last healthy revision. A verified rollback ends in `RolledBack`; a failed rollback or delivery requires human intervention. Read `follow_up_task_id` for the failed revision and diagnostic context. See `scripts/demo-service/.jewel/jewel.yml` and `scripts/demo-release.py` for the isolated demo.
 
 Git-over-SSH transport, fine-grained repository permissions and complete per-user
 audit attribution remain pending.

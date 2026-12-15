@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 合并后受管部署与健康失败回流
+
+- **已实现**：管理员为 Run 绑定已验钥部署机，固定默认分支 `.jewel/jewel.yml` 摘要。人工审批与双引用 CAS 合并后，服务端按目标串行派发合并提交的 Git 归档，SSH 分块传输并核验 SHA-256，按节点 journal 推进 Run。健康失败后执行回滚和二次健康检查；失败上下文与后续 Task 在同一事务写入。重复对账只生成一份 Task。
+- **未实现**：演示仍由脚本写代码、提交审校意见和请求合并；尚无合并池、真实并行子任务、跨地域故障注入和域名验证。这里实测的是 script 策略，非 Compose 应用部署。
+- **已知问题**：归档上限 64 MiB。节点无响应时优先查 journal，不重复下发切换；若下发前服务端崩溃导致 journal 缺失，仍需人工核查。租约过期与部署命令失败的自动回滚待补齐。
+- **测试结果**：工作区 build、77 项 Rust 测试、Clippy `-D warnings`、fmt 通过。远端隔离 Compose 实测 `HTTP 503 triggered rollback to 7a372e519edb0a6da52a56fd4209c7193dd21aba; follow-up task 01a27746-5a50-70b1-9e0f-9cfe788c2aff`、`E2E demo passed`。脚本核对回滚后的运行版本、HTTP 响应和后续 Task 原因。`0a65f06`、`4b96ec3` CI 成功。
+- **演示命令**：`JEWEL_HTTP_BIND=127.0.0.1:33127 JEWEL_E2E_URL=http://127.0.0.1:33127 sh scripts/e2e-demo.sh`。
+
 ## 2026-12-15 前端依赖维护
 
 - **已实现**：按 Dependabot #8 升级 Autoprefixer 至 10.7.1，同步锁文件与静态导出。

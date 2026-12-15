@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+deploy:
+  strategy: script
+  commands:
+    - id: publish
+      command: [python3, /usr/local/bin/demo-release, publish]
+  rollback_commands:
+    - id: restore
+      command: [python3, /usr/local/bin/demo-release, restore]
+  health: &check
+    kind: http
+    host: 127.0.0.1
+    port: 8080
+    path: /healthz
+    timeout_ms: 2000
+  rollback_health: *check

@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Deliver reviewed commits to a pinned deployment target and reconcile its journal.
+use super::*;
+use jewel_node::{ArtifactPutChunkResponse, DeploymentJournal};
+use jewel_store::{DeploymentRecord, ManagedRelease, ReleaseOutcome};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+
+const CONFIG: &str = ".jewel/jewel.yml";
+const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
+
+#[derive(Deserialize)]
+pub(super) struct BindRelease {
+    server_id: String,
+}
+
+fn digest(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+fn config_at(
+    repo: &FsPath,
+    revision: &str,
+) -> Result<(String, jewel_actions::GeneratedDeploymentPlan)> {
+    let config = read_blob(repo, revision, CONFIG, 256 * 1024)?;
+    let plan = parse_deployment_config(&config)?;
+    anyhow::ensure!(
+        plan.health.is_some() && !plan.rollback_steps.is_empty() && plan.rollback_health.is_some(),
+        "release requires health, rollback commands and rollback health"
+    );
+    Ok((digest(config.as_bytes()), plan))
+}
+
+pub(super) async fn bind(
+    State(store): State<Store>,
+    Path(run): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<BindRelease>,
+) -> Response {
+    let actor = match store
+        .session_auth_user(bearer_token(&headers).unwrap_or_default())
+        .await
+    {
+        Ok(Some(auth)) if auth.is_superadmin && !auth.must_change_password => auth.user.id,
+        Ok(_) => return StatusCode::FORBIDDEN.into_response(),
+        Err(error) => return store_error(error),
+    };
+    let task = match store.task_for_run(&run).await {
+        Ok(task) => task,
+        Err(error) => return store_error(error),
+    };
+    let repository = match store.repository(&task.repository_id).await {
+        Ok(repo) => repo,
+        Err(error) => return store_error(error),
+    };
+    let path = match browse_repository_path(&repository.owner, &repository.name) {
+        Ok(path) => path,
+        Err(status) => return status.into_response(),
+    };
+    let head = match branch_head(&path, &repository.default_branch) {
+        Ok(head) => head,
+        Err(error) => return git_edit_error(error),
+    };
+    let (hash, _) = match config_at(&path, &head) {
+        Ok(config) => config,
+        Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
+    };
+    if let Err(error) = store
+        .bind_release(&run, &request.server_id, &hash, &actor)
+        .await
+    {
+        return store_error(error);
+    }
+    get(State(store), Path(run)).await
+}
+
+pub(super) async fn get(State(store): State<Store>, Path(run): Path<String>) -> Response {
+    match store.release(&run).await {
+        Ok(binding) => Json(binding).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn archive(path: PathBuf, revision: &str) -> Result<Vec<u8>> {
+    let mut child = TokioCommand::new("git")
+        .args(["archive", "--format=tar", revision])
+        .current_dir(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut data = Vec::new();
+    child
+        .stdout
+        .take()
+        .context("archive stdout")?
+        .take(MAX_ARCHIVE + 1)
+        .read_to_end(&mut data)
+        .await?;
+    anyhow::ensure!(data.len() as u64 <= MAX_ARCHIVE, "release exceeds 64 MiB");
+    anyhow::ensure!(
+        child.wait().await?.success() && !data.is_empty(),
+        "git archive failed"
+    );
+    Ok(data)
+}
+
+async fn transfer(
+    store: &Store,
+    session: &mut NodeSession,
+    deployment: &DeploymentRecord,
+    binding: &ManagedRelease,
+) -> Result<DeploymentPlan> {
+    let task = store.task_for_run(&binding.run_id).await?;
+    let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
+        .map_err(|_| anyhow::anyhow!("repository unavailable"))?;
+    let (config_digest, config) = config_at(&repo, &deployment.revision)?;
+    anyhow::ensure!(
+        config_digest == binding.config_digest,
+        "deployment config changed since administrator binding"
+    );
+    let data = timeout(Duration::from_secs(30), archive(repo, &deployment.revision)).await??;
+    let hash = digest(&data);
+    let mut offset = 0;
+    let total = data.len() as u64;
+    for (index, chunk) in data.chunks(512 * 1024).enumerate() {
+        let end = offset + chunk.len() as u64;
+        let response = session.request(RpcRequest {
+            id: index as u64 + 1, method: "artifact.put_chunk".into(),
+            params: json!({"digest":hash,"data":base64::engine::general_purpose::STANDARD.encode(chunk),"offset":offset,"total_size":total,"complete":end==total}),
+        }).await?;
+        let ack: ArtifactPutChunkResponse =
+            serde_json::from_value(response.result.context("target rejected release chunk")?)?;
+        anyhow::ensure!(
+            ack.digest == hash
+                && ack.received >= end
+                && ack.received <= total
+                && ack.complete == (end == total),
+            "invalid transfer acknowledgement"
+        );
+        offset = end;
+        store
+            .append_run_event(
+                &binding.run_id,
+                "Deploying",
+                &format!("SSH archive {hash}: {end}/{total} bytes"),
+            )
+            .await?;
+    }
+    let step = |command| {
+        let mut step = deployment_step(command);
+        step.environment
+            .insert("JEWEL_ARCHIVE_SHA256".into(), hash.clone());
+        step.environment
+            .insert("JEWEL_REVISION".into(), deployment.revision.clone());
+        step.environment.insert(
+            "JEWEL_ROLLBACK_REVISION".into(),
+            deployment.rollback_revision.clone().unwrap_or_default(),
+        );
+        step
+    };
+    Ok(DeploymentPlan {
+        plan_id: format!("release-{}", deployment.id),
+        revision: deployment.revision.clone(),
+        steps: config.steps.into_iter().map(step).collect(),
+        rollback_steps: config.rollback_steps.into_iter().map(step).collect(),
+        health_check: deployment_health(config.health),
+        rollback_health_check: deployment_health(config.rollback_health),
+    })
+}
+
+async fn process(store: &Store, binding: ManagedRelease) -> Result<()> {
+    let id = binding
+        .deployment_id
+        .as_deref()
+        .context("missing release id")?;
+    if binding.phase == "queued" {
+        match store.claim_deployment(id).await {
+            Ok(_) => (),
+            Err(StoreError::Conflict) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let (deployment, _, mut session) = deployment_node_session(store, id)
+        .await
+        .map_err(|_| anyhow::anyhow!("SSH target unavailable"))?;
+    let request = if binding.phase == "executing" {
+        // A lost response is ambiguous. Never repeat a switch or a rollback.
+        RpcRequest {
+            id: 1,
+            method: "deploy.status".into(),
+            params: json!({"deployment_id":id}),
+        }
+    } else {
+        let plan = match transfer(store, &mut session, &deployment, &binding).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                if error.is::<jewel_ssh::SshClientError>() {
+                    return Err(error);
+                }
+                store
+                    .finish_release(id, ReleaseOutcome::Failed, &error.to_string())
+                    .await?;
+                return Ok(());
+            }
+        };
+        store.start_release_plan(id).await?;
+        RpcRequest {
+            id: 1000,
+            method: "deploy.plan".into(),
+            params: json!({"deployment_id":id,"plan":plan,"lease_seconds":300}),
+        }
+    };
+    let response = session.request(request).await?;
+    let _ = session.close().await;
+    let journal: DeploymentJournal =
+        serde_json::from_value(response.result.context("no deployment journal")?)?;
+    anyhow::ensure!(
+        journal.deployment_id == id
+            && journal.plan_id == format!("release-{id}")
+            && journal.revision == deployment.revision,
+        "deployment journal identity mismatch"
+    );
+    let outcome = match journal.state.as_str() {
+        "succeeded" => ReleaseOutcome::Healthy,
+        "rolled_back" => ReleaseOutcome::RolledBack,
+        "rollback_failed" => ReleaseOutcome::RollbackFailed,
+        "running" | "verify_failed" => return Ok(()),
+        "failed" | "lease_expired" | "cancelled" => ReleaseOutcome::Failed,
+        _ => anyhow::bail!("unexpected deployment state"),
+    };
+    let reason = match outcome {
+        ReleaseOutcome::Failed => format!("node {} at step {}", journal.state, journal.next_step),
+        _ => jewel_core::redact(journal.last_error.as_deref().unwrap_or(&journal.state)),
+    };
+    store
+        .finish_release(id, outcome, &reason.chars().take(2048).collect::<String>())
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn scheduler(store: Store) {
+    let holder = uuid::Uuid::now_v7().to_string();
+    let mut active = HashMap::<String, tokio::task::JoinHandle<()>>::new();
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        interval.tick().await;
+        active.retain(|_, task| !task.is_finished());
+        if !store
+            .acquire_scheduler_lease("releases", &holder, 15)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(pending) = store.pending_releases().await else {
+            continue;
+        };
+        for binding in pending {
+            if active.contains_key(&binding.server_id) {
+                continue;
+            }
+            let store = store.clone();
+            active.insert(
+                binding.server_id.clone(),
+                tokio::spawn(async move {
+                    let run = binding.run_id.clone();
+                    if let Err(error) = process(&store, binding).await {
+                        tracing::warn!(%run,%error,"release pending reconciliation");
+                    }
+                }),
+            );
+        }
+    }
+}

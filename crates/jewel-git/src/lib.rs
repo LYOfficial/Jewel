@@ -6,7 +6,7 @@ use std::process::Command;
 use thiserror::Error;
 mod handoff;
 mod review_diff;
-pub use handoff::{handoff_checkout, prepare_handoff, HandoffCommit};
+pub use handoff::{handoff_base, handoff_checkout, prepare_handoff, HandoffCommit};
 pub use review_diff::{child_diff, DiffFile};
 #[derive(Debug, Error)]
 pub enum GitError {

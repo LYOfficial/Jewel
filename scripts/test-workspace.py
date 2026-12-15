@@ -24,9 +24,12 @@ def api(path, body=None, status=200, token=session):
         response = error
     with response:
         assert response.status == status, (path, response.status, status)
-        if path.endswith(('/file', '/commit')) and status == 200:
+        if path.endswith(('/file', '/commit', '/list')) and status == 200:
             assert response.headers['Cache-Control'] == 'private, no-store'
         raw = response.read()
+        if status == 422 and response.headers.get_content_type() == 'text/plain':
+            assert b'unknown field' in raw and b'holder' in raw
+            return None
         return json.loads(raw) if raw else None
 
 
@@ -118,7 +121,15 @@ try:
     base = git('rev-parse', 'main')
     assert workspace['base'] == base
     request = dict(takeover_id=lease, attempt=preview['attempt'], path='test_health.py')
-    file = api(lock + '/file', request)
+    listing = dict(request, path='')
+    api(lock + '/list', listing, 403, static)
+    api(lock + '/list', dict(listing, path='.jewel'), 422)
+    api(lock + '/list', dict(listing, path='../'), 422)
+    page = api(lock + '/list', listing)
+    paths = {e['name'] for e in page['items']}
+    assert 'test_health.py' in paths and not paths.intersection({'.git', '.jewel', 'relay.txt'})
+    file = api(lock + '/file', dict(request, compare=True))
+    assert file['base'] == base and file['original'].strip() == git('show', base + ':test_health.py')
     assert file['content'] == pending
     saved = api(lock + '/file', dict(request, content=edited, expected_sha256=file['sha256']))
     submit = dict(workspace, files={'test_health.py': saved['sha256']},
@@ -139,6 +150,7 @@ try:
     assert git('show', human + ':test_health.py') == edited.strip()
     assert git('rev-parse', f'refs/jewel/handoffs/{lease}/{human}') == human
     api(commit, submit, 409)
+    api(lock + '/list', listing, 409)
     api(lock + '/file', request, 409)
 finally:
     compose('mock-llm', 'rm', '-f', '/tmp/handoff')

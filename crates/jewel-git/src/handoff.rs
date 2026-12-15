@@ -10,6 +10,26 @@ pub struct HandoffCommit {
     pub files: Vec<DiffFile>,
 }
 
+/// A missing path can be a new file created by the interrupted Agent. Do not
+/// treat an unreadable original (including a symlink) as an empty file.
+pub fn handoff_base(repo: &Path, base: &str, path: &str) -> Result<Option<String>, GitError> {
+    check_oid(base)?;
+    validate_relative_path(path)?;
+    if path.is_empty() {
+        return Err(GitError::InvalidPath);
+    }
+    if run_git(
+        repo,
+        &["--literal-pathspecs", "ls-tree", "-z", base, "--", path],
+        None,
+    )?
+    .is_empty()
+    {
+        return Ok(None);
+    }
+    read_edit_snapshot(repo, base, path, 128 * 1024).map(|(_, text)| Some(text))
+}
+
 pub fn prepare_handoff(
     repo: &Path,
     base: &str,
@@ -156,6 +176,11 @@ mod tests {
             let handoff =
                 prepare_handoff(&repo, &head, "alice", "Fix test", &[change(lease)]).unwrap();
             let human = &handoff.revision;
+            assert_eq!(
+                handoff_base(&repo, human, "test.txt").unwrap().as_deref(),
+                Some(lease)
+            );
+            assert_eq!(handoff_base(&repo, human, "new.txt").unwrap(), None);
             assert!(handoff.pin(lease, branch, human).is_err());
             handoff.pin(lease, branch, &head).unwrap();
             handoff.pin(lease, branch, &head).unwrap();

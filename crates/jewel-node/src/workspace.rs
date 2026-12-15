@@ -52,7 +52,10 @@ impl Handoff {
                     && validate_session_id(lease).is_ok() =>
             {
                 *self = Self::Attached(lease.into());
-                Some(json!({"takeover_id":lease}))
+                Some(json!({"takeover_id":lease,"list":true}))
+            }
+            Self::Attached(active) if method == "workspace.list" && active == lease => {
+                list(root, &input).or_else(|| Some(json!({"error":"unavailable"})))
             }
             Self::Attached(active) if method == "workspace.file" && active == lease => {
                 file(root, &input).or_else(|| Some(json!({"error":"unavailable"})))
@@ -67,49 +70,97 @@ fn file(_: &Path, _: &Value) -> Option<Value> {
     None
 }
 
-// Pin every directory before descending. Use the same parent descriptor for
-// opening the original and for the same-directory atomic replacement. A path
-// swap cannot redirect the temporary write through a symlink or hard link.
+#[cfg(not(target_os = "linux"))]
+fn list(_: &Path, _: &Value) -> Option<Value> {
+    None
+}
+
 #[cfg(target_os = "linux")]
-fn file(root: &Path, input: &Value) -> Option<Value> {
-    use nix::libc::{O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
-    use std::{
-        fs::{File, OpenOptions, Permissions},
-        io::Read,
-        os::unix::{
-            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-            io::AsRawFd,
-        },
-    };
-    const LIMIT: usize = 128 * 1024;
-    let path = input["path"].as_str()?;
-    if path.len() > 1024
-        || path.split('/').any(|part| {
-            part.is_empty()
-                || part.ends_with(['.', ' '])
-                || part.contains(['\\', ':', '\0', '\r', '\n'])
-                || part.eq_ignore_ascii_case(".git")
+fn valid(path: &str) -> bool {
+    path.len() <= 1024
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && !part.ends_with(['.', ' '])
+                && !part.contains(['\\', ':'])
+                && !part.eq_ignore_ascii_case(".git")
         })
-    {
+}
+
+#[cfg(target_os = "linux")]
+fn pinned(dir: &std::fs::File) -> PathBuf {
+    use std::os::unix::io::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+#[cfg(target_os = "linux")]
+fn directory(root: &Path, relative: &str) -> Option<std::fs::File> {
+    use nix::libc::{O_DIRECTORY, O_NOFOLLOW};
+    use std::os::unix::fs::OpenOptionsExt;
+    if !relative.is_empty() && !valid(relative) {
         return None;
     }
-    let dir = |p: &Path| {
-        OpenOptions::new()
+    let open = |p: &Path| {
+        std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(O_DIRECTORY | O_NOFOLLOW)
             .open(p)
             .ok()
     };
-    let pinned = |f: &File| PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
-    let mut parent = dir(root)?;
-    let mut parts = std::iter::once("repo").chain(path.split('/')).peekable();
-    let name = loop {
-        let part = parts.next()?;
-        if parts.peek().is_none() {
-            break part;
+    let mut parent = open(root)?;
+    for part in std::iter::once("repo").chain(relative.split('/').filter(|s| !s.is_empty())) {
+        parent = open(&pinned(&parent).join(part))?;
+    }
+    Some(parent)
+}
+
+#[cfg(target_os = "linux")]
+fn list(root: &Path, input: &Value) -> Option<Value> {
+    use std::os::unix::fs::MetadataExt;
+    let path = input["path"].as_str()?;
+    let parent = directory(root, path)?;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for (i, entry) in std::fs::read_dir(pinned(&parent)).ok()?.enumerate() {
+        if i >= 2048 {
+            truncated = true;
+            break;
         }
-        parent = dir(&pinned(&parent).join(part))?;
+        let entry = entry.ok()?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid(&name) {
+            continue;
+        }
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        if meta.is_dir() || (meta.is_file() && meta.nlink() == 1 && meta.len() <= 128 * 1024) {
+            entries.push(json!({"name":name,"directory":meta.is_dir()}));
+        }
+    }
+    Some(json!({"path":path,"items":entries,"truncated":truncated}))
+}
+
+// Pin every directory before descending. Use the same parent descriptor for
+// opening the original and for the same-directory atomic replacement. A path
+// swap cannot redirect the temporary write through a symlink or hard link.
+#[cfg(target_os = "linux")]
+fn file(root: &Path, input: &Value) -> Option<Value> {
+    use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
+    use std::{
+        fs::{OpenOptions, Permissions},
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     };
+    const LIMIT: usize = 128 * 1024;
+    let path = input["path"].as_str()?;
+    if !valid(path) {
+        return None;
+    }
+    let (relative, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let parent = directory(root, relative)?;
     let dest = pinned(&parent).join(name);
     let original = OpenOptions::new()
         .read(true)
@@ -196,6 +247,26 @@ fn attached_checkout_is_single_owner_and_writes_require_the_read_digest() {
     symlink(root, repo.join("up")).unwrap();
     symlink(root.join("outside"), repo.join("link")).unwrap();
     std::fs::hard_link(root.join("outside"), repo.join("alias")).unwrap();
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("large"), vec![0; 128 * 1024 + 1]).unwrap();
+    let root_items = state
+        .handle(
+            root,
+            "workspace.list",
+            json!({"takeover_id":"lease","path":""}),
+        )
+        .unwrap();
+    assert_eq!(
+        root_items["items"],
+        json!([{"name":"src","directory":true}])
+    );
+    assert_eq!(
+        list(root, &json!({"path":"src"})).unwrap()["items"][0]["name"],
+        "样例"
+    );
+    for p in ["..", ".git", "up", "src/..", "src//sub"] {
+        assert!(list(root, &json!({"path":p})).is_none());
+    }
     for name in [
         "../outside",
         ".git/config",

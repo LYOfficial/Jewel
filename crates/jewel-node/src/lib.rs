@@ -955,7 +955,7 @@ impl NodeConnection {
     pub async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
         if matches!(
             request.method.as_str(),
-            "workspace.attach" | "workspace.file"
+            "workspace.attach" | "workspace.file" | "workspace.list"
         ) {
             return self.handoff.dispatch(self.workspace.as_deref(), request);
         }

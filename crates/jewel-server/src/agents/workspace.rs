@@ -82,8 +82,13 @@ pub(in crate::agents) async fn hold(
                     if returned {break;}
                     continue;
                 }
-                let Input::File(input) = &op.input else { unreachable!() };
-                let response = timeout(Duration::from_secs(8), access(worker,store,claim,&op.actor,input,secrets)).await??;
+                let response = timeout(Duration::from_secs(8), async {
+                    match &op.input {
+                        Input::File(input)=>access(worker,store,claim,&op.actor,input,base,secrets).await,
+                        Input::List(input) if attached["list"]==true=>listing(worker,input,secrets).await,
+                        _=>Ok(invalid()),
+                    }
+                }).await??;
                 if store.workspace_attempt(&claim.run_id,&lease,&op.actor).await?.as_ref() != Some(&claim.attempt) { break; }
                 let _ = op.reply.send(response);
             }
@@ -105,6 +110,8 @@ pub(crate) struct FileRequest {
     takeover_id: String,
     attempt: String,
     path: String,
+    #[serde(default, skip_serializing)]
+    compare: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -120,7 +127,78 @@ struct Operation {
 
 enum Input {
     File(FileRequest),
+    List(ListRequest),
     Commit(CommitRequest),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListRequest {
+    takeover_id: String,
+    attempt: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct Directory {
+    path: String,
+    items: Vec<Entry>,
+    truncated: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Entry {
+    name: String,
+    directory: bool,
+}
+
+async fn listing(worker: &mut Worker, input: &ListRequest, secrets: &[String]) -> Result<Response> {
+    if !safe(&input.path, secrets) {
+        return Ok(invalid());
+    }
+    let value: Value = worker.rpc("workspace.list", json!(input)).await?;
+    let Ok(mut page) = serde_json::from_value::<Directory>(value) else {
+        return Ok(invalid());
+    };
+    if page.path != input.path || page.items.len() > 2048 {
+        return Ok(invalid());
+    }
+    page.items.retain(|item| {
+        let name = &item.name;
+        let path = if page.path.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{name}", page.path)
+        };
+        !name.contains('/')
+            && !name.chars().any(char::is_control)
+            && allowed_path(&path)
+            && safe(&path, secrets)
+    });
+    page.items.sort_by(|a, b| {
+        b.directory
+            .cmp(&a.directory)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({"path":page.path,"items":page.items,"truncated":page.truncated})),
+    )
+        .into_response())
+}
+
+pub(crate) async fn list(
+    State(store): State<Store>,
+    Path(run): Path<String>,
+    auth: server_access::Session,
+    Json(input): Json<ListRequest>,
+) -> Response {
+    if !input.path.is_empty()
+        && (!allowed_path(&input.path) || input.path.chars().any(char::is_control))
+    {
+        return invalid();
+    }
+    submit(store, run, auth, Input::List(input)).await
 }
 
 #[derive(Deserialize)]
@@ -263,6 +341,7 @@ async fn access(
     claim: &AgentClaim,
     actor: &str,
     input: &FileRequest,
+    base: &str,
     secrets: &[String],
 ) -> Result<Response> {
     if !safe(&input.path, secrets) || input.content.as_ref().is_some_and(|v| !safe(v, secrets)) {
@@ -292,9 +371,27 @@ async fn access(
             .workspace_event(claim, &input.takeover_id, Some(actor), &event)
             .await?;
     }
+    let mut response = json!({"path":input.path,"content":content,"sha256":sha});
+    if input.compare {
+        let task = store.task_for_run(&claim.run_id).await?;
+        let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
+            .map_err(|_| StoreError::NotFound)?;
+        let (oid, path) = (base.to_owned(), input.path.clone());
+        let Ok(original) =
+            tokio::task::spawn_blocking(move || jewel_git::handoff_base(&repo, &oid, &path))
+                .await?
+        else {
+            return Ok(invalid());
+        };
+        if original.as_ref().is_some_and(|text| !safe(text, secrets)) {
+            return Ok(invalid());
+        }
+        response["original"] = json!(original);
+        response["base"] = json!(base);
+    }
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
-        Json(json!({"path":input.path,"content":content,"sha256":sha})),
+        Json(response),
     )
         .into_response())
 }
@@ -306,6 +403,7 @@ pub(crate) async fn file(
     Json(input): Json<FileRequest>,
 ) -> Response {
     if input.content.is_some() != input.expected_sha256.is_some()
+        || (input.compare && input.content.is_some())
         || !allowed_path(&input.path)
         || input.path.chars().any(char::is_control)
         || input
@@ -343,6 +441,7 @@ async fn submit(store: Store, run: String, auth: server_access::Session, input: 
     };
     let actor = user.user.id.clone();
     let (lease, expected) = match &input {
+        Input::List(l) => (&l.takeover_id, &l.attempt),
         Input::File(f) => (&f.takeover_id, &f.attempt),
         Input::Commit(c) => (&c.takeover_id, &c.attempt),
     };

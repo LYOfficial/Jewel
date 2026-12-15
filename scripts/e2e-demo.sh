@@ -310,6 +310,7 @@ api_curl -fsS "$pr_api/merge-pool" | grep -q '"held":true'
 docs_task=$(api_curl -fsS -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Document health","description":"Document the health endpoint","merge_policy":"auto"}' "$BASE_URL/api/v1/tasks" | json_field '["id"]')
 docs_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$docs_task/runs" | json_field '["id"]')
+bind_release "$docs_run"
 confirm_pool "$docs_run"
 dispatch "$docs_run"
 docs_change=$(wait_review 1)
@@ -378,13 +379,31 @@ test "$parents" = "$base $source" || { echo "Expected parents $base $source, got
 revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
 api_curl -fsS "$pr_api/diff" | python3 -c 'import sys,json
 d=json.load(sys.stdin); assert [d[k] for k in ("source_oid","target_oid","merge_oid")]==sys.argv[1:] and "test_health.py" in d["patch"]' "$source" "$base" "$revision"
+deployment_id=$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/release" | json_field '["deployment_id"]')
+# The node has switched successfully but the controller has no receipt. Drop
+# the first reconciliation too, so the persisted retry is observable under load.
+i=0
+until api_curl -fsS "$BASE_URL/api/v1/deployments/$deployment_id" | python3 -c 'import json,sys
+d=json.load(sys.stdin); r=d["retry"]
+if d["release_phase"]!="executing" or not r or r["failures"]<2: sys.exit(1)
+assert not r["alerted"] and r["since"]<r["retry_at"] and d["state"]=="deploying",d
+print("Unconfirmed switch: journal-only retry",r)'; do
+  i=$((i+1))
+  [ "$i" -lt 120 ] || { echo 'Journal retry did not appear' >&2; exit 1; }
+  sleep 1
+done
+api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_retrying 1'
+docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel && test -f dropped-plan && touch allow-reconcile'
 release=$(wait_release "$run_id" Succeeded)
+docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel && test "$(grep -xc deploy.plan release-calls)" = 1 && test "$(grep -xc deploy.reconcile release-calls)" -ge 2'
+echo 'Lost deployment receipt reconciled without repeating the switch OK'
 docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel/bin && mv jewel-node.real jewel-node && rm fault.py'
 api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/events" | python3 -c 'import json,re,sys
 messages = [e["message"] for e in json.load(sys.stdin)["items"]]
 events = [m for m in messages if m.startswith("SSH archive ")]
 sent = [json.loads(m) for m in messages if "\"relay.sending\"" in m]
 assert [s["offset"] for s in sent]==[0,524288], sent
+assert sent[0]["remaining_ms"]>sent[0]["estimate_ms"] and sent[1]["remaining_ms"]==sent[1]["estimate_ms"], sent
 assert all(s["link"]["bytes_per_second"]<=131072 for s in sent), sent
 if sys.argv[1]=="1": assert all(s["link"]["rtt_us"]>=180000 for s in sent),sent
 print("Paced SSH relay:", sent)
@@ -392,7 +411,14 @@ verified = [tuple(map(int, m.groups())) for line in events if (m := re.search(r"
 total = verified[0][1]
 assert verified == [(0,total),(524288,total),(total,total)] and len(events)==3, events
 print("SSH relay resumed at 524288 and reused the complete archive after two lost replies OK")' "${JEWEL_E2E_NETEM:-1}"
-deployment_id=$(printf '%s' "$release" | json_field '["deployment_id"]')
+test "$deployment_id" = "$(printf '%s' "$release" | json_field '["deployment_id"]')"
+api_curl -fsS "$BASE_URL/api/v1/deployments/$deployment_id" | python3 -c 'import json,sys
+d=json.load(sys.stdin); p=d["transfer"]
+assert d["release_phase"]=="finished" and d["state"]=="succeeded" and d["retry"] is None, d
+assert p["manifests"]==3 and p["confirmed"]==p["total"]==p["resumed_at"]>524288, p
+assert p["pass_estimate_ms"] is None and p["pass_elapsed_ms"] is None and p["remaining_ms"] is None, p
+assert p["estimate_ms"] is None and p["elapsed_ms"] is None and 0<p["bytes_per_second"]<=131072, p
+print("Target-confirmed SSH archive after lost replies:",p)'
 check_service() {
   test "$(docker compose exec -T sshd-deploy cat /home/jewel/.jewel/current)" = "$revision"
   docker compose exec -T sshd-deploy curl -fsS http://127.0.0.1:8080/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
@@ -473,14 +499,26 @@ pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
 review approve 'exercise rollback on the isolated target'
 api_curl -fsS -X POST "$pr_api/merge" >/dev/null
 failure=$(wait_release "$failure_run_id" RolledBack)
+failed_deployment=$(printf '%s' "$failure" | json_field '["deployment_id"]')
+rollback_detail=$(api_curl -fsS "$BASE_URL/api/v1/deployments/$failed_deployment")
+printf '%s' "$rollback_detail" | python3 -c 'import json,sys
+d=json.load(sys.stdin); p=d["transfer"]
+assert d["release_phase"]=="finished" and d["state"]=="rolled_back", d
+assert p["confirmed"]==p["total"] and p["manifests"]==1 and p["resumed_at"]==0, p
+assert p["elapsed_ms"]>=0 and p["estimate_ms"]>=0 and p["rtt_us"]>0, p
+assert p["remaining_ms"]==0 and p["pass_estimate_ms"]>p["estimate_ms"] and p["pass_elapsed_ms"]>p["elapsed_ms"],p
+print("Transfer completed before rollback:",p)'
 api_curl -fsS "$BASE_URL/api/v1/runs/$failure_run_id/events" | python3 -c 'import json,re,sys
 messages=[e["message"] for e in json.load(sys.stdin)["items"]]
 sent=[json.loads(m) for m in messages if "\"relay.sending\"" in m]
 elapsed=[int(match[1]) for m in messages if (match:=re.search(r"zstd, .*?, (\d+) ms",m))]
 assert len(elapsed)==len(sent)==2 and sent[0]["wire_bytes"]>300000, messages
+p=json.loads(sys.argv[1])["transfer"]
+assert p["pass_estimate_ms"]==sent[0]["remaining_ms"]==sum(s["estimate_ms"] for s in sent),p
+assert p["pass_elapsed_ms"]==sum(elapsed) and sent[1]["remaining_ms"]==sent[1]["estimate_ms"],p
 for chunk,ms in zip(sent,elapsed):
     assert ms+1 >= chunk["wire_bytes"]*1000/131072 and ms<chunk["deadline_ms"], (chunk,ms)
-    print("relay bytes, estimated ms, observed ms:",chunk["wire_bytes"], chunk["estimate_ms"],ms)'
+    print("relay bytes, estimated ms, observed ms:",chunk["wire_bytes"], chunk["estimate_ms"],ms)' "$rollback_detail"
 if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
   netem -s qdisc show dev eth0
   netem qdisc del dev eth0 root
@@ -571,6 +609,7 @@ values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
 assert values["jewel_jobs_total"]=="3" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
+assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values
 assert int(values["jewel_gateway_requests_total"])>0 and int(values["jewel_gateway_input_tokens"])>0, values
 print("Persisted activity totals:",values)'
@@ -609,8 +648,7 @@ assert {c["role"]:c["state"] for c in json.load(sys.stdin)["items"]}==dict(coder
   docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
   check_child_diffs "$scenario"
 done
-printf '%s\n' "$session" "$account" | python3 scripts/test-workspace.py "$BASE_URL"
-unset account
+printf '%s\n' "$session" "$account" | python3 scripts/test-workspace.py "$BASE_URL" "$run_id" "$deployment_id"
 echo "[12/16] benchmark pinned Harness candidates against the scripted HTTP provider"
 bench_api="$BASE_URL/api/v1/models/$model_id"
 bench_plan=$(curl -fsS -H "Authorization: Bearer $session" "$bench_api/adapt")
@@ -691,11 +729,52 @@ done
 test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse main)" = "$base"
 api_curl -fsS "$pr_api/diff" | python3 -c 'import sys,json
 d=json.load(sys.stdin); assert d["path_approvals"]["items"]==[dict(pattern="health.md",username="admin",platform=True,approved=False)],d'
+docker compose exec -T sshd-deploy touch /home/jewel/.jewel/test-interrupt
 review approve 'approve the tested documentation change'
 wait_auto_merge "$docs_run" 2 1
 echo 'Automatic merge waited for a human path approval after the required test succeeded'
 test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)" = "$base $source"
 docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git show main:health.md | grep -q 'GET /healthz'
+interrupted=$(api_curl -fsS "$BASE_URL/api/v1/runs/$docs_run/release" | json_field '["deployment_id"]')
+detail="$BASE_URL/api/v1/deployments/$interrupted"
+i=0
+until api_curl -fsS "$detail" | grep -q '"release_phase":"inspection"'; do
+  i=$((i+1))
+  [ "$i" -lt 90 ] || { api_curl -fsS "$detail" >&2; exit 1; }
+  sleep 1
+done
+api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_interrupted 1'
+curl -fsS -H "Authorization: Bearer $session" -X POST "$detail/status" | python3 -c 'import json,sys
+n=json.load(sys.stdin)["node"]; assert n["state"]=="interrupted" and not n["completed_steps"] and n["pending_action"]==dict(phase="deploy",step="publish"),n'
+docker compose restart jewel >/dev/null
+docker compose up -d --no-deps --no-build --pull never --wait jewel >/dev/null
+api_curl -fsS "$detail" | python3 -c 'import sys,json
+d=json.load(sys.stdin); assert d["release_phase"]=="inspection" and d["state"]=="deploying" and d["retry"] is None,d'
+curl -fsS -H "Authorization: Bearer $session" "$BASE_URL/api/v1/notifications" | python3 -c 'import json,sys
+assert any(n["state"]=="release_interrupted" and n["resource"]==sys.argv[1] for n in json.load(sys.stdin)["items"])' "$interrupted"
+docs_head=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse main)
+test "$(docker compose exec -T sshd-deploy cat /home/jewel/.jewel/staged)" = "$docs_head"
+docker compose exec -T sshd-deploy rm /home/jewel/.jewel/test-interrupt
+check_service
+inspect_target() {
+  curl -sS -H "Authorization: Bearer $session" -H 'content-type: application/json' -o /dev/null -w '%{http_code}' \
+    -d '{"server_id":"'"$deploy_id"'","revision":"'"$1"'","confirm":true,"reason":"Checked previous revision and live HTTP service"}' "$detail/inspection"
+}
+test "$(inspect_target "$revision")" = 409
+if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
+  printf '%s\n' "$account" | python3 scripts/test-deploy-recovery.py inspect "$BASE_URL" "$interrupted"
+else
+  test "$(inspect_target "$docs_head")" = 200
+fi
+unset account
+test "$(inspect_target "$docs_head")" = 409
+wait_release "$docs_run" NeedsHuman | grep -q '"follow_up_task_id":"'
+api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_interrupted 0'
+api_curl -fsS "$BASE_URL/api/v1/runs/$docs_run/events" | python3 -c 'import json,sys
+events=[json.loads(e["message"]) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
+assert [e["kind"] for e in events if e.get("kind", "").startswith("release_")]==["release_interrupted","release_inspected"]'
+check_service
+echo 'Managed executor interruption, restart, notification, inspection and stale receipt rejection OK'
 echo "[14/16] inspect and restart a managed container; preview and reclaim only old images"
 docker compose up -d --wait demo-engine >/dev/null
 docker save python:3.11-slim | docker compose exec -T demo-engine docker load >/dev/null

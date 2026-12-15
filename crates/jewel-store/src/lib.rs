@@ -49,7 +49,7 @@ mod proxy;
 pub use models::ModelSelection;
 pub use proxy::ProxyRoute;
 mod releases;
-pub use releases::{ManagedRelease, ReleaseOutcome};
+pub use releases::{ManagedRelease, RelayUpdate, ReleaseOutcome};
 mod reviewer;
 mod server_access;
 pub use server_access::ServerGrant;
@@ -305,6 +305,9 @@ pub struct ActivityCounts {
     pub queued_jobs: i64,
     pub running_jobs: i64,
     pub deployments: i64,
+    pub retrying_releases: i64,
+    pub stalled_releases: i64,
+    pub interrupted_releases: i64,
     pub finished: i64,
     pub succeeded: i64,
     pub servers: i64,
@@ -710,6 +713,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS run_children (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, state TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_releases (run_id TEXT PRIMARY KEY REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), config_digest TEXT NOT NULL, deployment_id TEXT UNIQUE REFERENCES deployments(id), follow_up_task_id TEXT UNIQUE REFERENCES tasks(id), phase TEXT NOT NULL DEFAULT 'bound')").execute(&pool).await?;
+        releases::migrate(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', commands TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}', step_env TEXT NOT NULL DEFAULT '[]', required_labels TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1, heartbeat_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_logs (job_id TEXT NOT NULL REFERENCES jobs(id), sequence INTEGER NOT NULL, stream TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS artifacts (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL, retention_until TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
@@ -815,18 +819,23 @@ impl Store {
         handoff::migrate(&pool).await?;
         guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
-        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v5 AS SELECT j.id,
+        // Rank only eligible workers. The region is a preference, never a requirement.
+        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v6 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
                 AND (dep.job_key=need.value OR instr(dep.job_key, need.value || '[')=1)
                 GROUP BY need.key HAVING COUNT(dep.id)=0 OR COUNT(dep.id)<>COUNT(*) FILTER(WHERE dep.state='succeeded')) AS blocked,
             (SELECT s.id FROM servers s LEFT JOIN jobs active ON active.runner_server_id=s.id AND active.state='running'
+                LEFT JOIN run_releases b ON b.run_id=j.run_id
+                LEFT JOIN servers target ON target.id=b.server_id
                 WHERE s.role='worker' AND s.status='ready' AND s.host_key_confirmed=1
                 AND (j.auto_assign=1 OR j.runner_server_id=s.id)
                 AND (j.delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers a WHERE a.user_id=j.delegated_by AND a.run_id=j.run_id AND a.server_id=s.id AND a.can_use))
                 AND NOT EXISTS (SELECT 1 FROM json_each(j.required_labels) required
                     WHERE required.value NOT IN (SELECT value FROM json_each(s.labels)))
-                GROUP BY s.id HAVING COUNT(active.id) + (SELECT coalesce(sum(slots),0) FROM worker_slots a WHERE a.worker=s.id) < s.capacity ORDER BY COUNT(active.id),s.id LIMIT 1) AS worker
+                GROUP BY s.id HAVING COUNT(active.id) + (SELECT coalesce(sum(slots),0) FROM worker_slots a WHERE a.worker=s.id) < s.capacity
+                ORDER BY coalesce(nullif(trim(target.region),'')=trim(s.region) COLLATE NOCASE,0) DESC,
+                    COUNT(active.id),s.id LIMIT 1) AS worker
             FROM jobs j WHERE j.state='queued' AND j.attempts<j.max_attempts").execute(&pool).await?;
         sqlx::query("CREATE TRIGGER IF NOT EXISTS end_job_checkout AFTER UPDATE OF state ON jobs WHEN NEW.state <> 'running' BEGIN DELETE FROM job_tokens WHERE job_id=NEW.id; END").execute(&pool).await?;
         sqlx::query("DELETE FROM job_tokens WHERE expires_at <= CURRENT_TIMESTAMP OR job_id IN (SELECT id FROM jobs WHERE state <> 'running')").execute(&pool).await?;
@@ -902,6 +911,8 @@ impl Store {
                          count(*) FILTER (WHERE state='running') running_jobs FROM jobs)
              CROSS JOIN (SELECT count(*) deployments, count(*) FILTER (WHERE state='succeeded') succeeded,
                          count(*) FILTER (WHERE state IN ('succeeded','failed','rolled_back')) finished FROM deployments)
+             CROSS JOIN (SELECT count(*) retrying_releases, count(*) FILTER (WHERE alerted) stalled_releases FROM release_retries)
+             CROSS JOIN (SELECT count(*) interrupted_releases FROM run_releases WHERE phase='inspection')
              CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE status='ready') ready FROM servers)
              CROSS JOIN (SELECT coalesce(sum(request_count),0) requests,
                          coalesce(sum(used_input),0) input_tokens, coalesce(sum(used_output),0) output_tokens
@@ -2572,7 +2583,7 @@ impl Store {
     // Filter before LIMIT: an unavailable label or blocked dependency must not stall other jobs.
     pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT j.* FROM jobs j JOIN job_dispatch_v5 d ON d.id=j.id
+            "SELECT j.* FROM jobs j JOIN job_dispatch_v6 d ON d.id=j.id
              WHERE NOT d.blocked AND d.worker IS NOT NULL ORDER BY j.created_at,j.rowid LIMIT ?",
         )
         .bind(limit.clamp(1, 100))
@@ -2602,7 +2613,7 @@ impl Store {
             ));
         }
         let (blocked, worker): (bool, Option<String>) =
-            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v5 WHERE id=?")
+            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v6 WHERE id=?")
                 .bind(id)
                 .fetch_one(&mut *transaction)
                 .await?;
@@ -5810,6 +5821,96 @@ mod tests {
             .all(|child| child.state == "Succeeded"));
         store.claim_job("check").await?;
         store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn region_affinity_ranks_only_eligible_workers_for_agents_and_jobs(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store
+            .set_repository_models("acme", "api", "model", None, "admin")
+            .await?;
+        ready_worker(&store, "a-far", 8).await;
+        ready_worker(&store, "z-near", 2).await;
+        sqlx::query("UPDATE servers SET region=' east ' WHERE id='z-near'")
+            .execute(store.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO servers(id,name,host,port,user,role,region,status,host_key_confirmed)
+            VALUES('target','app','localhost',22,'jewel','deploy','EAST','ready',1)",
+        )
+        .execute(store.pool())
+        .await?;
+        store.create_run("bound", "task").await?;
+        store.create_run("unbound", "task").await?;
+        store.enqueue_agent("bound", "admin").await?;
+        store
+            .bind_release("bound", "target", "digest", "admin")
+            .await?;
+        let claim = store.claim_agent().await?.unwrap();
+        assert_eq!(claim.worker, "z-near");
+        let input = CreateJobInput {
+            run_id: "bound",
+            workflow_name: "CI",
+            job_key: "auto",
+            needs: "[]",
+            matrix: "{}",
+            commands: r#"[["echo","ok"]]"#,
+            env: "{}",
+            step_env: "[]",
+            trust_level: "presubmit",
+            runner_server_id: None,
+            max_attempts: 2,
+            required_labels: r#"["linux"]"#,
+        };
+        for (id, run_id, runner_server_id) in [
+            ("auto", "bound", None),
+            ("fallback", "bound", None),
+            ("fixed", "bound", Some("a-far")),
+            ("neutral", "unbound", None),
+        ] {
+            store
+                .create_job(
+                    id,
+                    &CreateJobInput {
+                        run_id,
+                        job_key: id,
+                        runner_server_id,
+                        ..input
+                    },
+                )
+                .await?;
+        }
+        assert_eq!(store.queued_jobs(10).await?.len(), 4);
+        for (id, expected) in [
+            ("neutral", "a-far"),
+            ("fixed", "a-far"),
+            ("auto", "z-near"),
+            ("fallback", "a-far"),
+        ] {
+            assert_eq!(
+                store.claim_job(id).await?.runner_server_id.as_deref(),
+                Some(expected)
+            );
+        }
+        store.finish_job_attempt("auto", 1, false, None).await?;
+        sqlx::query("UPDATE servers SET labels='[]' WHERE id='z-near'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(
+            store.claim_job("auto").await?.runner_server_id.as_deref(),
+            Some("a-far")
+        );
+        store.fail_agent(&claim, "done").await?;
+        store
+            .bind_release("unbound", "target", "digest", "admin")
+            .await?;
+        store.enqueue_agent("unbound", "admin").await?;
+        store.update_server_status("z-near", "offline").await?;
+        assert_eq!(store.claim_agent().await?.unwrap().worker, "a-far");
+        store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
     }

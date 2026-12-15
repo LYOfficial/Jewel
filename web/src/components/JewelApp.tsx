@@ -37,8 +37,7 @@ import type { Anchor, DiffFile, Review } from "./ReviewDiff";
 import { PersonalKeys } from "./PersonalKeys";
 import { InstallApp, useInstallApp } from "./InstallApp";
 import { InboxDialog, InboxLink, useInbox, type Inbox } from "./Inbox";
-import { ProbeHistory } from "./ProbeHistory";
-import { MemberForm, ReleaseTarget, ServerAccess, type Grant } from "./ServerAccess";
+import type { Grant } from "./ServerAccess";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
 import { type Origin, attribution } from "./attribution";
 
@@ -50,6 +49,11 @@ const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTo
 const RunGuidance = lazy(() => import("./RunGuidance"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
+const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
+const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
+const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
+const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ReleaseTarget })));
+const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
 const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
 const RepoFile = lazy(() => import("./RepoFile"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
@@ -183,7 +187,7 @@ type Model = {
   adaptation_status: string;
   api_key_last4: string;
 };
-type Deployment = {
+export type Deployment = {
   id: string;
   run_id: string | null;
   server_id: string;
@@ -619,7 +623,10 @@ function Layout({
               if (!e.currentTarget.contains(e.relatedTarget)) setMenu(false);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setMenu(false);
+              if (e.key === "Escape" && menu) {
+                menuButton.current?.focus();
+                setMenu(false);
+              }
             }}
           >
             <button
@@ -636,10 +643,20 @@ function Layout({
             </button>
             {menu && (
               <div
-                className="j-card absolute right-3 top-14 flex w-48 flex-col gap-1 p-2 text-sm shadow-xl"
+                className="j-card absolute right-3 top-14 flex max-h-[calc(100dvh-8rem)] w-48 flex-col gap-1 overflow-y-auto p-2 text-sm shadow-xl [&_a]:min-h-11 [&_button]:min-h-11"
                 onClick={() => setMenu(false)}
               >
                 <b className="truncate border-b border-[var(--line)] p-2">{username}</b>
+                <button
+                  className="flex items-center gap-2 p-2 text-left font-semibold"
+                  onClick={() => {
+                    menuButton.current?.focus();
+                    onNewTask();
+                  }}
+                >
+                  <Icon name="plus" size={16} />
+                  {tr("newTask")}
+                </button>
                 <a className="p-2" href="#/settings">
                   {tr("personalSettings")}
                 </a>
@@ -1278,6 +1295,8 @@ function activityLabel(kind: string, state: string, { tr, term }: Translator) {
   return term(kind);
 }
 function RunActivity({
+  activity,
+  worker,
   seek,
   initialCheckpoint,
   detail,
@@ -1285,6 +1304,8 @@ function RunActivity({
   api,
   models,
 }: {
+  activity: (RunEvent & { info: Activity })[];
+  worker?: string;
   seek?: { index: number };
   detail: NonNullable<DetailState>;
   data: DataState;
@@ -1293,7 +1314,7 @@ function RunActivity({
   initialCheckpoint: string;
 }) {
   const { tr, term, time } = useLanguage();
-  const { run, events } = detail;
+  const { run } = detail;
   const task = data.tasks.find((t) => t.id === run.task_id);
   const base = `/api/v1/runs/${encodeURIComponent(run.id)}`;
   const [tab, setTab] = useState<RunTab>(initialCheckpoint ? "checkpointsTab" : "live");
@@ -1326,13 +1347,11 @@ function RunActivity({
   useEffect(() => {
     if (jump) panel.current?.scrollIntoView({ block: "nearest" });
   }, [jump]);
-  const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
   const guidance = useMemo(
     () =>
       activity.filter((e) => e.state === "Working" && ["guidance.queued", "guidance.responded"].includes(e.info.kind)),
     [activity],
   );
-  const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
   const group = task?.mode === "group";
   // Tool calls do not change child states. Avoid unmounting open reports on each log append.
   const groupRevision = group
@@ -1631,9 +1650,9 @@ function RunActivity({
               {tab === "live" && e.state === "Working" && e.info.kind === "guidance.responded" && (
                 <span> · #{String(e.info.data?.sequence)}</span>
               )}
-              {tab === "live" && e.info.kind === "takeover.released" && typeof e.info.reason === "string" && (
-                <span className="break-all"> · {e.info.reason}</span>
-              )}
+              {tab === "live" &&
+                ["takeover.released", "release_inspected"].includes(e.info.kind) &&
+                typeof e.info.reason === "string" && <span className="break-all"> · {e.info.reason}</span>}
             </>
           )}
         />
@@ -1863,6 +1882,8 @@ function RunDetailPage({
   const { tr, term, time } = useLanguage();
   const errorText = useErrorText();
   const { run, events, jobs, takeover } = detail;
+  const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
+  const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
   const [busy, setBusy] = useState(false);
   async function act(action: () => Promise<void>) {
     if (busy) return;
@@ -1893,6 +1914,8 @@ function RunDetailPage({
   const admin = !!data.identity?.is_superadmin;
   const workers = data.servers.filter((s) => s.role === "worker" && (admin || s.permissions?.can_use));
   const targets = data.servers.filter((s) => s.role === "deploy" && (admin || s.permissions?.deploy));
+  const bindable = ["Created", "Queued", "Planning", "Working", "Reviewing"].includes(run.state);
+  const assigned = new Set([worker, ...jobs.filter((j) => j.started_at).map((j) => j.runner_server_id)]);
   const eligible = run.state === "Created" && task && coder && (admin || (!isAuto && workers.length > 0));
   const dual = models.value?.items.some(
     (m) => m.role === "reviewer" && m.model_id !== models.value?.items.find((c) => c.role === "coder")?.model_id,
@@ -2035,9 +2058,19 @@ function RunDetailPage({
             {errorText(detail.refreshError)}
           </p>
         )}
-        {targets.length > 0 && ["Created", "Queued", "Planning", "Working", "Reviewing"].includes(run.state) && (
-          <ReleaseTarget key={run.id} api={api} run={run.id} targets={targets} />
-        )}
+        {targets.length > 0 &&
+          (bindable || phaseIndex(run.state) >= 7 || ["Merged", "NeedsHuman"].includes(run.state)) && (
+            <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
+              <ReleaseTarget
+                key={`${run.id}:${bindable}`}
+                api={api}
+                run={run.id}
+                targets={targets}
+                bindable={bindable}
+                workers={workers.filter((s) => assigned.has(s.id))}
+              />
+            </Suspense>
+          )}
         {task?.mode === "group" &&
           ["Created", "Queued"].includes(run.state) &&
           !workers.some((s) => s.status === "ready" && s.capacity >= 2) && (
@@ -2156,6 +2189,8 @@ function RunDetailPage({
         </div>
       </div>
       <RunActivity
+        activity={activity}
+        worker={worker}
         seek={seek}
         initialCheckpoint={initialCheckpoint}
         detail={detail}
@@ -4255,67 +4290,16 @@ function ModelsPage({
 
 function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: string }) {
   const { tr, time } = useLanguage();
-  const [revision, refresh] = useState(0);
-  const details = useResource<Deployment>(
-    api,
-    id ? `/api/v1/deployments/${encodeURIComponent(id)}` : undefined,
-    revision,
-  );
-  const selected = details.value;
   if (id)
     return (
-      <>
-        <a href="#/deploys" className="text-sm font-semibold text-[var(--brand)]">
-          ← {tr("deploymentHistory")}
-        </a>
-        <section className="j-card mt-4 max-w-3xl">
-          {!selected ? (
-            <Empty
-              title={details.status === 404 ? tr("inboxExpired") : (details.error ?? tr("loadingDetails"))}
-              action={
-                details.error && (
-                  <button className="j-btn" onClick={() => refresh((n) => n + 1)}>
-                    {tr("retry")}
-                  </button>
-                )
-              }
-            />
-          ) : (
-            <>
-              <div className="j-card-head">
-                <h2 className="text-base font-semibold">
-                  {data.servers.find((s) => s.id === selected.server_id)?.name ?? selected.server_id}
-                </h2>
-                <Chip value={selected.state} />
-              </div>
-              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-4 p-5 text-sm [&_dd]:wrap-anywhere [&_dt]:text-[var(--muted)]">
-                <dt>{tr("deploymentId")}</dt>
-                <dd className="font-mono">{selected.id}</dd>
-                <dt>{tr("revision")}</dt>
-                <dd className="font-mono">{selected.revision}</dd>
-                <dt>{tr("rollbackRevision")}</dt>
-                <dd className="font-mono">{selected.rollback_revision || "—"}</dd>
-                <dt>{tr("health")}</dt>
-                <dd>
-                  <Chip value={selected.health} />
-                </dd>
-                <dt>{tr("updatedLabel")}</dt>
-                <dd>{time(selected.updated_at)}</dd>
-                {selected.run_id && (
-                  <>
-                    <dt>{tr("runLabel")}</dt>
-                    <dd>
-                      <a className="text-[var(--brand)]" href={`#/run/${encodeURIComponent(selected.run_id)}`}>
-                        {shortId(selected.run_id)}
-                      </a>
-                    </dd>
-                  </>
-                )}
-              </dl>
-            </>
-          )}
-        </section>
-      </>
+      <DeploymentDetail
+        key={id}
+        api={api}
+        id={id}
+        admin={!!data.identity?.is_superadmin}
+        servers={data.servers}
+        Chip={Chip}
+      />
     );
   return (
     <>

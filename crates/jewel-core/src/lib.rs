@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
 
+mod health;
+pub use health::{HealthCheck, HealthProbe};
+
 macro_rules! id_type {
     ($name:ident) => {
         #[derive(

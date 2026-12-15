@@ -54,7 +54,8 @@ def main(base, role, name, fingerprint):
             cat "$key"
         ''', data=phrase + '\n')
         login = dict(method='private_key', private_key=encrypted, passphrase=phrase)
-    request = dict(**address, name=name, user='jewel', role=role, capacity=2, region='local', labels=['linux'],
+    request = dict(**address, name=name, user='jewel', role=role, capacity=2,
+                   region='west' if role == 'worker' else 'east', labels=['linux'],
                    host_key_fingerprint=fingerprint, host_key_confirmed=True, login=login)
     path = '/home/jewel/.ssh/authorized_keys'
     before = compose(host, 'cat', path)

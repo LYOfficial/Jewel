@@ -217,17 +217,20 @@ impl Store {
     pub async fn claim_agent(&self) -> Result<Option<AgentClaim>, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let pair:Option<(String,String)>=sqlx::query_as("WITH available AS (
-            SELECT s.id,s.capacity-count(j.id)-coalesce((SELECT sum(slots) FROM worker_slots WHERE worker=s.id),0) AS free
+            SELECT s.id,s.region,s.capacity-count(j.id)-coalesce((SELECT sum(slots) FROM worker_slots WHERE worker=s.id),0) AS free
             FROM servers s LEFT JOIN jobs j ON j.runner_server_id=s.id AND j.state='running'
             WHERE s.role='worker' AND s.status='ready' AND s.host_key_confirmed=1 GROUP BY s.id)
             SELECT a.run_id,w.id FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
             JOIN available w ON w.free >= CASE t.mode WHEN 'group' THEN 2 ELSE 1 END
+            LEFT JOIN run_releases b ON b.run_id=a.run_id
+            LEFT JOIN servers target ON target.id=b.server_id
             WHERE a.phase='queued' AND a.worker IS NULL AND r.state IN ('Queued','Rework')
             AND (a.delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g WHERE g.run_id=a.run_id AND g.user_id=a.delegated_by AND g.server_id=w.id AND g.can_use))
             AND (SELECT coalesce(sum(slots),0) FROM worker_slots) + CASE t.mode WHEN 'group' THEN 2 ELSE 1 END <= 8 AND NOT EXISTS (
               SELECT 1 FROM agent_dispatch x JOIN runs xr ON x.run_id=xr.id JOIN tasks xt ON xt.id=xr.task_id
               WHERE x.worker IS NOT NULL AND xt.repository_id=t.repository_id)
-            ORDER BY a.queued_at,a.rowid,w.free DESC,w.id LIMIT 1").fetch_optional(&mut *tx).await?;
+            ORDER BY a.queued_at,a.rowid,coalesce(nullif(trim(target.region),'')=trim(w.region) COLLATE NOCASE,0) DESC,
+                w.free DESC,w.id LIMIT 1").fetch_optional(&mut *tx).await?;
         let Some((run, worker)) = pair else {
             return Ok(None);
         };

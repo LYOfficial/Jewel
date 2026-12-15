@@ -534,30 +534,7 @@ pub struct DeployCommandConfig {
     pub environment: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HealthCheckConfig {
-    Tcp {
-        host: String,
-        port: u16,
-        #[serde(default = "default_health_timeout_ms")]
-        timeout_ms: u64,
-    },
-    Http {
-        host: String,
-        port: u16,
-        path: String,
-        #[serde(default = "default_health_timeout_ms")]
-        timeout_ms: u64,
-        #[serde(default = "default_expected_status")]
-        expected_status: u16,
-    },
-    Command {
-        command: Vec<String>,
-        #[serde(default = "default_health_timeout_ms")]
-        timeout_ms: u64,
-    },
-}
+pub use jewel_core::HealthCheck as HealthCheckConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -592,14 +569,6 @@ const fn default_deploy_timeout_seconds() -> u64 {
     1_800
 }
 
-const fn default_health_timeout_ms() -> u64 {
-    5_000
-}
-
-const fn default_expected_status() -> u16 {
-    200
-}
-
 pub fn parse_deployment_config(
     source: &str,
 ) -> Result<GeneratedDeploymentPlan, DeploymentConfigError> {
@@ -619,6 +588,11 @@ pub fn generate_deployment_plan(
     }
     validate_commands(&config.commands, "commands")?;
     validate_commands(&config.rollback_commands, "rollback_commands")?;
+    for check in config.health.iter().chain(&config.rollback_health) {
+        check
+            .validate()
+            .map_err(|error| DeploymentConfigError::InvalidField(error.into()))?;
+    }
     let mut hosts = std::collections::HashSet::new();
     for entry in &config.expose {
         if entry.host.is_empty()
@@ -929,7 +903,47 @@ mod tests {
         .unwrap();
         assert_eq!(plan.steps[0].command[0], "docker");
         assert_eq!(plan.steps[1].command.last().unwrap(), "--remove-orphans");
-        assert!(matches!(plan.health, Some(HealthCheckConfig::Http { .. })));
+        let check = plan.health.unwrap();
+        assert!(matches!(
+            check.probe,
+            jewel_core::HealthProbe::Http {
+                expected_status: 200,
+                ..
+            }
+        ));
+        assert!(!check.requires_stability_policy());
+    }
+
+    #[test]
+    fn parses_stability_policy_and_rejects_impossible_or_misspelled_checks() {
+        let source = "deploy:\n  strategy: systemd\n  unit: app\n  timeout_seconds: 9\n  health: &check\n    kind: command\n    command: [probe]\n    consecutive_successes: 3\n    attempts: 5\n    interval_ms: 750\n  rollback_health: *check\n";
+        let plan = parse_deployment_config(source).unwrap();
+        assert_eq!(plan.health, plan.rollback_health);
+        let check = plan.health.unwrap();
+        assert_eq!(
+            (
+                plan.timeout_seconds,
+                check.attempts,
+                check.consecutive_successes,
+                check.interval_ms
+            ),
+            (9, 5, 3, 750)
+        );
+        for (key, value) in [
+            ("attempts: 5", "attempts: 2"),
+            ("attempts: 5", "attempts: 31"),
+            ("interval_ms: 750", "interval_ms: 0"),
+            ("consecutive_successes", "consecutive_success"),
+            (
+                "rollback_health: *check",
+                "rollback_health: {kind: tcp, port: 0, host: localhost}",
+            ),
+        ] {
+            assert!(
+                parse_deployment_config(&source.replace(key, value)).is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]

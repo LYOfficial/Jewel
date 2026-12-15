@@ -320,6 +320,14 @@ service. Its named socket volume is shared only with the simulated deployment
 node. Run the demo on a Linux Docker host supporting nested cgroups. Production
 Compose does not need this service.
 
+### Deployment deadline and health stability
+
+Upgrade deployment nodes before sending generated plans. The controller requires `deployment_policy: 1` in `node.info`, even for the default 1800-second budget. Reconciliation of already dispatched plans does not require an upgrade.
+
+Set `deploy.timeout_seconds` in `.jewel/jewel.yml`. The budget starts on the node after transfer and covers Compose preflight, all forward commands and verification together. Lease renewal does not extend it. A timeout during preflight fails without running hooks. After preflight, a timeout triggers the configured rollback. Each rollback command retains an independent 1800-second limit; rollback verification has its own attempts and timeouts.
+
+For example, the [demo configuration](../scripts/demo-service/.jewel/jewel.yml) requires two consecutive HTTP 200 responses in at most six probes, 200 ms apart, both after deployment and after rollback. Allow enough time for startup and the observation window. See [policy ranges](API.md#managed-releases).
+
 ### Compose deployment preflight
 
 Upgrade `jewel-node` before deploying a generated Compose plan. The server
@@ -637,6 +645,11 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   `jewel_server_ready_ratio` divides `jewel_servers_ready` by `jewel_servers`
   using the last recorded status, not a network probe at scrape time. Both
   report `NaN` without a denominator.
+- `jewel_releases_retrying` counts managed deployments awaiting recovery.
+  `jewel_releases_stalled` counts those with an active five-minute alert,
+  including alerts read by an operator. Both are gauges persisted across restarts.
+  `jewel_releases_interrupted` counts separate inspection holds. Alert on any
+  nonzero value: these targets will not resume without a human decision.
 - `jewel_gateway_requests_total` counts authorized gateway reservations.
   `jewel_gateway_input_tokens` and `jewel_gateway_output_tokens` are gauges:
   they include outstanding reservations and can decrease at settlement.
@@ -654,12 +667,58 @@ Except for the gateway histogram and proxy counters, samples come from a single 
 
 ## SSH archive delivery
 
+Use consistent `region` names when registering workers and deployment hosts.
+Bind the release target on the Run before dispatch to prefer workers in that
+region. If no local worker qualifies, automatic selection can use another
+region immediately. The Run page compares current labels on visible assigned
+workers and the target. A mismatch is a placement hint, not a measurement of
+the relay: the SSH archive still travels from Jewel to the deployment host.
+
 Upgrade `jewel-node` with the server. `JEWEL_RELAY_BYTES_PER_SECOND` limits each
 managed release's outgoing data stream in bytes per second (0 for unlimited,
 otherwise at least 4096). This includes base64 and RPC framing, excluding SSH
 overhead and control messages. The `relay.sending` Run events contain the
 measured round-trip time, throughput, encoded size, estimate and deadline for
 each missing chunk. Acknowledgements include measured elapsed milliseconds.
+
+The deployment detail compares the estimate for the current pass with the
+sum of acknowledged upload times. Each missing chunk contributes one round
+trip plus its framed, optionally compressed size divided by measured throughput.
+The remaining estimate changes on receipts, not on a timer. On reconnect the
+target verifies its copy and a new estimate covers only missing data. Full
+reuse has no timing sample. These figures exclude retries and execution.
+
+On connection failure Jewel schedules a retry after 2, 4, 8, 16, then 30
+seconds, capped at 30 seconds. Allow for the two-second scheduler tick and
+individual request timeouts. The deployment detail shows the next scheduled
+attempt. On the first failure at or beyond five minutes without progress,
+check the inbox for the affected target and verify the SSH connection and
+node health. A manifest or chunk acknowledgement clears the retry episode
+only when the confirmed byte count exceeds the previous maximum for this
+deployment. An empty manifest or replaying a lost prefix does not reset the
+timer, even after a restart. The progress bar reflects the current copy on
+the target. At the first failure after 30 minutes **before execution**, Jewel stops
+the transfer and creates a follow-up task. Once execution may have started,
+the target stays reserved until the matching journal can be reconciled.
+Restore connectivity to the original node and preserve its journal. Jewel
+does not resend the plan or infer a rollback from a timeout.
+
+If an executor disappears or its journal is missing, open the **Deployment**
+notification. The server remains reserved across restarts. For a managed
+deployment, `POST /api/v1/deployments/{id}/status` returns the node journal
+without releasing the queue. Preserve `~/.jewel/deploys/<id>.json`. Check the
+last confirmed forward and rollback steps, the pending action if present, the
+running service revision, remaining processes and health. Missing receipts do
+not prove a command had no effect. Reconcile the service manually if needed;
+do not replay the plan or reconstruct Compose input from mutable files.
+
+Once the server is safe for the next deployment, a signed-in superadmin can
+record findings in the detail page and choose **Mark failed and resume queue**.
+The note is visible to repository readers of the Run and follow-up task. The
+action does not change the running service or promote it to a healthy release.
+The node keeps its interrupted receipt to reject late plan delivery. If the
+target is still unsafe, leave the hold in place. Reading the notification
+does not release it. This procedure applies to managed post-merge releases.
 
 `sh scripts/e2e-demo.sh` uses a disposable `NET_ADMIN` helper in the demo
 deployment container's network namespace to apply Linux `netem` during both

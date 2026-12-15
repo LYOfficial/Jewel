@@ -739,7 +739,7 @@ def check_notifications(directory, base, member, admin, user, manager, run, extr
     print('Inbox: authorized job link, pagination, receipts, reload, keyboard and cross-account isolation OK')
 
 
-def check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob):
+def check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob, admin_page):
     permissions = 'servers/' + target + '/permissions'
     api(permissions, grant(bob, operate=True), admin)
     ids = []
@@ -756,7 +756,16 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     operator = api('notifications', token=manager)
     assert operator['total'] == 11 and all(i['run_id'] is None and i['kind'] == 'deployment' for i in operator['items'])
     detail = 'deployments/' + ids[-1]
-    assert api(detail, token=manager)['run_id'] is None
+    config = (ROOT / 'scripts/demo-service/.jewel/jewel.yml').read_text(encoding='utf8')
+    plan = api(detail + '/plan', dict(config=config), admin)['plan']
+    check = plan['health_check']
+    assert plan['timeout_seconds'] == 30 and check == plan['rollback_health_check']
+    assert (check['attempts'], check['consecutive_successes'], check['interval_ms']) == (6, 2, 200)
+    api(detail + '/plan', dict(config=config.replace('attempts: 6', 'attempts: 1')), admin, 400)
+    api(detail + '/execute', dict(plan=dict(plan, timeout_seconds=0)), admin, 400)
+    api(detail + '/execute', dict(plan=dict(plan, rollback_health_check=dict(check, attempts=1))), admin, 400)
+    original = api(detail, token=manager)
+    assert original['run_id'] is None and original['transfer'] is None and original['release_phase'] is None and original['retry'] is None
     assert api(detail, token=user)['run_id'] == run
     assert all(d['run_id'] is None for d in api('deployments', token=manager)['items'])
     assert all(d['run_id'] is None for d in api('bootstrap', token=manager)['deployments'])
@@ -794,12 +803,91 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     page.locator('a[href="#/deploys"]').filter(has_text=m['deploymentHistory']).click()
     cards = page.locator('a[href^="#/deploys/"]:visible')
     expect(cards).to_have_count(11)
+    # Browser contract fixture. The SSH resume and rollback counters are checked in e2e-demo.sh.
+    transfer = dict(confirmed=524288, total=1048576, resumed_at=0, manifests=2, rtt_us=200000,
+                    pass_estimate_ms=3600, pass_elapsed_ms=2200, remaining_ms=1500,
+                    bytes_per_second=131072, estimate_ms=1500, elapsed_ms=None, updated_at=original['updated_at'])
+    retry = dict(failures=16, since=original['created_at'], retry_at=original['updated_at'], alerted=True)
+    snapshot = dict(original, state='deploying', health='pending', release_phase='transferring', transfer=transfer, retry=retry)
+    url = base + '/api/v1/' + detail
+    page.route(url, lambda route: route.fulfill(json=snapshot))
     page.locator(f'a[href="#/deploys/{ids[-1]}"]:visible').click()
     expect(page.get_by_text('previous-release')).to_be_visible()
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_role('progressbar', name=messages['relayConfirmed'])).to_have_attribute('value', '524288')
+        expect(page.get_by_text(messages['relayTransferring'])).to_be_visible()
+        expect(page.get_by_text(messages['terms']['release_stalled'])).to_be_visible()
+        expect(page.get_by_text(messages['releaseResumeTransfer'])).to_be_visible()
+        expect(page.get_by_text(messages['relayPassEstimate'].format('3.6 ' + messages['s'].strip()))).to_be_visible()
+        expect(page.get_by_text(messages['relayRemaining'].format('1.5 ' + messages['s'].strip()))).to_have_count(0)
+        expect(page.get_by_text('50%', exact=True)).to_be_visible()
+        assert page.get_by_text('50%', exact=True).evaluate('e=>e.scrollWidth<=e.clientWidth && getComputedStyle(e).whiteSpace==="nowrap"')
+        expect(page.locator('.j-new-task')).not_to_be_visible()
+        expect(page.locator(f'a[href="#/run/{run}"]')).to_have_count(0)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(folder) / f'deployment-{lang}.png', full_page=True)
+    page.route(url, lambda route: route.fulfill(status=503, json={}), times=1)
+    expect(page.get_by_text(m['refreshFailedShowingThePreviousResultAnd'], exact=False)).to_be_visible(timeout=7000)
+    expect(page.get_by_text('50%', exact=True)).to_be_visible()
+    snapshot.update(retry=None)
+    expect(page.get_by_text(m['relayRemaining'].format('1.5 ' + m['s']))).to_be_visible(timeout=7000)
+    snapshot.update(retry=retry)
+    snapshot.update(release_phase='executing')
+    retry.update(failures=1, alerted=False)
+    transfer.update(confirmed=1048576, elapsed_ms=1800, pass_elapsed_ms=4000, remaining_ms=0)
+    expect(page.get_by_text(m['relayExecuting'])).to_be_visible(timeout=7000)
+    expect(page.get_by_text(m['releaseRetrying'])).to_be_visible()
+    expect(page.get_by_text(m['releaseCheckJournal'])).to_be_visible()
+    expect(page.get_by_text(m['relayPassElapsed'].format('4 ' + m['s']), exact=True)).to_be_visible()
+    snapshot.update(retry=None)
+    expect(page.get_by_text(m['releaseRetrying'])).to_have_count(0, timeout=7000)
+    expect(page.get_by_text('100%', exact=True)).to_be_visible()
+    expect(page.get_by_text(m['terms']['rolled_back'], exact=True)).to_have_count(0)
+    snapshot.update(release_phase='inspection', revision='a' * 40)
+    expect(page.get_by_text(m['inspectionHold'])).to_be_visible(timeout=7000)
+    expect(page.locator('.j-deployment-detail form')).to_have_count(0)
+    body = dict(server_id=target, revision=snapshot['revision'], reason='checked', confirm=True)
+    for actor in (user, manager, fixture['STATIC']):
+        api(detail + '/inspection', body, actor, 403)
+    api(detail + '/inspection', dict(body, confirm=False), admin, 400)
+    api(detail + '/inspection', body, admin, 409)
+    view = admin_page.context.new_page()
+    view.set_viewport_size(dict(width=360, height=740))
+    view.route(url, lambda route: route.fulfill(json=snapshot))
+    view.goto(base + '/#/deploys/' + ids[-1])
+    form = view.locator('.j-deployment-detail form')
+    notes = form.get_by_role('textbox')
+    submit = form.get_by_role('button')
+    expect(submit).to_be_disabled()
+    notes.fill('查' * 667)
+    form.get_by_role('checkbox').check()
+    expect(submit).to_be_disabled()
+    notes.fill('checked')
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        view.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(submit).to_have_text(messages['inspectionClose'])
+        expect(submit).to_be_enabled()
+        assert view.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert submit.evaluate('e=>e.getBoundingClientRect().bottom <= innerHeight - 60')
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            view.screenshot(path=Path(folder) / f'inspection-{lang}.png', full_page=True)
+    with view.expect_response(url + '/inspection') as response:
+        submit.click()
+    assert response.value.status == 409 and response.value.request.post_data_json == body
+    expect(form.get_by_role('alert')).to_be_visible()
+    expect(submit).to_be_disabled()
+    expect(notes).to_have_value('checked')
+    view.close()
     api(permissions, grant(alice), admin)
     api(permissions, grant(bob), admin)
-    page.reload()
-    expect(page.get_by_text(m['inboxExpired'])).to_be_visible()
+    page.unroute(url)
+    expect(page.get_by_text(m['inboxExpired'])).to_be_visible(timeout=7000)
+    expect(page.get_by_role('progressbar')).to_have_count(0)
+    expect(page.get_by_text(m['inspectionHold'])).to_have_count(0)
     page.close()
     for token in (manager, user):
         api(detail, token=token, status=404)
@@ -811,8 +899,8 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
 def exercise(directory, admin, password, browser):
     base = api.__globals__['base']
     static = fixture['STATIC']
-    worker, target = [api('servers', dict(name=role, role=role, host='localhost', user='demo'), admin, 201)['id']
-                      for role in ('worker', 'deploy')]
+    worker, target = [api('servers', dict(name=role, role=role, host='localhost', user='demo', region=region), admin, 201)['id']
+                      for role, region in [('worker', 'west'), ('deploy', 'east')]]
     permissions = 'servers/' + worker + '/permissions'
     history = 'servers/' + worker + '/probe-history'
     deploy_permissions = 'servers/' + target + '/permissions'
@@ -1008,14 +1096,58 @@ def exercise(directory, admin, password, browser):
     api(deploy_permissions, grant(alice, deploy=True), admin)
     api('servers/' + target + '/docker', dict(method='info'), user, 403)
     api('deployments', {}, user, 403)
-    api(path + '/release', dict(server_id=target), user)
+    # A real binding, with the previous job assignment in the disposable fixture.
+    placement = member.context.new_page()
+    placement.set_viewport_size(dict(width=360, height=760))
+    placement.goto(base + '/#/run/' + run)
+    choice = placement.get_by_label(m['selectDeployTarget'])
+    choice.select_option(target)
+    expect(placement.get_by_text(m['preferWorkerRegion'].format('east'))).to_be_visible()
+    expect(placement.locator('.j-new-task')).to_be_hidden()
+    menu = placement.get_by_role('button', name=m['moreNavigation'])
+    menu.click()
+    placement.get_by_role('button', name=m['newTask'], exact=True).click()
+    expect(placement.locator('dialog.j-task')).to_be_visible()
+    placement.keyboard.press('Escape')
+    expect(menu).to_be_focused()
+    expect(choice).to_have_value(target)
+    with placement.expect_response(base + '/api/v1/' + path + '/release') as bound:
+        placement.get_by_role('button', name=m['bindDeployTarget']).click()
+    assert bound.value.status == 200 and bound.value.json()['server_id'] == target
     assert api(path + '/release', token=user)['phase'] == 'bound'
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute('UPDATE jobs SET runner_server_id=?,started_at=created_at WHERE id=?', (worker, job.split('/')[1]))
+    api(permissions, grant(alice, can_use=True), admin)
+    placement.reload()
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        placement.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        placement.evaluate('theme=>document.documentElement.dataset.theme=theme', 'dark' if lang == 'zh-TW' else 'light')
+        notice = messages['crossRegionWorkers'].format('worker · west', 'deploy · east')
+        expect(placement.get_by_text(notice)).to_be_visible()
+        assert placement.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            placement.screenshot(path=Path(folder) / f'placement-{lang}.png')
+    for region in (' EAST ', ' ', 'west'):
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            db.execute('UPDATE servers SET region=? WHERE id=?', (region, worker))
+        placement.reload()
+        expect(placement.get_by_text(m['deployAfterMerge'].format('deploy · east'))).to_be_visible()
+        expect(placement.get_by_text(m['crossRegionWorkers'].split('{')[0])).to_have_count(int(region == 'west'))
+    api(permissions, grant(alice), admin)
+    placement.reload()
+    expect(placement.get_by_text(m['deployAfterMerge'].format('deploy · east'))).to_be_visible()
+    expect(placement.get_by_text(notice)).to_have_count(0)
     api(deploy_permissions, grant(alice), admin)
     api(path + '/release', token=admin, status=404)
-    print('Managed release binding and pre-merge revocation OK')
+    placement.reload()
+    expect(placement.locator('.j-run-steps')).to_be_visible()
+    expect(placement.get_by_text('deploy · east', exact=False)).to_have_count(0)
+    placement.close()
+    print('Mobile release binding, trilingual cross-region assignment, worker and target revocation OK')
     check_path_approvals(directory, base, page, member, admin, user)
     api(deploy_permissions, grant(alice, deploy=True), admin)
-    check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id)
+    check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id, page)
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.

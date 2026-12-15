@@ -459,7 +459,7 @@ body:has(.j-run-drawer[open]) {
   border-color: color-mix(in srgb, var(--bad) 45%, transparent);
 }
 @media (width < 820px) {
-  #view:has(.j-run-body:not([hidden]) > :not([hidden]) .j-run-guidance) + .j-new-task {
+  #view:has(.j-run-actions) + .j-new-task {
     display: none;
   }
   .j-run-guidance :is(input, button, select) {
@@ -516,7 +516,7 @@ body:has(.j-run-drawer[open]) {
     min-height: 44px;
   }
   #view:has(.j-run-panels) {
-    padding: 16px 14px 144px;
+    padding: 16px 14px calc(80px + env(safe-area-inset-bottom));
   }
 }
 @media (width < 420px) {

@@ -118,13 +118,14 @@ alone does not return a new source snapshot.
 | GET | `/api/v1/models/{id}/usage` | Provider usage in `items` and `harness` counters by Run, role and pinned version, including the number of attempts |
 | PUT | `/api/v1/models/{id}/harness` | Superadmin: `{"harness":"minimal@1"}` overrides future Runs and resets adaptation status to `unadapted` |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |
-| GET | `/api/v1/deployments/{id}` | Single record with the same access as the list. Returns 404 for missing or inaccessible records. |
+| GET | `/api/v1/deployments/{id}` | Single record with the same access as the list, plus `release_phase`, `transfer` and `retry`. Returns 404 for missing or inaccessible records. |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node`. Generated Compose plans require `compose_preflight=1` (409 on an incompatible node). Inspect `node.state`, `node.failure_phase` and `node.last_error`; a rejected configuration returns a failed journal with phase `preflight`. |
 | POST | `/api/v1/deployments/{id}/plan` | Parse repository `.jewel/jewel.yml` deployment configuration into a typed node plan |
 | POST | `/api/v1/deployments/{id}/status` | Reconcile deployment state from the target node journal |
 | POST | `/api/v1/deployments/{id}/cancel` | Cancel a running node deployment |
 | POST | `/api/v1/deployments/{id}/renew` | Renew the node deployment lease |
+| POST | `/api/v1/deployments/{id}/inspection` | Signed-in human superadmin only. Close a managed inspection hold as failed after checking the target. Returns the updated deployment detail. |
 | GET | `/api/v1/deployments/{id}/expose` | Read permitted `{host, port, tls}` entries from the current healthy managed release |
 | GET/POST | `/api/v1/proxy` | List targets and domain status or approve one deployment declaration |
 | POST | `/api/v1/proxy/{host}` | Enable, disable or delete an approved hostname by generation |
@@ -132,6 +133,18 @@ alone does not return a new source snapshot.
 | POST | `/git/{owner}/{repo}[.git]/git-upload-pack` | Git Smart HTTP fetch transport |
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
+
+### Managed deployment progress
+
+`release_phase` is `queued`, `transferring`, `executing`, `inspection`, `finished`, or `null` for an unmanaged record. The detail response is `private, no-store`. `transfer` is null until the first verified SSH archive manifest, including for historical releases lacking samples. List and bootstrap responses omit these fields.
+
+During `inspection` the deployment stays `deploying` and the Run stays `Deploying` to reserve the server. The `release_interrupted` notification replaces any stall alert. No retries run. `POST .../status` reads the target journal. After verifying the host, submit `{"server_id":"<target ID>","revision":"<full deployment revision>","reason":"<findings>","confirm":true}` to `.../inspection`. The reason must be nonempty and at most 2000 UTF-8 bytes after trimming. It is visible in the Run and follow-up task. A false confirmation or invalid reason returns 400, a member or static credential gets 403, and a different target, revision, phase or repeated confirmation gets 409. Success records `release_inspected`, marks the deployment failed, moves the Run to `NeedsHuman`, creates a follow-up task and releases the queue in one transaction. No plan, rollback or proxy promotion is issued. If the reply is lost, read the detail again before acting.
+
+`retry` is null outside a retry episode. Otherwise it contains `failures`, `since` (first failure, UTC), `retry_at` (earliest scheduled retry, UTC) and `alerted` (boolean). After five minutes of repeated failures the inbox shows a `deployment` item with state `release_stalled` under the usual deployment access rules. Reading it does not cancel retries. The alert retires on recovery or completion. A terminal failure or rollback has its own unread receipt. An `executing` retry checks the existing journal; it never submits another plan.
+
+`transfer.confirmed` and `total` count uncompressed archive bytes, not wire traffic. Sending a chunk does not advance the offset. Each validated manifest increments `manifests` and sets `resumed_at` and `confirmed` to the target's verified prefix, which can decrease after a target reset. `rtt_us` and `bytes_per_second` are the last link measurement. `estimate_ms` is for one framed chunk; `elapsed_ms` is null until its acknowledgement. Both times reset on a fresh manifest. `updated_at` is the UTC time of the latest transfer event. A fully transferred archive can still fail verification or roll back: check `state` and `health` separately.
+
+Each manifest starts a new transfer pass. `pass_estimate_ms` sums the estimated durations of all missing chunks at the start of that pass. `remaining_ms` includes the entire in-flight chunk until acknowledged and reaches zero on the last receipt. `pass_elapsed_ms` totals only acknowledged RPC times and is null before the first receipt. These three fields are null on legacy rows, before the first send or when `resumed_at == total` (full reuse). Times exclude archive creation, link probing, retry waits and deployment commands.
 
 ### Smart HTTP limits
 
@@ -291,6 +304,8 @@ After Agent approval, the pool selects one candidate per repository and target. 
 
 ### Job dispatch
 
+For both Agent and Job claims, binding a release **before** the claim gives eligible workers in the target's `region` priority over workers elsewhere. Region labels ignore surrounding ASCII spaces and ASCII letter case. A blank label supplies no preference. This changes only the ranking within a Run or Job, never queue order, worker eligibility, or an explicit runner. Claims already held are not moved. A later automatic retry ranks the eligible workers again.
+
 Both scheduled and explicit execution claim a ready, host-key-confirmed worker with all required labels and available capacity. An explicit `runner_server_id` restricts the candidate set. All instances of each dependency in the workflow must succeed. Each attempt owns one SSH channel and a fresh node directory. Heartbeats, log writes, checkout grants and completion require that exact running attempt. Checkout uses a repository-scoped read grant, revoked at clone completion or when leaving `running`. Workflow `env` values are stored configuration, not a secret store.
 
 ### Review and conflict handling
@@ -311,11 +326,22 @@ New `run.created` and `run.transition` audit rows reference the exact event (inc
 
 ### Managed releases
 
+`POST /api/v1/deployments/{id}/plan` maps `deploy.timeout_seconds` (1–86400, default 1800) to `plan.timeout_seconds`. It maps `health` and `rollback_health` to `health_check` and `rollback_health_check`. Both support the same flat fields for `http`, `tcp` and `command`:
+
+| Field | Default | Constraint |
+|---|---:|---|
+| `attempts` | 3 | 1–30 total probes, including the first |
+| `consecutive_successes` | 1 | 1–`attempts`; any failure resets the streak |
+| `interval_ms` | 100 | 100–60000 between the end of a probe and the next start |
+| `timeout_ms` | 5000 | 1–60000 for TCP or HTTP, 1–600000 for command |
+
+The node stops once the required streak is reached or becomes impossible. HTTP uses one time budget for connection, request and response. Generated plans require `node.info.deployment_policy=1` before archive transfer. A manual `/execute` plan without a deadline and using default retry settings remains compatible with legacy nodes. An unsupported policy returns 409 before claiming a manual deployment. Malformed policy values return 400 after JSON decoding.
+
 Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
 
 The target receives a Git tar archive (up to 64 MiB) under its node state directory at `artifacts/$JEWEL_ARCHIVE_SHA256`. Commands receive that digest, `JEWEL_REVISION` and `JEWEL_ROLLBACK_REVISION` (empty on first delivery). The deployment commands must install the archive and preserve the last healthy revision. A verified rollback ends in `RolledBack`; a failed rollback or delivery requires human intervention. Read `follow_up_task_id` for the failed revision and diagnostic context. See `scripts/demo-service/.jewel/jewel.yml` and `scripts/demo-release.py` for the isolated demo.
 
-The controller reconnects with `deploy.reconcile` using the deployment ID, plan ID and revision. A missing journal is fenced against delayed delivery and reported as failure. This requires an upgraded node. The node checks the lease during commands and health checks, and refuses to extend expired leases. A deployment step failure or interruption can trigger rollback even before verification. The journal's `failure_phase` distinguishes `deploy` from `verify`. A standalone `cancel` can return `cancelling`; use `status` to observe `rolling_back`, `rolled_back` or failure. Only configure rollback steps that are safe after a partially executed deployment.
+The controller reconnects with `deploy.reconcile` using the deployment ID, plan ID and revision. A missing journal is fenced against delayed delivery. A missing journal or a lost executor on an active managed plan returns `interrupted` and requires inspection. The controller also recognizes the previous node's explicit manual-verification diagnostics. Upgrade the node for per-action evidence. An optional `pending_action` has `phase` (`deploy`, `verify`, `rollback`, `verify_rollback`) and a `step` ID for commands. It records intent, not proof of execution. `completed_steps` and optional `completed_rollback_steps` record successful commands in order. The node checks the lease during forward commands and health checks, and refuses to extend expired or ownerless leases. A live executor can roll back on cancellation, lease expiry or step failure even before verification. The journal's `failure_phase` distinguishes `deploy` from `verify`. A standalone `cancel` can return `cancelling`; use `status` to observe `rolling_back`, `rolled_back` or failure. Only configure rollback steps that are safe after a partially executed deployment.
 
 Fine-grained repository permissions across all API endpoints and complete per-user
 audit attribution remain pending.

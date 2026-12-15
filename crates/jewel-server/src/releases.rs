@@ -2,7 +2,7 @@
 //! Deliver reviewed commits to a pinned deployment target and reconcile its journal.
 use super::*;
 use jewel_node::{ArtifactPutChunkResponse, DeploymentJournal, RELAY_CHUNK};
-use jewel_store::{DeploymentRecord, ManagedRelease, ReleaseOutcome};
+use jewel_store::{DeploymentRecord, ManagedRelease, RelayUpdate, ReleaseOutcome};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
@@ -12,6 +12,43 @@ const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 #[derive(Deserialize)]
 pub(super) struct BindRelease {
     server_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Inspection {
+    server_id: String,
+    revision: String,
+    reason: String,
+    confirm: bool,
+}
+
+pub(super) async fn inspect(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    Json(body): Json<Inspection>,
+) -> Response {
+    let Some(actor) = auth.filter(|a| a.is_superadmin) else {
+        return store_error(StoreError::Forbidden);
+    };
+    if !body.confirm {
+        return store_error(StoreError::InvalidValue("inspection confirmation".into()));
+    }
+    match store
+        .close_interrupted_release(
+            &id,
+            &actor.user.id,
+            &body.server_id,
+            &body.revision,
+            &body.reason,
+        )
+        .await
+    {
+        Ok(()) => get_deployment(State(store), Some(actor), Path(id)).await,
+        Err(StoreError::Conflict) => StatusCode::CONFLICT.into_response(),
+        Err(e) => store_error(e),
+    }
 }
 
 fn digest(data: &[u8]) -> String {
@@ -135,7 +172,7 @@ async fn transfer(
     deployment: &DeploymentRecord,
     binding: &ManagedRelease,
     rate: relay::Rate,
-) -> Result<DeploymentPlan> {
+) -> Result<DeployPlanRequest> {
     let task = store.task_for_run(&binding.run_id).await?;
     let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
         .map_err(|_| anyhow::anyhow!("repository unavailable"))?;
@@ -144,6 +181,25 @@ async fn transfer(
         config_digest == binding.config_digest,
         "deployment config changed since administrator binding"
     );
+    let mut request = DeployPlanRequest {
+        deployment_id: deployment.id.clone(),
+        plan: DeploymentPlan {
+            plan_id: format!("release-{}", deployment.id),
+            revision: deployment.revision.clone(),
+            steps: config.steps.into_iter().map(deployment_step).collect(),
+            rollback_steps: config
+                .rollback_steps
+                .into_iter()
+                .map(deployment_step)
+                .collect(),
+            timeout_seconds: Some(config.timeout_seconds),
+            health_check: config.health,
+            rollback_health_check: config.rollback_health,
+        },
+        lease_seconds: default_deployment_lease(),
+    };
+    jewel_node::validate_deployment_plan(&request).map_err(anyhow::Error::msg)?;
+    require_deployment_capabilities(session, &request.plan).await?;
     let data = timeout(Duration::from_secs(30), archive(repo, &deployment.revision)).await??;
     let hash = digest(&data);
     let total = data.len() as u64;
@@ -160,7 +216,7 @@ async fn transfer(
             .result
             .context("target rejected release manifest")?,
     )?;
-    let mut offset = prepared.received;
+    let offset = prepared.received;
     anyhow::ensure!(
         prepared.digest == hash
             && offset <= total
@@ -169,35 +225,75 @@ async fn transfer(
         "invalid release resume offset"
     );
     store
-        .append_run_event(
-            &binding.run_id,
-            "Deploying",
+        .record_transfer(
+            &deployment.id,
+            &hash,
+            RelayUpdate::Manifest {
+                total,
+                received: offset,
+            },
             &format!("SSH archive {hash}: verified {offset}/{total} bytes on target"),
         )
         .await?;
-    let link = if prepared.complete {
-        None
-    } else {
-        Some(relay::measure(session, rate).await?)
-    };
-    for (index, chunk) in data[offset as usize..].chunks(RELAY_CHUNK).enumerate() {
-        let end = offset + chunk.len() as u64;
-        let compressed = zstd::bulk::compress(chunk, 1)?;
-        let (encoding, bytes) = if compressed.len() < chunk.len() {
-            ("zstd", compressed.as_slice())
-        } else {
-            ("identity", chunk)
-        };
-        let request = RpcRequest {
-            id: index as u64 + 2,
-            method: "artifact.put_chunk".into(),
-            params: json!({"digest":hash,"data":base64::engine::general_purpose::STANDARD.encode(bytes),"encoding":encoding,"offset":offset,"total_size":total,"complete":end==total}),
-        };
-        let link = link.as_ref().context("missing relay measurement")?;
-        let wire_size = jewel_node::encode_line(&request)?.len();
-        let deadline = link.deadline(wire_size);
-        let estimate = link.estimate(wire_size);
-        store.append_run_event(&binding.run_id, "Deploying", &json!({"event":"relay.sending","offset":offset,"link":link,"wire_bytes":wire_size,"estimate_ms":estimate.as_millis(),"deadline_ms":deadline.as_millis()}).to_string()).await?;
+    if !prepared.complete {
+        send_missing(store, session, &deployment.id, data, &hash, offset, rate).await?;
+    }
+    for step in request
+        .plan
+        .steps
+        .iter_mut()
+        .chain(&mut request.plan.rollback_steps)
+    {
+        step.environment
+            .insert("JEWEL_ARCHIVE_SHA256".into(), hash.clone());
+        step.environment
+            .insert("JEWEL_REVISION".into(), deployment.revision.clone());
+        step.environment.insert(
+            "JEWEL_ROLLBACK_REVISION".into(),
+            deployment.rollback_revision.clone().unwrap_or_default(),
+        );
+    }
+    Ok(request)
+}
+
+async fn send_missing(
+    store: &Store,
+    session: &mut NodeSession,
+    id: &str,
+    mut data: Vec<u8>,
+    hash: &str,
+    received: u64,
+    rate: relay::Rate,
+) -> Result<()> {
+    let total = data.len() as u64;
+    let link = relay::measure(session, rate).await?;
+    let digest = hash.to_owned();
+    let (data, chunks, link) = tokio::task::spawn_blocking(move || {
+        let chunks = relay::prepare_chunks(&mut data, &digest, received, &link)?;
+        Ok::<_, anyhow::Error>((data, chunks, link))
+    })
+    .await??;
+    let mut remaining_ms: u64 = chunks.iter().map(|chunk| chunk.estimate_ms).sum();
+    for chunk in chunks {
+        let (offset, end, estimate_ms) = (chunk.offset, chunk.end, chunk.estimate_ms);
+        let deadline = link.deadline(chunk.wire_bytes);
+        let request = chunk.request(&data);
+        let event = json!({"event":"relay.sending","offset":offset,"link":link,"wire_bytes":chunk.wire_bytes,
+            "estimate_ms":estimate_ms,"remaining_ms":remaining_ms,"deadline_ms":deadline.as_millis()});
+        store
+            .record_transfer(
+                id,
+                hash,
+                RelayUpdate::Sending {
+                    offset,
+                    rtt_us: link.rtt_us,
+                    bytes_per_second: link.bytes_per_second,
+                    estimate_ms,
+                    remaining_ms,
+                },
+                &event.to_string(),
+            )
+            .await?;
         let started = std::time::Instant::now();
         let response = session.request_paced(request, deadline, rate).await?;
         let actual = started.elapsed().as_millis();
@@ -207,40 +303,20 @@ async fn transfer(
             ack.digest == hash && ack.received == end && ack.complete == (end == total),
             "invalid transfer acknowledgement"
         );
-        offset = end;
         store
-            .append_run_event(
-                &binding.run_id,
-                "Deploying",
-                &format!("SSH archive {hash}: {end}/{total} bytes ({encoding}, {} transmitted before base64, {actual} ms)", bytes.len()),
+            .record_transfer(
+                id,
+                hash,
+                RelayUpdate::Confirmed { offset, end, elapsed_ms: actual as u64 },
+                &format!("SSH archive {hash}: {end}/{total} bytes ({}, {} transmitted before base64, {actual} ms)", chunk.encoding,chunk.payload_bytes),
             )
             .await?;
+        remaining_ms -= estimate_ms;
     }
-    let step = |command| {
-        let mut step = deployment_step(command);
-        step.environment
-            .insert("JEWEL_ARCHIVE_SHA256".into(), hash.clone());
-        step.environment
-            .insert("JEWEL_REVISION".into(), deployment.revision.clone());
-        step.environment.insert(
-            "JEWEL_ROLLBACK_REVISION".into(),
-            deployment.rollback_revision.clone().unwrap_or_default(),
-        );
-        step
-    };
-    let plan = DeploymentPlan {
-        plan_id: format!("release-{}", deployment.id),
-        revision: deployment.revision.clone(),
-        steps: config.steps.into_iter().map(step).collect(),
-        rollback_steps: config.rollback_steps.into_iter().map(step).collect(),
-        health_check: deployment_health(config.health),
-        rollback_health_check: deployment_health(config.rollback_health),
-    };
-    require_compose_preflight(session, &plan).await?;
-    Ok(plan)
+    Ok(())
 }
 
-async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> Result<()> {
+async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> Result<()> {
     let id = binding
         .deployment_id
         .as_deref()
@@ -269,7 +345,7 @@ async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> R
             params: json!({"deployment_id":id,"plan_id":format!("release-{id}"),"revision":deployment.revision}),
         }
     } else {
-        let plan = match transfer(store, &mut session, &deployment, &binding, rate).await {
+        let plan = match transfer(store, &mut session, &deployment, binding, rate).await {
             Ok(plan) => plan,
             Err(error) => {
                 if error.is::<jewel_ssh::SshClientError>() {
@@ -293,7 +369,7 @@ async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> R
         RpcRequest {
             id: 1000,
             method: "deploy.plan".into(),
-            params: json!({"deployment_id":id,"plan":plan,"lease_seconds":300}),
+            params: json!(plan),
         }
     };
     let response = session.request(request).await?;
@@ -305,6 +381,17 @@ async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> R
             && journal.revision == deployment.revision,
         "deployment journal identity mismatch"
     );
+    if journal.needs_inspection() {
+        let _ = session.close().await;
+        store
+            .hold_interrupted_release(
+                id,
+                journal.completed_steps.len(),
+                journal.completed_rollback_steps.len(),
+            )
+            .await?;
+        return Ok(());
+    }
     // Reconnects use a new channel. Only renew a matching, still running plan;
     // an expired lease cannot be revived by a late response.
     if journal.state == "running" {
@@ -322,7 +409,10 @@ async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> R
         "succeeded" => ReleaseOutcome::Healthy,
         "rolled_back" => ReleaseOutcome::RolledBack,
         "rollback_failed" => ReleaseOutcome::RollbackFailed,
-        "running" | "verify_failed" | "rolling_back" | "cancelling" => return Ok(()),
+        "running" | "verify_failed" | "rolling_back" | "cancelling" => {
+            store.release_responded(id).await?;
+            return Ok(());
+        }
         "failed" | "lease_expired" | "cancelled" => ReleaseOutcome::Failed,
         _ => anyhow::bail!("unexpected deployment state"),
     };
@@ -376,9 +466,14 @@ pub(super) async fn scheduler(store: Store, rate: relay::Rate) {
             active.insert(
                 binding.server_id.clone(),
                 tokio::spawn(async move {
-                    let run = binding.run_id.clone();
-                    if let Err(error) = process(&store, binding, rate).await {
+                    let run = &binding.run_id;
+                    if let Err(error) = process(&store, &binding, rate).await {
                         tracing::warn!(%run,%error,"release pending reconciliation");
+                        if let Some(id) = &binding.deployment_id {
+                            if let Err(error) = store.defer_release(id).await {
+                                tracing::error!(%run,%error,"cannot persist release retry");
+                            }
+                        }
                     }
                 }),
             );

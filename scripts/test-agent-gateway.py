@@ -146,6 +146,7 @@ def exercise(directory, provider, node, base):
             assert not any(v in text for v in (API, KEY, 'acme', 'demo', '127.0.0.1'))
             values = dict(line.split() for line in text.splitlines() if not line.startswith('#'))
         assert values["jewel_up"] == "1" and values["jewel_deployments_total"] == "0", values
+        assert values['jewel_releases_interrupted'] == '0'
         assert (int(values["jewel_runs_total"]), int(values["jewel_jobs_total"])) == (runs, jobs), values
         assert int(values['jewel_jobs_queued']) == jobs and int(values['jewel_jobs_running']) == 0
         assert int(values['jewel_runs_queued']) == int(runs > 0), values

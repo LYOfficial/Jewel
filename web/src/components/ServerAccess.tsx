@@ -216,71 +216,120 @@ export function ServerAccess({ api, id, role, admin }: { api: Api; id: string; r
   );
 }
 
-type Target = { id: string; name: string; status: string };
-export function ReleaseTarget({ api, run, targets }: { api: Api; run: string; targets: Target[] }) {
+type Target = { id: string; name: string; status: string; region: string };
+type Binding = { server_id: string; deployment_id?: string | null };
+// Match SQLite trim() and NOCASE for the scheduler's free-form region labels.
+const region = (host: Target) => host.region.replace(/^ +| +$/g, "");
+const regionKey = (host: Target) => region(host).replace(/[A-Z]/g, (c) => c.toLowerCase());
+const hostLabel = (host: Target) => (region(host) ? `${host.name} · ${region(host)}` : host.name);
+export function ReleaseTarget({
+  api,
+  run,
+  targets,
+  bindable,
+  workers,
+}: {
+  api: Api;
+  run: string;
+  targets: Target[];
+  bindable: boolean;
+  workers: Target[];
+}) {
   const { tr } = useLanguage();
   const url = `/api/v1/runs/${encodeURIComponent(run)}/release`;
-  const [bound, setBound] = useState<string>();
+  const [bound, setBound] = useState<Binding | null>();
   const [target, setTarget] = useState("");
+  const selected = targets.find((t) => t.id === (bound?.server_id ?? target));
+  const cross =
+    selected && region(selected) ? workers.filter((w) => region(w) && regionKey(w) !== regionKey(selected)) : [];
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    api<{ server_id: string }>(url, { signal })
+    api<Binding>(url, { signal })
       .then((row) => {
-        if (!signal.aborted) setBound(row.server_id);
+        if (!signal.aborted) setBound(row);
       })
       .catch((e) => {
         if (signal.aborted) return;
-        if (e instanceof ApiError && e.status === 404) setBound("");
+        if (e instanceof ApiError && e.status === 404) setBound(null);
+        else if (!bindable && e instanceof ApiError && e.status === 403) return;
         else setError(asError(e));
       });
     return () => controller.abort();
-  }, [api, url, setError]);
+  }, [api, url, setError, bindable]);
   async function bind() {
-    if (!target || busy) return;
+    if (!bindable || selected?.status !== "ready" || busy) return;
     setBusy(true);
     setError("");
     try {
-      const result = await api<{ server_id: string }>(url, {
+      const result = await api<Binding>(url, {
         method: "POST",
         body: JSON.stringify({ server_id: target }),
       });
-      setBound(result.server_id);
+      setBound(result);
     } catch (e) {
       setError(e instanceof ApiError && e.status === 400 ? "releaseConfigRequired" : asError(e));
     } finally {
       setBusy(false);
     }
   }
+  if (!error && (bound ? !selected : !bindable || bound === undefined)) return null;
   return (
-    <section className="mt-4 space-y-2 text-sm">
-      {bound ? (
-        <p role="status">{tr("deployAfterMerge", targets.find((t) => t.id === bound)?.name ?? bound)}</p>
-      ) : (
-        bound === "" && (
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              className="j-input min-w-0 max-w-xs"
-              aria-label={tr("selectDeployTarget")}
-              value={target}
-              disabled={busy}
-              onChange={(e) => setTarget(e.target.value)}
+    <section className="mt-4 space-y-2 text-sm [overflow-wrap:anywhere]">
+      {bound
+        ? selected &&
+          (bound.deployment_id ? (
+            <a
+              className="font-semibold text-[var(--brand)]"
+              href={`#/deploys/${encodeURIComponent(bound.deployment_id)}`}
             >
-              <option value="">{tr("selectDeployTarget")}</option>
-              {targets.map((t) => (
-                <option key={t.id} value={t.id} disabled={t.status !== "ready"}>
-                  {t.name}
-                </option>
-              ))}
-            </select>
-            <button className="j-btn j-btn-sm" disabled={!target || busy} onClick={() => void bind()}>
-              {tr("bindDeployTarget")}
-            </button>
-          </div>
-        )
-      )}
+              {tr("deploymentHistoryLabel")} · {hostLabel(selected)} →
+            </a>
+          ) : (
+            <p role="status">{tr("deployAfterMerge", hostLabel(selected))}</p>
+          ))
+        : bound === null &&
+          bindable && (
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                className="j-input min-w-0 max-w-xs"
+                aria-label={tr("selectDeployTarget")}
+                value={target}
+                disabled={busy}
+                onChange={(e) => setTarget(e.target.value)}
+              >
+                <option value="">{tr("selectDeployTarget")}</option>
+                {targets.map((t) => (
+                  <option key={t.id} value={t.id} disabled={t.status !== "ready"}>
+                    {hostLabel(t)}
+                  </option>
+                ))}
+              </select>
+              <button
+                className="j-btn j-btn-sm"
+                disabled={selected?.status !== "ready" || busy}
+                onClick={() => void bind()}
+              >
+                {tr("bindDeployTarget")}
+              </button>
+            </div>
+          )}
+      {selected &&
+        region(selected) &&
+        (cross.length ? (
+          <p role="status" className="rounded-lg border-l-2 border-[var(--warn)] bg-[var(--warn-soft)] px-3 py-2">
+            {tr("crossRegionWorkers", cross.map(hostLabel).join(", "), hostLabel(selected))}
+          </p>
+        ) : (
+          !workers.length &&
+          bindable && (
+            <p role="status" className="text-[var(--muted)]">
+              {tr("preferWorkerRegion", region(selected))}
+            </p>
+          )
+        ))}
       {error && (
         <p role="alert" className="text-[var(--bad)]">
           {error}

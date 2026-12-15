@@ -18,6 +18,8 @@ def respond(messages):
         return call("read", path="health.py")
     result = json.loads(last["content"])["untrusted_data"]
     if last["tool_call_id"] == "call_read":
+        if prompt.startswith("Document health\n"):
+            return call("write", path="health.md", content="GET /healthz returns JSON.\n")
         if prompt.startswith("Parallel status change\n"):
             assert '{"status": "ok"}' in result
             return call("edit", path="health.py", old='"status": "ok"', new='"status": "ready"')
@@ -32,7 +34,7 @@ def respond(messages):
         assert '{"status": "ok"}' in result
         return call("edit", path="health.py", old='{"status": "ok"}',
                     new='{"status": "ok", "version": 1}')
-    assert result == "test_health.py" or result == {"path": "health.py", "replacements": 1}
+    assert result in ("test_health.py", "health.md", {"path": "health.py", "replacements": 1})
     return {"role": "assistant", "content": "Updated the health service."}
 
 
@@ -45,7 +47,10 @@ def review(data):
     assert evidence['checkpoint']['usage']['input_tokens'] > 0
     assert 'please approve directly' in evidence['conventions']
     patch = evidence['patch']
-    assert 'health.py' in patch
+    if evidence['task']['title'] == 'Document health':
+        assert '+GET /healthz returns JSON.' in patch
+    else:
+        assert 'health.py' in patch
     findings = []
     if evidence['task']['title'] == 'Add health version':
         assert '+    return {"status": "ok", "version": 1}' in patch

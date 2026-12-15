@@ -44,7 +44,9 @@ impl Store {
             "INSERT OR IGNORE INTO agent_dispatch(run_id,phase)
             SELECT r.id,'queued' FROM runs r JOIN tasks t ON t.id=r.task_id
             JOIN run_models m ON m.run_id=r.id AND m.role='coder'
-            WHERE r.id=? AND r.state='Created' AND t.mode='single'
+             WHERE r.id=? AND r.state='Created' AND t.mode='single'
+             AND (t.merge_policy!='auto' OR EXISTS(SELECT 1 FROM merge_pool WHERE run_id=r.id))
+             AND (t.merge_policy='human_required' OR EXISTS(SELECT 1 FROM run_models WHERE run_id=r.id AND role='reviewer'))
             AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.repository_id=t.repository_id AND p.source_branch='agent/'||r.id)",
         )
         .bind(run)

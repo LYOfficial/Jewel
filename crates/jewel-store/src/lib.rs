@@ -24,6 +24,8 @@ use thiserror::Error;
 
 mod agents;
 pub use agents::AgentClaim;
+mod merge_pool;
+pub use merge_pool::Candidate;
 mod models;
 pub use models::ModelSelection;
 mod releases;
@@ -676,6 +678,7 @@ impl Store {
         .await?;
         agents::migrate(&pool).await?;
         reviewer::migrate(&pool).await?;
+        merge_pool::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v2 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
@@ -1460,6 +1463,17 @@ impl Store {
                 }
             }
         }
+        if input.decision == "comment"
+            && matches!(input.body.trim(), "/hold" | "/unhold" | "/retest")
+        {
+            Self::pool_command(
+                &mut transaction,
+                input.pull_request_id,
+                &user.id,
+                input.body.trim(),
+            )
+            .await?;
+        }
         transaction.commit().await?;
         self.review(id).await
     }
@@ -1501,6 +1515,18 @@ impl Store {
         target_oid: &str,
         publish: impl FnOnce() -> Result<String, StoreError>,
     ) -> Result<PullRequestRecord, StoreError> {
+        self.merge_checked(id, source_oid, target_oid, None, publish)
+            .await
+    }
+
+    pub async fn merge_checked(
+        &self,
+        id: &str,
+        source_oid: &str,
+        target_oid: &str,
+        tree: Option<&str>,
+        publish: impl FnOnce() -> Result<String, StoreError>,
+    ) -> Result<PullRequestRecord, StoreError> {
         // Serialize review changes with the final Git CAS, including across server instances.
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let state: String = sqlx::query_scalar("SELECT state FROM pull_requests WHERE id = ?")
@@ -1524,13 +1550,17 @@ impl Store {
         .bind(target_oid)
         .fetch_one(&mut *transaction)
         .await?;
-        if approved == 0 || blocked > 0 {
+        let auto = Self::check_auto(&mut transaction, id, source_oid, target_oid, tree).await?;
+        if (!auto && approved == 0) || blocked > 0 {
             return Err(StoreError::InvalidTransition(
                 "current revisions require human approval and no outstanding changes".into(),
             ));
         }
         use jewel_core::RunState;
         let run = Self::pr_run(&mut transaction, id).await?;
+        if auto && run.is_none() {
+            return Err(StoreError::Conflict);
+        }
         if let Some(run) = &run {
             if !Self::review_ready(&mut transaction, run, id, source_oid, target_oid).await? {
                 transaction.commit().await?;
@@ -3705,6 +3735,117 @@ mod tests {
                 .await?;
         }
         Ok((store, path))
+    }
+
+    #[tokio::test]
+    async fn merge_pool_rechecks_the_queue_job_and_base_at_publication() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store.ensure_bootstrap_admin().await?;
+        let admin: String = sqlx::query_scalar("SELECT id FROM users WHERE is_superadmin=1")
+            .fetch_one(store.pool())
+            .await?;
+        sqlx::query("UPDATE tasks SET merge_policy='auto' WHERE id='task'")
+            .execute(store.pool())
+            .await?;
+        store
+            .set_repository_models("acme", "api", "model", Some("critic"), &admin)
+            .await?;
+        let check = vec!["python3".into(), "test.py".into()];
+        let verdict = serde_json::json!({"verdict":"approve","findings":[],"confidence":0.95});
+        let mut prs = Vec::new();
+        for id in ["one", "two"] {
+            store.create_run(id, "task").await?;
+            assert!(store.enqueue_agent(id, &admin).await.is_err());
+            assert!(store
+                .confirm_auto_merge(id, "other", &check, false)
+                .await
+                .is_err());
+            store.confirm_auto_merge(id, &admin, &check, false).await?;
+            assert!(store
+                .confirm_auto_merge(id, &admin, &["true".into()], false)
+                .await
+                .is_err());
+            store.enqueue_agent(id, &admin).await?;
+            let agent = store.claim_agent().await?.unwrap();
+            store
+                .publish_agent(&agent, || Ok((id.into(), "snapshot".into(), 0)))
+                .await?;
+            let claim = store.claim_review().await?.unwrap();
+            store
+                .finish_review(&claim, "base", &verdict, || true)
+                .await?;
+            prs.push(claim.pr_id);
+        }
+        let first = store.merge_candidate(&prs[0]).await?;
+        let second = store.merge_candidate(&prs[1]).await?;
+        assert_eq!(second.position, Some(2));
+        assert!(store.schedule_presubmit(&second, "tree2").await.is_err());
+        let (a, b) = tokio::join!(
+            store.schedule_presubmit(&first, "tree1"),
+            store.schedule_presubmit(&first, "tree1")
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let job = store.merge_candidate(&prs[0]).await?.job_id.unwrap();
+        assert!(store.required_job(&job).await?);
+        store.claim_job(&job).await?;
+        store.finish_job_attempt(&job, 1, true, None).await?;
+        for command in ["/hold", "/retest", "/unhold"] {
+            store
+                .create_review(
+                    command,
+                    &CreateReviewInput {
+                        pull_request_id: &prs[0],
+                        reviewer_id: &admin,
+                        source_oid: "one",
+                        target_oid: "base",
+                        decision: "comment",
+                        body: command,
+                    },
+                )
+                .await?;
+            assert!(store
+                .merge_checked(&prs[0], "one", "base", Some("tree1"), || panic!(
+                    "held or obsolete job"
+                ))
+                .await
+                .is_err());
+            if command == "/hold" {
+                assert_eq!(store.merge_candidates().await?[0].run_id, "two");
+            }
+        }
+        store.schedule_presubmit(&first, "tree1").await?;
+        let retry = store.merge_candidate(&prs[0]).await?.job_id.unwrap();
+        assert_ne!(job, retry);
+        store.claim_job(&retry).await?;
+        store.finish_job_attempt(&retry, 1, true, None).await?;
+        assert!(store
+            .merge_checked(&prs[0], "one", "base", Some("wrong"), || panic!(
+                "wrong tree"
+            ))
+            .await
+            .is_err());
+        store
+            .merge_checked(&prs[0], "one", "base", Some("tree1"), || {
+                Ok("newbase".into())
+            })
+            .await?;
+        let next = store.merge_candidates().await?.pop().unwrap();
+        assert_eq!(next.run_id, "two");
+        store.refresh_candidate(&next, "newbase").await?;
+        assert!(store.merge_candidates().await?.is_empty());
+        let review = store.claim_review().await?.unwrap();
+        store
+            .finish_review(&review, "newbase", &verdict, || true)
+            .await?;
+        let current = store.merge_candidate(&prs[1]).await?;
+        assert_eq!(current.target_oid, "newbase");
+        assert!(current.job_id.is_none());
+        assert!(store.schedule_presubmit(&next, "tree2").await.is_err());
+        store.schedule_presubmit(&current, "tree3").await?;
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! An administrator pins the required presubmit outside the proposed tree.
+//! Only a successful, platform-created job for the current review admits a merge.
+use super::{Store, StoreError};
+use serde::Serialize;
+use serde_json::json;
+use sqlx::{Sqlite, SqlitePool, Transaction};
+
+pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS merge_pool(
+        run_id TEXT PRIMARY KEY REFERENCES runs(id), command TEXT NOT NULL, held INTEGER NOT NULL DEFAULT 0,
+        review_id TEXT REFERENCES agent_reviews(id), job_id TEXT UNIQUE REFERENCES jobs(id), tree_oid TEXT,
+        queued_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(pool).await?;
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS merge_candidates AS
+        SELECT q.run_id,q.command,q.held,q.queued_at,p.repository_id,p.id pr_id,p.target_branch,
+            v.id review_id,v.source_oid,v.target_oid,j.id job_id,j.state job_state,q.tree_oid
+        FROM merge_pool q JOIN runs r ON r.id=q.run_id JOIN agent_dispatch a ON a.run_id=r.id
+        JOIN pull_requests p ON p.id=a.pr_id JOIN agent_reviews v ON v.pr_id=p.id AND v.run_id=r.id
+        LEFT JOIN jobs j ON j.id=q.job_id AND q.review_id=v.id
+        WHERE r.state='Reviewing' AND p.state='open' AND v.phase='approve'
+        AND v.rowid=(SELECT max(rowid) FROM agent_reviews WHERE run_id=r.id)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE VIEW IF NOT EXISTS merge_queue AS SELECT run_id,
+        row_number() OVER (PARTITION BY repository_id,target_branch ORDER BY queued_at,run_id) position
+        FROM merge_candidates WHERE held=0 AND coalesce(job_state,'') NOT IN ('failed','cancelled')")
+        .execute(pool).await?;
+    sqlx::query("CREATE TRIGGER IF NOT EXISTS retire_presubmit AFTER UPDATE OF state ON runs
+        WHEN OLD.state='Reviewing' AND NEW.state!='Reviewing' BEGIN
+        UPDATE jobs SET state='cancelled',finished_at=CURRENT_TIMESTAMP WHERE id=(SELECT job_id FROM merge_pool WHERE run_id=NEW.id) AND state IN ('queued','running');
+        UPDATE merge_pool SET job_id=NULL,review_id=NULL,tree_oid=NULL WHERE run_id=NEW.id AND NEW.state IN ('Rework','Paused'); END").execute(pool).await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow, Serialize)]
+pub struct Candidate {
+    pub run_id: String,
+    pub pr_id: String,
+    pub review_id: String,
+    pub source_oid: String,
+    pub target_oid: String,
+    pub job_id: Option<String>,
+    pub job_state: Option<String>,
+    pub tree_oid: Option<String>,
+    pub held: bool,
+    pub position: Option<i64>,
+    #[serde(skip)]
+    command: String,
+}
+
+impl Store {
+    pub async fn confirm_auto_merge(
+        &self,
+        run: &str,
+        actor: &str,
+        command: &[String],
+        held: bool,
+    ) -> Result<(), StoreError> {
+        if command.is_empty()
+            || command.len() > 64
+            || command[0].trim().is_empty()
+            || command[0].starts_with("__jewel_")
+            || command.iter().any(|s| s.contains('\0') || s.len() > 4096)
+        {
+            return Err(StoreError::InvalidValue(
+                "required presubmit command".into(),
+            ));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO merge_pool(run_id,command,held)
+            SELECT r.id,?,? FROM runs r JOIN tasks t ON t.id=r.task_id
+            JOIN run_models c ON c.run_id=r.id AND c.role='coder'
+            JOIN run_models v ON v.run_id=r.id AND v.role='reviewer' AND v.model_id!=c.model_id
+            WHERE r.id=? AND r.state='Created' AND t.mode='single' AND t.merge_policy='auto'
+            AND EXISTS (SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)",
+        )
+        .bind(json!(command).to_string())
+        .bind(held)
+        .bind(run)
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::InvalidTransition(
+                "expected a new auto Run with distinct pinned profiles".into(),
+            ));
+        }
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(
+                json!({"event":"merge.confirmed","run_id":run,"actor":actor,"held":held})
+                    .to_string(),
+            )
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn merge_candidates(&self) -> Result<Vec<Candidate>, StoreError> {
+        Ok(sqlx::query_as("SELECT c.*,q.position FROM merge_candidates c JOIN merge_queue q USING(run_id) WHERE q.position=1 ORDER BY queued_at,run_id")
+            .fetch_all(&self.pool).await?)
+    }
+
+    pub async fn merge_candidate(&self, pr: &str) -> Result<Candidate, StoreError> {
+        sqlx::query_as("SELECT c.*,q.position FROM merge_candidates c LEFT JOIN merge_queue q USING(run_id) WHERE pr_id=?")
+            .bind(pr)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn pool_run(&self, pr: &str) -> Result<Option<String>, StoreError> {
+        Ok(sqlx::query_scalar("SELECT q.run_id FROM merge_pool q JOIN agent_dispatch a ON a.run_id=q.run_id WHERE a.pr_id=?")
+            .bind(pr).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn schedule_presubmit(&self, c: &Candidate, tree: &str) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let check: Vec<String> = serde_json::from_str(&c.command)
+            .map_err(|_| StoreError::InvalidValue("presubmit".into()))?;
+        let commands = json!([
+            [
+                "__jewel_checkout__",
+                format!("agent/{}", c.run_id),
+                "",
+                "merge"
+            ],
+            [
+                "sh",
+                "-ec",
+                r#"test "$(git rev-parse HEAD)" = "$1"
+git checkout --detach "$2"
+git -c user.name=Jewel -c user.email=jewel@localhost merge --no-commit --no-ff "$1"
+test "$(git write-tree)" = "$3""#,
+                "jewel-presubmit",
+                c.source_oid,
+                c.target_oid,
+                tree
+            ],
+            check
+        ]);
+        let result=sqlx::query("INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,auto_assign,max_attempts)
+             SELECT ?,run_id,'Jewel required',?,?,'presubmit',1,1 FROM merge_candidates JOIN merge_queue USING(run_id) WHERE position=1 AND run_id=? AND review_id=? AND source_oid=? AND target_oid=? AND held=0 AND job_id IS NULL AND command=?")
+            .bind(&id).bind(format!("required-{id}")).bind(commands.to_string()).bind(&c.run_id).bind(&c.review_id).bind(&c.source_oid).bind(&c.target_oid).bind(&c.command).execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query("UPDATE merge_pool SET review_id=?,job_id=?,tree_oid=? WHERE run_id=?")
+            .bind(&c.review_id)
+            .bind(&id)
+            .bind(tree)
+            .bind(&c.run_id)
+            .execute(&mut *tx)
+            .await?;
+        let event = json!({"kind":"merge.testing","run_id":c.run_id,"source_oid":c.source_oid,"target_oid":c.target_oid,"job_id":id,"tree_oid":tree});
+        sqlx::query("INSERT INTO run_events(run_id,sequence,state,message) SELECT ?,coalesce(max(sequence),-1)+1,'Reviewing',? FROM run_events WHERE run_id=?").bind(&c.run_id).bind(event.to_string()).bind(&c.run_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn required_job(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND workflow_name='Jewel required' AND job_key='required-'||id)")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(super) async fn pool_command(
+        tx: &mut Transaction<'_, Sqlite>,
+        pr: &str,
+        actor: &str,
+        command: &str,
+    ) -> Result<(), StoreError> {
+        let run:Option<String>=sqlx::query_scalar("SELECT q.run_id FROM merge_pool q JOIN agent_dispatch a ON a.run_id=q.run_id WHERE a.pr_id=?").bind(pr).fetch_optional(&mut **tx).await?;
+        let Some(run) = run else { return Ok(()) };
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)",
+        )
+        .bind(actor)
+        .fetch_one(&mut **tx)
+        .await?
+        {
+            return Err(StoreError::InvalidTransition(
+                "administrator required".into(),
+            ));
+        }
+        if command == "/retest" {
+            Self::reset_test(tx, &run).await?;
+        } else {
+            sqlx::query("UPDATE merge_pool SET held=? WHERE run_id=?")
+                .bind(command == "/hold")
+                .bind(&run)
+                .execute(&mut **tx)
+                .await?;
+        }
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(
+                json!({"event":"merge.command","run_id":run,"actor":actor,"command":command})
+                    .to_string(),
+            )
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn reset_test(tx: &mut Transaction<'_, Sqlite>, run: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE jobs SET state='cancelled',finished_at=CURRENT_TIMESTAMP WHERE id=(SELECT job_id FROM merge_pool WHERE run_id=?) AND state IN ('queued','running')").bind(run).execute(&mut **tx).await?;
+        sqlx::query(
+            "UPDATE merge_pool SET job_id=NULL,review_id=NULL,tree_oid=NULL WHERE run_id=?",
+        )
+        .bind(run)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn refresh_candidate(&self, c: &Candidate, target: &str) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !Self::current_candidate(&mut tx, c).await? || target == c.target_oid {
+            return Err(StoreError::Conflict);
+        }
+        let run = Self::pr_run(&mut tx, &c.pr_id)
+            .await?
+            .ok_or(StoreError::Conflict)?;
+        Self::reset_test(&mut tx, &run.id).await?;
+        Self::review_ready(&mut tx, &run, &c.pr_id, &c.source_oid, target).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn current_candidate(
+        tx: &mut Transaction<'_, Sqlite>,
+        c: &Candidate,
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merge_candidates WHERE run_id=? AND pr_id=? AND review_id=? AND held=0 AND job_id IS ?)").bind(&c.run_id).bind(&c.pr_id).bind(&c.review_id).bind(&c.job_id).fetch_one(&mut **tx).await?)
+    }
+
+    pub async fn block_candidate(
+        &self,
+        c: &Candidate,
+        conflict: Option<Vec<String>>,
+    ) -> Result<(), StoreError> {
+        use jewel_core::RunState;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !Self::current_candidate(&mut tx, c).await? {
+            return Err(StoreError::Conflict);
+        }
+        if let Some(paths) = conflict {
+            let reason = json!({"kind":"merge_conflict","pull_request_id":c.pr_id,"source_oid":c.source_oid,"target_oid":c.target_oid,"paths":paths});
+            Self::transition_in(
+                &mut tx,
+                &c.run_id,
+                RunState::MergeConflict,
+                &reason.to_string(),
+            )
+            .await?;
+        }
+        Self::transition_in(
+            &mut tx,
+            &c.run_id,
+            RunState::NeedsHuman,
+            "automatic merge blocked; inspect the proposed change",
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn check_auto(
+        tx: &mut Transaction<'_, Sqlite>,
+        pr: &str,
+        source: &str,
+        target: &str,
+        tree: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let managed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merge_pool q JOIN agent_dispatch a ON q.run_id=a.run_id WHERE a.pr_id=?)").bind(pr).fetch_one(&mut **tx).await?;
+        if !managed && tree.is_none() {
+            return Ok(false);
+        }
+        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merge_candidates JOIN merge_queue USING(run_id) WHERE position=1 AND pr_id=? AND source_oid=? AND target_oid=? AND tree_oid=? AND held=0 AND job_state='succeeded')")
+            .bind(pr).bind(source).bind(target).bind(tree).fetch_one(&mut **tx).await?;
+        if !valid {
+            return Err(StoreError::InvalidTransition(
+                "merge pool requires a successful current presubmit".into(),
+            ));
+        }
+        Ok(true)
+    }
+}

@@ -59,6 +59,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 mod agents;
 mod checkpoints;
+mod merge_pool;
 mod model_wire;
 mod relay;
 mod releases;
@@ -239,6 +240,11 @@ async fn serve() -> Result<()> {
             get(list_reviews).post(create_review),
         )
         .route("/api/v1/pull-requests/{id}/merge", post(merge_pull_request))
+        .route(
+            "/api/v1/pull-requests/{id}/merge-pool",
+            get(merge_pool::status),
+        )
+        .route("/api/v1/runs/{id}/auto-merge", post(merge_pool::confirm))
         .route("/api/v1/tasks/{id}", get(get_task))
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
@@ -349,6 +355,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     tokio::spawn(agents::scheduler(store.clone()));
     tokio::spawn(reviewer::scheduler(store.clone()));
+    tokio::spawn(merge_pool::scheduler(store.clone()));
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port: u16 = std::env::var("JEWEL_HTTP_PORT")
         .ok()
@@ -3231,6 +3238,9 @@ async fn retry_job(
     Path(id): Path<String>,
     Json(request): Json<RetryJobRequest>,
 ) -> impl IntoResponse {
+    if let Err(response) = merge_pool::allow_manual_job(&store, &id).await {
+        return response;
+    }
     if request.force {
         let _ = store.append_audit(&format!("job.retry.force:{id}")).await;
     }
@@ -3252,6 +3262,9 @@ async fn execute_job(
     Path(id): Path<String>,
     Json(mut request): Json<JobExecutionRequest>,
 ) -> impl IntoResponse {
+    if let Err(response) = merge_pool::allow_manual_job(&store, &id).await {
+        return response;
+    }
     let job = match store.job(&id).await {
         Ok(job) => job,
         Err(error) => return store_error(error),
@@ -3557,7 +3570,12 @@ async fn run_job_steps(
                 false,
                 HashMap::new(),
             ));
-            let mut clone = vec!["git".into(), "clone".into(), "--single-branch".into()];
+            let mut clone = vec!["git".into(), "clone".into()];
+            // A merge check also needs the new target tip, even when it is not
+            // an ancestor of the Agent branch. Ordinary checkouts stay narrow.
+            if argv.get(3).map(String::as_str) != Some("merge") {
+                clone.push("--single-branch".into());
+            }
             if !reference.is_empty() {
                 clone.extend(["--branch".into(), reference]);
             }

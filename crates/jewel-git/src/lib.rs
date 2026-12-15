@@ -534,13 +534,13 @@ fn prepare_commit(
     result
 }
 
-pub fn merge_bare_ref(
+/// Calculate the tree that would land on the target without publishing a ref.
+pub fn merge_tree(
     repo: &Path,
     source_branch: &str,
     target_branch: &str,
     expected_source: &str,
     expected_target: &str,
-    message: &str,
 ) -> Result<String, GitError> {
     validate_branch(source_branch)?;
     validate_branch(target_branch)?;
@@ -592,14 +592,63 @@ pub fn merge_bare_ref(
             .collect();
         return Err(GitError::MergeConflict(paths));
     }
+    Ok(tree.to_owned())
+}
+
+pub fn merge_bare_ref(
+    repo: &Path,
+    source_branch: &str,
+    target_branch: &str,
+    expected_source: &str,
+    expected_target: &str,
+    message: &str,
+) -> Result<String, GitError> {
+    let tree = merge_tree(
+        repo,
+        source_branch,
+        target_branch,
+        expected_source,
+        expected_target,
+    )?;
+    publish_merge(
+        repo,
+        source_branch,
+        target_branch,
+        expected_source,
+        expected_target,
+        &tree,
+        message,
+    )
+}
+
+/// Only publish the exact prospective tree verified by the platform's presubmit.
+pub fn publish_merge(
+    repo: &Path,
+    source_branch: &str,
+    target_branch: &str,
+    source: &str,
+    target: &str,
+    tree: &str,
+    message: &str,
+) -> Result<String, GitError> {
+    validate_branch(source_branch)?;
+    validate_branch(target_branch)?;
+    if [source, target, tree]
+        .iter()
+        .any(|oid| !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(GitError::InvalidRef);
+    }
+    let source_ref = format!("refs/heads/{source_branch}");
+    let target_ref = format!("refs/heads/{target_branch}");
     let commit = Command::new("git")
         .args([
             "commit-tree",
             tree,
             "-p",
-            &target,
+            target,
             "-p",
-            &source,
+            source,
             "-m",
             message,
         ])
@@ -624,6 +673,49 @@ pub fn merge_bare_ref(
         return Err(GitError::CasRejected);
     }
     Ok(new_oid)
+}
+
+/// Inspect actual paths and modes rather than parsing quoted diff headers.
+pub fn changed_text_paths(repo: &Path, base: &str, tree: &str) -> Result<Vec<String>, GitError> {
+    for oid in [base, tree] {
+        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(GitError::InvalidRef);
+        }
+    }
+    let output = git_output(
+        repo,
+        "diff",
+        &[
+            "--no-ext-diff",
+            "--no-renames",
+            "--raw",
+            "-z",
+            base,
+            tree,
+            "--",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(GitError::NotFound);
+    }
+    let mut fields = output.stdout.split(|&b| b == 0);
+    let mut paths = Vec::new();
+    while let Some(header) = fields.next().filter(|h| !h.is_empty()) {
+        let header = std::str::from_utf8(header).map_err(|_| GitError::InvalidPath)?;
+        if !matches!(header.split_whitespace().nth(1), Some("100644" | "100755"))
+            || paths.len() >= 16
+        {
+            return Err(GitError::InvalidPath);
+        }
+        let path = std::str::from_utf8(fields.next().ok_or(GitError::InvalidPath)?)
+            .map_err(|_| GitError::InvalidPath)?;
+        validate_relative_path(path)?;
+        paths.push(path.to_owned());
+    }
+    if paths.is_empty() {
+        return Err(GitError::InvalidPath);
+    }
+    Ok(paths)
 }
 
 /// Produce a bounded unified diff between two branch heads in a bare repository.

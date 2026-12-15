@@ -80,10 +80,21 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/deployments/{id}/status` | Reconcile deployment state from the target node journal |
 | POST | `/api/v1/deployments/{id}/cancel` | Cancel a running node deployment |
 | POST | `/api/v1/deployments/{id}/renew` | Renew the node deployment lease |
+| GET | `/api/v1/deployments/{id}/expose` | Read permitted `{host, port, tls}` entries from the current healthy managed release |
+| GET/POST | `/api/v1/proxy` | List targets and domain status or approve one deployment declaration |
+| POST | `/api/v1/proxy/{host}` | Enable, disable or delete an approved hostname by generation |
 | GET | `/git/{owner}/{repo}[.git]/info/refs?service=git-upload-pack` | Git Smart HTTP advertisement |
 | POST | `/git/{owner}/{repo}[.git]/git-upload-pack` | Git Smart HTTP fetch transport |
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
+
+### Domains and certificates
+
+All three endpoints require a superadmin session after password rotation. The list returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. `current` refers to the deployment; `active` reports route eligibility, not upstream health. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+
+POST `{"hostname":"api.apps.example.org","port":8080,"deployment_id":"…","source":"acme-http01"}` to `/api/v1/proxy`. For `custom`, also send the PEM `chain` and `private_key` over a secure connection (combined limit 128 KiB). For HTTP use `none`. The source must match the declared TLS mode. A successful approval returns `{"ok":true}`; poll the list for asynchronous issuance. A declaration mismatch returns 403; conflicting approvals, deployments or DNS records return 409.
+
+For subsequent changes POST `{"generation":"…","action":"disable"}` using the current `generation`. Actions: `enable`, `disable`, `delete`. On 409, refresh before deciding whether to retry. Deletion removes the stored certificate for this host. See [operations](OPERATIONS.md#application-domains).
 
 ### Container operations
 

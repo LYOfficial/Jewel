@@ -5,6 +5,7 @@ import { Icon, type IconName } from "./Icon";
 import { subscribe } from "./replay";
 import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
+import { ProxyPanel } from "./ProxyPanel";
 
 type Repository = {
   id: string;
@@ -2996,10 +2997,15 @@ function ServersPage({
         description="通过 SSH 纳管，既可以作为 Agent 工作机，也可以作为部署目标。"
         action={
           data.identity?.is_superadmin && (
-            <button className="j-btn j-btn-primary" onClick={onAdd}>
-              <Icon name="plus" size={16} />
-              添加服务器
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <a className="j-btn" href="#/servers/proxy">
+                域名与证书
+              </a>
+              <button className="j-btn j-btn-primary" onClick={onAdd}>
+                <Icon name="plus" size={16} />
+                添加服务器
+              </button>
+            </div>
           )
         }
       />
@@ -4616,6 +4622,12 @@ export default function JewelApp() {
       );
   else if (path === "/servers")
     content = <ServersPage data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
+  else if (path === "/servers/proxy")
+    content = data.identity?.is_superadmin ? (
+      <ProxyPanel api={api} servers={data.servers} />
+    ) : (
+      <Empty title="需要超级管理员权限" />
+    );
   else if (/^\/servers\/[^/]+\/engine$/.test(path)) {
     const server = data.servers.find((s) => s.id === path.split("/")[2] && s.role === "deploy");
     content =

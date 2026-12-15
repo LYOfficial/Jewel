@@ -503,6 +503,8 @@ pub enum DeployStrategy {
 pub struct DeployConfig {
     pub strategy: DeployStrategy,
     #[serde(default)]
+    pub expose: Vec<Exposure>,
+    #[serde(default)]
     pub project_dir: Option<String>,
     #[serde(default)]
     pub project_name: Option<String>,
@@ -557,9 +559,18 @@ pub enum HealthCheckConfig {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Exposure {
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct GeneratedDeploymentPlan {
     pub strategy: DeployStrategy,
+    pub expose: Vec<Exposure>,
     pub steps: Vec<DeployCommandConfig>,
     pub rollback_steps: Vec<DeployCommandConfig>,
     pub health: Option<HealthCheckConfig>,
@@ -608,6 +619,17 @@ pub fn generate_deployment_plan(
     }
     validate_commands(&config.commands, "commands")?;
     validate_commands(&config.rollback_commands, "rollback_commands")?;
+    let mut hosts = std::collections::HashSet::new();
+    for entry in &config.expose {
+        if entry.host.is_empty()
+            || entry.host.len() > 253
+            || entry.port <= 1023
+            || !hosts.insert(entry.host.trim_end_matches('.').to_ascii_lowercase())
+            || hosts.len() > 32
+        {
+            return Err(DeploymentConfigError::InvalidField("deploy.expose".into()));
+        }
+    }
     let mut steps = Vec::new();
     match config.strategy {
         DeployStrategy::Compose => {
@@ -689,6 +711,7 @@ pub fn generate_deployment_plan(
     steps.extend(config.commands);
     Ok(GeneratedDeploymentPlan {
         strategy: config.strategy,
+        expose: config.expose,
         steps,
         rollback_steps: config.rollback_commands,
         health: config.health,

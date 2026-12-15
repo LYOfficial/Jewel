@@ -63,6 +63,7 @@ mod checkpoints;
 mod merge_pool;
 mod model_probe;
 mod model_wire;
+mod proxy;
 mod relay;
 mod releases;
 mod reviewer;
@@ -151,7 +152,11 @@ async fn serve() -> Result<()> {
             }
         }
     }
+    let proxy = proxy::start(&store).await?;
     let app = Router::new()
+        .route("/api/v1/proxy", get(proxy::list).post(proxy::create))
+        .route("/api/v1/proxy/{host}", post(proxy::change))
+        .route("/api/v1/deployments/{id}/expose", get(proxy::proposals))
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/readyz", get(|| async { Json(json!({"status":"ready"})) }))
         .route("/metrics", get(metrics))
@@ -357,6 +362,7 @@ async fn serve() -> Result<()> {
         .route("/_next/{*path}", get(next_asset))
         .route("/assets/{*path}", get(asset))
         .fallback(get(index))
+        .layer(axum::Extension(proxy))
         .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(

@@ -10,6 +10,7 @@ anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
 hex.workspace = true
+instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
 jewel-actions = { path = "../jewel-actions" }
 jewel-agent-bridge = { path = "../jewel-agent-bridge" }
 jewel-gateway = { path = "../jewel-gateway" }
@@ -17,6 +18,7 @@ clap.workspace = true
 jewel-core = { path = "../jewel-core" }
 jewel-git = { path = "../jewel-git" }
 jewel-node = { path = "../jewel-node" }
+jewel-proxy = { path = "../jewel-proxy" }
 jewel-ssh = { path = "../jewel-ssh" }
 jewel-store = { path = "../jewel-store" }
 rust-embed.workspace = true

@@ -573,4 +573,9 @@ docker compose up -d --wait demo-engine >/dev/null
 docker save python:3.11-slim | docker compose exec -T demo-engine docker load >/dev/null
 printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"
 python3 scripts/test-deploy-recovery.py compose "$revision"
+echo "[16/16] issue HTTPS via Pebble and proxy the loopback-only release over SSH"
+docker compose up -d pebble >/dev/null
+docker compose cp pebble:/test/certs/pebble.minica.pem "$demo_dir/pebble.pem"
+docker compose exec -T jewel sh -ec 'cat > /data/pebble.minica.pem' < "$demo_dir/pebble.pem"
+printf '%s\n' "$session" | python3 scripts/test-proxy.py "$BASE_URL" "$deployment_id"
 echo "E2E demo passed (implemented scenarios only)"

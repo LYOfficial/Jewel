@@ -1,5 +1,12 @@
 # Jewel 状态
 
+## 2026-12-15 受管域名、SSH 上游和 HTTPS
+
+- **已实现**：独立的可选 HTTP/HTTPS 监听、域名后缀与地址核对、部署声明和管理员审批、SSH 回环上游、热更新、Web 域名管理、自定义 PEM、ACME HTTP-01、加密持久化与续期退避。同仓同配置成功发布继承审批；跨仓或配置变更须先删除审批。
+- **未实现**：DNS-01、细分权限、路径与访问策略、域名验证触发回滚、请求速率和指标、整机性能验收。第 15 步 OAuth 迁入尚缺。**已知问题**：每台部署机仅最后一次成功发布可供审批，DNS 仅在审批时检查，端口占用依赖部署机可信。模拟 CA 不代表公网签发。
+- **测试结果**：Rust 工作区构建、101 项测试、Clippy、格式检查、Web 类型与构建、双协议 Gateway 通过；数据库验证续期边界、失败保留旧证书、停用丢弃过期结果、连续发布和跨仓隔离。隔离 Compose 已实测第 1–14、16 步，包括 Pebble 签发、HTTP/1.1、HTTP/2、WebSocket、SSE、转发头、请求体限制、部署机监听核对及重启恢复。
+- **演示命令**：`sh scripts/e2e-demo.sh`、`cargo test -p jewel-store release_requires_publication`。配置见[运维文档](OPERATIONS.md#application-domains)，管理界面 `#/servers/proxy`。
+
 ## 2026-12-15 Compose 部署前回环检查
 
 - **已实现**：受管与手动生成的 Compose 计划均要求目标节点声明 `compose_preflight=1`。节点在首个步骤前展开配置及全部 profile，拒绝隐式或非回环发布、主机网络与无效配置。检查通过后从内存向 CLI 传递同一份配置。预检失败记录 `preflight`，不执行部署或回滚脚本。

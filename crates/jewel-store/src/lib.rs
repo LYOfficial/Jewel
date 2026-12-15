@@ -28,7 +28,9 @@ pub use agents::AgentClaim;
 mod merge_pool;
 pub use merge_pool::Candidate;
 mod models;
+mod proxy;
 pub use models::ModelSelection;
+pub use proxy::ProxyRoute;
 mod releases;
 pub use releases::{ManagedRelease, ReleaseOutcome};
 mod reviewer;
@@ -672,6 +674,7 @@ impl Store {
         adaptation::migrate(&pool).await?;
         reviewer::migrate(&pool).await?;
         merge_pool::migrate(&pool).await?;
+        proxy::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v4 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
@@ -1967,6 +1970,9 @@ impl Store {
                 "SSH transfer: Git archive, SHA-256 verified chunks",
             )
             .await?;
+        } else {
+            proxy::check_release(&mut transaction, &current.server_id, &current.run_id, None)
+                .await?;
         }
         transaction.commit().await?;
         self.deployment(id).await

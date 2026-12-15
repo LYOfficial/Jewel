@@ -52,6 +52,30 @@ scripts, host processes, or custom network drivers. Prefer Docker Engine 28+
 and restrict ingress at the network perimeter: older engines could expose
 loopback publications to adjacent hosts. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/).
 
+## Application domains
+
+The application proxy is off by default. It has its own listeners, separate from the forge. Set `JEWEL_PUBLIC_BASE_URL` to the forge URL, provide a stable `JEWEL_MASTER_KEY` and `JEWEL_SSH_PRIVATE_KEY` path, and allow SSH forwarding to the intended loopback port on the pinned deployment node. Example Compose override for the Jewel service:
+
+```yaml
+services:
+  jewel:
+    environment:
+      JEWEL_PROXY_ENABLED: '1'
+      JEWEL_PROXY_HTTP: 0.0.0.0:8081
+      JEWEL_PROXY_HTTPS: 0.0.0.0:8443
+      JEWEL_PROXY_SUFFIXES: '*.apps.example.org'
+      JEWEL_PROXY_ADDRESSES: '192.0.2.10'
+    ports: ['80:8081', '443:8443']
+```
+
+Replace the example suffix and address. Use comma-separated lists. A bare suffix also permits its apex. All A/AAAA answers at approval must match configured ingress addresses, or addresses resolved for the forge hostname if `JEWEL_PROXY_ADDRESSES` is omitted. Use ASCII DNS names; IDNs and the forge hostname are reserved. Without explicit listener settings the proxy binds to `127.0.0.1:8081` and `127.0.0.1:8443`.
+
+Add `expose: [{host: api.apps.example.org, port: 8080, tls: true}]` under `deploy` in `.jewel/jewel.yml`. Start the application on `127.0.0.1:8080` on the target. Ports must be 1024–32767 and cannot overlap SSH, 2222, the proxy or forge ports. Complete a managed release, then approve the declaration in **服务器池 → 域名与证书**. The same repository and identical deployment config digest can advance on a successful release. Delete approvals before switching repositories, changing the config or executing a manual plan on that node. Disabling preserves the reservation.
+
+Use a matching PEM chain and private key over HTTPS, or enable HTTP-01 after accepting the CA terms (`JEWEL_ACME_AGREE_TOS=1`). The default `JEWEL_ACME_DIRECTORY` is Let's Encrypt **staging**; those certificates are not publicly trusted. Set the production directory explicitly for production issuance. Forward external TCP 80 and 443 to the ingress; only the demo uses Pebble and `JEWEL_ACME_ROOT`. Check DNS, port 80 and CA connectivity on failure. Renewals start 30 days before expiry, with backoff from five minutes to one day on failure. A still-valid certificate remains in use. Back up the database and master key separately.
+
+Requests are limited to 2 MiB and 16 concurrent requests per upstream. A 502 indicates an SSH or application connection failure; check the enrolled host key, SSH forwarding policy and application health. A 503 can indicate exhausted capacity; a 504 indicates response headers took over 30 seconds.
+
 ## Backup and restore
 
 Stop the service before restoring. Backups contain `jewel.db`, bare repositories

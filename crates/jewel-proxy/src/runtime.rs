@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! HTTP ingress is deliberately separate from the forge API router.
+use crate::{validate_hostname, ProxyEngine};
+use anyhow::{ensure, Result};
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Version},
+    response::{IntoResponse, Response},
+};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::conn::auto,
+};
+use jewel_ssh::{LoopbackSession, SshConnectOptions};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+    sync::{Mutex, Semaphore},
+    time::timeout,
+};
+use tokio_rustls::{
+    rustls::{
+        self,
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+        server::ResolvesServerCertUsingSni,
+        sign::CertifiedKey,
+    },
+    TlsAcceptor,
+};
+
+pub struct Certificate {
+    key: CertifiedKey,
+    pub expires: i64,
+}
+
+impl Certificate {
+    pub fn parse(host: &str, chain: &[u8], private: &[u8]) -> Result<Self> {
+        let certs = CertificateDer::pem_slice_iter(chain).collect::<Result<Vec<_>, _>>()?;
+        let private = PrivateKeyDer::from_pem_slice(private)?;
+        let key = CertifiedKey::new(
+            certs,
+            rustls::crypto::ring::sign::any_supported_type(&private)?,
+        );
+        key.keys_match()?;
+        ResolvesServerCertUsingSni::new().add(host, key.clone())?;
+        let (_, leaf) = x509_parser::parse_x509_certificate(key.end_entity_cert()?.as_ref())
+            .map_err(|_| anyhow::anyhow!("invalid certificate"))?;
+        ensure!(
+            leaf.validity().is_valid(),
+            "certificate is not currently valid"
+        );
+        let expires = leaf.validity().not_after.timestamp();
+        Ok(Self { key, expires })
+    }
+}
+
+pub struct Site {
+    pub hostname: String,
+    pub ssh: SshConnectOptions,
+    pub port: u16,
+    pub certificate: Option<Certificate>,
+}
+
+struct Backend {
+    ssh: SshConnectOptions,
+    port: u16,
+    session: Mutex<Option<Arc<LoopbackSession>>>,
+    permits: Arc<Semaphore>,
+}
+
+impl Backend {
+    async fn session(&self) -> Result<Arc<LoopbackSession>> {
+        let mut guard = self.session.lock().await;
+        if let Some(session) = guard.as_ref().filter(|s| !s.is_closed()) {
+            return Ok(session.clone());
+        }
+        let session = Arc::new(LoopbackSession::connect(self.ssh.clone()).await?);
+        *guard = Some(session.clone());
+        Ok(session)
+    }
+}
+
+#[derive(Default)]
+struct Snapshot {
+    routes: HashMap<String, (Arc<Backend>, bool)>,
+    tls: Option<TlsAcceptor>,
+}
+
+#[derive(Default)]
+pub struct Engine {
+    snapshot: RwLock<Snapshot>,
+    challenges: RwLock<HashMap<String, (String, String)>>,
+}
+
+impl ProxyEngine for Engine {
+    fn name(&self) -> &'static str {
+        "hyper"
+    }
+}
+
+impl Engine {
+    pub fn replace(&self, sites: Vec<Site>) -> Result<()> {
+        let mut next = Snapshot::default();
+        let mut resolver = ResolvesServerCertUsingSni::new();
+        let previous = self.snapshot.read().unwrap();
+        for site in sites {
+            let host = validate_hostname(&site.hostname)?;
+            ensure!(
+                site.port > 1023 && site.port != site.ssh.server.port,
+                "reserved port"
+            );
+            site.ssh.server.validate()?;
+            let tls = site.certificate.is_some();
+            if let Some(cert) = site.certificate {
+                resolver.add(&host, cert.key)?;
+            }
+            let backend = next
+                .routes
+                .values()
+                .chain(previous.routes.values())
+                .map(|(b, _)| b)
+                .find(|b| {
+                    b.ssh.server == site.ssh.server
+                        && b.ssh.private_key_path == site.ssh.private_key_path
+                        && b.port == site.port
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    Arc::new(Backend {
+                        ssh: site.ssh,
+                        port: site.port,
+                        session: Mutex::new(None),
+                        permits: Arc::new(Semaphore::new(16)),
+                    })
+                });
+            ensure!(
+                next.routes.insert(host, (backend, tls)).is_none(),
+                "duplicate route"
+            );
+        }
+        drop(previous);
+        // ADR 0009: the binary uses ring consistently, including the ACME client.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver));
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        next.tls = Some(TlsAcceptor::from(Arc::new(cfg)));
+        *self.snapshot.write().unwrap() = next;
+        Ok(())
+    }
+
+    pub fn challenge(&self, host: &str, token: &str, answer: &str) {
+        self.challenges
+            .write()
+            .unwrap()
+            .insert(host.into(), (token.into(), answer.into()));
+    }
+    pub fn clear_challenge(&self, host: &str) {
+        self.challenges.write().unwrap().remove(host);
+    }
+
+    pub async fn listen(self: Arc<Self>, listener: TcpListener, tls: bool) -> std::io::Result<()> {
+        let limit = Arc::new(Semaphore::new(256));
+        loop {
+            let permit = limit.clone().acquire_owned().await.unwrap();
+            let (socket, peer) = listener.accept().await?;
+            let engine = self.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if tls {
+                    let Some(acceptor) = engine.snapshot.read().unwrap().tls.clone() else {
+                        return;
+                    };
+                    if let Ok(Ok(stream)) =
+                        timeout(Duration::from_secs(5), acceptor.accept(socket)).await
+                    {
+                        let Some(sni) = stream.get_ref().1.server_name().map(str::to_owned) else {
+                            return;
+                        };
+                        engine.serve(stream, peer, Some(sni)).await;
+                    }
+                } else {
+                    engine.serve(socket, peer, None).await;
+                }
+            });
+        }
+    }
+
+    async fn serve<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        self: Arc<Self>,
+        stream: T,
+        peer: SocketAddr,
+        sni: Option<String>,
+    ) {
+        let mut builder = auto::Builder::new(TokioExecutor::new());
+        builder
+            .http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(8))
+            .max_buf_size(32768);
+        builder
+            .http2()
+            .max_header_list_size(32768)
+            .max_concurrent_streams(16);
+        let service = service_fn(move |request| {
+            let engine = self.clone();
+            let sni = sni.clone();
+            async move {
+                let result = engine.handle(request, peer, sni.as_deref()).await;
+                Ok::<_, Infallible>(result.unwrap_or_else(IntoResponse::into_response))
+            }
+        });
+        let _ = builder
+            .serve_connection_with_upgrades(TokioIo::new(stream), service)
+            .await;
+    }
+
+    async fn handle(
+        &self,
+        mut req: Request<Incoming>,
+        peer: SocketAddr,
+        sni: Option<&str>,
+    ) -> Result<Response, StatusCode> {
+        let host = authority(&req).ok_or(StatusCode::BAD_REQUEST)?;
+        if sni.is_some_and(|name| !name.eq_ignore_ascii_case(&host)) {
+            return Err(StatusCode::MISDIRECTED_REQUEST);
+        }
+        if let Some(token) = req
+            .uri()
+            .path()
+            .strip_prefix("/.well-known/acme-challenge/")
+        {
+            let challenges = self.challenges.read().unwrap();
+            let (_, answer) = challenges
+                .get(&host)
+                .filter(|(key, _)| key == token && req.method() == Method::GET)
+                .ok_or(StatusCode::NOT_FOUND)?;
+            return Ok(answer.clone().into_response());
+        }
+        let (backend, tls) = self
+            .snapshot
+            .read()
+            .unwrap()
+            .routes
+            .get(&host)
+            .cloned()
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if tls && sni.is_none() {
+            let target = format!(
+                "https://{host}{}",
+                req.uri().path_and_query().ok_or(StatusCode::BAD_REQUEST)?
+            );
+            return Ok(
+                (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, target)]).into_response(),
+            );
+        }
+        if tls != sni.is_some() {
+            return Err(StatusCode::MISDIRECTED_REQUEST);
+        }
+        let permit = backend
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let start = Instant::now();
+        let upgrade = if req.method() == Method::GET && is_websocket(req.headers()) {
+            Some(hyper::upgrade::on(&mut req))
+        } else {
+            None
+        };
+        let (mut parts, incoming) = req.into_parts();
+        let bytes = timeout(
+            Duration::from_secs(20),
+            to_bytes(Body::new(incoming), 2 * 1024 * 1024),
+        )
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        parts.uri = parts
+            .uri
+            .path_and_query()
+            .ok_or(StatusCode::BAD_REQUEST)?
+            .as_str()
+            .parse()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        parts.version = Version::HTTP_11;
+        strip(&mut parts.headers, upgrade.is_some());
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::EXPECT);
+        let host_value = HeaderValue::from_str(&host).map_err(|_| StatusCode::BAD_REQUEST)?;
+        parts.headers.insert(header::HOST, host_value.clone());
+        parts.headers.insert("x-forwarded-host", host_value);
+        parts.headers.insert(
+            "x-forwarded-proto",
+            HeaderValue::from_static(if tls { "https" } else { "http" }),
+        );
+        parts.headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_str(&peer.ip().to_string()).unwrap(),
+        );
+        if upgrade.is_none() {
+            parts
+                .headers
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        let request = Request::from_parts(parts, Body::from(bytes));
+        let connect = async {
+            let session = backend.session().await?;
+            let stream = session.open(backend.port).await?;
+            let (sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+            Ok::<_, anyhow::Error>((sender, conn, session))
+        };
+        let (mut sender, conn, session) = timeout(Duration::from_secs(5), connect)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let permit = Arc::new(permit);
+        let guard = (permit.clone(), session.clone());
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _ = conn.with_upgrades().await;
+        });
+        let mut res = timeout(Duration::from_secs(30), sender.send_request(request))
+            .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let switched = res.status() == StatusCode::SWITCHING_PROTOCOLS;
+        if switched {
+            let client = upgrade
+                .filter(|_| is_websocket(res.headers()))
+                .ok_or(StatusCode::BAD_GATEWAY)?;
+            let server = hyper::upgrade::on(&mut res);
+            tokio::spawn(async move {
+                let _guard = (session, permit);
+                if let Ok((a, b)) = tokio::try_join!(client, server) {
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b))
+                            .await;
+                }
+            });
+        }
+        strip(res.headers_mut(), switched);
+        tracing::info!(%host, status=res.status().as_u16(), elapsed_ms=start.elapsed().as_millis(), "proxy response");
+        Ok(res.map(Body::new))
+    }
+}
+
+fn authority<B>(req: &Request<B>) -> Option<String> {
+    if req.method() == Method::CONNECT
+        || !req.uri().path().starts_with('/')
+        || req.headers().get_all(header::HOST).iter().count() > 1
+    {
+        return None;
+    }
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .map(|v| v.to_str())
+        .transpose()
+        .ok()?;
+    let raw = match req.uri().authority() {
+        Some(a)
+            if req.version() == Version::HTTP_2
+                && host.is_none_or(|s| a.as_str().eq_ignore_ascii_case(s)) =>
+        {
+            a.as_str()
+        }
+        None => host?,
+        _ => return None,
+    };
+    if raw.contains('@') {
+        return None;
+    }
+    let a = raw.parse::<hyper::http::uri::Authority>().ok()?;
+    if raw.contains(':') && a.port_u16().is_none() {
+        return None;
+    }
+    validate_hostname(a.host()).ok()
+}
+
+fn is_websocket(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && headers.get_all(header::CONNECTION).iter().any(|v| {
+            v.to_str().is_ok_and(|s| {
+                s.split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        })
+}
+
+fn strip(headers: &mut HeaderMap, websocket: bool) {
+    let mut remove = vec![];
+    for field in headers.get_all(header::CONNECTION) {
+        for token in field.as_bytes().split(|b| *b == b',') {
+            if let Ok(name) = header::HeaderName::from_bytes(token.trim_ascii()) {
+                remove.push(name);
+            }
+        }
+    }
+    for name in headers.keys() {
+        if name.as_str().starts_with("x-forwarded-") {
+            remove.push(name.clone());
+        }
+    }
+    for name in remove {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "forwarded",
+        "x-real-ip",
+    ] {
+        headers.remove(name);
+    }
+    if websocket {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
+}

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Replace the domain; Caddy obtains the certificate automatically.
+jewel.example.org {
+	@internal path /metrics /metrics/*
+	respond @internal 404
+
+	# Access logging is disabled: OAuth callbacks contain single-use codes.
+	reverse_proxy 127.0.0.1:3000 {
+		flush_interval -1
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 11m
+		}
+	}
+}

@@ -777,6 +777,50 @@ impl Store {
         Ok(())
     }
 
+    /// Probe a running or stopped instance without migrating it. Sample one
+    /// envelope per credential family, including on older schemas. Only the
+    /// authentication result leaves the store, never a credential or row ID.
+    pub async fn diagnose_database(
+        path: &Path,
+        key: Option<&MasterKey>,
+    ) -> Result<bool, StoreError> {
+        use sqlx::{Connection, SqliteConnection};
+        let options = SqliteConnectOptions::new().filename(path).read_only(true);
+        let mut db = SqliteConnection::connect_with(&options).await?;
+        let mut tx = db.begin().await?;
+        sqlx::query("SELECT state FROM runs LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(key) = key else { return Ok(false) };
+        for (table, column, query) in [
+            ("server_keys", "ciphertext", "SELECT 'server-key:'||server_id, ciphertext FROM server_keys LIMIT 1"),
+            ("personal_ssh_keys", "ciphertext", "SELECT 'personal-ssh:'||user_id||':'||id, ciphertext FROM personal_ssh_keys LIMIT 1"),
+            ("oauth_clients", "secret", "SELECT 'oauth:'||provider||':'||client_id, secret FROM oauth_clients LIMIT 1"),
+            ("import_queue", "secret", "SELECT job_id, secret FROM import_queue LIMIT 1"),
+            ("proxy_hosts", "certificate", "SELECT 'proxy:'||hostname, certificate FROM proxy_hosts WHERE certificate IS NOT NULL LIMIT 1"),
+            ("acme_accounts", "credentials", "SELECT 'acme:'||directory, credentials FROM acme_accounts LIMIT 1"),
+            ("model_profiles", "api_key_ciphertext", "SELECT 'model-profile-api-key', CAST(api_key_ciphertext AS BLOB) FROM model_profiles WHERE api_key_ciphertext<>'' LIMIT 1"),
+        ] {
+            if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)")
+                .bind(table).bind(column).fetch_one(&mut *tx).await? {
+                continue;
+            }
+            if let Some((aad, mut blob)) = sqlx::query_as::<_, (String, Vec<u8>)>(query)
+                .fetch_optional(&mut *tx).await? {
+                if table == "model_profiles" {
+                    let Ok(decoded) = URL_SAFE_NO_PAD.decode(blob) else { return Ok(false) };
+                    blob = decoded;
+                }
+                if key.open(&blob, aad.as_bytes()).is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+        tx.commit().await?;
+        db.close().await?;
+        Ok(true)
+    }
+
     /// A single read snapshot, with no repository, user or job identifiers.
     pub async fn activity_counts(&self) -> Result<ActivityCounts, StoreError> {
         // Aggregate each table independently. Per-token balances include live

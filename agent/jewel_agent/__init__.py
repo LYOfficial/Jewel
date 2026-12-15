@@ -12,5 +12,11 @@ from .harness import (
     select_candidates,
 )
 from .loop import HttpModel, MockModel, run_loop
-from .tools import WorkspaceTools
 from .policy import ToolPolicy
+from .tools import WorkspaceTools
+
+__all__ = [
+    'AdaptationReport', 'AgentEvent', 'BenchCase', 'CatalogRule', 'EventKind', 'HarnessProfile',
+    'HttpModel', 'MockModel', 'ToolPolicy', 'WorkspaceTools', 'adapt_model', 'canonical_event',
+    'load_catalog', 'load_profiles', 'run_loop', 'select_candidates',
+]

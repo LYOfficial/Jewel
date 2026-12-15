@@ -13,7 +13,7 @@ use std::{
 };
 
 const LOCK: &str = ".jewel.lock";
-const RESTORE: &str = ".restore-in-progress";
+pub(super) const RESTORE: &str = ".restore-in-progress";
 
 pub fn lock_data() -> Result<File> {
     ensure_data_dir()?;

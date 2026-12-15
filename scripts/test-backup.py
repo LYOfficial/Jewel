@@ -31,6 +31,17 @@ def exercise(root):
     api.__globals__['base'] = base
     env = dict(os.environ, JEWEL_DATA_DIR=str(data), JEWEL_API_TOKEN=token, JEWEL_MASTER_KEY=key,
                JEWEL_HTTP_HOST='127.0.0.1', JEWEL_HTTP_PORT=str(port), JEWEL_PROXY_ENABLED='0')
+    model_secret = secrets.token_hex(32)
+
+    def doctor(failed=None, **overrides):
+        result = subprocess.run([jewel, 'doctor'], env=dict(env, **overrides), capture_output=True,
+                                text=True, timeout=30)
+        for value in (token, key, model_secret, overrides.get('JEWEL_MASTER_KEY')):
+            if value:
+                assert value not in result.stdout + result.stderr
+        assert bool(result.returncode) == bool(failed), (result.stdout, result.stderr)
+        assert [line for line in result.stdout.splitlines() if line.endswith(': failed')] == (
+            [failed + ': failed'] if failed else [])
 
     def cli(*args, error=None):
         p = subprocess.run([jewel, *args], env=env, capture_output=True, text=True, timeout=30)
@@ -58,10 +69,30 @@ def exercise(root):
     def git(*args, cwd=repo):
         return subprocess.check_output(['git', '-C', cwd, *args])
 
+    doctor()
+    assert not list(data.iterdir())
+    master_check = 'master key (JEWEL_MASTER_KEY)'
+    doctor(master_check, JEWEL_MASTER_KEY='')
+    doctor(master_check, JEWEL_MASTER_KEY='malformed-secret')
+    doctor('http port available or ready', JEWEL_HTTP_PORT='invalid')
+    marker = data / '.restore-in-progress'
+    marker.touch()
+    doctor('restore complete')
+    marker.unlink()
+    broken = data / 'jewel.db'
+    broken.write_bytes(b'broken SQLite file')
+    doctor('SQLite database')
+    assert broken.read_bytes() == b'broken SQLite file'
+    broken.unlink()
     server = serve()
     try:
         cli('backup', '--output', backup, error='data directory in use')
         cli('migrate', error='data directory in use')
+        api('models', dict(name='offline', model='demo', base_url='https://fixture.invalid/v1',
+                           api_key=model_secret), token, 201)
+        doctor()
+        wrong = base64.b64encode(secrets.token_bytes(32)).decode()
+        doctor(master_check, JEWEL_MASTER_KEY=wrong)
         api('repositories', dict(owner='admin', name='demo'), token, 201)
         api('repositories', dict(owner='admin', name='empty'), token, 201)
         work = root / 'work'
@@ -88,7 +119,7 @@ def exercise(root):
     assert not (backup / 'bootstrap-admin.txt').exists()
     for file in backup.rglob('*'):
         if file.is_file():
-            assert all(v.encode() not in file.read_bytes() for v in (token, key))
+            assert all(v.encode() not in file.read_bytes() for v in (token, key, model_secret))
     if os.name == 'nt':
         for file in (repo / 'objects').rglob('*'):
             if file.is_file():
@@ -101,6 +132,9 @@ def exercise(root):
         assert not repo.exists() and not (data / 'jewel.db').exists()
         file.write_bytes(original)
     cli('restore', '--input', backup)
+    doctor(master_check, JEWEL_MASTER_KEY=wrong)
+    doctor()
+    print('Doctor: fresh, running, corrupt and restored databases, interrupted restore and key mismatch OK')
     cli('migrate')
     assert git('show-ref') == refs
     assert git('show', 'main:hello.txt').strip() == b'original'

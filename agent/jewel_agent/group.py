@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """One read-only planner and two independently budgeted Git worktrees."""
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from pathlib import Path
 import json
 import subprocess
@@ -73,7 +74,7 @@ def run_group(task, root, planner, schemas, emit):
             steps += final['steps']
             for key in usage:
                 usage[key] += final['usage'][key]
-        edits = {request.data['args']['path'] for request, result in zip(events, events[1:])
+        edits = {request.data['args']['path'] for request, result in pairwise(events)
                  if request.kind == Kind.TOOL_REQUESTED and request.data['name'] in ('write', 'edit')
                  and result.kind == Kind.TOOL_RESULT and not (isinstance(result.data['result'], dict)
                                                             and 'error' in result.data['result'])}

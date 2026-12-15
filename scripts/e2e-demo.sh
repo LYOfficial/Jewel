@@ -592,5 +592,6 @@ docker compose up -d pebble >/dev/null
 docker compose cp pebble:/test/certs/pebble.minica.pem "$demo_dir/pebble.pem"
 docker compose exec -T jewel sh -ec 'cat > /data/pebble.minica.pem' < "$demo_dir/pebble.pem"
 printf '%s\n' "$session" | python3 scripts/test-proxy.py "$BASE_URL" "$deployment_id"
+docker compose exec -T jewel jewel doctor
 printf '%s\n' "$session" | python3 scripts/test-demo-secrets.py "$BASE_URL"
 echo "E2E demo passed (16/16)"

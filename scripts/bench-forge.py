@@ -141,9 +141,9 @@ def benchmark(root, proxy):
                 with urlopen(base + '/readyz', timeout=1) as response:
                     assert json.load(response)['status'] == 'ready'
                     break
-            except URLError:
+            except URLError as exc:
                 if server.poll() is not None or elapsed(start) > 15_000:
-                    raise RuntimeError('Startup failed')
+                    raise RuntimeError('Startup failed') from exc
                 sleep(.01)
         startup = elapsed(start)
         sleep(3)  # Include scheduler initialization in the idle RSS sample.

@@ -294,7 +294,7 @@ def exercise(directory, provider, node, base):
                     assert KEY not in file.read_text() and token not in file.read_text()
                 # Publish the real tool result, then bind the Python bundle to this exact SHA.
                 repo = directory / 'repos' / 'acme' / 'demo.git'
-                def git(*args):
+                def git(*args, work=work):
                     return subprocess.check_output(['git', '-C', str(work), *args], text=True).strip()
 
                 git('init', '-q', '-b', 'main')

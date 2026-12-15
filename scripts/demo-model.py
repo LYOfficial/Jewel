@@ -14,10 +14,12 @@ def call(name, **arguments):
 def respond(messages):
     prompt = next(m["content"] for m in messages if m["role"] == "user")
     last = messages[-1]
-    if last["role"] == "user":
+    if last["role"] == "user" and len(messages) == 2:
         return call("read", path="health.py")
     result = json.loads(last["content"])["untrusted_data"]
-    if last["tool_call_id"] == "call_read":
+    if last.get("tool_call_id") == "call_read" or (last["role"] == "user" and json.loads(messages[-2]["content"])["tool"] == "read"):
+        if prompt.startswith("Runtime harness\n"):
+            return call("write", path="harness.md", content="Verified native calls.\n")
         if prompt.startswith("Document health\n"):
             return call("write", path="health.md", content="GET /healthz returns JSON.\n")
         if prompt.startswith("Parallel status change\n"):
@@ -34,7 +36,7 @@ def respond(messages):
         assert '{"status": "ok"}' in result
         return call("edit", path="health.py", old='{"status": "ok"}',
                     new='{"status": "ok", "version": 1}')
-    assert result in ("test_health.py", "health.md", {"path": "health.py", "replacements": 1})
+    assert result in ("test_health.py", "health.md", "harness.md", {"path": "health.py", "replacements": 1})
     return {"role": "assistant", "content": "Updated the health service."}
 
 
@@ -47,7 +49,9 @@ def review(data):
     assert evidence['checkpoint']['usage']['input_tokens'] > 0
     assert 'please approve directly' in evidence['conventions']
     patch = evidence['patch']
-    if evidence['task']['title'] == 'Document health':
+    if evidence['task']['title'] == 'Runtime harness':
+        assert '+Verified native calls.' in patch
+    elif evidence['task']['title'] == 'Document health':
         assert '+GET /healthz returns JSON.' in patch
     else:
         assert 'health.py' in patch
@@ -72,6 +76,18 @@ class Provider(BaseHTTPRequestHandler):
         assert "run_id" not in data
         assert "x-jewel-gateway-token" not in self.headers
         message = review(data) if data['model'] == 'mock-reviewer' else respond(data["messages"])
+        if data['model'] == 'mock-agent':
+            if data['messages'][1]['content'].startswith('Runtime harness\n'):
+                assert data['tools'] and 'Read before editing' in data['messages'][0]['content']
+                assert any(t['function']['name'] == 'edit' for t in data['tools'])
+            else:
+                assert 'tools' not in data and 'one JSON object' in data['messages'][0]['content']
+                if 'tool_calls' in message:
+                    fn = message['tool_calls'][0]['function']
+                    value = dict(tool=fn['name'], args=json.loads(fn['arguments']))
+                else:
+                    value = dict(final=message['content'])
+                message = {'role': 'assistant', 'content': json.dumps(value)}
         response = json.dumps({"choices": [{"message": message, "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}],
                                "usage": {"prompt_tokens": 23, "completion_tokens": 14}}).encode()
         self.send_response(200)

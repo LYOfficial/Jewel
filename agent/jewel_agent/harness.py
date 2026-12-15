@@ -113,14 +113,6 @@ class CatalogRule:
         return fnmatch(model.lower(), self.pattern.lower())
 
 
-DEFAULT_PROFILES = (
-    HarnessProfile("jewel-native", "1", families=("*",), edit_format="apply_patch"),
-    HarnessProfile("edit-apply-patch", "1", families=("*",), edit_format="apply_patch"),
-    HarnessProfile("edit-str-replace", "1", families=("*",), edit_format="str_replace"),
-    HarnessProfile("minimal", "1", families=("*",), edit_format="text_tools", native_tools=False),
-)
-
-
 def load_profiles(directory: str | Path) -> tuple[HarnessProfile, ...]:
     """Load TOML profiles without requiring a third-party runtime dependency."""
     root = Path(directory)
@@ -208,6 +200,16 @@ def _minimal_toml(source: str) -> dict[str, dict[str, Any]]:
         else:
             values[key] = int(raw)
     return {"profile": values}
+
+
+DEFAULT_PROFILES = load_profiles(Path(__file__).with_name("harness") / "profiles")
+
+
+def pinned_profile(ref: str) -> HarnessProfile:
+    matches = [p for p in DEFAULT_PROFILES if f"{p.id}@{p.version}" == ref]
+    if len(matches) != 1:
+        raise ValueError("unknown or ambiguous pinned harness version")
+    return matches[0]
 
 
 def select_candidates(

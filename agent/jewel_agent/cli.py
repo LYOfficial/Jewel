@@ -13,6 +13,8 @@ from .events import AgentEvent, EventKind
 from .loop import HttpModel, MockModel, run_loop
 from .policy import ToolPolicy
 from .tools import WorkspaceTools
+from .codec import Codec
+from .harness import pinned_profile
 
 
 def _schemas(names: list[str]) -> list[dict[str, Any]]:
@@ -52,17 +54,19 @@ def main() -> int:
         print(line, flush=True)
 
     try:
+        harness = task.get('harness', 'jewel-native@1')
+        codec = Codec(pinned_profile(harness), _schemas(allowed))
         model: Any = MockModel(task["mock_responses"]) if task.get("mock_responses") is not None else HttpModel(
             str(task["model_url"]), str(task.get("model", "")), gateway_token=token, run_id=run_id,
         )
         run_loop(run_id, model, policy, mapping, prompt, int(task.get("max_steps", 16)),
                  max_seconds=task.get("max_seconds"), max_tokens=task.get("max_tokens"),
-                 tool_schemas=_schemas(allowed), on_event=emit)
+                 codec=codec, on_event=emit)
         if task.get("checkpoint_dir"):
             write_checkpoint(task["checkpoint_dir"], {
                 "transcript": transcript, "tools": [e for e in transcript if e["kind"].startswith("tool.")],
                 "plan": transcript[0]["data"]["prompt"], "usage": transcript[-1]["data"]["usage"],
-                "manifest": {"run_id": run_id, "role": task.get("role", "coder")},
+                "manifest": {"run_id": run_id, "role": task.get("role", "coder"), "harness": harness},
             })
     except Exception as error:
         emit(AgentEvent(EventKind.ERROR, run_id, {"error": type(error).__name__}))

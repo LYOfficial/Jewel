@@ -455,10 +455,22 @@ adaptation=$(api_curl --fail --silent -X POST -H 'content-type: application/json
 printf '%s' "$adaptation" | grep -q '"selected_harness":"jewel-native@1"'
 printf '%s' "$adaptation" | grep -q '"status":"adapted"'
 api_curl --fail --silent "$BASE_URL/api/v1/models/$model_id/adaptation-reports" | grep -q 'jewel-native@1'
-next_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$task_id/runs" | json_field '["id"]')
+runtime_task=$(api_curl -fsS -H 'content-type: application/json' -d '{"owner":"acme","repository":"e2e-api","title":"Runtime harness","description":"Document native tool use"}' "$BASE_URL/api/v1/tasks" | json_field '["id"]')
+next_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$runtime_task/runs" | json_field '["id"]')
 test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$next_run/models" | json_field '["items"][0]["harness"]')" = 'jewel-native@1'
 test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/models" | json_field '["items"][0]["harness"]')" = 'minimal@1'
-echo 'Repository binding and per-Run Harness snapshots OK'
+dispatch "$next_run"
+native=$(wait_review 1)
+native_checkpoint=$(printf '%s' "$native" | json_field '["checkpoint"]')
+check_harness() {
+  api_curl -fsS "$BASE_URL/api/v1/runs/$1/checkpoints/$2" | python3 -c 'import json,sys
+f=json.load(sys.stdin)["files"]
+assert json.loads(f["manifest.json"])["harness"]==sys.argv[1]
+assert [json.loads(line)["kind"] for line in f["tools.ndjson"].splitlines()]==["tool.requested","tool.result"]*2' "$3"
+}
+check_harness "$next_run" "$native_checkpoint" jewel-native@1
+check_harness "$run_id" "$checkpoint" minimal@1
+echo 'Text and native Harness wire protocols, canonical checkpoints and pinned versions OK'
 echo "[13/16] exercise command failure, SSH disconnect, lease expiry and journal replay"
 broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
 test "$broken_revision" != "$revision"

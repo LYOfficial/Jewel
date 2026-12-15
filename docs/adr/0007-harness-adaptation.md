@@ -18,6 +18,12 @@
 
 首版评测是确定性夹具，不能代表真实模型表现。真实模型评测仍需管理员确认费用后手动运行。
 
+## 运行时与扩展
+
+工作机从 Python 包的 `harness/profiles/*.toml` 读取档案。复制相近档案为新文件并指定唯一的 `id`、`version`，保持旧版本可用。`native_tools = false` 使用单个 JSON 对象表示调用或最终答复。原生工具支持 `str_replace`、`apply_patch` 和 `unified_diff`；补丁限单个文件的一个更新块，必须有唯一的完整行上下文。新增方言要在 `codec.py` 实现转换并扩展 `agent/tests/test_codec.py`。在 `harness-catalog.toml` 加入家族规则可调整 Python 评测候选顺序。重新打包并更新工作机后，在模型配置的 `harness` 中填写 `id@version`，创建新 Run 验证。
+
+服务端按创建时快照派发，并在发布前比对工作机声明的版本；不识别的版本不会静默回退。回放 `manifest.json` 可看到该版本，工具调用在 `tools.ndjson` 中统一为规范名称。网页「离线预适配」的三项分数仅检查 URL、模型名和协议；连接探测是单独的有界请求。两者都不能说明真实项目的编辑成功率。
+
 ## 待确认
 
 真实模型的费用估算和组织级默认候选顺序仍待确认。

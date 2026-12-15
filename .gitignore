@@ -6,6 +6,8 @@
 .env
 __pycache__/
 .pytest_cache/
+/agent/build/
+/agent/*.egg-info/
 *.py[cod]
 web/node_modules/
 web/.next/

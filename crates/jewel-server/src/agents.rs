@@ -189,6 +189,7 @@ impl Worker {
         let mut decoder = Decoder::default();
         let mut transcript = String::new();
         let mut paths = BTreeSet::new();
+        let mut pending_edit = None;
         let (mut out, mut err) = (0, 0);
         loop {
             store.agent_heartbeat(claim).await?;
@@ -222,7 +223,14 @@ impl Worker {
                             .and_then(Value::as_str)
                             .context("missing edit path")?;
                         ensure!(allowed_path(path), "invalid edit path");
-                        paths.insert(path.to_owned());
+                        pending_edit = Some(path.to_owned());
+                    }
+                } else if let WireEvent::Result { result, .. } = &event.event {
+                    if let Some(path) = pending_edit
+                        .take()
+                        .filter(|_| result.get("error").is_none())
+                    {
+                        paths.insert(path);
                     }
                 }
             }
@@ -316,7 +324,7 @@ async fn work(
         }
     }
     store.agent_heartbeat(claim).await?;
-    let started:ExecStartResponse=worker.rpc("agent.run",json!({"run_id":claim.run_id,"model_url":format!("{url}/chat"),"model":model.model,"role":"coder","gateway_token":endpoint.token,"prompt":prompt,"max_seconds":570})).await?;
+    let started:ExecStartResponse=worker.rpc("agent.run",json!({"run_id":claim.run_id,"model_url":format!("{url}/chat"),"model":model.model,"harness":model.harness,"role":"coder","gateway_token":endpoint.token,"prompt":prompt,"max_seconds":570})).await?;
     let (transcript, paths) = match worker
         .stream(store, claim, &started.session_id, &secrets)
         .await
@@ -330,7 +338,13 @@ async fn work(
         }
     };
     ensure!(!paths.is_empty(), "no edits returned");
-    let files = worker.rpc("agent.checkpoint", json!({})).await?;
+    let files: Bundle = worker.rpc("agent.checkpoint", json!({})).await?;
+    let manifest: Value =
+        serde_json::from_str(files.get("manifest.json").context("missing manifest")?)?;
+    ensure!(
+        manifest["harness"] == model.harness,
+        "worker harness differs from Run snapshot"
+    );
     let edited: Bundle = worker.rpc("agent.files", json!({"paths":paths})).await?;
     ensure!(edited.keys().eq(paths.iter()), "unexpected file set");
     let mut changes = Vec::new();
@@ -460,9 +474,9 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
             previous,
             &changes,
             |revision| {
-                let bundle = canonical_bundle(&run_id, revision, &files, &secrets)
+                let mut bundle = canonical_bundle(&run_id, revision, &files, &secrets)
                     .map_err(|e| GitError::InvalidValue(e.into()))?;
-                let manifest: Value = serde_json::from_str(&bundle["manifest.json"])
+                let mut manifest: Value = serde_json::from_str(&bundle["manifest.json"])
                     .map_err(|_| GitError::InvalidValue("manifest".into()))?;
                 if bundle["transcript.ndjson"] != transcript || manifest["role"] != "coder" {
                     return Err(GitError::InvalidValue(
@@ -470,6 +484,8 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
                     ));
                 }
                 redactions = manifest["redactions"].as_u64().unwrap_or_default() as usize;
+                manifest["harness"] = json!(model.harness);
+                bundle.insert("manifest.json".into(), manifest.to_string());
                 Ok(bundle
                     .into_iter()
                     .map(|(path, content)| FileChange {

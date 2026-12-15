@@ -642,7 +642,6 @@ assert {c["role"]:c["state"] for c in json.load(sys.stdin)["items"]}==dict(coder
   check_child_diffs "$scenario"
 done
 printf '%s\n' "$session" "$account" | python3 scripts/test-workspace.py "$BASE_URL" "$run_id" "$deployment_id"
-unset account
 echo "[12/16] benchmark pinned Harness candidates against the scripted HTTP provider"
 bench_api="$BASE_URL/api/v1/models/$model_id"
 bench_plan=$(curl -fsS -H "Authorization: Bearer $session" "$bench_api/adapt")
@@ -760,6 +759,7 @@ if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
 else
   test "$(inspect_target "$docs_head")" = 200
 fi
+unset account
 test "$(inspect_target "$docs_head")" = 409
 wait_release "$docs_run" NeedsHuman | grep -q '"follow_up_task_id":"'
 api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_interrupted 0'

@@ -1,3 +1,4 @@
 *.sh text eol=lf
+deploy/* text eol=lf
 # Preserve generated chunk bytes, including whitespace inside template strings.
 web/dist/_next/static/chunks/*.js -text -diff linguist-generated=true

@@ -2,11 +2,27 @@
 
 ## Compose quick start
 
+On a **new** installation with Docker Compose v2, run from the repository root:
+
 ```sh
-cp .env.example .env
-docker compose up -d --build
-curl http://127.0.0.1:3000/healthz
+umask 077
+(set -C; cat .env.example > .env)
+docker compose build jewel
+docker compose run --rm --no-deps jewel gen-master-key
 ```
+
+Save the generated value as `JEWEL_MASTER_KEY` in `.env` and back it up
+separately. Never replace the key of an existing instance. Set
+`JEWEL_PUBLIC_BASE_URL` to the exact browser origin if using HTTPS. Leave
+`JEWEL_API_TOKEN` empty unless automation needs instance-wide access.
+
+```sh
+docker compose up -d --no-build jewel
+curl -fsS http://127.0.0.1:3000/readyz
+docker compose exec jewel cat /data/bootstrap-admin.txt
+```
+
+Sign in locally or over HTTPS, then change the initial password.
 
 The container runs as UID 10001, drops Linux capabilities, uses a read-only
 root filesystem, and writes only to the `/data` volume. It does not mount
@@ -18,6 +34,67 @@ host with Compose, `sch_netem`, Git, curl and Python 3. Run
 This builds images, runs a privileged nested demo Engine, checks the temporary
 project for fixture key leakage, then removes its volumes. The Compose acceptance
 workflow runs this suite for code pushes to main and on manual dispatch.
+
+## Linux service without Compose
+
+Install Git 2.30+, CA certificates and OpenSSH client utilities. Build the
+embedded service and node on the target architecture with Rust 1.94 or newer.
+The repository includes the exported UI. To rebuild it, first run `npm ci`
+and `npm run build` in `web/` with Node 22. On a new Debian/Ubuntu host:
+
+```sh
+cargo build --release --locked -p jewel-server -p jewel-node
+sudo install -m 755 target/release/jewel-server /usr/local/bin/jewel
+sudo install -m 755 target/release/jewel-node /usr/local/bin/jewel-node
+sudo useradd --system --user-group --home-dir /var/lib/jewel --shell /usr/sbin/nologin jewel
+sudo install -d -m 700 /etc/jewel
+sudo sh -ec 'umask 077; set -C; { printf "JEWEL_MASTER_KEY="; /usr/local/bin/jewel gen-master-key; } > /etc/jewel/jewel.env'
+sudoedit /etc/jewel/jewel.env
+```
+
+Back up the environment file and add `JEWEL_PUBLIC_BASE_URL=https://jewel.example.org`
+with your actual origin. Keep the service and node binaries together. The
+unit creates `/var/lib/jewel` with mode 0700, runs `doctor` before startup,
+listens on loopback and has no Linux capabilities.
+
+```sh
+sudo install -m 644 deploy/jewel.service /etc/systemd/system/jewel.service
+sudo systemd-analyze verify /etc/systemd/system/jewel.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now jewel
+curl -fsS http://127.0.0.1:3000/readyz
+sudo cat /var/lib/jewel/bootstrap-admin.txt
+```
+
+Check `journalctl -u jewel` for startup errors. Stop the unit before upgrades
+or offline maintenance. Run maintenance as `jewel` with
+`JEWEL_DATA_DIR=/var/lib/jewel` and the same configuration as the service.
+
+## HTTPS in front of Jewel
+
+Use **one** of the examples in `deploy/` on the same host as the forge.
+Replace every `jewel.example.org` with your DNS name. Both examples forward
+to `127.0.0.1:3000`, exclude `/metrics`, support HTTP upgrades and streaming
+SSE, and allow more than the Git handler's ten-minute deadline. Keep access
+logs disabled or redact query strings and credentials in every proxy layer.
+
+- **Caddy**: merge `deploy/Caddyfile` into `/etc/caddy/Caddyfile`, validate
+  with `caddy validate --config /etc/caddy/Caddyfile`, then reload Caddy. Use
+  public DNS and forward ports 80 and 443 for automatic certificate issuance.
+- **Nginx**: install a valid chain and private key, adjust both paths in
+  `deploy/nginx.conf` and include it once inside `http {}`. Run `nginx -t`
+  before reloading. The 1 GiB request limit allows Git pushes; Jewel enforces
+  smaller limits on other endpoints.
+
+Check `https://jewel.example.org/readyz` and access metrics locally. The
+built-in proxy can terminate HTTPS directly for deployed applications; the
+forge hostname is reserved. Use separate addresses for overlapping ports, or
+forward 80/443 to unprivileged listeners on a dedicated application ingress.
+Keep Jewel running as its service user.
+
+After `docker compose build jewel`, run `python3 scripts/test-front-proxies.py`
+with Linux Docker, OpenSSL, Python 3.10+ and Git 2.40+ to exercise both examples
+with a temporary certificate, isolated data and loopback-only TLS ports.
 
 ## Interface language
 

@@ -97,7 +97,11 @@ ctx = ssl.create_default_context(cadata=sys.argv[1])
 client = http.client.HTTPSConnection('app.test', 8443, context=ctx, timeout=5)
 for i in range(200):
     client.request('GET', '/healthz')
+    if i == 0:
+        connection = client.sock
+    assert client.sock is connection
     res = client.getresponse()
+    assert res.version == 11 and not res.will_close
     assert res.status == 200 and json.load(res) == dict(status='ok', version=1)
     if i == 0:
         print('ready', flush=True)

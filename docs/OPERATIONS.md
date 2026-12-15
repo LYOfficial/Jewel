@@ -44,8 +44,10 @@ HTTP and HTTPS. Only the Jewel routes include the Compose network round trip
 and SSH channel. All clients use HTTP/1.1 with connection reuse where available;
 the sample origin closes connections. Each route gets one untimed warm-up per
 path, 100 health requests and 20 downloads of 8 MiB. Each body is checked byte
-for byte. JSON lines report end-to-end p50/p95 in milliseconds, median deltas
-and throughput over summed request time. This measures serial reads, not
+for byte. JSON lines report end-to-end p50/p95 in milliseconds, median deltas,
+time to response headers (`headers_p50_ms`), how many measured requests kept
+the same client socket (`reused`) and throughput over summed request time.
+This measures serial reads, not
 saturated throughput or performance over the public internet.
 
 ## Server configuration

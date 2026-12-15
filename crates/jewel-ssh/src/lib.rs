@@ -325,6 +325,55 @@ impl LoopbackSession {
     }
 }
 
+// A forwarding-only OpenSSH peer can coalesce the last few bytes of a
+// response (including channel EOF) until our delayed ACK arrives. On Linux
+// request a prompt ACK when a burst runs dry, not on every bulk data read.
+#[cfg(target_os = "linux")]
+struct ForwardReader {
+    reader: tokio::net::tcp::OwnedReadHalf,
+    received: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl tokio::io::AsyncRead for ForwardReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let result = std::pin::Pin::new(&mut self.reader).poll_read(cx, buf);
+        if result.is_ready() {
+            self.received = true;
+        } else if std::mem::take(&mut self.received) {
+            // TCP_QUICKACK is transient and optional, including on Linux.
+            let _ = self.reader.as_ref().set_quickack(true);
+        }
+        result
+    }
+}
+
+async fn connect_transport(
+    config: Arc<client::Config>,
+    address: (&str, u16),
+    handler: ClientHandler,
+) -> Result<client::Handle<ClientHandler>, russh::Error> {
+    #[cfg(target_os = "linux")]
+    if config.nodelay {
+        let socket = tokio::net::TcpStream::connect(address).await?;
+        let _ = socket.set_nodelay(true);
+        let (reader, writer) = socket.into_split();
+        let stream = tokio::io::join(
+            ForwardReader {
+                reader,
+                received: false,
+            },
+            writer,
+        );
+        return client::connect_stream(config, stream, handler).await;
+    }
+    client::connect(config, address, handler).await
+}
+
 async fn authenticate(
     options: SshConnectOptions,
     persistent: bool,
@@ -348,7 +397,7 @@ async fn authenticate(
     let address = (options.server.host.as_str(), options.server.port);
     let mut session = match tokio::time::timeout(
         options.connect_timeout,
-        client::connect(config, address, handler),
+        connect_transport(config, address, handler),
     )
     .await
     {

@@ -355,6 +355,7 @@ impl Engine {
             .as_str()
             .parse()
             .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let client_version = parts.version;
         parts.version = Version::HTTP_11;
         strip(&mut parts.headers, upgrade.is_some());
         parts.headers.remove(header::CONTENT_LENGTH);
@@ -413,6 +414,9 @@ impl Engine {
             });
         }
         strip(res.headers_mut(), switched);
+        // Frame the two HTTP hops independently. An HTTP/1.0 origin ending
+        // a body with EOF must not also close an HTTP/1.1 client's connection.
+        *res.version_mut() = client_version;
         Ok(res.map(Body::new))
     }
 }

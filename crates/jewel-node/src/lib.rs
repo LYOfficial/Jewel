@@ -185,6 +185,26 @@ async fn start_exec_session(
     start_session(request, None).await
 }
 
+async fn drain_exec_output(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    output: Arc<Mutex<Vec<u8>>>,
+) -> io::Result<()> {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let size = match pipe.read(&mut buffer).await {
+            Ok(0) => return Ok(()),
+            Ok(size) => size,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        // Continue draining after the capture limit so writers cannot block.
+        let mut output = output.lock().await;
+        let remaining = LIMIT - output.len();
+        output.extend_from_slice(&buffer[..size.min(remaining)]);
+    }
+}
+
 async fn start_session(
     request: ExecSpawnRequest,
     task: Option<Vec<u8>>,
@@ -216,48 +236,20 @@ async fn start_session(
             .map_err(|_| CommandExecutionError::Timeout)?
             .map_err(CommandExecutionError::Spawn)?;
     }
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| NodeRequestError::InvalidParams("missing stdout pipe".into()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| NodeRequestError::InvalidParams("missing stderr pipe".into()))?;
     let (cancel_sender, mut cancel_receiver) = oneshot::channel();
     let stdout = Arc::new(Mutex::new(Vec::new()));
     let stderr = Arc::new(Mutex::new(Vec::new()));
     let (finished, status) = watch::channel(None);
-    let stdout_task = if let Some(mut pipe) = stdout_pipe {
-        let output = stdout.clone();
-        Some(tokio::spawn(async move {
-            let mut buffer = [0_u8; 16 * 1024];
-            while let Ok(size) = pipe.read(&mut buffer).await {
-                if size == 0 {
-                    break;
-                }
-                let mut output = output.lock().await;
-                if output.len() < 16 * 1024 * 1024 {
-                    let remaining = 16 * 1024 * 1024 - output.len();
-                    output.extend_from_slice(&buffer[..size.min(remaining)]);
-                }
-            }
-        }))
-    } else {
-        None
-    };
-    let stderr_task = if let Some(mut pipe) = stderr_pipe {
-        let output = stderr.clone();
-        Some(tokio::spawn(async move {
-            let mut buffer = [0_u8; 16 * 1024];
-            while let Ok(size) = pipe.read(&mut buffer).await {
-                if size == 0 {
-                    break;
-                }
-                let mut output = output.lock().await;
-                if output.len() < 16 * 1024 * 1024 {
-                    let remaining = 16 * 1024 * 1024 - output.len();
-                    output.extend_from_slice(&buffer[..size.min(remaining)]);
-                }
-            }
-        }))
-    } else {
-        None
-    };
+    let stdout_task = tokio::spawn(drain_exec_output(stdout_pipe, stdout.clone()));
+    let stderr_task = tokio::spawn(drain_exec_output(stderr_pipe, stderr.clone()));
     let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(30_000));
     tokio::spawn(async move {
         let exited = tokio::select! {
@@ -273,17 +265,8 @@ async fn start_session(
             None if child.kill().await.is_ok() => -1,
             _ => return,
         };
-        if let Some(task) = stdout_task {
-            if task.await.is_err() {
-                return;
-            }
-        }
-        if let Some(task) = stderr_task {
-            if task.await.is_err() {
-                return;
-            }
-        }
-        if signalled.is_ok() {
+        let drained = tokio::join!(stdout_task, stderr_task);
+        if signalled.is_ok() && matches!(drained, (Ok(Ok(())), Ok(Ok(())))) {
             let _ = finished.send(Some(code));
         }
     });
@@ -2958,6 +2941,97 @@ mod tests {
             }
             drop(done);
             assert_eq!(pending.await.unwrap().is_ok_and(|r| r.stopped), complete);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_times_out_without_a_stop_receipt_and_cannot_be_replayed() {
+        let session_id = format!("timeout-{}", next_session_id());
+        let (cancel, requested) = oneshot::channel();
+        let (done, status) = watch::channel(None);
+        exec_sessions().lock().await.insert(
+            session_id.clone(),
+            Arc::new(ExecSession {
+                cancel: tokio::sync::Mutex::new(Some(cancel)),
+                stdout: Default::default(),
+                stderr: Default::default(),
+                status,
+            }),
+        );
+        let request = ExecCancelRequest { session_id };
+        let start = tokio::time::Instant::now();
+        let result = cancel_exec_session(request.clone()).await;
+        requested.await.unwrap();
+        assert!(matches!(
+            result,
+            Err(NodeRequestError::Command(CommandExecutionError::Timeout))
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(done.send(Some(-1)).is_err());
+        assert!(cancel_exec_session(request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn broken_output_reader_is_not_eof() {
+        struct Broken;
+        impl tokio::io::AsyncRead for Broken {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+        }
+        let output = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let pipe = (&b"partial"[..]).chain(Broken);
+        let error = drain_exec_output(pipe, output.clone()).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(*output.lock().await, b"partial");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_closes_descendant_pipes_on_cancellation_and_normal_exit() {
+        for cancel in [true, false] {
+            // The background sleep inherits both descriptors. Killing only the
+            // direct child would keep the readers open well past the deadline.
+            let end = if cancel { "wait" } else { "exit 7" };
+            let started = start_exec_session(ExecSpawnRequest {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("sleep 20 & printf out; printf err >&2; {end}"),
+                ],
+                env: Default::default(),
+                cwd: None,
+                timeout_ms: Some(30_000),
+            })
+            .await
+            .unwrap();
+            let session = exec_sessions().lock().await[&started.session_id].clone();
+            let mut status = session.status.clone();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                if cancel {
+                    while session.stderr.lock().await.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    status.wait_for(Option::is_some).await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            let response = cancel_exec_session(ExecCancelRequest {
+                session_id: started.session_id,
+            })
+            .await
+            .unwrap();
+            assert!(response.stopped);
+            assert_eq!(response.cancelled, cancel);
+            assert_eq!(*status.borrow(), Some(if cancel { -1 } else { 7 }));
+            assert_eq!(*session.stdout.lock().await, b"out");
+            assert_eq!(*session.stderr.lock().await, b"err");
         }
     }
 

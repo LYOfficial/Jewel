@@ -378,6 +378,8 @@
   "workspaceDiscard": "This discards all uncommitted changes in the workspace, including files saved on the worker.",
   "workspaceSave": "Save on worker",
   "workspaceSaved": "Saved, not committed",
+  "workspaceReselect": "File changed. Review it and select it again.",
+  "workspaceMultiple": "Your selection is preserved. Continue on desktop or select only one file to commit.",
   "workspaceSelect": "Include in commit",
   "workspaceRecent": "Files touched this attempt",
   "workspacePath": "Relative file path",

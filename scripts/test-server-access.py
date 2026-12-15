@@ -46,11 +46,20 @@ def check_task_dialog(base, page, member, admin, user, model):
     member.evaluate('location.hash="/runs"')
     member.wait_for_url(base + '/#/r/alice~demo/settings')
     expect(title).to_have_value('Check task snapshots')
+    # Hold back the old repository's response until the new preview is ready.
+    late = []
+    old_models = base + '/api/v1/repositories/alice/demo/models'
+    member.route(old_models, lambda route: late.append(route), times=1)
+    with member.expect_request(old_models):
+        dialog.get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(submit).to_be_disabled()
     dialog.locator('[name=repository]').select_option(repo['id'])
     expect(dialog.get_by_text('trunk', exact=True)).to_be_visible()
     expect(dialog.get_by_text(m['taskNoCoder'])).to_be_visible()
+    late[0].fulfill(json=api('repositories/alice/demo/models', token=user))
     dialog.locator('.j-task-mode').last.click()
     expect(submit).to_be_disabled()
+    expect(dialog.locator('dl')).to_have_count(0)
     dialog.locator('[name=repository]').select_option(label='alice/demo')
     dialog.locator('summary').click()
     policy = dialog.locator('[name=merge_policy]')
@@ -325,7 +334,14 @@ def check_workspace_editor(member, base, lease, first):
 
     def snap(width, height):
         page.set_viewport_size(dict(width=width, height=height))
-        assert dialog.evaluate('el=>el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().bottom<=innerHeight')
+        if width < 820:
+            expect(dialog.locator('footer button').first).to_be_in_viewport(ratio=1)
+            assert dialog.locator('footer button, footer label').evaluate_all('''els => els.every(el => {
+                const b = el.getBoundingClientRect();
+                return b.height >= 44 && b.width >= 44 && b.bottom <= innerHeight && b.right <= innerWidth;
+            })''')
+        assert dialog.evaluate('''el=>[el, el.querySelector('footer'), el.querySelector('.j-workspace-body')]
+            .every(node => node.scrollWidth<=node.clientWidth) && el.getBoundingClientRect().bottom<=innerHeight''')
         if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
             page.screenshot(path=Path(folder) / f'workspace-{width}.png')
 
@@ -366,6 +382,15 @@ def check_workspace_editor(member, base, lease, first):
     expect(dialog.get_by_text(m['workspaceSaved'])).to_be_visible()
     assert files['src/demo.py'] == 'return 31\r\n'
     include.check()
+    button('workspaceReopen').click()
+    expect(include).to_be_enabled()
+    expect(include).to_be_checked()
+    files['src/demo.py'] = 'return 32\r\n'
+    button('workspaceReopen').click()
+    expect(field).to_contain_text('return 32')
+    expect(include).not_to_be_checked()
+    expect(dialog.get_by_role('status')).to_have_text(m['workspaceReselect'])
+    include.check()
     dialog.locator('textarea').fill('继续执行')
     title = dialog.locator('aside input')
     title.fill('测'*167)
@@ -378,19 +403,27 @@ def check_workspace_editor(member, base, lease, first):
         expect(title).to_have_value('人工校对')
     snap(1440, 900)
     page.evaluate('document.documentElement.dataset.theme="dark"')
+    expect(dialog.locator('footer label')).to_have_count(0)
+    page.set_viewport_size(dict(width=375, height=812))
+    expect(dialog.locator('footer label')).to_be_visible()
+    expect(dialog.get_by_text(m['workspaceMultiple'])).to_be_visible()
     snap(375, 812)
     expect(button('workspaceReview')).to_be_disabled()
     expect(field).to_have_attribute('contenteditable', 'false')
     page.set_viewport_size(dict(width=960, height=768))
+    dialog.locator('.j-workspace-jump').press('Enter')
+    expect(title).to_be_focused()
+    expect(title).to_be_in_viewport(ratio=1)
     button('workspaceReview').click()
     expect(button('editBack')).to_be_focused()
     expect(field).to_have_attribute('contenteditable', 'false')
     expect(field).to_contain_text('确认修改')
     dialog.get_by_role('button', name='src/demo.py').click()
-    expect(field).to_contain_text('return 31')
+    expect(field).to_contain_text('return 32')
     expect(dialog.locator('.cm-deletedChunk')).to_contain_text('return 1')
     snap(960, 768)
     page.keyboard.press('Escape')
+    expect(button('workspaceReview')).to_be_focused()
     assert not commits
     button('workspaceReview').click()
     button('workspaceCommit').click()
@@ -414,6 +447,21 @@ def check_workspace_editor(member, base, lease, first):
         page.get_by_role('button', name=m['workspaceEdit']).click()
         dialog.get_by_role('button', name='说明.md').click()
         include.check()
+        if lost:
+            field.click()
+            page.keyboard.press('Control+Home')
+            page.keyboard.insert_text('已')
+            expect(include).to_be_disabled()
+            snap(360, 740)
+            button('workspaceSave').click()
+            expect(include).not_to_be_checked()
+            expect(dialog.get_by_role('status')).to_have_text(m['workspaceReselect'])
+            assert files['说明.md'] == '已确认修改\n'
+            snap(768, 1024)
+            include.check()
+        dialog.locator('.j-workspace-jump').click()
+        expect(title).to_be_focused()
+        expect(title).to_be_in_viewport(ratio=1)
         title.fill('人工校对')
         dialog.locator('textarea').fill('继续执行')
         button('workspaceReview').click()

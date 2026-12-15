@@ -378,6 +378,8 @@
   "workspaceDiscard": "这将丢弃工作区里所有未提交的修改，包括临时保存的文件。",
   "workspaceSave": "暂存到工作机",
   "workspaceSaved": "已暂存，尚未提交",
+  "workspaceReselect": "文件内容已变更，请核对后重新勾选。",
+  "workspaceMultiple": "已保留多文件选择。请在桌面端继续，或仅保留一个文件再提交。",
   "workspaceSelect": "纳入提交",
   "workspaceRecent": "本次尝试涉及的文件",
   "workspacePath": "输入文件相对路径",

@@ -378,6 +378,8 @@
   "workspaceDiscard": "這將捨棄工作區中所有未提交的變更，包括暫存的檔案。",
   "workspaceSave": "暫存至工作機",
   "workspaceSaved": "已暫存，尚未提交",
+  "workspaceReselect": "檔案內容已變更，請核對後重新勾選。",
+  "workspaceMultiple": "已保留多個檔案的選取狀態。請在桌面端繼續，或僅保留一個檔案再提交。",
   "workspaceSelect": "納入提交",
   "workspaceRecent": "本次嘗試涉及的檔案",
   "workspacePath": "輸入檔案相對路徑",

@@ -49,6 +49,11 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
   const { tr } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   const back = useRef<HTMLButtonElement>(null);
+  const heading = useRef<HTMLDivElement>(null);
+  const messageInput = useRef<HTMLInputElement>(null);
+  const reviewButton = useRef<HTMLButtonElement>(null);
+  const wasReviewing = useRef(false);
+  const opened = useRef(false);
   const active = useRef(true);
   const [error, setError] = useFeedback();
   const [dir, setDir] = useState<Directory>();
@@ -58,6 +63,7 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
   const [draft, setDraft] = useState("");
   const [preview, setPreview] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [reselect, setReselect] = useState(false);
   const [selected, setSelected] = useState<FileSnapshot[]>([]);
   const [review, setReview] = useState<number>();
   const [message, setMessage] = useState("");
@@ -77,7 +83,7 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
     session.takeover_id !== current?.takeover_id ||
     session.attempt !== current.attempt ||
     session.base !== current.base;
-  const locked = stale || busy;
+  const locked = stale || busy || uncertain || !!receipt;
   const dirty = !!file && draft !== file.content;
   const guarded = !!(dirty || message || note || selected.length);
   const included = selected.some((s) => s.path === file?.path);
@@ -117,7 +123,16 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
   }, [stale]);
   useLayoutEffect(() => {
     if (reviewing) back.current?.focus();
+    else if (wasReviewing.current) reviewButton.current?.focus();
+    wasReviewing.current = reviewing;
   }, [reviewing]);
+  useLayoutEffect(() => {
+    if (opened.current && file && matchMedia("(width < 1000px)").matches) {
+      heading.current?.focus({ preventScroll: true });
+      heading.current?.scrollIntoView({ block: "start" });
+    }
+    opened.current = false;
+  }, [file]);
   useEffect(() => {
     if (!guarded && !busy) return;
     const unload = (e: BeforeUnloadEvent) => {
@@ -125,7 +140,7 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
       e.returnValue = true;
     };
     const guard = (e: Event) => {
-      if (busy || !window.confirm(tr("discardUncommittedChanges"))) e.preventDefault();
+      if (!e.defaultPrevented && (busy || !window.confirm(tr("discardUncommittedChanges")))) e.preventDefault();
     };
     window.addEventListener("beforeunload", unload);
     window.addEventListener("jewel:before-route", guard);
@@ -192,7 +207,9 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
       if (!active.current) return;
       if (next.base !== session.base || next.path !== name) throw new ApiError("workspace_changed", 409);
       // A newer worker copy must be selected explicitly. Never silently change a reviewed digest.
+      setReselect(selected.some((s) => s.path === name && s.sha256 !== next.sha256));
       setSelected((items) => items.filter((s) => s.path !== name || s.sha256 === next.sha256));
+      opened.current = true;
       setFile(next);
       setDraft(next.content);
       setSaved(false);
@@ -214,6 +231,7 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
         throw new ApiError("workspace_changed", 409);
       setFile({ ...file, ...next });
       setSaved(true);
+      setReselect(included);
       setSelected((items) => items.filter((s) => s.path !== file.path));
     });
   }
@@ -246,6 +264,42 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
     });
   }
 
+  const fileActions = !reviewing && file && (
+    <div className="j-workspace-save">
+      <label>
+        <input
+          type="checkbox"
+          checked={included}
+          disabled={
+            locked || dirty || (!included && (selected.length >= (phone ? 1 : 16) || file.content === file.original))
+          }
+          onChange={() => {
+            setReselect(false);
+            setSelected(included ? selected.filter((s) => s.path !== file.path) : [...selected, file]);
+          }}
+        />
+        {tr("workspaceSelect")}
+      </label>
+      <span role="status" className={oversized ? "text-[var(--bad)]" : "j-muted"}>
+        {oversized
+          ? tr("workspaceLimit")
+          : dirty
+            ? tr("workspaceUnsaved")
+            : reselect && file.content !== file.original
+              ? tr("workspaceReselect")
+              : saved
+                ? tr("workspaceSaved")
+                : ""}
+      </span>
+      <button
+        className="j-btn j-btn-sm"
+        disabled={locked || !dirty || oversized || !!mixed || mobileReadOnly}
+        onClick={save}
+      >
+        {tr("workspaceSave")}
+      </button>
+    </div>
+  );
   const row = (name: string, folder = false, label = name) => (
     <button
       key={name}
@@ -286,8 +340,12 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
           {reviewing ? tr("editBack") : <Icon name="x" size={16} />}
         </button>
       </header>
-      <div className="min-h-0 overflow-y-auto">
-        {phone && <p className="bg-[var(--warn-soft)] px-4 py-2 text-xs">{tr("mobileEditNote")}</p>}
+      <div className="min-h-0 overflow-y-auto overscroll-contain">
+        {phone && !reviewing && (
+          <p className="bg-[var(--warn-soft)] px-4 py-2 text-xs">
+            {tr(selected.length > 1 ? "workspaceMultiple" : "mobileEditNote")}
+          </p>
+        )}
         <div className="j-workspace-body">
           <nav aria-label={tr(reviewing ? "changedFiles" : "editTree")}>
             {reviewing ? (
@@ -362,7 +420,11 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
             )}
             {shown ? (
               <>
-                <div className="flex flex-wrap items-center gap-2 border-y border-[var(--line)] px-3 py-2 text-xs">
+                <div
+                  ref={heading}
+                  tabIndex={-1}
+                  className="flex flex-wrap items-center gap-2 border-y border-[var(--line)] px-3 py-2 text-xs"
+                >
                   <strong className="mr-auto font-mono break-all">{shown.path}</strong>
                   {reviewing ? (
                     <code>{shown.sha256.slice(0, 12)}</code>
@@ -387,41 +449,7 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
                   busy={locked || preview || mobileReadOnly}
                   onChange={reviewing || mixed ? undefined : setDraft}
                 />
-                {!reviewing && file && (
-                  <div className="flex flex-wrap items-center gap-3 p-3 text-xs">
-                    <label className="mr-auto flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={included}
-                        disabled={
-                          locked ||
-                          dirty ||
-                          (!included && (selected.length >= (phone ? 1 : 16) || file.content === file.original))
-                        }
-                        onChange={() =>
-                          setSelected(included ? selected.filter((s) => s.path !== file.path) : [...selected, file])
-                        }
-                      />
-                      {tr("workspaceSelect")}
-                    </label>
-                    <span role="status" className={oversized ? "text-[var(--bad)]" : "j-muted"}>
-                      {oversized
-                        ? tr("workspaceLimit")
-                        : dirty
-                          ? tr("workspaceUnsaved")
-                          : saved
-                            ? tr("workspaceSaved")
-                            : ""}
-                    </span>
-                    <button
-                      className="j-btn j-btn-sm"
-                      disabled={locked || !dirty || oversized || !!mixed || mobileReadOnly}
-                      onClick={save}
-                    >
-                      {tr("workspaceSave")}
-                    </button>
-                  </div>
-                )}
+                {!phone && fileActions}
               </>
             ) : (
               <div className="j-muted grid min-h-36 place-content-center gap-3 p-6 text-center text-sm">
@@ -465,6 +493,7 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
                 <label>
                   {tr("commitMessage")}
                   <input
+                    ref={messageInput}
                     className="j-input"
                     value={message}
                     readOnly={locked}
@@ -494,6 +523,7 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
         </div>
       </div>
       <footer className="j-divider flex flex-wrap items-center justify-end gap-2 border-t px-4 py-3">
+        {phone && fileActions}
         {receipt ? (
           <p className="mr-auto break-all text-sm" role="status">
             {tr("workspaceReceipt", receipt)}
@@ -505,10 +535,23 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
             </p>
           )
         )}
+        {!reviewing && (
+          <button
+            className="j-btn j-workspace-jump"
+            onClick={() => {
+              messageInput.current?.focus({ preventScroll: true });
+              messageInput.current?.scrollIntoView({ block: "center" });
+            }}
+          >
+            <Icon name="git" size={15} />
+            {tr("commitMessage")} · {selected.length}
+          </button>
+        )}
         <button
+          ref={reviewButton}
           key={reviewing ? "commit" : "review"}
           className="j-btn j-btn-primary"
-          disabled={!ready || uncertain}
+          disabled={!ready}
           onClick={() => (reviewing ? commit() : setReview(0))}
         >
           <Icon name={reviewing ? "git" : "eye"} size={16} />

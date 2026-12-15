@@ -111,6 +111,12 @@ pub(super) async fn authorize(
     let authorized = match parts.as_slice() {
         ["jobs", id, ..] => return store.check_job_owner(id, &user.user.id).await,
         ["repositories", namespace, _, "models"] => !write && *namespace == owner,
+        // The literal search text travels in a POST body, not in URL logs.
+        ["repositories", namespace, name, "search"] => {
+            store
+                .git_access(&user.user.id, namespace, name, false)
+                .await?
+        }
         ["repositories", namespace, name, ..] => {
             store
                 .git_access(&user.user.id, namespace, name, write)

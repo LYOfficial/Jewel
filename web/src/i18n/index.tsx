@@ -131,6 +131,7 @@ export class ApiError extends Error {
   constructor(
     readonly code: unknown,
     readonly status: number,
+    readonly details?: unknown,
   ) {
     super(typeof code === "string" ? code : `HTTP ${status}`);
   }

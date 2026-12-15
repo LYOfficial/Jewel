@@ -44,6 +44,8 @@ const VirtualLog = lazy(() =>
   import("./VirtualLog").then((m) => ({ default: m.VirtualLog })),
 ) as typeof import("./VirtualLog").VirtualLog;
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
+const RepoFile = lazy(() => import("./RepoFile"));
+const CodeSearch = lazy(() => import("./CodeSearch"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
 const ReviewBody = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewBody })));
@@ -406,7 +408,11 @@ function QuickSearch({ data }: { data: DataState }) {
   const [index, setIndex] = useState(0);
   useEffect(() => {
     const shortcut = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !document.querySelector('[role="dialog"]')) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "k" &&
+        !document.querySelector('[role="dialog"],dialog[open]')
+      ) {
         e.preventDefault();
         input.current?.focus();
         input.current?.select();
@@ -2129,7 +2135,7 @@ function RepositoryPage({
   const [repoSlug, tab = ""] = slug.split("/");
   const [owner, name] = decodeURIComponent(repoSlug).split("~");
   const [filter, setFilter] = useState("");
-  const [proposed, setProposed] = useState<string>();
+  const [proposed, setProposed] = useState<PullDraft>();
   const repo = data.repositories.find((item) => item.owner === owner && item.name === name);
   if (!repo)
     return <Empty title={tr("repositoryNotFound")} action={<a href="#/repos">{tr("backToRepositoriesLabel")}</a>} />;
@@ -2185,7 +2191,7 @@ function RepositoryPage({
       {tab === "pulls" ? (
         <>
           <div className="mb-3 flex justify-end">
-            <button className="j-btn j-btn-primary j-btn-sm" onClick={() => setProposed("")}>
+            <button className="j-btn j-btn-primary j-btn-sm" onClick={() => setProposed({ source: "" })}>
               {tr("newPullRequest")}
             </button>
           </div>
@@ -2224,6 +2230,8 @@ function RepositoryPage({
   );
 }
 
+type PullDraft = { source: string; target?: string; title?: string; body?: string };
+
 function NewPullRequest({
   api,
   repo,
@@ -2233,7 +2241,7 @@ function NewPullRequest({
 }: {
   api: Api;
   repo: Repository;
-  initial: string;
+  initial: PullDraft;
   onCreated: (pr: PullRequest) => void;
   onClose: () => void;
 }) {
@@ -2243,8 +2251,8 @@ function NewPullRequest({
     `/api/v1/repositories/${repo.owner}/${repo.name}/branches`,
   );
   const choices = branches.value?.items.filter((b) => !b.name.startsWith("agent/")) ?? [];
-  const [source, setSource] = useState(initial);
-  const [target, setTarget] = useState(repo.default_branch);
+  const [source, setSource] = useState(initial.source);
+  const [target, setTarget] = useState(initial.target ?? repo.default_branch);
   const [error, setError] = useFeedback();
   const [busy, setBusy] = useState(false);
   const valid = source !== target && [source, target].every((ref) => choices.some((b) => b.name === ref));
@@ -2320,10 +2328,10 @@ function NewPullRequest({
               <p className="text-sm text-[var(--warn)]">{tr("chooseDifferentSourceAndTargetBranches")}</p>
             )}
             <Field label={tr("title")}>
-              <input className="j-input" required autoFocus name="title" maxLength={200} />
+              <input className="j-input" required autoFocus name="title" maxLength={200} defaultValue={initial.title} />
             </Field>
             <Field label={tr("description")}>
-              <textarea className="j-input min-h-24 py-2" name="body" />
+              <textarea className="j-input min-h-24 py-2" name="body" defaultValue={initial.body} />
             </Field>
           </>
         )}
@@ -2349,7 +2357,7 @@ function RepoCode({
   name,
 }: {
   repo?: Repository;
-  propose: (branch: string) => void;
+  propose: (draft: PullDraft) => void;
   data: DataState;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
   owner: string;
@@ -2361,14 +2369,17 @@ function RepoCode({
   const [currentPath, setCurrentPath] = useState("");
   const [entries, setEntries] = useState<TreeEntry[]>([]);
   const [branchItems, setBranchItems] = useState<BranchSummary[]>([]);
-  const [file, setFile] = useState<{ path: string; content: string } | null>(null);
+  const [file, setFile] = useState<{
+    path: string;
+    content: string;
+    oid: string;
+    mode: string;
+    location?: import("./CodeSearch").Location;
+  } | null>(null);
+  const [searching, setSearching] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [message, setMessage] = useState("");
   const [head, setHead] = useState("");
-  const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [commitError, setCommitError] = useFeedback();
   const [error, setError] = useFeedback();
   const [committed, setCommitted] = useState("");
   const [reload, refresh] = useState(0);
@@ -2415,16 +2426,12 @@ function RepoCode({
       pendingFile.current?.abort();
     };
   }, [api, repositoryUrl, refName, currentPath, reload]);
-  const discard = () =>
-    !busy && (!editing || draft === file?.content || window.confirm(tr("discardUncommittedChanges")));
   function goToPath(path: string) {
-    if (!discard()) return false;
+    if (editing) return false;
     pendingFile.current?.abort();
     setCurrentPath(path);
     setFile(null);
     setEditing(false);
-    setCommitError("");
-    setMessage("");
     setCommitted("");
     setError("");
     return true;
@@ -2444,216 +2451,189 @@ function RepoCode({
         { signal: controller.signal },
       );
       if (!controller.signal.aborted) {
-        setFile({ path, content });
-        setDraft(content);
+        setFile({ path, content, oid: head, mode: entry.mode });
       }
     } catch (e) {
       if (!controller.signal.aborted) setError(asError(e));
     }
   }
-  async function save() {
-    if (!file || !head || !message.trim() || busy) return;
-    setBusy(true);
-    setCommitError("");
-    try {
-      let branch = refName;
-      if (protectedRef) {
-        const created = await api<BranchSummary>(repositoryUrl + "/branches", {
-          method: "POST",
-          body: JSON.stringify({ name: "web/" + author + "-" + Date.now(), from_branch: refName }),
-        });
-        if (created.object_id !== head) throw Error(tr("theBranchChangedSaveYourDraftAnd"));
-        branch = created.name;
-        setBranchItems((current) => current.concat(created));
-      }
-      const result = await api<{ commit_id: string }>(repositoryUrl + "/commit", {
-        method: "POST",
-        body: JSON.stringify({
-          branch,
-          expected_head: head,
-          message,
-          author,
-          author_email: author + "@users.noreply.jewel",
-          changes: [{ path: file.path, content: draft }],
-        }),
-      });
-      setRefName(branch);
-      setHead(result.commit_id);
-      setFile({ path: file.path, content: draft });
-      setMessage("");
-      setEditing(false);
-      setCommitted(result.commit_id);
-    } catch (e) {
-      setCommitError(asError(e));
-    } finally {
-      setBusy(false);
-    }
-  }
   const parts = currentPath ? currentPath.split("/") : [];
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)_320px] gap-4 max-[820px]:block">
+    <div className={editing ? "" : "grid grid-cols-[minmax(0,1fr)_320px] gap-4 max-[820px]:block"}>
       <div>
-        <div className="mb-3 flex flex-wrap items-center gap-3">
-          <select
-            className="j-input max-w-[220px]"
-            value={refName}
-            disabled={busy}
-            aria-label={tr("currentBranch")}
-            onChange={(event) => {
-              if (goToPath("")) setRefName(event.target.value);
-            }}
-          >
-            <option value={defaultRef}>{defaultRef}</option>
-            {branchItems
-              .filter((branch) => branch.name !== defaultRef)
-              .map((branch) => (
-                <option value={branch.name} key={branch.name}>
-                  {branch.name}
-                </option>
-              ))}
-          </select>
-          {head && <span className="font-mono text-xs text-[var(--muted)]">{shortId(head)}</span>}
-          {head && !protectedRef && !editing && (
-            <button className="j-btn j-btn-primary j-btn-sm" onClick={() => propose(refName)}>
-              {tr("newPullRequest")}
-            </button>
-          )}
-          <button
-            className="j-btn j-btn-sm"
-            disabled={loading || busy}
-            onClick={() => {
-              if (goToPath(currentPath)) refresh((n) => n + 1);
-            }}
-          >
-            {tr("refresh")}
-          </button>
-        </div>
-        <div className="mb-3 flex flex-wrap items-center gap-1 text-xs text-[var(--muted)]">
-          <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath("")}>
-            {owner}/{name}
-          </button>
-          {parts.map((part, index) => {
-            const path = parts.slice(0, index + 1).join("/");
-            return (
-              <span key={path}>
-                {" "}
-                /{" "}
-                <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath(path)}>
-                  {part}
-                </button>
-              </span>
-            );
-          })}
-        </div>
-        <div className="j-card mb-4 overflow-hidden">
-          {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
-          {loading ? (
-            <Empty title={tr("loadingFileTree")} />
-          ) : entries.length ? (
-            entries.map((entry) => (
-              <button
-                className="flex w-full items-center gap-3 border-b px-[18px] py-3 text-left last:border-0 hover:bg-[var(--bg2)]"
-                style={{ borderColor: "var(--line2)" }}
-                key={entry.name}
-                onClick={() => open(entry)}
-              >
-                <Icon name={entry.kind === "tree" ? "folder" : "file"} size={16} />
-                <span className="font-semibold text-[var(--brand)]">{entry.name}</span>
-                <span className="ml-auto text-xs text-[var(--muted)]">
-                  {entry.kind === "tree" ? tr("directory") : tr("view")}
-                </span>
-              </button>
-            ))
-          ) : (
-            <Empty
-              title={error ? tr("cannotReadFileTree") : head ? tr("emptyDirectory") : tr("noCommitsYet")}
-              detail={!head && !error ? tr("useTheCloneUrlAboveToPush") : undefined}
-            />
-          )}
-        </div>
-        {file && (
-          <div className="j-card mb-4 overflow-hidden">
-            <div className="j-card-head">
-              <h2 className="text-sm font-semibold">{file.path}</h2>
-              <button
-                className="j-btn j-btn-sm"
-                disabled={busy || loading}
-                onClick={() => {
-                  if (!discard()) return;
-                  setDraft(file.content);
-                  setMessage("");
-                  setCommitError("");
-                  setEditing(!editing);
+        {!editing && (
+          <>
+            <div className="mb-3 flex flex-wrap items-center gap-3">
+              <select
+                className="j-input max-w-[220px]"
+                value={refName}
+                aria-label={tr("currentBranch")}
+                onChange={(event) => {
+                  if (goToPath("")) setRefName(event.target.value);
                 }}
               >
-                {editing ? tr("cancel") : tr("edit")}
+                <option value={defaultRef}>{defaultRef}</option>
+                {branchItems
+                  .filter((branch) => branch.name !== defaultRef)
+                  .map((branch) => (
+                    <option value={branch.name} key={branch.name}>
+                      {branch.name}
+                    </option>
+                  ))}
+              </select>
+              {head && <span className="font-mono text-xs text-[var(--muted)]">{shortId(head)}</span>}
+              {head && (
+                <button
+                  className="j-btn j-btn-sm max-[820px]:min-h-11"
+                  aria-haspopup="dialog"
+                  onClick={() => {
+                    pendingFile.current?.abort();
+                    setSearching(true);
+                  }}
+                >
+                  <Icon name="search" size={15} />
+                  {tr("codeSearch")}
+                </button>
+              )}
+              {searching && head && (
+                <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
+                  <CodeSearch
+                    key={head}
+                    api={api}
+                    url={repositoryUrl}
+                    branch={refName}
+                    head={head}
+                    directory={currentPath}
+                    close={() => setSearching(false)}
+                    open={(hit) => {
+                      setSearching(false);
+                      setCommitted("");
+                      setError("");
+                      setFile(hit);
+                    }}
+                    refresh={() => {
+                      setSearching(false);
+                      goToPath("");
+                      refresh((n) => n + 1);
+                    }}
+                  />
+                </Suspense>
+              )}
+              {head && !protectedRef && (
+                <button className="j-btn j-btn-primary j-btn-sm" onClick={() => propose({ source: refName })}>
+                  {tr("newPullRequest")}
+                </button>
+              )}
+              <button
+                className="j-btn j-btn-sm"
+                disabled={loading}
+                onClick={() => {
+                  if (goToPath(currentPath)) refresh((n) => n + 1);
+                }}
+              >
+                {tr("refresh")}
               </button>
             </div>
-            {commitError && <p className="px-[18px] py-2 text-sm text-[var(--bad)]">{commitError}</p>}
-            {!editing && committed && (
-              <p role="status" className="px-4 py-2 text-sm text-[var(--ok)]">
-                {tr("committed")} {shortId(committed)} {tr("to")} {refName}
-              </p>
-            )}
-            {editing ? (
-              <>
-                <textarea
-                  className="min-h-[320px] w-full resize-y bg-[var(--code)] p-[18px] font-mono text-xs leading-6 outline-none"
-                  value={draft}
-                  disabled={busy}
-                  aria-label={tr("editFileContents")}
-                  onChange={(event) => setDraft(event.target.value)}
-                />
-                <div className="space-y-2 border-t p-[18px]" style={{ borderColor: "var(--line2)" }}>
-                  <input
-                    className="j-input"
-                    placeholder={tr("commitMessage")}
-                    value={message}
-                    onChange={(event) => setMessage(event.target.value)}
-                  />
+            <div className="mb-3 flex flex-wrap items-center gap-1 text-xs text-[var(--muted)]">
+              <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath("")}>
+                {owner}/{name}
+              </button>
+              {parts.map((part, index) => {
+                const path = parts.slice(0, index + 1).join("/");
+                return (
+                  <span key={path}>
+                    {" "}
+                    /{" "}
+                    <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath(path)}>
+                      {part}
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+            <div className="j-card mb-4 overflow-hidden">
+              {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
+              {loading ? (
+                <Empty title={tr("loadingFileTree")} />
+              ) : entries.length ? (
+                entries.map((entry) => (
                   <button
-                    className="j-btn j-btn-primary j-btn-sm"
-                    disabled={!message.trim() || !head || busy || draft === file.content}
-                    onClick={() => void save()}
+                    className="flex w-full items-center gap-3 border-b px-[18px] py-3 text-left last:border-0 hover:bg-[var(--bg2)]"
+                    style={{ borderColor: "var(--line2)" }}
+                    key={entry.name}
+                    onClick={() => open(entry)}
                   >
-                    {busy ? tr("committing") : protectedRef ? tr("createBranchAndCommit") : tr("commitToCurrentBranch")}
+                    <Icon name={entry.kind === "tree" ? "folder" : "file"} size={16} />
+                    <span className="min-w-0 font-semibold break-all text-[var(--brand)]">{entry.name}</span>
+                    <span className="ml-auto text-xs text-[var(--muted)]">
+                      {entry.kind === "tree" ? tr("directory") : tr("view")}
+                    </span>
                   </button>
-                </div>
-              </>
-            ) : (
-              <pre className="max-h-[480px] overflow-auto whitespace-pre-wrap bg-[var(--code)] p-[18px] font-mono text-xs leading-6">
-                {file.content}
-              </pre>
-            )}
-          </div>
+                ))
+              ) : (
+                <Empty
+                  title={error ? tr("cannotReadFileTree") : head ? tr("emptyDirectory") : tr("noCommitsYet")}
+                  detail={!head && !error ? tr("useTheCloneUrlAboveToPush") : undefined}
+                />
+              )}
+            </div>
+          </>
+        )}
+        {file && (
+          <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
+            <RepoFile
+              key={file.path}
+              file={file}
+              api={api}
+              url={repositoryUrl}
+              branch={refName}
+              author={author}
+              protectedRef={protectedRef}
+              editing={editing}
+              loading={loading}
+              committed={committed}
+              propose={propose}
+              toggle={() => setEditing(!editing)}
+              saved={(branch, updated, created) => {
+                setRefName(branch);
+                setFile(updated);
+                setCurrentPath(updated.path.split("/").slice(0, -1).join("/"));
+                setEditing(false);
+                setCommitted(created ? updated.oid : "");
+                refresh((n) => n + 1);
+              }}
+            />
+          </Suspense>
         )}
       </div>
-      <div className="flex flex-col gap-4">
-        <div className="j-card">
-          <CardHead title={tr("about")} />
-          <div className="space-y-3 p-[18px] text-sm">
-            <p>
-              {term(repo?.visibility ?? "private")} {tr("defaultBranch")} <b>{repo?.default_branch ?? "main"}</b>
-            </p>
-            <p className="text-xs text-[var(--muted)]">
-              {branchItems.length} {tr("branchesCreated")} {time(repo?.created_at)}
-            </p>
+      {!editing && (
+        <div className="flex flex-col gap-4">
+          <div className="j-card">
+            <CardHead title={tr("about")} />
+            <div className="space-y-3 p-[18px] text-sm">
+              <p>
+                {term(repo?.visibility ?? "private")} {tr("defaultBranch")} <b>{repo?.default_branch ?? "main"}</b>
+              </p>
+              <p className="text-xs text-[var(--muted)]">
+                {branchItems.length} {tr("branchesCreated")} {time(repo?.created_at)}
+              </p>
+            </div>
+          </div>
+          <div className="j-card">
+            <CardHead title={tr("agent")} />
+            <dl className="grid grid-cols-[1fr_auto] gap-2 px-[18px] py-4 text-[13px]">
+              <dt className="text-[var(--muted)]">{tr("totalRuns")}</dt>
+              <dd className="m-0 font-semibold">
+                {
+                  data.runs.filter((run) =>
+                    data.tasks.some((task) => task.id === run.task_id && task.repository_name === repo?.name),
+                  ).length
+                }
+              </dd>
+            </dl>
           </div>
         </div>
-        <div className="j-card">
-          <CardHead title={tr("agent")} />
-          <dl className="grid grid-cols-[1fr_auto] gap-2 px-[18px] py-4 text-[13px]">
-            <dt className="text-[var(--muted)]">{tr("totalRuns")}</dt>
-            <dd className="m-0 font-semibold">
-              {
-                data.runs.filter((run) =>
-                  data.tasks.some((task) => task.id === run.task_id && task.repository_name === repo?.name),
-                ).length
-              }
-            </dd>
-          </dl>
-        </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -5332,7 +5312,15 @@ function Application() {
   const [filter, setFilter] = useState("");
   const [mustChangePassword, setMustChangePassword] = useState(false);
 
-  const readRoute = useCallback(() => {
+  const readRoute = useCallback((event?: HashChangeEvent) => {
+    if (
+      event &&
+      window.location.hash !== "#/login" &&
+      !window.dispatchEvent(new Event("jewel:before-route", { cancelable: true }))
+    ) {
+      history.replaceState(history.state, "", event.oldURL);
+      return;
+    }
     const [rawPath, query] = window.location.hash.slice(1).split("?");
     const raw = rawPath || "/";
     const checkpoint = new URLSearchParams(query).get("checkpoint") ?? "";
@@ -5384,7 +5372,7 @@ function Application() {
         if (currentToken) localStorage.removeItem("jewel_token");
         window.location.hash = "/login";
       }
-      throw new ApiError(body.error, response.status);
+      throw new ApiError(body.error, response.status, response.status === 409 ? body : undefined);
     }
     return body as T;
   }, []);

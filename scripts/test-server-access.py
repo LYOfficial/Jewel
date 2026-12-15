@@ -353,6 +353,9 @@ def exercise(directory, admin, password, browser):
     api('repositories', dict(owner='bob', name='demo', visibility='private'), manager, 201)
     api('repositories', dict(owner='alice', name='demo', visibility='private'), user, 201)
     api('repositories/bob/demo/tree', token=user, status=403)
+    search = dict(branch='main', expected_head='0' * 40, query='demo')
+    api('repositories/bob/demo/search', search, user, 403)
+    api('repositories/alice/demo/search', search, user, 409)
     model = api('models', dict(name='local', model='demo', base_url='https://fixture.invalid/v1',
                                api_key=secrets.token_hex(16)), admin, 201)['id']
     api('models/' + model + '/usage', token=user, status=403)

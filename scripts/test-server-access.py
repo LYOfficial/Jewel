@@ -19,6 +19,115 @@ api = fixture['api']
 m = json.loads((ROOT / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
 
 
+def check_task_dialog(base, page, member, admin, user, model):
+    endpoint = base + '/api/v1/task-runs'
+    repo = api('repositories', dict(owner='alice', name='draft', default_branch='trunk'), user, 201)['repository']
+    reviewer = api('models', dict(name='critic', model='demo-critic', base_url='https://fixture.invalid/v1',
+                                  api_key=secrets.token_hex(16)), admin, 201)['id']
+    before = api('bootstrap', token=user)
+    member.goto(base + '/#/r/alice~demo/settings')
+    member.reload()
+    launch = member.locator('.j-new-task')
+    launch.click()
+    dialog = member.locator('dialog.j-task')
+    title = dialog.locator('[name=title]')
+    expect(title).to_be_focused()
+    member.keyboard.press('Escape')
+    expect(launch).to_be_focused()
+    launch.click()
+    expect(dialog.locator('[name=repository] option:checked')).to_have_text('alice/demo')
+    submit = dialog.locator('button[type=submit]')
+    expect(dialog.locator('dl')).to_contain_text('demo')
+    title.fill('例' * 67)
+    expect(submit).to_be_disabled()
+    title.fill('Check task snapshots')
+    dialog.locator('textarea').fill('保留此说明')
+    member.once('dialog', lambda d: d.dismiss())
+    member.evaluate('location.hash="/runs"')
+    member.wait_for_url(base + '/#/r/alice~demo/settings')
+    expect(title).to_have_value('Check task snapshots')
+    dialog.locator('[name=repository]').select_option(repo['id'])
+    expect(dialog.get_by_text('trunk', exact=True)).to_be_visible()
+    expect(dialog.get_by_text(m['taskNoCoder'])).to_be_visible()
+    dialog.locator('.j-task-mode').last.click()
+    expect(submit).to_be_disabled()
+    dialog.locator('[name=repository]').select_option(label='alice/demo')
+    dialog.locator('summary').click()
+    policy = dialog.locator('[name=merge_policy]')
+    expect(policy.locator('option[value=auto]')).to_have_count(0)
+    policy.select_option('agent_plus_human')
+    expect(dialog.get_by_role('alert')).to_have_text(m['taskReviewerNeeded'])
+    policy.select_option('human_required')
+    dialog.locator('[name=tester_harness]').select_option('minimal@1')
+    limit = dialog.locator('[name=max_rework]')
+    limit.fill('21')
+    expect(submit).to_be_disabled()
+    limit.fill('0')
+    expect(submit).to_be_enabled()
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        dialog.locator('header select').select_option(lang)
+        expect(title).to_have_value('Check task snapshots')
+        expect(dialog.locator('dl')).to_contain_text('minimal@1')
+        assert dialog.evaluate('el=>[el, el.querySelector(".j-task-scroll")].every(e=>e.scrollWidth<=e.clientWidth)')
+    # Rebind after preview. No orphan Task should survive the rejected first Run.
+    with urlopen(Request(base + '/api/v1/repositories/alice/demo/models', json.dumps(dict(coder=model, reviewer=reviewer)).encode(),
+                         {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + admin}, method='PUT')) as r:
+        assert r.status == 200
+    with member.expect_response(endpoint) as stale:
+        submit.click()
+    assert stale.value.status == 409
+    expect(dialog.get_by_role('alert')).to_have_text(m['taskChanged'])
+    expect(dialog.locator('dl')).to_contain_text('demo-critic')
+    assert api('bootstrap', token=user)['tasks'] == before['tasks']
+    policy.select_option('agent_plus_human')
+    if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+        for width, height in ((1440, 1000), (375, 812)):
+            member.set_viewport_size(dict(width=width, height=height))
+            member.evaluate('v=>document.documentElement.dataset.theme=v', 'dark' if width == 375 else 'light')
+            dialog.locator('.j-task-scroll').evaluate('e=>e.scrollTop=e.scrollHeight')
+            member.screenshot(path=Path(folder) / f'task-{width}.png')
+    # Drop only the response after SQLite committed; retry must resolve the same run.
+    receipts = []
+
+    def lose_receipt(route):
+        response = route.fetch()
+        receipts.append((route.request.post_data_json, response.json()))
+        route.abort()
+
+    member.route(endpoint, lose_receipt, times=1)
+    submit.click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['taskUncertain'])
+    expect(title).to_be_disabled()
+    with member.expect_response(endpoint) as retried:
+        submit.click()
+    original, run = receipts[0]
+    assert retried.value.request.post_data_json == original and retried.value.json() == run
+    assert run['state'] == 'Created'
+    member.wait_for_url(base + '/#/run/' + run['id'])
+    after = api('bootstrap', token=user)
+    for key in ('tasks', 'runs'):
+        assert len(after[key]) == len(before[key]) + 1
+    task = api('tasks/' + run['task_id'], token=user)
+    assert task['merge_policy'] == 'agent_plus_human' and task['max_rework'] == 0 and task['description'] == '保留此说明'
+    pinned = api('runs/' + run['id'] + '/models', token=user)['items']
+    assert [(r['role'], r['model_id']) for r in pinned] == [('coder', model), ('reviewer', reviewer), ('tester', model)]
+    assert pinned[-1]['harness'] == 'minimal@1'
+    for change in (dict(owner='bob'), dict(merge_policy='auto')):
+        api('task-runs', dict(original, task=dict(original['task'], **change)), user, 403)
+    page.goto(base + '/#/r/alice~demo/settings')
+    page.reload()
+    page.locator('.j-new-task').click()
+    form = page.locator('dialog.j-task')
+    form.locator('[name=title]').fill('Single auto candidate')
+    form.locator('summary').click()
+    form.locator('[name=merge_policy]').select_option('auto')
+    with page.expect_response(endpoint) as created:
+        form.locator('[type=submit]').click()
+    automatic = api('tasks/' + created.value.json()['task_id'], token=admin)
+    assert automatic['mode'] == 'single' and automatic['merge_policy'] == 'auto' and automatic['max_rework'] == 2
+    print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
+
+
 def check_guidance(directory, base, member, worker, user, manager, alice):
     task = api('tasks', dict(owner='alice', repository='demo', title='Check roles', mode='group'), user, 201)
     run = api(f"tasks/{task['id']}/runs", {}, user, 201)['id']
@@ -853,6 +962,8 @@ def exercise(directory, admin, password, browser):
     print('Mobile node comparison, cancel, digest confirmation and stale result invalidation OK')
     assert not errors, errors
     print('Server-specific check history, 375px expansion and three localized failure states OK')
+    check_task_dialog(base, page, member, admin, user, model)
+    assert not errors, errors
 
 
 if __name__ == '__main__':

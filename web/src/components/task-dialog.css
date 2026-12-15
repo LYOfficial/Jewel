@@ -1,0 +1,108 @@
+.j-task {
+  margin: auto;
+  width: min(680px, 96vw);
+  max-width: 96vw;
+  max-height: 94dvh;
+  padding: 0;
+  overflow: auto;
+  color: var(--text);
+  font-size: 14px;
+}
+.j-task::backdrop {
+  background: rgb(8 13 25 / 48%);
+  backdrop-filter: blur(4px);
+}
+.j-task form {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(94dvh - 2px);
+}
+.j-task label:not(.j-task-mode),
+.j-task legend {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.j-task small {
+  font-size: 12px;
+  font-weight: 400;
+}
+.j-task label:not(.j-task-mode) > span > small {
+  float: right;
+}
+.j-task .j-input {
+  font-size: 14px;
+  font-weight: 400;
+}
+.j-task-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.j-task-mode {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  padding: 12px;
+  cursor: pointer;
+}
+.j-task-mode:has(:checked) {
+  background: var(--brand-soft);
+  border-color: var(--brand);
+}
+.j-task-mode:has(:focus-visible),
+.j-task summary:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.j-task-mode i {
+  display: grid;
+  place-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--card);
+}
+.j-task-mode i:not(:empty) {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: white;
+}
+.j-task-mode span > small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+}
+.j-task details[open] summary > svg:last-child {
+  transform: rotate(90deg);
+}
+@media (max-width: 580px) {
+  .j-task-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .j-task .j-input {
+    font-size: 16px;
+  }
+  .j-task .j-input:not(textarea) {
+    min-height: 44px;
+  }
+  .j-task .j-btn {
+    min-height: 44px;
+  }
+  .j-task .j-card-head,
+  .j-task-scroll > fieldset {
+    padding: 12px;
+  }
+  .j-task footer {
+    flex-wrap: wrap;
+  }
+  .j-task footer span {
+    width: 100%;
+  }
+}

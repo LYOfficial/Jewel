@@ -1,7 +1,21 @@
 # Jewel 状态
 
+## 2026-12-16 M5/M6 · 新建任务和首次运行
+
+- **已实现**：三语新建任务弹窗预览实际默认分支、模型与 Harness，支持单智能体或群组、测试 Harness、0–20 次返工、人工或联合审批及管理员自动合并。选择仓库后取消旧请求，切换语言保留草稿。修复手机滚动时底栏遮挡高级设置问题。
+- **已实现**：`POST /api/v1/task-runs` 事务内核对仓库、分支名和角色快照，一次写入任务、运行、事件、审计和子任务。相同操作者可用原请求重试，配置变化返回 409 并回滚，未收到回执时网页锁定原请求重试。
+- **未实现与已知问题**：没有跨刷新草稿或跨刷新重试；预览不锁定 Git 提交。创建后再选择部署目标、确认自动合并测试和派发。旧分步 API 仍可独立调用。
+- **测试结果与演示命令**：`cargo build --workspace --locked --offline`、`cargo test --workspace --locked --offline --quiet`（139 项）、Clippy、格式、备份恢复、Ruff、Web 构建和类型检查通过。`npm --prefix web run check:locales` 1321 条，`npm --prefix web run check:bundle` 首屏 gzip 298366 字节。`python scripts/test-web-feedback.py` 与 `python scripts/test-server-access.py` 通过，含真实接口重新绑定与丢弃成功响应后重试、跨账号权限、群组测试快照、管理员策略及三语手机布局。
+
+## 2026-12-16 M2/M5/M6 · 公网原工作区接管验收
+
+- **部署与验证**：`2fc3a96` GitHub CI `49622249497` 通过。GitHub Compose 被后续推送替代，208 隔离 `sh scripts/e2e-demo.sh` 通过 16/16，新卷及恢复卷 8.20/6.75 秒就绪。检查活动队列、备份升级后，HTTPS 就绪、`jewel doctor` 七项通过；网页更新工作机，当前程序、旧版备份均与预期摘要一致，重新探测就绪。
+- **已实现**：专用私有仓库真实模型运行 `01a27b1c-fae3-702b-be21-020378328abf`。网页接管后原工作机文件和本地预期 SHA-256 相同；#18 人工提交 `1cf7b738` 仅修改 README（+5），#22 新尝试从此提交检出。业务提交 `3022beaa` 以它为唯一父提交，仅更改两个 Python 文件，返工 0。#43 检查点 `57c91c0b` 含五份文件，续跑 9 步、输入/输出 10066/509，含中断尝试共 14 次用量记录。独立断网只读根容器 `python -B -m unittest -v` 12 项通过；网页批准合并为 `422a7a5f`，核对双父与合并树。
+- **未实现与已知问题**：此次使用人工批准，测试在独立容器执行。独立模型审校及部署回滚由隔离 Compose 验证。
+
 ## 2026-12-16 M6/M7 · Web 依赖补丁
 
+- **持续集成**：`6c04b09` GitHub CI `49623701389` 和 Compose `49623701362` 均通过。
 - **已实现**：更新 Next.js 至 16.5.2，移除旧的 sharp 覆盖项，锁定上游依赖 0.35.6 并重新导出静态资源。
 - **未实现与已知问题**：公开拉取请求列表为空；未获授权的 GitHub API 无法查看私有 Dependabot 告警。`b123288` 的 CI 通过，Compose 工作流被后续提交替代，208 同版验收已通过。
 - **测试结果与演示命令**：在 `web/` 执行 `npm ci`、`npm run build`、`npm run typecheck`、`npm run check:locales`、`npm run check:bundle` 与 `node --check dist/sw.js` 通过，首屏脚本 gzip 298198 字节；npm 官方源审计为 0，`npm outdated --json` 为空。`scripts/test-web-feedback.py`、`scripts/test-server-access.py` 和 `scripts/test-web-network.py` 通过，慢网骨架 1172 ms，静默流 46.34 秒恢复。

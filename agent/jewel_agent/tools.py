@@ -8,6 +8,16 @@ import subprocess
 from typing import Any
 
 
+# Both the model schema and the executor use these fixed, read-only views.
+GIT_VIEWS = {
+    'status': ('status', '--short'),
+    'diff': ('diff', '--no-ext-diff', '--stat'),
+    'log': ('log', '-20', '--oneline'),
+    'show': ('show', '--no-patch', '--oneline'),
+    'branch': ('branch', '--list'),
+}
+
+
 class WorkspaceTools:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).resolve()
@@ -95,12 +105,13 @@ class WorkspaceTools:
         return results
 
     def git(self, args: list[str]) -> str:
-        commands = {"status": ["status", "--short"], "diff": ["diff", "--no-ext-diff", "--stat"],
-                    "log": ["log", "-20", "--oneline"], "show": ["show", "--no-patch", "--oneline"],
-                    "branch": ["branch", "--list"]}
-        if not isinstance(args, list) or len(args) != 1 or args[0] not in commands:
+        if not isinstance(args, list) or not args or not isinstance(args[0], str):
             raise PermissionError("git subcommand is not allowed")
-        result = subprocess.run(["git", "--no-pager", *commands[args[0]]], cwd=self.root, check=True,
+        view = GIT_VIEWS.get(args[0])
+        # Accept the exact expanded spelling too, but never forward model flags.
+        if not view or (len(args) != 1 and tuple(args) != view):
+            raise PermissionError("git subcommand is not allowed")
+        result = subprocess.run(["git", "--no-pager", *view], cwd=self.root, check=True,
                                 capture_output=True, text=True, timeout=10)
         return result.stdout[-100_000:]
 

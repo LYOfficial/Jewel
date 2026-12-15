@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import json
+import subprocess
 
 import pytest
 
@@ -47,6 +48,21 @@ def test_recovery_charges_invalid_calls_and_has_a_bound(tmp_path):
         drive(tmp_path, 'jewel-native', [bad] * 3)
     with pytest.raises(RuntimeError, match='repeated'):
         drive(tmp_path, 'jewel-native', [dict(tool='read', args=dict(path='a'))] * 3)
+
+
+def test_git_short_status_followed_by_real_edit(tmp_path):
+    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+    (tmp_path / 'pending.txt').write_text('pending')
+    events = drive(tmp_path, 'jewel-native', [
+        dict(tool='git', args=dict(args=['status', '--short'])),
+        dict(tool='write', args=dict(path='sum.py', content='def add(a, b): return a + b\n')),
+        dict(text='done'),
+    ], ('git', 'write'))
+    assert events[2].data['result'].strip() == '?? pending.txt'
+    assert events[-1].kind.value == 'run.finished' and (tmp_path / 'sum.py').is_file()
+    for args in ([], [[]], ['status', '--short', '.'], ['status', '--ignored'], ['branch', 'new'], ['add']):
+        with pytest.raises(PermissionError):
+            WorkspaceTools(tmp_path).git(args)
 
 
 def test_ambiguous_patch_and_undeclared_edits_never_write(tmp_path):

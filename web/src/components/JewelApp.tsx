@@ -1267,7 +1267,7 @@ function RunActivity({
                   >
                     <b>
                       #{t.sequence} · {group && `${t.info.data?.call_id?.split(":")[0]} · `}
-                      {String(t.info.data?.name ?? tr("tools"))}
+                      {t.info.data?.name ? term(t.info.data.name) : tr("tools")}
                     </b>
                     <br />
                     {String(t.info.data?.args?.path ?? "")}

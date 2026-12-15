@@ -12,7 +12,7 @@ from .checkpoint import redact, write_checkpoint
 from .events import AgentEvent, EventKind
 from .loop import HttpModel, LoopMetrics, MockModel, run_loop
 from .policy import ToolPolicy
-from .tools import WorkspaceTools
+from .tools import GIT_VIEWS, WorkspaceTools
 from .codec import Codec
 from .harness import pinned_profile
 
@@ -24,7 +24,9 @@ def _schemas(names: list[str]) -> list[dict[str, Any]]:
         "edit": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
         "glob": {"pattern": {"type": "string"}},
         "search": {"pattern": {"type": "string"}},
-        "git": {"args": {"type": "array", "items": {"type": "string"}}},
+        "git": {"args": {"type": "array", "minItems": 1, "maxItems": 1,
+                         "description": 'Read-only view. Use ["status"] for short status, ["diff"] for stats. No flags or paths.',
+                         "items": {"type": "string", "enum": list(GIT_VIEWS)}}},
         "delegate": {"role": {"type": "string", "enum": ["coder", "tester"]},
                      "brief": {"type": "string"}, "files_hint": {"type": "array", "items": {"type": "string"}}},
         "report": {"summary": {"type": "string"}, "risks": {"type": "array", "items": {"type": "string"}},

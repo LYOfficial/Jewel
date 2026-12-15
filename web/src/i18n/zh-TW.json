@@ -22,6 +22,8 @@
   "grantSaved": "伺服器權限已儲存。",
   "releaseConfigRequired": "請檢查預設分支的 .jewel/jewel.yml，需包含健康檢查、回復指令及回復健康檢查。",
   "deployAfterMerge": "合併後部署至：{0}",
+  "crossRegionWorkers": "跨區域：工作機（{0}）與部署目標（{1}）位於不同區域，傳輸可能較慢。",
+  "preferWorkerRegion": "自動排程優先選擇 {0} 區域的工作機，若無合適機器則可跨區執行。",
   "selectDeployTarget": "選擇合併後的部署目標",
   "bindDeployTarget": "綁定部署目標",
   "nodeAgentRuntime": "智慧體執行環境",

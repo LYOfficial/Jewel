@@ -640,7 +640,7 @@ assert {c["role"]:c["state"] for c in json.load(sys.stdin)["items"]}==dict(coder
   docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
   check_child_diffs "$scenario"
 done
-printf '%s\n' "$session" "$account" | python3 scripts/test-workspace.py "$BASE_URL"
+printf '%s\n' "$session" "$account" | python3 scripts/test-workspace.py "$BASE_URL" "$run_id" "$deployment_id"
 unset account
 echo "[12/16] benchmark pinned Harness candidates against the scripted HTTP provider"
 bench_api="$BASE_URL/api/v1/models/$model_id"

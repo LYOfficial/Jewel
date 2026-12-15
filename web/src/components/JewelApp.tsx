@@ -623,7 +623,10 @@ function Layout({
               if (!e.currentTarget.contains(e.relatedTarget)) setMenu(false);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setMenu(false);
+              if (e.key === "Escape" && menu) {
+                menuButton.current?.focus();
+                setMenu(false);
+              }
             }}
           >
             <button
@@ -640,10 +643,20 @@ function Layout({
             </button>
             {menu && (
               <div
-                className="j-card absolute right-3 top-14 flex w-48 flex-col gap-1 p-2 text-sm shadow-xl"
+                className="j-card absolute right-3 top-14 flex max-h-[calc(100dvh-8rem)] w-48 flex-col gap-1 overflow-y-auto p-2 text-sm shadow-xl [&_a]:min-h-11 [&_button]:min-h-11"
                 onClick={() => setMenu(false)}
               >
                 <b className="truncate border-b border-[var(--line)] p-2">{username}</b>
+                <button
+                  className="flex items-center gap-2 p-2 text-left font-semibold"
+                  onClick={() => {
+                    menuButton.current?.focus();
+                    onNewTask();
+                  }}
+                >
+                  <Icon name="plus" size={16} />
+                  {tr("newTask")}
+                </button>
                 <a className="p-2" href="#/settings">
                   {tr("personalSettings")}
                 </a>
@@ -1282,6 +1295,8 @@ function activityLabel(kind: string, state: string, { tr, term }: Translator) {
   return term(kind);
 }
 function RunActivity({
+  activity,
+  worker,
   seek,
   initialCheckpoint,
   detail,
@@ -1289,6 +1304,8 @@ function RunActivity({
   api,
   models,
 }: {
+  activity: (RunEvent & { info: Activity })[];
+  worker?: string;
   seek?: { index: number };
   detail: NonNullable<DetailState>;
   data: DataState;
@@ -1297,7 +1314,7 @@ function RunActivity({
   initialCheckpoint: string;
 }) {
   const { tr, term, time } = useLanguage();
-  const { run, events } = detail;
+  const { run } = detail;
   const task = data.tasks.find((t) => t.id === run.task_id);
   const base = `/api/v1/runs/${encodeURIComponent(run.id)}`;
   const [tab, setTab] = useState<RunTab>(initialCheckpoint ? "checkpointsTab" : "live");
@@ -1330,13 +1347,11 @@ function RunActivity({
   useEffect(() => {
     if (jump) panel.current?.scrollIntoView({ block: "nearest" });
   }, [jump]);
-  const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
   const guidance = useMemo(
     () =>
       activity.filter((e) => e.state === "Working" && ["guidance.queued", "guidance.responded"].includes(e.info.kind)),
     [activity],
   );
-  const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
   const group = task?.mode === "group";
   // Tool calls do not change child states. Avoid unmounting open reports on each log append.
   const groupRevision = group
@@ -1867,6 +1882,8 @@ function RunDetailPage({
   const { tr, term, time } = useLanguage();
   const errorText = useErrorText();
   const { run, events, jobs, takeover } = detail;
+  const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
+  const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
   const [busy, setBusy] = useState(false);
   async function act(action: () => Promise<void>) {
     if (busy) return;
@@ -1897,6 +1914,8 @@ function RunDetailPage({
   const admin = !!data.identity?.is_superadmin;
   const workers = data.servers.filter((s) => s.role === "worker" && (admin || s.permissions?.can_use));
   const targets = data.servers.filter((s) => s.role === "deploy" && (admin || s.permissions?.deploy));
+  const bindable = ["Created", "Queued", "Planning", "Working", "Reviewing"].includes(run.state);
+  const assigned = new Set([worker, ...jobs.filter((j) => j.started_at).map((j) => j.runner_server_id)]);
   const eligible = run.state === "Created" && task && coder && (admin || (!isAuto && workers.length > 0));
   const dual = models.value?.items.some(
     (m) => m.role === "reviewer" && m.model_id !== models.value?.items.find((c) => c.role === "coder")?.model_id,
@@ -2039,11 +2058,19 @@ function RunDetailPage({
             {errorText(detail.refreshError)}
           </p>
         )}
-        {targets.length > 0 && ["Created", "Queued", "Planning", "Working", "Reviewing"].includes(run.state) && (
-          <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
-            <ReleaseTarget key={run.id} api={api} run={run.id} targets={targets} />
-          </Suspense>
-        )}
+        {targets.length > 0 &&
+          (bindable || phaseIndex(run.state) >= 7 || ["Merged", "NeedsHuman"].includes(run.state)) && (
+            <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
+              <ReleaseTarget
+                key={`${run.id}:${bindable}`}
+                api={api}
+                run={run.id}
+                targets={targets}
+                bindable={bindable}
+                workers={workers.filter((s) => assigned.has(s.id))}
+              />
+            </Suspense>
+          )}
         {task?.mode === "group" &&
           ["Created", "Queued"].includes(run.state) &&
           !workers.some((s) => s.status === "ready" && s.capacity >= 2) && (
@@ -2162,6 +2189,8 @@ function RunDetailPage({
         </div>
       </div>
       <RunActivity
+        activity={activity}
+        worker={worker}
         seek={seek}
         initialCheckpoint={initialCheckpoint}
         detail={detail}

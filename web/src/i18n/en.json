@@ -22,6 +22,8 @@
   "grantSaved": "Server permissions saved.",
   "releaseConfigRequired": "Check .jewel/jewel.yml on the default branch. Include a health check, rollback commands and a rollback health check.",
   "deployAfterMerge": "Deploy after merge to: {0}",
+  "crossRegionWorkers": "Cross-region: workers ({0}) and target ({1}) are in different regions. Transfers may take longer.",
+  "preferWorkerRegion": "Automatic scheduling prefers workers in {0}. If none qualify, another region can be used.",
   "selectDeployTarget": "Select a deployment target after merge",
   "bindDeployTarget": "Bind deployment target",
   "nodeAgentRuntime": "Agent runtime",

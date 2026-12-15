@@ -299,6 +299,8 @@ After Agent approval, the pool selects one candidate per repository and target. 
 
 ### Job dispatch
 
+For both Agent and Job claims, binding a release **before** the claim gives eligible workers in the target's `region` priority over workers elsewhere. Region labels ignore surrounding ASCII spaces and ASCII letter case. A blank label supplies no preference. This changes only the ranking within a Run or Job, never queue order, worker eligibility, or an explicit runner. Claims already held are not moved. A later automatic retry ranks the eligible workers again.
+
 Both scheduled and explicit execution claim a ready, host-key-confirmed worker with all required labels and available capacity. An explicit `runner_server_id` restricts the candidate set. All instances of each dependency in the workflow must succeed. Each attempt owns one SSH channel and a fresh node directory. Heartbeats, log writes, checkout grants and completion require that exact running attempt. Checkout uses a repository-scoped read grant, revoked at clone completion or when leaving `running`. Workflow `env` values are stored configuration, not a secret store.
 
 ### Review and conflict handling

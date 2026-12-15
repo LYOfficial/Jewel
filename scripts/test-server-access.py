@@ -847,8 +847,8 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
 def exercise(directory, admin, password, browser):
     base = api.__globals__['base']
     static = fixture['STATIC']
-    worker, target = [api('servers', dict(name=role, role=role, host='localhost', user='demo'), admin, 201)['id']
-                      for role in ('worker', 'deploy')]
+    worker, target = [api('servers', dict(name=role, role=role, host='localhost', user='demo', region=region), admin, 201)['id']
+                      for role, region in [('worker', 'west'), ('deploy', 'east')]]
     permissions = 'servers/' + worker + '/permissions'
     history = 'servers/' + worker + '/probe-history'
     deploy_permissions = 'servers/' + target + '/permissions'
@@ -1044,11 +1044,55 @@ def exercise(directory, admin, password, browser):
     api(deploy_permissions, grant(alice, deploy=True), admin)
     api('servers/' + target + '/docker', dict(method='info'), user, 403)
     api('deployments', {}, user, 403)
-    api(path + '/release', dict(server_id=target), user)
+    # A real binding, with the previous job assignment in the disposable fixture.
+    placement = member.context.new_page()
+    placement.set_viewport_size(dict(width=360, height=760))
+    placement.goto(base + '/#/run/' + run)
+    choice = placement.get_by_label(m['selectDeployTarget'])
+    choice.select_option(target)
+    expect(placement.get_by_text(m['preferWorkerRegion'].format('east'))).to_be_visible()
+    expect(placement.locator('.j-new-task')).to_be_hidden()
+    menu = placement.get_by_role('button', name=m['moreNavigation'])
+    menu.click()
+    placement.get_by_role('button', name=m['newTask'], exact=True).click()
+    expect(placement.locator('dialog.j-task')).to_be_visible()
+    placement.keyboard.press('Escape')
+    expect(menu).to_be_focused()
+    expect(choice).to_have_value(target)
+    with placement.expect_response(base + '/api/v1/' + path + '/release') as bound:
+        placement.get_by_role('button', name=m['bindDeployTarget']).click()
+    assert bound.value.status == 200 and bound.value.json()['server_id'] == target
     assert api(path + '/release', token=user)['phase'] == 'bound'
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute('UPDATE jobs SET runner_server_id=?,started_at=created_at WHERE id=?', (worker, job.split('/')[1]))
+    api(permissions, grant(alice, can_use=True), admin)
+    placement.reload()
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        placement.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        placement.evaluate('theme=>document.documentElement.dataset.theme=theme', 'dark' if lang == 'zh-TW' else 'light')
+        notice = messages['crossRegionWorkers'].format('worker · west', 'deploy · east')
+        expect(placement.get_by_text(notice)).to_be_visible()
+        assert placement.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            placement.screenshot(path=Path(folder) / f'placement-{lang}.png')
+    for region in (' EAST ', ' ', 'west'):
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            db.execute('UPDATE servers SET region=? WHERE id=?', (region, worker))
+        placement.reload()
+        expect(placement.get_by_text(m['deployAfterMerge'].format('deploy · east'))).to_be_visible()
+        expect(placement.get_by_text(m['crossRegionWorkers'].split('{')[0])).to_have_count(int(region == 'west'))
+    api(permissions, grant(alice), admin)
+    placement.reload()
+    expect(placement.get_by_text(m['deployAfterMerge'].format('deploy · east'))).to_be_visible()
+    expect(placement.get_by_text(notice)).to_have_count(0)
     api(deploy_permissions, grant(alice), admin)
     api(path + '/release', token=admin, status=404)
-    print('Managed release binding and pre-merge revocation OK')
+    placement.reload()
+    expect(placement.locator('.j-run-steps')).to_be_visible()
+    expect(placement.get_by_text('deploy · east', exact=False)).to_have_count(0)
+    placement.close()
+    print('Mobile release binding, trilingual cross-region assignment, worker and target revocation OK')
     check_path_approvals(directory, base, page, member, admin, user)
     api(deploy_permissions, grant(alice, deploy=True), admin)
     check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id)

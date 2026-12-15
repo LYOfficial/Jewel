@@ -657,6 +657,13 @@ Except for the gateway histogram and proxy counters, samples come from a single 
 
 ## SSH archive delivery
 
+Use consistent `region` names when registering workers and deployment hosts.
+Bind the release target on the Run before dispatch to prefer workers in that
+region. If no local worker qualifies, automatic selection can use another
+region immediately. The Run page compares current labels on visible assigned
+workers and the target. A mismatch is a placement hint, not a measurement of
+the relay: the SSH archive still travels from Jewel to the deployment host.
+
 Upgrade `jewel-node` with the server. `JEWEL_RELAY_BYTES_PER_SECOND` limits each
 managed release's outgoing data stream in bytes per second (0 for unlimited,
 otherwise at least 4096). This includes base64 and RPC framing, excluding SSH

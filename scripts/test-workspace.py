@@ -205,6 +205,18 @@ def browser_handoff(browser, account):
     page.locator('[autocomplete=current-password]').fill(account['password'])
     button('signIn').click()
     expect(page.locator('aside a[title="admin"]')).to_be_visible()
+    # The single available worker and target carry deliberately different region labels.
+    shipped, deployment = sys.argv[2:4]
+    page.goto(url + '/#/run/' + shipped)
+    warning = messages['crossRegionWorkers'].format('worker-a · west', 'deploy-b · east')
+    expect(page.get_by_text(warning)).to_be_visible()
+    page.locator(f'a[href="#/deploys/{deployment}"]').click()
+    progress = page.get_by_role('progressbar', name=messages['relayConfirmed'])
+    expect(progress).to_be_visible()
+    assert progress.evaluate('p => p.value === p.max && p.max > 524288')
+    expect(page.locator(f'.j-deployment-detail a[href="#/run/{shipped}"]')).to_be_visible()
+    print('Chromium: cross-region fallback, exact managed deployment link and confirmed transfer OK')
+    page.goto(url + '/#/')
     page.locator('main > header').get_by_role('button', name=messages['newTask'], exact=True).click()
     form = page.locator('dialog.j-task')
     form.locator('[name=repository]').select_option(label='acme/e2e-api')

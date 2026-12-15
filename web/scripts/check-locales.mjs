@@ -5,6 +5,9 @@ import { readFileSync } from "node:fs";
 function catalog(locale) {
   const messages = JSON.parse(readFileSync(new URL(`../src/i18n/${locale}.json`, import.meta.url), "utf8"));
   const signature = {};
+  for (const code of Object.keys(messages.terms)) {
+    assert.equal(code, code.toLowerCase(), `${locale}: term lookup uses lowercase keys: ${code}`);
+  }
   function check(key, value) {
     if (typeof value === "object") {
       for (const [name, child] of Object.entries(value)) check(`${key}.${name}`, child);

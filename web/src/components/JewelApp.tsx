@@ -1243,6 +1243,7 @@ type Activity = {
   source_oid?: string;
   checkpoint?: string;
   data?: GroupEventData & {
+    error?: string;
     name?: string;
     sequence?: number;
     call_id?: string;
@@ -1410,6 +1411,12 @@ function RunActivity({
     setFollow(enabled);
   }
   const messages = activity.filter((e) => e.info.kind === "message" && typeof e.info.data?.text === "string");
+  const lastOutcome = activity.findLast(
+    (e) =>
+      ["error", "agent.assigned", "agent.queued", "run.started", "agent.published"].includes(e.info.kind) ||
+      e.state === "Rework",
+  )?.info;
+  const modelError = lastOutcome?.kind === "error" && lastOutcome.data?.error;
   const timeline = activity.filter((row, i) => row.state !== activity[i - 1]?.state);
   const failure =
     tab === "changes" ? diff.error : tab === "checkpointsTab" ? (history.error ?? replay.error) : undefined;
@@ -1475,6 +1482,11 @@ function RunActivity({
   );
   const activityPanel = (
     <>
+      {(modelError === "ModelOutputTruncated" || modelError === "ModelOutputFiltered") && (
+        <p role="alert" className="p-3 text-sm text-[var(--bad)]">
+          {term(modelError)}
+        </p>
+      )}
       {group && ["live", "logs"].includes(tab) && (
         <div className="j-group-filter" role="group" aria-label={tr("role")}>
           {["", "planner", "coder", "tester"].map((role) => (

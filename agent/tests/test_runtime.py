@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from jewel_agent.checkpoint import checkpoint, write_checkpoint
 from jewel_agent.loop import MockModel, run_loop
-from jewel_agent.loop import HttpModel
+from jewel_agent.loop import HttpModel, ModelOutputFiltered, ModelOutputTruncated
 from jewel_agent.tools import WorkspaceTools
 from jewel_agent.policy import ToolPolicy
 from jewel_agent.prompt import prompt_data
 import hashlib
+import io
+import json
 import pytest
 def test_loop_emits_events():
     events = run_loop("r1", MockModel([{"tool": "add", "args": {"a": 2, "b": 3}}, {"text": "ok"}]), ToolPolicy.from_names(["add"]), {"add": lambda a, b: a + b}, "task")
@@ -43,6 +45,43 @@ def test_edit_receipts_track_each_normalized_readback(tmp_path):
 def test_http_model_builds_openai_request():
     model = HttpModel("http://mock/", "demo", "token")
     assert model.base_url == "http://mock"
+
+
+@pytest.mark.parametrize('anthropic', [False, True])
+def test_truncated_tool_calls_never_execute_and_retry_once(monkeypatch, anthropic):
+    args = {'path': 'a', 'content': 'partial'}
+    if anthropic:
+        partial = dict(stop_reason='max_tokens', content=[dict(type='tool_use', id='1', name='write', input=args)])
+        complete = dict(stop_reason='end_turn', content=[dict(type='text', text='done')])
+    else:
+        function = dict(name='write', arguments=json.dumps(args))
+        partial = dict(choices=[dict(finish_reason='length', message=dict(tool_calls=[dict(id='1', function=function)]))])
+        complete = dict(choices=[dict(finish_reason='stop', message=dict(content='done'))])
+    partial['usage'] = dict(input_tokens=15, output_tokens=256)
+    complete['usage'] = dict(input_tokens=35, output_tokens=8)
+    calls = []
+    replies = [partial, complete, partial, partial, dict(choices=[dict(finish_reason='content_filter')])]
+
+    def respond(request, timeout):
+        calls.append(json.loads(request.data)['messages'])
+        return io.BytesIO(json.dumps(replies.pop(0)).encode())
+
+    monkeypatch.setattr('jewel_agent.loop.urlrequest.urlopen', respond)
+
+    def drive():
+        return run_loop('r', HttpModel('http://mock', 'demo'), ToolPolicy.from_names(['write']),
+                        {'write': lambda **kw: pytest.fail('partial tool ran')}, 'task')
+
+    events = drive()
+    assert [e.kind.value for e in events] == ['run.started', 'message', 'run.finished']
+    assert events[-1].data == dict(steps=2, usage=dict(input_tokens=50, output_tokens=264))
+    assert calls[1][:-1] == calls[0] and 'partial' not in json.dumps(calls[1])
+    with pytest.raises(ModelOutputTruncated):
+        drive()
+    assert len(calls) == 4
+    with pytest.raises(ModelOutputFiltered):
+        drive()
+    assert len(calls) == 5
 
 
 def test_agent_cannot_modify_policy_or_read_private_files(tmp_path):

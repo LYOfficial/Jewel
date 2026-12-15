@@ -156,12 +156,30 @@ class Provider(BaseHTTPRequestHandler):
             return self.send_error(403)
         assert "run_id" not in data
         assert "x-jewel-gateway-token" not in self.headers
+        output = 14
+        stop = 'stop'
         if data['messages'][1]['content'].startswith('Jewel fixture: '):
             message = benchmark(data)
         elif data['model'] == 'mock-reviewer':
             message = review(data)
         else:
-            message = respond(data['messages'])
+            messages = data['messages']
+            prompt = messages[1]['content']
+            if prompt.startswith('Plan two independent changes.'):
+                # After the first call, the planner only has 1000 tokens left.
+                assert data['max_tokens'] == (1024 if len(messages) == 2 else 1000)
+                output = 1000 if len(messages) == 2 else 14
+            else:
+                assert data['max_tokens'] == 4096
+            if prompt.startswith('Runtime harness\n') and len(messages) == 6:
+                message = {'role': 'assistant', 'content': 'Discard this unfinished reply.'}
+                stop, output = 'length', 4096
+            elif prompt.startswith('Runtime harness\n') and len(messages) == 7:
+                assert 'was cut off' in messages[-1]['content'] and 'Discard this unfinished' not in str(messages)
+                message = {'role': 'assistant', 'content': 'Complete summary. ' * 100}
+                output = 350
+            else:
+                message = respond(messages)
             if data['messages'][1]['content'].startswith(('Runtime harness\n', 'Role: tester.')):
                 assert data['tools'] and 'Read before editing' in data['messages'][0]['content']
                 assert any(t['function']['name'] == 'edit' for t in data['tools'])
@@ -173,8 +191,8 @@ class Provider(BaseHTTPRequestHandler):
                 else:
                     value = dict(final=message['content'])
                 message = {'role': 'assistant', 'content': json.dumps(value)}
-        response = json.dumps({"choices": [{"message": message, "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}],
-                               "usage": {"prompt_tokens": 23, "completion_tokens": 14}}).encode()
+        response = json.dumps({"choices": [{"message": message, "finish_reason": "tool_calls" if "tool_calls" in message else stop}],
+                               "usage": {"prompt_tokens": 23, "completion_tokens": output}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(response)))

@@ -478,6 +478,18 @@ def check_worktree(page, directory, admin):
                         (run, seq+2, json.dumps(dict(kind='agent.checkout', attempt='second', data=dict(base=git('rev-parse', 'HEAD')))))])
     expect(panel).to_contain_text(messages['zh-CN']['runChooseFile'])
     expect(tree.locator('.j-ed-mod')).to_have_count(0)
+    for i, reason in enumerate(('ModelOutputTruncated', 'ModelOutputFiltered')):
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Working',?)",
+                       (run, seq+3+i, json.dumps(dict(kind='error', data=dict(error=reason)))))
+        for lang, m in messages.items():
+            page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+            expect(page.get_by_role('alert').filter(has_text=m['terms'][reason.lower()])).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Queued',?)",
+                   (run, seq+5, json.dumps(dict(kind='agent.queued'))))
+    expect(page.get_by_role('alert').filter(has_text=messages['zh-CN']['terms']['modeloutputfiltered'])).to_have_count(0)
     print('Pinned file tree, new folders, repeated edits, line 401, retry, fallback, roles and attempts OK')
 
 

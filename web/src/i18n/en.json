@@ -1048,6 +1048,8 @@
     "run.finished": "Agent finished",
     "child.started": "Subtask started",
     "error": "Execution error",
+    "modeloutputtruncated": "The model reached its output limit. The incomplete reply was discarded. Try splitting the task into smaller changes.",
+    "modeloutputfiltered": "The model provider filtered the reply. Review the task and the provider’s content policy.",
     "agent stopped; inspect last event, branch and checkpoint": "Agent stopped. Check the last event, branch and checkpoint.",
     "agent lease expired; inspect branch and checkpoint before retry": "Agent lease expired. Check the branch and checkpoint before retrying.",
     "awaiting review": "Awaiting review",

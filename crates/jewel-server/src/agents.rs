@@ -177,6 +177,16 @@ struct Endpoint {
     store: Store,
 }
 
+impl Endpoint {
+    fn token_id(&self, role: &str) -> String {
+        if self.tester_harness.is_some() {
+            format!("{}-{role}", self.attempt)
+        } else {
+            self.attempt.clone()
+        }
+    }
+}
+
 async fn fetch_repo(State(endpoint): State<Endpoint>, request: Request<Body>) -> Response {
     if !endpoint.checkout.load(Ordering::Acquire)
         || bearer_token(request.headers()) != Some(&endpoint.git_key)
@@ -224,6 +234,19 @@ async fn chat(
     } else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    // The public Gateway's short default is insufficient for patches and
+    // summaries. Cap each private turn at the remaining role budget. The
+    // Gateway still atomically reserves this amount before contacting the model.
+    let budget = match endpoint.store.gateway_token(&endpoint.token_id(role)).await {
+        Ok(budget) => budget,
+        Err(e) => return store_error(e),
+    };
+    let remaining = budget.output_budget - budget.used_output;
+    if remaining <= 0 {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let limit = if role == "planner" { 1024 } else { 4096 };
+    input.max_tokens = Some(remaining.min(limit) as u32);
     let guidance = match endpoint
         .store
         .model_guidance(&endpoint.run, &endpoint.attempt, role)
@@ -745,11 +768,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
         for (role, token) in std::iter::once(("planner", &endpoint.token))
             .chain(endpoint.child_tokens.iter().map(|(r, t)| (r.as_str(), t)))
         {
-            let id = if group {
-                format!("{}-{role}", claim.attempt)
-            } else {
-                claim.attempt.clone()
-            };
+            let id = endpoint.token_id(role);
             let (input_budget, output_budget) = match (group, role) {
                 (false, _) => (100_000, 16_000),
                 (true, "planner") => (20_000, 2_000),

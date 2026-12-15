@@ -1048,6 +1048,8 @@
     "run.finished": "智慧體已完成",
     "child.started": "子任務已啟動",
     "error": "執行出錯",
+    "modeloutputtruncated": "模型回覆達到輸出上限，已捨棄不完整的回覆。請嘗試將任務拆成更小的變更。",
+    "modeloutputfiltered": "模型服務商過濾了回覆。請檢查任務內容和服務商的內容政策。",
     "agent stopped; inspect last event, branch and checkpoint": "智慧體已停止，請檢查最後一筆事件、分支和檢查點。",
     "agent lease expired; inspect branch and checkpoint before retry": "智慧體租約已過期，請先檢查分支和檢查點再重試。",
     "awaiting review": "等待審校",

@@ -649,6 +649,13 @@ assert json.loads(f["manifest.json"])["harness"]==sys.argv[1]
 assert [json.loads(line)["kind"] for line in f["tools.ndjson"].splitlines()]==["tool.requested","tool.result"]*2' "$3"
 }
 check_harness "$next_run" "$native_checkpoint" jewel-native@1
+api_curl -fsS "$BASE_URL/api/v1/runs/$next_run/checkpoints/$native_checkpoint" | python3 -c 'import json,sys
+files=json.load(sys.stdin)["files"]
+assert json.loads(files["usage.json"]) == dict(input_tokens=4*23, output_tokens=14*2+4096+350)
+events=[json.loads(line) for line in files["transcript.ndjson"].splitlines()]
+assert [e["data"]["text"] for e in events if e["kind"]=="message"] == ["Complete summary. "*100]
+assert "Discard this unfinished" not in str(files)
+print("Truncated response discarded, retry and full usage verified in checkpoint")'
 check_harness "$run_id" "$checkpoint" minimal@1
 api_curl -fsS "$bench_api/usage" | python3 -c 'import json,sys
 rows=json.load(sys.stdin)["harness"]

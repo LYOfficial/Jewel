@@ -16,6 +16,14 @@ from .policy import ToolPolicy
 from .codec import Codec, match_lines
 
 
+class ModelOutputTruncated(ValueError):
+    """The provider stopped before returning a complete turn."""
+
+
+class ModelOutputFiltered(ValueError):
+    """The provider declined to return this response."""
+
+
 @dataclass
 class LoopMetrics:
     steps: int = 0
@@ -68,12 +76,15 @@ class HttpModel:
         with urlrequest.urlopen(request, timeout=self.timeout) as response:
             value = json.load(response)
         usage = value.get("usage") or {}
-        if self.benchmark and (value.get('stop_reason') == 'max_tokens' or
-                               (value.get('choices') and value['choices'][0].get('finish_reason') in ('length', 'content_filter'))):
-            return {'malformed': True, 'usage': usage}
+        finish = value['choices'][0].get('finish_reason') if value.get('choices') else None
+        if value.get('stop_reason') == 'max_tokens' or finish in ('length', 'content_filter'):
+            if self.benchmark:
+                return {'malformed': True, 'usage': usage}
+            if finish == 'content_filter':
+                raise ModelOutputFiltered()
+            # Never decode a partial function call, even when its JSON parses.
+            return {'truncated': True, 'usage': usage}
         if isinstance(value.get("content"), list):
-            if value.get('stop_reason') == 'max_tokens':
-                raise ValueError('incomplete model response')
             blocks = [block for block in value['content'] if block.get('type') == 'tool_use']
             if len(blocks) > 1:
                 return {"malformed": True, "usage": usage}
@@ -84,7 +95,7 @@ class HttpModel:
             if not texts:
                 raise ValueError("incomplete model response")
             return {"text": "".join(texts), "done": True, "usage": usage}
-        if not value.get("choices") or value["choices"][0].get("finish_reason") in ("length", "content_filter"):
+        if not value.get("choices"):
             raise ValueError("incomplete model response")
         choice = value["choices"][0]["message"]
         calls = choice.get("tool_calls") or []
@@ -140,6 +151,7 @@ def run_loop(
         tool_schemas = codec.schemas if codec.profile.native_tools else None
     recent: list[str] = []
     corrections = 0
+    retried_truncation = False
     started = time.monotonic()
     totals = {"input_tokens": 0, "output_tokens": 0}
     for count in range(max_steps):
@@ -168,6 +180,14 @@ def run_loop(
         metrics.output_tokens = totals['output_tokens']
         if max_tokens is not None and sum(totals.values()) > max_tokens:
             raise RuntimeError("agent token budget exhausted")
+        if raw.get('truncated'):
+            if retried_truncation or count + 1 == max_steps:
+                raise ModelOutputTruncated()
+            retried_truncation = True
+            messages.append(dict(role='user', content=(
+                'The last response was cut off. Nothing from that response was executed. '
+                'Return a shorter complete response: one small tool call or a concise final summary.')))
+            continue
         matching = False
         try:
             if raw.get('malformed'):

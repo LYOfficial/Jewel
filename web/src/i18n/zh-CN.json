@@ -1048,6 +1048,8 @@
     "run.finished": "智能体已完成",
     "child.started": "子任务已启动",
     "error": "执行出错",
+    "modeloutputtruncated": "模型回复达到输出上限，已丢弃不完整的回复。请尝试将任务拆成更小的改动。",
+    "modeloutputfiltered": "模型服务商过滤了回复。请检查任务内容和服务商的内容政策。",
     "agent stopped; inspect last event, branch and checkpoint": "智能体已停止，请检查最后一条事件、分支和检查点。",
     "agent lease expired; inspect branch and checkpoint before retry": "智能体租约已过期，请先检查分支和检查点再重试。",
     "awaiting review": "等待审校",

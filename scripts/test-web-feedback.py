@@ -503,6 +503,138 @@ def check_group_history(page, directory, admin):
     print('Parallel group: real worktree patches, isolated tools, usage, trilingual phone and rework reset OK')
 
 
+def check_editor(page, directory, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    api('repositories', dict(owner='admin', name='editor'), admin, 201)
+    repo = directory / 'repos/admin/editor.git'
+    work = directory / 'edit-work'
+    work.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(work), '-c', 'user.name=Editor',
+                                        '-c', 'user.email=editor@localhost', *args], text=True).strip()
+
+    def push(value, branch='main'):
+        (work / 'version.py').write_bytes(f'def version():\r\n    return {value}\r\n'.encode())
+        git('add', '.')
+        git('update-index', '--chmod=+x', 'version.py')
+        git('commit', '-qm', f'version {value}')
+        git('push', '-q', repo, 'HEAD:refs/heads/' + branch)
+        return git('rev-parse', 'HEAD')
+
+    git('init', '-q', '-b', 'main')
+    git('config', 'core.autocrlf', 'false')
+    (work / 'data.bin').write_bytes(b'\0binary')
+    (work / 'mixed.txt').write_bytes(b'one\r\ntwo\n')
+    original = push(1)
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.goto(base + '/#/r/admin~editor')
+    page.reload()
+    m = messages['zh-CN']
+    picker = page.locator('select:has(option[value="zh-TW"])')
+    picker.select_option('zh-CN')
+    card = page.locator('.j-repo-file')
+    dialog = page.locator('dialog.j-edit-conflict')
+    field = card.locator('.cm-content[contenteditable=true]').first
+    message = card.get_by_label(m['commitMessage'], exact=True)
+
+    def button(key):
+        return card.get_by_role('button', name=m[key], exact=True)
+
+    def capture(name):
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / (name + '.png'))
+
+    page.get_by_text('data.bin', exact=True).click()
+    expect(page.get_by_text(m['errors']['object is not a text blob'])).to_be_visible()
+    page.get_by_text('mixed.txt', exact=True).click()
+    expect(card.get_by_text(m['readOnly'], exact=True)).to_be_visible()
+    expect(button('edit')).to_have_count(0)
+    page.get_by_text('version.py', exact=True).click()
+    expect(card.locator('.j-syntax-keyword').first).to_have_text('def')
+    expect(card.locator('.cm-content')).to_have_attribute('contenteditable', 'false')
+    button('edit').click()
+    button('findInFile').click()
+    search = card.locator('.cm-search')
+    search.locator('[name=search]').fill('1')
+    search.locator('input[name=replace]').fill('17')
+    search.get_by_role('button', name=m['replaceAll']).click()
+    search.get_by_role('button', name=m['close'], exact=True).click()
+    expect(field).to_contain_text('return 17')
+    expect(card.locator('.j-line-changed')).to_contain_text('return 17')
+    message.fill('Adjust version')
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        picker.select_option(lang)
+        expect(field).to_have_attribute('aria-label', messages[lang]['editFileContents'])
+        expect(field).to_contain_text('return 17')
+    expect(message).to_have_value('Adjust version')
+    capture('editor-1440')
+    page.once('dialog', lambda d: d.dismiss())
+    page.get_by_role('link', name=m['branches'], exact=True).click()
+    expect(page).to_have_url(base + '/#/r/admin~editor')
+    latest = push(2)
+    url = base + '/api/v1/repositories/admin/editor/commit'
+    with page.expect_response(url) as conflict:
+        button('createBranchAndCommit').click()
+    assert conflict.value.status == 409 and conflict.value.headers['cache-control'] == 'private, no-store'
+    assert conflict.value.json()['current_head'] == latest
+    expect(dialog).to_contain_text(original[:8])
+    expect(dialog).to_contain_text(latest[:8])
+    dialog.locator('summary').click()
+    expect(dialog.locator('pre')).to_contain_text('return 1')
+    expect(dialog.locator('.j-edit-panes section').nth(1)).to_contain_text('return 2')
+    capture('editor-conflict-1440')
+    page.keyboard.press('Escape')
+    expect(dialog).to_have_count(0)
+    expect(field).to_contain_text('return 17')
+    button('createBranchAndCommit').click()
+    button('useLatest').click()
+    expect(button('adoptLatest')).to_be_visible()
+    button('useMine').click()
+    merged = dialog.locator('.cm-content[contenteditable=true]')
+    expect(merged).to_contain_text('return 17')
+    merged.press('Control+End')
+    page.keyboard.insert_text('# merged')
+    newest = push(3)
+    button('submitMerged').click()
+    expect(dialog).to_contain_text(newest[:8])
+    expect(merged).to_contain_text('# merged')
+    assert [b['name'] for b in api('repositories/admin/editor/branches', token=admin)['items']] == ['main']
+    page.set_viewport_size(dict(width=390, height=844))
+    expect(card.get_by_text(m['mobileEditNote'])).to_be_visible()
+    capture('editor-conflict-390')
+    with page.expect_response(url) as result:
+        button('submitMerged').click()
+    assert result.value.status == 201
+    created = result.value.json()
+    branch = created['branch']
+    assert branch.startswith('web/admin-') and created['previous_head'] == newest
+    expect(card.get_by_role('status')).to_contain_text(created['commit_id'][:8])
+    git('fetch', '-q', repo, branch)
+    assert git('rev-parse', 'FETCH_HEAD^') == newest
+    assert git('ls-tree', 'FETCH_HEAD', 'version.py').startswith('100755 blob ')
+    assert subprocess.check_output(['git', '-C', str(work), 'show', 'FETCH_HEAD:version.py']) == (
+        b'def version():\r\n    return 17\r\n# merged')
+    git('checkout', '-q', '--detach', 'FETCH_HEAD')
+    button('edit').click()
+    field.press('Control+End')
+    page.keyboard.insert_text(' more')
+    message.fill('Follow-up')
+    capture('editor-390')
+    advanced = push(4, branch)
+    button('commitToCurrentBranch').click()
+    expect(dialog).to_contain_text(advanced[:8])
+    button('useLatest').click()
+    button('adoptLatest').click()
+    expect(dialog).to_have_count(0)
+    expect(card).to_contain_text('return 4')
+    assert {b['name']: b['object_id'] for b in api('repositories/admin/editor/branches', token=admin)['items']} == {
+        'main': newest, branch: advanced}
+    print('Editor: syntax, replace, draft guard, repeated 409, atomic branch, CRLF, mode and mobile adoption OK')
+
+
 def check_review(page, directory, admin):
     api = fixture['api']
     base = api.__globals__['base']
@@ -772,6 +904,7 @@ if __name__ == '__main__':
             check_legacy_job(page, directory, admin)
             check_run_panels(page, directory, admin)
             check_group_history(page, directory, admin)
+            check_editor(page, directory, admin)
             check_review(page, directory, admin)
             check_lazy_routes(page)
             check_offline_app(page)

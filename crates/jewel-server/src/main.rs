@@ -19,8 +19,8 @@ use jewel_actions::{
 use jewel_core::{ExternalProvider, RunState};
 use jewel_git::{
     append_checkpoint, bare_repo_path, branch_head, branches, checkpoint_head, checkpoint_history,
-    commit_files_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
-    list_tree, read_blob, FileChange, GitError,
+    commit_edit_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
+    list_tree, read_blob, EditTarget, FileChange, GitError,
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, ArtifactRemoveRequest, DeployIdRequest,
@@ -1145,6 +1145,7 @@ struct GitBrowseQuery {
 #[derive(Debug, Deserialize)]
 struct RepositoryCommitRequest {
     branch: String,
+    create_from: Option<String>,
     expected_head: String,
     message: String,
     #[serde(default = "default_issue_author")]
@@ -1325,10 +1326,18 @@ async fn repository_commit(
         )
             .into_response();
     }
-    let current_head = match branch_head(&path, &request.branch) {
-        Ok(head) => head,
-        Err(error) => return git_edit_error(error),
+    let target = EditTarget {
+        branch: &request.branch,
+        create_from: request.create_from.as_deref(),
     };
+    let base = target.create_from.unwrap_or(target.branch);
+    if request.changes.len() > 100 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"too many file changes"})),
+        )
+            .into_response();
+    }
     let changes: Vec<FileChange> = request
         .changes
         .into_iter()
@@ -1338,9 +1347,9 @@ async fn repository_commit(
             previous_path: change.previous_path,
         })
         .collect();
-    match commit_files_cas(
+    match commit_edit_cas(
         &path,
-        &request.branch,
+        target,
         &request.expected_head,
         &request.message,
         &request.author,
@@ -1348,18 +1357,34 @@ async fn repository_commit(
         &changes,
     ) {
         Ok(result) => (StatusCode::CREATED, Json(result)).into_response(),
-        Err(GitError::CasRejected) => (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "branch changed while editing",
-                "current_head": current_head,
-                "items": changes.iter().map(|change| json!({
-                    "path": change.path,
-                    "content": read_blob(&path, &current_head, &change.path, 4 * 1024 * 1024).ok(),
-                })).collect::<Vec<_>>(),
-            })),
-        )
-            .into_response(),
+        Err(GitError::CasRejected) => {
+            let current_head = match branch_head(&path, base) {
+                Ok(head) if head == request.expected_head => {
+                    return git_edit_error(GitError::CasRejected)
+                }
+                Ok(head) => head,
+                Err(error) => return git_edit_error(error),
+            };
+            let mut remaining = 4 * 1024 * 1024;
+            let items = changes
+                .iter()
+                .map(|change| {
+                    let content = read_blob(&path, &current_head, &change.path, remaining).ok();
+                    remaining -= content.as_ref().map_or(0, String::len);
+                    json!({"path": change.path, "content": content})
+                })
+                .collect::<Vec<_>>();
+            (
+                StatusCode::CONFLICT,
+                [(header::CACHE_CONTROL, "private, no-store")],
+                Json(json!({
+                    "error": "branch changed while editing",
+                    "current_head": current_head,
+                    "items": items,
+                })),
+            )
+                .into_response()
+        }
         Err(error) => git_edit_error(error),
     }
 }

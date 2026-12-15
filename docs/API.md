@@ -8,6 +8,14 @@ OAuth provider listing and the OAuth login handshake are public.
 a human session. Job credentials are limited to their repository's Git fetches;
 gateway credentials apply only to the model chat endpoint for the bound Run.
 
+Repository commits compare `expected_head` against `branch` or, when creating
+a topic branch, against `create_from`. Source verification and topic creation
+share one Git ref transaction. A moved base returns 409 `branch changed while
+editing` with `current_head` and `items:[{path,content}]` at that exact head
+(`private, no-store`, 4 MiB combined content). A null item is unavailable, not
+an empty file. Keep the draft and recheck before submitting. A name collision
+alone does not return a new source snapshot.
+
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/healthz` | Process health JSON |
@@ -45,9 +53,11 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/repositories` | List repositories |
 | POST | `/api/v1/repositories` | Create a repository record |
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
-| GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a bounded UTF-8 blob |
+| GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
+| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,message,author,author_email,changes:[{path,content,previous_path?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. |
 | GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
 | GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
+| POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch}` creates a new branch from an existing branch. |
 | GET/PUT | `/api/v1/repositories/{owner}/{repo}/models` | Read or replace Agent role bindings. PUT requires a superadmin session after password rotation. |
 | GET | `/api/v1/tasks` | List Tasks |
 | GET | `/api/v1/tasks/{id}` | Read a Task, including deployment failure context for a follow-up |

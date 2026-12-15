@@ -44,6 +44,7 @@ const VirtualLog = lazy(() =>
   import("./VirtualLog").then((m) => ({ default: m.VirtualLog })),
 ) as typeof import("./VirtualLog").VirtualLog;
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
+const RepoFile = lazy(() => import("./RepoFile"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
 const ReviewBody = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewBody })));
@@ -406,7 +407,11 @@ function QuickSearch({ data }: { data: DataState }) {
   const [index, setIndex] = useState(0);
   useEffect(() => {
     const shortcut = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !document.querySelector('[role="dialog"]')) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "k" &&
+        !document.querySelector('[role="dialog"],dialog[open]')
+      ) {
         e.preventDefault();
         input.current?.focus();
         input.current?.select();
@@ -2361,14 +2366,12 @@ function RepoCode({
   const [currentPath, setCurrentPath] = useState("");
   const [entries, setEntries] = useState<TreeEntry[]>([]);
   const [branchItems, setBranchItems] = useState<BranchSummary[]>([]);
-  const [file, setFile] = useState<{ path: string; content: string } | null>(null);
+  const [file, setFile] = useState<{ path: string; content: string; oid: string; mode: string } | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
-  const [message, setMessage] = useState("");
   const [head, setHead] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [commitError, setCommitError] = useFeedback();
   const [error, setError] = useFeedback();
   const [committed, setCommitted] = useState("");
   const [reload, refresh] = useState(0);
@@ -2423,8 +2426,6 @@ function RepoCode({
     setCurrentPath(path);
     setFile(null);
     setEditing(false);
-    setCommitError("");
-    setMessage("");
     setCommitted("");
     setError("");
     return true;
@@ -2444,51 +2445,29 @@ function RepoCode({
         { signal: controller.signal },
       );
       if (!controller.signal.aborted) {
-        setFile({ path, content });
+        setFile({ path, content, oid: head, mode: entry.mode });
         setDraft(content);
       }
     } catch (e) {
       if (!controller.signal.aborted) setError(asError(e));
     }
   }
-  async function save() {
-    if (!file || !head || !message.trim() || busy) return;
-    setBusy(true);
-    setCommitError("");
-    try {
-      let branch = refName;
-      if (protectedRef) {
-        const created = await api<BranchSummary>(repositoryUrl + "/branches", {
-          method: "POST",
-          body: JSON.stringify({ name: "web/" + author + "-" + Date.now(), from_branch: refName }),
-        });
-        if (created.object_id !== head) throw Error(tr("theBranchChangedSaveYourDraftAnd"));
-        branch = created.name;
-        setBranchItems((current) => current.concat(created));
-      }
-      const result = await api<{ commit_id: string }>(repositoryUrl + "/commit", {
-        method: "POST",
-        body: JSON.stringify({
-          branch,
-          expected_head: head,
-          message,
-          author,
-          author_email: author + "@users.noreply.jewel",
-          changes: [{ path: file.path, content: draft }],
-        }),
-      });
-      setRefName(branch);
-      setHead(result.commit_id);
-      setFile({ path: file.path, content: draft });
-      setMessage("");
-      setEditing(false);
-      setCommitted(result.commit_id);
-    } catch (e) {
-      setCommitError(asError(e));
-    } finally {
-      setBusy(false);
-    }
-  }
+  useEffect(() => {
+    if (!busy && (!editing || file?.content === draft)) return;
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    const guard = (event: Event) => {
+      if (busy || !window.confirm(tr("discardUncommittedChanges"))) event.preventDefault();
+    };
+    window.addEventListener("beforeunload", beforeUnload);
+    window.addEventListener("jewel:before-route", guard);
+    return () => {
+      window.removeEventListener("beforeunload", beforeUnload);
+      window.removeEventListener("jewel:before-route", guard);
+    };
+  }, [busy, draft, editing, file, tr]);
   const parts = currentPath ? currentPath.split("/") : [];
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_320px] gap-4 max-[820px]:block">
@@ -2558,7 +2537,7 @@ function RepoCode({
                 onClick={() => open(entry)}
               >
                 <Icon name={entry.kind === "tree" ? "folder" : "file"} size={16} />
-                <span className="font-semibold text-[var(--brand)]">{entry.name}</span>
+                <span className="min-w-0 font-semibold break-all text-[var(--brand)]">{entry.name}</span>
                 <span className="ml-auto text-xs text-[var(--muted)]">
                   {entry.kind === "tree" ? tr("directory") : tr("view")}
                 </span>
@@ -2572,60 +2551,38 @@ function RepoCode({
           )}
         </div>
         {file && (
-          <div className="j-card mb-4 overflow-hidden">
-            <div className="j-card-head">
-              <h2 className="text-sm font-semibold">{file.path}</h2>
-              <button
-                className="j-btn j-btn-sm"
-                disabled={busy || loading}
-                onClick={() => {
-                  if (!discard()) return;
-                  setDraft(file.content);
-                  setMessage("");
-                  setCommitError("");
-                  setEditing(!editing);
-                }}
-              >
-                {editing ? tr("cancel") : tr("edit")}
-              </button>
-            </div>
-            {commitError && <p className="px-[18px] py-2 text-sm text-[var(--bad)]">{commitError}</p>}
-            {!editing && committed && (
-              <p role="status" className="px-4 py-2 text-sm text-[var(--ok)]">
-                {tr("committed")} {shortId(committed)} {tr("to")} {refName}
-              </p>
-            )}
-            {editing ? (
-              <>
-                <textarea
-                  className="min-h-[320px] w-full resize-y bg-[var(--code)] p-[18px] font-mono text-xs leading-6 outline-none"
-                  value={draft}
-                  disabled={busy}
-                  aria-label={tr("editFileContents")}
-                  onChange={(event) => setDraft(event.target.value)}
-                />
-                <div className="space-y-2 border-t p-[18px]" style={{ borderColor: "var(--line2)" }}>
-                  <input
-                    className="j-input"
-                    placeholder={tr("commitMessage")}
-                    value={message}
-                    onChange={(event) => setMessage(event.target.value)}
-                  />
-                  <button
-                    className="j-btn j-btn-primary j-btn-sm"
-                    disabled={!message.trim() || !head || busy || draft === file.content}
-                    onClick={() => void save()}
-                  >
-                    {busy ? tr("committing") : protectedRef ? tr("createBranchAndCommit") : tr("commitToCurrentBranch")}
-                  </button>
-                </div>
-              </>
-            ) : (
-              <pre className="max-h-[480px] overflow-auto whitespace-pre-wrap bg-[var(--code)] p-[18px] font-mono text-xs leading-6">
-                {file.content}
-              </pre>
-            )}
-          </div>
+          <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
+            <RepoFile
+              key={file.path}
+              file={file}
+              api={api}
+              url={repositoryUrl}
+              branch={refName}
+              author={author}
+              protectedRef={protectedRef}
+              editing={editing}
+              busy={busy}
+              loading={loading}
+              setBusy={setBusy}
+              committed={committed}
+              draft={draft}
+              setDraft={setDraft}
+              toggle={() => {
+                if (!discard()) return false;
+                setDraft(file.content);
+                setEditing(!editing);
+                return true;
+              }}
+              saved={(branch, oid, content, created) => {
+                setRefName(branch);
+                setFile({ ...file, content, oid });
+                setDraft(content);
+                setEditing(false);
+                setCommitted(created ? oid : "");
+                refresh((n) => n + 1);
+              }}
+            />
+          </Suspense>
         )}
       </div>
       <div className="flex flex-col gap-4">
@@ -5332,7 +5289,15 @@ function Application() {
   const [filter, setFilter] = useState("");
   const [mustChangePassword, setMustChangePassword] = useState(false);
 
-  const readRoute = useCallback(() => {
+  const readRoute = useCallback((event?: HashChangeEvent) => {
+    if (
+      event &&
+      window.location.hash !== "#/login" &&
+      !window.dispatchEvent(new Event("jewel:before-route", { cancelable: true }))
+    ) {
+      history.replaceState(history.state, "", event.oldURL);
+      return;
+    }
     const [rawPath, query] = window.location.hash.slice(1).split("?");
     const raw = rawPath || "/";
     const checkpoint = new URLSearchParams(query).get("checkpoint") ?? "";
@@ -5384,7 +5349,7 @@ function Application() {
         if (currentToken) localStorage.removeItem("jewel_token");
         window.location.hash = "/login";
       }
-      throw new ApiError(body.error, response.status);
+      throw new ApiError(body.error, response.status, response.status === 409 ? body : undefined);
     }
     return body as T;
   }, []);

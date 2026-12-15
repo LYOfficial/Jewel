@@ -40,7 +40,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/pull-requests/{id}/reviews` | Submit a review |
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | Auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
-| POST | `/api/v1/runs/{id}/auto-merge` | Confirm automatic merge and pin the required command before dispatch (superadmin session) |
+| GET/POST | `/api/v1/runs/{id}/auto-merge` | Read `{configuration: null \| {command, held}}` or confirm automatic merge and pin the required command before dispatch (superadmin session) |
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
@@ -103,6 +103,8 @@ When the Run has a pinned `reviewer`, each native publication queues a read-only
 ### Automatic merge pool
 
 The default Task policy remains `human_required`. For a single `auto` Task, bind distinct coder and reviewer profiles before creating the Run. A superadmin with a rotated password must POST `{"confirm":true,"command":["python3","test_health.py"],"held":true}` to the Run's `auto-merge` endpoint before dispatch. The command is a non-secret argument vector, runs on a worker and is immutable for this Run. A deployment token cannot confirm. A release binding is optional and separate.
+
+The PR's `merge-pool` endpoint returns `run_id: null` for manual PRs. For managed PRs it includes the current Run `state` and `held` flag even before approval or after the `candidate` has retired. A null candidate does not imply manual approval is allowed.
 
 After Agent approval, the pool selects one candidate per repository and target. `position` starts at 1; held, failed and cancelled checks are skipped. An administrator can submit `comment` reviews with the current `source_oid`, `target_oid` and body `/hold`, `/unhold` or `/retest`. Retesting discards the previous result and retains the hold flag. Platform checks cannot be replaced by an explicit Job execution or retried via the Job API. A changed target requires a fresh review and check. The `merge.testing` Run event identifies the exact Git tree and Job. Manual merge is unavailable for a pool PR. Blocked paths, non-text files, deletions, conflicts or limits (16 paths and 256 KiB total resulting text) require human intervention.
 

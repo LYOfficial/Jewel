@@ -245,7 +245,10 @@ async fn serve() -> Result<()> {
             "/api/v1/pull-requests/{id}/merge-pool",
             get(merge_pool::status),
         )
-        .route("/api/v1/runs/{id}/auto-merge", post(merge_pool::confirm))
+        .route(
+            "/api/v1/runs/{id}/auto-merge",
+            get(merge_pool::configuration).post(merge_pool::confirm),
+        )
         .route("/api/v1/tasks/{id}", get(get_task))
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))

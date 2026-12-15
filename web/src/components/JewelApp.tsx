@@ -168,8 +168,27 @@ type DataState = {
   users: User[];
   organizations: { id: string; slug: string; name: string }[];
 };
-type DetailState = { run: Run; events: RunEvent[]; jobs: Job[]; takeover: RunTakeover | null } | null;
-type PrDetailState = { pullRequest: PullRequest; reviews: Review[] } | null;
+type DetailState = {
+  run: Run;
+  events: RunEvent[];
+  jobs: Job[];
+  takeover: RunTakeover | null;
+  refreshError?: string;
+} | null;
+type MergePool = {
+  run_id: string | null;
+  state?: string;
+  held?: boolean;
+  candidate: null | {
+    position: number | null;
+    source_oid: string;
+    target_oid: string;
+    job_id: string | null;
+    job_state: string | null;
+    tree_oid: string | null;
+  };
+};
+type PrDetailState = { pullRequest: PullRequest; reviews: Review[]; pool: MergePool; refreshError?: string } | null;
 
 const EMPTY_DATA: DataState = {
   identity: null,
@@ -966,7 +985,13 @@ type Activity = {
   pull_request_id?: string;
   source_oid?: string;
   checkpoint?: string;
-  data?: { name?: string; args?: { path?: string; content?: string }; text?: string; result?: unknown };
+  data?: {
+    name?: string;
+    call_id?: string;
+    args?: { path?: string; content?: string };
+    text?: string;
+    result?: unknown;
+  };
 };
 function parseActivity(event: RunEvent): Activity {
   try {
@@ -1022,8 +1047,16 @@ function RunActivity({
   const tools = activity.filter((e) => e.info.kind === "tool.requested");
   const tool = follow ? tools.at(-1) : (tools.find((e) => e.sequence === selected) ?? tools.at(-1));
   const args = tool?.info.data?.args;
-  const response = tool && activity.find((e) => e.sequence > tool.sequence && e.info.kind === "tool.result");
-  const output = response?.info.data?.result;
+  const response =
+    tool?.info.data?.call_id &&
+    activity.find(
+      (e) =>
+        e.sequence > tool.sequence &&
+        e.info.kind === "tool.result" &&
+        e.info.data?.call_id === tool.info.data?.call_id &&
+        e.info.data?.name === tool.info.data?.name,
+    );
+  const output = response && response.info.data?.result;
   const messages = activity.filter((e) => e.info.kind === "message" && typeof e.info.data?.text === "string");
   const timeline = activity.filter((row, i) => row.state !== activity[i - 1]?.state);
   useEffect(() => {
@@ -1233,6 +1266,67 @@ function RunActivity({
   );
 }
 
+type AutoConfig = { command: string[]; held: boolean };
+function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onConfirmed: () => void }) {
+  const [command, setCommand] = useState("");
+  const [held, setHeld] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  async function confirm(e: FormEvent) {
+    e.preventDefault();
+    if (saving) return;
+    const args = command.trim().split(/\r?\n/);
+    if (!args[0] || args.length > 64 || args.some((a) => !a.trim())) {
+      setError("请输入程序名及参数，每行一项，最多 64 项。 ");
+      return;
+    }
+    if (
+      !window.confirm(
+        `确认启用自动合并？审校与必需测试通过后无需人工批准。\n命令确认后不可修改：${JSON.stringify(args)}\n${held ? "先挂起，需在 PR 中解除。" : "通过后将自动合并。"}`,
+      )
+    )
+      return;
+    setSaving(true);
+    setError("");
+    try {
+      await api(url, { method: "POST", body: JSON.stringify({ command: args, held, confirm: true }) });
+      onConfirmed();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <form className="mt-4 space-y-3 border-t border-[var(--line)] pt-4 text-sm" onSubmit={confirm}>
+      <b>确认自动合并</b>
+      <p className="text-xs text-[var(--muted)]">
+        配置工作机必需测试。首行填程序名，其余每行一个参数，不经过 Shell。请勿填写密钥。
+      </p>
+      <textarea
+        required
+        aria-label="必需测试命令"
+        className="j-input min-h-20 py-2 font-mono"
+        placeholder={"python3\ntest_health.py"}
+        value={command}
+        onChange={(e) => setCommand(e.target.value)}
+      />
+      <label className="flex items-center gap-2">
+        <input type="checkbox" checked={held} onChange={(e) => setHeld(e.target.checked)} />
+        先挂起，待管理员在 PR 解除后再测试和合并
+      </label>
+      {error && (
+        <p role="alert" className="text-[var(--bad)]">
+          {error}
+        </p>
+      )}
+      <button className="j-btn j-btn-sm" disabled={saving || !command.trim()}>
+        锁定命令并确认
+      </button>
+    </form>
+  );
+}
+
 function RunDetailPage({
   detail,
   data,
@@ -1267,7 +1361,19 @@ function RunDetailPage({
   );
   const terminal = ["Succeeded", "RolledBack", "Cancelled"].includes(run.state);
   const takeoverActive = takeover?.status === "active";
-  const canDispatch = run.state === "Created" && task?.mode === "single" && coder && data.identity?.is_superadmin;
+  const isAuto = task?.merge_policy === "auto";
+  const eligible = run.state === "Created" && task?.mode === "single" && coder && data.identity?.is_superadmin;
+  const dual = models.value?.items.some(
+    (m) => m.role === "reviewer" && m.model_id !== models.value?.items.find((c) => c.role === "coder")?.model_id,
+  );
+  const [configVersion, reloadConfig] = useState(0);
+  const autoUrl = `/api/v1/runs/${encodeURIComponent(run.id)}/auto-merge`;
+  const config = useResource<{ configuration: AutoConfig | null }>(
+    api,
+    eligible && isAuto && dual ? autoUrl : undefined,
+    configVersion,
+  );
+  const canDispatch = eligible && (!isAuto || !!config.value?.configuration);
   const canPause =
     !takeoverActive && ["Queued", "Planning", "Working", "Reviewing", "Paused", "Rework"].includes(run.state);
   const canTakeover =
@@ -1341,6 +1447,34 @@ function RunDetailPage({
             )}
           </div>
         </div>
+        {detail.refreshError && (
+          <p role="alert" className="mt-3 text-sm text-[var(--warn)]">
+            刷新失败，显示上次结果，将自动重试：{detail.refreshError}
+          </p>
+        )}
+        {eligible &&
+          isAuto &&
+          (!dual ? (
+            <p className="mt-3 text-sm text-[var(--warn)]">
+              自动合并需要不同的工作和审校模型。请修改仓库绑定后重新创建任务。
+            </p>
+          ) : config.error ? (
+            <p role="alert">
+              {config.error}{" "}
+              <button className="j-btn j-btn-sm" onClick={() => reloadConfig((v) => v + 1)}>
+                重试
+              </button>
+            </p>
+          ) : config.value?.configuration ? (
+            <p className="mt-3 break-all text-xs">
+              自动合并已确认 · {config.value.configuration.held ? "先挂起" : "自动入队"} · 必需测试{" "}
+              {JSON.stringify(config.value.configuration.command)}
+            </p>
+          ) : config.value ? (
+            <AutoMergeSetup api={api} url={autoUrl} onConfirmed={() => reloadConfig((v) => v + 1)} />
+          ) : (
+            <p>正在读取合并配置…</p>
+          ))}
         {models.error && (
           <p className="mt-3 text-sm text-[var(--bad)]" role="alert">
             {models.error}
@@ -2478,7 +2612,9 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
           </div>
           <div>
             <h3 className="font-semibold">合并策略</h3>
-            <p className="mt-1 text-sm text-[var(--muted)]">默认要求人工批准，自动合并保持关闭。</p>
+            <p className="mt-1 text-sm text-[var(--muted)]">
+              默认要求人工批准。自动合并需管理员为每个 Run 确认必需测试。
+            </p>
           </div>
         </div>
       </div>
@@ -2547,11 +2683,15 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
 
 function PullRequestPage({
   detail,
+  admin,
+  reload,
   onReview,
   onMerge,
   api,
 }: {
   detail: PrDetailState;
+  admin: boolean;
+  reload: (id: string) => Promise<void>;
   onReview: (id: string, decision: string, body: string, revision: DiffSummary) => Promise<void>;
   onMerge: (id: string) => Promise<void>;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
@@ -2562,6 +2702,17 @@ function PullRequestPage({
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const [comment, setComment] = useState("");
+  const pool = detail?.pool;
+  const auto = !!pool?.run_id;
+  const candidate = pool?.candidate;
+  const open = detail?.pullRequest.state === "open";
+  useEffect(() => {
+    if (!auto || !open || !pullRequestId || busy) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void reload(pullRequestId);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [auto, open, pullRequestId, busy, reload]);
   useEffect(() => {
     const controller = new AbortController();
     setDiff(null);
@@ -2577,17 +2728,18 @@ function PullRequestPage({
           if (!controller.signal.aborted) setDiffError(String(reason));
         });
     return () => controller.abort();
-  }, [api, pullRequestId, revision]);
+  }, [api, pullRequestId, revision, open, candidate?.source_oid, candidate?.target_oid]);
   if (!detail) return <Empty title="Pull Request 不存在" detail="请从仓库的 Pull Request 列表选择有效记录。" />;
   const { pullRequest: pr, reviews } = detail;
   const current = (r: Review) => !!diff && r.source_oid === diff.source_oid && r.target_oid === diff.target_oid;
-  const decide = async (decision: string) => {
+  const decide = async (decision: string, command?: string) => {
     if (!diff || busy) return;
     setBusy(true);
     try {
-      await onReview(pr.id, decision, comment, diff);
-      setComment("");
-      if (decision === "approve") await onMerge(pr.id);
+      setDiffError(null);
+      await onReview(pr.id, decision, command ?? comment, diff);
+      if (!command) setComment("");
+      if (!auto && decision === "approve") await onMerge(pr.id);
     } catch (error) {
       setDiffError(String(error));
     } finally {
@@ -2611,11 +2763,23 @@ function PullRequestPage({
         </div>
       </div>
       {pr.body && <p className="mb-4 whitespace-pre-wrap break-words text-sm">{pr.body}</p>}
+      {detail.refreshError && (
+        <p role="alert" className="mb-3 text-sm text-[var(--warn)]">
+          刷新失败，保留上次状态：{detail.refreshError}
+        </p>
+      )}
       <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block">
         <div className="j-card overflow-hidden">
           <div className="j-card-head">
             <h2 className="text-sm font-semibold">Git 变更</h2>
-            <button disabled={busy} className="j-btn j-btn-sm" onClick={() => refresh((n) => n + 1)}>
+            <button
+              disabled={busy}
+              className="j-btn j-btn-sm"
+              onClick={() => {
+                void reload(pr.id);
+                refresh((n) => n + 1);
+              }}
+            >
               刷新差异
             </button>
           </div>
@@ -2641,7 +2805,62 @@ function PullRequestPage({
                   {shortId(diff.source_oid)} → {shortId(diff.target_oid)}
                 </p>
               )}
-              <p>合并需要人工批准。任一分支更新后需重新审校。</p>
+              {!auto ? (
+                <p>{open ? "合并需要人工批准。任一分支更新后需重新审校。" : "拉取请求已结束。"}</p>
+              ) : (
+                <div className="mt-2 space-y-2">
+                  <a className="text-[var(--brand)]" href={`#/run/${pool?.run_id}`}>
+                    自动合并池 · 查看 Run 与日志 →
+                  </a>
+                  <p role="status">
+                    {!open
+                      ? "合并池已结束"
+                      : pool?.held
+                        ? "已挂起，合并池将跳过此 PR"
+                        : pool?.state !== "Reviewing"
+                          ? `Run 状态：${pool?.state}`
+                          : !candidate
+                            ? "等待独立审校通过"
+                            : candidate.job_state === "failed" || candidate.job_state === "cancelled"
+                              ? "必需测试未通过，等待重测"
+                              : candidate.position === 1
+                                ? "队列第 1 位 · 正在验证"
+                                : `队列第 ${candidate.position} 位 · 等待前序合并`}
+                  </p>
+                  {candidate && (
+                    <>
+                      <p>必需测试：{candidate.job_state ? <Chip value={candidate.job_state} /> : "尚未安排"}</p>
+                      {candidate.job_id && (
+                        <p className="font-mono text-xs">
+                          Job {shortId(candidate.job_id)} · tree {candidate.tree_oid && shortId(candidate.tree_oid)}
+                        </p>
+                      )}
+                      {diff &&
+                        (candidate.source_oid !== diff.source_oid || candidate.target_oid !== diff.target_oid) && (
+                          <p className="text-[var(--warn)]">分支已变化，需重新核对差异和审校结果。</p>
+                        )}
+                    </>
+                  )}
+                  {admin && open && (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        className="j-btn j-btn-sm"
+                        disabled={!diff || busy}
+                        onClick={() => void decide("comment", pool?.held ? "/unhold" : "/hold")}
+                      >
+                        {pool?.held ? "解除挂起" : "挂起"}
+                      </button>
+                      <button
+                        className="j-btn j-btn-sm"
+                        disabled={!diff || busy || !candidate?.job_id}
+                        onClick={() => void decide("comment", "/retest")}
+                      >
+                        重新测试
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
           <div className="j-card">
@@ -2657,7 +2876,7 @@ function PullRequestPage({
                       {r.reviewer} · {r.decision}
                       {diff && !current(r) && " · 历史版本"}
                     </b>
-                    <p className="mt-1">{r.body || "未填写说明"}</p>
+                    <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{r.body || "未填写说明"}</p>
                   </div>
                 ))
               ) : (
@@ -2683,14 +2902,24 @@ function PullRequestPage({
                   <Icon name="alert" size={15} />
                   请求修改
                 </button>
-                <button
-                  className="j-btn flex-1 bg-[var(--ok)] text-white"
-                  disabled={!diff?.patch || busy}
-                  onClick={() => void decide("approve")}
-                >
-                  <Icon name="check" size={15} />
-                  批准并合并
-                </button>
+                {auto ? (
+                  <button
+                    className="j-btn flex-1"
+                    disabled={!comment.trim() || !diff || busy}
+                    onClick={() => void decide("comment")}
+                  >
+                    评论
+                  </button>
+                ) : (
+                  <button
+                    className="j-btn flex-1 bg-[var(--ok)] text-white"
+                    disabled={!diff?.patch || busy}
+                    onClick={() => void decide("approve")}
+                  >
+                    <Icon name="check" size={15} />
+                    批准并合并
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -3518,6 +3747,19 @@ function FormModal({
                   onChange={(event) => set("description", event.target.value)}
                 />
               </Field>
+              {data.identity?.is_superadmin && (
+                <Field label="合并策略" full>
+                  <select
+                    className="j-input"
+                    value={String(values.merge_policy ?? "human_required")}
+                    onChange={(e) => set("merge_policy", e.target.value)}
+                  >
+                    <option value="human_required">人工批准（默认）</option>
+                    <option value="auto">自动合并（需在 Run 中再次确认）</option>
+                  </select>
+                  {values.merge_policy === "auto" && <span>需要两个独立的工作和审校模型，以及工作机必需测试。</span>}
+                </Field>
+              )}
             </>
           )}
           {type === "repo" && (
@@ -3748,6 +3990,8 @@ export default function JewelApp() {
   const [formError, setFormError] = useState("");
   const [saving, setSaving] = useState(false);
   const loadVersion = useRef(0);
+  const runVersion = useRef(0);
+  const prVersion = useRef(0);
   const [filter, setFilter] = useState("");
   const [adaptationReports, setAdaptationReports] = useState<Record<string, AdaptationReport>>({});
   const [mustChangePassword, setMustChangePassword] = useState(false);
@@ -3810,9 +4054,9 @@ export default function JewelApp() {
         api<{ identity: DataState["identity"] }>("/api/v1/auth/me"),
         api<{ items: DataState["organizations"] }>("/api/v1/organizations"),
       ]);
-      const items = <T,>(index: number): T[] => {
+      const items = <T,>(index: number, previous: T[] = []): T[] => {
         const result = results[index];
-        return result.status === "fulfilled" ? (result.value as { items: T[] }).items : [];
+        return result.status === "fulfilled" ? (result.value as { items: T[] }).items : previous;
       };
       const models = items<Model>(4);
       const reportResults = await Promise.allSettled(
@@ -3826,26 +4070,34 @@ export default function JewelApp() {
         if (result.status === "fulfilled" && result.value.items[0]) reports[model.id] = result.value.items[0];
       });
       if (version !== loadVersion.current || !localStorage.getItem("jewel_token")) return;
-      setAdaptationReports(reports);
-      setData({
+      setAdaptationReports((previous) => {
+        if (results[4].status === "rejected") return previous;
+        const next = { ...reports };
+        models.forEach((model, i) => {
+          if (reportResults[i].status === "rejected" && previous[model.id]) next[model.id] = previous[model.id];
+        });
+        return next;
+      });
+      setData((previous) => ({
         identity: results[8].status === "fulfilled" ? results[8].value.identity : null,
         status,
-        repositories: items<Repository>(0),
-        tasks: items<Task>(1),
-        runs: items<Run>(2),
-        servers: items<Server>(3),
-        models,
-        deployments: items<Deployment>(5),
-        pullRequests: items<PullRequest>(6),
-        users: items<User>(7),
-        organizations: items<DataState["organizations"][number]>(9),
-      });
+        repositories: items(0, previous.repositories),
+        tasks: items(1, previous.tasks),
+        runs: items(2, previous.runs),
+        servers: items(3, previous.servers),
+        models: items(4, previous.models),
+        deployments: items(5, previous.deployments),
+        pullRequests: items(6, previous.pullRequests),
+        users: items(7, previous.users),
+        organizations: items(9, previous.organizations),
+      }));
       setMustChangePassword(false);
       const failed = results.flatMap((result, i) =>
         result.status === "rejected"
           ? [["仓库", "任务", "Run", "服务器", "模型", "部署", "拉取请求", "用户", "账号", "组织"][i]]
           : [],
       );
+      if (reportResults.some((r) => r.status === "rejected")) failed.push("模型报告");
       setApiError(failed.length ? `加载失败：${failed.join("、")}。请刷新重试。` : null);
       if (window.location.hash === "#/login") window.location.hash = "/";
     } catch (error) {
@@ -3870,6 +4122,7 @@ export default function JewelApp() {
 
   const loadRun = useCallback(
     async (id: string, signal?: AbortSignal) => {
+      const version = ++runVersion.current;
       const url = `/api/v1/runs/${encodeURIComponent(id)}`;
       try {
         const [run, jobs, takeover] = await Promise.all([
@@ -3877,31 +4130,40 @@ export default function JewelApp() {
           api<{ items: Job[] }>(`${url}/jobs`, { signal }),
           api<{ takeover: RunTakeover | null }>(`${url}/takeover`, { signal }),
         ]);
-        if (!signal?.aborted) {
+        if (!signal?.aborted && runVersion.current === version) {
           setData((current) => ({ ...current, runs: current.runs.map((item) => (item.id === id ? run : item)) }));
           setDetail((current) =>
-            current?.run.id === id ? { ...current, run, jobs: jobs.items, takeover: takeover.takeover } : current,
+            current?.run.id === id
+              ? { ...current, run, jobs: jobs.items, takeover: takeover.takeover, refreshError: undefined }
+              : current,
           );
         }
-      } catch {
-        /* Keep the last snapshot while the stream reconnects. */
+      } catch (e) {
+        if (!signal?.aborted && runVersion.current === version)
+          setDetail((current) => (current?.run.id === id ? { ...current, refreshError: String(e) } : current));
       }
     },
     [api],
   );
   const loadPr = useCallback(
     async (id: string) => {
+      const version = ++prVersion.current;
+      const active = () =>
+        prVersion.current === version && window.location.hash.split("?")[0] === `#/pr/${encodeURIComponent(id)}`;
       try {
-        const [pullRequest, reviews] = await Promise.all([
+        const [pullRequest, reviews, pool] = await Promise.all([
           api<PullRequest>(`/api/v1/pull-requests/${encodeURIComponent(id)}`),
           api<{ items: Review[] }>(`/api/v1/pull-requests/${encodeURIComponent(id)}/reviews`),
+          api<MergePool>(`/api/v1/pull-requests/${encodeURIComponent(id)}/merge-pool`),
         ]);
-        if (window.location.hash.split("?")[0] === `#/pr/${encodeURIComponent(id)}`)
-          setPrDetail({ pullRequest, reviews: reviews.items });
+        if (!active()) return;
+        setDetailError("");
+        setPrDetail({ pullRequest, reviews: reviews.items, pool });
+        setData((d) => ({ ...d, pullRequests: d.pullRequests.map((p) => (p.id === id ? pullRequest : p)) }));
       } catch (error) {
-        if (window.location.hash.split("?")[0] !== `#/pr/${encodeURIComponent(id)}`) return;
+        if (!active()) return;
         setDetailError(String(error));
-        setPrDetail(null);
+        setPrDetail((current) => (current?.pullRequest.id === id ? { ...current, refreshError: String(error) } : null));
       }
     },
     [api],
@@ -4036,6 +4298,14 @@ export default function JewelApp() {
     try {
       if (type === "task") {
         const [owner, repository] = String(payload.repository || "").split("/");
+        if (payload.merge_policy === "auto") {
+          const bindings = await api<{ items: ModelSelection[] }>(
+            `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/models`,
+          );
+          const coder = bindings.items.find((m) => m.role === "coder");
+          if (!coder || !bindings.items.some((m) => m.role === "reviewer" && m.model_id !== coder.model_id))
+            throw new Error("请先在仓库设置中绑定不同的工作和审校模型，再选择自动合并。");
+        }
         const task = await api<Task>("/api/v1/tasks", {
           method: "POST",
           body: JSON.stringify({
@@ -4044,7 +4314,7 @@ export default function JewelApp() {
             title: payload.title,
             description: payload.description,
             mode: "single",
-            merge_policy: "human_required",
+            merge_policy: payload.merge_policy ?? "human_required",
             max_rework: 2,
           }),
         });
@@ -4226,13 +4496,22 @@ export default function JewelApp() {
       />
     );
   else if (path.startsWith("/pr/"))
-    content = detailError ? (
-      <Empty title="无法读取拉取请求" detail={detailError} />
-    ) : prDetail?.pullRequest.id !== decodeURIComponent(path.slice(4)) ? (
-      <Empty title="正在加载拉取请求…" />
-    ) : (
-      <PullRequestPage key={prDetail.pullRequest.id} detail={prDetail} onReview={review} onMerge={merge} api={api} />
-    );
+    content =
+      detailError && prDetail?.pullRequest.id !== decodeURIComponent(path.slice(4)) ? (
+        <Empty title="无法读取拉取请求" detail={detailError} />
+      ) : prDetail?.pullRequest.id !== decodeURIComponent(path.slice(4)) ? (
+        <Empty title="正在加载拉取请求…" />
+      ) : (
+        <PullRequestPage
+          key={prDetail.pullRequest.id}
+          admin={!!data.identity?.is_superadmin}
+          reload={loadPr}
+          detail={prDetail}
+          onReview={review}
+          onMerge={merge}
+          api={api}
+        />
+      );
   else if (path === "/servers")
     content = <ServersPage data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
   else if (path === "/models")

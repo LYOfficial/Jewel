@@ -32,17 +32,35 @@ pub(super) async fn confirm(
     Ok(StatusCode::CREATED)
 }
 
+pub(super) async fn configuration(
+    State(store): State<Store>,
+    Path(run): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Response> {
+    superadmin_id(&store, &headers).await?;
+    store.run(&run).await.map_err(store_error)?;
+    let config = store
+        .auto_merge_configuration(&run)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(json!({"configuration":config})))
+}
+
 pub(super) async fn status(
     State(store): State<Store>,
     Path(pr): Path<String>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let run = store.pool_run(&pr).await.map_err(store_error)?;
+    let Some((run, held, state)) = store.pool_run(&pr).await.map_err(store_error)? else {
+        return Ok(Json(json!({"run_id":null,"candidate":null})));
+    };
     let candidate = match store.merge_candidate(&pr).await {
         Ok(item) => Some(item),
         Err(StoreError::NotFound) => None,
         Err(error) => return Err(store_error(error)),
     };
-    Ok(Json(json!({"run_id":run,"candidate":candidate})))
+    Ok(Json(
+        json!({"run_id":run,"state":state,"held":held,"candidate":candidate}),
+    ))
 }
 
 pub(super) async fn allow_manual_job(store: &Store, id: &str) -> Result<(), Response> {

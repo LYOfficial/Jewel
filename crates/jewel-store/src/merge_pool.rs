@@ -112,8 +112,25 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    pub async fn pool_run(&self, pr: &str) -> Result<Option<String>, StoreError> {
-        Ok(sqlx::query_scalar("SELECT q.run_id FROM merge_pool q JOIN agent_dispatch a ON a.run_id=q.run_id WHERE a.pr_id=?")
+    pub async fn auto_merge_configuration(
+        &self,
+        run: &str,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        let row: Option<(String, bool)> =
+            sqlx::query_as("SELECT command,held FROM merge_pool WHERE run_id=?")
+                .bind(run)
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(|(command, held)| {
+            let args: Vec<String> = serde_json::from_str(&command)
+                .map_err(|_| StoreError::InvalidValue("presubmit".into()))?;
+            Ok(json!({"command":args,"held":held}))
+        })
+        .transpose()
+    }
+
+    pub async fn pool_run(&self, pr: &str) -> Result<Option<(String, bool, String)>, StoreError> {
+        Ok(sqlx::query_as("SELECT q.run_id,q.held,r.state FROM merge_pool q JOIN runs r ON r.id=q.run_id JOIN agent_dispatch a ON a.run_id=q.run_id WHERE a.pr_id=?")
             .bind(pr).fetch_optional(&self.pool).await?)
     }
 

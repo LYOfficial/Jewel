@@ -1,9 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useLanguage } from "../i18n";
+import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
-import type { Tool } from "./toolHistory";
+import { EditorTree } from "./EditorTree";
+import type { Checkout, Tool } from "./toolHistory";
+import "./code-editor.css";
+
+type Api = <T>(url: string, options: RequestInit) => Promise<T>;
+type FileView = { text: string; previous?: string; mark?: string; ranges?: [number, number][] };
+type FileSnapshot = {
+  path: string;
+  content: string;
+  attempt: string;
+  role: string;
+  base: string;
+  sha256: string;
+  ranges: [number, number][];
+};
 
 function snapshot({ name, args, result, received }: Tool) {
   if (!received || typeof args?.path !== "string") return;
@@ -24,12 +38,12 @@ function snapshot({ name, args, result, received }: Tool) {
     return { text: args.new, previous: args.old, mark: "edit" };
 }
 
-function Preview({ view }: { view: NonNullable<ReturnType<typeof snapshot>> }) {
+function Preview({ view }: { view: FileView }) {
   const { tr } = useLanguage();
   const ref = useRef<HTMLDivElement>(null);
   const { lines, removed } = useMemo(() => {
-    const before = view.previous?.split(/\r?\n/) ?? [];
-    const after = view.text.split(/\r?\n/);
+    const before = view.previous?.split(/\r\n?|\n/) ?? [];
+    const after = view.text.split(/\r\n?|\n/);
     if (before.at(-1) === "") before.pop();
     if (after.at(-1) === "") after.pop();
     return { lines: before.concat(after), removed: before.length };
@@ -40,6 +54,11 @@ function Preview({ view }: { view: NonNullable<ReturnType<typeof snapshot>> }) {
     estimateSize: () => 23,
     overscan: 10,
   });
+  const first = view.ranges?.[0]?.[0];
+  const visible = !!list.scrollRect?.height;
+  useLayoutEffect(() => {
+    if (first && visible) list.scrollToIndex(first - 1, { align: "center" });
+  }, [first, list, visible]);
   return (
     <div
       className="j-run-code j-scrollbar"
@@ -52,7 +71,13 @@ function Preview({ view }: { view: NonNullable<ReturnType<typeof snapshot>> }) {
         {list.getVirtualItems().map(({ index, start }) => (
           <div
             key={index}
-            data-change={index < removed ? "removed" : view.mark ? "added" : undefined}
+            data-change={
+              index < removed
+                ? "removed"
+                : view.mark || view.ranges?.some(([start, end]) => index >= start - 1 && index < end)
+                  ? "added"
+                  : undefined
+            }
             style={{ top: start }}
           >
             <span aria-hidden="true">{view.mark === "edit" ? (index < removed ? "−" : "+") : index + 1}</span>
@@ -64,29 +89,93 @@ function Preview({ view }: { view: NonNullable<ReturnType<typeof snapshot>> }) {
   );
 }
 
-export function RunTools({
-  tools,
-  tool,
-  group,
-  select,
-}: {
+type Props = {
+  api: Api;
+  repo?: string;
+  checkout?: Checkout;
+  base: string;
+  browsing: string;
+  browse: (path: string) => void;
+  filter: string;
   tools: Tool[];
-  tool: Tool;
+  tool?: Tool;
   group: boolean;
   select: (seq: number) => void;
-}) {
-  const { tr, term } = useLanguage();
-  const list = useRef<HTMLDivElement>(null);
-  const view = snapshot(tool);
-  const title = (t: Tool) => {
-    const role = group && typeof t.call_id === "string" ? t.call_id.split(":")[0] : "";
-    return `#${t.sequence} · ${role ? term(role) + " · " : ""}${term(t.name)}`;
-  };
+};
+
+function FilePanel({
+  api,
+  base,
+  repo,
+  checkout,
+  role,
+  tool,
+  path,
+}: Pick<Props, "api" | "base" | "repo" | "checkout" | "tool"> & { role: string; path: string }) {
+  const { tr } = useLanguage();
+  const view = tool && snapshot(tool);
+  const receipt =
+    view?.mark === "edit" && tool?.result && typeof tool.result === "object" && "sha256" in tool.result
+      ? tool.result.sha256
+      : undefined;
+  const url =
+    checkout && receipt && tool?.resultSequence
+      ? `${base}/edits/${tool.resultSequence}`
+      : !tool && path && repo && checkout
+        ? repo + "/blob?" + new URLSearchParams({ ref_name: checkout.base, path })
+        : undefined;
+  const [file, setFile] = useState<FileView>();
+  const [error, setError] = useFeedback();
+  const [retry, setRetry] = useState(0);
+  const [missing, setMissing] = useState(false);
+  const oid = checkout?.base;
+  const attempt = checkout?.attempt;
   useEffect(() => {
-    const active = list.current?.querySelector<HTMLElement>("[aria-pressed=true]");
-    if (active && list.current)
-      list.current.scrollTop = active.offsetTop - (list.current.clientHeight - active.offsetHeight) / 2;
-  }, [tool.sequence]);
+    if (!url) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setError("");
+    void api<FileSnapshot>(url, { signal })
+      .then((data) => {
+        if (signal.aborted) return;
+        if (
+          data.path !== path ||
+          typeof data.content !== "string" ||
+          (receipt && (data.role !== role || data.attempt !== attempt || data.base !== oid || data.sha256 !== receipt))
+        ) {
+          setMissing(true);
+          return;
+        }
+        setFile({ text: data.content, ranges: data.ranges });
+      })
+      .catch((e) => {
+        if (signal.aborted) return;
+        if (receipt && e instanceof ApiError && e.status === 404) setMissing(true);
+        else setError(asError(e));
+      });
+    return () => controller.abort();
+  }, [api, url, receipt, path, role, attempt, oid, retry]);
+  if (error)
+    return (
+      <p role="alert" className="p-3 text-xs">
+        {error}{" "}
+        <button className="j-btn j-btn-sm" onClick={() => setRetry((n) => n + 1)}>
+          {tr("retry")}
+        </button>
+      </p>
+    );
+  if (url && !missing && !file) return <p className="j-muted p-3 text-xs">{tr("loadingSnapshot")}</p>;
+  if (!tool)
+    return file ? (
+      <>
+        <Preview view={file} />
+        <p className="j-muted px-3 py-2 text-xs">
+          {tr("runBase")} · {oid?.slice(0, 8)}
+        </p>
+      </>
+    ) : (
+      <p className="j-muted p-4 text-sm">{tr("runChooseFile")}</p>
+    );
   const details = (
     <div className="p-3 text-xs leading-6">
       <b>{tr("arguments")}</b>
@@ -101,6 +190,109 @@ export function RunTools({
       </pre>
     </div>
   );
+  if (!view) return details;
+  return (
+    <>
+      <Preview view={file ?? view} />
+      <details>
+        <summary className="cursor-pointer px-3 py-2 text-xs text-[var(--muted)]">
+          {file ? tr("runVerifiedEdit") : view.mark === "edit" ? tr("editFragment") : tr("readOnly")} ·{" "}
+          {tr("arguments")} / {tr("result")}
+        </summary>
+        {details}
+      </details>
+    </>
+  );
+}
+
+export function RunTools({ tools, tool, group, select, checkout, api, repo, base, filter, browsing, browse }: Props) {
+  const { tr, term } = useLanguage();
+  const list = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const roleOf = (t?: Tool) => (group && typeof t?.call_id === "string" ? t.call_id.split(":")[0] : "coder");
+  const role = filter || (tool ? roleOf(tool) : group ? "planner" : "coder");
+  const changes = new Map<string, Tool>();
+  if (checkout && tool)
+    for (const t of tools) {
+      if (t.sequence > tool.sequence) break;
+      if (t.checkout === checkout && roleOf(t) === role && t.args?.path && snapshot(t)?.mark)
+        changes.set(t.args.path, t);
+    }
+  const current = browsing ? changes.get(browsing) : tool;
+  const path = browsing || String(current?.args?.path ?? "");
+  const title = (t: Tool) => `#${t.sequence} · ${group ? term(roleOf(t)) + " · " : ""}${term(t.name)}`;
+  useEffect(() => {
+    const active = list.current?.querySelector<HTMLElement>("[aria-pressed=true]");
+    if (active && list.current)
+      list.current.scrollTop = active.offsetTop - (list.current.clientHeight - active.offsetHeight) / 2;
+  }, [tool?.sequence]);
+  const picker = (
+    <select
+      className="j-input"
+      value={browsing || !tool ? "" : tool.sequence}
+      aria-label={tr("tools")}
+      onChange={(e) => {
+        setExpanded(false);
+        select(Number(e.target.value));
+      }}
+    >
+      {(browsing || !tool) && (
+        <option value="" disabled>
+          {tr("toolHistory")}
+        </option>
+      )}
+      {tools.map((t) => (
+        <option key={t.sequence} value={t.sequence}>
+          {title(t)} {String(t.args?.path ?? "")}
+        </option>
+      ))}
+    </select>
+  );
+  const panel = (
+    <div
+      key={JSON.stringify([checkout?.attempt, role, path, current?.sequence, current?.resultSequence])}
+      className="j-run-preview j-scrollbar"
+    >
+      <FilePanel api={api} base={base} repo={repo} checkout={checkout} tool={current} role={role} path={path} />
+    </div>
+  );
+  if (checkout && repo)
+    return (
+      <div className="j-run-tools j-run-workspace" data-open={expanded}>
+        <div className="j-work-head">
+          <button
+            type="button"
+            className="j-btn j-btn-sm"
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+          >
+            <Icon name="folder" size={14} />
+            {tr("runFiles")}
+          </button>
+          <span title={`${tr("runBase")} · ${checkout.base}`}>
+            {group ? term(role) + " · " : ""}
+            <code>{checkout.base.slice(0, 8)}</code>
+          </span>
+          {picker}
+        </div>
+        <EditorTree
+          key={`${checkout.sequence}:${role}`}
+          api={api}
+          url={repo}
+          oid={checkout.base}
+          initial={path}
+          selected={path}
+          dirty={new Set(changes.keys())}
+          overlay
+          disabled={false}
+          open={(p) => {
+            setExpanded(false);
+            browse(p);
+          }}
+        />
+        {panel}
+      </div>
+    );
   return (
     <div className="j-run-tools">
       <div className="j-run-files j-scrollbar" ref={list}>
@@ -114,33 +306,8 @@ export function RunTools({
           </button>
         ))}
       </div>
-      <select
-        className="j-input"
-        value={tool.sequence}
-        aria-label={tr("tools")}
-        onChange={(e) => select(Number(e.target.value))}
-      >
-        {tools.map((t) => (
-          <option key={t.sequence} value={t.sequence}>
-            {title(t)} {String(t.args?.path ?? "")}
-          </option>
-        ))}
-      </select>
-      <div key={tool.sequence} className="j-run-preview j-scrollbar">
-        {view ? (
-          <>
-            <Preview view={view} />
-            <details>
-              <summary className="cursor-pointer px-3 py-2 text-xs text-[var(--muted)]">
-                {view.mark === "edit" ? tr("editFragment") : tr("readOnly")} · {tr("arguments")} / {tr("result")}
-              </summary>
-              {details}
-            </details>
-          </>
-        ) : (
-          details
-        )}
-      </div>
+      {picker}
+      {panel}
     </div>
   );
 }

@@ -179,6 +179,47 @@
 .j-run-tools select {
   display: none;
 }
+.j-work-head {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: minmax(148px, 29%) minmax(0, 1fr);
+  align-items: center;
+  padding: 5px 8px;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--line2);
+  color: var(--muted);
+  font-size: 12px;
+}
+.j-work-head button {
+  display: none;
+}
+.j-work-head span {
+  padding-inline: 8px;
+}
+.j-work-head select {
+  display: block;
+  margin: 0;
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+  background-color: var(--card);
+}
+.j-run-workspace .j-edit-tree {
+  display: block;
+  padding: 6px;
+  height: 300px;
+  background: var(--bg2);
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+  font-size: 12px;
+}
+.j-run-workspace .j-tree-row:hover {
+  background: var(--card);
+}
+.j-run-workspace .j-tree-row[aria-current] {
+  background: var(--brand-soft);
+}
 .j-run-files,
 .j-run-preview {
   height: 300px;
@@ -261,6 +302,25 @@
     width: calc(100% - 20px);
     min-height: 44px;
     font-size: 12px;
+  }
+  .j-work-head {
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: 4px 0 4px 8px;
+  }
+  .j-work-head span,
+  .j-run-workspace[data-open="false"] .j-edit-tree {
+    display: none;
+  }
+  .j-work-head button {
+    display: flex;
+    min-height: 44px;
+  }
+  .j-run-workspace .j-edit-tree {
+    height: auto;
+    max-height: 215px;
+  }
+  .j-run-workspace .j-tree-row {
+    min-height: 44px;
   }
   .j-run-preview {
     height: 308px;

@@ -308,6 +308,7 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/runs/{id}/models", get(run_models))
         .route("/api/v1/runs/{id}/children", get(run_children))
+        .route("/api/v1/runs/{id}/edits/{sequence}", get(run_edit_snapshot))
         .route(
             "/api/v1/runs/{id}/children/diff/{sequence}",
             get(run_child_diff),
@@ -2690,7 +2691,18 @@ async fn run_child_diff(
     State(store): State<Store>,
     Path((id, sequence)): Path<(String, i64)>,
 ) -> Response {
-    match store.child_diff(&id, sequence).await {
+    run_snapshot(store.child_diff(&id, sequence).await)
+}
+
+async fn run_edit_snapshot(
+    State(store): State<Store>,
+    Path((id, sequence)): Path<(String, i64)>,
+) -> Response {
+    run_snapshot(store.edit_snapshot(&id, sequence).await)
+}
+
+fn run_snapshot(snapshot: Result<String, StoreError>) -> Response {
+    match snapshot {
         Ok(diff) => (
             [
                 (header::CACHE_CONTROL, "private, no-store"),

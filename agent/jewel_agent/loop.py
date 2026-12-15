@@ -221,6 +221,9 @@ def run_loop(
                 emit(EventKind.TOOL_RESULT, name=name, result={'error': 'Tool failed.'}, call_id=call_id)
                 raise
             emit(EventKind.TOOL_RESULT, name=name, result=result, call_id=call_id)
+            if name == 'edit' and isinstance(result, dict) and 'sha256' in result:
+                # Evidence for playback belongs in the transcript, not the model context.
+                result = {key: value for key, value in result.items() if key != 'sha256'}
             if complete and complete():
                 emit(EventKind.RUN_FINISHED, steps=count + 1, usage=totals)
                 return events

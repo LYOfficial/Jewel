@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { asError, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
 
-type Entry = { kind: string; name: string; mode: string };
+type Entry = { kind: string; name: string; mode: string; added?: boolean };
 type Props = {
   api: <T>(url: string, options: RequestInit) => Promise<T>;
   url: string;
@@ -12,10 +12,11 @@ type Props = {
   selected: string;
   disabled: boolean;
   dirty: Set<string>;
+  overlay?: boolean;
   open: (path: string, mode: string) => void;
 };
 
-function Folder({ props, path, depth }: { props: Props; path: string; depth: number }) {
+function Folder({ props, path, depth, added }: { props: Props; path: string; depth: number; added?: boolean }) {
   const { tr } = useLanguage();
   const [items, setItems] = useState<Entry[]>();
   const [error, setError] = useFeedback();
@@ -23,6 +24,10 @@ function Folder({ props, path, depth }: { props: Props; path: string; depth: num
   const [limit, setLimit] = useState(100);
   const { url, oid, api } = props;
   useEffect(() => {
+    if (added) {
+      setItems([]);
+      return;
+    }
     const controller = new AbortController();
     const { signal } = controller;
     setError("");
@@ -34,7 +39,7 @@ function Folder({ props, path, depth }: { props: Props; path: string; depth: num
         if (!signal.aborted) setError(asError(e));
       });
     return () => controller.abort();
-  }, [url, oid, api, path, attempt]);
+  }, [url, oid, api, path, attempt, added]);
   if (error)
     return (
       <p role="alert">
@@ -45,13 +50,27 @@ function Folder({ props, path, depth }: { props: Props; path: string; depth: num
       </p>
     );
   if (!items) return <p className="j-muted p-2">{tr("loadingFileTree")}</p>;
+  const entries = [...items];
+  if (props.overlay) {
+    const prefix = path ? path + "/" : "";
+    const changed = new Set<string>();
+    for (const file of props.dirty) {
+      if (!file.startsWith(prefix)) continue;
+      const [name, child] = file.slice(prefix.length).split("/");
+      changed.add(name);
+      if (!entries.some((e) => e.name === name))
+        entries.push({ name, kind: child ? "tree" : "blob", mode: child ? "040000" : "100644", added: true });
+    }
+    const rank = (e: Entry) => Number(!changed.has(e.name));
+    entries.sort((a, b) => rank(a) - rank(b));
+  }
   return (
     <ul>
-      {items.slice(0, limit).map((entry) => {
+      {entries.slice(0, limit).map((entry) => {
         const full = path ? path + "/" + entry.name : entry.name;
         return <Node key={full} props={props} path={full} depth={depth} entry={entry} />;
       })}
-      {items.length > limit && (
+      {entries.length > limit && (
         <li>
           <button className="j-btn j-btn-sm" onClick={() => setLimit((n) => n + 100)}>
             {tr("nextFiles")}
@@ -66,7 +85,11 @@ function Node({ props, path, depth, entry }: { props: Props; path: string; depth
   const { tr } = useLanguage();
   const folder = entry.kind === "tree";
   const [expanded, setExpanded] = useState(folder && props.initial.startsWith(path + "/"));
-  const dirty = props.dirty.has(path);
+  const dirty =
+    props.dirty.has(path) || (props.overlay && folder && [...props.dirty].some((f) => f.startsWith(path + "/")));
+  useEffect(() => {
+    if (props.overlay && folder && props.selected.startsWith(path + "/")) setExpanded(true);
+  }, [props.overlay, props.selected, folder, path]);
   return (
     <li>
       <button
@@ -83,7 +106,7 @@ function Node({ props, path, depth, entry }: { props: Props; path: string; depth
         <span className="truncate">{entry.name}</span>
         {dirty && <i className="j-ed-mod" aria-label={tr("editModified")} />}
       </button>
-      {expanded && <Folder props={props} path={path} depth={depth + 1} />}
+      {expanded && <Folder props={props} path={path} depth={depth + 1} added={entry.added} />}
     </li>
   );
 }

@@ -223,6 +223,32 @@ guide coder
 echo "[7/16] wait for independent reviewer rejection, rework and approval"
 published=$(wait_review 2)
 check_guidance coder
+python3 - "$run_api" "$base" <<'PY'
+import hashlib, json, os, pathlib, sys
+from urllib.request import Request, urlopen
+
+def get(path):
+    req = Request(sys.argv[1] + path, headers={'Authorization': 'Bearer ' + os.environ['JEWEL_API_TOKEN']})
+    with urlopen(req, timeout=10) as response:
+        if path.startswith('/edits/'):
+            assert response.headers['Cache-Control'] == 'private, no-store'
+        return json.load(response)
+
+events = [(row['sequence'],json.loads(row['message'])) for row in get('/events')['items'] if row['message'].startswith('{')]
+attempts = [e['attempt'] for _,e in events if e['kind']=='agent.assigned']
+checkouts = [e for _,e in events if e['kind']=='agent.checkout']
+first = next(e['source_oid'] for _,e in events if e['kind']=='agent.published')
+assert len(set(attempts)) == 2 and [e['attempt'] for e in checkouts] == attempts
+assert [e['data']['base'] for e in checkouts] == [sys.argv[2],first]
+[(seq,result)] = [(s,e['data']['result']) for s,e in events if e['kind']=='tool.result' and e['data']['name']=='edit']
+expected = pathlib.Path('scripts/demo-service/health.py').read_text().replace('{"status": "ok"}', '{"status": "ok", "version": 1}')
+line = next(i for i,s in enumerate(expected.splitlines(),1) if '"version": 1' in s)
+digest = hashlib.sha256(expected.encode()).hexdigest()
+assert result['sha256']==digest and 'content' not in result
+assert get('/edits/'+str(seq)) == dict(attempt=attempts[0], role='coder', path='health.py', base=sys.argv[2],
+                                     sha256=digest, ranges=[[line,line]], content=expected)
+print('Verified worker edit readback, exact line, checkout and replay after rework OK')
+PY
 source=$(printf '%s' "$published" | json_field '["source_oid"]')
 pr_id=$(printf '%s' "$published" | json_field '["pull_request_id"]')
 

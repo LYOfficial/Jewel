@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise locale changes against a disposable Jewel instance and Chromium."""
+import hashlib
 import json
 import os
 import runpy
@@ -361,6 +362,123 @@ def check_run_panels(page, directory, admin):
     page.set_viewport_size(dict(width=375, height=812))
     assert not errors, errors
     print('Run panels: pointer, keyboard, preferences, drawer, trilingual phone, 5000 events/lines, seek and SSE follow OK')
+
+
+def check_worktree(page, directory, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    api('repositories', dict(owner='admin', name='playback'), admin, 201)
+    task = api('tasks', dict(owner='admin', repository='playback', title='按版本回放编辑', mode='group'), admin, 201)
+    run = api(f"tasks/{task['id']}/runs", {}, admin, 201)['id']
+    work = directory / 'playback-work'
+    work.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(work), '-c', 'user.name=Test',
+                                        '-c', 'user.email=ui@localhost', *args], text=True).strip()
+
+    git('init', '-q', '-b', 'main')
+    git('config', 'core.autocrlf', 'false')
+    path = 'src/health.py'
+    (work / 'src').mkdir()
+    before = ''.join(f'# context {i}\n' for i in range(400)) + 'return 0\n# done\n'
+    (work / path).write_bytes(before.encode())
+    for version in ['checkout README', 'moved branch']:
+        (work / 'README.md').write_bytes(version.encode())
+        git('add', '.')
+        git('commit', '-qm', version)
+    git('push', '-q', directory / 'repos/admin/playback.git', 'main')
+    oid = git('rev-parse', 'HEAD~')
+    events = []
+
+    def event(kind, **fields):
+        events.append(dict(kind=kind, **fields))
+
+    def call(role, name, args, result):
+        for suffix, extra in [('requested', dict(args=args)), ('result', dict(result=result))]:
+            event('tool.' + suffix, data=dict(name=name, call_id=role + ':same', **extra))
+        return len(events)
+
+    event('agent.assigned', attempt='first')
+    event('agent.checkout', attempt='first', data=dict(base=oid))
+    call('tester', 'write', dict(path=path, content='tester only'), path)
+    new = 'docs/新增.md'
+    call('coder', 'write', dict(path=new, content='new file'), new)
+    failed = call('coder', 'edit', dict(path='absent', old='x', new='y'), dict(error='failed'))
+    edits = {}
+    for value in (1, 2):
+        text = before.replace('return 0', f'return {value}')
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        result = dict(path=path, replacements=1, sha256=digest)
+        seq = call('coder', 'edit', dict(path=path, old=str(value-1), new=str(value)), result)
+        edits[seq] = dict(path=path, role='coder', base=oid, attempt='first', sha256=digest, content=text, ranges=[[401, 401]])
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE runs SET state='Working' WHERE id=?", (run,))
+        db.executemany("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Working',?)",
+                       [(run, i, json.dumps(e)) for i, e in enumerate(events, 1)])
+        db.executemany('INSERT INTO edit_snapshots VALUES(?,?,?)', [(run, i, json.dumps(e)) for i, e in edits.items()])
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.goto(base + '/#/run/' + run)
+    page.reload()
+    panel = page.locator('.j-run-workspace')
+    tree = panel.locator('.j-edit-tree')
+    picker = panel.locator('select')
+    code = panel.locator('.j-run-code')
+    line = code.locator('[data-change=added]')
+    expect(line).to_contain_text('return 2')
+    expect(line.locator('span')).to_have_text('401')
+    expect(line).to_be_in_viewport()
+    expect(code).to_contain_text('# context 399')
+    expect(tree.locator('[aria-current] .j-ed-mod')).to_have_count(1)
+    expect(tree).not_to_contain_text('absent')
+    if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+        page.screenshot(path=Path(folder) / 'worktree-1440.png')
+    picker.select_option(str(failed - 1))
+    expect(panel.locator('.j-run-preview')).to_contain_text('failed')
+    expect(tree.locator('[title="src"] .j-ed-mod')).to_have_count(0)
+    tree.locator('[title="docs"]').click()
+    tree.locator(f'[title="{new}"]').click()
+    expect(code).to_contain_text('new file')
+    tree.locator('[title="README.md"]').click()
+    expect(code).to_contain_text('checkout README')
+    expect(page.get_by_role('switch')).not_to_be_checked()
+    url = base + f'/api/v1/runs/{run}/edits/{min(edits)}'
+    page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
+    picker.select_option(str(min(edits)-1))
+    expect(panel.get_by_role('alert')).to_be_visible()
+    with page.expect_response(url) as response:
+        panel.get_by_role('button', name=messages['zh-CN']['retry']).click()
+    assert response.value.headers['cache-control'] == 'private, no-store'
+    expect(line).to_contain_text('return 1')
+    page.set_viewport_size(dict(width=390, height=844))
+    for lang, m in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        panel.get_by_role('button', name=m['runFiles']).click()
+        expect(tree).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if folder and lang == 'zh-CN':
+            page.screenshot(path=Path(folder) / 'worktree-390.png')
+        tree.locator(f'[title="{path}"]').click()
+        expect(tree).to_be_hidden()
+        expect(line).to_contain_text('return 1')
+    filters = page.locator('.j-group-filter')
+    filters.locator('button').last.click()
+    expect(code).to_contain_text('tester only')
+    expect(tree).not_to_contain_text('docs')
+    filters.locator('button').nth(2).click()
+    expect(line).to_contain_text('return 2')
+    page.route(url, lambda r: r.fulfill(status=404, json={}), times=1)
+    picker.select_option(str(min(edits)-1))
+    expect(code.locator('[data-change=removed]')).to_have_text('−0')
+    expect(line).to_have_text('+1')
+    page.get_by_role('switch').check()
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.executemany("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Working',?)",
+                       [(run, seq+1, json.dumps(dict(kind='agent.assigned', attempt='second'))),
+                        (run, seq+2, json.dumps(dict(kind='agent.checkout', attempt='second', data=dict(base=git('rev-parse', 'HEAD')))))])
+    expect(panel).to_contain_text(messages['zh-CN']['runChooseFile'])
+    expect(tree.locator('.j-ed-mod')).to_have_count(0)
+    print('Pinned file tree, new folders, repeated edits, line 401, retry, fallback, roles and attempts OK')
 
 
 def check_group_history(page, directory, admin):
@@ -1106,6 +1224,7 @@ if __name__ == '__main__':
             exercise(page, fixture['api'].__globals__['base'], password)
             check_legacy_job(page, directory, admin)
             check_run_panels(page, directory, admin)
+            check_worktree(page, directory, admin)
             check_group_history(page, directory, admin)
             check_editor(page, directory, admin)
             check_code_search(page, directory, admin)

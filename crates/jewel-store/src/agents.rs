@@ -7,6 +7,10 @@ use serde_json::json;
 use sqlx::SqlitePool;
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS edit_snapshots (
+        run_id TEXT NOT NULL, sequence INTEGER NOT NULL, snapshot TEXT NOT NULL,
+        PRIMARY KEY(run_id,sequence), FOREIGN KEY(run_id,sequence) REFERENCES run_events(run_id,sequence) ON DELETE CASCADE)")
+        .execute(pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS child_diffs (
         run_id TEXT NOT NULL, sequence INTEGER NOT NULL, diff TEXT NOT NULL,
         PRIMARY KEY(run_id,sequence), FOREIGN KEY(run_id,sequence) REFERENCES run_events(run_id,sequence) ON DELETE CASCADE)")
@@ -194,7 +198,7 @@ impl Store {
     }
 
     pub async fn agent_event(&self, claim: &AgentClaim, message: &str) -> Result<(), StoreError> {
-        self.agent_event_with_diff(claim, message, None).await
+        self.agent_event_with_snapshot(claim, message, None).await
     }
 
     pub async fn child_diff(&self, run: &str, sequence: i64) -> Result<String, StoreError> {
@@ -206,13 +210,21 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    // Attach a bounded, optional snapshot to the exact finish event. This keeps
-    // patches out of log/SSE replay and preserves previous attempts on rework.
-    pub async fn agent_event_with_diff(
+    pub async fn edit_snapshot(&self, run: &str, sequence: i64) -> Result<String, StoreError> {
+        sqlx::query_scalar("SELECT snapshot FROM edit_snapshots WHERE run_id=? AND sequence=?")
+            .bind(run)
+            .bind(sequence)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    // Attach evidence to the exact result/finish event without inflating log/SSE replay.
+    pub async fn agent_event_with_snapshot(
         &self,
         claim: &AgentClaim,
         message: &str,
-        diff: Option<&serde_json::Value>,
+        snapshot: Option<&serde_json::Value>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let sequence:i64=sqlx::query_scalar("INSERT INTO run_events(run_id,sequence,state,message)
@@ -220,17 +232,31 @@ impl Store {
             FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE a.run_id=? AND attempt=? AND phase='running' AND r.state='Working' AND expires>CURRENT_TIMESTAMP RETURNING sequence")
             .bind(message).bind(&claim.run_id).bind(&claim.attempt).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
         let event = serde_json::from_str::<serde_json::Value>(message).unwrap_or_default();
-        if let Some(diff) = diff {
-            if event["kind"] != "child.finished"
-                || diff["source_oid"] != event["data"]["patch_ref"]
-                || diff["role"] != event["data"]["role"]
-            {
-                return Err(StoreError::Conflict);
-            }
-            sqlx::query("INSERT INTO child_diffs(run_id,sequence,diff) VALUES(?,?,?)")
+        if let Some(snapshot) = snapshot {
+            let data = &event["data"];
+            let query = match event["kind"].as_str() {
+                Some("child.finished")
+                    if snapshot["source_oid"] == data["patch_ref"]
+                        && snapshot["role"] == data["role"] =>
+                {
+                    "INSERT INTO child_diffs(run_id,sequence,diff) VALUES(?,?,?)"
+                }
+                Some("tool.result")
+                    if data["name"] == "edit"
+                        && snapshot["sha256"].is_string()
+                        && snapshot["sha256"] == data["result"]["sha256"]
+                        && snapshot["path"].is_string()
+                        && snapshot["path"] == data["result"]["path"]
+                        && snapshot["attempt"] == claim.attempt =>
+                {
+                    "INSERT INTO edit_snapshots(run_id,sequence,snapshot) VALUES(?,?,?)"
+                }
+                _ => return Err(StoreError::Conflict),
+            };
+            sqlx::query(query)
                 .bind(&claim.run_id)
                 .bind(sequence)
-                .bind(diff.to_string())
+                .bind(snapshot.to_string())
                 .execute(&mut *tx)
                 .await?;
         }

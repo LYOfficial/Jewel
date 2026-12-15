@@ -33,6 +33,8 @@ def check_guidance(directory, base, member, worker, user, manager, alice):
                    SELECT ?,max(sequence)+1,'Working',? FROM run_events WHERE run_id=?""",
                    (run, json.dumps(dict(kind='agent.assigned', worker=worker, attempt=attempt)), run))
     endpoint = path + '/guidance'
+    api(path + '/edits/1', token=manager, status=403)
+    api(path + '/edits/1', token=user, status=404)
     assert api(path, token=user)['guidance'] == dict(attempt=attempt, roles=['coder', 'planner', 'tester'])
     assert 'guidance' not in api(path, token=fixture['STATIC'])
     body = dict(attempt=attempt, role='tester', text='补充负数测试', request_id=secrets.token_hex(16))

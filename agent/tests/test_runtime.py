@@ -5,6 +5,7 @@ from jewel_agent.loop import HttpModel
 from jewel_agent.tools import WorkspaceTools
 from jewel_agent.policy import ToolPolicy
 from jewel_agent.prompt import prompt_data
+import hashlib
 import pytest
 def test_loop_emits_events():
     events = run_loop("r1", MockModel([{"tool": "add", "args": {"a": 2, "b": 3}}, {"text": "ok"}]), ToolPolicy.from_names(["add"]), {"add": lambda a, b: a + b}, "task")
@@ -19,13 +20,24 @@ def test_workspace_tools_confine_paths(tmp_path):
     tools = WorkspaceTools(tmp_path)
     tools.write("a.txt", "hello world")
     assert tools.read("a.txt") == "hello world"
-    assert tools.edit("a.txt", "world", "jewel") == {"path": "a.txt", "replacements": 1}
+    assert tools.edit("a.txt", "world", "jewel") == {"path": "a.txt", "replacements": 1,
+                                                      "sha256": hashlib.sha256(b'hello jewel').hexdigest()}
     try:
         tools.read("../outside")
     except PermissionError:
         pass
     else:
         raise AssertionError("workspace escape was accepted")
+
+
+def test_edit_receipts_track_each_normalized_readback(tmp_path):
+    tools = WorkspaceTools(tmp_path)
+    (tmp_path / 'a').write_bytes(b'head\r\nx\r\nx\r\n')
+    model = MockModel([dict(tool='edit', args=dict(path='a', old='x', new='中', count=2)),
+                       dict(tool='edit', args=dict(path='a', old='中', new='end')), dict(text='done')])
+    events = run_loop('r', model, ToolPolicy.from_names(['edit']), tools.as_mapping(), 'test')
+    assert [e.data['result']['sha256'] for e in events if e.kind.value == 'tool.result'] == [
+        hashlib.sha256(text.encode()).hexdigest() for text in ('head\n中\n中\n', 'head\nend\n中\n')]
 
 
 def test_http_model_builds_openai_request():

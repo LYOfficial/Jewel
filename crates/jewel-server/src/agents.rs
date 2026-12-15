@@ -15,6 +15,8 @@ use std::{
     },
 };
 
+mod playback;
+
 pub(super) async fn dispatch(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -325,7 +327,7 @@ impl Worker {
         let mut decoder = Decoder::default();
         let mut transcript = String::new();
         let mut paths = BTreeSet::new();
-        let mut pending_edit = None;
+        let mut playback = playback::Playback::default();
         let (mut out, mut err) = (0, 0);
         loop {
             store.agent_heartbeat(claim).await?;
@@ -392,29 +394,19 @@ impl Worker {
                     _ => {}
                 }
                 let line = serde_json::to_string(&event)?;
-                let diff = self.child_diff(&event.event, base, secrets).await?;
+                let mut snapshot = self.child_diff(&event.event, base, secrets).await?;
+                if let Some(change) = playback
+                    .observe(&event.event, endpoint, base, secrets)
+                    .await?
+                {
+                    paths.insert(change.path);
+                    snapshot = change.snapshot;
+                }
                 store
-                    .agent_event_with_diff(claim, &line, diff.as_ref())
+                    .agent_event_with_snapshot(claim, &line, snapshot.as_ref())
                     .await?;
                 transcript.push_str(&line);
                 transcript.push('\n');
-                if let WireEvent::Requested { name, args, .. } = &event.event {
-                    if matches!(name.as_str(), "write" | "edit") {
-                        let path = args
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .context("missing edit path")?;
-                        ensure!(allowed_path(path), "invalid edit path");
-                        pending_edit = Some(path.to_owned());
-                    }
-                } else if let WireEvent::Result { result, .. } = &event.event {
-                    if let Some(path) = pending_edit
-                        .take()
-                        .filter(|_| result.get("error").is_none())
-                    {
-                        paths.insert(path);
-                    }
-                }
             }
             if let Some(status) = chunk.status {
                 decoder.finish().map_err(anyhow::Error::msg)?;
@@ -556,6 +548,13 @@ async fn work(
         .await?;
     endpoint.checkout.store(false, Ordering::Release);
     let store = &endpoint.store;
+    store
+        .agent_event(
+            claim,
+            &json!({"kind":"agent.checkout", "attempt":claim.attempt, "data":{"base":base}})
+                .to_string(),
+        )
+        .await?;
     let mut secrets = vec![endpoint.token.clone(), endpoint.git_key.clone()];
     secrets.extend(endpoint.child_tokens.values().cloned());
     for profile in store.run_models(&claim.run_id).await? {

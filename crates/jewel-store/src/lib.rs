@@ -5268,18 +5268,18 @@ mod tests {
                     serde_json::json!({"role":role,"source_oid":"revision","patch":"+child"});
                 let wrong = serde_json::json!({"role":role,"source_oid":"stale"});
                 assert!(store
-                    .agent_event_with_diff(&claim, &event, Some(&wrong))
+                    .agent_event_with_snapshot(&claim, &event, Some(&wrong))
                     .await
                     .is_err());
                 let snapshot = (kind == "child.finished").then_some(&diff);
                 store
-                    .agent_event_with_diff(&claim, &event, snapshot)
+                    .agent_event_with_snapshot(&claim, &event, snapshot)
                     .await?;
                 let events = store.run_events("g").await?;
                 let last = events.last().unwrap();
                 assert_eq!(last.message, event);
                 assert!(store
-                    .agent_event_with_diff(&claim, &event, snapshot)
+                    .agent_event_with_snapshot(&claim, &event, snapshot)
                     .await
                     .is_err());
                 assert!(store.child_diff("g", last.sequence + 1).await.is_err());
@@ -5350,6 +5350,25 @@ mod tests {
             .await
             .is_err());
         store.agent_event(&first, "started").await?;
+        let result = r#"{"kind":"tool.result","data":{"name":"edit","result":{"path":"file","sha256":"hash"}}}"#;
+        let mut edit = serde_json::json!({"path":"file","sha256":"hash","attempt":"stale"});
+        assert!(store
+            .agent_event_with_snapshot(&first, result, Some(&edit))
+            .await
+            .is_err());
+        edit["attempt"] = serde_json::json!(first.attempt);
+        store
+            .agent_event_with_snapshot(&first, result, Some(&edit))
+            .await?;
+        let events = store.run_events(&first.run_id).await?;
+        let seq = events.last().unwrap().sequence;
+        assert_eq!(events[events.len() - 2].message, "started");
+        assert_eq!(
+            store.edit_snapshot(&first.run_id, seq).await?,
+            edit.to_string()
+        );
+        assert!(store.edit_snapshot("other", seq).await.is_err());
+        assert!(store.child_diff(&first.run_id, seq).await.is_err());
         store
             .acquire_run_takeover("lock", "first", "maintainer", 60)
             .await?;

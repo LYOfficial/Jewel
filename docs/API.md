@@ -82,6 +82,7 @@ alone does not return a new source snapshot.
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
+| GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event, with Run read access. |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run as superadmin or personal repository owner with deployment rights on this target. |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
@@ -199,6 +200,14 @@ Use the enclosing Run event's `sequence` (not its position in the checkpoint tra
 Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
 Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. A direct `Queued` request cannot restart a stopped dispatch. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. After `Merged` only deployment may advance the Run; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
+
+### Worktree playback
+
+After the worker confirms the checked-out HEAD, `agent.checkout` carries `attempt` and `data.base` (full commit ID). Pair with the preceding `agent.assigned` and use the repository tree and blob endpoints with `ref_name` set to this ID. Group tools belong to the role prefix in `call_id`. Overlay only successful writes and edits up to the selected point in that attempt and role. A failed operation never supersedes an earlier successful one.
+
+For native `edit`, the worker reads back UTF-8 text with normalized newlines and records `result.sha256` in `tool.result`. The server replays literal replacements on the pinned Git file or the previous result of that role. When the full text matches the digest, the edits endpoint returns `{attempt, base, role, path, content, sha256, ranges}` with `Cache-Control: private, no-store`. Ranges are inclusive, one-based post-edit line spans. A deletion anchors to a remaining adjacent line when possible. Use the result event sequence, not the request sequence. The snapshot is stored separately from SSE and checkpoint data.
+
+Missing receipts, sensitive text, unsupported replacements, digest mismatches, old workers and size limits can leave no snapshot (404). Show the recorded fragment rather than a newer branch version. Limits: 128 KiB text, 1024 replacements per operation and 4 MiB of serialized snapshots per attempt. Successful `write` calls already carry full text in the request and return the path. These views cover native tools, not arbitrary shell changes.
 
 ### Live guidance
 

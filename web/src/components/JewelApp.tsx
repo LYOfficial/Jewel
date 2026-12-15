@@ -1288,6 +1288,7 @@ function RunActivity({
   const [tab, setTab] = useState<RunTab>(initialCheckpoint ? "checkpointsTab" : "live");
   const [follow, setFollow] = useState(true);
   const [selected, setSelected] = useState<number>();
+  const [browsing, setBrowsing] = useState("");
   const [roleFilter, setRoleFilter] = useState("");
   const [patchSequence, setPatchSequence] = useState<number>();
   const [diffRetry, setDiffRetry] = useState(0);
@@ -1297,6 +1298,7 @@ function RunActivity({
   const [side, setSide] = useState<"timeline" | "info">();
   const panel = useRef<HTMLDivElement>(null);
   function replayFrom(position: { index: number }) {
+    setBrowsing("");
     setRoleFilter("");
     setSelected(
       activity.slice(0, position.index + 1).findLast((e) => e.info.kind === "tool.requested")?.sequence ??
@@ -1371,7 +1373,7 @@ function RunActivity({
     tab === "changes" ? diffUrl : undefined,
     contribution ? diffRetry : `${published?.source_oid}:${run.state}:${diffRetry}`,
   );
-  const allTools = useMemo(() => collectTools(activity), [activity]);
+  const { tools: allTools, checkout } = useMemo(() => collectTools(activity), [activity]);
   const first = attempt[0]?.sequence ?? 0;
   const tools = roleFilter
     ? allTools.filter(
@@ -1396,9 +1398,13 @@ function RunActivity({
     const index = logRows.findIndex((row) => row.sequence === jump.index);
     return index < 0 ? undefined : { index };
   }, [jump, roleFilter, logRows]);
-  const tool = follow ? tools.at(-1) : tools.find((e) => e.sequence === selected);
-  const args = tool?.args;
+  const tool = follow
+    ? tools.findLast((t) => !checkout || t.checkout === checkout)
+    : tools.find((e) => e.sequence === selected);
+  const tree = tool ? tool.checkout : checkout;
+  const livePath = browsing || String(tool?.args?.path ?? "");
   function changeFollow(enabled: boolean) {
+    if (enabled) setBrowsing("");
     setSelected(tool?.sequence);
     setJump(undefined);
     setFollow(enabled);
@@ -1453,6 +1459,7 @@ function RunActivity({
                 });
               }}
               select={(sequence, role) => {
+                setBrowsing("");
                 setRoleFilter(role);
                 setSide(undefined);
                 setTab("live");
@@ -1489,8 +1496,8 @@ function RunActivity({
         <div className="flex items-center justify-between gap-2 border-b border-[var(--line2)] px-4">
           <span className="flex min-w-0 items-center gap-2 text-xs font-semibold">
             <Icon name={tab === "live" ? "file" : "terminal"} size={15} />
-            <span className="truncate font-mono" title={tab === "live" ? String(args?.path ?? "") : undefined}>
-              {tab === "logs" ? tr("logs") : String(args?.path ?? "") || (tool?.name ? term(tool.name) : tr("tools"))}
+            <span className="truncate font-mono" title={tab === "live" ? livePath : undefined}>
+              {tab === "logs" ? tr("logs") : livePath || (tool?.name ? term(tool.name) : tr("tools"))}
             </span>
           </span>
           <label className="j-run-follow shrink-0">
@@ -1541,12 +1548,26 @@ function RunActivity({
         </p>
       )}
       {tab === "live" &&
-        (tool ? (
+        (tool || tree ? (
           <RunTools
+            api={api}
+            base={base}
+            repo={
+              task &&
+              `/api/v1/repositories/${encodeURIComponent(task.repository_owner)}/${encodeURIComponent(task.repository_name)}`
+            }
+            checkout={tree}
+            filter={roleFilter}
+            browsing={browsing}
+            browse={(path) => {
+              changeFollow(false);
+              setBrowsing(path);
+            }}
             tools={tools}
             tool={tool}
             group={group}
             select={(seq) => {
+              setBrowsing("");
               setSelected(seq);
               setFollow(false);
               setJump({ index: seq });

@@ -602,6 +602,9 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS job_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, expires_at TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS gateway_tokens (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, model_id TEXT NOT NULL REFERENCES model_profiles(id), run_id TEXT NOT NULL REFERENCES runs(id), expires_at TEXT NOT NULL, input_budget INTEGER NOT NULL, output_budget INTEGER NOT NULL, used_input INTEGER NOT NULL DEFAULT 0, used_output INTEGER NOT NULL DEFAULT 0, requests_per_minute INTEGER NOT NULL DEFAULT 60, request_count INTEGER NOT NULL DEFAULT 0, window_started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS gateway_usage (id TEXT PRIMARY KEY, token_id TEXT NOT NULL REFERENCES gateway_tokens(id) ON DELETE CASCADE, run_id TEXT NOT NULL, model_id TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS gateway_usage_by_token_time ON gateway_usage(token_id, created_at)").execute(&pool).await?;
+        sqlx::query("CREATE TRIGGER IF NOT EXISTS revoke_run_tokens AFTER UPDATE OF state ON runs WHEN NEW.state IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused') BEGIN UPDATE gateway_tokens SET revoked = 1 WHERE run_id = NEW.id AND revoked = 0; END").execute(&pool).await?;
+        sqlx::query("UPDATE gateway_tokens SET revoked = 1 WHERE revoked = 0 AND run_id IN (SELECT id FROM runs WHERE state IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused'))").execute(&pool).await?;
         let job_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
                 .fetch_all(&pool)
@@ -2096,17 +2099,22 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("gateway token limits".into()));
         }
-        sqlx::query("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute) VALUES (?, ?, ?, ?, datetime('now', ?), ?, ?, ?)")
+        let issued = sqlx::query("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute) SELECT ?, ?, ?, id, datetime('now', ?), ?, ?, ? FROM runs WHERE id = ? AND state NOT IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused')")
             .bind(token_id)
             .bind(hash_token(token))
             .bind(input.model_id)
-            .bind(input.run_id)
             .bind(format!("+{} seconds", input.ttl_seconds))
             .bind(input.input_budget)
             .bind(input.output_budget)
             .bind(input.requests_per_minute)
+            .bind(input.run_id)
             .execute(&self.pool)
             .await?;
+        if issued.rows_affected() != 1 {
+            return Err(StoreError::InvalidTransition(
+                "run cannot receive gateway tokens".into(),
+            ));
+        }
         self.gateway_token(token_id).await
     }
 
@@ -2125,7 +2133,7 @@ impl Store {
         model_id: &str,
         input_tokens: i64,
         output_tokens: i64,
-    ) -> Result<GatewayTokenRecord, StoreError> {
+    ) -> Result<String, StoreError> {
         if token.is_empty()
             || run_id.is_empty()
             || model_id.is_empty()
@@ -2134,7 +2142,7 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("gateway authorization".into()));
         }
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current: GatewayTokenRecord = sqlx::query_as("SELECT id, model_id, run_id, expires_at, input_budget, output_budget, used_input, used_output, requests_per_minute, request_count, revoked, created_at FROM gateway_tokens WHERE token_hash = ? AND expires_at > CURRENT_TIMESTAMP AND revoked = 0")
             .bind(hash_token(token))
             .fetch_optional(&mut *transaction)
@@ -2143,8 +2151,8 @@ impl Store {
         if current.run_id != run_id || current.model_id != model_id {
             return Err(StoreError::InvalidValue("gateway token scope".into()));
         }
-        if current.used_input + input_tokens > current.input_budget
-            || current.used_output + output_tokens > current.output_budget
+        if input_tokens > current.input_budget - current.used_input
+            || output_tokens > current.output_budget - current.used_output
         {
             return Err(StoreError::Conflict);
         }
@@ -2161,8 +2169,9 @@ impl Store {
             .bind(current.id.as_str())
             .execute(&mut *transaction)
             .await?;
+        let usage_id = uuid::Uuid::now_v7().to_string();
         sqlx::query("INSERT INTO gateway_usage (id, token_id, run_id, model_id, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?)")
-            .bind(uuid::Uuid::now_v7().to_string())
+            .bind(&usage_id)
             .bind(current.id.as_str())
             .bind(run_id)
             .bind(model_id)
@@ -2171,18 +2180,56 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
-        self.gateway_token(&current.id).await
+        Ok(usage_id)
     }
 
-    pub async fn revoke_gateway_token(&self, id: &str) -> Result<(), StoreError> {
-        let result = sqlx::query("UPDATE gateway_tokens SET revoked = 1 WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
+    /// Replace a reservation with provider usage. Replaying the same report has zero delta.
+    pub async fn settle_gateway_usage(
+        &self,
+        usage_id: &str,
+        input: u32,
+        output: u32,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (token, old_input, old_output): (String, i64, i64) = sqlx::query_as(
+            "SELECT token_id, input_tokens, output_tokens FROM gateway_usage WHERE id = ?",
+        )
+        .bind(usage_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        sqlx::query("UPDATE gateway_tokens SET used_input = used_input + ?, used_output = used_output + ? WHERE id = ?")
+            .bind(i64::from(input)-old_input).bind(i64::from(output)-old_output).bind(token).execute(&mut *tx).await?;
+        sqlx::query("UPDATE gateway_usage SET input_tokens = ?, output_tokens = ? WHERE id = ?")
+            .bind(i64::from(input))
+            .bind(i64::from(output))
+            .bind(usage_id)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn revoke_gateway_token(&self, model_id: &str, id: &str) -> Result<(), StoreError> {
+        let result =
+            sqlx::query("UPDATE gateway_tokens SET revoked = 1 WHERE id = ? AND model_id = ?")
+                .bind(id)
+                .bind(model_id)
+                .execute(&self.pool)
+                .await?;
         if result.rows_affected() == 0 {
             return Err(StoreError::NotFound);
         }
         Ok(())
+    }
+
+    pub async fn model_usage(
+        &self,
+        model_id: &str,
+    ) -> Result<Vec<GatewayUsageSummary>, StoreError> {
+        self.model_profile(model_id).await?;
+        Ok(sqlx::query_as("SELECT run_id, model_id, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, COUNT(*) AS requests FROM gateway_usage WHERE model_id = ? GROUP BY run_id, model_id ORDER BY run_id")
+            .bind(model_id).fetch_all(&self.pool).await?)
     }
 
     pub async fn gateway_usage(
@@ -3636,19 +3683,58 @@ mod tests {
             .authorize_gateway_token(&token, &run.id, &model.id, 10, 5)
             .await
             .unwrap();
-        assert_eq!(used.used_input, 10);
+        assert_eq!(store.gateway_token("token-1").await.unwrap().used_input, 10);
         assert!(store
             .authorize_gateway_token(&token, "other-run", &model.id, 1, 1)
             .await
             .is_err());
         let usage = store.gateway_usage(&run.id).await.unwrap();
         assert_eq!(usage[0].input_tokens, 10);
+        for _ in 0..2 {
+            store.settle_gateway_usage(&used, 8, 2).await.unwrap();
+        }
+        let actual = store.model_usage(&model.id).await.unwrap();
+        assert_eq!((actual[0].input_tokens, actual[0].output_tokens), (8, 2));
+        assert!(store
+            .revoke_gateway_token("other", "token-1")
+            .await
+            .is_err());
+        let request = || store.authorize_gateway_token(&token, &run.id, &model.id, 92, 98);
+        let results = tokio::join!(request(), request());
+        assert!(matches!(
+            results,
+            (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))
+        ));
         store
-            .revoke_gateway_token(&token_id_for_test(&store, &token).await)
+            .revoke_gateway_token(&model.id, "token-1")
             .await
             .unwrap();
+        assert!(!store.gateway_token_is_valid(&token).await.unwrap());
+        let limits = IssueGatewayTokenInput {
+            model_id: &model.id,
+            run_id: &run.id,
+            ttl_seconds: 60,
+            input_budget: 500,
+            output_budget: 500,
+            requests_per_minute: 1,
+        };
+        store
+            .issue_gateway_token("token-2", "limited", &limits)
+            .await
+            .unwrap();
+        let request = || store.authorize_gateway_token("limited", &run.id, &model.id, 1, 1);
+        assert!(matches!(
+            tokio::join!(request(), request()),
+            (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))
+        ));
+        store
+            .transition_run(&run.id, jewel_core::RunState::Cancelled, "stop")
+            .await
+            .unwrap();
+        assert!(!store.gateway_token_is_valid("limited").await.unwrap());
+        assert!(matches!(request().await, Err(StoreError::NotFound)));
         assert!(store
-            .authorize_gateway_token(&token, &run.id, &model.id, 1, 1)
+            .issue_gateway_token("token-3", "late", &limits)
             .await
             .is_err());
         drop(store);
@@ -3673,10 +3759,6 @@ mod tests {
             .await
             .unwrap();
         token.into()
-    }
-
-    async fn token_id_for_test(_store: &Store, _token: &str) -> String {
-        "token-1".into()
     }
 
     #[tokio::test]

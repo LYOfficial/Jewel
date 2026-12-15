@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 Agent 与双协议网关联调
+
+- **已实现**：节点 Python 子进程在执行中逐条输出 NDJSON；网关按 Run 和模型校验请求头令牌，传递工具定义，转换 Anthropic 系统消息、调用与结果。按请求预扣并依据 JSON/SSE usage 对账；模型用量与撤销按模型过滤。暂停、接管、转人工和终止时撤销令牌。CI 引入真实子进程联调，升级 checkout、setup-python 至 v7。
+- **未实现**：这些联调使用本地 HTTP 固定响应服务与真实节点 stdio；尚待服务端自动派发、SSH 工作区与检查点回传。金额预算、ACP 和群组并行仍未完成。
+- **已知问题**：供应商不返回 usage 或连接异常且无法确定供应商是否执行时保留预扣，输入按序列化大小估算。远端 `612dfb4` 隔离 Compose 脚本曾完整输出 `E2E demo passed`，核对合并提交 `c3e696e` 双亲 `799ee25 ddc3572`，另有第 6 步间歇失败；脚本仍有手动状态推进，不计为总纲全量验收。
+- **测试结果**：Rust build、76 项测试、Clippy `-D warnings`、fmt 检查通过；Python 9 项通过。Python 3.12 联调输出 `openai_compatible write + usage + checkpoint OK`、`anthropic write + usage + checkpoint OK`、`openai_compatible cancelled OK`。两种协议分别校验两次 HTTP 请求合计输入 22、输出 14，五文件中未发现测试令牌或供应商密钥。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `python scripts/test-agent-gateway.py`（Python 3.11+）；`cargo test -p jewel-store gateway_tokens_persist_scope_budget_usage_and_revocation`。
+
 ## 2026-12-15 PR 人工批准与 Git 合并顺序
 
 - **已实现**：审校人取自完成改密的登录会话，diff 和审批绑定源、目标 SHA。按每人最后一次有效决定检查批准与打回；缺分支、无批准、版本过期或冲突时拒绝合并。Git 单次引用事务同时校验源和更新目标，保存合并审计。Web 可查看历史审校、刷新差异、打回及批准合并。

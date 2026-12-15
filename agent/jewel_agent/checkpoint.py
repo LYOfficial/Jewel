@@ -4,7 +4,7 @@ from typing import Any, Iterable
 import json
 SENSITIVE = ("key", "token", "secret", "password", "authorization")
 def redact(value: Any) -> Any:
-    if isinstance(value, dict): return {k: "[REDACTED]" if any(s in k.lower() for s in SENSITIVE) else redact(v) for k, v in value.items()}
+    if isinstance(value, dict): return {k: "[REDACTED]" if any(s in k.lower() for s in SENSITIVE) and not (k in {"input_tokens", "output_tokens"} and isinstance(v, int)) else redact(v) for k, v in value.items()}
     if isinstance(value, list): return [redact(v) for v in value]
     return value
 def checkpoint(state: dict[str, Any]) -> dict[str, Any]: return redact(state)

@@ -57,6 +57,8 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
+mod model_wire;
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -401,7 +403,13 @@ async fn require_api_token(
                 )
                     .into_response();
             }
-            let gateway_token_valid = if request.uri().path().ends_with("/chat") {
+            let gateway_token_valid = if request
+                .uri()
+                .path()
+                .strip_prefix("/api/v1/models/")
+                .and_then(|path| path.strip_suffix("/chat"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            {
                 match gateway_token {
                     Some(token) => store.gateway_token_is_valid(token).await.unwrap_or(false),
                     None => false,
@@ -2014,6 +2022,8 @@ struct ModelChatRequest {
     #[serde(default)]
     messages: Vec<serde_json::Value>,
     #[serde(default)]
+    tools: Vec<serde_json::Value>,
+    #[serde(default)]
     max_tokens: Option<u32>,
     #[serde(default)]
     stream: bool,
@@ -2094,16 +2104,16 @@ async fn issue_model_token(
 
 async fn revoke_model_token(
     State(store): State<Store>,
-    Path((_model_id, token_id)): Path<(String, String)>,
+    Path((model_id, token_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    match store.revoke_gateway_token(&token_id).await {
+    match store.revoke_gateway_token(&model_id, &token_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => store_error(error),
     }
 }
 
 async fn model_usage(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.gateway_usage(&id).await {
+    match store.model_usage(&id).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
     }
@@ -2112,25 +2122,35 @@ async fn model_usage(State(store): State<Store>, Path(id): Path<String>) -> impl
 async fn model_chat(
     State(store): State<Store>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<ModelChatRequest>,
 ) -> Response {
+    let token = headers
+        .get("x-jewel-gateway-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(&request.gateway_token);
+    if token.is_empty() || (!request.gateway_token.is_empty() && token != request.gateway_token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let profile = match store.model_profile(&id).await {
         Ok(profile) => profile,
         Err(error) => return store_error(error),
     };
-    if let Err(error) = store.run(&request.run_id).await {
-        return store_error(error);
-    }
-    if request.run_id.trim().is_empty() || request.messages.len() > 128 {
+    if request.run_id.trim().is_empty()
+        || request.messages.is_empty()
+        || request.messages.len() > 128
+        || request.tools.len() > 128
+    {
         return store_error(StoreError::InvalidValue("model chat request".into()));
     }
     let max_tokens = request.max_tokens.unwrap_or(256);
     if max_tokens == 0 || max_tokens > 8192 {
         return store_error(StoreError::InvalidValue("model chat token limit".into()));
     }
-    let master_key = match configured_master_key() {
-        Ok(key) => key,
-        Err(error) => return store_error(error),
+    let anthropic = profile.protocol == "anthropic";
+    let body = match model_wire::provider_body(&profile.model, &request, max_tokens, anthropic) {
+        Ok(body) => body,
+        Err(reason) => return store_error(StoreError::InvalidValue(reason.into())),
     };
     let ciphertext = match store.model_api_key_ciphertext(&id).await {
         Ok(value) => value,
@@ -2139,76 +2159,61 @@ async fn model_chat(
     let api_key = if ciphertext.is_empty() {
         String::new()
     } else {
+        let master_key = match configured_master_key() {
+            Ok(key) => key,
+            Err(error) => return store_error(error),
+        };
         let bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(ciphertext) {
             Ok(bytes) => bytes,
             Err(_) => return store_error(StoreError::Encryption),
         };
         match master_key.open(&bytes, b"model-profile-api-key") {
-            Ok(value) => String::from_utf8(value)
-                .map_err(|_| StoreError::Encryption)
-                .unwrap_or_default(),
+            Ok(value) => match String::from_utf8(value) {
+                Ok(key) => key,
+                Err(_) => return store_error(StoreError::Encryption),
+            },
             Err(error) => return store_error(error),
         }
     };
-    let input_tokens = request
-        .messages
-        .iter()
-        .map(|message| {
-            serde_json::to_string(message)
-                .map(|value| value.len() as u32)
-                .unwrap_or(0)
-                / 4
-        })
-        .sum::<u32>();
-    if request.gateway_token.trim().is_empty() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "gateway token required"})),
-        )
-            .into_response();
-    }
-    if let Err(error) = store
+    let input_tokens = body.to_string().len().div_ceil(4) as i64;
+    let usage_id = match store
         .authorize_gateway_token(
-            &request.gateway_token,
+            token,
             &request.run_id,
             &id,
-            i64::from(input_tokens),
+            input_tokens,
             i64::from(max_tokens),
         )
         .await
     {
-        let status = if matches!(error, StoreError::Conflict) {
-            StatusCode::TOO_MANY_REQUESTS
-        } else if matches!(error, StoreError::NotFound) {
-            StatusCode::UNAUTHORIZED
-        } else {
-            StatusCode::FORBIDDEN
-        };
-        return (status, Json(json!({"error": error.to_string()}))).into_response();
-    }
-    let client = reqwest::Client::new();
-    let (endpoint, body) = if profile.protocol == "anthropic" {
-        (
-            format!("{}/v1/messages", profile.base_url.trim_end_matches('/')),
-            json!({
-                "model": profile.model,
-                "messages": request.messages,
-                "max_tokens": max_tokens,
-            }),
-        )
+        Ok(usage_id) => usage_id,
+        Err(error) => {
+            let status = if matches!(error, StoreError::Conflict) {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if matches!(error, StoreError::NotFound) {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            return (status, Json(json!({"error": error.to_string()}))).into_response();
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    let base = profile
+        .base_url
+        .trim_end_matches('/')
+        .trim_end_matches("/v1");
+    let endpoint = if anthropic {
+        format!("{base}/v1/messages")
     } else {
-        (
-            format!(
-                "{}/v1/chat/completions",
-                profile.base_url.trim_end_matches('/')
-            ),
-            json!({
-                "model": profile.model,
-                "messages": request.messages,
-                "max_tokens": max_tokens,
-                "stream": request.stream,
-            }),
-        )
+        format!("{base}/v1/chat/completions")
     };
     let mut outbound = client.post(endpoint).json(&body);
     if profile.protocol == "anthropic" {
@@ -2220,6 +2225,17 @@ async fn model_chat(
         outbound = outbound.bearer_auth(api_key);
     }
     match timeout(Duration::from_secs(120), outbound.send()).await {
+        Ok(Ok(response)) if !response.status().is_success() => {
+            let status = response.status();
+            if let Err(error) = store.settle_gateway_usage(&usage_id, 0, 0).await {
+                return store_error(error);
+            }
+            (
+                status,
+                Json(json!({"error":"model provider rejected request"})),
+            )
+                .into_response()
+        }
         Ok(Ok(response)) if request.stream => {
             let status = response.status();
             let content_type = response
@@ -2231,23 +2247,32 @@ async fn model_chat(
                 .status(status)
                 .header(header::CONTENT_TYPE, content_type)
                 .header(header::CACHE_CONTROL, "no-cache")
-                .body(Body::from_stream(response.bytes_stream()))
+                .body(model_wire::relay_stream(response, store, usage_id))
                 .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
         }
         Ok(Ok(response)) => {
             let status = response.status();
             match response.json::<serde_json::Value>().await {
-                Ok(value) => (status, Json(value)).into_response(),
-                Err(error) => (
+                Ok(value) => {
+                    if let Some((input, output)) = model_wire::usage(&value) {
+                        if let Err(error) =
+                            store.settle_gateway_usage(&usage_id, input, output).await
+                        {
+                            return store_error(error);
+                        }
+                    }
+                    (status, Json(value)).into_response()
+                }
+                Err(_) => (
                     StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": error.to_string()})),
+                    Json(json!({"error": "invalid model provider response"})),
                 )
                     .into_response(),
             }
         }
-        Ok(Err(error)) => (
+        Ok(Err(_)) => (
             StatusCode::BAD_GATEWAY,
-            Json(json!({"error": error.to_string()})),
+            Json(json!({"error": "model provider unavailable"})),
         )
             .into_response(),
         Err(_) => (

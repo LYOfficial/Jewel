@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .checkpoint import write_checkpoint
+from .checkpoint import redact, write_checkpoint
+from .events import AgentEvent, EventKind
 from .loop import HttpModel, MockModel, run_loop
 from .policy import ToolPolicy
 from .tools import WorkspaceTools
@@ -22,7 +23,7 @@ def _schemas(names: list[str]) -> list[dict[str, Any]]:
         "search": {"pattern": {"type": "string"}},
         "git": {"args": {"type": "array", "items": {"type": "string"}}},
     }
-    return [{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": properties[name]}}} for name in names]
+    return [{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": properties[name], "required": list(properties[name]), "additionalProperties": False}}} for name in names]
 
 
 def main() -> int:
@@ -35,13 +36,36 @@ def main() -> int:
     tools = WorkspaceTools(Path(str(task.get("workspace", "."))).resolve())
     mapping = tools.as_mapping()
     allowed = [name for name in task.get("allowed_tools", list(mapping)) if name in mapping]
+    if task.get("role") in {"reviewer", "explorer", "planner"} or task.get("mode") == "ask":
+        allowed = [name for name in allowed if name in {"read", "glob", "search"}]
     policy = ToolPolicy.from_names(allowed, int(task.get("max_tool_calls", 16)))
-    model: Any = MockModel(task["mock_responses"]) if task.get("mock_responses") is not None else HttpModel(str(task["model_url"]), str(task.get("model", "")), gateway_token=str(task.get("gateway_token", "")))
-    events = run_loop(run_id, model, policy, mapping, str(task.get("prompt", task.get("task", ""))), int(task.get("max_steps", 16)), max_seconds=task.get("max_seconds"), tool_schemas=_schemas(allowed))
-    for event in events:
-        print(event.to_json(), flush=True)
-    if task.get("checkpoint_dir"):
-        write_checkpoint(task["checkpoint_dir"], {"transcript": [event.to_dict() for event in events], "tools": [], "plan": str(task.get("prompt", "")), "usage": {}, "manifest": {"run_id": run_id}})
+    token = str(task.get("gateway_token", ""))
+    prompt = str(task.get("prompt", task.get("task", "")))
+    transcript = []
+
+    def emit(event: AgentEvent) -> None:
+        line = json.dumps(redact(event.to_dict()), separators=(",", ":"))
+        if token:
+            line = line.replace(token, "[REDACTED]")
+        transcript.append(json.loads(line))
+        print(line, flush=True)
+
+    try:
+        model: Any = MockModel(task["mock_responses"]) if task.get("mock_responses") is not None else HttpModel(
+            str(task["model_url"]), str(task.get("model", "")), gateway_token=token, run_id=run_id,
+        )
+        run_loop(run_id, model, policy, mapping, prompt, int(task.get("max_steps", 16)),
+                 max_seconds=task.get("max_seconds"), max_tokens=task.get("max_tokens"),
+                 tool_schemas=_schemas(allowed), on_event=emit)
+        if task.get("checkpoint_dir"):
+            write_checkpoint(task["checkpoint_dir"], {
+                "transcript": transcript, "tools": [e for e in transcript if e["kind"].startswith("tool.")],
+                "plan": transcript[0]["data"]["prompt"], "usage": transcript[-1]["data"]["usage"],
+                "manifest": {"run_id": run_id, "role": task.get("role", "coder")},
+            })
+    except Exception as error:
+        emit(AgentEvent(EventKind.ERROR, run_id, {"error": type(error).__name__}))
+        return 1
     return 0
 
 

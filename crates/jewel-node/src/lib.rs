@@ -511,7 +511,10 @@ fn validate_agent_start_request(request: &AgentStartRequest) -> Result<(), NodeR
         ));
     }
     if let Some(python) = request.python.as_deref() {
-        if python.is_empty() || python.contains(['/', '\\', '\0']) {
+        if !matches!(
+            python,
+            "python3" | "python" | "python3.11" | "python3.12" | "python3.13" | "python3.14"
+        ) {
             return Err(NodeRequestError::InvalidParams(
                 "invalid agent python executable".into(),
             ));
@@ -823,6 +826,7 @@ pub async fn dispatch_request(
                 start_exec_session(ExecSpawnRequest {
                     argv: vec![
                         python,
+                        "-P".into(),
                         "-m".into(),
                         "jewel_agent.cli".into(),
                         "run".into(),

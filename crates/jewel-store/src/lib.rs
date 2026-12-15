@@ -167,6 +167,8 @@ pub struct ReviewRecord {
     pub decision: String,
     pub body: String,
     pub submitted_at: String,
+    pub source_oid: Option<String>,
+    pub target_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -392,7 +394,9 @@ pub struct CreateIssueCommentInput<'a> {
 #[derive(Debug, Clone)]
 pub struct CreateReviewInput<'a> {
     pub pull_request_id: &'a str,
-    pub reviewer: &'a str,
+    pub reviewer_id: &'a str,
+    pub source_oid: &'a str,
+    pub target_oid: &'a str,
     pub decision: &'a str,
     pub body: &'a str,
 }
@@ -538,6 +542,10 @@ impl Store {
         sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_run_takeovers_active ON run_takeovers(run_id) WHERE status = 'active'").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS pull_requests (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), reviewer TEXT NOT NULL, decision TEXT NOT NULL, body TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS review_revisions (review_id TEXT PRIMARY KEY REFERENCES reviews(id), reviewer_id TEXT NOT NULL REFERENCES users(id), source_oid TEXT NOT NULL, target_oid TEXT NOT NULL)").execute(&pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS reviews_by_pr ON reviews(pull_request_id)")
+            .execute(&pool)
+            .await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', author TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS issue_comments (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), author TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS external_identities (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, provider_user_id TEXT NOT NULL, login TEXT NOT NULL, verified_emails TEXT NOT NULL DEFAULT '[]', linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_user_id))").execute(&pool).await?;
@@ -1162,6 +1170,7 @@ impl Store {
             || input.body.len() > 100_000
             || input.source_branch.is_empty()
             || input.target_branch.is_empty()
+            || input.source_branch == input.target_branch
             || input.source_branch.contains(' ')
             || input.target_branch.contains(' ')
         {
@@ -1343,29 +1352,40 @@ impl Store {
         id: &str,
         input: &CreateReviewInput<'_>,
     ) -> Result<ReviewRecord, StoreError> {
-        if input.reviewer.trim().is_empty()
-            || input.reviewer.len() > 200
-            || input.body.len() > 100_000
+        if input.source_oid.is_empty() || input.target_oid.is_empty() || input.body.len() > 100_000
         {
             return Err(StoreError::InvalidValue("review fields".into()));
         }
         if !matches!(input.decision, "comment" | "approve" | "request_changes") {
             return Err(StoreError::InvalidValue("review decision".into()));
         }
-        self.pull_request(input.pull_request_id).await?;
-        sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) VALUES (?, ?, ?, ?, ?)")
+        let user = self.user(input.reviewer_id).await?;
+        if input.decision == "approve" && user.kind != "human" {
+            return Err(StoreError::InvalidTransition(
+                "human approval required".into(),
+            ));
+        }
+        let mut transaction = self.pool.begin().await?;
+        let result = sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) SELECT ?, id, ?, ?, ? FROM pull_requests WHERE id = ? AND state = 'open'")
             .bind(id)
-            .bind(input.pull_request_id)
-            .bind(input.reviewer)
+            .bind(&user.username)
             .bind(input.decision)
             .bind(input.body)
-            .execute(&self.pool)
+            .bind(input.pull_request_id)
+            .execute(&mut *transaction)
             .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query("INSERT INTO review_revisions (review_id, reviewer_id, source_oid, target_oid) VALUES (?, ?, ?, ?)")
+            .bind(id).bind(&user.id).bind(input.source_oid).bind(input.target_oid)
+            .execute(&mut *transaction).await?;
+        transaction.commit().await?;
         self.review(id).await
     }
 
     pub async fn review(&self, id: &str) -> Result<ReviewRecord, StoreError> {
-        sqlx::query_as("SELECT id, pull_request_id, reviewer, decision, body, submitted_at FROM reviews WHERE id = ?")
+        sqlx::query_as("SELECT r.*, v.source_oid, v.target_oid FROM reviews r LEFT JOIN review_revisions v ON v.review_id = r.id WHERE r.id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -1374,14 +1394,21 @@ impl Store {
 
     pub async fn reviews(&self, pull_request_id: &str) -> Result<Vec<ReviewRecord>, StoreError> {
         self.pull_request(pull_request_id).await?;
-        Ok(sqlx::query_as("SELECT id, pull_request_id, reviewer, decision, body, submitted_at FROM reviews WHERE pull_request_id = ? ORDER BY submitted_at")
+        Ok(sqlx::query_as("SELECT r.*, v.source_oid, v.target_oid FROM reviews r LEFT JOIN review_revisions v ON v.review_id = r.id WHERE r.pull_request_id = ? ORDER BY r.rowid")
             .bind(pull_request_id)
             .fetch_all(&self.pool)
             .await?)
     }
 
-    pub async fn merge_pull_request(&self, id: &str) -> Result<PullRequestRecord, StoreError> {
-        let mut transaction = self.pool.begin().await?;
+    pub async fn merge_pull_request(
+        &self,
+        id: &str,
+        source_oid: &str,
+        target_oid: &str,
+        publish: impl FnOnce() -> Result<String, StoreError>,
+    ) -> Result<PullRequestRecord, StoreError> {
+        // Serialize review changes with the final Git CAS, including across server instances.
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let state: String = sqlx::query_scalar("SELECT state FROM pull_requests WHERE id = ?")
             .bind(id)
             .fetch_optional(&mut *transaction)
@@ -1390,21 +1417,32 @@ impl Store {
         if state != "open" {
             return Err(StoreError::Conflict);
         }
-        let approved: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM reviews WHERE pull_request_id = ? AND decision = 'approve'",
+        let (approved, blocked): (i64, i64) = sqlx::query_as(
+            "WITH latest AS (
+                SELECT r.decision, u.kind, ROW_NUMBER() OVER (PARTITION BY v.reviewer_id ORDER BY r.rowid DESC) AS position
+                FROM reviews r JOIN review_revisions v ON r.id = v.review_id JOIN users u ON u.id = v.reviewer_id
+                WHERE r.pull_request_id = ? AND r.decision != 'comment' AND v.source_oid = ? AND v.target_oid = ?
+            ) SELECT COUNT(*) FILTER (WHERE decision = 'approve' AND kind = 'human'),
+                     COUNT(*) FILTER (WHERE decision = 'request_changes') FROM latest WHERE position = 1",
         )
         .bind(id)
+        .bind(source_oid)
+        .bind(target_oid)
         .fetch_one(&mut *transaction)
         .await?;
-        if approved == 0 {
+        if approved == 0 || blocked > 0 {
             return Err(StoreError::InvalidTransition(
-                "pull request requires an approving review".into(),
+                "current revisions require human approval and no outstanding changes".into(),
             ));
         }
         sqlx::query("UPDATE pull_requests SET state = 'merged', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(id)
             .execute(&mut *transaction)
             .await?;
+        let merge_oid = publish()?;
+        sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
+            .bind(serde_json::json!({"event":"pull_request.merged", "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid}).to_string())
+            .execute(&mut *transaction).await?;
         transaction.commit().await?;
         self.pull_request(id).await
     }
@@ -2995,25 +3033,96 @@ mod tests {
             )
             .await
             .unwrap();
+        for (username, kind) in [
+            ("maintainer", "human"),
+            ("other", "human"),
+            ("bot", "agent"),
+        ] {
+            store
+                .create_user(
+                    username,
+                    &CreateUserInput {
+                        username,
+                        display_name: username,
+                        kind,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let id = &pull_request.id;
+        let review = CreateReviewInput {
+            pull_request_id: id,
+            reviewer_id: "maintainer",
+            decision: "approve",
+            body: "looks good",
+            source_oid: "source",
+            target_oid: "target",
+        };
+        let forbidden = || panic!("must not update Git without approval");
         assert!(matches!(
-            store.merge_pull_request(&pull_request.id).await,
+            store
+                .merge_pull_request(id, "source", "target", forbidden)
+                .await,
             Err(StoreError::InvalidTransition(_))
         ));
+        assert!(store
+            .create_review(
+                "bot-review",
+                &CreateReviewInput {
+                    reviewer_id: "bot",
+                    ..review
+                }
+            )
+            .await
+            .is_err());
+        store.create_review("review-1", &review).await.unwrap();
+        for (source, target) in [("new", "target"), ("source", "new")] {
+            assert!(store
+                .merge_pull_request(id, source, target, forbidden)
+                .await
+                .is_err());
+        }
         store
             .create_review(
-                "review-1",
+                "review-2",
                 &CreateReviewInput {
-                    pull_request_id: &pull_request.id,
-                    reviewer: "maintainer",
-                    decision: "approve",
-                    body: "looks good",
+                    decision: "request_changes",
+                    ..review
                 },
             )
             .await
             .unwrap();
-        let merged = store.merge_pull_request(&pull_request.id).await.unwrap();
+        store
+            .create_review(
+                "review-3",
+                &CreateReviewInput {
+                    reviewer_id: "other",
+                    ..review
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .merge_pull_request(id, "source", "target", forbidden)
+            .await
+            .is_err());
+        store.create_review("review-4", &review).await.unwrap();
+        assert!(store
+            .merge_pull_request(id, "source", "target", || Err(StoreError::Conflict))
+            .await
+            .is_err());
+        assert_eq!(store.pull_request(id).await.unwrap().state, "open");
+        let merged = store
+            .merge_pull_request(id, "source", "target", || Ok("merged-oid".into()))
+            .await
+            .unwrap();
         assert_eq!(merged.state, "merged");
-        assert_eq!(store.reviews(&pull_request.id).await.unwrap().len(), 1);
+        assert!(store
+            .merge_pull_request(id, "source", "target", forbidden)
+            .await
+            .is_err());
+        assert_eq!(store.reviews(id).await.unwrap().len(), 4);
         drop(store);
         let _ = std::fs::remove_file(path);
     }

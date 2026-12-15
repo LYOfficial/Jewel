@@ -2425,7 +2425,8 @@ async fn pull_request_diff(
 
 #[derive(Debug, Deserialize)]
 struct CreateReviewRequest {
-    reviewer: String,
+    source_oid: String,
+    target_oid: String,
     decision: String,
     #[serde(default)]
     body: String,
@@ -2434,15 +2435,39 @@ struct CreateReviewRequest {
 async fn create_review(
     State(store): State<Store>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<CreateReviewRequest>,
 ) -> impl IntoResponse {
+    let user = match store
+        .session_auth_user(bearer_token(&headers).unwrap_or_default())
+        .await
+    {
+        Ok(Some(auth)) if !auth.must_change_password => auth.user,
+        Ok(_) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error":"sign in and change the initial password before reviewing"})),
+            )
+                .into_response()
+        }
+        Err(error) => return store_error(error),
+    };
+    let (_, _, source, target) = match pull_request_heads(&store, &id).await {
+        Ok(heads) => heads,
+        Err(response) => return response,
+    };
+    if request.source_oid != source || request.target_oid != target {
+        return git_edit_error(GitError::CasRejected);
+    }
     let review_id = uuid::Uuid::now_v7().to_string();
     match store
         .create_review(
             &review_id,
             &CreateReviewInput {
                 pull_request_id: &id,
-                reviewer: &request.reviewer,
+                reviewer_id: &user.id,
+                source_oid: &source,
+                target_oid: &target,
                 decision: &request.decision,
                 body: &request.body,
             },
@@ -2454,47 +2479,40 @@ async fn create_review(
     }
 }
 
+async fn pull_request_heads(
+    store: &Store,
+    id: &str,
+) -> Result<(jewel_store::PullRequestRecord, PathBuf, String, String), Response> {
+    let pr = store.pull_request(id).await.map_err(store_error)?;
+    let path = browse_repository_path(&pr.repository_owner, &pr.repository_name)
+        .map_err(IntoResponse::into_response)?;
+    let source = branch_head(&path, &pr.source_branch).map_err(git_edit_error)?;
+    let target = branch_head(&path, &pr.target_branch).map_err(git_edit_error)?;
+    Ok((pr, path, source, target))
+}
+
 async fn merge_pull_request(
     State(store): State<Store>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if let Ok(pull_request) = store.pull_request(&id).await {
-        let database_path = data_path();
-        let data_dir = database_path
-            .parent()
-            .unwrap_or_else(|| FsPath::new("data"));
-        if let Ok(repo_path) = bare_repo_path(
-            data_dir,
-            &pull_request.repository_owner,
-            &pull_request.repository_name,
-        ) {
-            let source_exists = std::process::Command::new("git")
-                .args([
-                    "show-ref",
-                    "--verify",
-                    &format!("refs/heads/{}", pull_request.source_branch),
-                ])
-                .current_dir(&repo_path)
-                .output()
-                .map(|output| output.status.success())
-                .unwrap_or(false);
-            if repo_path.is_dir() && source_exists {
-                if let Err(error) = merge_bare_ref(
-                    &repo_path,
-                    &pull_request.source_branch,
-                    &pull_request.target_branch,
-                    &pull_request.title,
-                ) {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(json!({"error": error.to_string()})),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
-    match store.merge_pull_request(&id).await {
+    let (pr, path, source, target) = match pull_request_heads(&store, &id).await {
+        Ok(heads) => heads,
+        Err(response) => return response,
+    };
+    match store
+        .merge_pull_request(&id, &source, &target, || {
+            merge_bare_ref(
+                &path,
+                &pr.source_branch,
+                &pr.target_branch,
+                &source,
+                &target,
+                &pr.title,
+            )
+            .map_err(|error| StoreError::InvalidTransition(error.to_string()))
+        })
+        .await
+    {
         Ok(item) => (StatusCode::OK, Json(item)).into_response(),
         Err(error) => store_error(error),
     }

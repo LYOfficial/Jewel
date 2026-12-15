@@ -5,6 +5,9 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 BASE_URL=${JEWEL_E2E_URL:-http://127.0.0.1:3000}
+export COMPOSE_PROJECT_NAME="jewel-e2e-$$"
+export JEWEL_MASTER_KEY="$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
+export JEWEL_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 
 api_curl() {
   if [ -n "${JEWEL_API_TOKEN:-}" ]; then
@@ -55,10 +58,13 @@ done
 api_curl --fail --silent "$BASE_URL/readyz" | grep -q 'ready'
 api_curl --fail --silent "$BASE_URL/manifest.webmanifest" | grep -q 'Jewel'
 
-echo "[2/11] create administrator, organization, and repository"
-admin=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"username":"admin","display_name":"Jewel Admin","kind":"human"}' \
-  "$BASE_URL/api/v1/users")
+echo "[2/11] initialize administrator, organization, and repository"
+login=$(docker compose exec -T jewel cat /data/bootstrap-admin.txt | python3 -c 'import json,sys; print(json.dumps(dict(line.strip().split("=",1) for line in sys.stdin)))')
+session=$(api_curl -fsS -H 'content-type: application/json' -d "$login" "$BASE_URL/api/v1/auth/login" | json_field '["token"]')
+unset login
+admin=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+  -d "$(python3 -c 'import json,secrets; print(json.dumps(dict(username="admin",password=secrets.token_hex(24))))')" \
+  "$BASE_URL/api/v1/auth/change-password")
 org=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"name":"Acme","slug":"acme"}' "$BASE_URL/api/v1/organizations")
 repo=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
@@ -67,6 +73,12 @@ repo=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
 printf '%s' "$admin" | grep -q 'admin'
 printf '%s' "$org" | grep -q 'acme'
 printf '%s' "$repo" | grep -q 'e2e-api'
+docker compose exec -T jewel sh -eu -c '
+  cd /data/repos/acme/e2e-api.git
+  tree=$(git mktree </dev/null)
+  base=$(git -c user.name=Demo -c user.email=demo@localhost commit-tree "$tree" -m "Initial commit")
+  git update-ref refs/heads/main "$base" ""
+'
 
 echo "[3/11] register worker and deployment servers"
 worker=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
@@ -102,26 +114,43 @@ run_id=$(printf '%s' "$run" | json_field '["id"]')
 advance_to_reviewing "$run_id"
 
 echo "[6/11] force one review rejection, rework, then approve and merge"
+repo_api="$BASE_URL/api/v1/repositories/acme/e2e-api"
+branch=$(api_curl -fsS -H 'content-type: application/json' -d '{"name":"agent/'"$run_id"'"}' "$repo_api/branches")
+base=$(printf '%s' "$branch" | json_field '["object_id"]')
+commit=$(api_curl -fsS -H 'content-type: application/json' \
+  -d '{"branch":"agent/'"$run_id"'","expected_head":"'"$base"'","message":"Add version","author_email":"demo@localhost","changes":[{"path":"health.py","content":"version = 1\n"}]}' "$repo_api/commit")
+source=$(printf '%s' "$commit" | json_field '["commit_id"]')
 pr=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Add health version","source_branch":"agent/'"$run_id"'","target_branch":"main"}' \
   "$BASE_URL/api/v1/pull-requests")
 pr_id=$(printf '%s' "$pr" | json_field '["id"]')
+pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
+review() {
+  curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+    -d '{"source_oid":"'"$source"'","target_oid":"'"$base"'","decision":"'"$1"'","body":"'"$2"'"}' "$pr_api/reviews" >/dev/null
+}
+review request_changes 'add a version test'
+test "$(api_curl -sS -o /dev/null -w '%{http_code}' -X POST "$pr_api/merge")" = 409
+test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)" = "$base"
 workflow "$run_id" request-changes >/dev/null
 workflow "$run_id" advance >/dev/null
+commit=$(api_curl -fsS -H 'content-type: application/json' \
+  -d '{"branch":"agent/'"$run_id"'","expected_head":"'"$source"'","message":"Test version","author_email":"demo@localhost","changes":[{"path":"test_health.py","content":"from health import version\nassert version == 1\n"}]}' "$repo_api/commit")
+source=$(printf '%s' "$commit" | json_field '["commit_id"]')
 workflow "$run_id" advance >/dev/null
 workflow "$run_id" advance >/dev/null
-api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"reviewer":"reviewer","decision":"approve","body":"tests now included"}' \
-  "$BASE_URL/api/v1/pull-requests/$pr_id/reviews" >/dev/null
+review approve 'tests now included'
 workflow "$run_id" approve >/dev/null
 workflow "$run_id" advance ',"human_approved":true' >/dev/null
-workflow "$run_id" advance >/dev/null
 merged=$(api_curl --fail --silent -X POST "$BASE_URL/api/v1/pull-requests/$pr_id/merge")
 printf '%s' "$merged" | grep -q 'merged'
+test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)" = "$base $source"
+revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
+workflow "$run_id" advance >/dev/null
 
 echo "[7/11] deploy the merged revision and verify health"
 deployment=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"run_id":"'"$run_id"'","server_id":"'"$deploy_id"'","revision":"'"$run_id"'","health":"healthy","rollback_revision":"previous"}' \
+  -d '{"run_id":"'"$run_id"'","server_id":"'"$deploy_id"'","revision":"'"$revision"'","health":"healthy","rollback_revision":"'"$base"'"}' \
   "$BASE_URL/api/v1/deployments")
 deployment_id=$(printf '%s' "$deployment" | json_field '["id"]')
 workflow "$run_id" advance >/dev/null
@@ -172,7 +201,7 @@ printf '%s' "$children" | grep -q 'coder'
 
 echo "[11/11] replay events, SSE, metrics, and persisted records"
 api_curl --fail --silent "$BASE_URL/api/v1/runs/$run_id/events" | grep -q 'Succeeded'
-api_curl --fail --silent -H 'accept: text/event-stream' "$BASE_URL/api/v1/runs/$run_id/events/stream" | grep -q 'Succeeded'
+api_curl --fail --silent --no-buffer --max-time 5 -H 'accept: text/event-stream' "$BASE_URL/api/v1/runs/$run_id/events/stream" | grep -q 'Succeeded'
 api_curl --fail --silent "$BASE_URL/metrics" | grep -q '^jewel_up 1$'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
 api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"

@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 PR 人工批准与 Git 合并顺序
+
+- **已实现**：审校人取自完成改密的登录会话，diff 和审批绑定源、目标 SHA。按每人最后一次有效决定检查批准与打回；缺分支、无批准、版本过期或冲突时拒绝合并。Git 单次引用事务同时校验源和更新目标，保存合并审计。Web 可查看历史审校、刷新差异、打回及批准合并。
+- **未实现**：路径审批、基于最新基线的 presubmit 重测和合并队列。演示脚本第 6 步使用编辑 API 写入实际提交，尚非自动 Agent 返工。
+- **已知问题**：Git 和 SQLite 无跨存储事务，Git 成功而数据库提交前进程崩溃仍需对账。旧审批可查看但需重新批准。Compose 完整验收待执行。
+- **测试结果**：工作区 Rust build/test（75 项通过）、Clippy `-D warnings`、fmt 检查、Next.js 生产构建、Compose 配置检查和脚本语法检查通过。GitHub Actions `28e2a06`、`ec55cd3` 成功。
+- **演示命令**：`cargo test -p jewel-store pull_request_merge_requires_an_approval`；`cargo test -p jewel-git branch_diff_is_bounded_and_contains_real_changes`；隔离环境 `sh scripts/e2e-demo.sh`。
+
 ## 2026-12-15 持久化网关令牌与节点 Agent 启动
 
 ### 已实现

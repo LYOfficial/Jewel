@@ -22,8 +22,8 @@ type Deployment = { id: string; run_id: string; server_id: string; revision: str
 type PullRequest = { id: string; repository_id: string; repository_owner: string; repository_name: string; title: string; body: string; source_branch: string; target_branch: string; state: string; created_at: string; updated_at: string };
 type Issue = { id: string; repository_id: string; repository_owner: string; repository_name: string; title: string; body: string; state: string; author: string; created_at: string; updated_at: string };
 type IssueComment = { id: string; issue_id: string; author: string; body: string; created_at: string };
-type DiffSummary = { source_branch: string; target_branch: string; patch: string };
-type Review = { id: string; pull_request_id: string; reviewer: string; decision: string; body: string; submitted_at: string };
+type DiffSummary = { source_branch: string; target_branch: string; source_oid: string; target_oid: string; patch: string };
+type Review = { id: string; pull_request_id: string; reviewer: string; decision: string; body: string; submitted_at: string; source_oid: string | null; target_oid: string | null };
 type Status = { name: string; status: string; version: string };
 type User = { id: string; username: string; display_name: string; kind: string; created_at: string };
 type AuthResult = { token: string; user: User; is_superadmin: boolean; must_change_password: boolean };
@@ -247,14 +247,46 @@ function IssuesPage({ api, owner, name }: { api: <T>(path: string, init?: Reques
 function HistoryPage({ tab }: { tab: string }) { return <div className="j-card"><Empty title={tab === "commits" ? "提交历史尚未接入浏览 API" : "分支与标签尚未接入浏览 API"} detail="Git Smart HTTP 已可用，网页浏览 API 将复用同一仓库存储。" /></div>; }
 function RepoSettings({ repo }: { repo?: Repository }) { return <div className="grid grid-cols-[190px_minmax(0,1fr)] gap-4 max-[820px]:grid-cols-1"><div className="j-card p-2"><a className="block rounded-lg bg-[var(--brand-soft)] px-3 py-2 text-sm font-semibold text-[var(--brand)]">常规</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">受保护分支</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">模型与服务器</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">成员与 Agent</a><a className="block rounded-lg px-3 py-2 text-sm text-[var(--muted)]">危险区</a></div><div className="j-card"><CardHead title="仓库设置" /><div className="space-y-5 p-[18px]"><div><h3 className="font-semibold">默认分支</h3><p className="mt-1 text-sm text-[var(--muted)]">当前仓库默认分支为 <b>{repo?.default_branch ?? "main"}</b>。</p></div><div><h3 className="font-semibold">合并策略</h3><p className="mt-1 text-sm text-[var(--muted)]">默认要求人工批准，自动合并保持关闭。</p></div><div><h3 className="font-semibold text-[var(--bad)]">危险区</h3><p className="mt-1 text-sm text-[var(--muted)]">删除仓库和清理数据需要额外的管理员操作。</p></div></div></div></div>; }
 
-function PullRequestPage({ detail, onReview, onMerge, onToken, api }: { detail: PrDetailState; onReview: (id: string, decision: string, body: string) => void; onMerge: (id: string) => void; onToken: () => void; api: <T>(path: string, init?: RequestInit) => Promise<T> }) {
+function PullRequestPage({ detail, onReview, onMerge, api }: { detail: PrDetailState; onReview: (id: string, decision: string, body: string, revision: DiffSummary) => Promise<void>; onMerge: (id: string) => Promise<void>; api: <T>(path: string, init?: RequestInit) => Promise<T> }) {
   const [diff, setDiff] = useState<DiffSummary | null>(null); const [diffError, setDiffError] = useState<string | null>(null);
   const pullRequestId = detail?.pullRequest.id;
-  useEffect(() => { if (!pullRequestId) { setDiff(null); setDiffError(null); return; } setDiffError(null); void api<DiffSummary>(`/api/v1/pull-requests/${encodeURIComponent(pullRequestId)}/diff`).then(setDiff).catch((reason) => { setDiff(null); setDiffError(String(reason)); }); }, [api, pullRequestId]);
+  const [busy, setBusy] = useState(false);
+  const [revision, refresh] = useState(0);
+  const [comment, setComment] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    setDiff(null); setDiffError(null);
+    if (pullRequestId) void api<DiffSummary>(`/api/v1/pull-requests/${encodeURIComponent(pullRequestId)}/diff`, { signal: controller.signal })
+      .then(value => { if (!controller.signal.aborted) setDiff(value); })
+      .catch(reason => { if (!controller.signal.aborted) setDiffError(String(reason)); });
+    return () => controller.abort();
+  }, [api, pullRequestId, revision]);
   if (!detail) return <Empty title="Pull Request 不存在" detail="请从仓库的 Pull Request 列表选择有效记录。" />;
   const { pullRequest: pr, reviews } = detail;
-  const approved = reviews.some((review) => review.decision === "approve");
-  return <><div className="mb-4"><div className="mb-1 text-xs text-[var(--brand)]">{pr.repository_owner}/{pr.repository_name} / Pull Request</div><h1 className="text-[25px] font-bold">{pr.title} <span className="text-[var(--faint)]">#{shortId(pr.id)}</span></h1><div className="mt-2 flex flex-wrap gap-2"><Chip value={pr.state} /><span className="j-chip">{pr.source_branch} → {pr.target_branch}</span><span className="j-chip">来源 Run 未关联</span></div></div><div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block"><div className="j-card overflow-hidden"><div className="j-card-head"><h2 className="text-sm font-semibold">真实 Git 变更</h2><span className="text-xs text-[var(--muted)]">审校视图</span></div>{diffError && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{diffError}</p>}{diff ? <pre className="max-h-[620px] overflow-auto whitespace-pre-wrap bg-[var(--code)] p-[18px] font-mono text-xs leading-6">{diff.patch || "源分支与目标分支没有文件差异。"}</pre> : !diffError && <p className="px-[18px] py-8 text-center text-sm text-[var(--muted)]">正在读取分支差异…</p>}<div className="mx-6 my-4 rounded-xl border p-3 text-sm" style={{ borderColor: "color-mix(in srgb,var(--warn) 40%,var(--line))", background: "var(--warn-soft)" }}><b className="block">审校 Agent · 结构化意见</b><span className="mt-1 block">审校意见来自持久化 Review 记录；Git 差异直接读取 source/target 分支。</span></div></div><div className="flex flex-col gap-4 max-[820px]:mt-4"><div className="j-card"><CardHead title="门禁" /><div className="p-4 text-[13px]"><div className="flex gap-2 py-1.5"><Icon name="check" size={15} className="text-[var(--ok)]" /> Git 差异可读取</div><div className="flex gap-2 py-1.5"><Icon name="check" size={15} className="text-[var(--ok)]" /> 审校意见已记录</div><div className="flex gap-2 py-1.5"><Icon name="clock" size={15} className="text-[var(--muted)]" /> CI 状态等待工作流</div></div></div><div className="j-card"><CardHead title="审校 Agent" /><div className="p-4 text-[13px]"><p className="text-[var(--muted)]">审校结果来自持久化 Review 记录。</p>{reviews.length ? reviews.map((review) => <div className={`mt-2 rounded-lg p-3 ${review.decision === "approved" ? "bg-[var(--ok-soft)]" : "bg-[var(--warn-soft)]"}`} key={review.id}><b>{review.reviewer} · {review.decision}</b><p className="mt-1">{review.body || "未填写说明"}</p></div>) : <Empty title="暂无审校意见" detail="提交审校后结果会显示在这里。" />}</div></div><div className="j-card"><CardHead title="合并策略" /><div className="p-4 text-[13px]"><p>当前仓库策略要求人工批准。自动合并默认关闭。</p><div className="mt-3 flex gap-1 rounded-lg bg-[var(--bg2)] p-1"><span className="flex-1 rounded-md bg-[var(--card)] px-2 py-1.5 text-center font-semibold">Squash</span><span className="flex-1 px-2 py-1.5 text-center text-[var(--muted)]">Merge</span><span className="flex-1 px-2 py-1.5 text-center text-[var(--muted)]">Rebase</span></div></div></div><div className="flex gap-2"><button className="j-btn flex-1" onClick={() => onReview(pr.id, "request_changes", "请补充边界测试")}><Icon name="alert" size={15} />请求修改</button><button className="j-btn flex-1 bg-[var(--ok)] text-white" disabled={!approved} onClick={() => onMerge(pr.id)}><Icon name="check" size={15} />批准并合并</button></div></div></div></>;
+  const current = (r: Review) => !!diff && r.source_oid === diff.source_oid && r.target_oid === diff.target_oid;
+  const decide = async (decision: string) => {
+    if (!diff || busy) return;
+    setBusy(true);
+    try {
+      await onReview(pr.id, decision, comment, diff);
+      setComment("");
+      if (decision === "approve") await onMerge(pr.id);
+    } catch (error) { setDiffError(String(error)); }
+    finally { setBusy(false); }
+  };
+  return <><div className="mb-4"><div className="mb-1 text-xs text-[var(--brand)]">{pr.repository_owner}/{pr.repository_name} / Pull Request</div><h1 className="text-[25px] font-bold">{pr.title} <span className="text-[var(--faint)]">#{shortId(pr.id)}</span></h1><div className="mt-2 flex flex-wrap gap-2"><Chip value={pr.state} /><span className="j-chip">{pr.source_branch} → {pr.target_branch}</span></div></div>
+    <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block">
+      <div className="j-card overflow-hidden"><div className="j-card-head"><h2 className="text-sm font-semibold">Git 变更</h2><button disabled={busy} className="j-btn j-btn-sm" onClick={() => refresh(n => n + 1)}>刷新差异</button></div>
+        {diffError && <p role="alert" className="px-[18px] py-3 text-sm text-[var(--bad)]">{diffError}</p>}
+        {diff ? <pre className="max-h-[620px] overflow-auto whitespace-pre-wrap bg-[var(--code)] p-[18px] font-mono text-xs leading-6">{diff.patch || "源分支与目标分支没有文件差异。"}</pre> : !diffError && <p className="px-[18px] py-8 text-center text-sm text-[var(--muted)]">正在读取分支差异…</p>}
+      </div>
+      <div className="flex flex-col gap-4 max-[820px]:mt-4">
+        <div className="j-card"><CardHead title="门禁" /><div className="p-4 text-[13px]">{diff && <p className="font-mono">{shortId(diff.source_oid)} → {shortId(diff.target_oid)}</p>}<p>合并需要人工批准。任一分支更新后需重新审校。</p></div></div>
+        <div className="j-card"><CardHead title="审校意见" /><div className="p-4 text-[13px]">{reviews.length ? reviews.map(r => <div className={`mt-2 rounded-lg p-3 ${r.decision === "approve" && current(r) ? "bg-[var(--ok-soft)]" : "bg-[var(--warn-soft)]"}`} key={r.id}><b>{r.reviewer} · {r.decision}{diff && !current(r) && " · 历史版本"}</b><p className="mt-1">{r.body || "未填写说明"}</p></div>) : <Empty title="暂无审校意见" detail="提交审校后结果会显示在这里。" />}</div></div>
+        {pr.state === "open" && <><textarea className="j-input" aria-label="审校意见" placeholder="填写审校意见" value={comment} onChange={event => setComment(event.target.value)} />
+          <div className="flex gap-2"><button className="j-btn flex-1" disabled={!diff || busy} onClick={() => void decide("request_changes")}><Icon name="alert" size={15} />请求修改</button><button className="j-btn flex-1 bg-[var(--ok)] text-white" disabled={!diff?.patch || busy} onClick={() => void decide("approve")}><Icon name="check" size={15} />批准并合并</button></div></>}
+      </div>
+    </div></>;
 }
 function DiffLine({ n, text, kind = "" }: { n: string; text: string; kind?: string }) { return <tr className={kind === "add" ? "bg-[var(--ok-soft)]" : kind === "hunk" ? "bg-[var(--bg2)] text-[var(--muted)]" : ""}><td className="w-12 px-2 text-right text-[var(--faint)]">{n}</td><td className="whitespace-pre px-3">{text}</td></tr>; }
 
@@ -438,8 +470,8 @@ export default function JewelApp() {
   const transition = async (id: string, state: string) => { try { await api(`/api/v1/runs/${encodeURIComponent(id)}/transition`, { method: "POST", body: JSON.stringify({ state, message: `界面操作：${state}` }) }); await load(); await loadRun(id); } catch (error) { setApiError(error instanceof Error ? error.message : "状态更新失败"); } };
   const takeover = async (id: string) => { try { await api(`/api/v1/runs/${encodeURIComponent(id)}/takeover`, { method: "POST", body: JSON.stringify({ holder: "web-user", lease_seconds: 1800 }) }); await load(); await loadRun(id); } catch (error) { setApiError(error instanceof Error ? error.message : "takeover failed"); } };
   const returnTakeover = async (id: string) => { const note = window.prompt("Return note (optional)", "Human review complete") ?? ""; try { await api(`/api/v1/runs/${encodeURIComponent(id)}/takeover/return`, { method: "POST", body: JSON.stringify({ holder: "web-user", note, diff_summary: "Human workspace changes returned to the run" }) }); await load(); await loadRun(id); } catch (error) { setApiError(error instanceof Error ? error.message : "return failed"); } };
-  const review = async (id: string, decision: string, body: string) => { try { await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/reviews`, { method: "POST", body: JSON.stringify({ reviewer: "web-user", decision, body }) }); await loadPr(id); } catch (error) { setApiError(error instanceof Error ? error.message : "审校提交失败"); } };
-  const merge = async (id: string) => { try { await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/merge`, { method: "POST", body: "{}" }); await load(); await loadPr(id); } catch (error) { setApiError(error instanceof Error ? error.message : "合并失败"); } };
+  const review = async (id: string, decision: string, body: string, {source_oid, target_oid}: DiffSummary) => { await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/reviews`, { method: "POST", body: JSON.stringify({ source_oid, target_oid, decision, body }) }); await loadPr(id); };
+  const merge = async (id: string) => { await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/merge`, { method: "POST", body: "{}" }); await load(); await loadPr(id); };
   const probeServer = async (id: string) => { try { await api(`/api/v1/servers/${encodeURIComponent(id)}/probe`, { method: "POST", body: "{}" }); await load(); } catch (error) { setApiError(error instanceof Error ? error.message : "服务器探测失败"); } };
   const adaptModel = async (id: string) => { try { const result = await api<{ report: AdaptationReport }>(`/api/v1/models/${encodeURIComponent(id)}/adapt`, { method: "POST", body: "{}" }); setAdaptationReports((current) => ({ ...current, [id]: result.report })); await load(); } catch (error) { setApiError(error instanceof Error ? error.message : "模型预适配失败"); } };
 
@@ -449,7 +481,7 @@ export default function JewelApp() {
   else if (path.startsWith("/run/")) content = <RunDetailPage detail={detail} data={data} api={api} onTransition={transition} onTakeover={takeover} onReturnTakeover={returnTakeover} onToken={() => setModal("token")} />;
   else if (path === "/repos") content = <RepositoriesPage data={data} onNewRepo={() => setModal("repo")} />;
   else if (path.startsWith("/r/")) content = <RepositoryPage slug={path.slice(3)} data={data} onNewTask={() => setModal("task")} onModal={(next) => setModal(next)} api={api} />;
-  else if (path.startsWith("/pr/")) content = <PullRequestPage detail={prDetail} onReview={review} onMerge={merge} onToken={() => setModal("token")} api={api} />;
+  else if (path.startsWith("/pr/")) content = <PullRequestPage key={prDetail?.pullRequest.id} detail={prDetail} onReview={review} onMerge={merge} api={api} />;
   else if (path === "/servers") content = <ServersPage data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
   else if (path === "/models") content = <ModelsPage data={data} onAdd={() => setModal("model")} onAdapt={adaptModel} reports={adaptationReports} />;
   else if (path === "/deploys") content = <DeploymentsPage data={data} />;

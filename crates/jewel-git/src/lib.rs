@@ -58,6 +58,8 @@ pub struct BranchSummary {
 pub struct DiffSummary {
     pub source_branch: String,
     pub target_branch: String,
+    pub source_oid: String,
+    pub target_oid: String,
     pub patch: String,
 }
 
@@ -149,10 +151,13 @@ pub fn validate_branch(branch: &str) -> Result<(), GitError> {
         || branch.starts_with('/')
         || branch.ends_with('/')
         || branch.contains("..")
-        || branch.contains(['\\', '\0', ' '])
+        || branch.contains(['\\', ' ', '~', '^', ':', '?', '*', '['])
+        || branch.chars().any(char::is_control)
+        || branch.ends_with('.')
+        || branch.contains("@{")
         || branch
             .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
     {
         return Err(GitError::InvalidRef);
     }
@@ -417,6 +422,8 @@ pub fn merge_bare_ref(
     repo: &Path,
     source_branch: &str,
     target_branch: &str,
+    expected_source: &str,
+    expected_target: &str,
     message: &str,
 ) -> Result<String, GitError> {
     validate_branch(source_branch)?;
@@ -425,6 +432,9 @@ pub fn merge_bare_ref(
     let target_ref = format!("refs/heads/{target_branch}");
     let source = rev_parse(repo, &source_ref)?;
     let target = rev_parse(repo, &target_ref)?;
+    if source != expected_source || target != expected_target || source == target {
+        return Err(GitError::CasRejected);
+    }
     let preview = Command::new("git")
         .args(["merge-tree", "--write-tree", &target, &source])
         .current_dir(repo)
@@ -459,7 +469,13 @@ pub fn merge_bare_ref(
         ));
     }
     let new_oid = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
-    update_ref_cas(repo, &target_ref, &new_oid, Some(&target))?;
+    // Verify the reviewed source and advance the target in one Git transaction.
+    let commands =
+        format!("verify {source_ref} {source}\nupdate {target_ref} {new_oid} {target}\n");
+    let update = git_with_input(repo, &["update-ref", "--stdin"], &commands)?;
+    if !update.status.success() {
+        return Err(GitError::CasRejected);
+    }
     Ok(new_oid)
 }
 
@@ -472,8 +488,8 @@ pub fn diff_branches(
 ) -> Result<DiffSummary, GitError> {
     validate_branch(source_branch)?;
     validate_branch(target_branch)?;
-    let source_ref = format!("refs/heads/{source_branch}");
-    let target_ref = format!("refs/heads/{target_branch}");
+    let source_oid = branch_head(repo, source_branch)?;
+    let target_oid = branch_head(repo, target_branch)?;
     let output = git_output(
         repo,
         "diff",
@@ -482,8 +498,8 @@ pub fn diff_branches(
             "--no-renames",
             "--unified=3",
             "--binary",
-            target_ref.as_str(),
-            source_ref.as_str(),
+            &target_oid,
+            &source_oid,
             "--",
         ],
     )?;
@@ -497,6 +513,8 @@ pub fn diff_branches(
     Ok(DiffSummary {
         source_branch: source_branch.to_owned(),
         target_branch: target_branch.to_owned(),
+        source_oid,
+        target_oid,
         patch,
     })
 }
@@ -761,9 +779,13 @@ fn run_git(repo: &Path, args: &[&str], index: Option<(&str, &str)>) -> Result<St
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn hash_blob(repo: &Path, content: &str) -> Result<String, GitError> {
-    let output = Command::new("git")
-        .args(["hash-object", "-w", "--stdin"])
+fn git_with_input(
+    repo: &Path,
+    args: &[&str],
+    content: &str,
+) -> Result<std::process::Output, GitError> {
+    Command::new("git")
+        .args(args)
         .current_dir(repo)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -778,7 +800,11 @@ fn hash_blob(repo: &Path, content: &str) -> Result<String, GitError> {
             }
             child.wait_with_output()
         })
-        .map_err(|error| GitError::Operation(error.to_string()))?;
+        .map_err(|error| GitError::Operation(error.to_string()))
+}
+
+fn hash_blob(repo: &Path, content: &str) -> Result<String, GitError> {
+    let output = git_with_input(repo, &["hash-object", "-w", "--stdin"], content)?;
     if !output.status.success() {
         return Err(GitError::Operation(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -1059,6 +1085,33 @@ mod tests {
         let diff = diff_branches(&repo, "agent/run-1", "main", 1024).unwrap();
         assert!(diff.patch.contains("-before") && diff.patch.contains("+after"));
         assert!(diff_branches(&repo, "agent/run-1", "main", 1).is_err());
+        let merge = |source: &str, target: &str| {
+            merge_bare_ref(
+                &repo,
+                "agent/run-1",
+                "main",
+                source,
+                target,
+                "merge reviewed change",
+            )
+        };
+        assert!(matches!(
+            merge(&diff.target_oid, &diff.target_oid),
+            Err(GitError::CasRejected)
+        ));
+        assert!(matches!(
+            merge(&diff.source_oid, &diff.source_oid),
+            Err(GitError::CasRejected)
+        ));
+        assert_eq!(branch_head(&repo, "main").unwrap(), diff.target_oid);
+        let merged = merge(&diff.source_oid, &diff.target_oid).unwrap();
+        assert_eq!(branch_head(&repo, "main").unwrap(), merged);
+        assert_eq!(
+            run_git(&repo, &["show", "-s", "--format=%P", &merged], None)
+                .unwrap()
+                .trim(),
+            format!("{} {}", diff.target_oid, diff.source_oid)
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

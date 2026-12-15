@@ -28,6 +28,8 @@ pub use agents::AgentClaim;
 mod merge_pool;
 pub use merge_pool::Candidate;
 mod models;
+mod oauth;
+pub use oauth::{OAuthClient, ProviderProfile};
 mod proxy;
 pub use models::ModelSelection;
 pub use proxy::ProxyRoute;
@@ -675,6 +677,7 @@ impl Store {
         reviewer::migrate(&pool).await?;
         merge_pool::migrate(&pool).await?;
         proxy::migrate(&pool).await?;
+        oauth::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v4 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name

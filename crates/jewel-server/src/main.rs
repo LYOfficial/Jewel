@@ -32,11 +32,10 @@ use jewel_node::{
 };
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
-    CreateArtifactInput, CreateDeploymentInput, CreateExternalIdentityInput, CreateImportItemInput,
-    CreateImportJobInput, CreateIssueCommentInput, CreateIssueInput, CreateJobInput,
-    CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput,
-    CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError,
-    UpdateIssueInput,
+    CreateArtifactInput, CreateDeploymentInput, CreateImportItemInput, CreateImportJobInput,
+    CreateIssueCommentInput, CreateIssueInput, CreateJobInput, CreateModelProfileInput,
+    CreateOrganizationInput, CreatePullRequestInput, CreateReviewInput, CreateServerInput,
+    CreateTaskInput, CreateUserInput, MasterKey, Store, StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -63,6 +62,7 @@ mod checkpoints;
 mod merge_pool;
 mod model_probe;
 mod model_wire;
+mod oauth;
 mod proxy;
 mod relay;
 mod releases;
@@ -179,10 +179,16 @@ async fn serve() -> Result<()> {
         .route("/api/v1/auth/change-password", post(auth_change_password))
         .route("/api/v1/audit", post(audit))
         .route("/api/v1/users", get(list_users).post(create_user))
+        .route("/api/v1/external-identities", get(oauth::links))
         .route(
-            "/api/v1/external-identities",
-            get(list_external_identities).post(create_external_identity),
+            "/api/v1/external-identities/{provider}/unlink",
+            post(oauth::unlink),
         )
+        .route("/api/v1/admin/oauth", get(oauth::settings))
+        .route("/api/v1/admin/oauth/{provider}", post(oauth::configure))
+        .route("/api/v1/oauth/providers", get(oauth::providers))
+        .route("/api/v1/oauth/start", post(oauth::start))
+        .route("/api/v1/oauth/finish", post(oauth::finish))
         .route(
             "/api/v1/import-jobs",
             get(list_import_jobs).post(create_import_job),
@@ -363,6 +369,7 @@ async fn serve() -> Result<()> {
         .route("/assets/{*path}", get(asset))
         .fallback(get(index))
         .layer(axum::Extension(proxy))
+        .layer(axum::Extension(oauth::Flows::default()))
         .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
@@ -404,7 +411,11 @@ async fn require_api_token(
     if protected {
         if matches!(
             request.uri().path(),
-            "/api/v1/auth/status" | "/api/v1/auth/login"
+            "/api/v1/auth/status"
+                | "/api/v1/auth/login"
+                | "/api/v1/oauth/providers"
+                | "/api/v1/oauth/start"
+                | "/api/v1/oauth/finish"
         ) {
             return next.run(request).await;
         }
@@ -734,50 +745,6 @@ async fn create_user(
             Ok(item) => (StatusCode::OK, Json(item)).into_response(),
             Err(error) => store_error(error),
         },
-        Err(error) => store_error(error),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateExternalIdentityRequest {
-    user_id: String,
-    provider: String,
-    provider_user_id: String,
-    login: String,
-    #[serde(default)]
-    verified_emails: Vec<String>,
-}
-
-async fn list_external_identities(State(store): State<Store>) -> impl IntoResponse {
-    match store.external_identities().await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
-}
-
-async fn create_external_identity(
-    State(store): State<Store>,
-    Json(request): Json<CreateExternalIdentityRequest>,
-) -> impl IntoResponse {
-    let id = uuid::Uuid::now_v7().to_string();
-    let verified_emails = match serde_json::to_string(&request.verified_emails) {
-        Ok(value) => value,
-        Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
-    };
-    match store
-        .create_external_identity(
-            &id,
-            &CreateExternalIdentityInput {
-                user_id: &request.user_id,
-                provider: &request.provider,
-                provider_user_id: &request.provider_user_id,
-                login: &request.login,
-                verified_emails: &verified_emails,
-            },
-        )
-        .await
-    {
-        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
 }

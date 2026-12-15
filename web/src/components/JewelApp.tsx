@@ -6,6 +6,7 @@ import { subscribe } from "./replay";
 import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
 import { ProxyPanel } from "./ProxyPanel";
+import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
 
 type Repository = {
   id: string;
@@ -3324,7 +3325,7 @@ function DeploymentsPage({ data }: { data: DataState }) {
   );
 }
 
-function AdminPage({ data }: { data: DataState }) {
+function AdminPage({ data, api }: { data: DataState; api: Api }) {
   return (
     <>
       <PageHead title="管理" description={`Jewel ${data.status?.version} · 当前实例的用户和组织`} />
@@ -3376,11 +3377,13 @@ function AdminPage({ data }: { data: DataState }) {
           </div>
         </div>
       </div>
+      {data.identity?.is_superadmin && <OAuthAdmin api={api} />}
     </>
   );
 }
 
 function SettingsPage({
+  api,
   theme,
   onTheme,
   onToken,
@@ -3388,6 +3391,7 @@ function SettingsPage({
   mustChangePassword,
   onChangePassword,
 }: {
+  api?: Api;
   theme: "light" | "dark";
   onTheme: () => void;
   onToken: () => void;
@@ -3462,6 +3466,7 @@ function SettingsPage({
               </button>
             </div>
           </div>
+          {api && !mustChangePassword && <OAuthButtons api={api} link />}
           <div className="j-card">
             <CardHead title="外观" />
             <div className="flex items-center gap-3 p-[18px] text-sm">
@@ -3478,10 +3483,12 @@ function SettingsPage({
 }
 
 function LoginPage({
+  api,
   onLogin,
   onToken,
   error,
 }: {
+  api: Api;
   onLogin: (username: string, password: string) => void;
   onToken: () => void;
   error: string | null;
@@ -3522,6 +3529,7 @@ function LoginPage({
       <button className="j-btn j-btn-primary mt-5 w-full" type="submit">
         登录
       </button>
+      <OAuthButtons api={api} />
       <button className="j-btn mt-2 w-full" type="button" onClick={onToken}>
         使用部署令牌连接
       </button>
@@ -4282,12 +4290,19 @@ export default function JewelApp() {
     const storedTheme = localStorage.getItem("jewel_theme");
     setToken(storedToken);
     if (storedTheme === "dark") setTheme("dark");
+    const finish = finishOAuth(api);
     readRoute();
     window.addEventListener("hashchange", readRoute);
-    if (storedToken) void load();
+    if (finish)
+      void finish.catch(async (e) => {
+        if (storedToken) await load();
+        setApiError(e instanceof Error ? e.message : "授权失败");
+        setLoaded(true);
+      });
+    else if (storedToken) void load();
     else setLoaded(true);
     return () => window.removeEventListener("hashchange", readRoute);
-  }, [load, readRoute]);
+  }, [api, load, readRoute]);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("jewel_theme", theme);
@@ -4530,13 +4545,14 @@ export default function JewelApp() {
   if (!token)
     return (
       <main className="px-4">
-        <LoginPage onLogin={login} onToken={() => setModal("token")} error={apiError} />
+        <LoginPage api={api} onLogin={login} onToken={() => setModal("token")} error={apiError} />
         {tokenDialog}
       </main>
     );
   const username = data.identity?.user.username || "API 令牌";
   const settings = (
     <SettingsPage
+      api={data.identity ? api : undefined}
       theme={theme}
       onTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
       onToken={() => setModal("token")}
@@ -4641,7 +4657,7 @@ export default function JewelApp() {
       <ModelsPage api={api} data={data} setup={path.split("/")[2]} onAdd={() => setModal("model")} reload={load} />
     );
   else if (path === "/deploys") content = <DeploymentsPage data={data} />;
-  else if (path === "/admin") content = <AdminPage data={data} />;
+  else if (path === "/admin") content = <AdminPage api={api} data={data} />;
   else if (path === "/settings" || path === "/login") content = settings;
   else if (path === "/setup") content = <SetupPage onToken={() => setModal("token")} />;
   else if (path === "/states") content = <StatesPage />;

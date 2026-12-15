@@ -12,6 +12,23 @@ The container runs as UID 10001, drops Linux capabilities, uses a read-only
 root filesystem, and writes only to the `/data` volume. It does not mount
 `docker.sock`.
 
+## GitHub and Gitee sign-in
+
+Configure `JEWEL_MASTER_KEY` and set `JEWEL_PUBLIC_BASE_URL` to the exact HTTPS
+origin used by browsers (HTTP is allowed on `127.0.0.1` and `[::1]` for local
+testing). Use **管理 → 第三方登录** to copy `/oauth/github/callback` or
+`/oauth/gitee/callback` with that origin, register an OAuth app, then save its
+client ID and secret. Forward callback requests to Jewel without logging query
+strings. The callback must return to the initiating tab within ten minutes.
+
+Both providers start disabled. Sign in locally and use **个人设置 → 关联账号**
+first. Login does not create accounts or grant repository scopes. Changing the
+client credentials or restarting Jewel discards outstanding authorizations.
+Disabling a provider deletes its client credentials but preserves links.
+The offline test uses a temporary local CONNECT fixture and private CA scoped
+to forge requests (`JEWEL_FORGE_PROXY` and `JEWEL_FORGE_CA`); leave both unset
+in production.
+
 ## Deployment-node containers
 
 Install the matching `jewel-node` on the deployment target and probe it from

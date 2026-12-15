@@ -2,8 +2,13 @@
 
 ## Boundaries
 
-* Model credentials, ACME accounts and proxy certificate material are encrypted
+* Model credentials, OAuth client secrets, ACME accounts and proxy certificate material are encrypted
   with the store master key. The API omits secrets from read responses.
+* OAuth sign-in requires a previously linked provider ID. Neither email nor
+  login name authorizes access. Old caller-supplied identity records cannot
+  authenticate. Single-use state binds provider, client generation, tab and
+  (for linking) local session. Login access tokens are discarded after profile
+  retrieval. A verified email is an attribution hint, not a login credential.
 * Git and remote command boundaries use validated paths and argv arrays rather
   than shell strings.
 * Agent tool policy, prompt data filtering, checkpoint redaction, host-key

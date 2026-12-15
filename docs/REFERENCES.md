@@ -4,7 +4,11 @@ M1 的领域模型依据仓库内里程碑设计文档整理：身份、组织�
 
 Git 侧仅实现可验证的安全基础：仓库路径约束、bare repository 初始化，以及不经过 shell 的 `git upload-pack` / `git receive-pack` 子进程接口。Smart HTTP、SSH 协议适配、持久化领域表和完整 Forge API 留给后续里程碑。
 
-M11 扩展点以 `external_id` 和相关注释字段保留在模型中，当前不连接任何外部服务。
+## M11 · 固定提供方登录与迁入（2026-12-15 核对）
+
+- [GitHub OAuth 授权](https://docs.github.com/en/apps/oauth-apps/using-oauth-apps/authorizing-oauth-apps)和[权限表](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps)：授权码、state、S256；登录只请求 `read:user user:email`。`repo` 包含写入能力，不能作为只读授权展示。
+- [Gitee OAuth 文档](https://gitee.com/api/v5/oauth_doc)：采用 `/oauth/authorize`、`/oauth/token` 和 API v5；登录请求 `user_info`，发送 User-Agent。未确认供应商会强制 PKCE 或提供邮箱验证标记，不用普通资料邮箱建立别名。
+- [Gitea 迁入接口](https://docs.gitea.cn/1.26/development/migrations-interfaces/)用于对照按资源分页和一次性写入的分层。检查 [Gitea main 的 services/migrations](https://github.com/go-gitea/gitea/tree/main/services/migrations) 可见 GitHub 下载器，未见独立 Gitee 下载器；不复用其源码。
 
 ## M8 · Harness（2026-12-15 核对）
 

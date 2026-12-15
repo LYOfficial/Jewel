@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offline OAuth integration. Only the disposable Jewel process trusts this fixture CA."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import sqlite3
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qsl, urlsplit
+from urllib.request import Request, urlopen
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')) / 'debug'
+JEWEL = os.environ.get('JEWEL_TEST_BINARY', BIN / ('jewel-server.exe' if os.name == 'nt' else 'jewel-server'))
+SECRET, STATIC, ACCESS = (secrets.token_hex(24) for _ in range(3))
+
+
+def authorize(url, account=31, login='writer'):
+    parts = urlsplit(url)
+    provider = {'github.com': 'github', 'gitee.com': 'gitee'}[parts.hostname]
+    assert parts.scheme == 'https' and parts.path == ('/login/oauth/authorize' if provider == 'github' else '/oauth/authorize')
+    params = dict(parse_qsl(parts.query))
+    assert params['response_type'] == 'code' and params['client_id'] == 'demo-' + provider
+    assert params['scope'] == ('read:user user:email' if provider == 'github' else 'user_info')
+    assert params['code_challenge_method'] == 'S256' and len(params['state']) >= 32
+    assert params['redirect_uri'] == base + f'/oauth/{provider}/callback'
+    code = secrets.token_urlsafe(24)
+    Provider.codes[code] = (params, account, login)
+    return dict(code=code, state=params['state'], provider=provider)
+
+
+class Provider(BaseHTTPRequestHandler):
+    codes = {}
+    accounts = {}
+
+    def log_message(self, *args):
+        pass
+
+    def do_CONNECT(self):
+        # No forwarding: terminate each local TLS connection inside the fixture.
+        assert self.path in ('github.com:443', 'api.github.com:443', 'gitee.com:443')
+        self.send_response_only(200)
+        self.end_headers()
+        with self.server.tls.wrap_socket(self.connection, server_side=True) as stream:
+            type(self)(stream, self.client_address, self.server)
+
+    def reply(self, value, status=200):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        params = dict(parse_qsl(self.rfile.read(int(self.headers['Content-Length'])).decode()))
+        original, account, login = self.codes.pop(params['code'])
+        assert params['client_id'] == original['client_id'] and params['client_secret'] == SECRET
+        assert params['grant_type'] == 'authorization_code' and params['redirect_uri'] == original['redirect_uri']
+        provider = params['client_id'][5:]
+        assert self.headers['Host'] == provider + '.com'
+        assert self.path == ('/oauth/token' if provider == 'gitee' else '/login/oauth/access_token')
+        challenge = hashlib.sha256(params['code_verifier'].encode()).digest()
+        assert base64.urlsafe_b64encode(challenge).decode().rstrip('=') == original['code_challenge']
+        token = ACCESS + secrets.token_hex(8)
+        self.accounts['Bearer ' + token] = (provider, account, login)
+        self.reply(dict(access_token=token, token_type='bearer'))
+
+    def do_GET(self):
+        assert self.headers['User-Agent'].startswith('Jewel/')
+        provider, account, login = self.accounts[self.headers['Authorization']]
+        assert self.headers['Host'] == ('api.github.com' if provider == 'github' else 'gitee.com')
+        if self.path == '/user/emails?per_page=100' and provider == 'github':
+            return self.reply([dict(email='Writer@Example.org', verified=True),
+                               dict(email='unverified@example.org', verified=False)])
+        assert self.path == ('/user' if provider == 'github' else '/api/v5/user')
+        self.reply(dict(id=account, login=login, email='unverified@example.org'))
+
+
+def api(path, data=None, token=None, status=200):
+    headers = {'Content-Type': 'application/json'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    req = Request(base + '/api/v1/' + path, None if data is None else json.dumps(data).encode(), headers)
+    try:
+        response = urlopen(req, timeout=15)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        raw = response.read()
+        assert response.status == status, (path, response.status, status)
+        assert SECRET.encode() not in raw and ACCESS.encode() not in raw
+        if path in ('oauth/start', 'oauth/finish') and status == 200:
+            assert response.headers['Cache-Control'] == 'no-store'
+        return json.loads(raw) if raw and response.headers.get_content_type() == 'application/json' else None
+
+
+def begin(provider, session=None, **account):
+    start = api('oauth/start', dict(provider=provider, intent='link' if session else 'login'), session)
+    return dict(browser=start['browser'], **authorize(start['url'], **account))
+
+
+def configure(provider, admin):
+    api('admin/oauth/' + provider, dict(enabled=True, client_id='demo-' + provider, client_secret=SECRET), admin)
+
+
+def exercise(directory, admin):
+    assert api('oauth/providers')['items'] == []
+    api('admin/oauth', token=STATIC, status=403)
+    api('external-identities', {}, admin, 405)
+    api('oauth/start', dict(provider='github', intent='login'), status=404)
+    api('oauth/start', dict(provider='github', intent='link'), STATIC, 403)
+    for provider in ('github', 'gitee'):
+        configure(provider, admin)
+        assert provider in api('oauth/providers')['items']
+        assert any(c['client_id'] == 'demo-' + provider for c in api('admin/oauth', token=admin)['items'])
+        api('oauth/finish', begin(provider), status=403)
+        link = begin(provider, admin)
+        api('oauth/finish', dict(link, browser='wrong-tab'), admin, 400)
+        api('oauth/finish', dict(link, state='expired'), admin, 400)
+        api('oauth/finish', link, status=400)
+        assert api('oauth/finish', link, admin)['token'] is None
+        api('oauth/finish', link, admin, 400)
+        api('oauth/finish', begin(provider, account=99), status=403)
+        api('oauth/finish', begin(provider, admin, account=99), admin, 409)
+        session = api('oauth/finish', begin(provider, login='renamed'))['token']
+        assert api('auth/me', token=session)['identity']['user']['username'] == 'admin'
+        assert api('external-identities', token=session)['items'][0]['login'] == 'renamed'
+        with sqlite3.connect(directory / 'jewel.db') as db:
+            aliases = {row[0] for row in db.execute('SELECT email FROM contributor_aliases')}
+            assert aliases == ({'writer@example.org', '31+renamed@users.noreply.github.com',
+                                'renamed@users.noreply.github.com'} if provider == 'github' else set())
+        db.close()
+        pending = begin(provider)
+        configure(provider, admin)
+        api('oauth/finish', pending, status=409)
+        api('external-identities/' + provider + '/unlink', {}, admin)
+        assert api('external-identities', token=admin)['items'] == []
+        api('oauth/finish', begin(provider), status=403)
+        api('admin/oauth/' + provider, dict(enabled=False), admin)
+        assert api('oauth/providers')['items'] == []
+        print(provider, 'OAuth TLS, PKCE, session binding, stable ID, aliases, disabled signup, rotation and unlink OK')
+
+
+@contextmanager
+def instance(handler=Provider):
+    global base
+    with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), handler) as provider:
+        directory = Path(temp)
+        ca, key, cert = (directory / name for name in ('ca.pem', 'key.pem', 'leaf.pem'))
+        def openssl(*args):
+            subprocess.run(['openssl', *args], cwd=directory, check=True, stderr=subprocess.PIPE)
+        openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=Jewel Fixture',
+                '-addext', 'basicConstraints=critical,CA:TRUE', '-keyout', 'ca.key', '-out', ca)
+        openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=github.com', '-keyout', key, '-out', 'csr')
+        (directory / 'ext').write_text('subjectAltName=DNS:github.com,DNS:api.github.com,DNS:gitee.com\n')
+        openssl('x509', '-req', '-in', 'csr', '-CA', ca, '-CAkey', 'ca.key', '-CAcreateserial', '-days', '1',
+                '-extfile', 'ext', '-out', cert)
+        provider.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        provider.tls.load_cert_chain(cert, key)
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        base = f'http://127.0.0.1:{port}'
+        env = dict(os.environ, JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
+                   JEWEL_PUBLIC_BASE_URL=base, JEWEL_HTTP_HOST='127.0.0.1', JEWEL_HTTP_PORT=str(port),
+                   JEWEL_FORGE_CA=str(ca), JEWEL_FORGE_PROXY=f'127.0.0.1:{provider.server_port}',
+                   JEWEL_DATA_DIR=temp, JEWEL_API_TOKEN=STATIC, JEWEL_PROXY_ENABLED='0')
+        with (directory / 'server.log').open('wb') as log:
+            server = subprocess.Popen([JEWEL, 'serve'], env=env, stdout=log, stderr=log)
+            try:
+                for _ in range(200):
+                    try:
+                        with urlopen(base + '/readyz', timeout=1):
+                            break
+                    except URLError:
+                        assert server.poll() is None
+                        time.sleep(.05)
+                credentials = dict(line.split('=', 1) for line in (directory / 'bootstrap-admin.txt').read_text().splitlines())
+                admin = api('auth/login', credentials)['token']
+                api('oauth/start', dict(provider='github', intent='link'), admin, 403)
+                password = secrets.token_hex(24)
+                api('auth/change-password', dict(username='admin', password=password), admin)
+                yield directory, admin, password
+            finally:
+                server.terminate()
+                server.wait(timeout=10)
+                provider.shutdown()
+        for path in (directory / 'server.log', *directory.glob('jewel.db*')):
+            data = path.read_bytes()
+            assert not any(v.encode() in data for v in (SECRET, ACCESS, admin, password)), path.name
+        print('No fixture OAuth secrets in SQLite, WAL or server output')
+
+
+if __name__ == '__main__':
+    with instance() as (directory, admin, _):
+        exercise(directory, admin)

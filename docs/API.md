@@ -2,7 +2,8 @@
 
 `/api/*` and `/git/*` require authentication even when `JEWEL_API_TOKEN` is
 unset. Use `Authorization: Bearer <session>` after `POST /api/v1/auth/login`
-and the initial password change. `GET /api/v1/auth/status` and login are public.
+and the initial password change. `GET /api/v1/auth/status`, password login,
+OAuth provider listing and the OAuth login handshake are public.
 `JEWEL_API_TOKEN` enables a separate automation credential. PR decisions require
 a human session. Job credentials are limited to their repository's Git fetches;
 gateway credentials apply only to the model chat endpoint for the bound Run.
@@ -16,7 +17,13 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Initial password changes must be completed first. |
 | POST | `/api/v1/audit` | Append a JSON audit event |
 | GET/POST | `/api/v1/users` | List or create local user records |
-| GET/POST | `/api/v1/external-identities` | List or record a verified GitHub/Gitee identity link |
+| GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
+| GET | `/api/v1/admin/oauth` | Superadmin: callback addresses and client IDs |
+| POST | `/api/v1/admin/oauth/{provider}` | Superadmin: `{enabled:true,client_id,client_secret}` or `{enabled:false}` to discard credentials |
+| POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` (no Authorization) or `link` (local session). Navigate to `url`, keep `browser` in the initiating tab only. |
+| POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links. Returns a Jewel session token for login or `token:null` for a link. |
+| GET | `/api/v1/external-identities` | Current user's verified links and alias counts. No user-supplied identity assertions. |
+| POST | `/api/v1/external-identities/{provider}/unlink` | Remove own link and aliases while preserving a login method |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
 | GET/POST | `/api/v1/import-jobs` | List or create resumable import jobs |
 | GET/POST | `/api/v1/import-jobs/{id}` | Read or update an import job state and cursor |

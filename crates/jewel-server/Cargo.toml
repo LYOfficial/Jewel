@@ -23,6 +23,7 @@ jewel-ssh = { path = "../jewel-ssh" }
 jewel-store = { path = "../jewel-store" }
 rust-embed.workspace = true
 reqwest.workspace = true
+rand.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true

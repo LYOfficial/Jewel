@@ -14,6 +14,7 @@ services:
       JEWEL_HTTP_HOST: 0.0.0.0
       JEWEL_PUBLIC_BASE_URL: ${JEWEL_PUBLIC_BASE_URL:-http://127.0.0.1:3000}
       JEWEL_API_TOKEN: ${JEWEL_API_TOKEN:-}
+      JEWEL_MASTER_KEY: ${JEWEL_MASTER_KEY:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - jewel-data:/data

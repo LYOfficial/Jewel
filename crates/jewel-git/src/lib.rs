@@ -26,6 +26,8 @@ pub enum GitError {
     InvalidPath,
     #[error("object is not a text blob")]
     NotText,
+    #[error("invalid checkpoint input: {0}")]
+    InvalidValue(String),
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub struct BranchSummary {
 pub struct DiffSummary {
     pub source_branch: String,
     pub target_branch: String,
+    pub source_oid: String,
+    pub target_oid: String,
     pub patch: String,
 }
 
@@ -71,6 +75,13 @@ pub struct CommitResult {
     pub commit_id: String,
     pub branch: String,
     pub previous_head: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CheckpointResult {
+    pub ref_name: String,
+    pub commit_id: String,
+    pub previous_commit: Option<String>,
 }
 pub fn bare_repo_path(data_dir: &Path, owner: &str, name: &str) -> Result<PathBuf, GitError> {
     if owner.is_empty()
@@ -140,10 +151,13 @@ pub fn validate_branch(branch: &str) -> Result<(), GitError> {
         || branch.starts_with('/')
         || branch.ends_with('/')
         || branch.contains("..")
-        || branch.contains(['\\', '\0', ' '])
+        || branch.contains(['\\', ' ', '~', '^', ':', '?', '*', '['])
+        || branch.chars().any(char::is_control)
+        || branch.ends_with('.')
+        || branch.contains("@{")
         || branch
             .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
     {
         return Err(GitError::InvalidRef);
     }
@@ -174,7 +188,9 @@ pub fn update_ref_cas(
     new_oid: &str,
     expected_old: Option<&str>,
 ) -> Result<(), GitError> {
-    if !ref_name.starts_with("refs/heads/") {
+    if !(ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/jewel/runs/"))
+        || ref_name.contains(['\0', ' ', '\n', '\r', '\t'])
+    {
         return Err(GitError::InvalidRef);
     }
     let mut command = Command::new("git");
@@ -195,6 +211,102 @@ pub fn update_ref_cas(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ))
     }
+}
+
+/// Append a redacted Agent checkpoint to a private, non-business ref.
+///
+/// The checkpoint ref is deliberately separate from `refs/heads/*`. Each
+/// commit has the previous checkpoint as its parent and the final ref update
+/// uses CAS, so concurrent writers cannot silently rewrite the chain.
+pub fn append_checkpoint(
+    repo: &Path,
+    run_id: &str,
+    files: &[FileChange],
+    message: &str,
+    expected_old: Option<&str>,
+) -> Result<CheckpointResult, GitError> {
+    if run_id.is_empty()
+        || run_id.len() > 128
+        || !run_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        || files.is_empty()
+        || message.trim().is_empty()
+    {
+        return Err(GitError::InvalidValue("invalid checkpoint input".into()));
+    }
+    let ref_name = format!("refs/jewel/runs/{run_id}");
+    let current = rev_parse(repo, &ref_name).ok();
+    if current.as_deref() != expected_old {
+        return Err(GitError::CasRejected);
+    }
+    if let Some(expected_old) = expected_old {
+        if current.as_deref() != Some(expected_old) {
+            return Err(GitError::CasRejected);
+        }
+    }
+    for file in files {
+        validate_relative_path(&file.path)?;
+        if file.content.is_none() || file.path.len() > 256 {
+            return Err(GitError::InvalidPath);
+        }
+        if file
+            .content
+            .as_ref()
+            .is_some_and(|content| content.len() > 4 * 1024 * 1024)
+        {
+            return Err(GitError::Operation("checkpoint file is too large".into()));
+        }
+    }
+    let index_path =
+        std::env::temp_dir().join(format!("jewel-checkpoint-{}", uuid::Uuid::now_v7()));
+    let index = index_path.to_string_lossy().into_owned();
+    let result = (|| {
+        if let Some(parent) = current.as_deref() {
+            run_git(repo, &["read-tree", parent], Some((&index, "")))?;
+        } else {
+            run_git(repo, &["read-tree", "--empty"], Some((&index, "")))?;
+        }
+        for file in files {
+            let content = file.content.as_deref().ok_or(GitError::InvalidPath)?;
+            let blob = hash_blob(repo, content)?;
+            let cache_info = format!("100644,{blob},{}", file.path);
+            run_git(
+                repo,
+                &["update-index", "--add", "--cacheinfo", &cache_info],
+                Some((&index, "")),
+            )?;
+        }
+        let tree = run_git(repo, &["write-tree"], Some((&index, "")))?;
+        let mut args = vec!["commit-tree", tree.trim()];
+        if let Some(parent) = current.as_deref() {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-m", message]);
+        let commit = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Jewel Agent")
+            .env("GIT_AUTHOR_EMAIL", "agent@localhost")
+            .env("GIT_COMMITTER_NAME", "Jewel Agent")
+            .env("GIT_COMMITTER_EMAIL", "agent@localhost")
+            .output()
+            .map_err(|error| GitError::Operation(error.to_string()))?;
+        if !commit.status.success() {
+            return Err(GitError::Operation(
+                String::from_utf8_lossy(&commit.stderr).trim().to_owned(),
+            ));
+        }
+        let commit_id = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
+        update_ref_cas(repo, &ref_name, &commit_id, current.as_deref())?;
+        Ok(CheckpointResult {
+            ref_name,
+            commit_id,
+            previous_commit: current,
+        })
+    })();
+    let _ = std::fs::remove_file(index_path);
+    result
 }
 
 /// Apply a batch of file changes to a branch without creating a worktree.
@@ -310,6 +422,8 @@ pub fn merge_bare_ref(
     repo: &Path,
     source_branch: &str,
     target_branch: &str,
+    expected_source: &str,
+    expected_target: &str,
     message: &str,
 ) -> Result<String, GitError> {
     validate_branch(source_branch)?;
@@ -318,6 +432,9 @@ pub fn merge_bare_ref(
     let target_ref = format!("refs/heads/{target_branch}");
     let source = rev_parse(repo, &source_ref)?;
     let target = rev_parse(repo, &target_ref)?;
+    if source != expected_source || target != expected_target || source == target {
+        return Err(GitError::CasRejected);
+    }
     let preview = Command::new("git")
         .args(["merge-tree", "--write-tree", &target, &source])
         .current_dir(repo)
@@ -352,7 +469,13 @@ pub fn merge_bare_ref(
         ));
     }
     let new_oid = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
-    update_ref_cas(repo, &target_ref, &new_oid, Some(&target))?;
+    // Verify the reviewed source and advance the target in one Git transaction.
+    let commands =
+        format!("verify {source_ref} {source}\nupdate {target_ref} {new_oid} {target}\n");
+    let update = git_with_input(repo, &["update-ref", "--stdin"], &commands)?;
+    if !update.status.success() {
+        return Err(GitError::CasRejected);
+    }
     Ok(new_oid)
 }
 
@@ -365,8 +488,8 @@ pub fn diff_branches(
 ) -> Result<DiffSummary, GitError> {
     validate_branch(source_branch)?;
     validate_branch(target_branch)?;
-    let source_ref = format!("refs/heads/{source_branch}");
-    let target_ref = format!("refs/heads/{target_branch}");
+    let source_oid = branch_head(repo, source_branch)?;
+    let target_oid = branch_head(repo, target_branch)?;
     let output = git_output(
         repo,
         "diff",
@@ -375,8 +498,8 @@ pub fn diff_branches(
             "--no-renames",
             "--unified=3",
             "--binary",
-            target_ref.as_str(),
-            source_ref.as_str(),
+            &target_oid,
+            &source_oid,
             "--",
         ],
     )?;
@@ -390,6 +513,8 @@ pub fn diff_branches(
     Ok(DiffSummary {
         source_branch: source_branch.to_owned(),
         target_branch: target_branch.to_owned(),
+        source_oid,
+        target_oid,
         patch,
     })
 }
@@ -571,6 +696,32 @@ pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
     rev_parse(repo, &format!("refs/heads/{branch}"))
 }
 
+pub fn checkpoint_head(repo: &Path, run_id: &str) -> Result<String, GitError> {
+    validate_checkpoint_run_id(run_id)?;
+    rev_parse(repo, &format!("refs/jewel/runs/{run_id}"))
+}
+
+pub fn checkpoint_history(
+    repo: &Path,
+    run_id: &str,
+    limit: usize,
+) -> Result<Vec<CommitSummary>, GitError> {
+    validate_checkpoint_run_id(run_id)?;
+    commit_history(repo, &format!("refs/jewel/runs/{run_id}"), "", limit)
+}
+
+fn validate_checkpoint_run_id(run_id: &str) -> Result<(), GitError> {
+    if run_id.is_empty()
+        || run_id.len() > 128
+        || !run_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(GitError::InvalidRef);
+    }
+    Ok(())
+}
+
 pub fn create_branch_cas(
     repo: &Path,
     branch: &str,
@@ -628,9 +779,13 @@ fn run_git(repo: &Path, args: &[&str], index: Option<(&str, &str)>) -> Result<St
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn hash_blob(repo: &Path, content: &str) -> Result<String, GitError> {
-    let output = Command::new("git")
-        .args(["hash-object", "-w", "--stdin"])
+fn git_with_input(
+    repo: &Path,
+    args: &[&str],
+    content: &str,
+) -> Result<std::process::Output, GitError> {
+    Command::new("git")
+        .args(args)
         .current_dir(repo)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -645,7 +800,11 @@ fn hash_blob(repo: &Path, content: &str) -> Result<String, GitError> {
             }
             child.wait_with_output()
         })
-        .map_err(|error| GitError::Operation(error.to_string()))?;
+        .map_err(|error| GitError::Operation(error.to_string()))
+}
+
+fn hash_blob(repo: &Path, content: &str) -> Result<String, GitError> {
+    let output = git_with_input(repo, &["hash-object", "-w", "--stdin"], content)?;
     if !output.status.success() {
         return Err(GitError::Operation(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -721,6 +880,65 @@ mod tests {
         assert!(validate_push_ref("refs/heads/agent/run-1", true, &["main"]).is_ok());
         assert!(validate_push_ref("refs/heads/main", true, &["main"]).is_err());
         assert!(validate_branch("bad..name").is_err());
+    }
+
+    #[test]
+    fn checkpoint_ref_is_append_only_and_cas_protected() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("jewel-checkpoint-{unique}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = root.join("repo.git");
+        assert!(Command::new("git")
+            .args(["init", "--bare", repo.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let first = append_checkpoint(
+            &repo,
+            "run-1",
+            &[FileChange {
+                path: "transcript.ndjson".into(),
+                content: Some("{\"text\":\"safe\"}\n".into()),
+                previous_path: None,
+            }],
+            "checkpoint 1",
+            None,
+        )
+        .unwrap();
+        assert!(append_checkpoint(
+            &repo,
+            "run-1",
+            &[FileChange {
+                path: "plan.md".into(),
+                content: Some("plan".into()),
+                previous_path: None,
+            }],
+            "stale checkpoint",
+            None,
+        )
+        .is_err());
+        let second = append_checkpoint(
+            &repo,
+            "run-1",
+            &[FileChange {
+                path: "plan.md".into(),
+                content: Some("plan".into()),
+                previous_path: None,
+            }],
+            "checkpoint 2",
+            Some(&first.commit_id),
+        )
+        .unwrap();
+        assert_eq!(
+            second.previous_commit.as_deref(),
+            Some(first.commit_id.as_str())
+        );
+        assert_eq!(second.ref_name, "refs/jewel/runs/run-1");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -867,6 +1085,33 @@ mod tests {
         let diff = diff_branches(&repo, "agent/run-1", "main", 1024).unwrap();
         assert!(diff.patch.contains("-before") && diff.patch.contains("+after"));
         assert!(diff_branches(&repo, "agent/run-1", "main", 1).is_err());
+        let merge = |source: &str, target: &str| {
+            merge_bare_ref(
+                &repo,
+                "agent/run-1",
+                "main",
+                source,
+                target,
+                "merge reviewed change",
+            )
+        };
+        assert!(matches!(
+            merge(&diff.target_oid, &diff.target_oid),
+            Err(GitError::CasRejected)
+        ));
+        assert!(matches!(
+            merge(&diff.source_oid, &diff.source_oid),
+            Err(GitError::CasRejected)
+        ));
+        assert_eq!(branch_head(&repo, "main").unwrap(), diff.target_oid);
+        let merged = merge(&diff.source_oid, &diff.target_oid).unwrap();
+        assert_eq!(branch_head(&repo, "main").unwrap(), merged);
+        assert_eq!(
+            run_git(&repo, &["show", "-s", "--format=%P", &merged], None)
+                .unwrap()
+                .trim(),
+            format!("{} {}", diff.target_oid, diff.source_oid)
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

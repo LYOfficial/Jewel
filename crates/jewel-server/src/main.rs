@@ -21,9 +21,9 @@ use jewel_core::{
     ExternalProvider, RunState,
 };
 use jewel_git::{
-    bare_repo_path, branch_head, branches, commit_files_cas, commit_history, create_branch_cas,
-    diff_branches, init_bare_with_branch, list_tree, merge_bare_ref, read_blob, FileChange,
-    GitError,
+    append_checkpoint, bare_repo_path, branch_head, branches, checkpoint_head, checkpoint_history,
+    commit_files_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
+    list_tree, merge_bare_ref, read_blob, FileChange, GitError,
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, ArtifactRemoveRequest, DeployIdRequest,
@@ -56,6 +56,8 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
+
+mod model_wire;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -236,6 +238,11 @@ async fn serve() -> Result<()> {
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/events", get(run_events_json))
         .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
+        .route("/api/v1/runs/{id}/checkpoints", post(append_run_checkpoint))
+        .route(
+            "/api/v1/runs/{id}/checkpoints/history",
+            get(list_run_checkpoints),
+        )
         .route("/api/v1/runs/{id}/transition", post(transition_run))
         .route(
             "/api/v1/runs/{id}/takeover",
@@ -270,7 +277,13 @@ async fn serve() -> Result<()> {
         .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route("/api/v1/models", get(list_models).post(create_model))
         .route("/api/v1/models/{id}/adapt", post(adapt_model))
+        .route("/api/v1/models/{id}/tokens", post(issue_model_token))
+        .route(
+            "/api/v1/models/{id}/tokens/{token_id}/revoke",
+            post(revoke_model_token),
+        )
         .route("/api/v1/models/{id}/chat", post(model_chat))
+        .route("/api/v1/models/{id}/usage", get(model_usage))
         .route(
             "/api/v1/models/{id}/adaptation-reports",
             get(list_adaptation_reports),
@@ -347,6 +360,10 @@ async fn require_api_token(
                 .get(header::AUTHORIZATION)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("Bearer "));
+            let gateway_token = request
+                .headers()
+                .get("x-jewel-gateway-token")
+                .and_then(|value| value.to_str().ok());
             let static_token_valid = supplied
                 .is_some_and(|value| constant_time_equal(value.as_bytes(), expected.as_bytes()));
             let session_auth = if static_token_valid {
@@ -386,7 +403,25 @@ async fn require_api_token(
                 )
                     .into_response();
             }
-            if !static_token_valid && !session_token_valid && !git_token_valid {
+            let gateway_token_valid = if request
+                .uri()
+                .path()
+                .strip_prefix("/api/v1/models/")
+                .and_then(|path| path.strip_suffix("/chat"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            {
+                match gateway_token {
+                    Some(token) => store.gateway_token_is_valid(token).await.unwrap_or(false),
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if !static_token_valid
+                && !session_token_valid
+                && !git_token_valid
+                && !gateway_token_valid
+            {
                 return (
                     StatusCode::UNAUTHORIZED,
                     [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -1983,15 +2018,47 @@ async fn adapt_model(State(store): State<Store>, Path(id): Path<String>) -> impl
 struct ModelChatRequest {
     run_id: String,
     #[serde(default)]
+    gateway_token: String,
+    #[serde(default)]
     messages: Vec<serde_json::Value>,
     #[serde(default)]
+    tools: Vec<serde_json::Value>,
+    #[serde(default)]
     max_tokens: Option<u32>,
+    #[serde(default)]
+    stream: bool,
 }
 
-async fn model_chat(
+#[derive(Debug, Deserialize)]
+struct IssueModelTokenRequest {
+    run_id: String,
+    #[serde(default = "default_gateway_ttl")]
+    ttl_seconds: i64,
+    #[serde(default = "default_gateway_input_budget")]
+    input_budget: i64,
+    #[serde(default = "default_gateway_output_budget")]
+    output_budget: i64,
+    #[serde(default = "default_gateway_rpm")]
+    requests_per_minute: i64,
+}
+
+fn default_gateway_ttl() -> i64 {
+    900
+}
+fn default_gateway_input_budget() -> i64 {
+    100_000
+}
+fn default_gateway_output_budget() -> i64 {
+    16_000
+}
+fn default_gateway_rpm() -> i64 {
+    60
+}
+
+async fn issue_model_token(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Json(request): Json<ModelChatRequest>,
+    Json(request): Json<IssueModelTokenRequest>,
 ) -> impl IntoResponse {
     let profile = match store.model_profile(&id).await {
         Ok(profile) => profile,
@@ -2000,16 +2067,90 @@ async fn model_chat(
     if let Err(error) = store.run(&request.run_id).await {
         return store_error(error);
     }
-    if request.run_id.trim().is_empty() || request.messages.len() > 128 {
+    let issued = match jewel_gateway::GatewayToken::issue(
+        &request.run_id,
+        &profile.model,
+        jiff::Timestamp::now().as_second(),
+        request.ttl_seconds,
+        u32::try_from(request.input_budget).unwrap_or(0),
+        u32::try_from(request.output_budget).unwrap_or(0),
+    ) {
+        Ok(token) => token,
+        Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
+    };
+    let token_id = uuid::Uuid::now_v7().to_string();
+    match store
+        .issue_gateway_token(
+            &token_id,
+            &issued.value,
+            &jewel_store::IssueGatewayTokenInput {
+                model_id: &id,
+                run_id: &request.run_id,
+                ttl_seconds: request.ttl_seconds,
+                input_budget: request.input_budget,
+                output_budget: request.output_budget,
+                requests_per_minute: request.requests_per_minute,
+            },
+        )
+        .await
+    {
+        Ok(record) => (
+            StatusCode::CREATED,
+            Json(json!({"token": issued.value, "token_id": record.id, "expires_at": record.expires_at, "model": profile.model})),
+        ).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn revoke_model_token(
+    State(store): State<Store>,
+    Path((model_id, token_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    match store.revoke_gateway_token(&model_id, &token_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn model_usage(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+    match store.model_usage(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn model_chat(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<ModelChatRequest>,
+) -> Response {
+    let token = headers
+        .get("x-jewel-gateway-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(&request.gateway_token);
+    if token.is_empty() || (!request.gateway_token.is_empty() && token != request.gateway_token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let profile = match store.model_profile(&id).await {
+        Ok(profile) => profile,
+        Err(error) => return store_error(error),
+    };
+    if request.run_id.trim().is_empty()
+        || request.messages.is_empty()
+        || request.messages.len() > 128
+        || request.tools.len() > 128
+    {
         return store_error(StoreError::InvalidValue("model chat request".into()));
     }
     let max_tokens = request.max_tokens.unwrap_or(256);
     if max_tokens == 0 || max_tokens > 8192 {
         return store_error(StoreError::InvalidValue("model chat token limit".into()));
     }
-    let master_key = match configured_master_key() {
-        Ok(key) => key,
-        Err(error) => return store_error(error),
+    let anthropic = profile.protocol == "anthropic";
+    let body = match model_wire::provider_body(&profile.model, &request, max_tokens, anthropic) {
+        Ok(body) => body,
+        Err(reason) => return store_error(StoreError::InvalidValue(reason.into())),
     };
     let ciphertext = match store.model_api_key_ciphertext(&id).await {
         Ok(value) => value,
@@ -2018,83 +2159,61 @@ async fn model_chat(
     let api_key = if ciphertext.is_empty() {
         String::new()
     } else {
+        let master_key = match configured_master_key() {
+            Ok(key) => key,
+            Err(error) => return store_error(error),
+        };
         let bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(ciphertext) {
             Ok(bytes) => bytes,
             Err(_) => return store_error(StoreError::Encryption),
         };
         match master_key.open(&bytes, b"model-profile-api-key") {
-            Ok(value) => String::from_utf8(value)
-                .map_err(|_| StoreError::Encryption)
-                .unwrap_or_default(),
+            Ok(value) => match String::from_utf8(value) {
+                Ok(key) => key,
+                Err(_) => return store_error(StoreError::Encryption),
+            },
             Err(error) => return store_error(error),
         }
     };
-    let token = match jewel_gateway::GatewayToken::issue(
-        &request.run_id,
-        &profile.model,
-        jiff::Timestamp::now().as_second(),
-        60,
-        1_000_000,
-        max_tokens,
-    ) {
-        Ok(token) => token,
+    let input_tokens = body.to_string().len().div_ceil(4) as i64;
+    let usage_id = match store
+        .authorize_gateway_token(
+            token,
+            &request.run_id,
+            &id,
+            input_tokens,
+            i64::from(max_tokens),
+        )
+        .await
+    {
+        Ok(usage_id) => usage_id,
         Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
+            let status = if matches!(error, StoreError::Conflict) {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if matches!(error, StoreError::NotFound) {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            return (status, Json(json!({"error": error.to_string()}))).into_response();
         }
     };
-    let input_tokens = request
-        .messages
-        .iter()
-        .map(|message| {
-            serde_json::to_string(message)
-                .map(|value| value.len() as u32)
-                .unwrap_or(0)
-                / 4
-        })
-        .sum::<u32>();
-    let mut token = token;
-    if let Err(error) = token.authorize(
-        &request.run_id,
-        &profile.model,
-        jiff::Timestamp::now().as_second(),
-        jewel_gateway::TokenBudget {
-            input_tokens,
-            output_tokens: max_tokens,
-        },
-    ) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response();
-    }
-    let client = reqwest::Client::new();
-    let (endpoint, body) = if profile.protocol == "anthropic" {
-        (
-            format!("{}/v1/messages", profile.base_url.trim_end_matches('/')),
-            json!({
-                "model": profile.model,
-                "messages": request.messages,
-                "max_tokens": max_tokens,
-            }),
-        )
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    let base = profile
+        .base_url
+        .trim_end_matches('/')
+        .trim_end_matches("/v1");
+    let endpoint = if anthropic {
+        format!("{base}/v1/messages")
     } else {
-        (
-            format!(
-                "{}/v1/chat/completions",
-                profile.base_url.trim_end_matches('/')
-            ),
-            json!({
-                "model": profile.model,
-                "messages": request.messages,
-                "max_tokens": max_tokens,
-                "stream": false,
-            }),
-        )
+        format!("{base}/v1/chat/completions")
     };
     let mut outbound = client.post(endpoint).json(&body);
     if profile.protocol == "anthropic" {
@@ -2106,20 +2225,54 @@ async fn model_chat(
         outbound = outbound.bearer_auth(api_key);
     }
     match timeout(Duration::from_secs(120), outbound.send()).await {
+        Ok(Ok(response)) if !response.status().is_success() => {
+            let status = response.status();
+            if let Err(error) = store.settle_gateway_usage(&usage_id, 0, 0).await {
+                return store_error(error);
+            }
+            (
+                status,
+                Json(json!({"error":"model provider rejected request"})),
+            )
+                .into_response()
+        }
+        Ok(Ok(response)) if request.stream => {
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(model_wire::relay_stream(response, store, usage_id))
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        }
         Ok(Ok(response)) => {
             let status = response.status();
             match response.json::<serde_json::Value>().await {
-                Ok(value) => (status, Json(value)).into_response(),
-                Err(error) => (
+                Ok(value) => {
+                    if let Some((input, output)) = model_wire::usage(&value) {
+                        if let Err(error) =
+                            store.settle_gateway_usage(&usage_id, input, output).await
+                        {
+                            return store_error(error);
+                        }
+                    }
+                    (status, Json(value)).into_response()
+                }
+                Err(_) => (
                     StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": error.to_string()})),
+                    Json(json!({"error": "invalid model provider response"})),
                 )
                     .into_response(),
             }
         }
-        Ok(Err(error)) => (
+        Ok(Err(_)) => (
             StatusCode::BAD_GATEWAY,
-            Json(json!({"error": error.to_string()})),
+            Json(json!({"error": "model provider unavailable"})),
         )
             .into_response(),
         Err(_) => (
@@ -2297,7 +2450,8 @@ async fn pull_request_diff(
 
 #[derive(Debug, Deserialize)]
 struct CreateReviewRequest {
-    reviewer: String,
+    source_oid: String,
+    target_oid: String,
     decision: String,
     #[serde(default)]
     body: String,
@@ -2306,15 +2460,39 @@ struct CreateReviewRequest {
 async fn create_review(
     State(store): State<Store>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<CreateReviewRequest>,
 ) -> impl IntoResponse {
+    let user = match store
+        .session_auth_user(bearer_token(&headers).unwrap_or_default())
+        .await
+    {
+        Ok(Some(auth)) if !auth.must_change_password => auth.user,
+        Ok(_) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error":"sign in and change the initial password before reviewing"})),
+            )
+                .into_response()
+        }
+        Err(error) => return store_error(error),
+    };
+    let (_, _, source, target) = match pull_request_heads(&store, &id).await {
+        Ok(heads) => heads,
+        Err(response) => return response,
+    };
+    if request.source_oid != source || request.target_oid != target {
+        return git_edit_error(GitError::CasRejected);
+    }
     let review_id = uuid::Uuid::now_v7().to_string();
     match store
         .create_review(
             &review_id,
             &CreateReviewInput {
                 pull_request_id: &id,
-                reviewer: &request.reviewer,
+                reviewer_id: &user.id,
+                source_oid: &source,
+                target_oid: &target,
                 decision: &request.decision,
                 body: &request.body,
             },
@@ -2326,47 +2504,40 @@ async fn create_review(
     }
 }
 
+async fn pull_request_heads(
+    store: &Store,
+    id: &str,
+) -> Result<(jewel_store::PullRequestRecord, PathBuf, String, String), Response> {
+    let pr = store.pull_request(id).await.map_err(store_error)?;
+    let path = browse_repository_path(&pr.repository_owner, &pr.repository_name)
+        .map_err(IntoResponse::into_response)?;
+    let source = branch_head(&path, &pr.source_branch).map_err(git_edit_error)?;
+    let target = branch_head(&path, &pr.target_branch).map_err(git_edit_error)?;
+    Ok((pr, path, source, target))
+}
+
 async fn merge_pull_request(
     State(store): State<Store>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if let Ok(pull_request) = store.pull_request(&id).await {
-        let database_path = data_path();
-        let data_dir = database_path
-            .parent()
-            .unwrap_or_else(|| FsPath::new("data"));
-        if let Ok(repo_path) = bare_repo_path(
-            data_dir,
-            &pull_request.repository_owner,
-            &pull_request.repository_name,
-        ) {
-            let source_exists = std::process::Command::new("git")
-                .args([
-                    "show-ref",
-                    "--verify",
-                    &format!("refs/heads/{}", pull_request.source_branch),
-                ])
-                .current_dir(&repo_path)
-                .output()
-                .map(|output| output.status.success())
-                .unwrap_or(false);
-            if repo_path.is_dir() && source_exists {
-                if let Err(error) = merge_bare_ref(
-                    &repo_path,
-                    &pull_request.source_branch,
-                    &pull_request.target_branch,
-                    &pull_request.title,
-                ) {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(json!({"error": error.to_string()})),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
-    match store.merge_pull_request(&id).await {
+    let (pr, path, source, target) = match pull_request_heads(&store, &id).await {
+        Ok(heads) => heads,
+        Err(response) => return response,
+    };
+    match store
+        .merge_pull_request(&id, &source, &target, || {
+            merge_bare_ref(
+                &path,
+                &pr.source_branch,
+                &pr.target_branch,
+                &source,
+                &target,
+                &pr.title,
+            )
+            .map_err(|error| StoreError::InvalidTransition(error.to_string()))
+        })
+        .await
+    {
         Ok(item) => (StatusCode::OK, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
@@ -4044,6 +4215,102 @@ struct TransitionRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct CheckpointFileRequest {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AppendCheckpointRequest {
+    files: Vec<CheckpointFileRequest>,
+    message: String,
+    #[serde(default)]
+    expected_commit: Option<String>,
+}
+
+async fn append_run_checkpoint(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(request): Json<AppendCheckpointRequest>,
+) -> impl IntoResponse {
+    if request.files.is_empty() || request.files.len() > 16 {
+        return git_edit_error(GitError::InvalidValue("checkpoint files".into()));
+    }
+    let task = match store.task_for_run(&id).await {
+        Ok(task) => task,
+        Err(error) => return store_error(error),
+    };
+    let repository = match bare_repo_path(
+        data_path().parent().unwrap_or_else(|| FsPath::new("data")),
+        &task.repository_owner,
+        &task.repository_name,
+    ) {
+        Ok(path) => path,
+        Err(error) => return git_edit_error(error),
+    };
+    let files = request
+        .files
+        .into_iter()
+        .map(|file| FileChange {
+            path: file.path,
+            content: Some(file.content),
+            previous_path: None,
+        })
+        .collect::<Vec<_>>();
+    let result = match append_checkpoint(
+        &repository,
+        &id,
+        &files,
+        &request.message,
+        request.expected_commit.as_deref(),
+    ) {
+        Ok(result) => result,
+        Err(error) => return git_edit_error(error),
+    };
+    if let Err(error) = store
+        .append_run_event(
+            &id,
+            "Working",
+            &format!("checkpoint appended: {}", result.commit_id),
+        )
+        .await
+    {
+        return store_error(error);
+    }
+    (StatusCode::CREATED, Json(result)).into_response()
+}
+
+async fn list_run_checkpoints(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Query(query): Query<LimitQuery>,
+) -> impl IntoResponse {
+    let task = match store.task_for_run(&id).await {
+        Ok(task) => task,
+        Err(error) => return store_error(error),
+    };
+    let repository = match bare_repo_path(
+        data_path().parent().unwrap_or_else(|| FsPath::new("data")),
+        &task.repository_owner,
+        &task.repository_name,
+    ) {
+        Ok(path) => path,
+        Err(error) => return git_edit_error(error),
+    };
+    let head = match checkpoint_head(&repository, &id) {
+        Ok(head) => head,
+        Err(GitError::NotFound) => {
+            return (StatusCode::OK, Json(json!({"head": null, "items": []}))).into_response()
+        }
+        Err(error) => return git_edit_error(error),
+    };
+    match checkpoint_history(&repository, &id, query.limit.unwrap_or(50) as usize) {
+        Ok(items) => (StatusCode::OK, Json(json!({"head": head, "items": items}))).into_response(),
+        Err(error) => git_edit_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct AcquireTakeoverRequest {
     #[serde(default = "default_issue_author")]
     holder: String,
@@ -4061,6 +4328,11 @@ struct ReturnTakeoverRequest {
     commit_id: Option<String>,
     #[serde(default)]
     diff_summary: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LimitQuery {
+    limit: Option<u64>,
 }
 
 fn default_takeover_lease() -> u64 {

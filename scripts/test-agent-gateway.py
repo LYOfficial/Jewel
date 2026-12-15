@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offline integration: built Rust server + node RPC + native Python Agent + HTTP fixture."""
+import base64
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
+SUFFIX = ".exe" if os.name == "nt" else ""
+KEY = secrets.token_hex(24)
+API = secrets.token_hex(24)
+started = threading.Event()
+release = threading.Event()
+
+
+class Provider(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert "run_id" not in data and "gateway_token" not in data
+        assert "x-jewel-gateway-token" not in self.headers
+        anthropic = self.path == "/v1/messages"
+        if anthropic:
+            assert self.headers["x-api-key"] == KEY and self.headers["anthropic-version"]
+            assert data["tools"][0]["input_schema"]["required"] == ["path", "content"]
+            assert data["system"] and data["tools"][0]["name"] == "write"
+        else:
+            assert self.path == "/v1/chat/completions" and self.headers["Authorization"] == f"Bearer {KEY}"
+            assert data["tools"][0]["function"]["name"] == "write"
+        messages = data["messages"]
+        args = {"path": "version.txt", "content": data["model"]}
+        if messages[-1]["role"] == "user" and isinstance(messages[-1]["content"], str):
+            started.set()
+            assert release.wait(15)
+            block = {"type": "tool_use", "id": "write1", "name": "write", "input": args}
+            message = {"tool_calls": [{"id": "write1", "type": "function", "function": {"name": "write", "arguments": json.dumps(args)}}]}
+        else:
+            if anthropic:
+                assert messages[-1]["content"][0]["tool_use_id"] == "write1"
+                assert messages[-2]["content"][0]["input"] == args
+            else:
+                assert messages[-1]["tool_call_id"] == messages[-2]["tool_calls"][0]["id"] == "write1"
+            block = {"type": "text", "text": "done"}
+            message = {"content": "done"}
+        response = ({"content": [block], "usage": {"input_tokens": 11, "output_tokens": 7}} if anthropic else
+                    {"choices": [{"message": message}], "usage": {"prompt_tokens": 11, "completion_tokens": 7}})
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(response).encode())
+        except ConnectionError:
+            pass
+
+
+def exercise(directory, provider, node, base):
+    def api(path, body=None):
+        req = Request(base + "/api/v1/" + path, None if body is None else json.dumps(body).encode(),
+                      {"Authorization": f"Bearer {API}", "Content-Type": "application/json"})
+        with urlopen(req, timeout=10) as result:
+            return json.load(result)
+
+    def rpc(method, **params):
+        node.stdin.write(json.dumps(dict(id=1, method=method, params=params)) + "\n")
+        node.stdin.flush()
+        result = json.loads(node.stdout.readline())
+        assert "error" not in result, result.get("error")
+        return result["result"]
+
+    api("repositories", {"owner": "acme", "name": "demo"})
+    task = api("tasks", dict(owner="acme", repository="demo", title="version"))
+    for protocol, cancel in [("openai_compatible", False), ("anthropic", False), ("openai_compatible", True)]:
+        started.clear()
+        release.clear()
+        run = api(f"tasks/{task['id']}/runs", {})["id"]
+        profile = api("models", dict(name=f"test-{run}", model=protocol, protocol=protocol,
+                                     base_url=f"http://127.0.0.1:{provider.server_port}/v1", api_key=KEY))
+        path = f"models/{profile['id']}"
+        token = api(path + "/tokens", {"run_id": run})["token"]
+        work = directory / run
+        work.mkdir()
+        bundle = directory / f"bundle-{run}"
+        task_file = directory / f"{run}.json"
+        task_file.write_text(json.dumps(dict(run_id=run, workspace=str(work), checkpoint_dir=str(bundle),
+            prompt="Write the version", allowed_tools=["write"], model_url=base + "/api/v1/" + path + "/chat",
+            gateway_token=token)), encoding="utf-8")
+        session = rpc("agent.start", task_file=str(task_file), workspace=str(work), python="python")
+        offset = 0
+        output = ""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            poll = rpc("exec.poll", **session, stdout_after=offset)
+            offset = poll["stdout_next"]
+            output += poll["stdout"]
+            assert not poll["stderr"], poll["stderr"]
+            assert KEY not in output and token not in output
+            if started.is_set() and not release.is_set() and "run.started" in output:
+                assert poll["status"] is None
+                if cancel:
+                    assert rpc("exec.cancel", **session)["cancelled"]
+                    api(f"runs/{run}/transition", {"state": "Cancelled"})
+                    release.set()
+                    try:
+                        api(path + "/tokens", {"run_id": run})
+                    except HTTPError as error:
+                        assert error.code == 409
+                    else:
+                        raise AssertionError("cancelled run received a token")
+                    assert not (work / "version.txt").exists()
+                    break
+                release.set()
+            if poll["status"] is not None:
+                assert poll["status"] == 0, output
+                assert [json.loads(line)["kind"] for line in output.splitlines()] == [
+                    "run.started", "tool.requested", "tool.result", "message", "run.finished"]
+                assert (work / "version.txt").read_text() == protocol
+                usage = api(path + "/usage")["items"]
+                assert usage == [dict(run_id=run, model_id=profile["id"], input_tokens=22, output_tokens=14, requests=2)], usage
+                assert json.loads((bundle / "usage.json").read_text()) == dict(input_tokens=22, output_tokens=14)
+                assert len(list(bundle.iterdir())) == 5
+                for file in bundle.iterdir():
+                    assert KEY not in file.read_text() and token not in file.read_text()
+                break
+            time.sleep(0.03)
+        else:
+            raise TimeoutError("agent session timed out")
+        print(protocol, "cancelled" if cancel else "write + usage + checkpoint", "OK")
+
+
+def main():
+    assert sys.version_info >= (3, 11)
+    with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        base = f"http://127.0.0.1:{port}"
+        env = dict(os.environ, JEWEL_API_TOKEN=API, JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
+                   JEWEL_DATA_DIR=temp, JEWEL_HTTP_HOST="127.0.0.1", JEWEL_HTTP_PORT=str(port))
+        server = subprocess.Popen([BIN / ("jewel-server" + SUFFIX), "serve"], env=env)
+        node = subprocess.Popen([BIN / ("jewel-node" + SUFFIX)], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env=dict(os.environ, PYTHONPATH=str(ROOT / "agent"), PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]))
+        try:
+            for _ in range(200):
+                try:
+                    with urlopen(base + "/readyz", timeout=1):
+                        break
+                except URLError:
+                    time.sleep(0.05)
+            exercise(Path(temp), provider, node, base)
+        finally:
+            release.set()
+            node.stdin.close()
+            server.terminate()
+            server.wait(timeout=5)
+            node.wait(timeout=5)
+            provider.shutdown()
+
+
+if __name__ == "__main__":
+    main()

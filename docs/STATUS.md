@@ -1,5 +1,56 @@
 # Jewel 状态
 
+## 2026-12-15 Agent 与双协议网关联调
+
+- **已实现**：节点 Python 子进程在执行中逐条输出 NDJSON；网关按 Run 和模型校验请求头令牌，传递工具定义，转换 Anthropic 系统消息、调用与结果。按请求预扣并依据 JSON/SSE usage 对账；模型用量与撤销按模型过滤。暂停、接管、转人工和终止时撤销令牌。CI 引入真实子进程联调，升级 checkout、setup-python 至 v7。
+- **未实现**：这些联调使用本地 HTTP 固定响应服务与真实节点 stdio；尚待服务端自动派发、SSH 工作区与检查点回传。金额预算、ACP 和群组并行仍未完成。
+- **已知问题**：供应商不返回 usage 或连接异常且无法确定供应商是否执行时保留预扣，输入按序列化大小估算。远端 `612dfb4` 隔离 Compose 脚本曾完整输出 `E2E demo passed`，核对合并提交 `c3e696e` 双亲 `799ee25 ddc3572`，另有第 6 步间歇失败；脚本仍有手动状态推进，不计为总纲全量验收。
+- **测试结果**：Rust build、76 项测试、Clippy `-D warnings`、fmt 检查通过；Python 9 项通过。Python 3.12 联调输出 `openai_compatible write + usage + checkpoint OK`、`anthropic write + usage + checkpoint OK`、`openai_compatible cancelled OK`。两种协议分别校验两次 HTTP 请求合计输入 22、输出 14，五文件中未发现测试令牌或供应商密钥。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `python scripts/test-agent-gateway.py`（Python 3.11+）；`cargo test -p jewel-store gateway_tokens_persist_scope_budget_usage_and_revocation`。
+
+## 2026-12-15 PR 人工批准与 Git 合并顺序
+
+- **已实现**：审校人取自完成改密的登录会话，diff 和审批绑定源、目标 SHA。按每人最后一次有效决定检查批准与打回；缺分支、无批准、版本过期或冲突时拒绝合并。Git 单次引用事务同时校验源和更新目标，保存合并审计。Web 可查看历史审校、刷新差异、打回及批准合并。
+- **未实现**：路径审批、基于最新基线的 presubmit 重测和合并队列。演示脚本第 6 步使用编辑 API 写入实际提交，尚非自动 Agent 返工。
+- **已知问题**：Git 和 SQLite 无跨存储事务，Git 成功而数据库提交前进程崩溃仍需对账。旧审批可查看但需重新批准。Compose 完整验收待执行。
+- **测试结果**：工作区 Rust build/test（75 项通过）、Clippy `-D warnings`、fmt 检查、Next.js 生产构建、Compose 配置检查和脚本语法检查通过。GitHub Actions `28e2a06`、`ec55cd3` 成功。
+- **演示命令**：`cargo test -p jewel-store pull_request_merge_requires_an_approval`；`cargo test -p jewel-git branch_diff_is_bounded_and_contains_real_changes`；隔离环境 `sh scripts/e2e-demo.sh`。
+
+## 2026-12-15 持久化网关令牌与节点 Agent 启动
+
+### 已实现
+
+- Gateway token 现在持久化到 SQLite，按 Run、ModelProfile 绑定，支持过期、撤销、输入/输出 token 预算、每分钟请求限制和用量汇总；新增签发、撤销、聊天用量 API。
+- 模型聊天必须使用短期 gateway token；服务端在转发前原子记账并执行作用域、预算和速率门禁，响应流可按 SSE/字节流透传。
+- `jewel-node` 增加受路径约束的 `agent.start` RPC，使用真实 Python `jewel_agent` 进程和已有增量 exec 会话回传 stdout/stderr，可被 `exec.cancel` 取消并受墙钟超时约束。
+- Python Agent HTTP 客户端支持 Jewel gateway token，并保留 MockModel 离线测试路径。
+
+### 未实现
+
+- Server 的 Run 调度器尚未自动准备 worktree、签发令牌、写入 task file 并调用 `agent.start`；当前 `agent.start` 已可由节点会话直接使用。
+- Agent NDJSON 尚未被服务端解析为结构化 Run 事件、Checkpoint bundle 尚未自动 append 到 `refs/jewel/runs/<run_id>`；审校模型、合并池和真实群组 worktree 仍未接入。
+
+### 已知问题
+
+- 网关目前采用请求前按预算记账，供应商返回失败时不会自动冲销；模型协议的 Anthropic 请求仍沿用现有专用 endpoint，流式响应按原始字节转发。
+- 本机 Docker daemon 不可用，因此 Compose 全量演示尚未在本机执行；公网实例尚未切换本次提交。
+
+### 测试结果
+
+- `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 和 `python -m pytest agent`（9 passed）通过。
+- GitHub Actions CI（commit `e89b925`）已完成并成功；Dependabot alerts API 在当前环境仍返回 HTTP 401，无法读取告警明细。
+
+### 演示命令
+
+```sh
+TOKEN=$(curl -sS -X POST -H 'content-type: application/json' \
+  -d '{"run_id":"<run-id>","ttl_seconds":900,"input_budget":10000,"output_budget":2000}' \
+  http://127.0.0.1:3000/api/v1/models/<model-id>/tokens | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+curl -N -X POST -H 'content-type: application/json' \
+  -d '{"run_id":"<run-id>","gateway_token":"'"$TOKEN"'","stream":true,"messages":[{"role":"user","content":"hello"}]}' \
+  http://127.0.0.1:3000/api/v1/models/<model-id>/chat
+```
+
 ## 2026-12-15 LLM 网关转发与模型密钥封装
 
 ### 已实现
@@ -8,14 +59,17 @@
 - 新增 `POST /api/v1/models/{id}/chat`，校验 Run 绑定、消息/输出预算和 120 秒超时，将 OpenAI-compatible 请求转发到 `/v1/chat/completions`，并支持 Anthropic profile 的兼容请求体。
 - 网关转发只读取服务端密文并在内存中解封，响应原样返回状态码和 JSON；请求正文不写入日志或数据库。
 - 增加 reqwest rustls HTTP 客户端依赖，锁文件已更新。
+- `deny.toml` 已允许 `CDLA-Permissive-2.0`，解决 `webpki-roots` 导致的 CI 许可证检查失败；本地 `cargo deny check` 已通过（仅保留重复依赖 warning）。
 - Python `jewel-agent` 增加无第三方依赖的 `HttpModel`、受工作区路径约束的 `read/write/edit/glob/search/git` 工具和取消/墙钟预算检查；MockModel 仍用于离线确定性测试。
 - `jewel-agent run --task-file` 现在输出 NDJSON 事件并可写入脱敏的 `transcript.ndjson`、`tools.ndjson`、`plan.md`、`usage.json`、`manifest.json` checkpoint bundle。
 - Agent loop 会把允许工具的 JSON schema 传给兼容模型，并在工具调用后保留 assistant tool-call 与 tool result 的上下文关联。
+- Checkpoint 已使用 bare Git 的 `refs/jewel/runs/<run_id>` append-only ref：提交链通过 parent 关联，ref 更新使用 CAS；新增 checkpoint 写入与历史读取 API。
 
 ### 未实现
 
 - 尚未将网关令牌持久化绑定到 Run，也未完成流式 SSE 透传、用量账单、速率限制和模型能力探测接口。
 - Agent 尚未由 `jewel-node` 启动并接收 NDJSON 事件，群组 worktree、真实 checkpoint ref、审校隔离和外部 ACP 适配仍未实现。
+- Checkpoint API 当前由服务端直接写入仓库，尚未由 Agent 提交生命周期自动触发，也未上传 Python bundle 的完整文件集。
 - CLI 当前采用同步 HTTP；服务端取消信号尚未通过节点会话注入 Python 进程。
 
 ### 已知问题
@@ -24,8 +78,8 @@
 
 ### 测试结果
 
-- 本次变更通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 和 `python -m pytest agent`（9 passed）。
-- GitHub Actions 最新提交 `be937d8` 的 CI 在检查时仍为 `in_progress`；Dependabot alerts API 返回 HTTP 401，无法读取告警明细。
+- 本次变更通过 `cargo check --workspace --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 和 `python -m pytest agent`（9 passed）；`cargo deny check` 通过（重复依赖仅 warning）。
+- GitHub Actions 旧提交 `e85f831` 因上述许可证白名单失败；修复提交 `ba5a4f4` 的新 CI 正在运行。Dependabot alerts API 返回 HTTP 401，无法读取告警明细。
 
 ### 演示命令
 

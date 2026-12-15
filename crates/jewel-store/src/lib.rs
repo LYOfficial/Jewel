@@ -167,6 +167,8 @@ pub struct ReviewRecord {
     pub decision: String,
     pub body: String,
     pub submitted_at: String,
+    pub source_oid: Option<String>,
+    pub target_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -196,6 +198,31 @@ pub struct ModelProfileRecord {
     pub harness: String,
     pub adaptation_status: String,
     pub api_key_last4: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct GatewayTokenRecord {
+    pub id: String,
+    pub model_id: String,
+    pub run_id: String,
+    pub expires_at: String,
+    pub input_budget: i64,
+    pub output_budget: i64,
+    pub used_input: i64,
+    pub used_output: i64,
+    pub requests_per_minute: i64,
+    pub request_count: i64,
+    pub revoked: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct GatewayUsageSummary {
+    pub run_id: String,
+    pub model_id: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub requests: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -367,7 +394,9 @@ pub struct CreateIssueCommentInput<'a> {
 #[derive(Debug, Clone)]
 pub struct CreateReviewInput<'a> {
     pub pull_request_id: &'a str,
-    pub reviewer: &'a str,
+    pub reviewer_id: &'a str,
+    pub source_oid: &'a str,
+    pub target_oid: &'a str,
     pub decision: &'a str,
     pub body: &'a str,
 }
@@ -397,6 +426,16 @@ pub struct CreateModelProfileInput<'a> {
     pub adaptation_status: &'a str,
     pub api_key_last4: &'a str,
     pub api_key_ciphertext: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct IssueGatewayTokenInput<'a> {
+    pub model_id: &'a str,
+    pub run_id: &'a str,
+    pub ttl_seconds: i64,
+    pub input_budget: i64,
+    pub output_budget: i64,
+    pub requests_per_minute: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -503,6 +542,10 @@ impl Store {
         sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_run_takeovers_active ON run_takeovers(run_id) WHERE status = 'active'").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS pull_requests (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), reviewer TEXT NOT NULL, decision TEXT NOT NULL, body TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS review_revisions (review_id TEXT PRIMARY KEY REFERENCES reviews(id), reviewer_id TEXT NOT NULL REFERENCES users(id), source_oid TEXT NOT NULL, target_oid TEXT NOT NULL)").execute(&pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS reviews_by_pr ON reviews(pull_request_id)")
+            .execute(&pool)
+            .await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', author TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS issue_comments (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), author TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS external_identities (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, provider_user_id TEXT NOT NULL, login TEXT NOT NULL, verified_emails TEXT NOT NULL DEFAULT '[]', linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_user_id))").execute(&pool).await?;
@@ -557,6 +600,11 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS job_artifacts (job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL REFERENCES artifacts(digest), name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, digest, name))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS scheduler_leases (name TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, expires_at TEXT NOT NULL)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS gateway_tokens (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, model_id TEXT NOT NULL REFERENCES model_profiles(id), run_id TEXT NOT NULL REFERENCES runs(id), expires_at TEXT NOT NULL, input_budget INTEGER NOT NULL, output_budget INTEGER NOT NULL, used_input INTEGER NOT NULL DEFAULT 0, used_output INTEGER NOT NULL DEFAULT 0, requests_per_minute INTEGER NOT NULL DEFAULT 60, request_count INTEGER NOT NULL DEFAULT 0, window_started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS gateway_usage (id TEXT PRIMARY KEY, token_id TEXT NOT NULL REFERENCES gateway_tokens(id) ON DELETE CASCADE, run_id TEXT NOT NULL, model_id TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS gateway_usage_by_token_time ON gateway_usage(token_id, created_at)").execute(&pool).await?;
+        sqlx::query("CREATE TRIGGER IF NOT EXISTS revoke_run_tokens AFTER UPDATE OF state ON runs WHEN NEW.state IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused') BEGIN UPDATE gateway_tokens SET revoked = 1 WHERE run_id = NEW.id AND revoked = 0; END").execute(&pool).await?;
+        sqlx::query("UPDATE gateway_tokens SET revoked = 1 WHERE revoked = 0 AND run_id IN (SELECT id FROM runs WHERE state IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused'))").execute(&pool).await?;
         let job_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
                 .fetch_all(&pool)
@@ -1125,6 +1173,7 @@ impl Store {
             || input.body.len() > 100_000
             || input.source_branch.is_empty()
             || input.target_branch.is_empty()
+            || input.source_branch == input.target_branch
             || input.source_branch.contains(' ')
             || input.target_branch.contains(' ')
         {
@@ -1306,29 +1355,40 @@ impl Store {
         id: &str,
         input: &CreateReviewInput<'_>,
     ) -> Result<ReviewRecord, StoreError> {
-        if input.reviewer.trim().is_empty()
-            || input.reviewer.len() > 200
-            || input.body.len() > 100_000
+        if input.source_oid.is_empty() || input.target_oid.is_empty() || input.body.len() > 100_000
         {
             return Err(StoreError::InvalidValue("review fields".into()));
         }
         if !matches!(input.decision, "comment" | "approve" | "request_changes") {
             return Err(StoreError::InvalidValue("review decision".into()));
         }
-        self.pull_request(input.pull_request_id).await?;
-        sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) VALUES (?, ?, ?, ?, ?)")
+        let user = self.user(input.reviewer_id).await?;
+        if input.decision == "approve" && user.kind != "human" {
+            return Err(StoreError::InvalidTransition(
+                "human approval required".into(),
+            ));
+        }
+        let mut transaction = self.pool.begin().await?;
+        let result = sqlx::query("INSERT INTO reviews (id, pull_request_id, reviewer, decision, body) SELECT ?, id, ?, ?, ? FROM pull_requests WHERE id = ? AND state = 'open'")
             .bind(id)
-            .bind(input.pull_request_id)
-            .bind(input.reviewer)
+            .bind(&user.username)
             .bind(input.decision)
             .bind(input.body)
-            .execute(&self.pool)
+            .bind(input.pull_request_id)
+            .execute(&mut *transaction)
             .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query("INSERT INTO review_revisions (review_id, reviewer_id, source_oid, target_oid) VALUES (?, ?, ?, ?)")
+            .bind(id).bind(&user.id).bind(input.source_oid).bind(input.target_oid)
+            .execute(&mut *transaction).await?;
+        transaction.commit().await?;
         self.review(id).await
     }
 
     pub async fn review(&self, id: &str) -> Result<ReviewRecord, StoreError> {
-        sqlx::query_as("SELECT id, pull_request_id, reviewer, decision, body, submitted_at FROM reviews WHERE id = ?")
+        sqlx::query_as("SELECT r.*, v.source_oid, v.target_oid FROM reviews r LEFT JOIN review_revisions v ON v.review_id = r.id WHERE r.id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -1337,14 +1397,21 @@ impl Store {
 
     pub async fn reviews(&self, pull_request_id: &str) -> Result<Vec<ReviewRecord>, StoreError> {
         self.pull_request(pull_request_id).await?;
-        Ok(sqlx::query_as("SELECT id, pull_request_id, reviewer, decision, body, submitted_at FROM reviews WHERE pull_request_id = ? ORDER BY submitted_at")
+        Ok(sqlx::query_as("SELECT r.*, v.source_oid, v.target_oid FROM reviews r LEFT JOIN review_revisions v ON v.review_id = r.id WHERE r.pull_request_id = ? ORDER BY r.rowid")
             .bind(pull_request_id)
             .fetch_all(&self.pool)
             .await?)
     }
 
-    pub async fn merge_pull_request(&self, id: &str) -> Result<PullRequestRecord, StoreError> {
-        let mut transaction = self.pool.begin().await?;
+    pub async fn merge_pull_request(
+        &self,
+        id: &str,
+        source_oid: &str,
+        target_oid: &str,
+        publish: impl FnOnce() -> Result<String, StoreError>,
+    ) -> Result<PullRequestRecord, StoreError> {
+        // Serialize review changes with the final Git CAS, including across server instances.
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let state: String = sqlx::query_scalar("SELECT state FROM pull_requests WHERE id = ?")
             .bind(id)
             .fetch_optional(&mut *transaction)
@@ -1353,21 +1420,32 @@ impl Store {
         if state != "open" {
             return Err(StoreError::Conflict);
         }
-        let approved: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM reviews WHERE pull_request_id = ? AND decision = 'approve'",
+        let (approved, blocked): (i64, i64) = sqlx::query_as(
+            "WITH latest AS (
+                SELECT r.decision, u.kind, ROW_NUMBER() OVER (PARTITION BY v.reviewer_id ORDER BY r.rowid DESC) AS position
+                FROM reviews r JOIN review_revisions v ON r.id = v.review_id JOIN users u ON u.id = v.reviewer_id
+                WHERE r.pull_request_id = ? AND r.decision != 'comment' AND v.source_oid = ? AND v.target_oid = ?
+            ) SELECT COUNT(*) FILTER (WHERE decision = 'approve' AND kind = 'human'),
+                     COUNT(*) FILTER (WHERE decision = 'request_changes') FROM latest WHERE position = 1",
         )
         .bind(id)
+        .bind(source_oid)
+        .bind(target_oid)
         .fetch_one(&mut *transaction)
         .await?;
-        if approved == 0 {
+        if approved == 0 || blocked > 0 {
             return Err(StoreError::InvalidTransition(
-                "pull request requires an approving review".into(),
+                "current revisions require human approval and no outstanding changes".into(),
             ));
         }
         sqlx::query("UPDATE pull_requests SET state = 'merged', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(id)
             .execute(&mut *transaction)
             .await?;
+        let merge_oid = publish()?;
+        sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
+            .bind(serde_json::json!({"event":"pull_request.merged", "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid}).to_string())
+            .execute(&mut *transaction).await?;
         transaction.commit().await?;
         self.pull_request(id).await
     }
@@ -1989,6 +2067,180 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         Ok(found.is_some())
+    }
+
+    pub async fn gateway_token_is_valid(&self, token: &str) -> Result<bool, StoreError> {
+        if token.is_empty() {
+            return Ok(false);
+        }
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM gateway_tokens WHERE token_hash = ? AND expires_at > CURRENT_TIMESTAMP AND revoked = 0",
+        )
+        .bind(hash_token(token))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    pub async fn issue_gateway_token(
+        &self,
+        token_id: &str,
+        token: &str,
+        input: &IssueGatewayTokenInput<'_>,
+    ) -> Result<GatewayTokenRecord, StoreError> {
+        self.run(input.run_id).await?;
+        self.model_profile(input.model_id).await?;
+        if token_id.trim().is_empty()
+            || token.is_empty()
+            || !(1..=86_400).contains(&input.ttl_seconds)
+            || input.input_budget <= 0
+            || input.output_budget <= 0
+            || !(1..=10_000).contains(&input.requests_per_minute)
+        {
+            return Err(StoreError::InvalidValue("gateway token limits".into()));
+        }
+        let issued = sqlx::query("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute) SELECT ?, ?, ?, id, datetime('now', ?), ?, ?, ? FROM runs WHERE id = ? AND state NOT IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused')")
+            .bind(token_id)
+            .bind(hash_token(token))
+            .bind(input.model_id)
+            .bind(format!("+{} seconds", input.ttl_seconds))
+            .bind(input.input_budget)
+            .bind(input.output_budget)
+            .bind(input.requests_per_minute)
+            .bind(input.run_id)
+            .execute(&self.pool)
+            .await?;
+        if issued.rows_affected() != 1 {
+            return Err(StoreError::InvalidTransition(
+                "run cannot receive gateway tokens".into(),
+            ));
+        }
+        self.gateway_token(token_id).await
+    }
+
+    pub async fn gateway_token(&self, id: &str) -> Result<GatewayTokenRecord, StoreError> {
+        sqlx::query_as("SELECT id, model_id, run_id, expires_at, input_budget, output_budget, used_input, used_output, requests_per_minute, request_count, revoked, created_at FROM gateway_tokens WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub async fn authorize_gateway_token(
+        &self,
+        token: &str,
+        run_id: &str,
+        model_id: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+    ) -> Result<String, StoreError> {
+        if token.is_empty()
+            || run_id.is_empty()
+            || model_id.is_empty()
+            || input_tokens < 0
+            || output_tokens < 0
+        {
+            return Err(StoreError::InvalidValue("gateway authorization".into()));
+        }
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: GatewayTokenRecord = sqlx::query_as("SELECT id, model_id, run_id, expires_at, input_budget, output_budget, used_input, used_output, requests_per_minute, request_count, revoked, created_at FROM gateway_tokens WHERE token_hash = ? AND expires_at > CURRENT_TIMESTAMP AND revoked = 0")
+            .bind(hash_token(token))
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if current.run_id != run_id || current.model_id != model_id {
+            return Err(StoreError::InvalidValue("gateway token scope".into()));
+        }
+        if input_tokens > current.input_budget - current.used_input
+            || output_tokens > current.output_budget - current.used_output
+        {
+            return Err(StoreError::Conflict);
+        }
+        let requests: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM gateway_usage WHERE token_id = ? AND created_at >= datetime('now', '-60 seconds')")
+            .bind(current.id.as_str())
+            .fetch_one(&mut *transaction)
+            .await?;
+        if requests >= current.requests_per_minute {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query("UPDATE gateway_tokens SET used_input = used_input + ?, used_output = used_output + ?, request_count = request_count + 1 WHERE id = ?")
+            .bind(input_tokens)
+            .bind(output_tokens)
+            .bind(current.id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+        let usage_id = uuid::Uuid::now_v7().to_string();
+        sqlx::query("INSERT INTO gateway_usage (id, token_id, run_id, model_id, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(&usage_id)
+            .bind(current.id.as_str())
+            .bind(run_id)
+            .bind(model_id)
+            .bind(input_tokens)
+            .bind(output_tokens)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(usage_id)
+    }
+
+    /// Replace a reservation with provider usage. Replaying the same report has zero delta.
+    pub async fn settle_gateway_usage(
+        &self,
+        usage_id: &str,
+        input: u32,
+        output: u32,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (token, old_input, old_output): (String, i64, i64) = sqlx::query_as(
+            "SELECT token_id, input_tokens, output_tokens FROM gateway_usage WHERE id = ?",
+        )
+        .bind(usage_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        sqlx::query("UPDATE gateway_tokens SET used_input = used_input + ?, used_output = used_output + ? WHERE id = ?")
+            .bind(i64::from(input)-old_input).bind(i64::from(output)-old_output).bind(token).execute(&mut *tx).await?;
+        sqlx::query("UPDATE gateway_usage SET input_tokens = ?, output_tokens = ? WHERE id = ?")
+            .bind(i64::from(input))
+            .bind(i64::from(output))
+            .bind(usage_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn revoke_gateway_token(&self, model_id: &str, id: &str) -> Result<(), StoreError> {
+        let result =
+            sqlx::query("UPDATE gateway_tokens SET revoked = 1 WHERE id = ? AND model_id = ?")
+                .bind(id)
+                .bind(model_id)
+                .execute(&self.pool)
+                .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub async fn model_usage(
+        &self,
+        model_id: &str,
+    ) -> Result<Vec<GatewayUsageSummary>, StoreError> {
+        self.model_profile(model_id).await?;
+        Ok(sqlx::query_as("SELECT run_id, model_id, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, COUNT(*) AS requests FROM gateway_usage WHERE model_id = ? GROUP BY run_id, model_id ORDER BY run_id")
+            .bind(model_id).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn gateway_usage(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<GatewayUsageSummary>, StoreError> {
+        self.run(run_id).await?;
+        Ok(sqlx::query_as("SELECT run_id, model_id, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, COUNT(*) AS requests FROM gateway_usage WHERE run_id = ? GROUP BY run_id, model_id ORDER BY model_id")
+            .bind(run_id)
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     pub async fn finish_job_attempt(
@@ -2828,25 +3080,96 @@ mod tests {
             )
             .await
             .unwrap();
+        for (username, kind) in [
+            ("maintainer", "human"),
+            ("other", "human"),
+            ("bot", "agent"),
+        ] {
+            store
+                .create_user(
+                    username,
+                    &CreateUserInput {
+                        username,
+                        display_name: username,
+                        kind,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let id = &pull_request.id;
+        let review = CreateReviewInput {
+            pull_request_id: id,
+            reviewer_id: "maintainer",
+            decision: "approve",
+            body: "looks good",
+            source_oid: "source",
+            target_oid: "target",
+        };
+        let forbidden = || panic!("must not update Git without approval");
         assert!(matches!(
-            store.merge_pull_request(&pull_request.id).await,
+            store
+                .merge_pull_request(id, "source", "target", forbidden)
+                .await,
             Err(StoreError::InvalidTransition(_))
         ));
+        assert!(store
+            .create_review(
+                "bot-review",
+                &CreateReviewInput {
+                    reviewer_id: "bot",
+                    ..review
+                }
+            )
+            .await
+            .is_err());
+        store.create_review("review-1", &review).await.unwrap();
+        for (source, target) in [("new", "target"), ("source", "new")] {
+            assert!(store
+                .merge_pull_request(id, source, target, forbidden)
+                .await
+                .is_err());
+        }
         store
             .create_review(
-                "review-1",
+                "review-2",
                 &CreateReviewInput {
-                    pull_request_id: &pull_request.id,
-                    reviewer: "maintainer",
-                    decision: "approve",
-                    body: "looks good",
+                    decision: "request_changes",
+                    ..review
                 },
             )
             .await
             .unwrap();
-        let merged = store.merge_pull_request(&pull_request.id).await.unwrap();
+        store
+            .create_review(
+                "review-3",
+                &CreateReviewInput {
+                    reviewer_id: "other",
+                    ..review
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .merge_pull_request(id, "source", "target", forbidden)
+            .await
+            .is_err());
+        store.create_review("review-4", &review).await.unwrap();
+        assert!(store
+            .merge_pull_request(id, "source", "target", || Err(StoreError::Conflict))
+            .await
+            .is_err());
+        assert_eq!(store.pull_request(id).await.unwrap().state, "open");
+        let merged = store
+            .merge_pull_request(id, "source", "target", || Ok("merged-oid".into()))
+            .await
+            .unwrap();
         assert_eq!(merged.state, "merged");
-        assert_eq!(store.reviews(&pull_request.id).await.unwrap().len(), 1);
+        assert!(store
+            .merge_pull_request(id, "source", "target", forbidden)
+            .await
+            .is_err());
+        assert_eq!(store.reviews(id).await.unwrap().len(), 4);
         drop(store);
         let _ = std::fs::remove_file(path);
     }
@@ -3311,6 +3634,131 @@ mod tests {
             .await
             .unwrap());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn gateway_tokens_persist_scope_budget_usage_and_revocation() {
+        let path =
+            std::env::temp_dir().join(format!("jewel-gateway-token-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await.unwrap();
+        store
+            .create_repository("repo-1", "acme", "api", "main", "private")
+            .await
+            .unwrap();
+        let task = store
+            .create_task(
+                "task-1",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "task",
+                    description: "desc",
+                    mode: "single",
+                    merge_policy: "auto",
+                    max_rework: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let run = store.create_run("run-1", &task.id).await.unwrap();
+        let model = store
+            .create_model_profile(
+                "model-1",
+                &CreateModelProfileInput {
+                    name: "mock",
+                    base_url: "http://127.0.0.1:1",
+                    model: "mock",
+                    protocol: "openai_compatible",
+                    scope: "instance",
+                    harness: "jewel-native@1",
+                    adaptation_status: "unadapted",
+                    api_key_last4: "",
+                    api_key_ciphertext: "",
+                },
+            )
+            .await
+            .unwrap();
+        let token = issue_gateway_token_for_test(&store, &model.id, &run.id).await;
+        let used = store
+            .authorize_gateway_token(&token, &run.id, &model.id, 10, 5)
+            .await
+            .unwrap();
+        assert_eq!(store.gateway_token("token-1").await.unwrap().used_input, 10);
+        assert!(store
+            .authorize_gateway_token(&token, "other-run", &model.id, 1, 1)
+            .await
+            .is_err());
+        let usage = store.gateway_usage(&run.id).await.unwrap();
+        assert_eq!(usage[0].input_tokens, 10);
+        for _ in 0..2 {
+            store.settle_gateway_usage(&used, 8, 2).await.unwrap();
+        }
+        let actual = store.model_usage(&model.id).await.unwrap();
+        assert_eq!((actual[0].input_tokens, actual[0].output_tokens), (8, 2));
+        assert!(store
+            .revoke_gateway_token("other", "token-1")
+            .await
+            .is_err());
+        let request = || store.authorize_gateway_token(&token, &run.id, &model.id, 92, 98);
+        let results = tokio::join!(request(), request());
+        assert!(matches!(
+            results,
+            (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))
+        ));
+        store
+            .revoke_gateway_token(&model.id, "token-1")
+            .await
+            .unwrap();
+        assert!(!store.gateway_token_is_valid(&token).await.unwrap());
+        let limits = IssueGatewayTokenInput {
+            model_id: &model.id,
+            run_id: &run.id,
+            ttl_seconds: 60,
+            input_budget: 500,
+            output_budget: 500,
+            requests_per_minute: 1,
+        };
+        store
+            .issue_gateway_token("token-2", "limited", &limits)
+            .await
+            .unwrap();
+        let request = || store.authorize_gateway_token("limited", &run.id, &model.id, 1, 1);
+        assert!(matches!(
+            tokio::join!(request(), request()),
+            (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))
+        ));
+        store
+            .transition_run(&run.id, jewel_core::RunState::Cancelled, "stop")
+            .await
+            .unwrap();
+        assert!(!store.gateway_token_is_valid("limited").await.unwrap());
+        assert!(matches!(request().await, Err(StoreError::NotFound)));
+        assert!(store
+            .issue_gateway_token("token-3", "late", &limits)
+            .await
+            .is_err());
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    async fn issue_gateway_token_for_test(store: &Store, model_id: &str, run_id: &str) -> String {
+        let token = "test-gateway-token";
+        store
+            .issue_gateway_token(
+                "token-1",
+                token,
+                &IssueGatewayTokenInput {
+                    model_id,
+                    run_id,
+                    ttl_seconds: 900,
+                    input_budget: 100,
+                    output_budget: 100,
+                    requests_per_minute: 10,
+                },
+            )
+            .await
+            .unwrap();
+        token.into()
     }
 
     #[tokio::test]

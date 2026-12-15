@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Grants are per human and per host. A manager can delegate operational
+//! rights, but only the instance administrator can appoint another manager.
+use super::{
+    AuthUserRecord, DeploymentRecord, ServerRecord, SqlitePool, Store, StoreError, UserRecord,
+};
+use serde::{Deserialize, Serialize};
+
+pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS server_grants(
+        server_id TEXT NOT NULL REFERENCES servers(id), user_id TEXT NOT NULL REFERENCES users(id),
+        manage INTEGER NOT NULL, operate INTEGER NOT NULL, can_use INTEGER NOT NULL, deploy INTEGER NOT NULL,
+        PRIMARY KEY(server_id,user_id))").execute(pool).await?;
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS personal_runs AS
+        SELECT r.id AS run_id,u.id AS user_id FROM runs r JOIN tasks t ON t.id=r.task_id
+        JOIN repositories p ON p.id=t.repository_id JOIN users u ON u.username=p.owner
+        WHERE u.kind='human' AND NOT EXISTS(SELECT 1 FROM organizations o WHERE o.slug=p.owner)",
+    )
+    .execute(pool)
+    .await?;
+    for (table, ddl) in [
+        (
+            "jobs",
+            "ALTER TABLE jobs ADD COLUMN delegated_by TEXT REFERENCES users(id)",
+        ),
+        (
+            "agent_dispatch",
+            "ALTER TABLE agent_dispatch ADD COLUMN delegated_by TEXT REFERENCES users(id)",
+        ),
+        (
+            "run_releases",
+            "ALTER TABLE run_releases ADD COLUMN delegated_by TEXT REFERENCES users(id)",
+        ),
+    ] {
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='delegated_by')",
+        )
+        .bind(table)
+        .fetch_one(pool)
+        .await?
+        {
+            sqlx::query(ddl).execute(pool).await?;
+        }
+    }
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS authorized_run_servers AS
+        SELECT p.run_id,p.user_id,g.server_id,g.can_use,g.deploy FROM personal_runs p
+        JOIN server_grants g ON g.user_id=p.user_id WHERE g.can_use OR g.deploy",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE VIEW IF NOT EXISTS authorized_jobs AS
+        SELECT j.* FROM jobs j WHERE j.delegated_by IS NULL OR EXISTS(
+            SELECT 1 FROM authorized_run_servers a WHERE a.run_id=j.run_id AND a.user_id=j.delegated_by
+            AND a.can_use AND (j.runner_server_id IS NULL OR j.runner_server_id=a.server_id))")
+        .execute(pool).await?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct ServerGrant {
+    pub user_id: String,
+    pub manage: bool,
+    pub operate: bool,
+    pub can_use: bool,
+    pub deploy: bool,
+}
+
+impl Store {
+    pub async fn create_member(
+        &self,
+        actor: &AuthUserRecord,
+        username: &str,
+    ) -> Result<(UserRecord, String), StoreError> {
+        if !actor.is_superadmin || actor.must_change_password {
+            return Err(StoreError::Forbidden);
+        }
+        super::validate_name(username, "username")?;
+        if username.len() < 3 {
+            return Err(StoreError::InvalidValue("username".into()));
+        }
+        let id = uuid::Uuid::now_v7().to_string();
+        let password = super::random_token(24);
+        let hash = super::hash_password(&password)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Never assign an existing repository namespace to a new login.
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO users(id,username,display_name,kind) SELECT ?,?,?,'human'
+            WHERE NOT EXISTS(SELECT 1 FROM repositories WHERE owner=? COLLATE NOCASE)
+            AND NOT EXISTS(SELECT 1 FROM organizations WHERE slug=? COLLATE NOCASE)
+            AND NOT EXISTS(SELECT 1 FROM users WHERE username=? COLLATE NOCASE)",
+        )
+        .bind(&id)
+        .bind(username)
+        .bind(username)
+        .bind(username)
+        .bind(username)
+        .bind(username)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query("INSERT INTO auth_accounts(user_id,password_hash) VALUES(?,?)")
+            .bind(&id)
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
+            .bind(
+                serde_json::json!({"kind":"member.created","actor":actor.user.id,"user_id":id})
+                    .to_string(),
+            )
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((self.user(&id).await?, password))
+    }
+
+    pub async fn grant_candidates(&self) -> Result<Vec<UserRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT u.* FROM users u JOIN auth_accounts a ON a.user_id=u.id WHERE NOT u.is_superadmin AND u.kind='human' ORDER BY u.username").fetch_all(&self.pool).await?)
+    }
+
+    pub async fn visible_runs(
+        &self,
+        member: Option<&AuthUserRecord>,
+    ) -> Result<Vec<super::RunRecord>, StoreError> {
+        let Some(user) = member else {
+            return self.runs().await;
+        };
+        Ok(sqlx::query_as("SELECT r.* FROM runs r JOIN personal_runs p ON p.run_id=r.id WHERE p.user_id=? ORDER BY r.created_at DESC").bind(&user.user.id).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn visible_jobs(
+        &self,
+        run: &str,
+        member: Option<&AuthUserRecord>,
+    ) -> Result<Vec<super::JobRecord>, StoreError> {
+        let Some(user) = member else {
+            return self.jobs_for_run(run).await;
+        };
+        Ok(sqlx::query_as("SELECT * FROM authorized_jobs WHERE run_id=? AND delegated_by=? ORDER BY created_at,job_key").bind(run).bind(&user.user.id).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn visible_models(
+        &self,
+        member: Option<&AuthUserRecord>,
+    ) -> Result<Vec<super::ModelProfileRecord>, StoreError> {
+        let Some(user) = member else {
+            return self.model_profiles().await;
+        };
+        Ok(sqlx::query_as("SELECT m.id,m.name,'' AS base_url,m.model,m.protocol,m.scope,m.harness,m.adaptation_status,'' AS api_key_last4
+            FROM model_profiles m WHERE EXISTS (SELECT 1 FROM repository_models b JOIN repositories r ON r.id=b.repository_id
+            WHERE b.model_id=m.id AND r.owner=? AND NOT EXISTS(SELECT 1 FROM organizations WHERE slug=r.owner)) ORDER BY m.name")
+            .bind(&user.user.username).fetch_all(&self.pool).await?)
+    }
+    pub async fn visible_servers(
+        &self,
+        auth: Option<&AuthUserRecord>,
+    ) -> Result<Vec<ServerRecord>, StoreError> {
+        let Some(user) = auth else { return Ok(vec![]) };
+        if user.is_superadmin {
+            return self.servers().await;
+        }
+        Ok(sqlx::query_as("SELECT s.*,p.last_probe,p.probed_at,json_object('user_id',g.user_id,'manage',json(iif(g.manage,'true','false')),'operate',json(iif(g.operate,'true','false')),'can_use',json(iif(g.can_use,'true','false')),'deploy',json(iif(g.deploy,'true','false'))) AS permissions
+            FROM server_grants g JOIN servers s ON s.id=g.server_id LEFT JOIN server_probes p ON p.server_id=s.id
+            WHERE g.user_id=? ORDER BY s.name").bind(&user.user.id).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn visible_deployments(
+        &self,
+        auth: Option<&AuthUserRecord>,
+    ) -> Result<Vec<DeploymentRecord>, StoreError> {
+        // The instance automation token retains read access for release monitoring.
+        let Some(user) = auth.filter(|u| !u.is_superadmin) else {
+            return self.deployments().await;
+        };
+        Ok(sqlx::query_as("SELECT d.* FROM deployments d JOIN server_grants g ON g.server_id=d.server_id
+            WHERE g.user_id=? AND (g.operate OR g.manage OR (g.deploy AND EXISTS(SELECT 1 FROM personal_runs p WHERE p.run_id=d.run_id AND p.user_id=g.user_id))) ORDER BY d.created_at DESC")
+            .bind(&user.user.id).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn server_grant(&self, server: &str, user: &str) -> Result<ServerGrant, StoreError> {
+        sqlx::query_as("SELECT * FROM server_grants WHERE server_id=? AND user_id=?")
+            .bind(server)
+            .bind(user)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::Forbidden)
+    }
+
+    pub async fn server_grants(
+        &self,
+        server: &str,
+        actor: &AuthUserRecord,
+    ) -> Result<Vec<ServerGrant>, StoreError> {
+        if !actor.is_superadmin && !self.server_grant(server, &actor.user.id).await?.manage {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(
+            sqlx::query_as("SELECT * FROM server_grants WHERE server_id=? ORDER BY user_id")
+                .bind(server)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn set_server_grant(
+        &self,
+        server: &str,
+        actor: &AuthUserRecord,
+        grant: &ServerGrant,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = &grant.user_id;
+        if !actor.is_superadmin {
+            let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM server_grants WHERE server_id=? AND user_id=? AND manage)
+                AND NOT EXISTS(SELECT 1 FROM server_grants WHERE server_id=? AND user_id=? AND manage)")
+                .bind(server).bind(&actor.user.id).bind(server).bind(user).fetch_one(&mut *tx).await?;
+            if !allowed || grant.manage || user == &actor.user.id {
+                return Err(StoreError::Forbidden);
+            }
+        }
+        let role:String=sqlx::query_scalar("SELECT s.role FROM servers s JOIN users u ON u.id=? AND u.kind='human' AND NOT u.is_superadmin JOIN auth_accounts a ON a.user_id=u.id WHERE s.id=?")
+            .bind(user).bind(server).fetch_optional(&mut *tx).await?.ok_or(StoreError::NotFound)?;
+        if (grant.can_use && role != "worker") || (grant.deploy && role != "deploy") {
+            return Err(StoreError::InvalidValue("server role".into()));
+        }
+        if grant.manage || grant.operate || grant.can_use || grant.deploy {
+            sqlx::query("INSERT INTO server_grants(server_id,user_id,manage,operate,can_use,deploy) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(server_id,user_id) DO UPDATE SET manage=excluded.manage,operate=excluded.operate,can_use=excluded.can_use,deploy=excluded.deploy")
+                .bind(server).bind(user).bind(grant.manage).bind(grant.operate).bind(grant.can_use).bind(grant.deploy).execute(&mut *tx).await?;
+        } else {
+            sqlx::query("DELETE FROM server_grants WHERE server_id=? AND user_id=?")
+                .bind(server)
+                .bind(user)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if !grant.can_use {
+            // Invalidate the attempt in this transaction. A rapid re-grant must
+            // never revive an old checkout token, lease or pending Git publish.
+            sqlx::query(
+                "UPDATE jobs SET state='cancelled',error='worker access revoked',
+                finished_at=CURRENT_TIMESTAMP,heartbeat_at=NULL
+                WHERE runner_server_id=? AND delegated_by=? AND state='running'",
+            )
+            .bind(server)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+            let active: Vec<String> = sqlx::query_scalar(
+                "SELECT run_id FROM agent_dispatch WHERE worker=? AND delegated_by=? AND phase='running'",
+            ).bind(server).bind(user).fetch_all(&mut *tx).await?;
+            for run in active {
+                Self::transition_in(
+                    &mut tx,
+                    &run,
+                    jewel_core::RunState::NeedsHuman,
+                    "worker access revoked",
+                )
+                .await?;
+            }
+        }
+        if !grant.deploy {
+            sqlx::query(
+                "DELETE FROM run_releases WHERE server_id=? AND delegated_by=? AND phase='bound'",
+            )
+            .bind(server)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("INSERT INTO audit_log(event) VALUES(?)").bind(serde_json::json!({"kind":"server.grant","actor":actor.user.id,"server_id":server,"grant":grant}).to_string()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn check_run_server(
+        &self,
+        run: &str,
+        user: &str,
+        server: Option<&str>,
+        deploy: bool,
+    ) -> Result<(), StoreError> {
+        let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM authorized_run_servers WHERE run_id=? AND user_id=? AND (? IS NULL OR server_id=?) AND CASE WHEN ? THEN deploy ELSE can_use END)")
+            .bind(run).bind(user).bind(server).bind(server).bind(deploy).fetch_one(&self.pool).await?;
+        if !allowed {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(())
+    }
+
+    pub async fn check_job_owner(&self, job: &str, user: &str) -> Result<(), StoreError> {
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM authorized_jobs WHERE id=? AND delegated_by=?)",
+        )
+        .bind(job)
+        .bind(user)
+        .fetch_one(&self.pool)
+        .await?;
+        if !allowed {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(())
+    }
+
+    pub async fn check_dispatch_owner(&self, run: &str, user: &str) -> Result<(), StoreError> {
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM personal_runs p
+            JOIN agent_dispatch a ON a.run_id=p.run_id AND a.delegated_by=p.user_id
+            WHERE p.run_id=? AND p.user_id=?)",
+        )
+        .bind(run)
+        .bind(user)
+        .fetch_one(&self.pool)
+        .await?;
+        if !allowed {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(())
+    }
+}

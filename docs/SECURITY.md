@@ -47,6 +47,13 @@ secrets. The offline OAuth and import fixtures check their own credentials.
   default branch and `main`. Hidden refs are not an object confidentiality boundary.
 * Agent tool policy, prompt data filtering, checkpoint redaction, host-key
   confirmation, and bubblewrap-before-Docker selection are explicit policies.
+* Grants are per host and human account, denied by default. Grant changes and
+  audit entries commit together. Delegated execution requires a personal repository
+  and is checked again at dispatch and before starting a release. Grants control
+  scheduling, not OS isolation: jobs and deployments can run repository commands
+  as the SSH account. Only delegate to people trusted with that account and
+  its files, network and socket privileges. Use separate hosts for different
+  trust domains. A server manager can grant these rights to others.
 * Keep deployment nodes separate from job workers. Only the deployment node
   needs access to a Docker socket. The node checks managed labels and container
   identity before changing a resource; trust administrators of that Engine.

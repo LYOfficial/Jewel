@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Server grants, personal repository boundaries and first sign-in on a disposable instance."""
+import json
+import runpy
+import secrets
+import sqlite3
+import subprocess
+from contextlib import closing
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+fixture = runpy.run_path(str(ROOT / 'scripts/test-oauth.py'))
+api = fixture['api']
+m = json.loads((ROOT / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
+
+
+def exercise(directory, admin, password, browser):
+    base = api.__globals__['base']
+    static = fixture['STATIC']
+    worker, target = [api('servers', dict(name=role, role=role, host='localhost', user='demo'), admin, 201)['id']
+                      for role in ('worker', 'deploy')]
+    permissions = 'servers/' + worker + '/permissions'
+    deploy_permissions = 'servers/' + target + '/permissions'
+    errors = []
+
+    def login(name, secret):
+        page = browser.new_page(viewport={'width': 375, 'height': 812})
+        page.on('pageerror', lambda e: errors.append(str(e)))
+        page.goto(base)
+        page.locator('[autocomplete=username]').fill(name)
+        page.locator('[autocomplete=current-password]').fill(secret)
+        page.get_by_role('button', name=m['signIn'], exact=True).click()
+        return page
+
+    page = login('admin', password)
+    page.locator('aside nav').wait_for(state='attached')
+    page.goto(base + '/#/admin')
+    page.get_by_label(m['username'], exact=True).fill('alice')
+    with page.expect_response(base + '/api/v1/admin/members') as created:
+        page.get_by_role('button', name=m['createMember']).click()
+    assert created.value.status == 201 and created.value.headers['cache-control'] == 'no-store'
+    alice = created.value.json()['user']['id']
+    initial = page.locator('section [role=status] code').inner_text()
+    account = dict(username='alice', password=initial)
+    old = api('auth/login', account)['token']
+    assert api('auth/me', token=old)['identity']['must_change_password']
+    api('bootstrap', token=old, status=403)
+    api('auth/change-password', dict(username='renamed', password=secrets.token_hex(16)), old, 403)
+    member = login('alice', initial)
+    expect(member.locator('input[readonly]')).to_have_value('alice')
+    member.reload()
+    expect(member.locator('input[readonly]')).to_have_value('alice')
+    secret = secrets.token_hex(16)
+    member.locator('form input[type=password]').fill(secret)
+    member.get_by_role('button', name=m['saveNewCredentials']).click()
+    member.locator('aside nav').wait_for(state='attached')
+    expect(member.locator('a[href="#/admin"]')).to_have_count(0)
+    api('auth/me', token=old, status=401)
+    user = api('auth/login', dict(username='alice', password=secret))['token']
+    for actor in (user, static):
+        api('admin/members', dict(username='other'), actor, 403)
+        api(permissions, token=actor, status=403)
+    api('admin/members', dict(username='ALICE'), admin, 409)
+    api('organizations', dict(name='Alice', slug='alice'), admin, 400)
+    bob = api('admin/members', dict(username='bob'), admin, 201)
+    manager = api('auth/login', dict(username='bob', password=bob['initial_password']))['token']
+    api('auth/change-password', dict(username='bob', password=secrets.token_hex(16)), manager)
+    bob_id = bob['user']['id']
+    print('Mobile account creation, first sign-in, fixed username, other session invalidation OK')
+
+    def grant(uid, **rights):
+        return dict(dict(user_id=uid, manage=False, operate=False, can_use=False, deploy=False), **rights)
+
+    for path in ('users', 'organizations', 'admin/oauth', 'proxy'):
+        api(path, token=user, status=403)
+    api('repositories', dict(owner='bob', name='demo'), user, 403)
+    api('repositories', dict(owner='bob', name='demo', visibility='private'), manager, 201)
+    api('repositories', dict(owner='alice', name='demo', visibility='private'), user, 201)
+    api('repositories/bob/demo/tree', token=user, status=403)
+    model = api('models', dict(name='local', model='demo', base_url='https://fixture.invalid/v1',
+                               api_key=secrets.token_hex(16)), admin, 201)['id']
+    api('models/' + model + '/usage', token=user, status=403)
+    snapshot = api('bootstrap', token=user)
+    assert all(snapshot[k] == [] for k in ('models', 'users', 'organizations', 'servers'))
+    assert [r['owner'] for r in snapshot['repositories']] == ['alice']
+    with urlopen(Request(base + '/api/v1/repositories/alice/demo/models', json.dumps(dict(coder=model)).encode(),
+                         {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + admin}, method='PUT')) as r:
+        assert r.status == 200
+    linked, = api('models', token=user)['items']
+    assert linked['id'] == model and not linked['api_key_last4'] and not linked['base_url']
+    assert api('bootstrap', token=manager)['models'] == []
+    task = api('tasks', dict(owner='alice', repository='demo', title='Build'), user, 201)['id']
+    run = api('tasks/' + task + '/runs', {}, user, 201)['id']
+    path = 'runs/' + run
+    for resource in ('tasks/' + task, path, path + '/events', path + '/jobs', path + '/models', path + '/release'):
+        api(resource, token=manager, status=403)
+    api(path + '/dispatch', {}, user, 403)
+    api(path + '/release', dict(server_id=target), user, 403)
+    api(path + '/workflow', {}, user, 403)
+    assert api(path, token=user)['can_control'] is False
+    api(path + '/transition', dict(state='Queued', message='queue'), user, 403)
+    api(permissions, grant(alice, deploy=True), admin, 400)
+    api(deploy_permissions, grant(alice, can_use=True), admin, 400)
+    api(permissions, grant(bob_id, manage=True), admin)
+    api(permissions, grant(bob_id, operate=True), manager, 403)
+    api(permissions, grant(alice, manage=True), manager, 403)
+    api(permissions, grant(alice, operate=True), manager)
+    api('servers/' + worker + '/probe', {}, user, 409)
+    api('servers/' + worker + '/install-node', dict(confirm=True), user, 403)
+    api('servers/' + worker + '/docker', dict(method='info'), manager, 403)
+    api('servers/' + worker + '/install-node', dict(confirm=False), manager, 400)
+    api(path + '/dispatch', {}, user, 403)
+    api(permissions, grant(alice), manager)
+    print('Cross-account repository, model, run and manager boundaries OK')
+
+    page.goto(base + '/#/servers')
+    page.get_by_role('button', name=m['serverPermissions']).first.click()
+    selector = page.get_by_label(m['grantMember'])
+    selector.select_option(alice)
+    if page.get_by_label(m['grantUse']).count() == 0:
+        page.get_by_role('button', name=m['serverPermissions']).first.click()
+        page.get_by_role('button', name=m['serverPermissions']).last.click()
+        selector.select_option(alice)
+    page.get_by_label(m['grantUse']).check()
+    page.get_by_role('button', name=m['saveChanges'], exact=True).click()
+    expect(page.get_by_text(m['grantSaved'])).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    member.goto(base + '/#/servers')
+    member.reload()
+    expect(member.get_by_text(m['rightUse'], exact=True)).to_be_visible()
+    expect(member.get_by_role('button', name=m['serverPermissions'])).to_have_count(0)
+    api('servers/' + worker + '/probe', {}, user, 403)
+    workflow = dict(workflow='name: CI\njobs:\n  build:\n    steps:\n      - run: echo ok\n')
+    api(path + '/jobs', dict(workflow, trust_level='postsubmit'), user, 403)
+    api(path + '/jobs', dict(workflow, runner_server_id=target), user, 403)
+    job = 'jobs/' + api(path + '/jobs', workflow, user, 201)['items'][0]['id']
+    api(job + '/logs', token=user)
+    api(job + '/logs', token=manager, status=403)
+    api(job + '/artifacts', token=manager, status=403)
+    api(path + '/dispatch', {}, user, 202)
+    assert api(path, token=user)['can_control'] is True
+    api(path + '/transition', dict(state='Working', message='start'), user, 403)
+    api(path + '/takeover', dict(holder='bob', lease_seconds=60), user, 403)
+    page.get_by_role('button', name=m['revokeServer']).click()
+    expect(page.get_by_role('button', name=m['revokeServer'])).to_have_count(0)
+    for suffix in ('', '/logs', '/logs/stream', '/artifacts'):
+        api(job + suffix, token=user, status=403)
+    assert api(path + '/jobs', token=user)['items'] == []
+    assert len(api(path + '/jobs', token=static)['items']) == 1
+    assert not errors, errors
+    print('Mobile grant and revoke, delegated presubmit and log visibility OK')
+
+    # Publish a real default branch to the disposable bare repo. No deployment is executed.
+    source = directory / 'seed'
+    (source / '.jewel').mkdir(parents=True)
+    config = Path('scripts/demo-service/.jewel/jewel.yml')
+    (source / '.jewel/jewel.yml').write_bytes((ROOT / config).read_bytes())
+    for args in [('init', '-qb', 'main'), ('add', '.'), ('-c', 'user.name=Demo', '-c', 'user.email=test@example.org',
+                  'commit', '-qm', 'seed'), ('push', '-q', directory / 'repos/alice/demo.git', 'main')]:
+        subprocess.run(['git', *args], cwd=source, check=True)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE servers SET host_key_confirmed=1,status='ready' WHERE id=?", (target,))
+    api(deploy_permissions, grant(alice, deploy=True), admin)
+    api('servers/' + target + '/docker', dict(method='info'), user, 403)
+    api('deployments', {}, user, 403)
+    api(path + '/release', dict(server_id=target), user)
+    assert api(path + '/release', token=user)['phase'] == 'bound'
+    api(deploy_permissions, grant(alice), admin)
+    api(path + '/release', token=admin, status=404)
+    print('Managed release binding and pre-merge revocation OK')
+
+
+if __name__ == '__main__':
+    with fixture['instance']() as instance, sync_playwright() as playwright:
+        chrome = playwright.chromium.launch(channel='chrome')
+        try:
+            exercise(*instance, chrome)
+        finally:
+            chrome.close()

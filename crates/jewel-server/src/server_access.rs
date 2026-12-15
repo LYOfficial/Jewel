@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use jewel_store::{AuthUserRecord, ServerGrant};
+
+pub(super) type Session = Option<axum::Extension<AuthUserRecord>>;
+
+pub(super) fn member(session: &Session) -> Option<&AuthUserRecord> {
+    session.as_deref().filter(|u| !u.is_superadmin)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Member {
+    username: String,
+}
+
+pub(super) async fn invite(
+    State(store): State<Store>,
+    auth: Session,
+    Json(request): Json<Member>,
+) -> Response {
+    let Some(actor) = auth else {
+        return store_error(StoreError::Forbidden);
+    };
+    match store.create_member(&actor, &request.username).await {
+        Ok((user, password)) => (
+            StatusCode::CREATED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"user":user,"initial_password":password})),
+        )
+            .into_response(),
+        Err(StoreError::Conflict) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"namespace_taken"})),
+        )
+            .into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+pub(super) async fn list(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: Session,
+) -> Result<Json<serde_json::Value>, Response> {
+    let actor = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
+    let items = store
+        .server_grants(&id, &actor)
+        .await
+        .map_err(store_error)?;
+    let users = store.grant_candidates().await.map_err(store_error)?;
+    Ok(Json(json!({"items":items,"users":users})))
+}
+
+pub(super) async fn save(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: Session,
+    Json(grant): Json<ServerGrant>,
+) -> Result<Json<ServerGrant>, Response> {
+    let actor = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
+    store
+        .set_server_grant(&id, &actor, &grant)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(grant))
+}
+
+// Static automation retains its existing job routes. Server administration
+// and raw deployment commands always require an identified administrator.
+pub(super) async fn authorize(
+    store: &Store,
+    auth: Option<&AuthUserRecord>,
+    path: &str,
+    write: bool,
+) -> Result<(), StoreError> {
+    let Some(route) = path.strip_prefix("/api/v1/") else {
+        return Ok(());
+    };
+    if auth.is_some_and(|a| a.is_superadmin) {
+        return Ok(());
+    }
+    let parts: Vec<_> = route.split('/').collect();
+    match parts.as_slice() {
+        ["servers", id, action @ ("probe" | "install-node" | "docker")] => {
+            let user = auth.ok_or(StoreError::Forbidden)?;
+            let grant = store.server_grant(id, &user.user.id).await?;
+            let ok = match *action {
+                "install-node" => grant.manage,
+                "docker" => grant.operate,
+                _ => grant.manage || grant.operate,
+            };
+            return if ok {
+                Ok(())
+            } else {
+                Err(StoreError::Forbidden)
+            };
+        }
+        ["servers", _, "permissions"] if auth.is_some() => return Ok(()),
+        ["servers" | "deployments", ..] if write => return Err(StoreError::Forbidden),
+        _ => {}
+    }
+    let Some(user) = auth else { return Ok(()) };
+    // Canonical resource IDs only. Bind member requests to the same personal
+    // namespace as the scheduler, including indirect access via a PR or job.
+    if route.contains('%') {
+        return Err(StoreError::Forbidden);
+    }
+    let owner = &user.user.username;
+    let authorized = match parts.as_slice() {
+        ["jobs", id, ..] => return store.check_job_owner(id, &user.user.id).await,
+        ["repositories", namespace, _, "models"] => !write && *namespace == owner,
+        ["repositories", namespace, name, ..] => {
+            store
+                .git_access(&user.user.id, namespace, name, write)
+                .await?
+        }
+        ["tasks", id, ..] => store.task(id).await?.repository_owner == *owner,
+        ["runs", _, "workflow" | "checkpoints" | "auto-merge"] if write => false,
+        ["runs", id, "takeover" | "transition", ..] if write => {
+            return store.check_dispatch_owner(id, &user.user.id).await;
+        }
+        ["runs", id, ..] => store.task_for_run(id).await?.repository_owner == *owner,
+        ["issues", id, ..] => store.issue(id).await?.repository_owner == *owner,
+        ["pull-requests", id, ..] => store.pull_request(id).await?.repository_owner == *owner,
+        ["status" | "bootstrap" | "models" | "servers" | "deployments" | "runs"] => !write,
+        ["tasks" | "repositories" | "pull-requests"] => true,
+        ["auth" | "git-keys" | "ssh-keys" | "external-identities" | "import-jobs", ..] => true,
+        _ => false,
+    };
+    if !authorized {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(())
+}

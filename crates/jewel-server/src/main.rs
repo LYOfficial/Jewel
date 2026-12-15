@@ -70,6 +70,7 @@ mod proxy;
 mod relay;
 mod releases;
 mod reviewer;
+mod server_access;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -194,6 +195,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/auth/change-password", post(auth_change_password))
         .route("/api/v1/audit", post(audit))
         .route("/api/v1/users", get(list_users).post(create_user))
+        .route("/api/v1/admin/members", post(server_access::invite))
         .route("/api/v1/external-identities", get(oauth::links))
         .route(
             "/api/v1/external-identities/{provider}/unlink",
@@ -330,6 +332,10 @@ async fn serve() -> Result<()> {
             post(enrollment::install_node),
         )
         .route("/api/v1/servers/{id}/docker", post(server_docker))
+        .route(
+            "/api/v1/servers/{id}/permissions",
+            get(server_access::list).post(server_access::save),
+        )
         .route("/api/v1/models", get(list_models).post(create_model))
         .route(
             "/api/v1/repositories/{owner}/{repo}/models",
@@ -481,7 +487,10 @@ async fn require_api_token(
             if session_auth
                 .as_ref()
                 .is_some_and(|user| user.must_change_password)
-                && request.uri().path() != "/api/v1/auth/change-password"
+                && !matches!(
+                    request.uri().path(),
+                    "/api/v1/auth/change-password" | "/api/v1/auth/me"
+                )
             {
                 return (
                     StatusCode::FORBIDDEN,
@@ -515,25 +524,15 @@ async fn require_api_token(
                 )
                     .into_response();
             }
-            // A deployment account may control a local Engine. Enrolling that host
-            // as a worker or submitting a raw plan must require the same authority.
-            let path = request.uri().path();
-            if request.method() == axum::http::Method::POST
-                && ["/api/v1/servers", "/api/v1/deployments"]
-                    .iter()
-                    .any(|base| {
-                        path == *base
-                            || path
-                                .strip_prefix(base)
-                                .is_some_and(|rest| rest.starts_with('/'))
-                    })
-                && !session_auth.as_ref().is_some_and(|auth| auth.is_superadmin)
+            if let Err(error) = server_access::authorize(
+                &store,
+                session_auth.as_ref(),
+                request.uri().path(),
+                !request.method().is_safe(),
+            )
+            .await
             {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error":"需要超级管理员登录"})),
-                )
-                    .into_response();
+                return store_error(error);
             }
             if let Some(auth) = session_auth {
                 request.extensions_mut().insert(auth);
@@ -619,38 +618,58 @@ async fn bootstrap(
     axum::Extension(status): axum::Extension<serde_json::Value>,
     identity: Option<axum::Extension<jewel_store::AuthUserRecord>>,
 ) -> Response {
+    let member = server_access::member(&identity);
     let rows = tokio::try_join!(
         store.repositories(),
         store.tasks(),
-        store.runs(),
-        store.servers(),
-        store.model_profiles(),
-        store.deployments(),
+        store.visible_runs(server_access::member(&identity)),
+        store.visible_servers(identity.as_deref()),
+        store.visible_models(member),
+        store.visible_deployments(identity.as_deref()),
         store.pull_requests(),
-        store.users(),
-        store.organizations()
+        async {
+            if member.is_some() {
+                Ok(vec![])
+            } else {
+                store.users().await
+            }
+        },
+        async {
+            if member.is_some() {
+                Ok(vec![])
+            } else {
+                store.organizations().await
+            }
+        }
     );
     match rows {
         Ok((
-            repositories,
-            tasks,
+            mut repositories,
+            mut tasks,
             runs,
             servers,
             models,
             deployments,
-            pulls,
+            mut pulls,
             users,
             organizations,
-        )) => (
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(
-                json!({"identity":identity.map(|auth| auth.0), "status":status,
+        )) => {
+            if let Some(user) = server_access::member(&identity) {
+                repositories.retain(|r| r.owner == user.user.username);
+                tasks.retain(|t| t.repository_owner == user.user.username);
+                pulls.retain(|p| p.repository_owner == user.user.username);
+            }
+            (
+                [(header::CACHE_CONTROL, "private, no-store")],
+                Json(
+                    json!({"identity":identity.map(|auth| auth.0), "status":status,
                 "repositories":repositories, "tasks":tasks, "runs":runs, "servers":servers,
                 "models":models, "deployments":deployments, "pullRequests":pulls,
                 "users":users, "organizations":organizations}),
-            ),
-        )
-            .into_response(),
+                ),
+            )
+                .into_response()
+        }
         Err(error) => store_error(error),
     }
 }
@@ -715,7 +734,7 @@ async fn auth_change_password(
         Err(error) => return store_error(error),
     };
     match store
-        .update_credentials(&user.id, &request.username, &request.password)
+        .change_credentials(&user.id, &request.username, &request.password, Some(token))
         .await
     {
         Ok(user) => (
@@ -1264,17 +1283,29 @@ fn git_edit_error(error: GitError) -> Response {
     (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
-async fn list_repositories(State(store): State<Store>) -> impl IntoResponse {
+async fn list_repositories(
+    State(store): State<Store>,
+    auth: server_access::Session,
+) -> impl IntoResponse {
     match store.repositories().await {
-        Ok(repositories) => (StatusCode::OK, Json(json!({"items": repositories}))).into_response(),
+        Ok(mut repositories) => {
+            if let Some(user) = server_access::member(&auth) {
+                repositories.retain(|r| r.owner == user.user.username);
+            }
+            Json(json!({"items": repositories})).into_response()
+        }
         Err(error) => store_error(error),
     }
 }
 
 async fn create_repository(
     State(store): State<Store>,
+    auth: server_access::Session,
     Json(request): Json<CreateRepositoryRequest>,
 ) -> impl IntoResponse {
+    if server_access::member(&auth).is_some_and(|u| u.user.username != request.owner) {
+        return store_error(StoreError::Forbidden);
+    }
     let _guard = imports::INSTALL.lock().await;
     let id = uuid::Uuid::now_v7().to_string();
     let database_path = data_path();
@@ -1488,8 +1519,11 @@ fn default_server_capacity() -> i64 {
     1
 }
 
-async fn list_servers(State(store): State<Store>) -> impl IntoResponse {
-    match store.servers().await {
+async fn list_servers(
+    State(store): State<Store>,
+    auth: server_access::Session,
+) -> impl IntoResponse {
+    match store.visible_servers(auth.as_deref()).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
     }
@@ -1597,13 +1631,10 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
 async fn server_docker(
     State(store): State<Store>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
     Json(request): Json<DockerActionRequest>,
 ) -> impl IntoResponse {
-    let actor = match superadmin_id(&store, &headers).await {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
+    let actor = auth.user.id;
     let method = match normalize_docker_method(&request.method) {
         Some(method) => method,
         None => {
@@ -1900,8 +1931,11 @@ async fn run_models(State(store): State<Store>, Path(id): Path<String>) -> Respo
     }
 }
 
-async fn list_models(State(store): State<Store>) -> impl IntoResponse {
-    match store.model_profiles().await {
+async fn list_models(
+    State(store): State<Store>,
+    auth: server_access::Session,
+) -> impl IntoResponse {
+    match store.visible_models(server_access::member(&auth)).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
     }
@@ -2249,9 +2283,14 @@ fn default_rework() -> u8 {
     2
 }
 
-async fn list_tasks(State(store): State<Store>) -> impl IntoResponse {
+async fn list_tasks(State(store): State<Store>, auth: server_access::Session) -> impl IntoResponse {
     match store.tasks().await {
-        Ok(tasks) => (StatusCode::OK, Json(json!({"items": tasks}))).into_response(),
+        Ok(mut tasks) => {
+            if let Some(user) = server_access::member(&auth) {
+                tasks.retain(|t| t.repository_owner == user.user.username);
+            }
+            Json(json!({"items":tasks})).into_response()
+        }
         Err(error) => store_error(error),
     }
 }
@@ -2265,8 +2304,12 @@ async fn get_task(State(store): State<Store>, Path(id): Path<String>) -> Respons
 
 async fn create_task(
     State(store): State<Store>,
+    auth: server_access::Session,
     Json(request): Json<CreateTaskRequest>,
 ) -> impl IntoResponse {
+    if server_access::member(&auth).is_some_and(|u| u.user.username != request.owner) {
+        return store_error(StoreError::Forbidden);
+    }
     let id = uuid::Uuid::now_v7().to_string();
     match store
         .create_task(
@@ -2301,17 +2344,29 @@ struct CreatePullRequestRequest {
     target_branch: String,
 }
 
-async fn list_pull_requests(State(store): State<Store>) -> impl IntoResponse {
+async fn list_pull_requests(
+    State(store): State<Store>,
+    auth: server_access::Session,
+) -> impl IntoResponse {
     match store.pull_requests().await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Ok(mut items) => {
+            if let Some(user) = server_access::member(&auth) {
+                items.retain(|p| p.repository_owner == user.user.username);
+            }
+            Json(json!({"items":items})).into_response()
+        }
         Err(error) => store_error(error),
     }
 }
 
 async fn create_pull_request(
     State(store): State<Store>,
+    auth: server_access::Session,
     Json(request): Json<CreatePullRequestRequest>,
 ) -> impl IntoResponse {
+    if server_access::member(&auth).is_some_and(|u| u.user.username != request.owner) {
+        return store_error(StoreError::Forbidden);
+    }
     let id = uuid::Uuid::now_v7().to_string();
     match store
         .create_pull_request(
@@ -2517,16 +2572,27 @@ async fn run_children(State(store): State<Store>, Path(id): Path<String>) -> imp
     }
 }
 
-async fn list_runs(State(store): State<Store>) -> impl IntoResponse {
-    match store.runs().await {
+async fn list_runs(State(store): State<Store>, auth: server_access::Session) -> impl IntoResponse {
+    match store.visible_runs(server_access::member(&auth)).await {
         Ok(runs) => (StatusCode::OK, Json(json!({"items": runs}))).into_response(),
         Err(error) => store_error(error),
     }
 }
 
-async fn get_run(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+async fn get_run(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+) -> impl IntoResponse {
     match store.run(&id).await {
-        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
+        Ok(run) => {
+            let mut detail = json!(run);
+            if let Some(user) = server_access::member(&auth) {
+                detail["can_control"] =
+                    json!(store.check_dispatch_owner(&id, &user.user.id).await.is_ok());
+            }
+            Json(detail).into_response()
+        }
         Err(error) => store_error(error),
     }
 }
@@ -2568,8 +2634,12 @@ fn default_job_trust_level() -> String {
     "presubmit".into()
 }
 
-async fn list_run_jobs(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.jobs_for_run(&id).await {
+async fn list_run_jobs(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+) -> impl IntoResponse {
+    match store.visible_jobs(&id, server_access::member(&auth)).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
     }
@@ -2578,8 +2648,13 @@ async fn list_run_jobs(State(store): State<Store>, Path(id): Path<String>) -> im
 async fn create_run_jobs(
     State(store): State<Store>,
     Path(run_id): Path<String>,
+    auth: server_access::Session,
     Json(request): Json<CreateRunJobsRequest>,
 ) -> impl IntoResponse {
+    let delegated_by = server_access::member(&auth).map(|u| u.user.id.as_str());
+    if delegated_by.is_some() && request.trust_level != "presubmit" {
+        return store_error(StoreError::Forbidden);
+    }
     let workflow = match parse_workflow(&request.workflow) {
         Ok(workflow) => workflow,
         Err(error) => {
@@ -2674,7 +2749,7 @@ async fn create_run_jobs(
             };
             let id = uuid::Uuid::now_v7().to_string();
             let job = match store
-                .create_job(
+                .create_job_for(
                     &id,
                     &CreateJobInput {
                         run_id: &run_id,
@@ -2690,6 +2765,7 @@ async fn create_run_jobs(
                         runner_server_id: request.runner_server_id.as_deref(),
                         max_attempts: 3,
                     },
+                    delegated_by,
                 )
                 .await
             {
@@ -2993,13 +3069,15 @@ async fn relay_artifact_remove(store: &Store, server_id: &str, digest: &str) -> 
 async fn job_logs_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Query(query): Query<ReplayQuery>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(error) = store.job(&id).await {
         return store_error(error);
     }
-    replay_stream(store, ReplayLog::Job(id), query, headers)
+    let member = server_access::member(&auth).map(|u| u.user.id.clone());
+    replay_stream(store, ReplayLog::Job(id, member), query, headers)
 }
 
 async fn update_job_state(
@@ -3565,8 +3643,11 @@ fn default_health() -> String {
     "pending".into()
 }
 
-async fn list_deployments(State(store): State<Store>) -> impl IntoResponse {
-    match store.deployments().await {
+async fn list_deployments(
+    State(store): State<Store>,
+    auth: server_access::Session,
+) -> impl IntoResponse {
+    match store.visible_deployments(auth.as_deref()).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
     }
@@ -4036,7 +4117,7 @@ async fn run_events_stream(
 
 enum ReplayLog {
     Run(String),
-    Job(String),
+    Job(String, Option<String>),
 }
 
 impl ReplayLog {
@@ -4054,7 +4135,7 @@ impl ReplayLog {
                 .into_iter()
                 .map(|row| encode(row.sequence, row))
                 .collect(),
-            Self::Job(id) => store
+            Self::Job(id, _) => store
                 .job_log_page(id, after, limit)
                 .await?
                 .into_iter()
@@ -4078,6 +4159,11 @@ fn replay_stream(store: Store, log: ReplayLog, query: ReplayQuery, headers: Head
     let (sender, receiver) = mpsc::channel(16);
     tokio::spawn(async move {
         loop {
+            if let ReplayLog::Job(id, Some(user)) = &log {
+                if store.check_job_owner(id, user).await.is_err() {
+                    return;
+                }
+            }
             let page = match log.page(&store, sequence, PAGE).await {
                 Ok(page) => page,
                 Err(error) => {
@@ -4185,8 +4271,12 @@ async fn get_run_takeover(State(store): State<Store>, Path(id): Path<String>) ->
 async fn acquire_run_takeover(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Json(request): Json<AcquireTakeoverRequest>,
 ) -> impl IntoResponse {
+    if server_access::member(&auth).is_some_and(|u| u.user.username != request.holder) {
+        return store_error(StoreError::Forbidden);
+    }
     match store
         .acquire_run_takeover(
             &uuid::Uuid::now_v7().to_string(),
@@ -4204,8 +4294,12 @@ async fn acquire_run_takeover(
 async fn return_run_takeover(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Json(request): Json<ReturnTakeoverRequest>,
 ) -> impl IntoResponse {
+    if server_access::member(&auth).is_some_and(|u| u.user.username != request.holder) {
+        return store_error(StoreError::Forbidden);
+    }
     match store
         .return_run_takeover(
             &id,
@@ -4224,8 +4318,17 @@ async fn return_run_takeover(
 async fn transition_run(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Json(request): Json<TransitionRequest>,
 ) -> impl IntoResponse {
+    if server_access::member(&auth).is_some()
+        && !matches!(
+            request.state,
+            RunState::Paused | RunState::Queued | RunState::Cancelled
+        )
+    {
+        return store_error(StoreError::Forbidden);
+    }
     match store
         .transition_run(&id, request.state, &request.message)
         .await
@@ -4356,6 +4459,7 @@ async fn run_workflow(
 
 fn store_error(error: StoreError) -> Response {
     let status = match &error {
+        StoreError::Forbidden => StatusCode::FORBIDDEN,
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
         StoreError::InvalidTransition(_) => StatusCode::CONFLICT,

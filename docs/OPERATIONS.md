@@ -146,6 +146,22 @@ scripts, host processes, or custom network drivers. Prefer Docker Engine 28+
 and restrict ingress at the network perimeter: older engines could expose
 loopback publications to adjacent hosts. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/).
 
+## Grant access to a server
+
+In **Admin**, create a member and deliver the displayed initial password privately.
+After the member changes it, they can use their personal namespace. On a server
+card open **Permissions**, select the account, choose independent rights and save.
+Managers can install the node and delegate rights to non-managers. Operators can
+probe and manage Docker on deployment machines. Worker use permits presubmit jobs
+and Agent dispatch; a superadmin must first bind the model in repository settings.
+Deployment access permits selection in a personal Run before merge. The default branch
+must already define the health and rollback plan in `.jewel/jewel.yml`.
+
+Revoking worker use prevents new claims on that host and cancels running delegated
+jobs. Active Agents move to `NeedsHuman`. Revoking deployment removes unmerged
+bindings; an executing release continues through journal reconciliation. Revocation
+does not undo effects of already executed commands.
+
 ## Enroll an SSH server
 
 As a super administrator, open Servers over HTTPS or through a local SSH tunnel.

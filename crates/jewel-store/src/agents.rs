@@ -47,17 +47,29 @@ pub struct AgentClaim {
 
 impl Store {
     pub async fn enqueue_agent(&self, run: &str, actor: &str) -> Result<(), StoreError> {
+        self.enqueue_agent_for(run, actor, false).await
+    }
+
+    pub async fn enqueue_agent_for(
+        &self,
+        run: &str,
+        actor: &str,
+        delegated: bool,
+    ) -> Result<(), StoreError> {
+        if delegated {
+            self.check_run_server(run, actor, None, false).await?;
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let queued = sqlx::query(
-            "INSERT OR IGNORE INTO agent_dispatch(run_id,phase)
-            SELECT r.id,'queued' FROM runs r JOIN tasks t ON t.id=r.task_id
+            "INSERT OR IGNORE INTO agent_dispatch(run_id,phase,delegated_by)
+            SELECT r.id,'queued',? FROM runs r JOIN tasks t ON t.id=r.task_id
             JOIN run_models m ON m.run_id=r.id AND m.role='coder'
              WHERE r.id=? AND r.state='Created' AND t.mode IN ('single','group')
              AND (t.merge_policy!='auto' OR EXISTS(SELECT 1 FROM merge_pool WHERE run_id=r.id))
              AND (t.merge_policy='human_required' OR EXISTS(SELECT 1 FROM run_models WHERE run_id=r.id AND role='reviewer'))
             AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.repository_id=t.repository_id AND p.source_branch='agent/'||r.id)",
         )
-        .bind(run)
+        .bind(delegated.then_some(actor)).bind(run)
         .execute(&mut *tx)
         .await?;
         if queued.rows_affected() != 1 {
@@ -85,6 +97,7 @@ impl Store {
             SELECT a.run_id,w.id FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
             JOIN available w ON w.free >= CASE t.mode WHEN 'group' THEN 2 ELSE 1 END
             WHERE a.phase='queued' AND a.worker IS NULL AND r.state IN ('Queued','Rework')
+            AND (a.delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g WHERE g.run_id=a.run_id AND g.user_id=a.delegated_by AND g.server_id=w.id AND g.can_use))
             AND (SELECT coalesce(sum(slots),0) FROM worker_slots) + CASE t.mode WHEN 'group' THEN 2 ELSE 1 END <= 8 AND NOT EXISTS (
               SELECT 1 FROM agent_dispatch x JOIN runs xr ON x.run_id=xr.id JOIN tasks xt ON xt.id=xr.task_id
               WHERE x.worker IS NOT NULL AND xt.repository_id=t.repository_id)
@@ -123,7 +136,8 @@ impl Store {
     }
 
     pub async fn agent_heartbeat(&self, claim: &AgentClaim) -> Result<(), StoreError> {
-        let updated=sqlx::query("UPDATE agent_dispatch SET expires=datetime('now','+120 seconds') WHERE run_id=? AND attempt=? AND phase='running' AND expires>CURRENT_TIMESTAMP")
+        let updated=sqlx::query("UPDATE agent_dispatch SET expires=datetime('now','+120 seconds') WHERE run_id=? AND attempt=? AND phase='running' AND expires>CURRENT_TIMESTAMP
+            AND (delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g WHERE g.run_id=agent_dispatch.run_id AND g.user_id=agent_dispatch.delegated_by AND g.server_id=agent_dispatch.worker AND g.can_use))")
             .bind(&claim.run_id).bind(&claim.attempt).execute(&self.pool).await?;
         if updated.rows_affected() != 1 {
             return Err(StoreError::Conflict);

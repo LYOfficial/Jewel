@@ -19,6 +19,7 @@ import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
 import { ProxyPanel } from "./ProxyPanel";
 import { PersonalKeys } from "./PersonalKeys";
+import { MemberForm, ReleaseTarget, ServerAccess, type Grant } from "./ServerAccess";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
 import { ImportPage, HistoricalPull, type Origin, attribution } from "./ImportPage";
 
@@ -70,7 +71,15 @@ type Task = {
   max_rework: number;
   created_at: string;
 };
-type Run = { id: string; task_id: string; state: string; rework_count: number; created_at: string; updated_at: string };
+type Run = {
+  id: string;
+  task_id: string;
+  state: string;
+  rework_count: number;
+  created_at: string;
+  updated_at: string;
+  can_control?: boolean;
+};
 type RunEvent = { sequence: number; state: string; message: string; created_at: string };
 type RunTakeover = {
   id: string;
@@ -102,6 +111,7 @@ type Job = {
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
 type JobArtifact = { digest: string; size: number; media_type: string; retention_until: string; created_at: string };
 type Server = {
+  permissions?: Grant;
   id: string;
   name: string;
   host: string;
@@ -247,6 +257,10 @@ const navItems = [
   ["/admin", "shield", "admin"],
 ] as const;
 
+function navigation(data: DataState) {
+  return data.identity?.is_superadmin === false ? navItems.filter(([href]) => href !== "/admin") : navItems;
+}
+
 function shortId(value: string) {
   return value ? value.slice(0, 8) : "—";
 }
@@ -359,7 +373,7 @@ function QuickSearch({ data }: { data: DataState }) {
   const results = useMemo(() => {
     const tasks = new Map(data.tasks.map((t) => [t.id, t]));
     return [
-      ...navItems.map(([href, , label]) => ({ href, label: tr(label), group: tr("navigation") })),
+      ...navigation(data).map(([href, , label]) => ({ href, label: tr(label), group: tr("navigation") })),
       { href: "/settings", label: tr("personalSettings"), group: tr("navigation") },
       ...data.repositories.map((r) => ({
         href: `/r/${r.owner}~${r.name}`,
@@ -490,7 +504,7 @@ function Layout({
           <span className="text-xs">Jewel</span>
         </a>
         <nav className="flex w-full flex-col items-center gap-1">
-          {navItems.map(([href, icon, label]) => (
+          {navigation(data).map(([href, icon, label]) => (
             <a
               key={href}
               href={`#${href}`}
@@ -561,9 +575,11 @@ function Layout({
                 <a className="p-2" href="#/deploys">
                   {tr("deploymentsLabel")}
                 </a>
-                <a className="p-2" href="#/admin">
-                  {tr("admin")}
-                </a>
+                {data.identity?.is_superadmin !== false && (
+                  <a className="p-2" href="#/admin">
+                    {tr("admin")}
+                  </a>
+                )}
                 <button className="p-2 text-left" onClick={onNotifications}>
                   {tr("notifications")}
                 </button>
@@ -1504,7 +1520,10 @@ function RunDetailPage({
   const terminal = ["Succeeded", "RolledBack", "Cancelled"].includes(run.state);
   const takeoverActive = takeover?.status === "active";
   const isAuto = task?.merge_policy === "auto";
-  const eligible = run.state === "Created" && task && coder && data.identity?.is_superadmin;
+  const admin = !!data.identity?.is_superadmin;
+  const workers = data.servers.filter((s) => s.role === "worker" && (admin || s.permissions?.can_use));
+  const targets = data.servers.filter((s) => s.role === "deploy" && (admin || s.permissions?.deploy));
+  const eligible = run.state === "Created" && task && coder && (admin || (!isAuto && workers.length > 0));
   const dual = models.value?.items.some(
     (m) => m.role === "reviewer" && m.model_id !== models.value?.items.find((c) => c.role === "coder")?.model_id,
   );
@@ -1516,13 +1535,17 @@ function RunDetailPage({
     configVersion,
   );
   const canDispatch = eligible && (!isAuto || !!config.value?.configuration);
+  const canControl = !data.identity || admin || run.can_control;
   const canPause =
-    !takeoverActive && ["Queued", "Planning", "Working", "Reviewing", "Paused", "Rework"].includes(run.state);
+    canControl &&
+    !takeoverActive &&
+    ["Queued", "Planning", "Working", "Reviewing", "Paused", "Rework"].includes(run.state);
   const canTakeover =
+    canControl &&
     data.identity &&
     !takeoverActive &&
     ["Queued", "Planning", "Working", "Reviewing", "Rework", "NeedsHuman", "MergeConflict"].includes(run.state);
-  const canCancel = !takeoverActive && (canPause || run.state === "Created");
+  const canCancel = canControl && !takeoverActive && (canPause || run.state === "Created");
   return (
     <>
       <div className="j-card mb-4 p-4">
@@ -1572,7 +1595,7 @@ function RunDetailPage({
                 {tr("takeOver")}
               </button>
             )}
-            {takeoverActive && takeover.holder === data.identity?.user.username && (
+            {canControl && takeoverActive && takeover.holder === data.identity?.user.username && (
               <button
                 className="j-btn j-btn-sm j-btn-warn"
                 disabled={busy}
@@ -1598,9 +1621,12 @@ function RunDetailPage({
             {errorText(detail.refreshError)}
           </p>
         )}
+        {targets.length > 0 && ["Created", "Queued", "Planning", "Working", "Reviewing"].includes(run.state) && (
+          <ReleaseTarget key={run.id} api={api} run={run.id} targets={targets} />
+        )}
         {task?.mode === "group" &&
           ["Created", "Queued"].includes(run.state) &&
-          !data.servers.some((s) => s.role === "worker" && s.status === "ready" && s.capacity >= 2) && (
+          !workers.some((s) => s.status === "ready" && s.capacity >= 2) && (
             <p className="mt-3 text-sm text-[var(--warn)]">{tr("groupsNeedAReadyWorkerWithAt")}</p>
           )}
         {eligible &&
@@ -1642,7 +1668,7 @@ function RunDetailPage({
             {tr("linkAModelAndCreateANew")}
           </p>
         )}
-        {canDispatch && !data.servers.some((s) => s.status === "ready" && s.role === "worker") && (
+        {canDispatch && !workers.some((s) => s.status === "ready") && (
           <p className="mt-3 text-sm text-[var(--warn)]">
             {tr("waitingForWorker")}{" "}
             <a href="#/servers" className="underline">
@@ -3134,10 +3160,12 @@ function PullRequestPage({
   );
 }
 function ServersPage({
+  api,
   data,
   onAdd,
   onProbe,
 }: {
+  api: Api;
   data: DataState;
   onAdd: () => void;
   onProbe: (id: string, install?: boolean) => Promise<Probe>;
@@ -3166,6 +3194,7 @@ function ServersPage({
         {data.servers.length ? (
           data.servers.map((server) => (
             <ServerCard
+              api={api}
               server={server}
               admin={!!data.identity?.is_superadmin}
               onProbe={(install) => onProbe(server.id, install)}
@@ -3195,15 +3224,20 @@ function ServersPage({
   );
 }
 function ServerCard({
+  api,
   server,
   onProbe,
   admin,
 }: {
+  api: Api;
   server: Server;
   onProbe: (install: boolean) => Promise<Probe>;
   admin: boolean;
 }) {
   const { tr, term, time, locale } = useLanguage();
+  const manage = admin || server.permissions?.manage;
+  const operate = admin || server.permissions?.operate;
+  const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [latest, setLatest] = useState<Probe | null>(null);
   const result = server.last_probe ?? latest;
@@ -3245,6 +3279,24 @@ function ServerCard({
           {server.host_key_confirmed ? tr("identityVerified") : tr("awaitingVerification")}
         </span>
         <span className="j-chip">SSH</span>
+        {server.permissions &&
+          (["manage", "operate", "can_use", "deploy"] as const).map(
+            (k) =>
+              server.permissions?.[k] && (
+                <span key={k} className="j-chip">
+                  {tr(
+                    (
+                      {
+                        manage: "rightManage",
+                        operate: "rightOperate",
+                        can_use: "rightUse",
+                        deploy: "rightDeploy",
+                      } as const
+                    )[k],
+                  )}
+                </span>
+              ),
+          )}
       </div>
       {server.host_key_fingerprint && (
         <p className="truncate font-mono text-[10px] text-[var(--faint)]" title={server.host_key_fingerprint}>
@@ -3317,22 +3369,33 @@ function ServerCard({
         <button className="j-btn j-btn-sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? tr("collapse") : tr("details")}
         </button>
-        {admin && (
+        {(manage || operate) && (
           <button className="j-btn j-btn-sm" disabled={!!busy || !server.host_key_confirmed} onClick={() => probe()}>
             {busy === "probe" ? tr("checking") : tr("checkCapabilities")}
           </button>
         )}
-        {admin && !!server.host_key_confirmed && !online && (
+        {manage && !!server.host_key_confirmed && !online && (
           <button className="j-btn j-btn-sm col-span-full" disabled={!!busy} onClick={() => probe(true)}>
             {busy === "install" ? tr("nodeInstalling") : tr("installNode")}
           </button>
         )}
-        {admin && server.role === "deploy" && server.status === "ready" && (
+        {operate && server.role === "deploy" && server.status === "ready" && (
           <a className="j-btn j-btn-sm col-span-full" href={`#/servers/${server.id}/engine`}>
             {tr("containersAndImages")}
           </a>
         )}
+        {manage && (
+          <button
+            className="j-btn j-btn-sm col-span-full"
+            aria-expanded={permissionsOpen}
+            onClick={() => setPermissionsOpen(!permissionsOpen)}
+          >
+            <Icon name="shield" size={14} />
+            {tr("serverPermissions")}
+          </button>
+        )}
       </div>
+      {manage && permissionsOpen && <ServerAccess api={api} id={server.id} role={server.role} admin={admin} />}
     </div>
   );
 }
@@ -3408,16 +3471,19 @@ function ModelsPage({
   api: Api;
 }) {
   const { tr, term, time } = useLanguage();
+  const manage = !data.identity || data.identity.is_superadmin;
   return (
     <>
       <PageHead
         title={tr("modelsAndHarness")}
         description={tr("testConnectionsAndEvaluateToolAndEditing")}
         action={
-          <button className="j-btn j-btn-primary" onClick={onAdd}>
-            <Icon name="plus" size={16} />
-            {tr("addModel")}
-          </button>
+          manage && (
+            <button className="j-btn j-btn-primary" onClick={onAdd}>
+              <Icon name="plus" size={16} />
+              {tr("addModel")}
+            </button>
+          )
         }
       />
       <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
@@ -3458,20 +3524,24 @@ function ModelsPage({
                     <span className="text-[var(--muted)]">Harness</span>
                     <b>{model.harness}</b>
                   </div>
-                  <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">{tr("key")}</span>
-                    <b>•••• {model.api_key_last4 || tr("notSet")}</b>
-                  </div>
+                  {manage && (
+                    <div className="model-line flex justify-between text-xs">
+                      <span className="text-[var(--muted)]">{tr("key")}</span>
+                      <b>•••• {model.api_key_last4 || tr("notSet")}</b>
+                    </div>
+                  )}
                   {data.identity?.is_superadmin && <ModelProbe api={api} id={model.id} />}
-                  <HarnessPanel
-                    setup={setup === model.id}
-                    model={model}
-                    admin={!!data.identity?.is_superadmin}
-                    available={data.servers.some((s) => s.role === "worker" && s.status === "ready")}
-                    api={api}
-                    reload={reload}
-                    time={time}
-                  />
+                  {manage && (
+                    <HarnessPanel
+                      setup={setup === model.id}
+                      model={model}
+                      admin={!!data.identity?.is_superadmin}
+                      available={data.servers.some((s) => s.role === "worker" && s.status === "ready")}
+                      api={api}
+                      reload={reload}
+                      time={time}
+                    />
+                  )}
                 </div>
               );
             })
@@ -3479,12 +3549,14 @@ function ModelsPage({
           <div className="j-card col-span-full">
             <Empty
               title={tr("noModelsConfigured")}
-              detail={tr("addAnOpenaiCompatibleEndpointOrAnother")}
+              detail={manage ? tr("addAnOpenaiCompatibleEndpointOrAnother") : tr("memberModelHint")}
               action={
-                <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
-                  <Icon name="plus" size={15} />
-                  {tr("addModel")}
-                </button>
+                manage && (
+                  <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
+                    <Icon name="plus" size={15} />
+                    {tr("addModel")}
+                  </button>
+                )
               }
             />
           </div>
@@ -3546,7 +3618,7 @@ function DeploymentsPage({ data }: { data: DataState }) {
   );
 }
 
-function AdminPage({ data, api }: { data: DataState; api: Api }) {
+function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh: () => Promise<void> }) {
   const { tr, term } = useLanguage();
   return (
     <>
@@ -3569,6 +3641,7 @@ function AdminPage({ data, api }: { data: DataState; api: Api }) {
         />
         <Metric icon="shield" value="GPL" label={tr("license")} delta="v3-or-later" />
       </div>
+      {data.identity?.is_superadmin && <MemberForm api={api} refresh={refresh} />}
       <div className="grid grid-cols-2 gap-4 max-[820px]:grid-cols-1">
         <div className="j-card">
           <CardHead title={tr("users")} />
@@ -3743,6 +3816,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
 }
 
 function SettingsPage({
+  member,
   api,
   sshEnabled,
   theme,
@@ -3752,6 +3826,7 @@ function SettingsPage({
   mustChangePassword,
   onChangePassword,
 }: {
+  member: boolean;
   api?: Api;
   sshEnabled: boolean;
   theme: "light" | "dark";
@@ -3766,22 +3841,27 @@ function SettingsPage({
   const [password, setPassword] = useState("");
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    onChangePassword(username, password);
+    onChangePassword(member ? account : username, password);
   };
   return (
     <>
       <PageHead title={tr("personalSettings")} description={tr("manageThisBrowserSConnectionAndAppearance")} />
       {mustChangePassword && (
         <form className="j-card mb-4 border-2 p-5" style={{ borderColor: "var(--warn)" }} onSubmit={submit}>
-          <h2 className="text-lg font-bold">{tr("changeYourUsernameAndPasswordToContinue")}</h2>
-          <p className="mt-1 text-sm text-[var(--muted)]">{tr("chooseANewAdministratorUsernameAndA")}</p>
+          <h2 className="text-lg font-bold">
+            {tr(member ? "firstSignIn" : "changeYourUsernameAndPasswordToContinue")}
+          </h2>
+          <p className="mt-1 text-sm text-[var(--muted)]">
+            {tr(member ? "memberChangePassword" : "chooseANewAdministratorUsernameAndA")}
+          </p>
           <div className="mt-4 grid grid-cols-2 gap-3 max-[620px]:grid-cols-1">
-            <Field label={tr("newUsername")}>
+            <Field label={tr(member ? "username" : "newUsername")}>
               <input
                 className="j-input"
                 required
                 minLength={3}
-                value={username}
+                readOnly={member}
+                value={member ? account : username}
                 onChange={(event) => setUsername(event.target.value)}
                 placeholder={tr("exampleLy")}
               />
@@ -4324,6 +4404,7 @@ function FormModal({
                   className="j-input"
                   required
                   value={String(values.owner)}
+                  readOnly={data.identity?.is_superadmin === false}
                   pattern="[A-Za-z0-9_.\-]{1,100}"
                   title={tr("useOnlyLettersNumbersUnderscoresDotsAnd")}
                   onChange={(event) => set("owner", event.target.value)}
@@ -4704,12 +4785,21 @@ function Application() {
       if (version !== loadVersion.current) return;
       const authenticationError = error instanceof ApiError && error.status === 401;
       const passwordChangeRequired = error instanceof ApiError && error.code === "password change required";
+      if (passwordChangeRequired) {
+        const me = await api<Pick<DataState, "identity">>("/api/v1/auth/me").catch(() => null);
+        if (version !== loadVersion.current || session !== localStorage.getItem("jewel_token")) return;
+        if (!me?.identity) {
+          setApiError("couldNotLoadDataTryAgain");
+          return;
+        }
+        setData({ ...EMPTY_DATA, identity: me.identity });
+      }
       setMustChangePassword(passwordChangeRequired);
       setApiError(
         authenticationError
           ? "signInWithAnAdministratorAccountOr"
           : passwordChangeRequired
-            ? "changeTheInitialCredentialsFirst"
+            ? null
             : error instanceof Error
               ? error
               : "apiRequestFailed",
@@ -5078,6 +5168,7 @@ function Application() {
   const username = data.identity?.user.username || (data.status ? tr("apiToken") : "");
   const settings = (
     <SettingsPage
+      member={data.identity?.is_superadmin === false}
       api={data.identity ? api : undefined}
       sshEnabled={!!data.status?.git_ssh}
       theme={theme}
@@ -5170,7 +5261,7 @@ function Application() {
         />
       );
   else if (path === "/servers")
-    content = <ServersPage data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
+    content = <ServersPage api={api} data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
   else if (path === "/servers/proxy")
     content = data.identity?.is_superadmin ? (
       <ProxyPanel api={api} servers={data.servers} />
@@ -5180,7 +5271,7 @@ function Application() {
   else if (/^\/servers\/[^/]+\/engine$/.test(path)) {
     const server = data.servers.find((s) => s.id === path.split("/")[2] && s.role === "deploy");
     content =
-      server && data.identity?.is_superadmin ? (
+      server && (data.identity?.is_superadmin || server.permissions?.operate) ? (
         <EnginePanel key={server.id} server={server} api={api} />
       ) : (
         <Empty title={tr("cannotAccessDeploymentHost")} detail={tr("checkServerStatusAndAdministratorPermissions")} />
@@ -5190,7 +5281,13 @@ function Application() {
       <ModelsPage api={api} data={data} setup={path.split("/")[2]} onAdd={() => setModal("model")} reload={load} />
     );
   else if (path === "/deploys") content = <DeploymentsPage data={data} />;
-  else if (path === "/admin") content = <AdminPage api={api} data={data} />;
+  else if (path === "/admin")
+    content =
+      data.identity?.is_superadmin === false ? (
+        <Empty title={tr("superAdministratorAccessRequired")} />
+      ) : (
+        <AdminPage api={api} data={data} refresh={load} />
+      );
   else if (path === "/settings" || path === "/login") content = settings;
   else if (path === "/setup") content = <SetupPage onToken={() => setModal("token")} />;
   else if (path === "/states") content = <StatesPage />;

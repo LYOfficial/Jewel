@@ -18,7 +18,8 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |
 | POST | `/api/v1/git-keys` | `{title,public_key}` with a single OpenSSH Ed25519 public key. Returns 201, or 409 for duplicate fingerprint or 32-key limit. |
 | POST | `/api/v1/git-keys/{id}/remove` | Remove own key (204); unknown or other user's key returns 404. |
-| GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Initial password changes must be completed first. |
+| GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Available during initial password rotation. |
+| POST | `/api/v1/admin/members` | Superadmin session: `{username}` creates a personal login. Returns 201 `{user,initial_password}` once, with `Cache-Control: no-store`. Occupied namespace: 409. |
 | POST | `/api/v1/audit` | Append a JSON audit event |
 | GET/POST | `/api/v1/users` | List or create local user records |
 | GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
@@ -58,10 +59,10 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run. Optional JSON `{"tester_harness":"jewel-native@1"}` for a group Task with a bound coder. |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
-| POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Requires a superadmin session after password rotation. No body; returns 202. |
+| POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Superadmin or personal repository owner with worker use rights. No body; returns 202. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
-| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run using a superadmin session after password rotation |
+| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run as superadmin or personal repository owner with deployment rights on this target. |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
@@ -79,6 +80,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET/POST | `/api/v1/ssh-keys` | Personal session only. List `{items,enabled}` or save `{method:"generate",title}` / `{method:"import",title,private_key,passphrase?}`. Returns only ID, title, fingerprint, public key and creation time. Up to 32 distinct keys per user. |
 | POST | `/api/v1/ssh-keys/{id}/remove` | Remove your own key from the vault. Other owners' IDs return 404. |
 | POST | `/api/v1/servers/identity` | `{host,port}` → `{fingerprint}` from SSH key exchange, without user authentication on the node. Compare with a trusted source. |
+| GET/POST | `/api/v1/servers/{id}/permissions` | Superadmin or host manager. GET returns `{users,items}`; POST replaces `{user_id,manage,operate,can_use,deploy}` with all four booleans required. All false removes the grant. |
 | GET/POST | `/api/v1/servers` | List or register a server. For managed enrollment include `name,host,port,user,role` (`worker` or `deploy`), `host_key_confirmed:true`, `host_key_fingerprint` and `login` (`{method:"password",password}`, `{method:"saved_key",key_id}` from the caller's vault, or one-time `{method:"private_key",private_key,passphrase?}`). Returns 201 after dedicated key verification, 409 on host identity change. Omitting `login` selects legacy file-key registration. |
 | POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). Server lists and bootstrap include `last_probe: {node,link}` and UTC `probed_at`, both null until first success. Failures update status separately. Resource fields `parallelism`, `memory_total_bytes`, `disk_available_bytes`, `user_namespace` and `systemd_user` may be null. |
 | POST | `/api/v1/servers/{id}/install-node` | Superadmin session; `{"confirm":true}` installs the bundled Linux `jewel-node` as the SSH account, then runs the same capability check. No file, URL or command inputs. Returns the probe response, 409 for an existing path or changed host identity, 422 for an incompatible program, 429 when both upload slots are busy, or 503 for a missing executable. |
@@ -127,9 +129,13 @@ POST `{"hostname":"api.apps.example.org","port":8080,"deployment_id":"…","sour
 
 For subsequent changes POST `{"generation":"…","action":"disable"}` using the current `generation`. Actions: `enable`, `disable`, `delete`. On 409, refresh before deciding whether to retry. Deletion removes the stored certificate for this host. See [operations](OPERATIONS.md#application-domains).
 
-### Container operations
+### Server permissions
 
-All POSTs under `/api/v1/servers` and `/api/v1/deployments` require a superadmin session after password rotation, including enrollment, probes and manual deployment plans. Automation tokens are denied.
+After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns personal repositories, tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
+
+Only a superadmin may appoint or edit managers. Managers cannot change their own rights. `manage` allows permissions and node installation, `operate` permits Docker operations, either allows probes. `can_use` selects workers; `deploy` permits managed release binding to a deployment host. No right implies another. Members cannot delegate execution for organization repositories. Enrollment and manual deployment plans require a superadmin session. Automation tokens cannot administer hosts or receive grants.
+
+### Container operations
 
 `POST /api/v1/servers/{id}/docker` accepts `{"method":"ps"}` on a ready, pinned `deploy` host. `info`, `ps`, `images.ls`, `volumes.ls` and `networks.ls` read the deployment Engine. Specifying a caller-controlled `managed` flag or `pins` is invalid.
 

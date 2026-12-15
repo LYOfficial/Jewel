@@ -179,6 +179,8 @@ pub enum SshClientError {
     Protocol(#[from] jewel_node::ProtocolError),
     #[error("remote node channel closed")]
     ChannelClosed,
+    #[error("unexpected node response id")]
+    ResponseMismatch,
     #[error("remote node exited with status {0}")]
     RemoteExit(u32),
 }
@@ -208,7 +210,6 @@ impl client::Handler for ClientHandler {
 
 pub struct NodeSession {
     channel: Channel<client::Msg>,
-    response_timeout: Duration,
 }
 
 impl NodeSession {
@@ -259,26 +260,57 @@ impl NodeSession {
                 }
             }
         }
-        Ok(Self {
-            channel,
-            response_timeout: Duration::from_secs(30),
-        })
+        Ok(Self { channel })
     }
 
     pub async fn request(
         &mut self,
         request: RpcRequest<Value>,
     ) -> Result<RpcResponse<Value>, SshClientError> {
-        let line = encode_line(&request)?;
-        self.channel
-            .data_bytes(Bytes::from(line))
+        self.request_paced(request, Duration::from_secs(30), None)
             .await
-            .map_err(SshClientError::Ssh)?;
+    }
+
+    /// Bound the entire exchange, including channel backpressure. After a timeout
+    /// the caller must reconnect before retrying an idempotent operation.
+    pub async fn request_paced(
+        &mut self,
+        request: RpcRequest<Value>,
+        deadline: Duration,
+        bytes_per_second: Option<std::num::NonZeroU32>,
+    ) -> Result<RpcResponse<Value>, SshClientError> {
+        let line = Bytes::from(encode_line(&request)?);
+        let exchange = async {
+            if let Some(rate) = bytes_per_second {
+                let rate = rate.get() as usize;
+                let step = (rate / 20).clamp(1, 32768);
+                for start in (0..line.len()).step_by(step) {
+                    let end = (start + step).min(line.len());
+                    let elapsed = Duration::from_secs_f64((end - start) as f64 / rate as f64);
+                    tokio::time::sleep(elapsed).await;
+                    self.channel.data_bytes(line.slice(start..end)).await?;
+                }
+            } else {
+                self.channel.data_bytes(line).await?;
+            }
+            let reply = self.read_response().await?;
+            if reply.id != request.id {
+                return Err(SshClientError::ResponseMismatch);
+            }
+            Ok(reply)
+        };
+        tokio::time::timeout(deadline, exchange)
+            .await
+            .map_err(|_| SshClientError::Timeout)?
+    }
+
+    async fn read_response(&mut self) -> Result<RpcResponse<Value>, SshClientError> {
         let mut buffer = Vec::new();
         loop {
-            let message = tokio::time::timeout(self.response_timeout, self.channel.wait())
+            let message = self
+                .channel
+                .wait()
                 .await
-                .map_err(|_| SshClientError::Timeout)?
                 .ok_or(SshClientError::ChannelClosed)?;
             match message {
                 ChannelMsg::Data { data } => {

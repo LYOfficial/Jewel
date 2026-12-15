@@ -9,6 +9,7 @@ export COMPOSE_PROJECT_NAME="jewel-e2e-$$"
 export COMPOSE_FILE="docker-compose.yml:scripts/compose-demo.yml"
 demo_dir=$(mktemp -d)
 export JEWEL_IMAGE="${JEWEL_E2E_IMAGE:-jewel:e2e}"
+export JEWEL_RELAY_BYTES_PER_SECOND=131072
 export JEWEL_MASTER_KEY="$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 export JEWEL_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 
@@ -84,8 +85,10 @@ printf '%s' "$org" | grep -q 'acme'
 printf '%s' "$repo" | grep -q 'e2e-api'
 cp scripts/demo-service/Dockerfile scripts/demo-service/health.py "$demo_dir/"
 cp -R scripts/demo-service/.jewel "$demo_dir/"
+# Exercise bandwidth pacing on incompressible bytes and compression on the tail.
+python3 -c 'import pathlib,sys,hashlib; pathlib.Path(sys.argv[1]).write_bytes(hashlib.shake_256(b"relay").digest(256*1024) + b"relay fixture\n" * 30000)' "$demo_dir/relay.txt"
 git -C "$demo_dir" init -q -b main
-git -C "$demo_dir" add -- Dockerfile health.py .jewel/jewel.yml
+git -C "$demo_dir" add -- Dockerfile health.py .jewel/jewel.yml relay.txt
 git -C "$demo_dir" -c user.name=Demo -c user.email=demo@localhost commit -qm 'Initial health service'
 git_url="$BASE_URL/git/acme/e2e-api.git"
 demo_git() {
@@ -113,15 +116,16 @@ register_node() {
   fi
   test "$(printf '%s' "$probe" | json_field '["server"]["status"]')" = ready
   test "$(printf '%s' "$probe" | json_field '["node"]["git"]')" = True
+  printf '%s' "$probe" | python3 -c 'import json,sys; link=json.load(sys.stdin)["link"]; assert link["rtt_us"]>0 and link["bytes_per_second"]>0,link'
   printf '%s\n' "$id"
 }
 worker_id=$(register_node worker worker-a)
 deploy_id=$(register_node deploy deploy-b)
 test "$worker_id" != "$deploy_id"
 
-echo "[4/11] register an encrypted model profile"
+echo "[4/11] register and bind a repository-scoped model profile"
 model=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"name":"mock-model","base_url":"http://mock-llm:8080","model":"mock-agent","api_key":"demo-secret","harness":"jewel-native@1","adaptation_status":"unadapted"}' \
+  -d '{"name":"mock-model","base_url":"http://mock-llm:8080","model":"mock-agent","scope":"repository:acme/e2e-api","api_key":"demo-secret","harness":"minimal@1","adaptation_status":"unadapted"}' \
   "$BASE_URL/api/v1/models")
 model_id=$(printf '%s' "$model" | json_field '["id"]')
 printf '%s' "$model" | grep -q '"api_key_last4":"cret"'
@@ -129,6 +133,11 @@ if printf '%s' "$model" | grep -q 'demo-secret'; then
   echo 'model secret leaked' >&2
   exit 1
 fi
+
+repo_api="$BASE_URL/api/v1/repositories/acme/e2e-api"
+curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -X PUT \
+  -d '{"coder":"'"$model_id"'"}' "$repo_api/models" | grep -q '"role":"coder"'
+test "$(api_curl -fsS "$repo_api/models" | json_field '["items"][0]["model_id"]')" = "$model_id"
 
 echo "[5/11] create a Task and start a persisted Run"
 task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
@@ -138,6 +147,7 @@ task_id=$(printf '%s' "$task" | json_field '["id"]')
 run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{}' "$BASE_URL/api/v1/tasks/$task_id/runs")
 run_id=$(printf '%s' "$run" | json_field '["id"]')
+test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/models" | json_field '["items"][0]["model_id"]')" = "$model_id"
 bind_release() {
   curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
     -d '{"server_id":"'"$deploy_id"'"}' "$BASE_URL/api/v1/runs/$1/release" | grep -q '"phase":"bound"'
@@ -149,7 +159,7 @@ wait_release() {
     phase=$(printf '%s' "$result" | json_field '["phase"]')
     [ "$phase" != finished ] || break
     i=$((i+1))
-    if [ "$i" -ge 60 ]; then
+    if [ "$i" -ge 150 ]; then
       echo "Release stalled: $result" >&2
       api_curl -fsS "$BASE_URL/api/v1/runs/$1/events" >&2
       exit 1
@@ -169,7 +179,6 @@ bind_release "$run_id"
 advance_to_reviewing "$run_id"
 
 echo "[6/11] force one review rejection, rework, then approve and merge"
-repo_api="$BASE_URL/api/v1/repositories/acme/e2e-api"
 branch=$(api_curl -fsS -H 'content-type: application/json' -d '{"name":"agent/'"$run_id"'"}' "$repo_api/branches")
 base=$(printf '%s' "$branch" | json_field '["object_id"]')
 edit=$(python3 - "$run_id" "$base" <<'PY'
@@ -228,6 +237,25 @@ api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
 workflow "$run_id" advance >/dev/null
 workflow "$run_id" advance >/dev/null
 review approve 'tests now included'
+# Give only a short-lived test helper NET_ADMIN, in B's private network namespace.
+netem() {
+  target=$(docker compose ps -q sshd-deploy)
+  test -n "$target"
+  docker run --rm --network "container:$target" --cap-drop ALL --cap-add NET_ADMIN \
+    --entrypoint /usr/sbin/tc jewel:demo-node "$@"
+}
+if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
+  netem qdisc add dev eth0 root netem delay 200ms loss 2% rate 2mbit
+  netem qdisc show dev eth0
+fi
+# Drop the first partial and final acknowledgements on the isolated deployment node.
+docker compose exec -T sshd-deploy sh -ec '
+  cd /home/jewel/.jewel/bin
+  mv jewel-node jewel-node.real
+  cat > fault.py
+  printf "%s\n" "#!/bin/sh" "exec python3 -I /home/jewel/.jewel/bin/fault.py" > jewel-node
+  chmod 755 jewel-node
+' < scripts/demo-relay-fault.py
 merged=$(api_curl -fsS -X POST "$pr_api/merge")
 printf '%s' "$merged" | grep -q 'merged'
 parents=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)
@@ -235,6 +263,19 @@ test "$parents" = "$base $source" || { echo "Expected parents $base $source, got
 revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
 echo "[7/11] verify post-merge SSH delivery and live HTTP health"
 release=$(wait_release "$run_id" Succeeded)
+docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel/bin && mv jewel-node.real jewel-node && rm fault.py'
+api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/events" | python3 -c 'import json,re,sys
+messages = [e["message"] for e in json.load(sys.stdin)["items"]]
+events = [m for m in messages if m.startswith("SSH archive ")]
+sent = [json.loads(m) for m in messages if "\"relay.sending\"" in m]
+assert [s["offset"] for s in sent]==[0,524288], sent
+assert all(s["link"]["bytes_per_second"]<=131072 for s in sent), sent
+if sys.argv[1]=="1": assert all(s["link"]["rtt_us"]>=180000 for s in sent),sent
+print("Paced SSH relay:", sent)
+verified = [tuple(map(int, m.groups())) for line in events if (m := re.search(r"verified (\d+)/(\d+)", line))]
+total = verified[0][1]
+assert verified == [(0,total),(524288,total),(total,total)] and len(events)==3, events
+print("SSH relay resumed at 524288 and reused the complete archive after two lost replies OK")' "${JEWEL_E2E_NETEM:-1}"
 deployment_id=$(printf '%s' "$release" | json_field '["deployment_id"]')
 check_service() {
   test "$(docker compose exec -T sshd-deploy cat /home/jewel/.jewel/current)" = "$revision"
@@ -337,6 +378,18 @@ pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
 review approve 'exercise rollback on the isolated target'
 api_curl -fsS -X POST "$pr_api/merge" >/dev/null
 failure=$(wait_release "$failure_run_id" RolledBack)
+api_curl -fsS "$BASE_URL/api/v1/runs/$failure_run_id/events" | python3 -c 'import json,re,sys
+messages=[e["message"] for e in json.load(sys.stdin)["items"]]
+sent=[json.loads(m) for m in messages if "\"relay.sending\"" in m]
+elapsed=[int(match[1]) for m in messages if (match:=re.search(r"zstd, .*?, (\d+) ms",m))]
+assert len(elapsed)==len(sent)==2 and sent[0]["wire_bytes"]>300000, messages
+for chunk,ms in zip(sent,elapsed):
+    assert ms+1 >= chunk["wire_bytes"]*1000/131072 and ms<chunk["deadline_ms"], (chunk,ms)
+    print("relay bytes, estimated ms, observed ms:",chunk["wire_bytes"], chunk["estimate_ms"],ms)'
+if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
+  netem -s qdisc show dev eth0
+  netem qdisc del dev eth0 root
+fi
 follow_up=$(printf '%s' "$failure" | json_field '["follow_up_task_id"]')
 api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys; d=json.loads(json.load(sys.stdin)["description"]); assert d["rollback_revision"]==sys.argv[1] and "503" in d["reason"] and d["result"]=="RolledBack", d' "$revision"
 check_service
@@ -356,7 +409,11 @@ printf '%s' "$children" | grep -q 'coder'
 echo "[11/11] replay events, SSE, metrics, and persisted records"
 api_curl --fail --silent "$BASE_URL/api/v1/runs/$run_id/events" | grep -q 'Succeeded'
 api_curl --fail --silent --no-buffer --max-time 5 -H 'accept: text/event-stream' "$BASE_URL/api/v1/runs/$run_id/events/stream" | grep -q 'Succeeded'
-api_curl --fail --silent "$BASE_URL/metrics" | grep -q '^jewel_up 1$'
+api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
+values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
+assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="4", values
+assert values["jewel_jobs_total"]=="2" and values["jewel_deployments_total"]=="2", values
+print("Persisted activity totals:",values)'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
 api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"
 echo "[12/16] run offline Harness pre-adaptation and persist the report"
@@ -365,6 +422,10 @@ adaptation=$(api_curl --fail --silent -X POST -H 'content-type: application/json
 printf '%s' "$adaptation" | grep -q '"selected_harness":"jewel-native@1"'
 printf '%s' "$adaptation" | grep -q '"status":"adapted"'
 api_curl --fail --silent "$BASE_URL/api/v1/models/$model_id/adaptation-reports" | grep -q 'jewel-native@1'
+next_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$task_id/runs" | json_field '["id"]')
+test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$next_run/models" | json_field '["items"][0]["harness"]')" = 'jewel-native@1'
+test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/models" | json_field '["items"][0]["harness"]')" = 'minimal@1'
+echo 'Repository binding and per-Run Harness snapshots OK'
 echo "[13/16] exercise command failure, SSH disconnect, lease expiry and journal replay"
 broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
 test "$broken_revision" != "$revision"

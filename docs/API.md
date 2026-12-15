@@ -11,7 +11,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 |---|---|---|
 | GET | `/healthz` | Process health JSON |
 | GET | `/readyz` | Storage-ready JSON |
-| GET | `/metrics` | Prometheus text metrics |
+| GET | `/metrics` | Public Prometheus text: `jewel_up`, `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total`. Counts persisted records in one SQLite snapshot; retries are part of one Job. Returns 503 if the snapshot fails. |
 | GET | `/api/v1/status` | Build and development status |
 | POST | `/api/v1/audit` | Append a JSON audit event |
 | GET/POST | `/api/v1/users` | List or create local user records |
@@ -27,6 +27,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a bounded UTF-8 blob |
 | GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
 | GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
+| GET/PUT | `/api/v1/repositories/{owner}/{repo}/models` | Read or replace Agent role bindings. PUT requires a superadmin session after password rotation. |
 | GET | `/api/v1/tasks` | List Tasks |
 | GET | `/api/v1/tasks/{id}` | Read a Task, including deployment failure context for a follow-up |
 | POST | `/api/v1/tasks` | Create a Task |
@@ -40,6 +41,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
+| GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run using a superadmin session after password rotation |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
@@ -54,7 +56,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
 | POST | `/api/v1/jobs/{id}/execute` | Execute a typed argv Job on its confirmed worker; secrets are denied outside postsubmit |
 | GET/POST | `/api/v1/servers` | List or register a server-pool entry |
-| POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready |
+| POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
@@ -67,6 +69,12 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/git/{owner}/{repo}[.git]/git-upload-pack` | Git Smart HTTP fetch transport |
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
+
+### Repository model selection
+
+Use `instance`, `organization:acme` (registered organization slug) or `repository:acme/api` as a profile's `scope`. Send `{"coder":"<profile-id>","reviewer":"<other-profile-id>"}` to replace both bindings; omit `reviewer` for a coder-only binding. Both profiles must match the repository and use `openai_compatible` or `anthropic`. An invalid replacement preserves the previous bindings.
+
+Creating a Run snapshots the bindings and records a `models.selected` event. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching profile selected for that Run; Runs created without bindings retain instance-profile access only. The selection does not start an Agent.
 
 ### Job dispatch
 

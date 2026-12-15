@@ -58,6 +58,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 mod model_wire;
+mod relay;
 mod releases;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -115,6 +116,7 @@ async fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
+    let relay_rate = relay::configured_rate()?;
     ensure_data_dir()?;
     let store = Store::connect(data_path())
         .await
@@ -237,6 +239,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}/models", get(run_models))
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route(
             "/api/v1/runs/{id}/release",
@@ -282,6 +285,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/servers/{id}/probe", post(probe_server))
         .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route("/api/v1/models", get(list_models).post(create_model))
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/models",
+            get(repository_models).put(set_repository_models),
+        )
         .route("/api/v1/models/{id}/adapt", post(adapt_model))
         .route("/api/v1/models/{id}/tokens", post(issue_model_token))
         .route(
@@ -330,7 +337,7 @@ async fn serve() -> Result<()> {
         .with_state(store.clone());
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
-    tokio::spawn(releases::scheduler(store.clone()));
+    tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port: u16 = std::env::var("JEWEL_HTTP_PORT")
         .ok()
@@ -582,14 +589,23 @@ async fn auth_change_password(
     }
 }
 
-async fn metrics() -> impl IntoResponse {
+async fn metrics(State(store): State<Store>) -> Response {
+    let Ok((runs, jobs, deployments)) = store.activity_counts().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "jewel_up 0\n").into_response();
+    };
     (
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4"),
         )],
-        "jewel_up 1\njewel_runs_total 0\njewel_deployments_total 0\n",
+        format!(
+            "# TYPE jewel_up gauge\njewel_up 1\n\
+             # TYPE jewel_runs_total counter\njewel_runs_total {runs}\n\
+             # TYPE jewel_jobs_total counter\njewel_jobs_total {jobs}\n\
+             # TYPE jewel_deployments_total counter\njewel_deployments_total {deployments}\n"
+        ),
     )
+        .into_response()
 }
 
 async fn audit(
@@ -1741,6 +1757,14 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
             params: serde_json::Value::Object(Default::default()),
         })
         .await;
+    let link = if node_response
+        .as_ref()
+        .is_ok_and(|reply| reply.error.is_none())
+    {
+        relay::measure(&mut session, None).await.ok()
+    } else {
+        None
+    };
     let _ = session.close().await;
     match node_response {
         Ok(response)
@@ -1752,7 +1776,7 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
         {
             if let Err(error) = store
                 .append_audit(
-                    &json!({"event":"server.probed","server_id":id,"capabilities":response.result})
+                    &json!({"event":"server.probed","server_id":id,"capabilities":response.result,"link":link})
                         .to_string(),
                 )
                 .await
@@ -1763,7 +1787,7 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
             match updated {
                 Ok(server) => (
                     StatusCode::OK,
-                    Json(json!({"server": server, "node": response.result})),
+                    Json(json!({"server": server, "node": response.result,"link":link})),
                 )
                     .into_response(),
                 Err(error) => store_error(error),
@@ -1913,6 +1937,66 @@ fn default_harness() -> String {
 
 fn default_adaptation_status() -> String {
     "unadapted".into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepositoryModels {
+    coder: String,
+    reviewer: Option<String>,
+}
+
+async fn superadmin_id(store: &Store, headers: &HeaderMap) -> Result<String, Response> {
+    match store
+        .session_auth_user(bearer_token(headers).unwrap_or_default())
+        .await
+    {
+        Ok(Some(auth)) if auth.is_superadmin && !auth.must_change_password => Ok(auth.user.id),
+        Ok(_) => Err(StatusCode::FORBIDDEN.into_response()),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+async fn set_repository_models(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<RepositoryModels>,
+) -> Response {
+    let actor = match superadmin_id(&store, &headers).await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match store
+        .set_repository_models(
+            &owner,
+            &repo,
+            &input.coder,
+            input.reviewer.as_deref(),
+            &actor,
+        )
+        .await
+    {
+        Ok(items) => Json(json!({"items":items})).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn repository_models(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+) -> Response {
+    match store.repository_models(&owner, &repo).await {
+        Ok(items) => Json(json!({"items":items})).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+async fn run_models(State(store): State<Store>, Path(id): Path<String>) -> Response {
+    match store.run_models(&id).await {
+        Ok(items) => Json(json!({"items":items})).into_response(),
+        Err(error) => store_error(error),
+    }
 }
 
 async fn list_models(State(store): State<Store>) -> impl IntoResponse {

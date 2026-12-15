@@ -1,5 +1,46 @@
 # Jewel 状态
 
+## 2026-12-15 Web 构建链升级
+
+- **已实现**：升级 Next.js 16.5.1、React/DOM 19.3.1、TypeScript 7、Tailwind CSS 4.3.5 及配套类型。迁移 PostCSS 插件和基础样式层，更新嵌入式静态导出，CI 增加 Node 22 构建与依赖审计。
+- **未实现**：全路由视觉、交互与移动端回归。
+- **已知问题**：默认 npm 镜像不提供审计接口，CI 指定 npm 官方源执行审计。
+- **测试结果**：`npm ci`、静态构建、`tsc --noEmit`、Rust 工作区四项检查通过；npm 官方源审计为 0 项。浏览器打开本地 Rust 服务可加载登录表单，检查到 480 px 卡片样式与未登录重定向。
+- **演示命令**：在 `web/` 执行 `npm ci`、`npm run build`、`npm run typecheck` 和 `npm audit --registry=https://registry.npmjs.org`。
+
+## 2026-12-15 持久化活动指标
+
+- **已实现**：`/metrics` 从同一 SQLite 快照获取 Run、Job 与部署记录总数，存储不可用时返回 503。重试不重复计数。
+- **未实现**：队列等待时间、耗时分布和告警规则。
+- **已知问题**：统计口径为库内记录；恢复较旧备份会使计数回退。
+- **测试结果**：build、85 项 Rust 测试、Clippy、fmt 和双协议联调通过。空库与新建 Run、Job 后的 HTTP 读数分别为 `0/0/0` 和 `1/1/0`。
+- **演示命令**：`uv run --no-project --python 3.12 scripts/test-agent-gateway.py`；`curl http://127.0.0.1:3000/metrics`。
+
+## 2026-12-15 SSH 弱网交付与部署恢复
+
+- **已实现**：SSH 通道探测往返延迟与有效吞吐；按编码后大小估时、限速和设置整次 RPC 超时，校验响应 ID。部署机 B 的独立网络命名空间可注入 netem。
+- **未实现**：同区亲和、自动策略选择、registry、隧道 git-build 和节点进程崩溃恢复测试。
+- **已知问题**：32 KiB 的短采样对抖动敏感；限速按每条传输流计。netem 影响部署机出口，入站归档另由 Jewel 限速。持续离线仍需人工检查。
+- **测试结果**：build、85 项 Rust 测试、Clippy、fmt、9 项 Python 测试及双协议网关联调通过。远端隔离 Compose 在 200 ms、2% 丢包、2 Mbit/s 下实测 RTT 203 ms，丢 4 包；两次丢失回执后从 524288 续传并复用完整归档。另一次传输 351474 字节预估 3445 ms、实测 3125 ms，486 字节预估 207 ms、实测 218 ms；HTTP 503 回滚成功。移除 netem 后另测命令失败、断线过期、主动取消、并发续租、回滚复验失败与 journal 重放，均符合预期。
+- **演示命令**：`sh scripts/e2e-demo.sh`（Linux Docker，内核支持 netem）。
+
+## 2026-12-15 受管发布归档校验、续传与去重
+
+- **已实现**：`artifact.prepare` 核对完整内容或临时文件的连续分块摘要，截断损坏尾部。服务端只发缺失部分，逐块选择 zstd 或原始字节。节点按 digest 加锁，限制解压大小，流式校验 SHA-256 后原子发布。
+- **未实现**：registry 拉取、隧道 git-build、自动策略选择及弱网估时。
+- **已知问题**：需同步更新部署节点；每次重连仍会在服务端重新生成最多 64 MiB 的 Git 归档。
+- **测试结果**：工作区 build、84 项 Rust 测试、Clippy、fmt、9 项 Python 测试通过。覆盖损坏的同长度归档、中间块错误、尾块截断和最终重命名前中断。六项 Rust 依赖升级后，存量加密格式独立向量、双协议网关联调和 `cargo deny check` 通过（有重复版本和许可列表警告）。
+- **远端验证**：隔离 Compose 在部署节点写完首块和完整文件后分别丢弃回执，Run 事件确认偏移从 0 到 524288 再到归档全长；输出 `SSH relay resumed at 524288 and reused the complete archive after two lost replies OK`。另一次发布核对 zstd 传输，并在 HTTP 503 后回滚到 `64b246362fae1efd9a7602a77b58ac3b4a4d4db0`。
+- **演示命令**：`cargo test -p jewel-node relay_rechecks`；`sh scripts/e2e-demo.sh`。
+
+## 2026-12-15 仓库角色模型与 Run 快照
+
+- **已实现**：已改密超级管理员可为仓库原子绑定工作和审校模型。校验实例、组织和仓库作用域；创建 Run 时固定模型、协议和 Harness，记录事件和审计。签发网关令牌时校验 Run 的模型范围。
+- **未实现**：个人作用域、自动解析优先级、按角色自动启动 Agent 和运行时应用 Harness。
+- **已知问题**：未绑定的 Run 只允许实例级模型；旧的非标准 scope 不参与选择。模型列表仍是实例级视图。
+- **测试结果**：工作区 build、82 项 Rust 测试、Clippy、fmt 通过。Python 3.12 联调输出 `Repository model scopes, atomic replacement, Run snapshots and gateway selection OK`，覆盖越界绑定回滚、切换模型后旧 Run 保持原选择，以及双协议实际网关调用。远端隔离 Compose 输出 `Repository binding and per-Run Harness snapshots OK`，核对适配前后两个 Run 的选择；部署故障与 SSH 断线回滚场景也通过。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `python scripts/test-agent-gateway.py` 或 `sh scripts/e2e-demo.sh`。
+
 ## 2026-12-15 部署租约、失败回滚与断线对账
 
 - **已实现**：节点以跨进程文件锁保护执行权与 journal，运行中检查取消及租约，命令失败或租约过期后按计划回滚并复验，Unix 下终止被中断命令的进程组。按失败阶段写 `DeployFailed` 或 `VerifyFailed`。服务端重连核对计划身份，缺失 journal 时阻止迟到的计划执行，失败回流到人工核查。

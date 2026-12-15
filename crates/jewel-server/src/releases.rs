@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Deliver reviewed commits to a pinned deployment target and reconcile its journal.
 use super::*;
-use jewel_node::{ArtifactPutChunkResponse, DeploymentJournal};
+use jewel_node::{ArtifactPutChunkResponse, DeploymentJournal, RELAY_CHUNK};
 use jewel_store::{DeploymentRecord, ManagedRelease, ReleaseOutcome};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -37,13 +37,9 @@ pub(super) async fn bind(
     headers: HeaderMap,
     Json(request): Json<BindRelease>,
 ) -> Response {
-    let actor = match store
-        .session_auth_user(bearer_token(&headers).unwrap_or_default())
-        .await
-    {
-        Ok(Some(auth)) if auth.is_superadmin && !auth.must_change_password => auth.user.id,
-        Ok(_) => return StatusCode::FORBIDDEN.into_response(),
-        Err(error) => return store_error(error),
+    let actor = match superadmin_id(&store, &headers).await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let task = match store.task_for_run(&run).await {
         Ok(task) => task,
@@ -111,6 +107,7 @@ async fn transfer(
     session: &mut NodeSession,
     deployment: &DeploymentRecord,
     binding: &ManagedRelease,
+    rate: relay::Rate,
 ) -> Result<DeploymentPlan> {
     let task = store.task_for_run(&binding.run_id).await?;
     let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
@@ -122,21 +119,65 @@ async fn transfer(
     );
     let data = timeout(Duration::from_secs(30), archive(repo, &deployment.revision)).await??;
     let hash = digest(&data);
-    let mut offset = 0;
     let total = data.len() as u64;
-    for (index, chunk) in data.chunks(512 * 1024).enumerate() {
+    let chunks: Vec<_> = data.chunks(RELAY_CHUNK).map(digest).collect();
+    let response = session
+        .request(RpcRequest {
+            id: 1,
+            method: "artifact.prepare".into(),
+            params: json!({"digest":hash,"total_size":total,"chunks":chunks}),
+        })
+        .await?;
+    let prepared: ArtifactPutChunkResponse = serde_json::from_value(
+        response
+            .result
+            .context("target rejected release manifest")?,
+    )?;
+    let mut offset = prepared.received;
+    anyhow::ensure!(
+        prepared.digest == hash
+            && offset <= total
+            && prepared.complete == (offset == total)
+            && (prepared.complete || offset.is_multiple_of(RELAY_CHUNK as u64)),
+        "invalid release resume offset"
+    );
+    store
+        .append_run_event(
+            &binding.run_id,
+            "Deploying",
+            &format!("SSH archive {hash}: verified {offset}/{total} bytes on target"),
+        )
+        .await?;
+    let link = if prepared.complete {
+        None
+    } else {
+        Some(relay::measure(session, rate).await?)
+    };
+    for (index, chunk) in data[offset as usize..].chunks(RELAY_CHUNK).enumerate() {
         let end = offset + chunk.len() as u64;
-        let response = session.request(RpcRequest {
-            id: index as u64 + 1, method: "artifact.put_chunk".into(),
-            params: json!({"digest":hash,"data":base64::engine::general_purpose::STANDARD.encode(chunk),"offset":offset,"total_size":total,"complete":end==total}),
-        }).await?;
+        let compressed = zstd::bulk::compress(chunk, 1)?;
+        let (encoding, bytes) = if compressed.len() < chunk.len() {
+            ("zstd", compressed.as_slice())
+        } else {
+            ("identity", chunk)
+        };
+        let request = RpcRequest {
+            id: index as u64 + 2,
+            method: "artifact.put_chunk".into(),
+            params: json!({"digest":hash,"data":base64::engine::general_purpose::STANDARD.encode(bytes),"encoding":encoding,"offset":offset,"total_size":total,"complete":end==total}),
+        };
+        let link = link.as_ref().context("missing relay measurement")?;
+        let wire_size = jewel_node::encode_line(&request)?.len();
+        let deadline = link.deadline(wire_size);
+        let estimate = link.estimate(wire_size);
+        store.append_run_event(&binding.run_id, "Deploying", &json!({"event":"relay.sending","offset":offset,"link":link,"wire_bytes":wire_size,"estimate_ms":estimate.as_millis(),"deadline_ms":deadline.as_millis()}).to_string()).await?;
+        let started = std::time::Instant::now();
+        let response = session.request_paced(request, deadline, rate).await?;
+        let actual = started.elapsed().as_millis();
         let ack: ArtifactPutChunkResponse =
             serde_json::from_value(response.result.context("target rejected release chunk")?)?;
         anyhow::ensure!(
-            ack.digest == hash
-                && ack.received >= end
-                && ack.received <= total
-                && ack.complete == (end == total),
+            ack.digest == hash && ack.received == end && ack.complete == (end == total),
             "invalid transfer acknowledgement"
         );
         offset = end;
@@ -144,7 +185,7 @@ async fn transfer(
             .append_run_event(
                 &binding.run_id,
                 "Deploying",
-                &format!("SSH archive {hash}: {end}/{total} bytes"),
+                &format!("SSH archive {hash}: {end}/{total} bytes ({encoding}, {} transmitted before base64, {actual} ms)", bytes.len()),
             )
             .await?;
     }
@@ -170,7 +211,7 @@ async fn transfer(
     })
 }
 
-async fn process(store: &Store, binding: ManagedRelease) -> Result<()> {
+async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> Result<()> {
     let id = binding
         .deployment_id
         .as_deref()
@@ -193,7 +234,7 @@ async fn process(store: &Store, binding: ManagedRelease) -> Result<()> {
             params: json!({"deployment_id":id,"plan_id":format!("release-{id}"),"revision":deployment.revision}),
         }
     } else {
-        let plan = match transfer(store, &mut session, &deployment, &binding).await {
+        let plan = match transfer(store, &mut session, &deployment, &binding, rate).await {
             Ok(plan) => plan,
             Err(error) => {
                 if error.is::<jewel_ssh::SshClientError>() {
@@ -267,7 +308,7 @@ async fn process(store: &Store, binding: ManagedRelease) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn scheduler(store: Store) {
+pub(super) async fn scheduler(store: Store, rate: relay::Rate) {
     let holder = uuid::Uuid::now_v7().to_string();
     let mut active = HashMap::<String, tokio::task::JoinHandle<()>>::new();
     let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -293,7 +334,7 @@ pub(super) async fn scheduler(store: Store) {
                 binding.server_id.clone(),
                 tokio::spawn(async move {
                     let run = binding.run_id.clone();
-                    if let Err(error) = process(&store, binding).await {
+                    if let Err(error) = process(&store, binding, rate).await {
                         tracing::warn!(%run,%error,"release pending reconciliation");
                     }
                 }),

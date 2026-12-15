@@ -13,7 +13,6 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     XChaCha20Poly1305, XNonce,
 };
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -23,6 +22,8 @@ use sqlx::{
 use std::path::Path;
 use thiserror::Error;
 
+mod models;
+pub use models::ModelSelection;
 mod releases;
 pub use releases::{ManagedRelease, ReleaseOutcome};
 
@@ -582,6 +583,7 @@ impl Store {
                 .await?;
         }
         sqlx::query("CREATE TABLE IF NOT EXISTS model_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL, model TEXT NOT NULL, protocol TEXT NOT NULL, scope TEXT NOT NULL, harness TEXT NOT NULL, adaptation_status TEXT NOT NULL, api_key_last4 TEXT NOT NULL DEFAULT '', api_key_ciphertext TEXT NOT NULL DEFAULT '')").execute(&pool).await?;
+        models::migrate(&pool).await?;
         let model_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('model_profiles')")
                 .fetch_all(&pool)
@@ -687,6 +689,17 @@ impl Store {
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    /// A single read snapshot, with no repository, user or job identifiers.
+    pub async fn activity_counts(&self) -> Result<(i64, i64, i64), StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM jobs),
+                    (SELECT count(*) FROM deployments)",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn append_audit(&self, event: &str) -> Result<(), StoreError> {
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
             .bind(event)
@@ -1565,7 +1578,7 @@ impl Store {
 
     pub async fn create_run(&self, id: &str, task_id: &str) -> Result<RunRecord, StoreError> {
         let task = self.task(task_id).await?;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO runs (id, task_id, state) VALUES (?, ?, 'Created')")
             .bind(id)
             .bind(task_id)
@@ -1573,6 +1586,7 @@ impl Store {
             .await?;
         sqlx::query("INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, 0, 'Created', 'run created')")
             .bind(id).execute(&mut *transaction).await?;
+        models::snapshot(&mut transaction, id, &task.repository_id).await?;
         if task.mode == "group" {
             for (role, label) in [("planner", "Planning"), ("coder", "Working")] {
                 sqlx::query(
@@ -1681,6 +1695,8 @@ impl Store {
         input: &CreateModelProfileInput<'_>,
     ) -> Result<ModelProfileRecord, StoreError> {
         validate_name(input.name, "model name")?;
+        validate_harness_name(input.harness)?;
+        models::validate_scope(input.scope)?;
         if input.base_url.trim().is_empty()
             || input.model.trim().is_empty()
             || input.protocol.trim().is_empty()
@@ -2160,14 +2176,19 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("gateway token limits".into()));
         }
-        let issued = sqlx::query("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute) SELECT ?, ?, ?, id, datetime('now', ?), ?, ?, ? FROM runs WHERE id = ? AND state NOT IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused')")
+        let issued = sqlx::query("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute)
+            SELECT ?, ?, m.model_id, r.id, datetime('now', ?), ?, ?, ? FROM runs r
+            JOIN tasks t ON t.id=r.task_id JOIN eligible_models m ON m.repository_id=t.repository_id AND m.model_id=?
+            WHERE r.id=? AND r.state NOT IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused')
+            AND (EXISTS (SELECT 1 FROM run_models WHERE run_id=r.id AND model_id=m.model_id)
+                OR (m.scope='instance' AND NOT EXISTS (SELECT 1 FROM run_models WHERE run_id=r.id)))")
             .bind(token_id)
             .bind(hash_token(token))
-            .bind(input.model_id)
             .bind(format!("+{} seconds", input.ttl_seconds))
             .bind(input.input_budget)
             .bind(input.output_budget)
             .bind(input.requests_per_minute)
+            .bind(input.model_id)
             .bind(input.run_id)
             .execute(&self.pool)
             .await?;
@@ -2960,7 +2981,7 @@ fn hash_token(token: &str) -> String {
 
 fn random_token(bytes: usize) -> String {
     let mut value = vec![0_u8; bytes];
-    rand::thread_rng().fill_bytes(&mut value);
+    rand::fill(&mut value);
     URL_SAFE_NO_PAD.encode(value)
 }
 
@@ -2990,20 +3011,17 @@ impl MasterKey {
             .map_err(|_| StoreError::InvalidMasterKey)
     }
     pub fn generate() -> Self {
-        let mut key = [0; 32];
-        rand::thread_rng().fill_bytes(&mut key);
-        Self(key)
+        Self(rand::random())
     }
     pub fn to_base64(&self) -> String {
         BASE64.encode(self.0)
     }
     pub fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, StoreError> {
         let cipher = XChaCha20Poly1305::new((&self.0).into());
-        let mut nonce = [0; 24];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        let nonce: [u8; 24] = rand::random();
         let encrypted = cipher
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 chacha20poly1305::aead::Payload {
                     msg: plaintext,
                     aad,
@@ -3013,15 +3031,15 @@ impl MasterKey {
         Ok([nonce.as_slice(), encrypted.as_slice()].concat())
     }
     pub fn open(&self, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, StoreError> {
-        if ciphertext.len() < 24 {
-            return Err(StoreError::Encryption);
-        }
+        let (nonce, encrypted) = ciphertext
+            .split_first_chunk::<24>()
+            .ok_or(StoreError::Encryption)?;
         let cipher = XChaCha20Poly1305::new((&self.0).into());
         cipher
             .decrypt(
-                XNonce::from_slice(&ciphertext[..24]),
+                nonce.into(),
                 chacha20poly1305::aead::Payload {
-                    msg: &ciphertext[24..],
+                    msg: encrypted,
                     aad,
                 },
             )
@@ -4329,6 +4347,18 @@ mod tests {
         );
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn opens_existing_model_envelope() {
+        // Independent libsodium XChaCha20-Poly1305 vector for the stored nonce || ciphertext || tag format.
+        let key = MasterKey(std::array::from_fn(|i| i as u8));
+        let mut envelope: Vec<u8> = (0..24).collect();
+        envelope.extend(hex::decode("f8ab770be5a0e813875924154193739ff1c952578590fc").unwrap());
+        assert_eq!(
+            key.open(&envelope, b"model-profile-api-key").unwrap(),
+            b"fixture"
+        );
     }
 
     #[test]

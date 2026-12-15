@@ -65,33 +65,21 @@ impl Store {
         )
     }
 
-    pub(super) async fn prepare_release(
-        tx: &mut Transaction<'_, Sqlite>,
-        pr: &str,
-    ) -> Result<Option<(String, String)>, StoreError> {
-        let binding: Option<(String,String)> = sqlx::query_as("SELECT b.run_id,b.server_id FROM run_releases b
-            JOIN runs r ON r.id=b.run_id JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id
-            JOIN pull_requests p ON p.repository_id=repo.id AND p.target_branch=repo.default_branch AND p.source_branch='agent/'||r.id
-            WHERE p.id=? AND b.phase='bound'").bind(pr).fetch_optional(&mut **tx).await?;
-        if let Some((run, _)) = &binding {
-            Self::transition_in(
-                tx,
-                run,
-                RunState::Approved,
-                "PR approved for current source and target",
-            )
-            .await?;
-            Self::transition_in(tx, run, RunState::Merging, "publishing reviewed PR").await?;
-        }
-        Ok(binding)
-    }
-
-    pub(super) async fn queue_release(
+    pub(super) async fn record_merge(
         tx: &mut Transaction<'_, Sqlite>,
         run: &str,
-        server: &str,
         revision: &str,
     ) -> Result<(), StoreError> {
+        let server: Option<String> = sqlx::query_scalar(
+            "SELECT server_id FROM run_releases WHERE run_id=? AND phase='bound'",
+        )
+        .bind(run)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(server) = server else {
+            return Self::transition_in(tx, run, RunState::Merged, &format!("merged {revision}"))
+                .await;
+        };
         let id = uuid::Uuid::now_v7().to_string();
         Self::transition_in(
             tx,

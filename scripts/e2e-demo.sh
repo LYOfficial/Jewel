@@ -197,7 +197,7 @@ code=$(api_curl -sS -o /dev/null -w '%{http_code}' -X POST "$pr_api/merge")
 test "$code" = 409 || { echo "Unapproved merge: expected HTTP 409, got $code" >&2; exit 1; }
 head=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
 test "$head" = "$base" || { echo "Unapproved merge: expected main=$base, got $head" >&2; exit 1; }
-workflow "$run_id" request-changes >/dev/null
+api_curl -fsS "$BASE_URL/api/v1/runs/$run_id" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["state"]=="Rework" and r["rework_count"]==1, r'
 workflow "$run_id" advance >/dev/null
 commit=$(api_curl -fsS -H 'content-type: application/json' \
   -d '{"branch":"agent/'"$run_id"'","expected_head":"'"$source"'","message":"Test version","author_email":"demo@localhost","changes":[{"path":"test_health.py","content":"from health import health\nassert health() == dict(status=\"ok\", version=1)\nprint(\"health version OK\")\n"}]}' "$repo_api/commit")
@@ -239,7 +239,7 @@ check_service() {
 }
 check_service
 
-echo "[8/11] detect and resolve a merge conflict"
+echo "[8/11] detect a divergent Git change and send it back for rework"
 conflict_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Conflict task","description":"conflict","max_rework":2}' \
   "$BASE_URL/api/v1/tasks")
@@ -247,8 +247,32 @@ conflict_run=$(api_curl --fail --silent -X POST -H 'content-type: application/js
   -d '{}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$conflict_task" | json_field '["id"]')/runs")
 conflict_run_id=$(printf '%s' "$conflict_run" | json_field '["id"]')
 advance_to_reviewing "$conflict_run_id"
-workflow "$conflict_run_id" conflict | grep -q 'MergeConflict'
-workflow "$conflict_run_id" resolve-conflict | grep -q 'Rework'
+# The local clone still points at the original base, before the version PR landed.
+test "$(demo_git rev-parse HEAD)" = "$base"
+demo_git checkout -qb "agent/$conflict_run_id"
+sed -i 's/"status": "ok"/"status": "ready"/' "$demo_dir/health.py"
+demo_git -c user.name=Demo -c user.email=demo@localhost commit -qm 'Parallel status change' -- health.py
+demo_git push -q "$git_url" "agent/$conflict_run_id"
+source=$(demo_git rev-parse HEAD)
+base=$revision
+pr_id=$(api_curl -fsS -H 'content-type: application/json' \
+  -d '{"owner":"acme","repository":"e2e-api","title":"Parallel change","source_branch":"agent/'"$conflict_run_id"'","target_branch":"main"}' \
+  "$BASE_URL/api/v1/pull-requests" | json_field '["id"]')
+pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
+review approve 'verify conflict handling on the updated base'
+code=$(api_curl -sS -o "$demo_dir/conflict.json" -w '%{http_code}' -X POST "$pr_api/merge")
+test "$code" = 409
+python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["paths"]==["health.py"], d' < "$demo_dir/conflict.json"
+test "$(api_curl -fsS "$pr_api" | json_field '["state"]')" = open
+test "$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)" = "$revision"
+test "$(demo_git ls-remote "$git_url" "refs/heads/agent/$conflict_run_id" | cut -f1)" = "$source"
+api_curl -fsS "$BASE_URL/api/v1/runs/$conflict_run_id/events" | python3 -c '
+import json,sys
+events=json.load(sys.stdin)["items"]
+assert [e["state"] for e in events[-2:]]==["MergeConflict","Rework"], events
+d=json.loads(events[-2]["message"])
+assert (d["source_oid"],d["target_oid"],d["paths"])==(sys.argv[1],sys.argv[2],["health.py"]),d
+print("Git conflict on health.py: PR open, both refs unchanged, Run in Rework")' "$source" "$revision"
 
 echo "[9/11] fail health, roll back, and create a follow-up Task"
 failure_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \

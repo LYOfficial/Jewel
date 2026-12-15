@@ -472,6 +472,7 @@ pub fn transition(from: RunState, to: RunState) -> Result<RunState, DomainError>
             | (MergeConflict, Rework)
             | (Approved, Merging)
             | (Merging, Merged)
+            | (Merging, MergeConflict)
             | (Merged, Deploying)
             | (Deploying, Verifying)
             | (Verifying, Succeeded)

@@ -42,6 +42,8 @@ pub enum StoreError {
     InvalidValue(String),
     #[error("invalid run transition: {0}")]
     InvalidTransition(String),
+    #[error("merge conflicts in {0:?}")]
+    MergeConflict(Vec<String>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -1387,6 +1389,23 @@ impl Store {
         sqlx::query("INSERT INTO review_revisions (review_id, reviewer_id, source_oid, target_oid) VALUES (?, ?, ?, ?)")
             .bind(id).bind(&user.id).bind(input.source_oid).bind(input.target_oid)
             .execute(&mut *transaction).await?;
+        if input.decision == "request_changes" {
+            if let Some(run) = Self::pr_run(&mut transaction, input.pull_request_id).await? {
+                if run.state == "Reviewing" {
+                    let reason = serde_json::json!({"kind":"request_changes", "review_id":id,
+                        "pull_request_id":input.pull_request_id, "source_oid":input.source_oid,
+                        "target_oid":input.target_oid})
+                    .to_string();
+                    Self::transition_in(
+                        &mut transaction,
+                        &run.id,
+                        jewel_core::RunState::Rework,
+                        &reason,
+                    )
+                    .await?;
+                }
+            }
+        }
         transaction.commit().await?;
         self.review(id).await
     }
@@ -1405,6 +1424,19 @@ impl Store {
             .bind(pull_request_id)
             .fetch_all(&self.pool)
             .await?)
+    }
+
+    // A branch name alone does not bind another repository's Run or a non-default target.
+    async fn pr_run(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+    ) -> Result<Option<RunRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT r.* FROM pull_requests p
+            JOIN repositories repo ON repo.id=p.repository_id AND p.target_branch=repo.default_branch
+            JOIN runs r ON r.id=substr(p.source_branch,7)
+            JOIN tasks t ON t.id=r.task_id AND t.repository_id=p.repository_id
+            WHERE p.id=? AND p.source_branch='agent/'||r.id")
+            .bind(id).fetch_optional(&mut **tx).await?)
     }
 
     pub async fn merge_pull_request(
@@ -1442,14 +1474,60 @@ impl Store {
                 "current revisions require human approval and no outstanding changes".into(),
             ));
         }
+        use jewel_core::RunState;
+        let run = Self::pr_run(&mut transaction, id).await?;
+        if let Some(run) = &run {
+            Self::transition_in(
+                &mut transaction,
+                &run.id,
+                RunState::Approved,
+                "PR approved for current source and target",
+            )
+            .await?;
+            Self::transition_in(
+                &mut transaction,
+                &run.id,
+                RunState::Merging,
+                "publishing reviewed PR",
+            )
+            .await?;
+        }
+        let merge_oid = match publish() {
+            Err(StoreError::MergeConflict(paths)) => {
+                let reason = serde_json::json!({"kind":"merge_conflict", "pull_request_id":id,
+                    "source_oid":source_oid, "target_oid":target_oid, "paths":paths})
+                .to_string();
+                if let Some(run) = &run {
+                    Self::transition_in(
+                        &mut transaction,
+                        &run.id,
+                        RunState::MergeConflict,
+                        &reason,
+                    )
+                    .await?;
+                    Self::transition_in(
+                        &mut transaction,
+                        &run.id,
+                        RunState::Rework,
+                        "resolve conflicts and request a fresh review",
+                    )
+                    .await?;
+                }
+                sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+                    .bind(reason)
+                    .execute(&mut *transaction)
+                    .await?;
+                transaction.commit().await?;
+                return Err(StoreError::MergeConflict(paths));
+            }
+            result => result?,
+        };
         sqlx::query("UPDATE pull_requests SET state = 'merged', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(id)
             .execute(&mut *transaction)
             .await?;
-        let release = Self::prepare_release(&mut transaction, id).await?;
-        let merge_oid = publish()?;
-        if let Some((run_id, server_id)) = release {
-            Self::queue_release(&mut transaction, &run_id, &server_id, &merge_oid).await?;
+        if let Some(run) = run {
+            Self::record_merge(&mut transaction, &run.id, &merge_oid).await?;
         }
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
             .bind(serde_json::json!({"event":"pull_request.merged", "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid}).to_string())
@@ -2803,6 +2881,23 @@ impl Store {
         let current_state = parse_run_state(&current.state)?;
         jewel_core::transition(current_state, next)
             .map_err(|error| StoreError::InvalidTransition(error.to_string()))?;
+        let exhausted = next == jewel_core::RunState::Rework
+            && current.rework_count
+                >= sqlx::query_scalar::<_, i64>("SELECT max_rework FROM tasks WHERE id=?")
+                    .bind(&current.task_id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+        let next = if exhausted {
+            jewel_core::transition(current_state, jewel_core::RunState::NeedsHuman)
+                .map_err(|error| StoreError::InvalidTransition(error.to_string()))?
+        } else {
+            next
+        };
+        let message = if exhausted {
+            serde_json::json!({"kind":"rework_limit_exceeded", "reason":message}).to_string()
+        } else {
+            message.to_owned()
+        };
         let state = serde_json::to_string(&next)
             .map_err(|error| StoreError::InvalidValue(error.to_string()))?
             .trim_matches('"')
@@ -3130,6 +3225,109 @@ mod tests {
         assert_eq!(events.last().unwrap().state, "Working");
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn review_and_conflict_share_the_run_rework_budget() -> Result<(), StoreError> {
+        use jewel_core::RunState::*;
+        let path = std::env::temp_dir().join(format!("jewel-rework-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        store
+            .create_repository("repo", "acme", "api", "main", "private")
+            .await?;
+        store
+            .create_user(
+                "human",
+                &CreateUserInput {
+                    username: "reviewer",
+                    display_name: "Reviewer",
+                    kind: "human",
+                },
+            )
+            .await?;
+        store
+            .create_task(
+                "task",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "Edit",
+                    description: "",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 1,
+                },
+            )
+            .await?;
+        store.create_run("r", "task").await?;
+        for state in [Queued, Planning, Working, PrCreated, Reviewing] {
+            store.transition_run("r", state, "start").await?;
+        }
+        store
+            .create_pull_request(
+                "pr",
+                &CreatePullRequestInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "Change",
+                    body: "",
+                    source_branch: "agent/r",
+                    target_branch: "main",
+                },
+            )
+            .await?;
+        let review = CreateReviewInput {
+            pull_request_id: "pr",
+            reviewer_id: "human",
+            decision: "request_changes",
+            source_oid: "old",
+            target_oid: "base",
+            body: "add tests",
+        };
+        let (a, b) = tokio::join!(
+            store.create_review("a", &review),
+            store.create_review("b", &review)
+        );
+        a?;
+        b?;
+        assert_eq!(store.run("r").await?.state, "Rework");
+        assert_eq!(store.run("r").await?.rework_count, 1);
+        for state in [Working, PrCreated, Reviewing] {
+            store.transition_run("r", state, "retry").await?;
+        }
+        store
+            .create_review(
+                "c",
+                &CreateReviewInput {
+                    decision: "approve",
+                    source_oid: "new",
+                    ..review
+                },
+            )
+            .await?;
+        assert!(matches!(
+            store
+                .merge_pull_request("pr", "new", "base", || Err(StoreError::MergeConflict(
+                    vec!["a.txt".into()]
+                )))
+                .await,
+            Err(StoreError::MergeConflict(_))
+        ));
+        assert_eq!(store.pull_request("pr").await?.state, "open");
+        assert_eq!(store.run("r").await?.state, "NeedsHuman");
+        assert_eq!(store.run("r").await?.rework_count, 1);
+        let events = store.run_events("r").await?;
+        let conflict = &events[events.len() - 2];
+        assert_eq!(conflict.state, "MergeConflict");
+        assert!(conflict.message.contains("a.txt"));
+        assert!(store
+            .merge_pull_request("pr", "new", "base", || panic!("must not publish twice"))
+            .await
+            .is_err());
+        assert_eq!(store.run_events("r").await?, events);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

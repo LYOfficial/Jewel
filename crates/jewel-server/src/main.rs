@@ -2582,7 +2582,10 @@ async fn merge_pull_request(
                 &target,
                 &pr.title,
             )
-            .map_err(|error| StoreError::InvalidTransition(error.to_string()))
+            .map_err(|error| match error {
+                GitError::MergeConflict(paths) => StoreError::MergeConflict(paths),
+                other => StoreError::InvalidTransition(other.to_string()),
+            })
         })
         .await
     {
@@ -4556,21 +4559,10 @@ async fn run_workflow(
         },
         "approve" if run.state == "Reviewing" => (RunState::Approved, "review approved"),
         "request-changes" if run.state == "Reviewing" => {
-            if run.rework_count >= task.max_rework {
-                (RunState::NeedsHuman, "rework limit exceeded")
-            } else {
-                (RunState::Rework, "review requested changes")
-            }
-        }
-        "conflict" if run.state == "Reviewing" => {
-            (RunState::MergeConflict, "merge conflict detected")
+            (RunState::Rework, "review requested changes")
         }
         "resolve-conflict" if run.state == "MergeConflict" => {
-            if run.rework_count >= task.max_rework {
-                (RunState::NeedsHuman, "conflict rework limit exceeded")
-            } else {
-                (RunState::Rework, "conflict resolution requested")
-            }
+            (RunState::Rework, "conflict resolution requested")
         }
         "fail-health" if run.state == "Verifying" => {
             (RunState::VerifyFailed, "health check failed")
@@ -4619,6 +4611,13 @@ fn store_error(error: StoreError) -> Response {
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
         StoreError::InvalidTransition(_) => StatusCode::CONFLICT,
+        StoreError::MergeConflict(paths) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"merge conflict", "paths":paths})),
+            )
+                .into_response();
+        }
         StoreError::Database(_) | StoreError::InvalidMasterKey | StoreError::Encryption => {
             StatusCode::INTERNAL_SERVER_ERROR
         }

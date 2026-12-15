@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 真实 PR 冲突与返工上限
+
+- **已实现**：匹配同仓库默认目标和 `agent/<run_id>` 的 PR 在人工打回后直接触发返工。Git 合并冲突按退出码判断，校验两端 SHA，保留开放 PR，记录冲突文件和两端版本。审校打回与冲突共享返工预算，超限进入 `NeedsHuman`。
+- **未实现**：自动修改冲突文件、重新派发 Agent 和合并池最新基线重测。
+- **已知问题**：冲突摘要限 64 条路径，每条 512 字符；Git 引用与 SQLite 间的异常中断恢复待完成。
+- **测试结果**：工作区 build、78 项 Rust 测试、Clippy、fmt 通过。远端隔离 Compose：`Git conflict on health.py: PR open, both refs unchanged, Run in Rework`，HTTP 503 回滚至 `80a5b90cc21301d9c0c93f574e88f8954b46239c`，`E2E demo passed`。`ae75301`、`a38610c` CI 均成功。
+- **演示命令**：`sh scripts/e2e-demo.sh`；`cargo test -p jewel-store review_and_conflict`。
+
 ## 2026-12-15 Run 事件和 Job 日志续传
 
 - **已实现**：两条 SSE 流从序号 0 开始，共用 `Last-Event-ID` / `after` 排他游标，按 16 条分页读取；客户端断开后退出空闲轮询。Web 增量追加事件、订阅所选 Job 日志，遇断线按最后完整事件重连。

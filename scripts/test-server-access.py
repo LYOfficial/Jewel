@@ -1034,6 +1034,9 @@ def exercise(directory, admin, password, browser):
     api(path + '/jobs', dict(workflow, trust_level='postsubmit'), user, 403)
     api(path + '/jobs', dict(workflow, runner_server_id=target), user, 403)
     job = 'jobs/' + api(path + '/jobs', workflow, user, 201)['items'][0]['id']
+    conflict = 'jobs:\n  a: {steps: [{run: echo one}]}\n  build: {needs: a, steps: [{run: echo two}]}\n'
+    api(path + '/jobs', dict(workflow=conflict), user, 409)
+    assert [j['job_key'] for j in api(path + '/jobs', token=user)['items']] == ['build']
     api(job + '/logs', token=user)
     api(job + '/logs', token=manager, status=403)
     api(job + '/artifacts', token=manager, status=403)

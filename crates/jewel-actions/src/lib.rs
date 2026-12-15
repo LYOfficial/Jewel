@@ -90,6 +90,8 @@ pub enum WorkflowError {
     InvalidMatrixAxis { job: String, axis: String },
     #[error("job {job} matrix contains too many combinations")]
     MatrixTooLarge { job: String },
+    #[error("workflow exceeds 256 jobs after matrix expansion")]
+    TooManyJobs,
     #[error("job `{0}` contains more than one actions/checkout step")]
     MultipleCheckout(String),
 }
@@ -118,6 +120,9 @@ pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
         serde_yaml::from_str(source).map_err(|e| WorkflowError::InvalidYaml(e.to_string()))?;
     if workflow.jobs.is_empty() {
         return Err(WorkflowError::NoJobs);
+    }
+    if workflow.jobs.len() > 256 {
+        return Err(WorkflowError::TooManyJobs);
     }
     validate_triggers(workflow.triggers.as_ref())?;
     for (job_name, job) in &workflow.jobs {
@@ -240,10 +245,22 @@ pub fn execution_order(workflow: &Workflow) -> Result<Vec<String>, WorkflowError
 
 /// Expand a workflow into deterministic, persistable job instances.
 pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, WorkflowError> {
+    let mut remaining = 256;
     execution_order(workflow)?
         .into_iter()
         .map(|job_name| {
             let job = &workflow.jobs[&job_name];
+            let instances = expand_matrix(
+                &job_name,
+                job.strategy
+                    .as_ref()
+                    .and_then(|strategy| strategy.matrix.as_ref())
+                    .or(job.matrix.as_ref()),
+            )?;
+            if instances.len() > remaining {
+                return Err(WorkflowError::TooManyJobs);
+            }
+            remaining -= instances.len();
             let needs = match job.needs.as_ref() {
                 Some(Needs::One(value)) => vec![value.clone()],
                 Some(Needs::Many(values)) => values.clone(),
@@ -299,13 +316,7 @@ pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, Workf
                 command_env,
                 condition: job.condition.clone(),
                 commands,
-                instances: expand_matrix(
-                    &job_name,
-                    job.strategy
-                        .as_ref()
-                        .and_then(|strategy| strategy.matrix.as_ref())
-                        .or(job.matrix.as_ref()),
-                )?,
+                instances,
             })
         })
         .collect()
@@ -403,7 +414,11 @@ fn expand_matrix(
         axes.insert(key.to_owned(), values);
     }
 
-    let mut combinations = vec![BTreeMap::new()];
+    let mut combinations = if axes.is_empty() && !include.is_empty() {
+        Vec::new()
+    } else {
+        vec![BTreeMap::new()]
+    };
     for (axis, values) in axes {
         let mut next = Vec::new();
         for current in &combinations {
@@ -429,6 +444,11 @@ fn expand_matrix(
     });
     for item in include {
         if !combinations.iter().any(|current| current == &item) {
+            if combinations.len() == 256 {
+                return Err(WorkflowError::MatrixTooLarge {
+                    job: job_name.to_owned(),
+                });
+            }
             combinations.push(item);
         }
     }
@@ -881,6 +901,18 @@ mod tests {
         assert!(!instances
             .iter()
             .any(|item| item.key == "test[os=windows,rust=beta]"));
+    }
+
+    #[test]
+    fn include_only_matrix_has_no_implicit_unconfigured_job() {
+        let workflow = parse_workflow("jobs:\n  test:\n    strategy:\n      matrix:\n        include: [{os: linux}, {os: macos}]\n    steps: [{run: echo ok}]\n").unwrap();
+        let plan = build_job_plan(&workflow).unwrap();
+        let keys = plan[0]
+            .instances
+            .iter()
+            .map(|i| i.key.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["test[os=linux]", "test[os=macos]"]);
     }
 
     #[test]

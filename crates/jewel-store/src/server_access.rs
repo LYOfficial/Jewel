@@ -77,6 +77,21 @@ pub struct ServerGrant {
     pub deploy: bool,
 }
 
+pub(super) async fn check_run_server(
+    conn: &mut sqlx::SqliteConnection,
+    run: &str,
+    user: &str,
+    server: Option<&str>,
+    deploy: bool,
+) -> Result<(), StoreError> {
+    let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM authorized_run_servers WHERE run_id=? AND user_id=? AND (? IS NULL OR server_id=?) AND CASE WHEN ? THEN deploy ELSE can_use END)")
+        .bind(run).bind(user).bind(server).bind(server).bind(deploy).fetch_one(conn).await?;
+    if !allowed {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(())
+}
+
 impl Store {
     pub async fn create_member(
         &self,
@@ -362,12 +377,7 @@ impl Store {
         server: Option<&str>,
         deploy: bool,
     ) -> Result<(), StoreError> {
-        let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM authorized_run_servers WHERE run_id=? AND user_id=? AND (? IS NULL OR server_id=?) AND CASE WHEN ? THEN deploy ELSE can_use END)")
-            .bind(run).bind(user).bind(server).bind(server).bind(deploy).fetch_one(&self.pool).await?;
-        if !allowed {
-            return Err(StoreError::Forbidden);
-        }
-        Ok(())
+        check_run_server(&mut *self.pool.acquire().await?, run, user, server, deploy).await
     }
 
     pub async fn check_job_owner(&self, job: &str, user: &str) -> Result<(), StoreError> {

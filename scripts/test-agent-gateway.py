@@ -170,6 +170,22 @@ def exercise(directory, provider, node, base):
     events = f"runs/{run}/events"
     assert_replay(base, events, api(events)["items"])
     job = api(f"runs/{run}/jobs", {"workflow": "jobs:\n  build:\n    steps:\n      - run: echo hello\n"})["items"][0]
+    jobs = f'runs/{run}/jobs'
+    conflict = '''jobs:
+  prepare:
+    strategy:
+      matrix:
+        variant: [alpha, beta]
+    steps: [{run: echo preparing}]
+  build:
+    needs: prepare
+    steps: [{run: echo should-not-start}]
+'''
+    expect_error(409, jobs, dict(workflow=conflict))
+    too_many = conflict.replace('[alpha, beta]', str(list(range(256)))).replace('  build:', '  package:')
+    expect_error(400, jobs, dict(workflow=too_many))
+    assert api(jobs)['items'] == [job]
+    print('Workflow conflict and expanded matrix overflow left no partial jobs OK')
     check_metrics(1, 1)
     print("SQLite metrics before and after Run and Job creation OK")
     # This offline fixture has no SSH worker. Seed persisted segments for the HTTP replay test.

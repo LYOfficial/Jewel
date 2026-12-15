@@ -1552,58 +1552,40 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
             params: serde_json::Value::Object(Default::default()),
         })
         .await;
-    let link = if node_response
-        .as_ref()
-        .is_ok_and(|reply| reply.error.is_none())
-    {
-        relay::measure(&mut session, None).await.ok()
-    } else {
-        None
-    };
-    let _ = session.close().await;
-    match node_response {
-        Ok(response)
-            if response.error.is_none()
-                && response
-                    .result
-                    .as_ref()
-                    .is_some_and(|info| info["os"].is_string() && info["arch"].is_string()) =>
-        {
-            if let Err(error) = store
-                .append_audit(
-                    &json!({"event":"server.probed","server_id":id,"capabilities":response.result,"link":link})
-                        .to_string(),
-                )
-                .await
-            {
-                return store_error(error);
-            }
-            let updated = store.update_server_status(&id, "ready").await;
-            match updated {
-                Ok(server) => (
-                    StatusCode::OK,
-                    Json(json!({"server": server, "node": response.result,"link":link})),
-                )
-                    .into_response(),
-                Err(error) => store_error(error),
-            }
-        }
-        Ok(response) => {
-            let _ = store.update_server_status(&id, "degraded").await;
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": response.error, "status": "degraded"})),
-            )
-                .into_response()
-        }
+    // Only typed capabilities are retained; unknown fields and unbounded text
+    // from a node must not propagate into every dashboard response.
+    let node = node_response.map_err(|e| e.to_string()).and_then(|reply| {
+        reply
+            .result
+            .filter(|_| reply.error.is_none())
+            .and_then(|v| serde_json::from_value::<jewel_node::NodeInfo>(v).ok())
+            .filter(|n| {
+                !n.os.is_empty()
+                    && !n.arch.is_empty()
+                    && n.os.len() <= 64
+                    && n.arch.len() <= 64
+                    && n.version.len() <= 64
+                    && n.hostname.len() <= 255
+            })
+            .ok_or_else(|| "node_invalid_capabilities".to_owned())
+    });
+    let node = match node {
+        Ok(info) => json!(info),
         Err(error) => {
+            let _ = session.close().await;
             let _ = store.update_server_status(&id, "degraded").await;
-            (
+            return (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": error.to_string(), "status": "degraded"})),
+                Json(json!({"error":error,"status":"degraded"})),
             )
-                .into_response()
+                .into_response();
         }
+    };
+    let link = json!(relay::measure(&mut session, None).await.ok());
+    let _ = session.close().await;
+    match store.record_server_probe(&id, &node, &link).await {
+        Ok(server) => Json(json!({"server": server, "node": node, "link":link})).into_response(),
+        Err(error) => store_error(error),
     }
 }
 

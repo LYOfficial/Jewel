@@ -468,6 +468,10 @@
   "confirmNodeInstall": "Install jewel-node in ~/.jewel/bin on {0} over SSH and check capabilities? This requires a compatible Linux host. Existing files will not be overwritten.",
   "nodeDetected": "Detected",
   "nodeNotDetected": "Not detected",
+  "lastSuccessfulProbe": "Last successful check: {0}",
+  "nodeResources": "Available parallelism: {0} · System memory: {1} · Free disk: {2}",
+  "nodeUserNamespace": "User namespace",
+  "nodeSystemdUser": "systemd user session",
   "nodeLink": "Round trip {0} ms · Estimated transfer rate {1} KiB/s",
   "containersAndImages": "Containers and images",
   "tooManyTestsTryAgainInSeconds": "Too many tests. Try again in 30 seconds.",
@@ -867,6 +871,7 @@
     "new": "New"
   },
   "errors": {
+    "node_invalid_capabilities": "The node returned invalid capabilities. Check the jewel-node version.",
     "node_install_confirmation_required": "Verify the server identity and confirm installation first.",
     "node_install_busy": "Other installations are in progress. Try again later.",
     "node_binary_unavailable": "This instance has no Linux jewel-node binary. Contact the administrator.",

@@ -166,6 +166,15 @@ capability check first. For upgrades or a different architecture, install a
 matching binary manually and check capabilities again. Git and the Python
 agent runtime are separate worker prerequisites.
 
+Server details show the last **successful** measurement and its timestamp,
+even when the server is currently offline. CPU parallelism is the estimate
+available to the node process. Linux memory is `/proc/meminfo` `MemTotal`,
+not a container quota. Disk space is available to the account on the node
+state filesystem. The Bubblewrap check runs a minimal isolated command;
+user namespace and systemd checks run `unshare` and `systemctl --user`.
+A failed check can also mean a missing utility or timeout. These probes do
+not enable job isolation. Check capabilities again after changing the host.
+
 Keep `JEWEL_MASTER_KEY` stable across restarts and restores. Servers registered
 without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.
 

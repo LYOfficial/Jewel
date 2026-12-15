@@ -39,6 +39,11 @@ type Probe = {
     os: string;
     arch: string;
     version?: string;
+    parallelism?: number | null;
+    memory_total_bytes?: number | null;
+    disk_available_bytes?: number | null;
+    user_namespace?: boolean | null;
+    systemd_user?: boolean | null;
     git: boolean;
     docker: boolean;
     podman: boolean;
@@ -104,6 +109,8 @@ type Server = {
   host_key_fingerprint: string;
   labels: string;
   capacity: number;
+  last_probe?: Probe | null;
+  probed_at?: string | null;
 };
 type Model = {
   id: string;
@@ -3187,9 +3194,12 @@ function ServerCard({
   onProbe: (install: boolean) => Promise<Probe>;
   admin: boolean;
 }) {
-  const { tr, term, diagnostic } = useLanguage();
+  const { tr, term, diagnostic, time, locale } = useLanguage();
   const [expanded, setExpanded] = useState(false);
-  const [result, setResult] = useState<Probe | null>(null);
+  const [latest, setLatest] = useState<Probe | null>(null);
+  const result = server.last_probe ?? latest;
+  const gib = (value?: number | null) =>
+    value == null ? "—" : `${(value / 2 ** 30).toLocaleString(locale, { maximumFractionDigits: 2 })} GiB`;
   const [busy, setBusy] = useState<"probe" | "install" | null>(null);
   const [error, setError] = useState("");
   async function probe(install = false) {
@@ -3197,9 +3207,8 @@ function ServerCard({
     setBusy(install ? "install" : "probe");
     setError("");
     setExpanded(true);
-    setResult(null);
     try {
-      setResult(await onProbe(install));
+      setLatest(await onProbe(install));
     } catch (e) {
       setError(e instanceof ApiError && typeof e.code === "string" ? e.code : String(e));
     } finally {
@@ -3208,7 +3217,7 @@ function ServerCard({
   }
   const online = statusKind(server.status) === "ok" || server.status === "online";
   return (
-    <div className="j-card flex flex-col gap-3 p-4">
+    <div className="j-card flex min-w-0 flex-col gap-3 p-4 [overflow-wrap:anywhere]">
       <div className="flex items-center justify-between">
         <h2 className="flex items-center gap-2 text-[15px] font-bold">
           <span className={`h-2 w-2 rounded-full ${online ? "bg-[var(--ok)]" : "bg-[var(--faint)]"}`} />
@@ -3238,7 +3247,7 @@ function ServerCard({
           <p>
             {tr("concurrency")}
             {server.capacity} {tr("labels")}
-            {server.labels === "[]" ? tr("noneLabel") : server.labels}
+            {server.labels === "[]" ? tr("noneLabel") : JSON.parse(server.labels).join(" · ")}
           </p>
           <p>
             {tr("hostFingerprint")}
@@ -3246,8 +3255,19 @@ function ServerCard({
           </p>
           {result && (
             <div className="space-y-2" role="status">
+              {server.probed_at && (
+                <p className="text-[var(--muted)]">{tr("lastSuccessfulProbe", time(server.probed_at))}</p>
+              )}
               <p>
                 jewel-node {result.node.version || "—"} · {result.node.os} / {result.node.arch}
+              </p>
+              <p>
+                {tr(
+                  "nodeResources",
+                  result.node.parallelism,
+                  gib(result.node.memory_total_bytes),
+                  gib(result.node.disk_available_bytes),
+                )}
               </p>
               <div className="flex flex-wrap gap-1.5">
                 {(
@@ -3256,10 +3276,12 @@ function ServerCard({
                     ["Docker", result.node.docker],
                     ["Podman", result.node.podman],
                     ["Bubblewrap", result.node.bubblewrap],
+                    [tr("nodeUserNamespace"), result.node.user_namespace],
+                    [tr("nodeSystemdUser"), result.node.systemd_user],
                   ] as const
                 ).map(([label, present]) => (
                   <span key={label} className="j-chip">
-                    {label} · {present ? tr("nodeDetected") : tr("nodeNotDetected")}
+                    {label} · {present == null ? "—" : present ? tr("nodeDetected") : tr("nodeNotDetected")}
                   </span>
                 ))}
               </div>

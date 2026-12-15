@@ -73,6 +73,13 @@ def main(base, role, name, fingerprint):
     compose(host, 'test', '!', '-e', node)
     probe = post(install, dict(confirm=True), 200)
     assert probe['server']['status'] == 'ready' and probe['node']['version'] and probe['node']['git']
+    info = probe['node']
+    assert info['parallelism'] >= 1 and info['memory_total_bytes'] > 0 and info['disk_available_bytes'] > 0
+    assert all(isinstance(info[k], bool) for k in ('user_namespace', 'systemd_user', 'bubblewrap'))
+    assert probe['server']['probed_at'] and probe['server']['last_probe'] == dict(node=info, link=probe['link'])
+    with urlopen(Request(base + '/api/v1/bootstrap', headers={'Authorization': 'Bearer ' + token}), timeout=5) as r:
+        row = next(row for row in json.load(r)['servers'] if row['id'] == result['id'])
+        assert row == probe['server']
     assert compose(host, 'stat', '-c', '%a %U', node).strip() == '700 jewel'
     expected = compose('jewel', 'sha256sum', '/usr/local/bin/jewel-node').split()[0]
     inode = compose(host, 'stat', '-c', '%i', node)

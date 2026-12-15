@@ -468,6 +468,10 @@
   "confirmNodeInstall": "將透過 SSH 在 {0} 的 ~/.jewel/bin 下安裝 jewel-node 並探測能力。僅適用於相容的 Linux 伺服器，不會覆寫現有檔案。要繼續嗎？",
   "nodeDetected": "已偵測到",
   "nodeNotDetected": "未偵測到",
+  "lastSuccessfulProbe": "上次探測成功：{0}",
+  "nodeResources": "可用平行度 {0} · 系統記憶體 {1} · 可用磁碟空間 {2}",
+  "nodeUserNamespace": "使用者命名空間",
+  "nodeSystemdUser": "systemd 使用者工作階段",
   "nodeLink": "往返延遲 {0} 毫秒 · 預估傳輸速度 {1} KiB/s",
   "containersAndImages": "容器與映象",
   "tooManyTestsTryAgainInSeconds": "測試過於頻繁，請在 30 秒後重試。",
@@ -867,6 +871,7 @@
     "new": "新增"
   },
   "errors": {
+    "node_invalid_capabilities": "節點未傳回有效的能力資訊，請檢查 jewel-node 版本。",
     "node_install_confirmation_required": "請先核對伺服器身分並確認安裝。",
     "node_install_busy": "已有其他安裝正在進行，請稍後重試。",
     "node_binary_unavailable": "此執行個體缺少 Linux 版 jewel-node，請聯絡管理員。",

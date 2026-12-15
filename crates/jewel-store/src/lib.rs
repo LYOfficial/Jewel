@@ -214,6 +214,10 @@ pub struct ServerRecord {
     pub host_key_fingerprint: String,
     pub labels: String,
     pub capacity: i64,
+    #[sqlx(default, json(nullable))]
+    pub last_probe: Option<serde_json::Value>,
+    #[sqlx(default)]
+    pub probed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -590,6 +594,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS import_items (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES import_jobs(id), source_url TEXT NOT NULL, target_owner TEXT NOT NULL, target_name TEXT NOT NULL, state TEXT NOT NULL, error TEXT, UNIQUE(job_id, source_url))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0, host_key_fingerprint TEXT NOT NULL DEFAULT '', labels TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 1)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_keys (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, ciphertext BLOB NOT NULL)").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS server_probes (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, last_probe TEXT NOT NULL, probed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         let server_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('servers')")
                 .fetch_all(&pool)
@@ -1863,7 +1868,7 @@ impl Store {
     }
 
     pub async fn server(&self, id: &str) -> Result<ServerRecord, StoreError> {
-        sqlx::query_as("SELECT id, name, host, port, user, role, region, status, host_key_confirmed, host_key_fingerprint, labels, capacity FROM servers WHERE id = ?")
+        sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s LEFT JOIN server_probes p ON p.server_id=s.id WHERE s.id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -1871,9 +1876,37 @@ impl Store {
     }
 
     pub async fn servers(&self) -> Result<Vec<ServerRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT id, name, host, port, user, role, region, status, host_key_confirmed, host_key_fingerprint, labels, capacity FROM servers ORDER BY name")
+        Ok(sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s LEFT JOIN server_probes p ON p.server_id=s.id ORDER BY s.name")
             .fetch_all(&self.pool)
             .await?)
+    }
+
+    /// Keep the last successful measurement if a later connection fails.
+    pub async fn record_server_probe(
+        &self,
+        id: &str,
+        node: &serde_json::Value,
+        link: &serde_json::Value,
+    ) -> Result<ServerRecord, StoreError> {
+        let snapshot = serde_json::json!({"node":node, "link":link}).to_string();
+        if snapshot.len() > 4096 {
+            return Err(StoreError::InvalidValue("node capabilities".into()));
+        }
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query("UPDATE servers SET status='ready' WHERE id=? AND host_key_confirmed=1 AND host_key_fingerprint<>''")
+            .bind(id).execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query("INSERT INTO server_probes(server_id,last_probe) VALUES (?,?) ON CONFLICT(server_id) DO UPDATE SET last_probe=excluded.last_probe,probed_at=CURRENT_TIMESTAMP")
+            .bind(id).bind(snapshot).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(serde_json::json!({"event":"server.probed","server_id":id,"capabilities":node,"link":link}).to_string())
+            .execute(&mut *tx).await?;
+        let row = sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s JOIN server_probes p ON p.server_id=s.id WHERE s.id=?")
+            .bind(id).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(row)
     }
 
     pub async fn update_server_status(
@@ -3809,6 +3842,39 @@ mod tests {
             .await
             .unwrap();
         store.update_server_status(name, "ready").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_survives_reopen_and_failed_audit_cannot_mark_a_node_ready(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-probe-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        ready_worker(&store, "a", 1).await;
+        ready_worker(&store, "b", 1).await;
+        let node = serde_json::json!({"os":"linux","arch":"aarch64","git":true});
+        let link = serde_json::json!({"rtt_us":181,"bytes_per_second":80521});
+        let server = store.record_server_probe("a", &node, &link).await?;
+        assert!(server.probed_at.is_some());
+        assert_eq!(
+            server.last_probe,
+            Some(serde_json::json!({"node":node,"link":link}))
+        );
+        store.update_server_status("a", "offline").await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let list = store.servers().await?;
+        assert_eq!(list[0].last_probe, server.last_probe);
+        assert_eq!(list[0].status, "offline");
+        assert!(list[1].last_probe.is_none());
+        sqlx::query("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END").execute(store.pool()).await?;
+        assert!(store
+            .record_server_probe("a", &node, &serde_json::Value::Null)
+            .await
+            .is_err());
+        assert_eq!(store.server("a").await?, list[0]);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     async fn dispatch_fixture() -> Result<(Store, std::path::PathBuf), StoreError> {

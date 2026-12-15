@@ -13,7 +13,6 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     XChaCha20Poly1305, XNonce,
 };
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -2971,7 +2970,7 @@ fn hash_token(token: &str) -> String {
 
 fn random_token(bytes: usize) -> String {
     let mut value = vec![0_u8; bytes];
-    rand::thread_rng().fill_bytes(&mut value);
+    rand::fill(&mut value);
     URL_SAFE_NO_PAD.encode(value)
 }
 
@@ -3001,20 +3000,17 @@ impl MasterKey {
             .map_err(|_| StoreError::InvalidMasterKey)
     }
     pub fn generate() -> Self {
-        let mut key = [0; 32];
-        rand::thread_rng().fill_bytes(&mut key);
-        Self(key)
+        Self(rand::random())
     }
     pub fn to_base64(&self) -> String {
         BASE64.encode(self.0)
     }
     pub fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, StoreError> {
         let cipher = XChaCha20Poly1305::new((&self.0).into());
-        let mut nonce = [0; 24];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        let nonce: [u8; 24] = rand::random();
         let encrypted = cipher
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 chacha20poly1305::aead::Payload {
                     msg: plaintext,
                     aad,
@@ -3024,15 +3020,15 @@ impl MasterKey {
         Ok([nonce.as_slice(), encrypted.as_slice()].concat())
     }
     pub fn open(&self, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, StoreError> {
-        if ciphertext.len() < 24 {
-            return Err(StoreError::Encryption);
-        }
+        let (nonce, encrypted) = ciphertext
+            .split_first_chunk::<24>()
+            .ok_or(StoreError::Encryption)?;
         let cipher = XChaCha20Poly1305::new((&self.0).into());
         cipher
             .decrypt(
-                XNonce::from_slice(&ciphertext[..24]),
+                nonce.into(),
                 chacha20poly1305::aead::Payload {
-                    msg: &ciphertext[24..],
+                    msg: encrypted,
                     aad,
                 },
             )
@@ -4340,6 +4336,18 @@ mod tests {
         );
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn opens_existing_model_envelope() {
+        // Independent libsodium XChaCha20-Poly1305 vector for the stored nonce || ciphertext || tag format.
+        let key = MasterKey(std::array::from_fn(|i| i as u8));
+        let mut envelope: Vec<u8> = (0..24).collect();
+        envelope.extend(hex::decode("f8ab770be5a0e813875924154193739ff1c952578590fc").unwrap());
+        assert_eq!(
+            key.open(&envelope, b"model-profile-api-key").unwrap(),
+            b"fixture"
+        );
     }
 
     #[test]

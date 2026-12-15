@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Model profiles and gateway policy boundary.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -110,8 +109,7 @@ impl GatewayToken {
         if run_id.trim().is_empty() || model.trim().is_empty() || ttl_seconds <= 0 {
             return Err(BudgetError::InvalidProfile);
         }
-        let mut bytes = [0_u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        let bytes: [u8; 32] = rand::random();
         Ok(Self {
             value: URL_SAFE_NO_PAD.encode(bytes),
             run_id: run_id.to_owned(),

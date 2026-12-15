@@ -24,7 +24,17 @@ type Route = {
 };
 type Config =
   | { enabled: false }
-  | { enabled: true; items: Route[]; targets: Target[]; suffixes: string[]; acme: boolean; directory: string };
+  | {
+      enabled: true;
+      items: Route[];
+      targets: Target[];
+      suffixes: string[];
+      acme: boolean;
+      directory: string;
+      global_rps: number;
+      domain_rps: number;
+      hsts_seconds: number | null;
+    };
 const endpoint = "/api/v1/proxy";
 function status(r: Route, tr: Translator["tr"]) {
   if (!r.enabled) return [tr("disabledCaption"), ""];
@@ -184,6 +194,15 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
             <span className="break-all">
               {config.acme ? `ACME · ${new URL(config.directory).hostname}` : tr("automaticIssuanceDisabled")}
             </span>
+            {config.global_rps > 0 && <span>{tr("proxyGlobalRate", config.global_rps.toLocaleString(locale))}</span>}
+            {config.domain_rps > 0 && <span>{tr("proxyDomainRate", config.domain_rps.toLocaleString(locale))}</span>}
+            {config.hsts_seconds != null && (
+              <span>
+                {config.hsts_seconds
+                  ? tr("proxyHsts", config.hsts_seconds.toLocaleString(locale))
+                  : tr("proxyHstsClear")}
+              </span>
+            )}
           </div>
           {!config.targets.length && <p>{tr("noTargetsAvailableCompleteAManagedRelease")}</p>}
           {adding && (

@@ -43,7 +43,8 @@ def exercise(page, base, password):
                  upstream_rtt_us=560, probed_at='2026-12-15 11:12:13',
                  server_id='fixture', generation='1', port=8080)
     url = base + '/api/v1/proxy'
-    page.route(url, lambda r: r.fulfill(json=dict(enabled=True, targets=[], suffixes=[], acme=False, items=[route])))
+    page.route(url, lambda r: r.fulfill(json=dict(enabled=True, targets=[], suffixes=[], acme=False, items=[route],
+                                                 global_rps=120, domain_rps=50, hsts_seconds=300)))
     page.route(url + '/' + host, lambda r: pending.append(r))
     page.set_viewport_size(dict(width=375, height=812))
     page.goto(base + '/#/servers/proxy')
@@ -59,7 +60,8 @@ def exercise(page, base, password):
             text = (m['actionCompleted'].format(host, m['disable']) if status == 200
                     else m['theDomainIsTakenOrDeploymentStatus'])
             expect(page.get_by_text(text, exact=True)).to_be_visible()
-            for key, args in [('routeRequests', (317,)), ('routeFailures', (1,)), ('routeLatency', (2.45, 256))]:
+            for key, args in [('routeRequests', (317,)), ('routeFailures', (1,)), ('routeLatency', (2.45, 256)),
+                              ('proxyGlobalRate', (120,)), ('proxyDomainRate', (50,)), ('proxyHsts', (300,))]:
                 expect(page.get_by_text(m[key].format(*args), exact=True)).to_be_visible()
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         picker.select_option('zh-TW')

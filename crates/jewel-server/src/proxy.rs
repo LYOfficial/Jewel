@@ -69,7 +69,11 @@ pub(super) async fn start(store: &Store) -> Result<Control> {
     };
     let manager = Arc::new(Manager {
         store: store.clone(),
-        engine: Arc::default(),
+        engine: Arc::new(Engine::new(
+            proxy.global_rps,
+            proxy.domain_rps,
+            proxy.hsts_seconds,
+        )),
         key: configured_master_key()?,
         suffixes,
         reserved,
@@ -359,7 +363,12 @@ pub(super) async fn list(
             v
         })
         .collect::<Vec<_>>();
-    Json(json!({"enabled":true,"suffixes":manager.suffixes,"acme":manager.acme,"directory":manager.directory,"targets":targets,"items":items})).into_response()
+    let policy = &config::get().proxy;
+    Json(json!({
+        "enabled":true,"suffixes":manager.suffixes,"acme":manager.acme,
+        "directory":manager.directory,"targets":targets,"items":items,
+        "global_rps":policy.global_rps,"domain_rps":policy.domain_rps,"hsts_seconds":policy.hsts_seconds
+    })).into_response()
 }
 
 pub(super) async fn proposals(

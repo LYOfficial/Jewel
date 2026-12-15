@@ -57,7 +57,9 @@ def main(base, deployment):
 
     assert http('app.test') == '404'
     assert totals() == (0, 0)
-    assert api()['enabled'] and api()['acme']
+    settings = api()
+    assert settings['enabled'] and settings['acme'] and settings['hsts_seconds'] == 300
+    assert settings['global_rps'] == 4000 and settings['domain_rps'] == 2000
     entries = api('/deployments/' + deployment + '/expose')['items']
     assert entries[0] == dict(host='app.test', port=8080, tls=True), entries
     post = dict(hostname='app.test', deployment_id=deployment, port=8080, source='acme-http01')
@@ -81,7 +83,8 @@ def main(base, deployment):
     assert http('app.test') == '308'
     health = dict(status='ok', version=1)
     assert json.loads(https('/healthz', '--http1.1')) == health
-    assert https('/healthz', '--http2', '-o', '/dev/null', '-w', '%{http_version}') == '2'
+    assert https('/healthz', '--http2', '-o', '/dev/null', '-w',
+                 '%{http_version}:%header{strict-transport-security}') == '2:max-age=300'
     assert https('/events') == 'data: ready'
     headers = json.loads(https('/headers', '-H', 'X-Forwarded-For: forged', '-H', 'X-Forwarded-Proto: http'))
     assert headers == {'x-forwarded-for': '127.0.0.1', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'app.test'}, headers
@@ -181,16 +184,44 @@ assert all(row.split()[3].startswith(('127.', '[::1]:')) or row.split()[3].endsw
             'python3', '/usr/local/bin/demo-release', 'restore')
     assert json.loads(https('/healthz', '--retry', '3', '--retry-delay', '1')) == health
     print('Per-domain metrics, bounded 502 and SSH recovery without a route reload OK')
-    compose('restart', 'jewel')
+    # Recreate the forge with a one-request bucket. Keep the enrolled nodes,
+    # database and issued certificate to test policy changes on an active host.
+    os.environ['JEWEL_DEMO_DOMAIN_RPS'] = '1'
+    compose('up', '-d', '--no-deps', '--no-build', 'jewel')
     for _ in range(30):
         try:
             with urlopen(base + '/readyz', timeout=2):
                 break
         except OSError:
             time.sleep(1)
-    assert json.loads(https('/healthz')) == health
-    assert totals() == (1, 0) and route('app.test')['traffic']['requests'] == 1
+    assert api()['domain_rps'] == 1
+    expected = compose('exec', '-T', 'sshd-worker', 'python3', '-I', '-', root, data=b'''
+import http.client, json, ssl, sys, time
+c = http.client.HTTPSConnection('app.test', 8443, context=ssl.create_default_context(cadata=sys.argv[1]), timeout=5)
+def healthy():
+    c.request('GET', '/healthz')
+    with c.getresponse() as r:
+        assert r.status == 200 and json.load(r) == dict(status='ok', version=1)
+healthy()
+for i in range(6):
+    c.request('GET', '/healthz')
+    with c.getresponse() as r:
+        r.read()
+        if r.status == 429:
+            assert r.getheader('Retry-After') == '1' and r.getheader('Cache-Control') == 'no-store'
+            assert r.getheader('Strict-Transport-Security') == 'max-age=300'
+            break
+        assert r.status == 200
+else:
+    raise AssertionError('domain rate limit missing')
+time.sleep(1.05)
+healthy()
+print(i + 3)
+''')
+    requests, failures = totals()
+    assert requests == int(expected) and not failures and route('app.test')['traffic']['requests'] == requests
     assert route('app.test')['expires'] == item['expires']
+    print('HSTS, domain 429 and recovery after Retry-After OK')
     print('Pebble HTTPS: HTTP/1.1 + HTTP/2, WebSocket, SSE, forwarded headers, body limit, hot changes, restart and loopback-only B OK')
 
 

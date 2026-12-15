@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! HTTP ingress is deliberately separate from the forge API router.
-use crate::{traffic::Window, validate_hostname, ProxyEngine, Totals, Traffic};
+use crate::{
+    policy::{Bucket, Hsts},
+    traffic::Window,
+    validate_hostname, ProxyEngine, Totals, Traffic,
+};
 use anyhow::{ensure, Result};
 use axum::{
     body::{to_bytes, Body},
@@ -94,6 +98,7 @@ struct Route {
     backend: Arc<Backend>,
     tls: bool,
     window: Arc<Window>,
+    limit: Arc<Bucket>,
 }
 
 #[derive(Default)]
@@ -104,6 +109,9 @@ struct Snapshot {
 
 #[derive(Default)]
 pub struct Engine {
+    global_limit: Bucket,
+    domain_rps: u32,
+    hsts: Hsts,
     snapshot: RwLock<Snapshot>,
     totals: std::sync::Mutex<Totals>,
     challenges: RwLock<HashMap<String, (String, String)>>,
@@ -116,6 +124,15 @@ impl ProxyEngine for Engine {
 }
 
 impl Engine {
+    pub fn new(global_rps: u32, domain_rps: u32, hsts_seconds: Option<u32>) -> Self {
+        Self {
+            global_limit: Bucket::new(global_rps),
+            domain_rps,
+            hsts: Hsts::new(hsts_seconds),
+            ..Self::default()
+        }
+    }
+
     pub fn totals(&self) -> Totals {
         *self.totals.lock().unwrap()
     }
@@ -166,6 +183,11 @@ impl Engine {
                 .map(|r| r.window.clone())
                 .unwrap_or_default();
             let route = Route {
+                limit: previous
+                    .routes
+                    .get(&host)
+                    .map(|r| r.limit.clone())
+                    .unwrap_or_else(|| Arc::new(Bucket::new(self.domain_rps))),
                 generation: site.generation,
                 backend,
                 tls,
@@ -292,11 +314,23 @@ impl Engine {
             .cloned()
             .ok_or(StatusCode::NOT_FOUND)?;
         let start = Instant::now();
-        let result = Self::forward(req, peer, sni, &host, &route).await;
-        let status = match &result {
-            Ok(res) => res.status(),
-            Err(status) => *status,
+        let mut response = if route.limit.admit(&self.global_limit, start) {
+            Self::forward(req, peer, sni, &host, &route)
+                .await
+                .unwrap_or_else(IntoResponse::into_response)
+        } else {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    (header::RETRY_AFTER, "1"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+            )
+                .into_response()
         };
+        self.hsts
+            .apply(response.headers_mut(), route.tls && sni.is_some());
+        let status = response.status();
         let elapsed = start.elapsed();
         let failed = status.is_server_error();
         self.totals.lock().unwrap().observe(failed);
@@ -306,7 +340,7 @@ impl Engine {
             elapsed_us = elapsed.as_micros() as u64,
             "proxy response"
         );
-        result
+        Ok(response)
     }
 
     async fn forward(

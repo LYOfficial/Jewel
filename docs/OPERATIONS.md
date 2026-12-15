@@ -404,6 +404,31 @@ Use a matching PEM chain and private key over HTTPS, or enable HTTP-01 after acc
 
 Requests are limited to 2 MiB and 16 concurrent requests per upstream. A 502 indicates an SSH or application connection failure; check the enrolled host key, SSH forwarding policy and application health. A 503 can indicate exhausted capacity; a 504 indicates response headers took over 30 seconds.
 
+To set application-wide defaults, restart with these optional `[proxy]` settings:
+
+```toml
+[proxy]
+global_rps = 1000
+domain_rps = 200
+hsts_seconds = 300
+```
+
+Merge these keys into the existing section. `global_rps` covers all loaded
+hostnames together. Each hostname also gets its own `domain_rps` bucket,
+even when several domains share a backend. Each limit defaults to 0 (off).
+Capacity is one second of traffic, replenished continuously. HTTP redirects,
+HTTPS requests and WebSocket handshakes consume capacity, not subsequent
+stream data, unknown hosts, ACME challenges or forge requests. Excess traffic
+gets 429 with `Retry-After: 1` before reading the body or contacting SSH.
+The counters are per process. Reloading an active host keeps its rate budget.
+
+`hsts_seconds` sets `Strict-Transport-Security` on HTTPS responses for all
+loaded TLS domains, replacing the upstream value. Omit the key to preserve
+upstream policy. Start with a short duration and confirm certificate renewal
+before increasing it (maximum 63,072,000 seconds). Before retiring HTTPS,
+set it to 0 and continue serving valid TLS so returning clients can clear
+their cached policy. Jewel never adds `includeSubDomains` or `preload`.
+
 ## Backup and restore
 
 Use a maintenance window. Stop the server and any external writers before

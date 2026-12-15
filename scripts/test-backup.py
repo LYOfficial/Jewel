@@ -36,7 +36,8 @@ def exercise(root):
     env = {k: v for k, v in os.environ.items() if not k.startswith('JEWEL_')}
     env.update(JEWEL_CONFIG=str(config), JEWEL_API_TOKEN=token, JEWEL_MASTER_KEY=key,
                JEWEL_HTTP_PORT='2', JEWEL__HTTP__PORT=str(port), JEWEL_PROXY_ENABLED='0',
-               JEWEL_IMPORT_MAX_MIB='64', JEWEL__IMPORT__READONLY='false')
+               JEWEL_IMPORT_MAX_MIB='64', JEWEL__IMPORT__READONLY='false',
+               JEWEL_PROXY_GLOBAL_RPS='300', JEWEL__PROXY__DOMAIN_RPS='40', JEWEL__PROXY__HSTS_SECONDS='0')
     model_secret = secrets.token_hex(32)
 
     def doctor(failed=None, **overrides):
@@ -132,6 +133,8 @@ def exercise(root):
     assert settings['http']['port'] == port and settings['bench']['max_cents'] == 7
     assert settings['import']['max_mib'] == 64 and not settings['import']['readonly']
     assert not settings['proxy']['enabled'] and Path(settings['data']['dir']) == data
+    assert settings['proxy']['global_rps'] == 300 and settings['proxy']['domain_rps'] == 40
+    assert settings['proxy']['hsts_seconds'] == 0
     assert not (backup / 'bootstrap-admin.txt').exists()
     for file in backup.rglob('*'):
         if file.is_file():

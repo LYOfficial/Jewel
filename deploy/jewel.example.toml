@@ -20,6 +20,11 @@ http = "127.0.0.1:8081"
 https = "127.0.0.1:8443"
 # suffixes = "apps.example.org,*.example.net"
 # addresses = "192.0.2.1,2001:db8::1"
+# Requests per second, with one second of burst capacity. 0 disables a limit.
+global_rps = 0
+domain_rps = 0
+# Omit to pass through upstream HSTS. Set 0 to expire it on HTTPS responses.
+# hsts_seconds = 300
 
 [acme]
 agree_tos = false

@@ -4132,6 +4132,23 @@ fn node_deployment_state(state: &str) -> Option<&'static str> {
     }
 }
 
+async fn require_compose_preflight(session: &mut NodeSession, plan: &DeploymentPlan) -> Result<()> {
+    if plan.uses_compose() {
+        let info = session
+            .request(RpcRequest {
+                id: 999,
+                method: "node.info".into(),
+                params: json!({}),
+            })
+            .await?;
+        anyhow::ensure!(
+            info.error.is_none() && info.result.is_some_and(|v| v["compose_preflight"] == 1),
+            "upgrade jewel-node: Compose loopback preflight is required"
+        );
+    }
+    Ok(())
+}
+
 async fn execute_deployment(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -4149,6 +4166,14 @@ async fn execute_deployment(
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "deployment plan revision does not match persisted deployment"})),
+        )
+            .into_response();
+    }
+    if let Err(error) = require_compose_preflight(&mut session, &request.plan).await {
+        let _ = session.close().await;
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":error.to_string()})),
         )
             .into_response();
     }

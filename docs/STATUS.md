@@ -1,5 +1,12 @@
 # Jewel 状态
 
+## 2026-12-15 Compose 部署前回环检查
+
+- **已实现**：受管与手动生成的 Compose 计划均要求目标节点声明 `compose_preflight=1`。节点在首个步骤前展开配置及全部 profile，拒绝隐式或非回环发布、主机网络与无效配置。检查通过后从内存向 CLI 传递同一份配置。预检失败记录 `preflight`，不执行部署或回滚脚本。
+- **未实现**：自动生成 override、部署后主机监听审计、域名转发与签发。**已知问题**：部署机的项目目录及脚本必须可信；预检仅覆盖直接生成的 Compose 动作，展开配置合计上限 2 MiB。
+- **测试结果**：工作区构建、101 项 Rust 测试、Clippy 和格式检查通过。隔离 Compose 第 1–14 步全量通过（含群组失败路径）。经真实 SSH 和 Compose 5.8.1 验证省略地址、变量展开、可选 profile、主机网络、合并 override 五种拒绝场景，均无步骤执行；预检后删除原配置，仍以已检查快照启动预期容器。`1c1d414`、`a69fcdc`、`4eff9d3` 的公开 CI 均通过。
+- **演示命令**：`cargo test -p jewel-node compose::tests`、`sh scripts/e2e-demo.sh`。部署要求见 [运维文档](OPERATIONS.md#compose-deployment-preflight)。
+
 ## 2026-12-15 代理引擎对比实验
 
 - **已实现**：对照进程内 Rust、Caddy 和 nginx 的回环 HTTP 转发；选型及可复核的测试条件见 [ADR 0009](adr/0009-proxy-engine.md)。

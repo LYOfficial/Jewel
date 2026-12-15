@@ -201,14 +201,16 @@ async fn transfer(
         );
         step
     };
-    Ok(DeploymentPlan {
+    let plan = DeploymentPlan {
         plan_id: format!("release-{}", deployment.id),
         revision: deployment.revision.clone(),
         steps: config.steps.into_iter().map(step).collect(),
         rollback_steps: config.rollback_steps.into_iter().map(step).collect(),
         health_check: deployment_health(config.health),
         rollback_health_check: deployment_health(config.rollback_health),
-    })
+    };
+    require_compose_preflight(session, &plan).await?;
+    Ok(plan)
 }
 
 async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> Result<()> {

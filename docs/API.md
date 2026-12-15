@@ -75,7 +75,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | PUT | `/api/v1/models/{id}/harness` | Superadmin: `{"harness":"minimal@1"}` overrides future Runs and resets adaptation status to `unadapted` |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
-| POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node` |
+| POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node`. Generated Compose plans require `compose_preflight=1` (409 on an incompatible node). Inspect `node.state`, `node.failure_phase` and `node.last_error`; a rejected configuration returns a failed journal with phase `preflight`. |
 | POST | `/api/v1/deployments/{id}/plan` | Parse repository `.jewel/jewel.yml` deployment configuration into a typed node plan |
 | POST | `/api/v1/deployments/{id}/status` | Reconcile deployment state from the target node journal |
 | POST | `/api/v1/deployments/{id}/cancel` | Cancel a running node deployment |

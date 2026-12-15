@@ -28,6 +28,30 @@ service. Its named socket volume is shared only with the simulated deployment
 node. Run the demo on a Linux Docker host supporting nested cgroups. Production
 Compose does not need this service.
 
+### Compose deployment preflight
+
+Upgrade `jewel-node` before deploying a generated Compose plan. The server
+requires `node.info.compose_preflight=1`; this advertises the policy version,
+not an installed CLI. Install Docker CLI with the Compose plugin on the target.
+`project_dir` is the absolute, administrator-managed directory on that node;
+`compose_file`, if given, is relative to it. Keep build inputs, `.env`,
+overrides and hooks under trusted administration.
+
+Before any step the node runs `docker compose --profile '*' config --format json`
+in each project. Every published port needs an explicit loopback address and
+fixed host port, e.g. `127.0.0.1:8080:80`, not `8080:80`. Use `expose` for
+container-only ports. Remove public mappings from the source, including
+overrides: adding another mapping can retain both. Host and shared network
+modes are rejected. An invalid model, absent CLI, or more than 2 MiB of
+expanded models fails the journal at `preflight` with zero completed steps;
+no rollback runs because nothing has switched. The validated JSON goes to
+`pull` and `up` via stdin. It is not persisted in the journal.
+
+This policy covers generated Compose actions, not arbitrary administrator
+scripts, host processes, or custom network drivers. Prefer Docker Engine 28+
+and restrict ingress at the network perimeter: older engines could expose
+loopback publications to adjacent hosts. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/).
+
 ## Backup and restore
 
 Stop the service before restoring. Backups contain `jewel.db`, bare repositories

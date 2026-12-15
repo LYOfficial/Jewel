@@ -572,4 +572,5 @@ echo "[14/16] inspect and restart a managed container; preview and reclaim only 
 docker compose up -d --wait demo-engine >/dev/null
 docker save python:3.11-slim | docker compose exec -T demo-engine docker load >/dev/null
 printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"
+python3 scripts/test-deploy-recovery.py compose "$revision"
 echo "E2E demo passed (implemented scenarios only)"

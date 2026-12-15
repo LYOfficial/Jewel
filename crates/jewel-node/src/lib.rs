@@ -16,6 +16,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, Mutex};
 
+mod compose;
 mod engine;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -372,6 +373,7 @@ pub struct NodeInfo {
     pub docker: bool,
     pub docker_rootless: Option<bool>,
     pub docker_rpc: u8,
+    pub compose_preflight: u8,
     pub podman: bool,
 }
 
@@ -740,26 +742,6 @@ async fn run_health_check_with_retries(check: &HealthCheck) -> Result<(), String
     Err(last_error)
 }
 
-async fn execute_rollback_steps(steps: &[DeployStep]) -> Result<(), String> {
-    for step in steps {
-        let output = run_argv(
-            &step.command,
-            None,
-            &step.environment,
-            Duration::from_millis(1_800_000),
-        )
-        .await
-        .map_err(|error| format!("rollback step {} failed to start: {error}", step.id))?;
-        if output.status != 0 {
-            return Err(format!(
-                "rollback step {} exited with status {}",
-                step.id, output.status
-            ));
-        }
-    }
-    Ok(())
-}
-
 async fn command_available(program: &str) -> bool {
     run_argv(
         &[program.to_owned(), "--version".into()],
@@ -782,6 +764,7 @@ pub async fn node_info() -> NodeInfo {
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
+        compose_preflight: 1,
         podman: command_available("podman").await,
     }
 }
@@ -1368,6 +1351,15 @@ pub struct DeploymentPlan {
     pub rollback_health_check: Option<HealthCheck>,
 }
 
+impl DeploymentPlan {
+    pub fn uses_compose(&self) -> bool {
+        self.steps
+            .iter()
+            .chain(&self.rollback_steps)
+            .any(compose::is_compose)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HealthCheck {
@@ -1886,6 +1878,7 @@ async fn guarded_action<F: std::future::Future<Output = Result<(), String>>>(
 async fn rollback(
     path: &Path,
     plan: &DeploymentPlan,
+    projects: &compose::Projects<'_>,
     mut journal: DeploymentJournal,
     phase: &str,
     reason: String,
@@ -1906,7 +1899,9 @@ async fn rollback(
     }
     if has_rollback {
         let result = async {
-            execute_rollback_steps(&plan.rollback_steps).await?;
+            for step in &plan.rollback_steps {
+                projects.run(step).await?;
+            }
             if let Some(check) = &plan.rollback_health_check {
                 run_health_check_with_retries(check)
                     .await
@@ -1953,27 +1948,26 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
     };
     write_deployment_journal(&path, &journal)?;
     drop(lock);
+    // Validate all projects before any mutation, including hooks or image pulls.
+    // A rejected preflight must not execute rollback commands either.
+    let mut projects = compose::Projects::default();
+    if request.plan.uses_compose() {
+        if let Err(reason) =
+            guarded_action(&request.deployment_id, projects.prepare(&request.plan)).await
+        {
+            let _lock = journal_lock(&path)?;
+            journal.state = "failed".into();
+            journal.failure_phase = Some("preflight".into());
+            journal.lease_expires_at = None;
+            journal.last_error = Some(reason);
+            write_deployment_journal(&path, &journal)?;
+            return serde_json::to_value(journal).map_err(|e| e.to_string());
+        }
+    }
     for (index, step) in request.plan.steps.iter().enumerate() {
-        let result = guarded_action(&request.deployment_id, async {
-            let output = run_argv(
-                &step.command,
-                None,
-                &step.environment,
-                Duration::from_secs(1800),
-            )
-            .await
-            .map_err(|e| format!("step {}: {e}", step.id))?;
-            if output.status != 0 {
-                return Err(format!(
-                    "step {} exited with status {}",
-                    step.id, output.status
-                ));
-            }
-            Ok(())
-        })
-        .await;
+        let result = guarded_action(&request.deployment_id, projects.run(step)).await;
         if let Err(reason) = result {
-            return rollback(&path, &request.plan, journal, "deploy", reason).await;
+            return rollback(&path, &request.plan, &projects, journal, "deploy", reason).await;
         }
         let _lock = journal_lock(&path)?;
         journal = read_deployment_journal(&request.deployment_id)?;
@@ -1985,14 +1979,22 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
         if let Err(reason) =
             guarded_action(&request.deployment_id, run_health_check_with_retries(check)).await
         {
-            return rollback(&path, &request.plan, journal, "verify", reason).await;
+            return rollback(&path, &request.plan, &projects, journal, "verify", reason).await;
         }
     }
     let lock = journal_lock(&path)?;
     journal = read_deployment_journal(&request.deployment_id)?;
     if let Some(reason) = interruption(&journal) {
         drop(lock);
-        return rollback(&path, &request.plan, journal, "verify", reason.into()).await;
+        return rollback(
+            &path,
+            &request.plan,
+            &projects,
+            journal,
+            "verify",
+            reason.into(),
+        )
+        .await;
     }
     journal.state = "succeeded".into();
     journal.lease_expires_at = None;

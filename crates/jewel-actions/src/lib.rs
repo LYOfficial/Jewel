@@ -621,6 +621,11 @@ pub fn generate_deployment_plan(
                 .ok_or_else(|| missing_field("project_name"))?;
             validate_absolute_path(project_dir, "project_dir")?;
             validate_identifier(project_name, "project_name")?;
+            if project_name.starts_with('-') {
+                return Err(DeploymentConfigError::InvalidField(
+                    "invalid project_name".into(),
+                ));
+            }
             let mut prefix = vec![
                 "docker".into(),
                 "compose".into(),
@@ -631,7 +636,10 @@ pub fn generate_deployment_plan(
             ];
             if let Some(file) = config.compose_file.as_deref() {
                 validate_relative_path(file, "compose_file")?;
-                prefix.extend(["-f".into(), file.into()]);
+                prefix.extend([
+                    "-f".into(),
+                    format!("{}/{file}", project_dir.trim_end_matches('/')),
+                ]);
             }
             steps.push(DeployCommandConfig {
                 id: "pull".into(),
@@ -645,6 +653,11 @@ pub fn generate_deployment_plan(
             }
             if let Some(service) = config.service.as_deref() {
                 validate_identifier(service, "service")?;
+                if service.starts_with('-') {
+                    return Err(DeploymentConfigError::InvalidField(
+                        "invalid service".into(),
+                    ));
+                }
                 up.push(service.into());
             }
             steps.push(DeployCommandConfig {
@@ -903,5 +916,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, DeploymentConfigError::InvalidField(_)));
+    }
+
+    #[test]
+    fn compose_uses_the_target_project_directory_and_rejects_option_names() {
+        let source = "deploy:\n  strategy: compose\n  project_dir: /srv/acme/\n  project_name: acme\n  compose_file: infra/app.yml\n  service: api\n";
+        let plan = parse_deployment_config(source).unwrap();
+        for step in plan.steps {
+            assert_eq!(step.command[7], "/srv/acme/infra/app.yml");
+        }
+        assert!(
+            parse_deployment_config(&source.replace("service: api", "service: --build")).is_err()
+        );
     }
 }

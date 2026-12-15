@@ -11,8 +11,8 @@ pub type Rate = Option<NonZeroU32>;
 
 #[derive(serde::Serialize)]
 pub struct Link {
-    rtt_us: u64,
-    bytes_per_second: u64,
+    pub rtt_us: u64,
+    pub bytes_per_second: u64,
 }
 
 impl Link {

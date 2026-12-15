@@ -37,8 +37,7 @@ import type { Anchor, DiffFile, Review } from "./ReviewDiff";
 import { PersonalKeys } from "./PersonalKeys";
 import { InstallApp, useInstallApp } from "./InstallApp";
 import { InboxDialog, InboxLink, useInbox, type Inbox } from "./Inbox";
-import { ProbeHistory } from "./ProbeHistory";
-import { MemberForm, ReleaseTarget, ServerAccess, type Grant } from "./ServerAccess";
+import type { Grant } from "./ServerAccess";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
 import { type Origin, attribution } from "./attribution";
 
@@ -50,6 +49,11 @@ const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTo
 const RunGuidance = lazy(() => import("./RunGuidance"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
+const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
+const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
+const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
+const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ReleaseTarget })));
+const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
 const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
 const RepoFile = lazy(() => import("./RepoFile"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
@@ -183,7 +187,7 @@ type Model = {
   adaptation_status: string;
   api_key_last4: string;
 };
-type Deployment = {
+export type Deployment = {
   id: string;
   run_id: string | null;
   server_id: string;
@@ -2036,7 +2040,9 @@ function RunDetailPage({
           </p>
         )}
         {targets.length > 0 && ["Created", "Queued", "Planning", "Working", "Reviewing"].includes(run.state) && (
-          <ReleaseTarget key={run.id} api={api} run={run.id} targets={targets} />
+          <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
+            <ReleaseTarget key={run.id} api={api} run={run.id} targets={targets} />
+          </Suspense>
         )}
         {task?.mode === "group" &&
           ["Created", "Queued"].includes(run.state) &&
@@ -4255,68 +4261,7 @@ function ModelsPage({
 
 function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: string }) {
   const { tr, time } = useLanguage();
-  const [revision, refresh] = useState(0);
-  const details = useResource<Deployment>(
-    api,
-    id ? `/api/v1/deployments/${encodeURIComponent(id)}` : undefined,
-    revision,
-  );
-  const selected = details.value;
-  if (id)
-    return (
-      <>
-        <a href="#/deploys" className="text-sm font-semibold text-[var(--brand)]">
-          ← {tr("deploymentHistory")}
-        </a>
-        <section className="j-card mt-4 max-w-3xl">
-          {!selected ? (
-            <Empty
-              title={details.status === 404 ? tr("inboxExpired") : (details.error ?? tr("loadingDetails"))}
-              action={
-                details.error && (
-                  <button className="j-btn" onClick={() => refresh((n) => n + 1)}>
-                    {tr("retry")}
-                  </button>
-                )
-              }
-            />
-          ) : (
-            <>
-              <div className="j-card-head">
-                <h2 className="text-base font-semibold">
-                  {data.servers.find((s) => s.id === selected.server_id)?.name ?? selected.server_id}
-                </h2>
-                <Chip value={selected.state} />
-              </div>
-              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-4 p-5 text-sm [&_dd]:wrap-anywhere [&_dt]:text-[var(--muted)]">
-                <dt>{tr("deploymentId")}</dt>
-                <dd className="font-mono">{selected.id}</dd>
-                <dt>{tr("revision")}</dt>
-                <dd className="font-mono">{selected.revision}</dd>
-                <dt>{tr("rollbackRevision")}</dt>
-                <dd className="font-mono">{selected.rollback_revision || "—"}</dd>
-                <dt>{tr("health")}</dt>
-                <dd>
-                  <Chip value={selected.health} />
-                </dd>
-                <dt>{tr("updatedLabel")}</dt>
-                <dd>{time(selected.updated_at)}</dd>
-                {selected.run_id && (
-                  <>
-                    <dt>{tr("runLabel")}</dt>
-                    <dd>
-                      <a className="text-[var(--brand)]" href={`#/run/${encodeURIComponent(selected.run_id)}`}>
-                        {shortId(selected.run_id)}
-                      </a>
-                    </dd>
-                  </>
-                )}
-              </dl>
-            </>
-          )}
-        </section>
-      </>
-    );
+  if (id) return <DeploymentDetail key={id} api={api} id={id} servers={data.servers} Chip={Chip} />;
   return (
     <>
       <PageHead title={tr("deploymentsLabel")} description={tr("viewDeploymentTargetsHealthChecksAndRollbacks")} />

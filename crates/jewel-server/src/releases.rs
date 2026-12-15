@@ -2,7 +2,7 @@
 //! Deliver reviewed commits to a pinned deployment target and reconcile its journal.
 use super::*;
 use jewel_node::{ArtifactPutChunkResponse, DeploymentJournal, RELAY_CHUNK};
-use jewel_store::{DeploymentRecord, ManagedRelease, ReleaseOutcome};
+use jewel_store::{DeploymentRecord, ManagedRelease, RelayUpdate, ReleaseOutcome};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
@@ -169,9 +169,13 @@ async fn transfer(
         "invalid release resume offset"
     );
     store
-        .append_run_event(
-            &binding.run_id,
-            "Deploying",
+        .record_transfer(
+            &deployment.id,
+            &hash,
+            RelayUpdate::Manifest {
+                total,
+                received: offset,
+            },
             &format!("SSH archive {hash}: verified {offset}/{total} bytes on target"),
         )
         .await?;
@@ -197,7 +201,9 @@ async fn transfer(
         let wire_size = jewel_node::encode_line(&request)?.len();
         let deadline = link.deadline(wire_size);
         let estimate = link.estimate(wire_size);
-        store.append_run_event(&binding.run_id, "Deploying", &json!({"event":"relay.sending","offset":offset,"link":link,"wire_bytes":wire_size,"estimate_ms":estimate.as_millis(),"deadline_ms":deadline.as_millis()}).to_string()).await?;
+        store.record_transfer(&deployment.id, &hash, RelayUpdate::Sending {
+            offset, rtt_us: link.rtt_us, bytes_per_second: link.bytes_per_second, estimate_ms: estimate.as_millis() as u64,
+        }, &json!({"event":"relay.sending","offset":offset,"link":link,"wire_bytes":wire_size,"estimate_ms":estimate.as_millis(),"deadline_ms":deadline.as_millis()}).to_string()).await?;
         let started = std::time::Instant::now();
         let response = session.request_paced(request, deadline, rate).await?;
         let actual = started.elapsed().as_millis();
@@ -207,14 +213,15 @@ async fn transfer(
             ack.digest == hash && ack.received == end && ack.complete == (end == total),
             "invalid transfer acknowledgement"
         );
-        offset = end;
         store
-            .append_run_event(
-                &binding.run_id,
-                "Deploying",
+            .record_transfer(
+                &deployment.id,
+                &hash,
+                RelayUpdate::Confirmed { offset, end, elapsed_ms: actual as u64 },
                 &format!("SSH archive {hash}: {end}/{total} bytes ({encoding}, {} transmitted before base64, {actual} ms)", bytes.len()),
             )
             .await?;
+        offset = end;
     }
     let step = |command| {
         let mut step = deployment_step(command);

@@ -90,8 +90,13 @@ h1, h2, h3, h4, p { margin: 0; }
 .j-pulse { animation: jewel-pulse 1.4s infinite; }
 .j-scrollbar::-webkit-scrollbar { width: 8px; height: 8px; }
 .j-scrollbar::-webkit-scrollbar-thumb { border-radius: 99px; background: var(--line); }
+.j-relay-progress { appearance: none; border: 0; background: var(--line); }
+.j-relay-progress::-webkit-progress-bar { background: var(--line); }
+.j-relay-progress::-webkit-progress-value { background: linear-gradient(90deg, var(--brand), var(--brand2)); }
+.j-relay-progress::-moz-progress-bar { background: linear-gradient(90deg, var(--brand), var(--brand2)); }
 
 @media (width < 820px) {
+  #view:has(.j-deployment-detail) + .j-new-task { display: none; }
   .j-review-actions {
     position: fixed;
     inset: auto 0 60px;

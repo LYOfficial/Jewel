@@ -204,24 +204,41 @@ impl Store {
         &self,
         id: &str,
         auth: Option<&AuthUserRecord>,
-    ) -> Result<DeploymentRecord<Option<String>>, StoreError> {
-        let Some(user) = auth.filter(|u| !u.is_superadmin) else {
-            return sqlx::query_as("SELECT * FROM deployments WHERE id=?")
+    ) -> Result<super::releases::DeploymentDetail, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let record = if let Some(user) = auth.filter(|u| !u.is_superadmin) {
+            sqlx::query_as(
+                "SELECT d.id,a.visible_run AS run_id,d.server_id,d.revision,d.state,d.health,
+                        d.rollback_revision,d.created_at,d.updated_at
+                 FROM deployments d JOIN authorized_deployments a ON a.deployment_id=d.id
+                 WHERE a.user_id=? AND d.id=?",
+            )
+            .bind(&user.user.id)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            sqlx::query_as("SELECT * FROM deployments WHERE id=?")
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?
-                .ok_or(StoreError::NotFound);
-        };
-        sqlx::query_as(
-            "SELECT d.id,a.visible_run AS run_id,d.server_id,d.revision,d.state,d.health,d.rollback_revision,d.created_at,d.updated_at
-            FROM deployments d JOIN authorized_deployments a ON a.deployment_id=d.id
-            WHERE a.user_id=? AND d.id=?",
-        )
-        .bind(&user.user.id)
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(StoreError::NotFound)
+        }
+        .ok_or(StoreError::NotFound)?;
+        let release_phase =
+            sqlx::query_scalar("SELECT phase FROM run_releases WHERE deployment_id=?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let transfer = sqlx::query_as("SELECT * FROM release_transfers WHERE deployment_id=?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(super::releases::DeploymentDetail {
+            record,
+            release_phase,
+            transfer,
+        })
     }
 
     pub async fn server_grant(&self, server: &str, user: &str) -> Result<ServerGrant, StoreError> {

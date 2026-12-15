@@ -756,7 +756,8 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     operator = api('notifications', token=manager)
     assert operator['total'] == 11 and all(i['run_id'] is None and i['kind'] == 'deployment' for i in operator['items'])
     detail = 'deployments/' + ids[-1]
-    assert api(detail, token=manager)['run_id'] is None
+    original = api(detail, token=manager)
+    assert original['run_id'] is None and original['transfer'] is None and original['release_phase'] is None
     assert api(detail, token=user)['run_id'] == run
     assert all(d['run_id'] is None for d in api('deployments', token=manager)['items'])
     assert all(d['run_id'] is None for d in api('bootstrap', token=manager)['deployments'])
@@ -794,12 +795,39 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     page.locator('a[href="#/deploys"]').filter(has_text=m['deploymentHistory']).click()
     cards = page.locator('a[href^="#/deploys/"]:visible')
     expect(cards).to_have_count(11)
+    # Browser contract fixture. The SSH resume and rollback counters are checked in e2e-demo.sh.
+    transfer = dict(confirmed=524288, total=1048576, resumed_at=524288, manifests=2, rtt_us=200000,
+                    bytes_per_second=131072, estimate_ms=1500, elapsed_ms=None, updated_at=original['updated_at'])
+    snapshot = dict(original, state='deploying', health='pending', release_phase='transferring', transfer=transfer)
+    url = base + '/api/v1/' + detail
+    page.route(url, lambda route: route.fulfill(json=snapshot))
     page.locator(f'a[href="#/deploys/{ids[-1]}"]:visible').click()
     expect(page.get_by_text('previous-release')).to_be_visible()
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_role('progressbar', name=messages['relayConfirmed'])).to_have_attribute('value', '524288')
+        expect(page.get_by_text(messages['relayTransferring'])).to_be_visible()
+        expect(page.get_by_text('50%', exact=True)).to_be_visible()
+        assert page.get_by_text('50%', exact=True).evaluate('e=>e.scrollWidth<=e.clientWidth && getComputedStyle(e).whiteSpace==="nowrap"')
+        expect(page.locator('.j-new-task')).not_to_be_visible()
+        expect(page.locator(f'a[href="#/run/{run}"]')).to_have_count(0)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(folder) / f'deployment-{lang}.png', full_page=True)
+    page.route(url, lambda route: route.fulfill(status=503, json={}), times=1)
+    expect(page.get_by_text(m['refreshFailedShowingThePreviousResultAnd'], exact=False)).to_be_visible(timeout=7000)
+    expect(page.get_by_text('50%', exact=True)).to_be_visible()
+    snapshot.update(release_phase='executing')
+    transfer.update(confirmed=1048576, elapsed_ms=1800)
+    expect(page.get_by_text(m['relayExecuting'])).to_be_visible(timeout=7000)
+    expect(page.get_by_text('100%', exact=True)).to_be_visible()
+    expect(page.get_by_text(m['terms']['rolled_back'], exact=True)).to_have_count(0)
     api(permissions, grant(alice), admin)
     api(permissions, grant(bob), admin)
-    page.reload()
-    expect(page.get_by_text(m['inboxExpired'])).to_be_visible()
+    page.unroute(url)
+    expect(page.get_by_text(m['inboxExpired'])).to_be_visible(timeout=7000)
+    expect(page.get_by_role('progressbar')).to_have_count(0)
     page.close()
     for token in (manager, user):
         api(detail, token=token, status=404)

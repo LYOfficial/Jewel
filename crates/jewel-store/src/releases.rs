@@ -5,6 +5,60 @@ use jewel_core::RunState;
 use serde::Serialize;
 use sqlx::{Sqlite, Transaction};
 
+pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS release_transfers (
+        deployment_id TEXT PRIMARY KEY REFERENCES deployments(id) ON DELETE CASCADE,
+        digest TEXT NOT NULL, total INTEGER NOT NULL CHECK(total>0),
+        confirmed INTEGER NOT NULL CHECK(confirmed BETWEEN 0 AND total),
+        resumed_at INTEGER NOT NULL, manifests INTEGER NOT NULL,
+        rtt_us INTEGER, bytes_per_second INTEGER, estimate_ms INTEGER, elapsed_ms INTEGER,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct TransferProgress {
+    pub total: i64,
+    pub confirmed: i64,
+    pub resumed_at: i64,
+    pub manifests: i64,
+    pub rtt_us: Option<i64>,
+    pub bytes_per_second: Option<i64>,
+    pub estimate_ms: Option<i64>,
+    pub elapsed_ms: Option<i64>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeploymentDetail {
+    #[serde(flatten)]
+    pub record: super::DeploymentRecord<Option<String>>,
+    pub release_phase: Option<String>,
+    pub transfer: Option<TransferProgress>,
+}
+
+pub enum RelayUpdate {
+    Manifest {
+        total: u64,
+        received: u64,
+    },
+    Sending {
+        offset: u64,
+        rtt_us: u64,
+        bytes_per_second: u64,
+        estimate_ms: u64,
+    },
+    Confirmed {
+        offset: u64,
+        end: u64,
+        elapsed_ms: u64,
+    },
+}
+
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct ManagedRelease {
     pub run_id: String,
@@ -24,6 +78,62 @@ pub enum ReleaseOutcome {
 }
 
 impl Store {
+    /// Keep the latest target-confirmed offset and its Run event in the same transaction.
+    /// A fresh manifest can move backwards if the target lost its partial archive.
+    pub async fn record_transfer(
+        &self,
+        id: &str,
+        digest: &str,
+        update: RelayUpdate,
+        message: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let run: String = sqlx::query_scalar(
+            "SELECT run_id FROM run_releases WHERE deployment_id=? AND phase='transferring'",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::Conflict)?;
+        let changed = match update {
+            RelayUpdate::Manifest { total, received } => {
+                sqlx::query("INSERT INTO release_transfers(deployment_id,digest,total,confirmed,resumed_at,manifests)
+                    VALUES(?,?,?,?,?,1) ON CONFLICT(deployment_id) DO UPDATE SET
+                    confirmed=excluded.confirmed,resumed_at=excluded.confirmed,manifests=manifests+1,
+                    estimate_ms=NULL,elapsed_ms=NULL,updated_at=CURRENT_TIMESTAMP
+                    WHERE digest=excluded.digest AND total=excluded.total")
+                    .bind(id).bind(digest).bind(total as i64).bind(received as i64).bind(received as i64)
+                    .execute(&mut *tx).await?
+            }
+            RelayUpdate::Sending { offset, rtt_us, bytes_per_second, estimate_ms } => {
+                sqlx::query("UPDATE release_transfers SET rtt_us=?,bytes_per_second=?,estimate_ms=?,elapsed_ms=NULL,updated_at=CURRENT_TIMESTAMP
+                    WHERE deployment_id=? AND digest=? AND confirmed=? AND confirmed<total")
+                    .bind(rtt_us as i64).bind(bytes_per_second as i64).bind(estimate_ms as i64)
+                    .bind(id).bind(digest).bind(offset as i64).execute(&mut *tx).await?
+            }
+            RelayUpdate::Confirmed { offset, end, elapsed_ms } => {
+                sqlx::query("UPDATE release_transfers SET confirmed=?,elapsed_ms=?,updated_at=CURRENT_TIMESTAMP
+                    WHERE deployment_id=? AND digest=? AND confirmed=? AND confirmed<? AND estimate_ms IS NOT NULL AND elapsed_ms IS NULL")
+                    .bind(end as i64).bind(elapsed_ms as i64).bind(id).bind(digest).bind(offset as i64)
+                    .bind(end as i64).execute(&mut *tx).await?
+            }
+        };
+        if changed.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query(
+            "INSERT INTO run_events(run_id,sequence,state,message)
+            SELECT ?,coalesce(max(sequence),-1)+1,'Deploying',? FROM run_events WHERE run_id=?",
+        )
+        .bind(&run)
+        .bind(message)
+        .bind(&run)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn bind_release(
         &self,
         run: &str,
@@ -502,12 +612,78 @@ mod tests {
                 (run != "first").then_some("first")
             );
             assert!(store.claim_deployment(&id).await.is_err());
+            if run == "first" {
+                let manifest = |received| RelayUpdate::Manifest {
+                    total: 100,
+                    received,
+                };
+                store
+                    .record_transfer(&id, "sha", manifest(20), "resume")
+                    .await?;
+                store
+                    .record_transfer(
+                        &id,
+                        "sha",
+                        RelayUpdate::Sending {
+                            offset: 20,
+                            rtt_us: 1500,
+                            bytes_per_second: 4096,
+                            estimate_ms: 75,
+                        },
+                        "send",
+                    )
+                    .await?;
+                let sent = store.visible_deployment(&id, None).await?;
+                assert_eq!(sent.release_phase.as_deref(), Some("transferring"));
+                assert_eq!(sent.transfer.unwrap().confirmed, 20);
+                let confirm = || RelayUpdate::Confirmed {
+                    offset: 20,
+                    end: 100,
+                    elapsed_ms: 89,
+                };
+                store.record_transfer(&id, "sha", confirm(), "ack").await?;
+                let count = store.run_events(run).await?.len();
+                assert!(store
+                    .record_transfer(&id, "sha", confirm(), "duplicate")
+                    .await
+                    .is_err());
+                assert!(store
+                    .record_transfer(&id, "other", manifest(0), "wrong")
+                    .await
+                    .is_err());
+                assert_eq!(store.run_events(run).await?.len(), count);
+                let progress = store.visible_deployment(&id, None).await?.transfer.unwrap();
+                assert_eq!((progress.confirmed, progress.elapsed_ms), (100, Some(89)));
+                store
+                    .record_transfer(&id, "sha", manifest(0), "target reset")
+                    .await?;
+                let reset = store.visible_deployment(&id, None).await?.transfer.unwrap();
+                assert_eq!(
+                    (reset.confirmed, reset.manifests, reset.estimate_ms),
+                    (0, 2, None)
+                );
+                store
+                    .record_transfer(&id, "sha", manifest(100), "verified")
+                    .await?;
+            }
             assert!(store
                 .finish_release(&id, ReleaseOutcome::Healthy, "premature")
                 .await
                 .is_err());
             if outcome != ReleaseOutcome::Failed {
                 store.start_release_plan(&id).await?;
+                assert!(store
+                    .record_transfer(
+                        &id,
+                        "sha",
+                        RelayUpdate::Manifest {
+                            total: 100,
+                            received: 0
+                        },
+                        "late"
+                    )
+                    .await
+                    .is_err());
             }
             let (a, b) = tokio::join!(
                 store.reconcile_release(&id, outcome, "node status", run == "step-failed"),

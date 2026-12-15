@@ -393,6 +393,12 @@ total = verified[0][1]
 assert verified == [(0,total),(524288,total),(total,total)] and len(events)==3, events
 print("SSH relay resumed at 524288 and reused the complete archive after two lost replies OK")' "${JEWEL_E2E_NETEM:-1}"
 deployment_id=$(printf '%s' "$release" | json_field '["deployment_id"]')
+api_curl -fsS "$BASE_URL/api/v1/deployments/$deployment_id" | python3 -c 'import json,sys
+d=json.load(sys.stdin); p=d["transfer"]
+assert d["release_phase"]=="finished" and d["state"]=="succeeded", d
+assert p["manifests"]==3 and p["confirmed"]==p["total"]==p["resumed_at"]>524288, p
+assert p["estimate_ms"] is None and p["elapsed_ms"] is None and 0<p["bytes_per_second"]<=131072, p
+print("Target-confirmed SSH archive after lost replies:",p)'
 check_service() {
   test "$(docker compose exec -T sshd-deploy cat /home/jewel/.jewel/current)" = "$revision"
   docker compose exec -T sshd-deploy curl -fsS http://127.0.0.1:8080/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
@@ -473,6 +479,13 @@ pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
 review approve 'exercise rollback on the isolated target'
 api_curl -fsS -X POST "$pr_api/merge" >/dev/null
 failure=$(wait_release "$failure_run_id" RolledBack)
+failed_deployment=$(printf '%s' "$failure" | json_field '["deployment_id"]')
+api_curl -fsS "$BASE_URL/api/v1/deployments/$failed_deployment" | python3 -c 'import json,sys
+d=json.load(sys.stdin); p=d["transfer"]
+assert d["release_phase"]=="finished" and d["state"]=="rolled_back", d
+assert p["confirmed"]==p["total"] and p["manifests"]==1 and p["resumed_at"]==0, p
+assert p["elapsed_ms"]>=0 and p["estimate_ms"]>=0 and p["rtt_us"]>0, p
+print("Transfer completed before rollback:",p)'
 api_curl -fsS "$BASE_URL/api/v1/runs/$failure_run_id/events" | python3 -c 'import json,re,sys
 messages=[e["message"] for e in json.load(sys.stdin)["items"]]
 sent=[json.loads(m) for m in messages if "\"relay.sending\"" in m]

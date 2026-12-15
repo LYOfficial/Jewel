@@ -157,8 +157,18 @@ async fn serve() -> Result<()> {
         }
     }
     let proxy = proxy::start(&store).await?;
-    let git_ssh = git_ssh::start(store.clone()).await?;
+    let status = json!({"name":"Jewel", "git_ssh":git_ssh::start(store.clone()).await?,
+                       "version":env!("CARGO_PKG_VERSION"), "status":"early-development"});
     let app = Router::new()
+        .route(
+            "/api/v1/bootstrap",
+            get(bootstrap).layer(axum::Extension(status.clone())),
+        )
+        .route("/api/v1/status", get(move || async move { Json(status) }))
+        .route("/_next/{*path}", get(next_asset))
+        .route("/logo.svg", get(logo))
+        .fallback(get(index))
+        .layer(tower_http::compression::CompressionLayer::new())
         .route("/api/v1/proxy", get(proxy::list).post(proxy::create))
         .route("/api/v1/proxy/{host}", post(proxy::change))
         .route("/api/v1/deployments/{id}/expose", get(proxy::proposals))
@@ -167,18 +177,6 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route("/logo.svg", get(logo))
-        .route(
-            "/api/v1/status",
-            get(move || async move {
-                Json(json!({
-                    "name": "Jewel",
-                    "git_ssh": git_ssh,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "status": "early-development"
-                }))
-            }),
-        )
         .route("/api/v1/auth/status", get(auth_status))
         .route("/api/v1/auth/me", get(auth_me))
         .route("/api/v1/git-keys", get(git_ssh::list).post(git_ssh::add))
@@ -367,9 +365,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/deployments/{id}/cancel", post(cancel_deployment))
         .route("/api/v1/deployments/{id}/renew", post(renew_deployment))
         .route("/git/{*path}", any(git_dispatch))
-        .route("/_next/{*path}", get(next_asset))
         .route("/assets/{*path}", get(asset))
-        .fallback(get(index))
         .layer(axum::Extension(proxy))
         .layer(axum::Extension(oauth::Flows::default()))
         .layer(CorsLayer::new())
@@ -598,6 +594,49 @@ async fn auth_me(State(store): State<Store>, headers: HeaderMap) -> Response {
         .await
     {
         Ok(identity) => Json(json!({"identity":identity})).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+// Use the authenticated request identity and the same public records as the
+// list endpoints. One round trip, including on HTTP/1.1 with limited sockets.
+async fn bootstrap(
+    State(store): State<Store>,
+    axum::Extension(status): axum::Extension<serde_json::Value>,
+    identity: Option<axum::Extension<jewel_store::AuthUserRecord>>,
+) -> Response {
+    let rows = tokio::try_join!(
+        store.repositories(),
+        store.tasks(),
+        store.runs(),
+        store.servers(),
+        store.model_profiles(),
+        store.deployments(),
+        store.pull_requests(),
+        store.users(),
+        store.organizations()
+    );
+    match rows {
+        Ok((
+            repositories,
+            tasks,
+            runs,
+            servers,
+            models,
+            deployments,
+            pulls,
+            users,
+            organizations,
+        )) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(
+                json!({"identity":identity.map(|auth| auth.0), "status":status,
+                "repositories":repositories, "tasks":tasks, "runs":runs, "servers":servers,
+                "models":models, "deployments":deployments, "pullRequests":pulls,
+                "users":users, "organizations":organizations}),
+            ),
+        )
+            .into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -4522,7 +4561,14 @@ async fn service_worker() -> Response {
 
 async fn logo() -> Response {
     match WebAssets::get("logo.svg") {
-        Some(file) => ([(header::CONTENT_TYPE, "image/svg+xml")], file.data).into_response(),
+        Some(file) => (
+            [
+                (header::CONTENT_TYPE, "image/svg+xml"),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            file.data,
+        )
+            .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -4551,6 +4597,12 @@ async fn next_asset(Path(path): Path<String>) -> Response {
     match WebAssets::get(&format!("_next/{path}")) {
         Some(file) => {
             let mut response = Response::new(file.data.into());
+            if path.starts_with("static/chunks/") {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+            }
             let content_type = if path.ends_with(".js") {
                 "text/javascript"
             } else if path.ends_with(".css") {

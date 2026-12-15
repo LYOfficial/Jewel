@@ -1,14 +1,30 @@
 import type { Metadata } from "next";
 import "./globals.css";
 
-export const metadata: Metadata = {
-  title: "Jewel",
-  description: "Agent 编辑、审校、合并、部署一体化代码托管平台",
-};
+export const metadata: Metadata = { title: "Jewel", description: "Agent 编辑、审校、合并、部署一体化代码托管平台" };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="zh-CN">
+    <html lang="zh-CN" suppressHydrationWarning>
+      <head>
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `
+          (() => {
+            try {
+              const html = document.documentElement;
+              if (localStorage.jewel_theme === 'dark') html.dataset.theme = 'dark';
+              const token = localStorage.getItem('jewel_token');
+              if (!token || location.pathname !== '/') return;
+              const pending = fetch('/api/v1/bootstrap', {
+                headers: {authorization: 'Bearer ' + token}, signal: AbortSignal.timeout(12000)
+              }).catch(() => null);
+              window.jewelBootstrap = current => current === token ? pending : null;
+            } catch {}
+          })();`,
+          }}
+        />
+      </head>
       <body>{children}</body>
     </html>
   );

@@ -19,6 +19,11 @@ type Repository = {
 };
 type TreeEntry = { name: string; kind: string; mode: string; object_id: string };
 type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
+declare global {
+  interface Window {
+    jewelBootstrap?: (token: string | null) => Promise<Response | null> | null;
+  }
+}
 type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
 type Probe = { node: unknown; link: unknown };
 type CommitSummary = { id: string; author_name: string; author_email: string; authored_at: string; subject: string };
@@ -613,6 +618,29 @@ function Empty({ title, detail, action }: { title: string; detail?: string; acti
       <strong className="mb-1 block text-[var(--text)]">{title}</strong>
       {detail && <span>{detail}</span>}
       {action && <div className="mt-4">{action}</div>}
+    </div>
+  );
+}
+
+function PageSkeleton() {
+  return (
+    <div aria-busy="true" className="space-y-4 motion-safe:animate-pulse">
+      <div className="h-8 w-36 rounded-lg bg-[var(--line)]" />
+      <div className="h-4 w-1/2 rounded bg-[var(--line)]" />
+      <div className="grid grid-cols-4 gap-3.5 max-[820px]:grid-cols-2">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="j-card h-24" />
+        ))}
+      </div>
+      <div className="grid grid-cols-2 gap-4 max-[820px]:grid-cols-1">
+        {[0, 1].map((i) => (
+          <div key={i} className="j-card space-y-6 p-5">
+            {[1, 2, 3, 4].map((j) => (
+              <div className="h-4 rounded bg-[var(--bg2)] last:w-2/3" key={j} />
+            ))}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -4323,7 +4351,12 @@ export default function JewelApp() {
     if (options.body) headers.set("content-type", "application/json");
     const currentToken = localStorage.getItem("jewel_token");
     if (currentToken) headers.set("authorization", `Bearer ${currentToken}`);
-    const response = await fetch(endpoint, { ...options, headers });
+    let early: Promise<Response | null> | null | undefined;
+    if (endpoint === "/api/v1/bootstrap") {
+      early = window.jewelBootstrap?.(currentToken);
+      delete window.jewelBootstrap;
+    }
+    const response = (await early) ?? (await fetch(endpoint, { ...options, headers }));
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       if (
@@ -4346,45 +4379,14 @@ export default function JewelApp() {
 
   const load = useCallback(async () => {
     const version = ++loadVersion.current;
+    const session = localStorage.getItem("jewel_token");
     try {
-      const status = await api<Status>("/api/v1/status");
-      const results = await Promise.allSettled([
-        api<{ items: Repository[] }>("/api/v1/repositories"),
-        api<{ items: Task[] }>("/api/v1/tasks"),
-        api<{ items: Run[] }>("/api/v1/runs"),
-        api<{ items: Server[] }>("/api/v1/servers"),
-        api<{ items: Model[] }>("/api/v1/models"),
-        api<{ items: Deployment[] }>("/api/v1/deployments"),
-        api<{ items: PullRequest[] }>("/api/v1/pull-requests"),
-        api<{ items: User[] }>("/api/v1/users"),
-        api<{ identity: DataState["identity"] }>("/api/v1/auth/me"),
-        api<{ items: DataState["organizations"] }>("/api/v1/organizations"),
-      ]);
-      const items = <T,>(index: number, previous: T[] = []): T[] => {
-        const result = results[index];
-        return result.status === "fulfilled" ? (result.value as { items: T[] }).items : previous;
-      };
-      if (version !== loadVersion.current || !localStorage.getItem("jewel_token")) return;
-      setData((previous) => ({
-        identity: results[8].status === "fulfilled" ? results[8].value.identity : null,
-        status,
-        repositories: items(0, previous.repositories),
-        tasks: items(1, previous.tasks),
-        runs: items(2, previous.runs),
-        servers: items(3, previous.servers),
-        models: items(4, previous.models),
-        deployments: items(5, previous.deployments),
-        pullRequests: items(6, previous.pullRequests),
-        users: items(7, previous.users),
-        organizations: items(9, previous.organizations),
-      }));
+      const snapshot = await api<DataState>("/api/v1/bootstrap", { signal: AbortSignal.timeout(12000) });
+      if (version !== loadVersion.current || session !== localStorage.getItem("jewel_token")) return;
+      if (!snapshot.status) throw new Error("加载失败，请重试。");
+      setData(snapshot);
       setMustChangePassword(false);
-      const failed = results.flatMap((result, i) =>
-        result.status === "rejected"
-          ? [["仓库", "任务", "Run", "服务器", "模型", "部署", "拉取请求", "用户", "账号", "组织"][i]]
-          : [],
-      );
-      setApiError(failed.length ? `加载失败：${failed.join("、")}。请刷新重试。` : null);
+      setApiError(null);
       if (window.location.hash === "#/login") window.location.hash = "/";
     } catch (error) {
       if (version !== loadVersion.current) return;
@@ -4462,6 +4464,10 @@ export default function JewelApp() {
     if (storedTheme === "dark") setTheme("dark");
     const finish = finishOAuth(api);
     readRoute();
+    const changed = (event: StorageEvent) => {
+      if (event.key === "jewel_token" || event.key === null) location.reload();
+    };
+    window.addEventListener("storage", changed);
     window.addEventListener("hashchange", readRoute);
     if (finish)
       void finish.catch(async (e) => {
@@ -4471,12 +4477,16 @@ export default function JewelApp() {
       });
     else if (storedToken) void load();
     else setLoaded(true);
-    return () => window.removeEventListener("hashchange", readRoute);
+    return () => {
+      window.removeEventListener("storage", changed);
+      window.removeEventListener("hashchange", readRoute);
+    };
   }, [api, load, readRoute]);
   useEffect(() => {
+    if (!loaded && !token) return;
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("jewel_theme", theme);
-  }, [theme]);
+  }, [theme, loaded, token]);
   useEffect(() => {
     if (token && data.status && path.startsWith("/run/")) {
       const id = decodeURIComponent(path.slice(5));
@@ -4488,11 +4498,14 @@ export default function JewelApp() {
       let refresh: number | undefined;
       void (async () => {
         try {
-          const { items } = await api<{ items: RunEvent[] }>(`${url}/events`, { signal });
-          const run = await api<Run>(url, { signal });
+          const [{ items }, run, jobs, takeover] = await Promise.all([
+            api<{ items: RunEvent[] }>(`${url}/events`, { signal }),
+            api<Run>(url, { signal }),
+            api<{ items: Job[] }>(`${url}/jobs`, { signal }),
+            api<{ takeover: RunTakeover | null }>(`${url}/takeover`, { signal }),
+          ]);
           if (signal.aborted) return;
-          setDetail({ run, events: items, jobs: [], takeover: null });
-          void loadRun(id, signal);
+          setDetail({ run, events: items, jobs: jobs.items, takeover: takeover.takeover });
           stop = subscribe<RunEvent>(`${url}/events/stream`, items.at(-1)?.sequence ?? -1, (rows) => {
             setDetail((current) =>
               current?.run.id === id ? { ...current, events: current.events.concat(rows) } : current,
@@ -4708,18 +4721,17 @@ export default function JewelApp() {
     }
   };
 
-  if (!loaded) return <Empty title="正在连接 Jewel…" />;
   const tokenDialog = modal === "token" && (
     <TokenModal value={tokenInput} setValue={setTokenInput} onClose={() => setModal(null)} onSave={saveToken} />
   );
-  if (!token)
+  if (loaded && !token)
     return (
       <main className="px-4">
         <LoginPage api={api} onLogin={login} onToken={() => setModal("token")} error={apiError} />
         {tokenDialog}
       </main>
     );
-  const username = data.identity?.user.username || "API 令牌";
+  const username = data.identity?.user.username || (data.status ? "API 令牌" : "");
   const settings = (
     <SettingsPage
       api={data.identity ? api : undefined}
@@ -4746,7 +4758,7 @@ export default function JewelApp() {
       </button>
     </div>
   );
-  if (mustChangePassword || !data.status)
+  if (mustChangePassword)
     return (
       <main className="mx-auto max-w-3xl p-5">
         {notice}
@@ -4755,14 +4767,15 @@ export default function JewelApp() {
       </main>
     );
   let content: ReactNode;
-  if (path === "/") content = <Dashboard data={data} onNewTask={() => setModal("task")} username={username} />;
+  if (!data.status) content = apiError ? null : <PageSkeleton />;
+  else if (path === "/") content = <Dashboard data={data} onNewTask={() => setModal("task")} username={username} />;
   else if (path === "/runs")
     content = <RunsPage data={data} onNewTask={() => setModal("task")} filter={filter} setFilter={setFilter} />;
   else if (path.startsWith("/run/"))
     content = detailError ? (
       <Empty title="无法读取 Run" detail={detailError} />
     ) : !detail || detail.run.id !== decodeURIComponent(path.slice(5)) ? (
-      <Empty title="正在加载 Run…" />
+      <PageSkeleton />
     ) : (
       <RunDetailPage
         key={detail.run.id}
@@ -4797,7 +4810,7 @@ export default function JewelApp() {
       detailError && prDetail?.pullRequest.id !== decodeURIComponent(path.slice(4)) ? (
         <Empty title="无法读取拉取请求" detail={detailError} />
       ) : prDetail?.pullRequest.id !== decodeURIComponent(path.slice(4)) ? (
-        <Empty title="正在加载拉取请求…" />
+        <PageSkeleton />
       ) : (
         <PullRequestPage
           key={prDetail.pullRequest.id}
@@ -4850,9 +4863,9 @@ export default function JewelApp() {
   return (
     <Layout
       path={path}
-      onNewTask={() => setModal("task")}
+      onNewTask={() => data.status && setModal("task")}
       onToken={() => setModal("token")}
-      onNotifications={() => setModal("notifications")}
+      onNotifications={() => data.status && setModal("notifications")}
       onTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
       theme={theme}
       data={data}

@@ -1,7 +1,14 @@
 # Jewel 状态
 
+## 2026-12-15 M5 · 路径审批与自动合并等待
+
+- **已实现**：超级管理员维护带版本号的平台规则。目标提交与合并结果的 `.jewel/owners` 共同增加审批要求；修改规则文件须经新旧文件中的全部审批人同意。人工与自动合并按精确双版本、实际合并树和最新人工决定复核。等待签名的候选保留测试结果并让出队列。三语界面支持保存规则、查看命中项和单独批准。
+- **测试结果与演示命令**：工作区构建、123 项 Rust 测试、Clippy、fmt、状态图、Ruff、22 项 Python 测试、120 个源码头、Web 构建、类型检查、Prettier 和 1130 条三语词条通过。`python -X utf8 scripts/test-server-access.py` 在 375 像素双账号浏览器验证二进制改名、删除规则、缺签时拒绝且目标不动、两人批准及合并审计。自动队列让位和唤醒已通过存储测试，完整演示入口为 `sh scripts/e2e-demo.sh`。
+- **未实现与已知问题**：仅支持超级管理员及个人仓库所有者，尚未支持团队。旧仓库存在无效规则时会阻止合并。路径上限和规则语法见 [API](API.md#path-approvals)。
+
 ## 2026-12-15 M5 · 接管租约、管理员释放与控制边界
 
+- **部署验证**：`38cbc8f` 的 GitHub CI `49544611609` 和 Compose `49544611815` 成功。208 隔离验收输出 `E2E demo passed (16/16)`；标准安装、离线备份和跨卷恢复通过，首次及恢复后就绪分别为 6.75 秒、6.66 秒。公网停机备份升级后七项自检通过，HTTPS 就绪返回 200，原登录、已有合并记录和工作机可用。
 - **已实现**：接管绑定登录用户编号，归还核对同一主体和精确租约编号。管理员可填写原因强制释放；到期及强制释放均保持暂停，可重新接管。租约变动与审计按事件序号关联。已停止派发拒绝直接恢复，已合并运行仅能进入部署。三语界面按服务端权限及派发状态显示操作，补齐需要人工介入及合并冲突时的取消入口。
 - **测试结果与演示命令**：工作区构建、121 项 Rust 测试、Clippy、fmt、状态图检查、Ruff、22 项 Python 测试、118 个源码头、Web 构建、类型检查、Prettier、1120 条三语词条通过。`python -X utf8 scripts/test-server-access.py` 验证 375 像素下的双账号操作、理由回放、旧租约拒绝和三语提示；`scripts/test-web-feedback.py`、`scripts/test-agent-gateway.py` 通过。Rust 回归覆盖到期回收与重新接管并发、同名不同主体、请求与后台审计隔离。前一提交 `d9ddb45` 的 GitHub CI `49542554879` 和 Compose `49542555067` 成功。
 - **未实现与已知问题**：仍使用重新检出与交接备注，尚未保留工作机未提交的文件。升级前缺少主体编号的旧锁必须等待到期或由管理员释放。客户端归还须传 `takeover_id`，见 [API](API.md#human-takeover)。
@@ -745,7 +752,7 @@ curl -N http://127.0.0.1:3000/api/v1/jobs/<id>/logs/stream
 
 ### 已知问题
 
-- 当前网页作者仍使用 `web-user`，归还变更摘要由网页提交；认证身份和在线编辑提交关联仍需统一。
+- 此处为早期实现记录。接管与归还现已绑定登录主体，归还状态取决于派发阶段，详见[当前契约](API.md#human-takeover)。
 
 ### 测试结果
 
@@ -755,12 +762,11 @@ curl -N http://127.0.0.1:3000/api/v1/jobs/<id>/logs/stream
 ### 演示命令
 
 ```sh
-curl -X POST -H 'content-type: application/json' \
-  -d '{"holder":"web-user","lease_seconds":1800}' \
-  http://127.0.0.1:3000/api/v1/runs/<id>/takeover
-curl -X POST -H 'content-type: application/json' \
-  -d '{"holder":"web-user","note":"reviewed","commit_id":"abc123","diff_summary":"README updated"}' \
-  http://127.0.0.1:3000/api/v1/runs/<id>/takeover/return
+url="http://127.0.0.1:3000/api/v1/runs/$RUN_ID/takeover"
+lease=$(curl -fsS -H "Authorization: Bearer $SESSION" -H 'content-type: application/json' \
+  -d '{"lease_seconds":1800}' "$url" | jq -er '.takeover.id')
+curl -fsS -H "Authorization: Bearer $SESSION" -H 'content-type: application/json' \
+  -d "$(jq -n --arg id "$lease" '{takeover_id:$id,note:"reviewed"}')" "$url/return"
 ```
 
 ## 2026-12-14 Issue 生命周期与公网部署

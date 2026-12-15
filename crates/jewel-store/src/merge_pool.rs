@@ -23,10 +23,24 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     )
     .execute(pool)
     .await?;
-    sqlx::query("CREATE VIEW IF NOT EXISTS merge_queue AS SELECT run_id,
+    // Park a successful check while human signatures are pending. Retesting
+    // produces a new job ID, so it never inherits another check's wait.
+    sqlx::query("CREATE TABLE IF NOT EXISTS merge_signature_wait (
+        pr_id TEXT PRIMARY KEY REFERENCES pull_requests(id), job_id TEXT NOT NULL REFERENCES jobs(id))").execute(pool).await?;
+    sqlx::query("CREATE TRIGGER IF NOT EXISTS wake_on_signature AFTER INSERT ON review_revisions BEGIN
+        DELETE FROM merge_signature_wait WHERE pr_id=(SELECT pull_request_id FROM reviews WHERE id=NEW.review_id AND decision!='comment'); END").execute(pool).await?;
+    sqlx::query("CREATE TRIGGER IF NOT EXISTS wake_on_base_change AFTER UPDATE OF state ON pull_requests WHEN NEW.state='merged' BEGIN
+        DELETE FROM merge_signature_wait WHERE pr_id IN (SELECT id FROM pull_requests WHERE repository_id=NEW.repository_id AND target_branch=NEW.target_branch); END").execute(pool).await?;
+    sqlx::query("CREATE TRIGGER IF NOT EXISTS retire_signature_wait AFTER UPDATE OF job_id ON merge_pool WHEN OLD.job_id IS NOT NEW.job_id BEGIN
+        DELETE FROM merge_signature_wait WHERE job_id=OLD.job_id; END").execute(pool).await?;
+    sqlx::query("CREATE VIEW IF NOT EXISTS merge_ready_queue AS SELECT run_id,
         row_number() OVER (PARTITION BY repository_id,target_branch ORDER BY queued_at,run_id) position
-        FROM merge_candidates WHERE held=0 AND coalesce(job_state,'') NOT IN ('failed','cancelled')")
+        FROM merge_candidates c WHERE held=0 AND coalesce(job_state,'') NOT IN ('failed','cancelled')
+        AND NOT EXISTS (SELECT 1 FROM merge_signature_wait w WHERE w.pr_id=c.pr_id AND w.job_id=c.job_id)")
         .execute(pool).await?;
+    sqlx::query("DROP VIEW IF EXISTS merge_queue")
+        .execute(pool)
+        .await?;
     sqlx::query("CREATE TRIGGER IF NOT EXISTS retire_presubmit AFTER UPDATE OF state ON runs
         WHEN OLD.state='Reviewing' AND NEW.state!='Reviewing' BEGIN
         UPDATE jobs SET state='cancelled',finished_at=CURRENT_TIMESTAMP WHERE id=(SELECT job_id FROM merge_pool WHERE run_id=NEW.id) AND state IN ('queued','running');
@@ -45,6 +59,7 @@ pub struct Candidate {
     pub job_state: Option<String>,
     pub tree_oid: Option<String>,
     pub held: bool,
+    pub awaiting_signatures: bool,
     pub position: Option<i64>,
     #[serde(skip)]
     command: String,
@@ -100,12 +115,12 @@ impl Store {
     }
 
     pub async fn merge_candidates(&self) -> Result<Vec<Candidate>, StoreError> {
-        Ok(sqlx::query_as("SELECT c.*,q.position FROM merge_candidates c JOIN merge_queue q USING(run_id) WHERE q.position=1 ORDER BY queued_at,run_id")
+        Ok(sqlx::query_as("SELECT c.*,q.position,0 awaiting_signatures FROM merge_candidates c JOIN merge_ready_queue q USING(run_id) WHERE q.position=1 ORDER BY queued_at,run_id")
             .fetch_all(&self.pool).await?)
     }
 
     pub async fn merge_candidate(&self, pr: &str) -> Result<Candidate, StoreError> {
-        sqlx::query_as("SELECT c.*,q.position FROM merge_candidates c LEFT JOIN merge_queue q USING(run_id) WHERE pr_id=?")
+        sqlx::query_as("SELECT c.*,q.position,EXISTS(SELECT 1 FROM merge_signature_wait w WHERE w.pr_id=c.pr_id AND w.job_id=c.job_id) awaiting_signatures FROM merge_candidates c LEFT JOIN merge_ready_queue q USING(run_id) WHERE pr_id=?")
             .bind(pr)
             .fetch_optional(&self.pool)
             .await?
@@ -161,7 +176,7 @@ test "$(git write-tree)" = "$3""#,
             check
         ]);
         let result=sqlx::query("INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,auto_assign,max_attempts,delegated_by)
-             SELECT ?,run_id,'Jewel required',?,?,'presubmit',1,1,(SELECT delegated_by FROM agent_dispatch a WHERE a.run_id=merge_candidates.run_id) FROM merge_candidates JOIN merge_queue USING(run_id) WHERE position=1 AND run_id=? AND review_id=? AND source_oid=? AND target_oid=? AND held=0 AND job_id IS NULL AND command=?")
+             SELECT ?,run_id,'Jewel required',?,?,'presubmit',1,1,(SELECT delegated_by FROM agent_dispatch a WHERE a.run_id=merge_candidates.run_id) FROM merge_candidates JOIN merge_ready_queue USING(run_id) WHERE position=1 AND run_id=? AND review_id=? AND source_oid=? AND target_oid=? AND held=0 AND job_id IS NULL AND command=?")
             .bind(&id).bind(format!("required-{id}")).bind(commands.to_string()).bind(&c.run_id).bind(&c.review_id).bind(&c.source_oid).bind(&c.target_oid).bind(&c.command).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(StoreError::Conflict);
@@ -300,7 +315,7 @@ test "$(git write-tree)" = "$3""#,
         if !managed && tree.is_none() {
             return Ok(false);
         }
-        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merge_candidates JOIN merge_queue USING(run_id) WHERE position=1 AND pr_id=? AND source_oid=? AND target_oid=? AND tree_oid=? AND held=0 AND job_state='succeeded')")
+        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merge_candidates JOIN merge_ready_queue USING(run_id) WHERE position=1 AND pr_id=? AND source_oid=? AND target_oid=? AND tree_oid=? AND held=0 AND job_state='succeeded')")
             .bind(pr).bind(source).bind(target).bind(tree).fetch_one(&mut **tx).await?;
         if !valid {
             return Err(StoreError::InvalidTransition(

@@ -185,20 +185,41 @@ async fn advance(store: &Store, c: &Candidate) -> Result<()> {
     if c.job_id.is_none() {
         store.schedule_presubmit(c, &tree).await?;
     } else if c.job_state.as_deref() == Some("succeeded") && c.tree_oid.as_ref() == Some(&tree) {
-        store
-            .merge_checked(&pr.id, &c.source_oid, &c.target_oid, Some(&tree), || {
-                jewel_git::publish_merge(
-                    &dir,
-                    &pr.source_branch,
-                    &pr.target_branch,
-                    &c.source_oid,
-                    &c.target_oid,
-                    &tree,
-                    &pr.title,
-                )
-                .map_err(|e| StoreError::InvalidTransition(e.to_string()))
-            })
-            .await?;
+        let target = c.target_oid.clone();
+        let (dir, tree, paths) = tokio::task::spawn_blocking(move || {
+            let paths = path_approvals::evidence(&dir, &target, &tree);
+            (dir, tree, paths)
+        })
+        .await?;
+        let Ok(paths) = paths else {
+            return Ok(store.block_candidate(c, None).await?);
+        };
+        let result = store
+            .merge_checked(
+                &pr.id,
+                &c.source_oid,
+                &c.target_oid,
+                Some(&tree),
+                &paths,
+                || {
+                    jewel_git::publish_merge(
+                        &dir,
+                        &pr.source_branch,
+                        &pr.target_branch,
+                        &c.source_oid,
+                        &c.target_oid,
+                        &tree,
+                        &pr.title,
+                    )
+                    .map_err(|e| StoreError::InvalidTransition(e.to_string()))
+                },
+            )
+            .await;
+        match result {
+            Ok(_) | Err(StoreError::PathApprovalRequired) => (),
+            Err(StoreError::InvalidValue(_)) => store.block_candidate(c, None).await?,
+            Err(other) => return Err(other.into()),
+        }
     } else {
         store.block_candidate(c, None).await?;
     }

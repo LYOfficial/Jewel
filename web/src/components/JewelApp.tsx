@@ -182,6 +182,11 @@ type Issue = Origin & {
 };
 type IssueComment = Origin & { id: string; issue_id: string; author: string; body: string; created_at: string };
 type DiffSummary = {
+  path_approvals?: {
+    invalid?: boolean;
+    conflict?: boolean;
+    items?: { pattern: string; username: string; platform: boolean; approved: boolean }[];
+  };
   merge_oid?: string;
   source_branch: string;
   target_branch: string;
@@ -231,6 +236,7 @@ type MergePool = {
   held?: boolean;
   candidate: null | {
     position: number | null;
+    awaiting_signatures?: boolean;
     source_oid: string;
     target_oid: string;
     job_id: string | null;
@@ -2824,6 +2830,81 @@ function IssuesPage({
     </>
   );
 }
+function PathPolicyEditor({ endpoint, api }: { endpoint: string; api: Api }) {
+  type Policy = { revision: number; rules: string };
+  const { tr } = useLanguage();
+  const [policy, setPolicy] = useState<Policy | null>(null);
+  const [rules, setRules] = useState("");
+  const [error, setError] = useFeedback();
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<Policy>(endpoint, { signal: controller.signal })
+      .then((value) => {
+        if (controller.signal.aborted) return;
+        setPolicy(value);
+        setRules(value.rules);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) setError(asError(err));
+      });
+    return () => controller.abort();
+  }, [api, endpoint]);
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (!policy || busy) return;
+    setBusy(true);
+    setError(null);
+    setSaved(false);
+    try {
+      const next = await api<Policy>(endpoint, {
+        method: "PUT",
+        body: JSON.stringify({ revision: policy.revision, rules }),
+      });
+      setPolicy(next);
+      setRules(next.rules);
+      setSaved(true);
+    } catch (err) {
+      setError(asError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <form className="j-card min-w-0 min-[821px]:col-start-2" onSubmit={save}>
+      <CardHead title={tr("pathApprovals")} />
+      <div className="space-y-3 p-5 text-sm">
+        <p className="text-[var(--muted)] [overflow-wrap:anywhere]">{tr("pathApprovalHelp")}</p>
+        <textarea
+          className="j-input min-h-28 font-mono"
+          aria-label={tr("pathApprovals")}
+          spellCheck={false}
+          disabled={!policy || busy}
+          value={rules}
+          placeholder="src/ @admin"
+          onChange={(e) => {
+            setRules(e.target.value);
+            setSaved(false);
+          }}
+        />
+        {error && (
+          <p role="alert" className="text-[var(--bad)]">
+            {error}
+          </p>
+        )}
+        <button className="j-btn j-btn-primary" disabled={!policy || busy || rules === policy.rules}>
+          {tr("saveChanges")}
+        </button>
+        {saved && (
+          <span role="status" className="ml-3 text-[var(--ok)]">
+            {tr("pathPolicySaved")}
+          </span>
+        )}
+      </div>
+    </form>
+  );
+}
 function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; api: Api }) {
   const { tr } = useLanguage();
   const endpoint = `/api/v1/repositories/${repo.owner}/${repo.name}/models`;
@@ -2948,6 +3029,13 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
           )}
         </div>
       </form>
+      {data.identity?.is_superadmin && (
+        <PathPolicyEditor
+          key={repo.id}
+          api={api}
+          endpoint={`/api/v1/repositories/${repo.owner}/${repo.name}/path-approvals`}
+        />
+      )}
     </div>
   );
 }
@@ -2955,6 +3043,7 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
 function PullRequestPage({
   detail,
   admin,
+  username,
   reload,
   onReview,
   onMerge,
@@ -2962,6 +3051,7 @@ function PullRequestPage({
 }: {
   detail: PrDetailState;
   admin: boolean;
+  username?: string;
   reload: (id: string) => Promise<void>;
   onReview: (id: string, decision: string, body: string, revision: DiffSummary) => Promise<void>;
   onMerge: (id: string) => Promise<void>;
@@ -3001,13 +3091,27 @@ function PullRequestPage({
           if (!controller.signal.aborted) setDiffError(asError(reason));
         });
     return () => controller.abort();
-  }, [api, pullRequestId, revision, open, candidate?.source_oid, candidate?.target_oid]);
+  }, [
+    api,
+    pullRequestId,
+    revision,
+    open,
+    candidate?.source_oid,
+    candidate?.target_oid,
+    candidate?.awaiting_signatures,
+    detail?.reviews.length,
+  ]);
   if (!detail) return <Empty title={tr("pullRequestNotFound")} detail={tr("selectAValidPullRequestFromThe")} />;
   const { pullRequest: pr, reviews } = detail;
   if (pr.source_provider) return <HistoricalPull api={api} pr={pr} key={pr.id} />;
   const publication = pr.publication;
   const runLink = publication && `#/run/${encodeURIComponent(publication.run_id)}`;
   const current = (r: Review) => !!diff && r.source_oid === diff.source_oid && r.target_oid === diff.target_oid;
+  const gate = diff?.path_approvals;
+  const requirements = gate?.items ?? [];
+  const pending = requirements.filter((r) => !r.approved);
+  const signatureOnly = auto || pending.some((r) => r.username !== username);
+  const canSign = pending.some((r) => r.username === username);
   const decide = async (decision: string, command?: string) => {
     if (!diff || busy) return;
     setBusy(true);
@@ -3015,7 +3119,10 @@ function PullRequestPage({
       setDiffError(null);
       await onReview(pr.id, decision, command ?? comment, diff);
       if (!command) setComment("");
-      if (!auto && decision === "approve") await onMerge(pr.id);
+      if (decision === "approve") {
+        if (!signatureOnly) await onMerge(pr.id);
+        else refresh((n) => n + 1);
+      }
     } catch (error) {
       setDiffError(asError(error));
     } finally {
@@ -3114,6 +3221,28 @@ function PullRequestPage({
                   {tr("mergeCommit")} <code>{shortId(diff.merge_oid)}</code>
                 </p>
               )}
+              {gate?.invalid && (
+                <p role="alert" className="my-2 text-[var(--bad)]">
+                  {tr("pathPolicyUnavailable")}
+                </p>
+              )}
+              {gate?.conflict && <p className="my-2 text-[var(--warn)]">{term("MergeConflict")}</p>}
+              {requirements.length > 0 && (
+                <section className="my-3 space-y-2 border-y border-[var(--line)] py-3 [overflow-wrap:anywhere]">
+                  <h3 className="font-semibold">{tr("pathApprovals")}</h3>
+                  {requirements.map((r) => (
+                    <div key={`${r.platform}:${r.pattern}:${r.username}`}>
+                      <span className={r.approved ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
+                        {r.approved ? term("approved") : tr("awaitingSignature")}
+                      </span>{" "}
+                      @{r.username} · <code>{r.pattern}</code>
+                      <div className="text-xs text-[var(--muted)]">
+                        {r.platform ? tr("platformRule") : ".jewel/owners"}
+                      </div>
+                    </div>
+                  ))}
+                </section>
+              )}
               {!auto ? (
                 <p>{open ? tr("mergingRequiresManualApprovalChangesOnEither") : tr("thisPullRequestHasEnded")}</p>
               ) : (
@@ -3132,9 +3261,11 @@ function PullRequestPage({
                             ? tr("waitingForIndependentApproval")
                             : candidate.job_state === "failed" || candidate.job_state === "cancelled"
                               ? tr("requiredTestsFailedWaitingForRetest")
-                              : candidate.position === 1
-                                ? tr("firstInQueueVerifying")
-                                : tr("queuePosition", candidate.position)}
+                              : candidate.awaiting_signatures
+                                ? tr("awaitingSignature")
+                                : candidate.position === 1
+                                  ? tr("firstInQueueVerifying")
+                                  : tr("queuePosition", candidate.position)}
                   </p>
                   {candidate && (
                     <>
@@ -3217,7 +3348,7 @@ function PullRequestPage({
                   <Icon name="alert" size={15} />
                   {tr("requestChanges")}
                 </button>
-                {auto ? (
+                {auto && !canSign ? (
                   <button
                     className="j-btn flex-1"
                     disabled={!comment.trim() || !diff || busy}
@@ -3228,11 +3359,11 @@ function PullRequestPage({
                 ) : (
                   <button
                     className="j-btn flex-1 bg-[var(--ok)] text-white hover:bg-[var(--ok)] hover:brightness-105"
-                    disabled={!diff?.patch || busy}
+                    disabled={!diff?.patch || busy || !!gate?.invalid || (signatureOnly && !canSign)}
                     onClick={() => void decide("approve")}
                   >
                     <Icon name="check" size={15} />
-                    {tr("approveAndMerge")}
+                    {signatureOnly ? term("approve") : tr("approveAndMerge")}
                   </button>
                 )}
               </div>
@@ -5434,6 +5565,7 @@ function Application() {
         <PullRequestPage
           key={prDetail.pullRequest.id}
           admin={!!data.identity?.is_superadmin}
+          username={data.identity?.user.username}
           reload={loadPr}
           detail={prDetail}
           onReview={review}

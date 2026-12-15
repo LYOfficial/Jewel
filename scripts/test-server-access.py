@@ -81,6 +81,73 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
     print('Mobile takeover, forced release reason, paused reacquisition, stale lock and return OK')
 
 
+def check_path_approvals(directory, base, page, member, admin, user):
+    route = 'repositories/alice/demo/path-approvals'
+    api(route, token=user, status=403)
+    api(route, token=fixture['STATIC'], status=403)
+    assert api(route, token=admin) == dict(revision=0, rules='')
+    page.goto(base + '/#/r/alice~demo/settings')
+    page.reload()
+    field = page.get_by_label(m['pathApprovals'], exact=True)
+    field.fill('protected/ @bob')
+    save = page.get_by_role('button', name=m['saveChanges'], exact=True)
+    save.click()
+    expect(page.get_by_text(m['errors']['invalid value: path approval rules'])).to_be_visible()
+    field.fill('protected/ @admin')
+    save.click()
+    expect(page.get_by_text(m['pathPolicySaved'])).to_be_visible()
+    assert api(route, token=admin) == dict(revision=1, rules='protected/ @admin')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    repo = directory / 'repos/alice/demo.git'
+    work = directory / 'seed'
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', work, '-c', 'user.name=Demo',
+                                        '-c', 'user.email=test@example.org', *args], text=True).strip()
+
+    (work / 'protected').mkdir()
+    (work / 'protected/data').write_bytes(b'\0\xff')
+    owners = work / '.jewel/owners'
+    owners.write_text('unrelated/ @alice\n')
+    git('add', '.')
+    git('commit', '-qm', 'owners')
+    git('push', '-q', repo, 'main')
+    before = git('rev-parse', 'HEAD')
+    owners.unlink()
+    git('mv', 'protected/data', 'moved')
+    git('commit', '-qam', 'move and remove policy')
+    git('push', '-q', repo, 'HEAD:refs/heads/proposal')
+    pr = api('pull-requests', dict(owner='alice', repository='demo', title='Move files',
+             source_branch='proposal', target_branch='main'), user, 201)['id']
+    path = 'pull-requests/' + pr
+    diff = api(path + '/diff', token=user)
+    assert [(r['username'], r['platform'], r['approved']) for r in diff['path_approvals']['items']] == [
+        ('admin', True, False), ('alice', False, False)]
+    url = base + '/#/pr/' + pr
+    member.goto(url)
+    expect(member.get_by_text(m['platformRule'], exact=True)).to_be_visible()
+    with member.expect_response(base + '/api/v1/' + path + '/reviews') as review:
+        member.get_by_role('button', name=m['terms']['approve'], exact=True).click()
+    assert review.value.status == 201
+    assert api(path + '/merge', {}, user, 409)['error'] == 'path_approval_required'
+    assert git('--git-dir=' + str(repo), 'rev-parse', 'main') == before
+    page.goto(url)
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_text(messages['awaitingSignature'], exact=True)).to_have_count(1)
+        expect(page.get_by_text(messages['platformRule'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.get_by_role('button', name=m['approveAndMerge']).click()
+    expect(page.get_by_text(m['reviewedChanges'], exact=True)).to_be_visible()
+    assert git('--git-dir=' + str(repo), 'rev-parse', 'main^1') == before
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        entry = json.loads(db.execute("SELECT event FROM audit_log WHERE event LIKE '%pull_request.merged%' ORDER BY id DESC LIMIT 1").fetchone()[0])
+        assert entry['id'] == pr and len(entry['path_approvals']) == 2
+        assert all(r['approved'] for r in entry['path_approvals'])
+    print('Mobile path approvals: binary rename, rule deletion, missing approval, two signatures and merge audit OK')
+
+
 def exercise(directory, admin, password, browser):
     base = api.__globals__['base']
     static = fixture['STATIC']
@@ -278,6 +345,7 @@ def exercise(directory, admin, password, browser):
     api(deploy_permissions, grant(alice), admin)
     api(path + '/release', token=admin, status=404)
     print('Managed release binding and pre-merge revocation OK')
+    check_path_approvals(directory, base, page, member, admin, user)
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.

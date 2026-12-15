@@ -57,6 +57,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/api/v1/pull-requests/{id}/reviews` | List Pull Request reviews |
 | POST | `/api/v1/pull-requests/{id}/reviews` | Submit a review |
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
+| GET, PUT | `/api/v1/repositories/{owner}/{repo}/path-approvals` | Superadministrator session only. Read or replace versioned [path approval rules](#path-approvals) |
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | Auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
 | GET/POST | `/api/v1/runs/{id}/auto-merge` | Read `{configuration: null \| {command, held}}` or confirm automatic merge and pin the required command before dispatch (superadmin session) |
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run. Optional JSON `{"tester_harness":"jewel-native@1"}` for a group Task with a bound coder. |
@@ -196,6 +197,16 @@ Omit `holder` on acquisition and return; if provided, it must match the authenti
 When the Run has a pinned `reviewer`, each native publication queues a read-only model request with a separate context and Gateway token. Evidence includes the task, bounded patch, checkpoint plan and usage, target `AGENTS.md` when present, and Run job states. No tool schemas or worker access are supplied. The reviewer emits `review.started` and `review.completed`; the latter includes `review_id`, `model_id`, `source_oid`, `target_oid`, `pull_request_id`, and `verdict`.
 
 `GET /api/v1/pull-requests/{id}/reviews` returns the `jewel[reviewer]` entry with the serialized report in `body`: `{"verdict":"request_changes","findings":[{"severity":"error","file":"health.py","line":7,"message":"Missing coverage","suggestion":"Add a test"}],"confidence":0.96}`. A request for changes consumes the existing rework budget; escalation, invalid output, timeout or a revision change during review sends the Run to `NeedsHuman`. An Agent approval cannot satisfy a human signature. A merge attempted with human approval for a new target but an old Agent approval returns 409 and queues a fresh review.
+
+### Path approvals
+
+`GET` returns `{"revision":0,"rules":""}` for an unconfigured repository. `PUT` replaces all platform rules, for example `{"revision":0,"rules":"src/ @alice\nCargo.lock @admin"}`. Use the last returned revision. Concurrent updates return 409 `path_policy_changed`; an empty rules string clears the platform rules. Changes are audited and platform reviewers are stored by user ID. Only human superadministrators and the personal repository owner can currently review the PR. Teams are not yet supported.
+
+One rule per line: an exact repository-relative file, a directory ending in `/`, or `*` for every path, then whitespace and one `@username`. Matching is case-sensitive. Blank lines and lines starting with `#` are ignored. Patterns cannot contain whitespace, backslashes, `.` or `..` components or other glob syntax. Each policy permits up to 128 distinct rules and 32 KiB of UTF-8; patterns are limited to 512 bytes. All matching reviewers must approve. Git rules from `.jewel/owners` in the target and prospective merge tree add to platform requirements. Editing or removing this file requires all reviewers named in either version. Malformed files, symlinks, ineligible reviewers or uninspectable changes block publication. Use a regular file and valid users before enabling this feature on an existing repository.
+
+Open PR `/diff` includes `path_approvals.items` with `pattern`, `username`, `platform` and `approved`, or `invalid:true` / `conflict:true` if the check cannot be calculated. The gate compares the actual merge tree with the target (at most 10,000 UTF-8 paths and 1 MiB of NUL-delimited names), including both sides of renames, deletions, mode changes and binary files. The publishing transaction rechecks the latest non-comment decisions for the exact source and target, even after a successful automated test. Missing path signatures return 409 `path_approval_required` once the general review requirements pass. The merge audit records the satisfied rules.
+
+Automatic candidates awaiting signatures retain their tested tree and report `awaiting_signatures:true`, `position:null`. They yield to other candidates until a decision, policy update, merge into the same target or retest wakes them. A changed base requires fresh review and testing. Use `/retest` for changes made outside the platform.
 
 ### Automatic merge pool
 

@@ -675,12 +675,84 @@ pub fn publish_merge(
     Ok(new_oid)
 }
 
+/// Read policy only from an exact Git object. Absence is distinct from a
+/// malformed file, a symlink or an unreadable tree.
+pub fn owners_file(repo: &Path, oid: &str) -> Result<String, GitError> {
+    check_oid(oid)?;
+    let entry = git_output(repo, "ls-tree", &["-lz", oid, "--", ".jewel/owners"])?;
+    if !entry.status.success() {
+        return Err(GitError::NotFound);
+    }
+    if entry.stdout.is_empty() {
+        return Ok(String::new());
+    }
+    let fields: Vec<_> = std::str::from_utf8(&entry.stdout)
+        .map_err(|_| GitError::InvalidPath)?
+        .split_ascii_whitespace()
+        .collect();
+    if !matches!(fields.as_slice(), ["100644" | "100755", "blob", _, size, ".jewel/owners\0"] if size.parse::<usize>().is_ok_and(|n| n <= 32768))
+    {
+        return Err(GitError::InvalidPath);
+    }
+    read_blob(repo, oid, ".jewel/owners", 32768)
+}
+
+fn check_oid(oid: &str) -> Result<(), GitError> {
+    if !full_oid(oid) {
+        return Err(GitError::InvalidRef);
+    }
+    Ok(())
+}
+
+/// Compare the actual merge result to its first parent. Disabling rename
+/// detection includes both the removed and added path, even for binary files.
+pub fn merge_paths(repo: &Path, base: &str, tree: &str) -> Result<Vec<String>, GitError> {
+    use std::io::Read;
+    check_oid(base)?;
+    check_oid(tree)?;
+    let mut child = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            base,
+            tree,
+            "--",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes);
+    let status = child
+        .wait()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    if read.is_err() || !status.success() || bytes.len() > 1024 * 1024 {
+        return Err(GitError::InvalidPath);
+    }
+    let names = std::str::from_utf8(&bytes).map_err(|_| GitError::InvalidPath)?;
+    let mut paths = Vec::new();
+    for path in names.split_terminator('\0') {
+        if paths.len() >= 10000 || path.is_empty() {
+            return Err(GitError::InvalidPath);
+        }
+        paths.push(path.to_owned());
+    }
+    Ok(paths)
+}
+
 /// Inspect actual paths and modes rather than parsing quoted diff headers.
 pub fn changed_text_paths(repo: &Path, base: &str, tree: &str) -> Result<Vec<String>, GitError> {
     for oid in [base, tree] {
-        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(GitError::InvalidRef);
-        }
+        check_oid(oid)?;
     }
     let output = git_output(
         repo,
@@ -1361,6 +1433,50 @@ mod tests {
         assert!(list_tree(Path::new("/tmp/repo.git"), "main", "../secret").is_err());
         assert!(read_blob(Path::new("/tmp/repo.git"), "-c", "README.md", 1024).is_err());
         assert!(commit_history(Path::new("/tmp/repo.git"), "main", "src//lib.rs", 10).is_err());
+    }
+
+    #[test]
+    fn path_approvals_inspect_exact_trees_and_renames() {
+        let root = std::env::temp_dir().join(format!(
+            "jewel-paths-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".jewel")).unwrap();
+        let git = |args: &[&str]| run_git(&root, args, None).unwrap().trim().to_owned();
+        git(&["init", "-q"]);
+        std::fs::write(root.join(".jewel/owners"), "protected/ @admin\n").unwrap();
+        std::fs::create_dir(root.join("protected")).unwrap();
+        std::fs::write(root.join("protected/old.bin"), [0, 1, 255]).unwrap();
+        git(&["add", "."]);
+        let base = git(&["write-tree"]);
+        assert_eq!(
+            owners_file(&root, &base).unwrap().trim(),
+            "protected/ @admin"
+        );
+        std::fs::remove_file(root.join(".jewel/owners")).unwrap();
+        std::fs::rename(root.join("protected/old.bin"), root.join("new name.bin")).unwrap();
+        git(&["add", "-A"]);
+        let tree = git(&["write-tree"]);
+        assert_eq!(owners_file(&root, &tree).unwrap(), "");
+        assert_eq!(
+            merge_paths(&root, &base, &tree).unwrap(),
+            [".jewel/owners", "new name.bin", "protected/old.bin"]
+        );
+        std::fs::write(root.join(".jewel/owners"), vec![b'a'; 32769]).unwrap();
+        git(&["add", "."]);
+        assert!(owners_file(&root, &git(&["write-tree"])).is_err());
+        let blob = git(&["rev-parse", &format!("{base}:.jewel/owners")]);
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{blob},.jewel/owners"),
+        ]);
+        assert!(owners_file(&root, &git(&["write-tree"])).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

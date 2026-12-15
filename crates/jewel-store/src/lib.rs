@@ -32,6 +32,8 @@ mod merge_pool;
 pub use merge_pool::Candidate;
 mod models;
 mod oauth;
+mod path_approvals;
+pub use path_approvals::{MergePaths, PathApproval, PathPolicy};
 mod probes;
 pub use oauth::{OAuthClient, ProviderProfile};
 pub use probes::{ProbeFailure, ProbeSample};
@@ -69,6 +71,8 @@ pub enum StoreError {
     InvalidTransition(String),
     #[error("merge conflicts in {0:?}")]
     MergeConflict(Vec<String>),
+    #[error("path_approval_required")]
+    PathApprovalRequired,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -754,6 +758,7 @@ impl Store {
         adaptation::migrate(&pool).await?;
         reviewer::migrate(&pool).await?;
         merge_pool::migrate(&pool).await?;
+        path_approvals::migrate(&pool).await?;
         proxy::migrate(&pool).await?;
         oauth::migrate(&pool).await?;
         imports::migrate(&pool).await?;
@@ -1823,14 +1828,15 @@ impl Store {
         .await?)
     }
 
-    pub async fn merge_pull_request(
+    #[cfg(test)]
+    async fn merge_pull_request(
         &self,
         id: &str,
         source_oid: &str,
         target_oid: &str,
         publish: impl FnOnce() -> Result<String, StoreError>,
     ) -> Result<PullRequestRecord, StoreError> {
-        self.merge_checked(id, source_oid, target_oid, None, publish)
+        self.merge_checked(id, source_oid, target_oid, None, &empty_paths(), publish)
             .await
     }
 
@@ -1840,6 +1846,7 @@ impl Store {
         source_oid: &str,
         target_oid: &str,
         tree: Option<&str>,
+        evidence: &MergePaths,
         publish: impl FnOnce() -> Result<String, StoreError>,
     ) -> Result<PullRequestRecord, StoreError> {
         // Serialize review changes with the final Git CAS, including across server instances.
@@ -1870,6 +1877,16 @@ impl Store {
             return Err(StoreError::InvalidTransition(
                 "current revisions require human approval and no outstanding changes".into(),
             ));
+        }
+        let approvals =
+            Self::path_approvals_in(&mut transaction, id, source_oid, target_oid, evidence).await?;
+        if approvals.iter().any(|r| !r.approved) {
+            if auto {
+                sqlx::query("INSERT OR REPLACE INTO merge_signature_wait(pr_id,job_id) SELECT pr_id,job_id FROM merge_candidates WHERE pr_id=?")
+                    .bind(id).execute(&mut *transaction).await?;
+                transaction.commit().await?;
+            }
+            return Err(StoreError::PathApprovalRequired);
         }
         use jewel_core::RunState;
         let run = Self::pr_run(&mut transaction, id).await?;
@@ -1957,7 +1974,7 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
-            .bind(serde_json::json!({"event":"pull_request.merged", "actor":audit_actor(), "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid}).to_string())
+            .bind(serde_json::json!({"event":"pull_request.merged", "actor":audit_actor(), "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid,"path_approvals":approvals}).to_string())
             .execute(&mut *transaction).await?;
         transaction.commit().await?;
         self.pull_request(id).await
@@ -3490,6 +3507,15 @@ fn parse_run_state(value: &str) -> Result<jewel_core::RunState, StoreError> {
         .map_err(|error| StoreError::InvalidValue(error.to_string()))
 }
 
+#[cfg(test)]
+fn empty_paths() -> MergePaths {
+    MergePaths {
+        paths: vec![],
+        target_rules: String::new(),
+        merged_rules: String::new(),
+    }
+}
+
 fn validate_name(value: &str, field: &str) -> Result<(), StoreError> {
     if value.is_empty()
         || value.len() > 100
@@ -4691,9 +4717,14 @@ mod tests {
                 )
                 .await?;
             assert!(store
-                .merge_checked(&prs[0], "one", "base", Some("tree1"), || panic!(
-                    "held or obsolete job"
-                ))
+                .merge_checked(
+                    &prs[0],
+                    "one",
+                    "base",
+                    Some("tree1"),
+                    &empty_paths(),
+                    || panic!("held or obsolete job")
+                )
                 .await
                 .is_err());
             if command == "/hold" {
@@ -4706,13 +4737,47 @@ mod tests {
         store.claim_job(&retry).await?;
         store.finish_job_attempt(&retry, 1, true, None).await?;
         assert!(store
-            .merge_checked(&prs[0], "one", "base", Some("wrong"), || panic!(
-                "wrong tree"
-            ))
+            .merge_checked(
+                &prs[0],
+                "one",
+                "base",
+                Some("wrong"),
+                &empty_paths(),
+                || panic!("wrong tree")
+            )
             .await
             .is_err());
+        let evidence = MergePaths {
+            paths: vec!["src/a.py".into()],
+            target_rules: "src/ @admin".into(),
+            ..empty_paths()
+        };
+        assert!(matches!(
+            store
+                .merge_checked(&prs[0], "one", "base", Some("tree1"), &evidence, || panic!(
+                    "agent approval is insufficient"
+                ))
+                .await,
+            Err(StoreError::PathApprovalRequired)
+        ));
+        assert!(store.merge_candidate(&prs[0]).await?.awaiting_signatures);
+        assert_eq!(store.merge_candidates().await?[0].run_id, "two");
         store
-            .merge_checked(&prs[0], "one", "base", Some("tree1"), || {
+            .create_review(
+                "signature",
+                &CreateReviewInput {
+                    pull_request_id: &prs[0],
+                    reviewer_id: &admin,
+                    source_oid: "one",
+                    target_oid: "base",
+                    decision: "approve",
+                    body: "",
+                },
+            )
+            .await?;
+        assert_eq!(store.merge_candidates().await?[0].run_id, "one");
+        store
+            .merge_checked(&prs[0], "one", "base", Some("tree1"), &evidence, || {
                 Ok("newbase".into())
             })
             .await?;

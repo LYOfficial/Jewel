@@ -20,7 +20,7 @@ use jewel_core::{ExternalProvider, RunState};
 use jewel_git::{
     append_checkpoint, bare_repo_path, branch_head, branches, checkpoint_head, checkpoint_history,
     commit_files_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
-    list_tree, merge_bare_ref, read_blob, FileChange, GitError,
+    list_tree, read_blob, FileChange, GitError,
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, ArtifactRemoveRequest, DeployIdRequest,
@@ -69,6 +69,7 @@ mod metrics;
 mod model_probe;
 mod model_wire;
 mod oauth;
+mod path_approvals;
 mod probes;
 mod proxy;
 mod relay;
@@ -359,6 +360,10 @@ async fn serve() -> Result<()> {
             get(server_access::list).post(server_access::save),
         )
         .route("/api/v1/models", get(list_models).post(create_model))
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/path-approvals",
+            get(path_approvals::get_policy).put(path_approvals::set_policy),
+        )
         .route(
             "/api/v1/repositories/{owner}/{repo}/models",
             get(repository_models).put(set_repository_models),
@@ -2395,23 +2400,29 @@ async fn pull_request_diff(
         let source = &pull_request.source_branch;
         let target = &pull_request.target_branch;
         if let Some((before, base, merged)) = revisions {
-            let mut diff = json!(jewel_git::diff_revisions(
-                &repository_path,
-                source,
-                target,
-                before,
-                base,
-                LIMIT
-            )?);
-            diff["merge_oid"] = json!(merged);
-            Ok(diff)
+            let diff =
+                jewel_git::diff_revisions(&repository_path, source, target, before, base, LIMIT)?;
+            Ok((diff, Some(merged), repository_path))
         } else {
-            diff_branches(&repository_path, source, target, LIMIT).map(|diff| json!(diff))
+            diff_branches(&repository_path, source, target, LIMIT)
+                .map(|diff| (diff, None, repository_path))
         }
     })
     .await
     {
-        Ok(Ok(diff)) => Json(diff).into_response(),
+        Ok(Ok((diff, merged, repo))) => {
+            let mut value = json!(diff);
+            if let Some(merged) = merged {
+                value["merge_oid"] = json!(merged);
+            } else {
+                value["path_approvals"] =
+                    match path_approvals::preview(&store, &id, repo, &diff).await {
+                        Ok(v) => v,
+                        Err(err) => return store_error(err),
+                    };
+            }
+            Json(value).into_response()
+        }
         Ok(Err(error)) => git_edit_error(error),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -2496,23 +2507,7 @@ async fn merge_pull_request(
         Ok(heads) => heads,
         Err(response) => return response,
     };
-    match store
-        .merge_pull_request(&id, &source, &target, || {
-            merge_bare_ref(
-                &path,
-                &pr.source_branch,
-                &pr.target_branch,
-                &source,
-                &target,
-                &pr.title,
-            )
-            .map_err(|error| match error {
-                GitError::MergeConflict(paths) => StoreError::MergeConflict(paths),
-                other => StoreError::InvalidTransition(other.to_string()),
-            })
-        })
-        .await
-    {
+    match path_approvals::merge(&store, pr, path, source, target).await {
         Ok(item) => (StatusCode::OK, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
@@ -4495,7 +4490,7 @@ fn store_error(error: StoreError) -> Response {
         StoreError::Forbidden => StatusCode::FORBIDDEN,
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
-        StoreError::InvalidTransition(_) => StatusCode::CONFLICT,
+        StoreError::InvalidTransition(_) | StoreError::PathApprovalRequired => StatusCode::CONFLICT,
         StoreError::MergeConflict(paths) => {
             return (
                 StatusCode::CONFLICT,

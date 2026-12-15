@@ -39,7 +39,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::HashMap,
-    net::TcpListener,
     path::{Path as FsPath, PathBuf},
     process::Stdio,
 };
@@ -57,6 +56,7 @@ mod adaptation;
 mod agents;
 mod backup;
 mod checkpoints;
+mod doctor;
 mod enrollment;
 mod git_http;
 mod git_ssh;
@@ -115,7 +115,7 @@ async fn main() -> Result<()> {
     logging::init();
     match Cli::parse().command {
         Command::GenMasterKey => println!("{}", MasterKey::generate().to_base64()),
-        Command::Doctor => doctor().await?,
+        Command::Doctor => doctor::check().await?,
         Command::Migrate => {
             let _lock = backup::lock_data()?;
             backup::preflight().await?;
@@ -132,6 +132,7 @@ async fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
+    let (host, port) = http_bind()?;
     let relay_rate = relay::configured_rate()?;
     let _lock = backup::lock_data()?;
     let store = Store::connect(data_path())
@@ -408,11 +409,6 @@ async fn serve() -> Result<()> {
     tokio::spawn(reviewer::scheduler(store.clone()));
     tokio::spawn(merge_pool::scheduler(store.clone()));
     tokio::spawn(imports::scheduler(store.clone()));
-    let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
-    let port: u16 = std::env::var("JEWEL_HTTP_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3000);
     let listener = TokioListener::bind((host.as_str(), port))
         .await
         .context("bind HTTP listener")?;
@@ -4642,54 +4638,11 @@ fn ensure_data_dir() -> Result<()> {
     Ok(())
 }
 
-async fn doctor() -> Result<()> {
-    let database_path = data_path();
-    let data_dir = database_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let probe = data_dir.join(format!(".doctor-{}", uuid::Uuid::now_v7()));
-    let writable = std::fs::create_dir_all(data_dir)
-        .and_then(|_| std::fs::File::create_new(&probe))
-        .and_then(|file| {
-            drop(file);
-            std::fs::remove_file(&probe)
-        })
-        .is_ok();
-    let git = std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success());
+fn http_bind() -> Result<(String, u16)> {
+    let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port = std::env::var("JEWEL_HTTP_PORT")
         .unwrap_or_else(|_| "3000".into())
-        .parse::<u16>()?;
-    let http = if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-        true
-    } else {
-        let response = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(3))
-            .build()?
-            .get(format!("http://127.0.0.1:{port}/readyz"))
-            .send()
-            .await;
-        match response {
-            Ok(response) if response.status().is_success() => response
-                .json::<serde_json::Value>()
-                .await
-                .is_ok_and(|v| v["status"] == "ready"),
-            _ => false,
-        }
-    };
-    let checks = [
-        ("git", git),
-        ("data directory writable", writable),
-        ("http port available or ready", http),
-        ("web assets", WebAssets::get("index.html").is_some()),
-    ];
-    for (name, ok) in checks {
-        println!("{name}: {}", if ok { "ok" } else { "failed" });
-    }
-    anyhow::ensure!(checks.iter().all(|(_, ok)| *ok), "doctor checks failed");
-    Ok(())
+        .parse::<u16>()
+        .context("invalid JEWEL_HTTP_PORT")?;
+    Ok((host, port))
 }

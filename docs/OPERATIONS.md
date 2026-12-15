@@ -37,7 +37,7 @@ workflow runs this suite for code pushes to main and on manual dispatch.
 
 ## Linux service without Compose
 
-Install Git 2.30+, CA certificates and OpenSSH client utilities. Build the
+Install Git 2.38+ (for `merge-tree --write-tree`), CA certificates and OpenSSH client utilities. Build the
 embedded service and node on the target architecture with Rust 1.94 or newer.
 The repository includes the exported UI. To rebuild it, first run `npm ci`
 and `npm run build` in `web/` with Node 22. On a new Debian/Ubuntu host:
@@ -369,8 +369,17 @@ The scheduler keeps the rows and logs, records `job.legacy_recovered` in the aud
 log, and invalidates checkout grants when leaving the running state.
 
 Use `docker compose ps`, `docker compose logs jewel`, `/healthz`, `/readyz`, and
-`/metrics`. `jewel doctor` checks Git, data directory permissions, and the
-default HTTP port.
+`/metrics`. Run `jewel doctor` as the service user with the same environment.
+It checks Git 2.38+, directory writes, interrupted restores, SQLite, the master
+key, the configured HTTP listener (free or serving `/readyz`) and embedded UI.
+For a new data directory it tests migrations on a temporary database. For an
+existing database it reads the Run schema and authenticates one encrypted
+record per populated credential type without applying migrations. With no
+encrypted records, only key format can be checked. A missing `JEWEL_MASTER_KEY`
+fails `doctor` and the example systemd pre-start check, even though `serve`
+can run with encryption-dependent features disabled. If validation fails
+after restore, check the original key and snapshot together. Do not generate
+a replacement key to recover previously encrypted data.
 
 `/metrics` exposes instance-wide Prometheus aggregates without resource IDs.
 Except for the histogram, samples come from a single SQLite read snapshot.

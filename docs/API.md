@@ -11,9 +11,10 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 Repository commits compare `expected_head` against `branch` or, when creating
 a topic branch, against `create_from`. Source verification and topic creation
 share one Git ref transaction. A moved base returns 409 `branch changed while
-editing` with `current_head` and `items:[{path,content}]` at that exact head
-(`private, no-store`, 4 MiB combined content). A null item is unavailable, not
-an empty file. Keep the draft and recheck before submitting. A name collision
+editing` with `current_head` and `items:[{path,mode,content}]` at that exact head
+(`private, no-store`, 4 MiB combined content). `mode` is `100644` or `100755`.
+Both mode and content are null for missing, non-regular, non-text or oversized
+files. Keep the draft and recheck before submitting. A name collision
 alone does not return a new source snapshot.
 
 | Method | Path | Purpose |

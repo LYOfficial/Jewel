@@ -504,6 +504,8 @@ def check_group_history(page, directory, admin):
 
 
 def check_editor(page, directory, admin):
+    errors = []
+    page.on('pageerror', lambda e: errors.append(str(e)))
     api = fixture['api']
     base = api.__globals__['base']
     api('repositories', dict(owner='admin', name='editor'), admin, 201)
@@ -529,6 +531,9 @@ def check_editor(page, directory, admin):
     git('config', 'core.autocrlf', 'false')
     (work / 'data.bin').write_bytes(b'\0binary')
     (work / 'mixed.txt').write_bytes(b'one\r\ntwo\n')
+    (work / 'docs').mkdir()
+    notes = 'docs/说明 文件.md'
+    (work / notes).write_bytes(b'# Release\n')
     original = push(1)
     page.set_viewport_size(dict(width=1440, height=900))
     page.goto(base + '/#/r/admin~editor')
@@ -572,6 +577,12 @@ def check_editor(page, directory, admin):
         expect(field).to_have_attribute('aria-label', messages[lang]['editFileContents'])
         expect(field).to_contain_text('return 17')
     expect(message).to_have_value('Adjust version')
+    expect(card.locator('input[name=editTo]').last).to_be_disabled()
+    expect(card).to_contain_text('+1 −1')
+    button('editPreview').click()
+    expect(card.locator('.cm-deletedChunk')).to_contain_text('return 1')
+    expect(card.locator('.cm-merge-b .cm-changedLine')).to_contain_text('return 17')
+    button('editBack').click()
     capture('editor-1440')
     page.once('dialog', lambda d: d.dismiss())
     page.get_by_role('link', name=m['branches'], exact=True).click()
@@ -582,6 +593,7 @@ def check_editor(page, directory, admin):
         button('createBranchAndCommit').click()
     assert conflict.value.status == 409 and conflict.value.headers['cache-control'] == 'private, no-store'
     assert conflict.value.json()['current_head'] == latest
+    assert conflict.value.json()['items'][0]['mode'] == '100755'
     expect(dialog).to_contain_text(original[:8])
     expect(dialog).to_contain_text(latest[:8])
     dialog.locator('summary').click()
@@ -636,6 +648,105 @@ def check_editor(page, directory, admin):
     assert {b['name']: b['object_id'] for b in api('repositories/admin/editor/branches', token=admin)['items']} == {
         'main': newest, branch: advanced}
     print('Editor: syntax, replace, draft guard, repeated 409, atomic branch, CRLF, mode and mobile adoption OK')
+    page.set_viewport_size(dict(width=1440, height=900))
+    button('edit').click()
+    tree = card.locator('.j-edit-tree')
+    expect(tree).to_be_visible()
+    field.press('Control+End')
+    page.keyboard.insert_text('# draft')
+    (work / notes).write_bytes(b'# Published\n')
+    changed = push(5, branch)
+    folder = tree.get_by_text('docs', exact=True)
+    folder.click()
+    tree.get_by_text('说明 文件.md', exact=True).click()
+    panel = card.get_by_role('tabpanel')
+    expect(panel).to_contain_text('# Release')  # All tabs read from the original base, even after a push.
+    other = panel.locator('.cm-content')
+    other.press('Control+End')
+    page.keyboard.insert_text('draft notes')
+    folder.click()
+    expect(tree.get_by_text('说明 文件.md', exact=True)).to_have_count(0)
+    tab = card.get_by_role('tab', name=notes, exact=True)
+    tab.press('ArrowLeft')
+    expect(panel).to_contain_text('# draft')
+    card.get_by_role('tab', name='version.py', exact=True).press('ArrowRight')
+    expect(panel).to_contain_text('draft notes')
+    other.press('Control+z')
+    expect(panel).not_to_contain_text('draft notes')
+    other.press('Control+y')
+    expect(panel).to_contain_text('draft notes')
+    page.once('dialog', lambda d: d.dismiss())
+    card.get_by_role('button', name=m['editCloseFile'].replace('{0}', notes), exact=True).click()
+    expect(tab).to_have_attribute('aria-selected', 'true')
+    message.fill('Document version')
+    card.get_by_label(m['editDescription']).fill('Include release notes')
+    card.get_by_role('radio', name=m['editNewBranch']).check()
+    card.get_by_role('textbox', name=m['editNewBranch']).fill('updates/docs')
+    card.get_by_label(m['editPropose']).check()
+    folder.click()
+    expect(tree.locator('.j-ed-mod')).to_have_count(2)
+    page.get_by_role('button', name=m['switchTheme'], exact=True).click()
+    picker.select_option('zh-TW')
+    expect(panel).to_contain_text('draft notes')
+    expect(card).to_contain_text('+2 −0')
+    capture('editor-tabs-1440')
+    picker.select_option('zh-CN')
+    page.get_by_role('button', name=m['switchTheme'], exact=True).click()
+    button('createBranchAndCommit').click()
+    expect(dialog).to_contain_text(changed[:8])
+    expect(dialog).to_contain_text('1 / 2')
+    button('useLatest').click()
+    button('editNextFile').click()
+    expect(dialog).to_contain_text(notes)
+    expect(dialog).to_contain_text('# Published')
+    merged.press('Control+End')
+    page.keyboard.insert_text(' adjusted')
+    button('editPrevFile').click()
+    expect(merged).to_contain_text('return 5')
+    button('editNextFile').click()
+    expect(merged).to_contain_text('draft notes adjusted')
+    with page.expect_response(url) as combined:
+        button('submitMerged').click()
+    assert combined.value.status == 201 and combined.value.json()['previous_head'] == changed
+    pr = page.get_by_role('dialog', name=m['newPullRequest'])
+    expect(pr.locator('select').first).to_have_value('updates/docs')
+    expect(pr.locator('select').last).to_have_value(branch)
+    expect(pr.locator('input[name=title]')).to_have_value('Document version')
+    expect(pr.locator('textarea')).to_have_value('Include release notes')
+    with page.expect_response(lambda r: r.url == base + '/api/v1/pull-requests' and r.request.method == 'POST') as opened:
+        pr.get_by_role('button', name=m['create'], exact=True).click()
+    assert opened.value.status == 201
+    created_pr = opened.value.json()
+    assert created_pr['source_branch'] == 'updates/docs' and created_pr['target_branch'] == branch
+    expect(page).to_have_url(base + '/#/pr/' + created_pr['id'])
+    page.goto(base + '/#/r/admin~editor')
+    page.get_by_label(m['currentBranch'], exact=True).select_option('updates/docs')
+    page.get_by_text('docs', exact=True).click()
+    page.get_by_text('说明 文件.md', exact=True).click()
+    expect(card).to_contain_text('draft notes adjusted')
+    git('fetch', '-q', repo, 'updates/docs')
+    assert git('rev-parse', 'FETCH_HEAD^') == changed
+    assert git('show', 'FETCH_HEAD:version.py') == 'def version():\n    return 5'
+    assert git('show', 'FETCH_HEAD:' + notes) == '# Release\ndraft notes adjusted'
+    assert git('log', '-1', '--format=%B', 'FETCH_HEAD') == 'Document version\n\nInclude release notes'
+    button('edit').click()
+    field.press('Control+End')
+    page.keyboard.insert_text(' final')
+    tree.get_by_text('version.py', exact=True).click()
+    expect(panel).to_contain_text('return 5')
+    other.press('Control+End')
+    page.keyboard.insert_text('# final')
+    message.fill('One atomic batch')
+    with page.expect_response(url) as batch:
+        button('commitToCurrentBranch').click()
+    assert batch.value.status == 201 and batch.value.json()['previous_head'] == combined.value.json()['commit_id']
+    git('fetch', '-q', repo, 'updates/docs')
+    assert git('show', 'FETCH_HEAD:' + notes).endswith('adjusted final')
+    assert git('show', 'FETCH_HEAD:version.py').endswith('# final')
+    assert git('rev-parse', 'FETCH_HEAD^') == combined.value.json()['commit_id']
+    assert not errors, errors
+    page.set_viewport_size(dict(width=390, height=844))
+    print('Editor workspace: pinned tree, tab undo, preview, per-file resolution, PR creation and atomic batch OK')
 
 
 def check_review(page, directory, admin):

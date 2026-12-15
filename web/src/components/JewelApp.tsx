@@ -2134,7 +2134,7 @@ function RepositoryPage({
   const [repoSlug, tab = ""] = slug.split("/");
   const [owner, name] = decodeURIComponent(repoSlug).split("~");
   const [filter, setFilter] = useState("");
-  const [proposed, setProposed] = useState<string>();
+  const [proposed, setProposed] = useState<PullDraft>();
   const repo = data.repositories.find((item) => item.owner === owner && item.name === name);
   if (!repo)
     return <Empty title={tr("repositoryNotFound")} action={<a href="#/repos">{tr("backToRepositoriesLabel")}</a>} />;
@@ -2190,7 +2190,7 @@ function RepositoryPage({
       {tab === "pulls" ? (
         <>
           <div className="mb-3 flex justify-end">
-            <button className="j-btn j-btn-primary j-btn-sm" onClick={() => setProposed("")}>
+            <button className="j-btn j-btn-primary j-btn-sm" onClick={() => setProposed({ source: "" })}>
               {tr("newPullRequest")}
             </button>
           </div>
@@ -2229,6 +2229,8 @@ function RepositoryPage({
   );
 }
 
+type PullDraft = { source: string; target?: string; title?: string; body?: string };
+
 function NewPullRequest({
   api,
   repo,
@@ -2238,7 +2240,7 @@ function NewPullRequest({
 }: {
   api: Api;
   repo: Repository;
-  initial: string;
+  initial: PullDraft;
   onCreated: (pr: PullRequest) => void;
   onClose: () => void;
 }) {
@@ -2248,8 +2250,8 @@ function NewPullRequest({
     `/api/v1/repositories/${repo.owner}/${repo.name}/branches`,
   );
   const choices = branches.value?.items.filter((b) => !b.name.startsWith("agent/")) ?? [];
-  const [source, setSource] = useState(initial);
-  const [target, setTarget] = useState(repo.default_branch);
+  const [source, setSource] = useState(initial.source);
+  const [target, setTarget] = useState(initial.target ?? repo.default_branch);
   const [error, setError] = useFeedback();
   const [busy, setBusy] = useState(false);
   const valid = source !== target && [source, target].every((ref) => choices.some((b) => b.name === ref));
@@ -2325,10 +2327,10 @@ function NewPullRequest({
               <p className="text-sm text-[var(--warn)]">{tr("chooseDifferentSourceAndTargetBranches")}</p>
             )}
             <Field label={tr("title")}>
-              <input className="j-input" required autoFocus name="title" maxLength={200} />
+              <input className="j-input" required autoFocus name="title" maxLength={200} defaultValue={initial.title} />
             </Field>
             <Field label={tr("description")}>
-              <textarea className="j-input min-h-24 py-2" name="body" />
+              <textarea className="j-input min-h-24 py-2" name="body" defaultValue={initial.body} />
             </Field>
           </>
         )}
@@ -2354,7 +2356,7 @@ function RepoCode({
   name,
 }: {
   repo?: Repository;
-  propose: (branch: string) => void;
+  propose: (draft: PullDraft) => void;
   data: DataState;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
   owner: string;
@@ -2368,9 +2370,7 @@ function RepoCode({
   const [branchItems, setBranchItems] = useState<BranchSummary[]>([]);
   const [file, setFile] = useState<{ path: string; content: string; oid: string; mode: string } | null>(null);
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
   const [head, setHead] = useState("");
-  const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useFeedback();
   const [committed, setCommitted] = useState("");
@@ -2418,10 +2418,8 @@ function RepoCode({
       pendingFile.current?.abort();
     };
   }, [api, repositoryUrl, refName, currentPath, reload]);
-  const discard = () =>
-    !busy && (!editing || draft === file?.content || window.confirm(tr("discardUncommittedChanges")));
   function goToPath(path: string) {
-    if (!discard()) return false;
+    if (editing) return false;
     pendingFile.current?.abort();
     setCurrentPath(path);
     setFile(null);
@@ -2446,110 +2444,96 @@ function RepoCode({
       );
       if (!controller.signal.aborted) {
         setFile({ path, content, oid: head, mode: entry.mode });
-        setDraft(content);
       }
     } catch (e) {
       if (!controller.signal.aborted) setError(asError(e));
     }
   }
-  useEffect(() => {
-    if (!busy && (!editing || file?.content === draft)) return;
-    const beforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = true;
-    };
-    const guard = (event: Event) => {
-      if (busy || !window.confirm(tr("discardUncommittedChanges"))) event.preventDefault();
-    };
-    window.addEventListener("beforeunload", beforeUnload);
-    window.addEventListener("jewel:before-route", guard);
-    return () => {
-      window.removeEventListener("beforeunload", beforeUnload);
-      window.removeEventListener("jewel:before-route", guard);
-    };
-  }, [busy, draft, editing, file, tr]);
   const parts = currentPath ? currentPath.split("/") : [];
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)_320px] gap-4 max-[820px]:block">
+    <div className={editing ? "" : "grid grid-cols-[minmax(0,1fr)_320px] gap-4 max-[820px]:block"}>
       <div>
-        <div className="mb-3 flex flex-wrap items-center gap-3">
-          <select
-            className="j-input max-w-[220px]"
-            value={refName}
-            disabled={busy}
-            aria-label={tr("currentBranch")}
-            onChange={(event) => {
-              if (goToPath("")) setRefName(event.target.value);
-            }}
-          >
-            <option value={defaultRef}>{defaultRef}</option>
-            {branchItems
-              .filter((branch) => branch.name !== defaultRef)
-              .map((branch) => (
-                <option value={branch.name} key={branch.name}>
-                  {branch.name}
-                </option>
-              ))}
-          </select>
-          {head && <span className="font-mono text-xs text-[var(--muted)]">{shortId(head)}</span>}
-          {head && !protectedRef && !editing && (
-            <button className="j-btn j-btn-primary j-btn-sm" onClick={() => propose(refName)}>
-              {tr("newPullRequest")}
-            </button>
-          )}
-          <button
-            className="j-btn j-btn-sm"
-            disabled={loading || busy}
-            onClick={() => {
-              if (goToPath(currentPath)) refresh((n) => n + 1);
-            }}
-          >
-            {tr("refresh")}
-          </button>
-        </div>
-        <div className="mb-3 flex flex-wrap items-center gap-1 text-xs text-[var(--muted)]">
-          <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath("")}>
-            {owner}/{name}
-          </button>
-          {parts.map((part, index) => {
-            const path = parts.slice(0, index + 1).join("/");
-            return (
-              <span key={path}>
-                {" "}
-                /{" "}
-                <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath(path)}>
-                  {part}
-                </button>
-              </span>
-            );
-          })}
-        </div>
-        <div className="j-card mb-4 overflow-hidden">
-          {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
-          {loading ? (
-            <Empty title={tr("loadingFileTree")} />
-          ) : entries.length ? (
-            entries.map((entry) => (
-              <button
-                className="flex w-full items-center gap-3 border-b px-[18px] py-3 text-left last:border-0 hover:bg-[var(--bg2)]"
-                style={{ borderColor: "var(--line2)" }}
-                key={entry.name}
-                onClick={() => open(entry)}
+        {!editing && (
+          <>
+            <div className="mb-3 flex flex-wrap items-center gap-3">
+              <select
+                className="j-input max-w-[220px]"
+                value={refName}
+                aria-label={tr("currentBranch")}
+                onChange={(event) => {
+                  if (goToPath("")) setRefName(event.target.value);
+                }}
               >
-                <Icon name={entry.kind === "tree" ? "folder" : "file"} size={16} />
-                <span className="min-w-0 font-semibold break-all text-[var(--brand)]">{entry.name}</span>
-                <span className="ml-auto text-xs text-[var(--muted)]">
-                  {entry.kind === "tree" ? tr("directory") : tr("view")}
-                </span>
+                <option value={defaultRef}>{defaultRef}</option>
+                {branchItems
+                  .filter((branch) => branch.name !== defaultRef)
+                  .map((branch) => (
+                    <option value={branch.name} key={branch.name}>
+                      {branch.name}
+                    </option>
+                  ))}
+              </select>
+              {head && <span className="font-mono text-xs text-[var(--muted)]">{shortId(head)}</span>}
+              {head && !protectedRef && (
+                <button className="j-btn j-btn-primary j-btn-sm" onClick={() => propose({ source: refName })}>
+                  {tr("newPullRequest")}
+                </button>
+              )}
+              <button
+                className="j-btn j-btn-sm"
+                disabled={loading}
+                onClick={() => {
+                  if (goToPath(currentPath)) refresh((n) => n + 1);
+                }}
+              >
+                {tr("refresh")}
               </button>
-            ))
-          ) : (
-            <Empty
-              title={error ? tr("cannotReadFileTree") : head ? tr("emptyDirectory") : tr("noCommitsYet")}
-              detail={!head && !error ? tr("useTheCloneUrlAboveToPush") : undefined}
-            />
-          )}
-        </div>
+            </div>
+            <div className="mb-3 flex flex-wrap items-center gap-1 text-xs text-[var(--muted)]">
+              <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath("")}>
+                {owner}/{name}
+              </button>
+              {parts.map((part, index) => {
+                const path = parts.slice(0, index + 1).join("/");
+                return (
+                  <span key={path}>
+                    {" "}
+                    /{" "}
+                    <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath(path)}>
+                      {part}
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+            <div className="j-card mb-4 overflow-hidden">
+              {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
+              {loading ? (
+                <Empty title={tr("loadingFileTree")} />
+              ) : entries.length ? (
+                entries.map((entry) => (
+                  <button
+                    className="flex w-full items-center gap-3 border-b px-[18px] py-3 text-left last:border-0 hover:bg-[var(--bg2)]"
+                    style={{ borderColor: "var(--line2)" }}
+                    key={entry.name}
+                    onClick={() => open(entry)}
+                  >
+                    <Icon name={entry.kind === "tree" ? "folder" : "file"} size={16} />
+                    <span className="min-w-0 font-semibold break-all text-[var(--brand)]">{entry.name}</span>
+                    <span className="ml-auto text-xs text-[var(--muted)]">
+                      {entry.kind === "tree" ? tr("directory") : tr("view")}
+                    </span>
+                  </button>
+                ))
+              ) : (
+                <Empty
+                  title={error ? tr("cannotReadFileTree") : head ? tr("emptyDirectory") : tr("noCommitsYet")}
+                  detail={!head && !error ? tr("useTheCloneUrlAboveToPush") : undefined}
+                />
+              )}
+            </div>
+          </>
+        )}
         {file && (
           <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
             <RepoFile
@@ -2561,56 +2545,50 @@ function RepoCode({
               author={author}
               protectedRef={protectedRef}
               editing={editing}
-              busy={busy}
               loading={loading}
-              setBusy={setBusy}
               committed={committed}
-              draft={draft}
-              setDraft={setDraft}
-              toggle={() => {
-                if (!discard()) return false;
-                setDraft(file.content);
-                setEditing(!editing);
-                return true;
-              }}
-              saved={(branch, oid, content, created) => {
+              propose={propose}
+              toggle={() => setEditing(!editing)}
+              saved={(branch, updated, created) => {
                 setRefName(branch);
-                setFile({ ...file, content, oid });
-                setDraft(content);
+                setFile(updated);
+                setCurrentPath(updated.path.split("/").slice(0, -1).join("/"));
                 setEditing(false);
-                setCommitted(created ? oid : "");
+                setCommitted(created ? updated.oid : "");
                 refresh((n) => n + 1);
               }}
             />
           </Suspense>
         )}
       </div>
-      <div className="flex flex-col gap-4">
-        <div className="j-card">
-          <CardHead title={tr("about")} />
-          <div className="space-y-3 p-[18px] text-sm">
-            <p>
-              {term(repo?.visibility ?? "private")} {tr("defaultBranch")} <b>{repo?.default_branch ?? "main"}</b>
-            </p>
-            <p className="text-xs text-[var(--muted)]">
-              {branchItems.length} {tr("branchesCreated")} {time(repo?.created_at)}
-            </p>
+      {!editing && (
+        <div className="flex flex-col gap-4">
+          <div className="j-card">
+            <CardHead title={tr("about")} />
+            <div className="space-y-3 p-[18px] text-sm">
+              <p>
+                {term(repo?.visibility ?? "private")} {tr("defaultBranch")} <b>{repo?.default_branch ?? "main"}</b>
+              </p>
+              <p className="text-xs text-[var(--muted)]">
+                {branchItems.length} {tr("branchesCreated")} {time(repo?.created_at)}
+              </p>
+            </div>
+          </div>
+          <div className="j-card">
+            <CardHead title={tr("agent")} />
+            <dl className="grid grid-cols-[1fr_auto] gap-2 px-[18px] py-4 text-[13px]">
+              <dt className="text-[var(--muted)]">{tr("totalRuns")}</dt>
+              <dd className="m-0 font-semibold">
+                {
+                  data.runs.filter((run) =>
+                    data.tasks.some((task) => task.id === run.task_id && task.repository_name === repo?.name),
+                  ).length
+                }
+              </dd>
+            </dl>
           </div>
         </div>
-        <div className="j-card">
-          <CardHead title={tr("agent")} />
-          <dl className="grid grid-cols-[1fr_auto] gap-2 px-[18px] py-4 text-[13px]">
-            <dt className="text-[var(--muted)]">{tr("totalRuns")}</dt>
-            <dd className="m-0 font-semibold">
-              {
-                data.runs.filter((run) =>
-                  data.tasks.some((task) => task.id === run.task_id && task.repository_name === repo?.name),
-                ).length
-              }
-            </dd>
-          </dl>
-        </div>
-      </div>
+      )}
     </div>
   );
 }

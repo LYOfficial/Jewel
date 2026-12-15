@@ -20,7 +20,7 @@ use jewel_core::{ExternalProvider, RunState};
 use jewel_git::{
     append_checkpoint, bare_repo_path, branch_head, branches, checkpoint_head, checkpoint_history,
     commit_edit_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
-    list_tree, read_blob, EditTarget, FileChange, GitError,
+    list_tree, read_blob, read_edit_snapshot, EditTarget, FileChange, GitError,
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, ArtifactRemoveRequest, DeployIdRequest,
@@ -1369,9 +1369,12 @@ async fn repository_commit(
             let items = changes
                 .iter()
                 .map(|change| {
-                    let content = read_blob(&path, &current_head, &change.path, remaining).ok();
+                    let (mode, content) =
+                        read_edit_snapshot(&path, &current_head, &change.path, remaining)
+                            .ok()
+                            .unzip();
                     remaining -= content.as_ref().map_or(0, String::len);
-                    json!({"path": change.path, "content": content})
+                    json!({"path": change.path, "content": content, "mode": mode})
                 })
                 .collect::<Vec<_>>();
             (

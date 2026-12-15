@@ -1100,6 +1100,20 @@ pub fn list_tree(repo: &Path, reference: &str, path: &str) -> Result<Vec<TreeEnt
     Ok(entries)
 }
 
+/// A conflict snapshot must describe a regular file in the same immutable
+/// tree as its contents. In particular, a symlink's target is not source code.
+pub fn read_edit_snapshot(
+    repo: &Path,
+    head: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(&'static str, String), GitError> {
+    check_oid(head)?;
+    validate_relative_path(path)?;
+    let mode = edit_mode(repo, head, path)?;
+    Ok((mode, read_blob(repo, head, path, max_bytes)?))
+}
+
 /// Read a UTF-8 blob from a committed tree with a bounded response size.
 pub fn read_blob(
     repo: &Path,
@@ -1866,6 +1880,13 @@ mod tests {
         assert_eq!(branch_head(&repo, "main").unwrap(), base);
         assert_eq!(rev_parse(&repo, "refs/heads/topic^").unwrap(), base);
         assert_eq!(edit_mode(&repo, &first.commit_id, "run").unwrap(), "100755");
+        assert_eq!(
+            read_edit_snapshot(&repo, &first.commit_id, "run", 7).unwrap(),
+            ("100755", "second\n".to_owned())
+        );
+        for path in ["link", "missing"] {
+            assert!(read_edit_snapshot(&repo, &first.commit_id, path, 1024).is_err());
+        }
         assert!(matches!(edit("topic", "run"), Err(GitError::CasRejected)));
         update_ref_cas(&repo, "refs/heads/main", &first.commit_id, Some(base)).unwrap();
         assert!(matches!(edit("stale", "run"), Err(GitError::CasRejected)));

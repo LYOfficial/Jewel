@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { useEffect, useState } from "react";
+import { asError, useFeedback, useLanguage } from "../i18n";
+import { Icon } from "./Icon";
+
+type Entry = { kind: string; name: string; mode: string };
+type Props = {
+  api: <T>(url: string, options: RequestInit) => Promise<T>;
+  url: string;
+  oid: string;
+  initial: string;
+  selected: string;
+  disabled: boolean;
+  dirty: Set<string>;
+  open: (path: string, mode: string) => void;
+};
+
+function Folder({ props, path, depth }: { props: Props; path: string; depth: number }) {
+  const { tr } = useLanguage();
+  const [items, setItems] = useState<Entry[]>();
+  const [error, setError] = useFeedback();
+  const [attempt, retry] = useState(0);
+  const [limit, setLimit] = useState(100);
+  const { url, oid, api } = props;
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setError("");
+    void api<{ items: Entry[] }>(url + "/tree?" + new URLSearchParams({ ref_name: oid, path }), { signal })
+      .then((result) => {
+        if (!signal.aborted) setItems(result.items);
+      })
+      .catch((e) => {
+        if (!signal.aborted) setError(asError(e));
+      });
+    return () => controller.abort();
+  }, [url, oid, api, path, attempt]);
+  if (error)
+    return (
+      <p role="alert">
+        {error}{" "}
+        <button className="j-btn j-btn-sm" onClick={() => retry((n) => n + 1)}>
+          {tr("retry")}
+        </button>
+      </p>
+    );
+  if (!items) return <p className="j-muted p-2">{tr("loadingFileTree")}</p>;
+  return (
+    <ul>
+      {items.slice(0, limit).map((entry) => {
+        const full = path ? path + "/" + entry.name : entry.name;
+        return <Node key={full} props={props} path={full} depth={depth} entry={entry} />;
+      })}
+      {items.length > limit && (
+        <li>
+          <button className="j-btn j-btn-sm" onClick={() => setLimit((n) => n + 100)}>
+            {tr("nextFiles")}
+          </button>
+        </li>
+      )}
+    </ul>
+  );
+}
+
+function Node({ props, path, depth, entry }: { props: Props; path: string; depth: number; entry: Entry }) {
+  const { tr } = useLanguage();
+  const folder = entry.kind === "tree";
+  const [expanded, setExpanded] = useState(folder && props.initial.startsWith(path + "/"));
+  const dirty = props.dirty.has(path);
+  return (
+    <li>
+      <button
+        className="j-tree-row"
+        style={{ paddingLeft: 8 + Math.min(depth, 7) * 13 }}
+        title={path}
+        aria-expanded={folder ? expanded : undefined}
+        aria-current={path === props.selected ? "true" : undefined}
+        disabled={props.disabled || (!folder && !["100644", "100755"].includes(entry.mode))}
+        onClick={() => (folder ? setExpanded(!expanded) : props.open(path, entry.mode))}
+      >
+        {folder ? <Icon name="chevron" size={12} /> : <span className="w-3" />}
+        <Icon name={folder ? "folder" : "file"} size={15} />
+        <span className="truncate">{entry.name}</span>
+        {dirty && <i className="j-ed-mod" aria-label={tr("editModified")} />}
+      </button>
+      {expanded && <Folder props={props} path={path} depth={depth + 1} />}
+    </li>
+  );
+}
+
+export function EditorTree(props: Props) {
+  const { tr } = useLanguage();
+  return (
+    <nav className="j-card j-edit-tree" aria-label={tr("editTree")}>
+      <Folder props={props} path="" depth={0} />
+    </nav>
+  );
+}

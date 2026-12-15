@@ -5,7 +5,7 @@ import { Decoration, EditorView, highlightActiveLine, keymap, lineNumbers } from
 import { bracketMatching, HighlightStyle, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { closeSearchPanel, openSearchPanel, search, searchKeymap, searchPanelOpen } from "@codemirror/search";
-import { Chunk } from "@codemirror/merge";
+import { Chunk, unifiedMergeView } from "@codemirror/merge";
 import { tags } from "@lezer/highlight";
 import { useLanguage, type Translator } from "../i18n";
 import { Icon } from "./Icon";
@@ -73,6 +73,7 @@ function phrases(tr: Translator["tr"]) {
     "on line": tr("onLine"),
     "replaced match on line $": tr("replacedLine", "$"),
     "replaced $ matches": tr("replacedMatches", "$"),
+    "$ more lines": tr("editMoreLines", "$"),
   });
 }
 
@@ -82,19 +83,35 @@ export function lineEnding(text: string) {
 }
 
 function marks(base: string, doc: Text) {
-  const chunks = Chunk.build(Text.of(base.split(/\r?\n/)), doc, { scanLimit: 500, timeout: 45 });
+  const original = Text.of(base.split(/\r?\n/));
+  const chunks = Chunk.build(original, doc, { scanLimit: 500, timeout: 45 });
+  let added = 0,
+    removed = 0;
+  function lines(text: Text, from: number, to: number) {
+    // CodeMirror includes a virtual empty line after the final newline.
+    if (from === to || from >= text.length) return 0;
+    return text.lineAt(Math.min(text.length - 1, to - 1)).number - text.lineAt(from).number + 1;
+  }
   const mark = Decoration.line({ class: "j-line-changed" });
   const deleted = Decoration.line({ class: "j-line-deleted" });
   const ranges = [];
   for (const chunk of chunks) {
-    if (ranges.length >= 5000) break;
+    added += lines(doc, chunk.fromB, chunk.toB);
+    removed += lines(original, chunk.fromA, chunk.toA);
+    if (ranges.length >= 5000) continue;
     if (chunk.fromB === chunk.toB) ranges.push(deleted.range(doc.lineAt(Math.min(doc.length, chunk.fromB)).from));
     for (let pos = chunk.fromB; pos < chunk.toB && pos <= doc.length && ranges.length < 5000;) {
       ranges.push(mark.range(pos));
       pos = doc.lineAt(pos).to + 1;
     }
   }
-  return { ranges: Decoration.set(ranges, true), first: Math.min(doc.length, chunks[0]?.fromB ?? 0) };
+  return {
+    ranges: Decoration.set(ranges, true),
+    first: Math.min(doc.length, chunks[0]?.fromB ?? 0),
+    added,
+    removed,
+    precise: chunks.every((c) => c.precise),
+  };
 }
 
 type Props = {
@@ -105,21 +122,25 @@ type Props = {
   busy?: boolean;
   onChange?: (value: string) => void;
   compact?: boolean;
+  preview?: boolean;
+  onStats?: (stats: { added: number; removed: number; precise: boolean }) => void;
 };
 
-export function CodeEditor({ path, text, label, base, busy, onChange, compact }: Props) {
+export function CodeEditor({ path, text, label, base, busy, onChange, compact, preview, onStats }: Props) {
   const { tr } = useLanguage();
   const container = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView | null>(null);
   const options = useRef(new Compartment());
   const changes = useRef(new Compartment());
   const update = useRef(onChange);
+  const stats = useRef(onStats);
   const syncing = useRef(false);
-  const ending = useRef(lineEnding(text));
+  const ending = useRef<ReturnType<typeof lineEnding>>("LF");
   const editable = !!onChange;
   useLayoutEffect(() => {
     update.current = onChange;
-  }, [onChange]);
+    stats.current = onStats;
+  }, [onChange, onStats]);
   useLayoutEffect(() => {
     const lang = new Compartment();
     ending.current = lineEnding(text);
@@ -188,8 +209,21 @@ export function CodeEditor({ path, text, label, base, busy, onChange, compact }:
       }
     }
     if (base === undefined) return;
+    if (preview) {
+      view.dispatch({
+        effects: changes.current.reconfigure(
+          unifiedMergeView({
+            original: Text.of(base.split(/\r?\n/)),
+            mergeControls: false,
+            diffConfig: { scanLimit: 500, timeout: 45 },
+          }),
+        ),
+      });
+      return;
+    }
     const highlight = () => {
-      const { ranges, first } = marks(base, view.state.doc);
+      const { ranges, first, added, removed, precise } = marks(base, view.state.doc);
+      stats.current?.({ added, removed, precise });
       view.dispatch({
         effects: [
           changes.current.reconfigure(EditorView.decorations.of(ranges)),
@@ -199,7 +233,7 @@ export function CodeEditor({ path, text, label, base, busy, onChange, compact }:
     };
     const timer = window.setTimeout(highlight, compact ? 0 : 160);
     return () => window.clearTimeout(timer);
-  }, [base, text, path, editable, compact]);
+  }, [base, text, path, editable, compact, preview]);
   return (
     <div className="j-editor" data-compact={compact}>
       <div ref={container} />

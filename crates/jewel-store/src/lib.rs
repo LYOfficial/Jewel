@@ -24,8 +24,10 @@ use thiserror::Error;
 
 mod adaptation;
 mod agents;
+mod git_access;
 pub mod imports;
 pub use agents::AgentClaim;
+pub use git_access::GitKey;
 mod merge_pool;
 pub use merge_pool::Candidate;
 mod models;
@@ -689,6 +691,7 @@ impl Store {
         proxy::migrate(&pool).await?;
         oauth::migrate(&pool).await?;
         imports::migrate(&pool).await?;
+        git_access::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v4 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name

@@ -6,6 +6,6 @@ See the [Chinese README](README.md), [roadmap](docs/ROADMAP.md), and [status](do
 
 The web interface is built with Next.js, React, TypeScript, and Tailwind CSS. It is statically exported during the Docker build and embedded in the Rust binary. Sign in with the bootstrap administrator account and change its password before managing infrastructure.
 
-The [Compose demo](scripts/e2e-demo.sh) exercises Git Smart HTTP, SSH workers, Agent review and rework, tested merges, deployment and rollback, Harness evaluation, Docker management and HTTPS forwarding through an enrolled deployment node. It uses a scripted model and Pebble. Git over SSH is still pending. See [operations](docs/OPERATIONS.md) for prerequisites.
+The [Compose demo](scripts/e2e-demo.sh) exercises Git Smart HTTP, SSH workers, Agent review and rework, tested merges, deployment and rollback, Harness evaluation, Docker management, imports and HTTPS forwarding through an enrolled deployment node. It uses a scripted model and Pebble. [Git over SSH](docs/OPERATIONS.md#git-over-ssh) is optional and supports personal Ed25519 keys.
 
 GitHub and Gitee sign-in requires an existing linked account. One-time imports use a separate read-scoped PAT and preserve branch and tag object IDs, signed commits and discussion attribution. The offline integration test uses local TLS fixtures for both providers. See [scope and exclusions](docs/OPERATIONS.md#one-time-repository-imports).

@@ -145,7 +145,7 @@ type Review = {
   source_oid: string | null;
   target_oid: string | null;
 };
-type Status = { name: string; status: string; version: string };
+type Status = { name: string; status: string; version: string; git_ssh?: { port: number; fingerprint: string } | null };
 type User = { id: string; username: string; display_name: string; kind: string; created_at: string };
 type AuthResult = { token: string; user: User; is_superadmin: boolean; must_change_password: boolean };
 type FormModalName = "task" | "repo" | "server" | "model";
@@ -2260,7 +2260,8 @@ function RepositoryCommits({
             >
               <b className="block text-sm">{item.subject}</b>
               <small className="font-mono text-xs text-[var(--muted)]">
-                {item.id.slice(0, 12)} · {item.author_name} &lt;{item.author_email}&gt; · {time(item.authored_at)}
+                {item.id.slice(0, 12)} · {item.author_name} &lt;
+                {item.author_email}&gt; · {time(item.authored_at)}
               </small>
             </div>
           ))
@@ -2904,7 +2905,10 @@ function PullRequestPage({
                   </p>
                   {candidate && (
                     <>
-                      <p>必需测试：{candidate.job_state ? <Chip value={candidate.job_state} /> : "尚未安排"}</p>
+                      <p>
+                        必需测试：
+                        {candidate.job_state ? <Chip value={candidate.job_state} /> : "尚未安排"}
+                      </p>
                       {candidate.job_id && (
                         <p className="font-mono text-xs">
                           Job {shortId(candidate.job_id)} · tree {candidate.tree_oid && shortId(candidate.tree_oid)}
@@ -3111,7 +3115,8 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
       {expanded && (
         <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs">
           <p>
-            并发容量：{server.capacity} · 标签：{server.labels === "[]" ? "无" : server.labels}
+            并发容量：{server.capacity} · 标签：
+            {server.labels === "[]" ? "无" : server.labels}
           </p>
           <p>主机指纹：{server.host_key_fingerprint || "未设置"}</p>
           {result && (
@@ -3403,8 +3408,134 @@ function AdminPage({ data, api }: { data: DataState; api: Api }) {
   );
 }
 
+type GitKey = { id: string; title: string; fingerprint: string; created_at: string };
+
+function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
+  const [keys, setKeys] = useState<GitKey[]>([]);
+  const [adding, setAdding] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const endpoint = "/api/v1/git-keys";
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      const response = await api<{ items: GitKey[] }>(endpoint, { signal });
+      if (!signal?.aborted) setKeys(response.items);
+    },
+    [api],
+  );
+  useEffect(() => {
+    const controller = new AbortController();
+    load(controller.signal).catch((e) => {
+      if (!controller.signal.aborted) setError(e.message);
+    });
+    return () => controller.abort();
+  }, [load]);
+  async function change(key?: GitKey, form?: FormData) {
+    if (key && !confirm(`移除“${key.title}”？使用这把公钥的新连接将无法访问仓库。`)) return;
+    const public_key = String(form?.get("public_key") ?? "").trim();
+    if (form && !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(public_key)) {
+      setError("请粘贴以 ssh-ed25519 开头的一行公钥，切勿填写私钥。");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await api(key ? `${endpoint}/${key.id}/remove` : endpoint, {
+        method: "POST",
+        body: form ? JSON.stringify({ title: form.get("title"), public_key }) : undefined,
+      });
+      setAdding(false);
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="j-card min-w-0">
+      <CardHead title="SSH 公钥" />
+      <div className="space-y-3 p-[18px] text-sm">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="flex-1 text-[var(--muted)]">
+            {enabled ? "使用 Ed25519 公钥克隆和推送仓库。" : "此实例尚未启用 Git SSH，可先登记公钥。"}
+          </span>
+          {!adding && (
+            <button
+              className="j-btn j-btn-sm"
+              disabled={busy}
+              onClick={() => {
+                setError("");
+                setAdding(true);
+              }}
+            >
+              添加公钥
+            </button>
+          )}
+        </div>
+        {keys.map((key) => (
+          <div className="flex items-center gap-3 border-t border-[var(--line2)] pt-3" key={key.id}>
+            <div className="min-w-0 flex-1 break-all">
+              <b>{key.title}</b>
+              <div className="mt-1 font-mono text-xs text-[var(--muted)]">{key.fingerprint}</div>
+            </div>
+            <button className="j-btn j-btn-sm" disabled={busy} onClick={() => void change(key)}>
+              移除
+            </button>
+          </div>
+        ))}
+        {adding && (
+          <form
+            className="space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void change(undefined, new FormData(event.currentTarget));
+            }}
+          >
+            <Field label="公钥名称">
+              <input name="title" className="j-input" required maxLength={80} placeholder="例如：工作电脑" />
+            </Field>
+            <Field label="Ed25519 公钥">
+              <textarea
+                name="public_key"
+                className="j-input font-mono text-xs"
+                rows={3}
+                required
+                maxLength={4096}
+                placeholder="ssh-ed25519 AAAA…"
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                className="j-btn j-btn-sm"
+                disabled={busy}
+                onClick={() => {
+                  setAdding(false);
+                  setError("");
+                }}
+              >
+                取消
+              </button>
+              <button className="j-btn j-btn-sm j-btn-primary" disabled={busy}>
+                保存公钥
+              </button>
+            </div>
+          </form>
+        )}
+        {error && (
+          <p role="alert" className="text-[var(--bad)]">
+            {error}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function SettingsPage({
   api,
+  sshEnabled,
   theme,
   onTheme,
   onToken,
@@ -3413,6 +3544,7 @@ function SettingsPage({
   onChangePassword,
 }: {
   api?: Api;
+  sshEnabled: boolean;
   theme: "light" | "dark";
   onTheme: () => void;
   onToken: () => void;
@@ -3488,6 +3620,7 @@ function SettingsPage({
             </div>
           </div>
           {api && !mustChangePassword && <OAuthButtons api={api} link />}
+          {api && !mustChangePassword && <GitKeys api={api} enabled={sshEnabled} />}
           <div className="j-card">
             <CardHead title="外观" />
             <div className="flex items-center gap-3 p-[18px] text-sm">
@@ -3673,6 +3806,7 @@ function UtilityModal({
       ? `/git/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}.git`
       : "/git/<owner>/<repository>.git";
   const cloneUrl = typeof window === "undefined" ? clonePath : `${window.location.origin}${clonePath}`;
+  const ssh = data.status?.git_ssh;
   const title = type === "clone" ? "克隆仓库" : "通知中心";
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
@@ -3688,12 +3822,10 @@ function UtilityModal({
         </div>
         {type === "clone" ? (
           <div className="space-y-4 p-6">
-            <p className="text-sm text-[var(--muted)]">
-              使用 Git Smart HTTP 访问仓库。实际仓库路径会按当前仓库页生成。
-            </p>
+            <p className="text-sm text-[var(--muted)]">推送首个提交后，请通过拉取请求更新默认分支。</p>
             <div>
               <label className="mb-1.5 block text-xs font-semibold text-[var(--muted)]">
-                Git 克隆地址
+                Git Smart HTTP
                 <input
                   className="j-input mt-2 font-mono text-xs"
                   readOnly
@@ -3702,7 +3834,24 @@ function UtilityModal({
                 />
               </label>
             </div>
-            <p className="text-xs text-[var(--faint)]">需要认证时，请使用已配置的 Jewel API 令牌作为凭据。</p>
+            <p className="text-xs text-[var(--faint)]">HTTP 请求需携带 Jewel Bearer 令牌。</p>
+            {ssh && owner && repository && (
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-[var(--muted)]">
+                  Git SSH
+                  <input
+                    readOnly
+                    className="j-input mt-2 font-mono text-xs"
+                    value={`ssh://git@${location.hostname}:${ssh.port}/${owner}/${repository}.git`}
+                    onFocus={(e) => e.target.select()}
+                  />
+                </label>
+                <p className="break-all text-xs text-[var(--muted)]">主机指纹：{ssh.fingerprint}</p>
+                <a href="#/settings" className="text-xs text-[var(--brand)]">
+                  管理 SSH 公钥
+                </a>
+              </div>
+            )}
           </div>
         ) : (
           <div className="p-6">
@@ -4574,6 +4723,7 @@ export default function JewelApp() {
   const settings = (
     <SettingsPage
       api={data.identity ? api : undefined}
+      sshEnabled={!!data.status?.git_ssh}
       theme={theme}
       onTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
       onToken={() => setModal("token")}

@@ -57,6 +57,7 @@ mod adaptation;
 mod agents;
 mod backup;
 mod checkpoints;
+mod git_ssh;
 mod imports;
 mod merge_pool;
 mod model_probe;
@@ -156,6 +157,7 @@ async fn serve() -> Result<()> {
         }
     }
     let proxy = proxy::start(&store).await?;
+    let git_ssh = git_ssh::start(store.clone()).await?;
     let app = Router::new()
         .route("/api/v1/proxy", get(proxy::list).post(proxy::create))
         .route("/api/v1/proxy/{host}", post(proxy::change))
@@ -168,9 +170,10 @@ async fn serve() -> Result<()> {
         .route("/logo.svg", get(logo))
         .route(
             "/api/v1/status",
-            get(|| async {
+            get(move || async move {
                 Json(json!({
                     "name": "Jewel",
+                    "git_ssh": git_ssh,
                     "version": env!("CARGO_PKG_VERSION"),
                     "status": "early-development"
                 }))
@@ -178,6 +181,8 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/auth/status", get(auth_status))
         .route("/api/v1/auth/me", get(auth_me))
+        .route("/api/v1/git-keys", get(git_ssh::list).post(git_ssh::add))
+        .route("/api/v1/git-keys/{id}/remove", post(git_ssh::remove))
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/change-password", post(auth_change_password))
         .route("/api/v1/audit", post(audit))
@@ -401,7 +406,7 @@ async fn serve() -> Result<()> {
 
 async fn require_api_token(
     State(store): State<Store>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: axum::middleware::Next,
 ) -> Response {
     let protected =
@@ -452,7 +457,7 @@ async fn require_api_token(
                 let parts: Vec<&str> = request.uri().path()[5..].split('/').collect();
                 match (supplied, parts.first(), parts.get(1)) {
                     (Some(token), Some(owner), Some(repository)) => {
-                        let repository = repository.trim_end_matches(".git");
+                        let repository = repository.strip_suffix(".git").unwrap_or(repository);
                         store
                             .job_git_token_allows(token, owner, repository)
                             .await
@@ -519,6 +524,9 @@ async fn require_api_token(
                     Json(json!({"error":"需要超级管理员登录"})),
                 )
                     .into_response();
+            }
+            if let Some(auth) = session_auth {
+                request.extensions_mut().insert(auth);
             }
         }
     }
@@ -803,16 +811,11 @@ async fn advertise_git(path: PathBuf, service: &str, headers: HeaderMap) -> Resp
     } else {
         "receive-pack"
     };
-    let mut process = TokioCommand::new("git");
+    let Ok((mut process, _guard)) = git_ssh::pack(&path, command).await else {
+        return git_error(StatusCode::INTERNAL_SERVER_ERROR);
+    };
     process
-        .args([
-            "-c",
-            "transfer.hideRefs=refs/jewel/",
-            command,
-            "--stateless-rpc",
-            "--advertise-refs",
-            "--",
-        ])
+        .args(["--stateless-rpc", "--advertise-refs", "--"])
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -839,14 +842,18 @@ async fn advertise_git(path: PathBuf, service: &str, headers: HeaderMap) -> Resp
     }
 }
 
-async fn git_dispatch(Path(path): Path<String>, request: Request<Body>) -> Response {
+async fn git_dispatch(
+    State(store): State<Store>,
+    Path(path): Path<String>,
+    request: Request<Body>,
+) -> Response {
     let mut parts = path.split('/');
     let owner = match parts.next() {
         Some(value) if !value.is_empty() => value.to_owned(),
         _ => return git_error(StatusCode::NOT_FOUND),
     };
     let repo = match parts.next() {
-        Some(value) if !value.is_empty() => value.trim_end_matches(".git").to_owned(),
+        Some(value) if !value.is_empty() => value.strip_suffix(".git").unwrap_or(value).to_owned(),
         _ => return git_error(StatusCode::NOT_FOUND),
     };
     let action = match (parts.next(), parts.next(), parts.next()) {
@@ -856,6 +863,21 @@ async fn git_dispatch(Path(path): Path<String>, request: Request<Body>) -> Respo
         _ => return git_error(StatusCode::NOT_FOUND),
     };
     let (request_parts, body) = request.into_parts();
+    if let Some(auth) = request_parts
+        .extensions
+        .get::<jewel_store::AuthUserRecord>()
+    {
+        let write = action == "git-receive-pack"
+            || (action == "info/refs"
+                && request_parts.uri.query() != Some("service=git-upload-pack"));
+        if !store
+            .git_access(&auth.user.id, &owner, &repo, write)
+            .await
+            .unwrap_or(false)
+        {
+            return git_error(StatusCode::FORBIDDEN);
+        }
+    }
     if action == "info/refs" && request_parts.method == axum::http::Method::GET {
         let query: HashMap<String, String> = request_parts
             .uri
@@ -901,15 +923,11 @@ async fn git_rpc_at(path: PathBuf, command: &str, headers: HeaderMap, body: Body
         Ok(payload) => payload,
         Err(_) => return git_error(StatusCode::PAYLOAD_TOO_LARGE),
     };
-    let mut process = TokioCommand::new("git");
+    let Ok((mut process, _guard)) = git_ssh::pack(&path, command).await else {
+        return git_error(StatusCode::INTERNAL_SERVER_ERROR);
+    };
     process
-        .args([
-            "-c",
-            "transfer.hideRefs=refs/jewel/",
-            command,
-            "--stateless-rpc",
-            "--",
-        ])
+        .args(["--stateless-rpc", "--"])
         .arg(path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -948,7 +966,6 @@ async fn git_rpc_at(path: PathBuf, command: &str, headers: HeaderMap, body: Body
 }
 
 fn git_http_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode> {
-    let repo = repo.strip_suffix(".git").unwrap_or(repo);
     let database_path = data_path();
     let data_dir = database_path
         .parent()
@@ -1171,6 +1188,12 @@ async fn repository_branch(
             return (status, Json(json!({"error":"repository not found"}))).into_response()
         }
     };
+    if git_ssh::default_ref(&path)
+        .ok()
+        .is_none_or(|head| head == format!("refs/heads/{}", request.name))
+    {
+        return git_edit_error(GitError::ProtectedBranch);
+    }
     match create_branch_cas(
         &path,
         &request.name,
@@ -1191,6 +1214,12 @@ async fn repository_commit(
             return (status, Json(json!({"error":"repository not found"}))).into_response()
         }
     };
+    if git_ssh::default_ref(&path)
+        .ok()
+        .is_none_or(|head| head == format!("refs/heads/{}", request.branch))
+    {
+        return git_edit_error(GitError::ProtectedBranch);
+    }
     if request.author_email.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,

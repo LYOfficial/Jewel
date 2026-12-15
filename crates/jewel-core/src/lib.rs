@@ -425,6 +425,7 @@ pub struct Review {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Permission {
     Read,
+    Push,
     CreateIssue,
     CreatePullRequest,
     Review,
@@ -437,7 +438,9 @@ pub fn allows(role: Role, permission: Permission) -> bool {
     match permission {
         Read => true,
         CreateIssue => !matches!(role, Role::Guest),
-        CreatePullRequest => matches!(role, Role::Owner | Role::Maintainer | Role::Developer),
+        Push | CreatePullRequest => {
+            matches!(role, Role::Owner | Role::Maintainer | Role::Developer)
+        }
         Review => matches!(role, Role::Owner | Role::Maintainer | Role::Developer),
         Merge => matches!(role, Role::Owner | Role::Maintainer),
         Admin => matches!(role, Role::Owner),

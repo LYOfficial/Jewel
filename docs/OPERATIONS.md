@@ -12,6 +12,39 @@ The container runs as UID 10001, drops Linux capabilities, uses a read-only
 root filesystem, and writes only to the `/data` volume. It does not mount
 `docker.sock`.
 
+## Git over SSH
+
+Git SSH is off by default. Use a dedicated persistent OpenSSH host key,
+distinct from the worker login key. For example, create it once as the
+container user in the existing volume:
+
+```sh
+docker compose run --rm --no-deps --entrypoint ssh-keygen jewel -q -t ed25519 -N '' -f /data/git_host_ed25519
+docker compose run --rm --no-deps --entrypoint ssh-keygen jewel -lf /data/git_host_ed25519.pub
+```
+
+Keep the key in a separate secure backup. Add a Compose override and recreate
+the service. This example publishes only to the local machine:
+
+```yaml
+services:
+  jewel:
+    ports: ["127.0.0.1:2222:2222"]
+    environment:
+      JEWEL_GIT_SSH_BIND: 0.0.0.0:2222
+      JEWEL_GIT_SSH_HOST_KEY: /data/git_host_ed25519
+      JEWEL_GIT_SSH_PUBLIC_PORT: 2222
+```
+
+Register your **public** key in **个人设置 → SSH 公钥**, then use the SSH URL
+under **克隆**, e.g. `git clone ssh://git@127.0.0.1:2222/admin/demo.git`.
+Compare the server fingerprint with the `ssh-keygen` output before connecting.
+The UI uses the browser hostname and the advertised port (defaults to the bound
+port). Only `git` with Ed25519 authentication is supported. The first push can
+initialize the default branch. Push subsequent work to a topic branch and open
+a PR. An SSH transfer is limited to ten minutes and a 1 GiB input pack. Run
+`python scripts/test-git-ssh.py` after a debug build to exercise both protocols.
+
 ## GitHub and Gitee sign-in
 
 Configure `JEWEL_MASTER_KEY` and set `JEWEL_PUBLIC_BASE_URL` to the exact HTTPS

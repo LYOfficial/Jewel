@@ -17,8 +17,14 @@
   global credential helpers and hooks, and never checks out imported code.
   Archived reviews are not Jewel approvals. Review imported code before
   binding models or arranging execution on workers.
-* Git and remote command boundaries use validated paths and argv arrays rather
-  than shell strings.
+* The optional Git SSH listener accepts signed Ed25519 authentication as `git`.
+  It stores unique SHA-256 fingerprints, audits changes, and rechecks key ownership
+  and repository access before starting a single Git command. Removal does not
+  interrupt a transfer already in progress. No shell or forwarding is provided.
+  Git SSH and human Smart HTTP sessions use personal ownership, organization roles
+  and repository visibility. The deployment credential remains instance-wide.
+  Both transports hide `refs/jewel/` and block direct changes to an initialized
+  default branch and `main`. Hidden refs are not an object confidentiality boundary.
 * Agent tool policy, prompt data filtering, checkpoint redaction, host-key
   confirmation, and bubblewrap-before-Docker selection are explicit policies.
 * Keep deployment nodes separate from job workers. Only the deployment node
@@ -36,6 +42,6 @@
 
 ## Threats still requiring implementation
 
-Fine-grained repository and Run permissions, Git over SSH, request rate limits,
+Fine-grained repository and Run permissions across all APIs, request rate limits,
 OS-level isolation of untrusted jobs and Agents, workspace secret scanning,
 deployment-time listener auditing and OAuth scope upgrades remain incomplete.

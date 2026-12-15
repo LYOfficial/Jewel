@@ -13,7 +13,10 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/healthz` | Process health JSON |
 | GET | `/readyz` | Storage-ready JSON |
 | GET | `/metrics` | Public Prometheus text: `jewel_up`, `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total`. Counts persisted records in one SQLite snapshot; retries are part of one Job. Returns 503 if the snapshot fails. |
-| GET | `/api/v1/status` | Build and development status |
+| GET | `/api/v1/status` | Build status and `git_ssh`: `null` or `{port,fingerprint}` |
+| GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |
+| POST | `/api/v1/git-keys` | `{title,public_key}` with a single OpenSSH Ed25519 public key. Returns 201, or 409 for duplicate fingerprint or 32-key limit. |
+| POST | `/api/v1/git-keys/{id}/remove` | Remove own key (204); unknown or other user's key returns 404. |
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Initial password changes must be completed first. |
 | POST | `/api/v1/audit` | Append a JSON audit event |
 | GET/POST | `/api/v1/users` | List or create local user records |
@@ -174,5 +177,5 @@ The target receives a Git tar archive (up to 64 MiB) under its node state direct
 
 The controller reconnects with `deploy.reconcile` using the deployment ID, plan ID and revision. A missing journal is fenced against delayed delivery and reported as failure. This requires an upgraded node. The node checks the lease during commands and health checks, and refuses to extend expired leases. A deployment step failure or interruption can trigger rollback even before verification. The journal's `failure_phase` distinguishes `deploy` from `verify`. A standalone `cancel` can return `cancelling`; use `status` to observe `rolling_back`, `rolled_back` or failure. Only configure rollback steps that are safe after a partially executed deployment.
 
-Git-over-SSH transport, fine-grained repository permissions and complete per-user
+Fine-grained repository permissions across all API endpoints and complete per-user
 audit attribution remain pending.

@@ -2,7 +2,11 @@
 
 M1 的领域模型依据仓库内里程碑设计文档整理：身份、组织成员关系、仓库、Issue、Pull Request 和 Review 均为 `jewel-core` 的纯 Rust 类型；权限策略集中在 `allows`，供后续 API、SSH 与 Actions 层复用。
 
-Git 侧仅实现可验证的安全基础：仓库路径约束、bare repository 初始化，以及不经过 shell 的 `git upload-pack` / `git receive-pack` 子进程接口。Smart HTTP、SSH 协议适配、持久化领域表和完整 Forge API 留给后续里程碑。
+## M1 · Git 传输（2026-12-15 核对）
+
+- [Gitea](https://github.com/go-gitea/gitea)、[GitRiver](https://hub.docker.com/r/gitriver/gitriver) 和 [walgit](https://github.com/tobi/walgit) 用于对照自托管 Git 的产品边界。`GitRbit/rbit` 的公开仓库 API 本次返回 404，不引用其实现。
+- [russh](https://github.com/Eugeny/russh) 使用锁定的 0.66.1 版本。核对本机依赖源码中的 `VerifiedPublicKey`、`start_stream`、`Channel` 流控与 `examples/echoserver.rs`；公钥试探不代表认证成功。Jewel 只接受 Git 固定命令，不经过 shell。
+- [Git 配置手册](https://git-scm.com/docs/git-config)说明 `transfer.hideRefs` 作用于两个传输方向，`receive.hideRefs` 阻止对受保护引用的更新和删除，`receive.maxInputSize` 限制输入包体。实际对象和引用由系统 Git 写入 bare 仓库。
 
 ## M11 · 固定提供方登录与迁入（2026-12-15 核对）
 

@@ -207,6 +207,12 @@ Pause invalidates the old attempt. Returning a takeover requeues interrupted wor
 
 Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. A direct `Queued` request cannot restart a stopped dispatch. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. After `Merged` only deployment may advance the Run; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
 
+### Live takeover files
+
+For a checked takeover of a running single Agent, poll `GET /api/v1/runs/{id}/takeover`. Only the signed-in holder sees `workspace: {takeover_id,attempt,base}` after the Linux worker confirms process shutdown and attaches the original checkout. An absent workspace is not permission to write. Group runs, older nodes and reacquiring a paused Run do not inherit a checkout.
+
+`POST /api/v1/runs/{id}/takeover/file` reads `{takeover_id,attempt,path}` or replaces the file when both `content` and `expected_sha256` are present. Returns `{path,content,sha256}` with `private, no-store`. Use the exact UTF-8 bytes including line endings. Only existing regular, non-linked text files up to 128 KiB within the Agent path policy are eligible. Unsupported or sensitive files return 422; a changed digest, attempt or lease returns 409. Re-read before retrying an uncertain write. A save is ephemeral. `workspace.ready` and `workspace.saved` events contain metadata, never file contents. The checkout and its worker slot are released on return, expiry, forced release, loss of authorization or disconnection.
+
 ### Worktree playback
 
 After the worker confirms the checked-out HEAD, `agent.checkout` carries `attempt` and `data.base` (full commit ID). Pair with the preceding `agent.assigned` and use the repository tree and blob endpoints with `ref_name` set to this ID. Group tools belong to the role prefix in `call_id`. Overlay only successful writes and edits up to the selected point in that attempt and role. A failed operation never supersedes an earlier successful one.

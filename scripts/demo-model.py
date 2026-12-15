@@ -46,6 +46,17 @@ def benchmark(data):
 
 def respond(messages):
     prompt = next(m["content"] for m in messages if m["role"] == "user")
+    if prompt.startswith('Workspace handoff\n'):
+        if len(messages) == 2:
+            return call('read', path='test_health.py')
+        if len(messages) == 4:
+            return call('edit', path='test_health.py', old='health version OK', new='agent pending')
+        gate = Path('/tmp/handoff')
+        gate.touch()
+        deadline = time.monotonic() + 45
+        while gate.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        return {'role': 'assistant', 'content': 'Interrupted agent must not publish.'}
     # Hold the first response so the test can submit guidance after the first
     # request really reached the provider, regardless of SSH or CI latency.
     first_pass = prompt.startswith('Add health version\n') and 'Review feedback' not in prompt

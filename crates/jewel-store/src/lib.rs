@@ -26,6 +26,7 @@ mod adaptation;
 mod agents;
 mod git_access;
 mod guidance;
+mod handoff;
 pub use guidance::Guidance;
 pub mod imports;
 pub use agents::{AgentClaim, PublicationIntent, TakeoverPreview};
@@ -805,6 +806,7 @@ impl Store {
         git_access::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
+        handoff::migrate(&pool).await?;
         guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v5 AS SELECT j.id,
@@ -3372,6 +3374,9 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         let message = serde_json::json!({"kind":"takeover.acquired","holder":holder,"takeover_id":takeover_id});
+        // Only a checked takeover of the running attempt can inherit a checkout.
+        // Reacquiring an already paused Run must never adopt a draining worker.
+        let attempt = expected.and_then(|p| p.attempt.as_deref());
         if current.state == "Paused" {
             Self::lease_event(&mut transaction, run_id, &message, &audit_actor()).await?;
         } else {
@@ -3396,6 +3401,9 @@ impl Store {
                     if database.message().to_ascii_lowercase().contains("unique") => StoreError::Conflict,
                 other => StoreError::Database(other),
             })?;
+        if let Some(attempt) = attempt {
+            Self::bind_workspace(&mut transaction, takeover_id, attempt).await?;
+        }
         transaction.commit().await?;
         Ok(lease)
     }
@@ -4797,6 +4805,55 @@ mod tests {
                 .await?
         );
         assert_eq!(store.run("pending").await?.state, "NeedsHuman");
+        store.create_run("live", "task").await?;
+        store.enqueue_agent_for("live", "acme", true).await?;
+        let live = store.claim_agent().await?.unwrap();
+        let preview = store.takeover_preview("live").await?.unwrap();
+        with_request_actor(
+            "acme".into(),
+            store.acquire_checked_takeover("held", "live", "acme", 60, Some(&preview)),
+        )
+        .await?;
+        assert!(store.agent_heartbeat(&live).await.is_err());
+        assert_eq!(
+            store.retain_workspace(&live).await?.as_deref(),
+            Some("held")
+        );
+        assert_eq!(
+            store
+                .workspace_attempt("live", "held", "acme")
+                .await?
+                .as_ref(),
+            Some(&live.attempt)
+        );
+        assert!(store
+            .workspace_attempt("live", "held", "other")
+            .await?
+            .is_none());
+        assert!(store
+            .workspace_attempt("live", "stale", "acme")
+            .await?
+            .is_none());
+        let event = serde_json::json!({"kind":"workspace.ready","attempt":live.attempt,"takeover_id":"held"});
+        store.workspace_event(&live, "held", None, &event).await?;
+        store.set_server_grant("b", &admin, &none).await?;
+        store.set_server_grant("b", &admin, &use_b).await?;
+        assert!(store.retain_workspace(&live).await?.is_none());
+        assert!(store
+            .workspace_event(&live, "held", None, &event)
+            .await
+            .is_err());
+        store
+            .force_release_takeover("live", "held", "changed worker rights", &admin)
+            .await?;
+        let paused = store.takeover_preview("live").await?.unwrap();
+        with_request_actor(
+            "acme".into(),
+            store.acquire_checked_takeover("new", "live", "acme", 60, Some(&paused)),
+        )
+        .await?;
+        assert!(store.retain_workspace(&live).await?.is_none());
+        store.fail_agent(&live, "closed").await?;
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

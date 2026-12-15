@@ -19,6 +19,7 @@ use tokio::sync::{oneshot, watch, Mutex};
 mod compose;
 mod engine;
 mod runtime;
+mod workspace;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest<T = serde_json::Value> {
@@ -878,6 +879,7 @@ pub async fn node_info() -> NodeInfo {
 pub struct NodeConnection {
     workspace: Option<PathBuf>,
     runtime: Option<runtime::Runtime>,
+    handoff: workspace::Handoff,
 }
 
 impl NodeConnection {
@@ -951,6 +953,17 @@ impl NodeConnection {
     }
 
     pub async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
+        if matches!(
+            request.method.as_str(),
+            "workspace.attach" | "workspace.file"
+        ) {
+            return self.handoff.dispatch(self.workspace.as_deref(), request);
+        }
+        if request.method == "exec.cancel" {
+            let reply = dispatch_request(request).await;
+            self.handoff.stopped(&reply);
+            return reply;
+        }
         if request.method == "agent.child_diff" {
             let Some(repo) = self.workspace.as_ref().map(|path| path.join("repo")) else {
                 return invalid_params_response(request.id, "workspace required".into());
@@ -988,6 +1001,9 @@ impl NodeConnection {
             };
         }
         if request.method == "agent.run" || request.method == "bench.run" {
+            if !self.handoff.idle() {
+                return invalid_params_response(request.id, "workspace already in use".into());
+            }
             let Some(root) = &self.workspace else {
                 return invalid_params_response(request.id, "workspace required".into());
             };
@@ -1030,11 +1046,16 @@ impl NodeConnection {
                 timeout_ms: Some(600_000),
             };
             return match start_session(exec, Some(input)).await {
-                Ok(session) => RpcResponse {
-                    id: request.id,
-                    result: Some(serde_json::json!(session)),
-                    error: None,
-                },
+                Ok(session) => {
+                    if !bench && task["mode"] == "single" {
+                        self.handoff.started(session.session_id.clone());
+                    }
+                    RpcResponse {
+                        id: request.id,
+                        result: Some(serde_json::json!(session)),
+                        error: None,
+                    }
+                }
                 Err(_) => invalid_params_response(request.id, "agent launch failed".into()),
             };
         }

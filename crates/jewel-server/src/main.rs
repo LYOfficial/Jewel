@@ -341,6 +341,10 @@ async fn serve() -> Result<()> {
             post(return_run_takeover),
         )
         .route(
+            "/api/v1/runs/{id}/takeover/file",
+            post(agents::workspace::file),
+        )
+        .route(
             "/api/v1/runs/{id}/takeover/release",
             post(release_run_takeover),
         )
@@ -4486,9 +4490,23 @@ fn default_takeover_lease() -> u64 {
     1800
 }
 
-async fn get_run_takeover(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+async fn get_run_takeover(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+) -> impl IntoResponse {
     match store.run_takeover(&id).await {
-        Ok(takeover) => (StatusCode::OK, Json(json!({"takeover": takeover}))).into_response(),
+        Ok(takeover) => {
+            let mut body = json!({"takeover": takeover});
+            if let (Some(user), Some(lease)) = (auth, takeover.filter(|l| l.status == "active")) {
+                if let Some(info) =
+                    agents::workspace::info(&store, &id, &lease.id, &user.user.id).await
+                {
+                    body["workspace"] = info;
+                }
+            }
+            ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
+        }
         Err(error) => store_error(error),
     }
 }

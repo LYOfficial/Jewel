@@ -172,7 +172,7 @@ async fn transfer(
     deployment: &DeploymentRecord,
     binding: &ManagedRelease,
     rate: relay::Rate,
-) -> Result<DeploymentPlan> {
+) -> Result<DeployPlanRequest> {
     let task = store.task_for_run(&binding.run_id).await?;
     let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
         .map_err(|_| anyhow::anyhow!("repository unavailable"))?;
@@ -181,6 +181,25 @@ async fn transfer(
         config_digest == binding.config_digest,
         "deployment config changed since administrator binding"
     );
+    let mut request = DeployPlanRequest {
+        deployment_id: deployment.id.clone(),
+        plan: DeploymentPlan {
+            plan_id: format!("release-{}", deployment.id),
+            revision: deployment.revision.clone(),
+            steps: config.steps.into_iter().map(deployment_step).collect(),
+            rollback_steps: config
+                .rollback_steps
+                .into_iter()
+                .map(deployment_step)
+                .collect(),
+            timeout_seconds: Some(config.timeout_seconds),
+            health_check: config.health,
+            rollback_health_check: config.rollback_health,
+        },
+        lease_seconds: default_deployment_lease(),
+    };
+    jewel_node::validate_deployment_plan(&request).map_err(anyhow::Error::msg)?;
+    require_deployment_capabilities(session, &request.plan).await?;
     let data = timeout(Duration::from_secs(30), archive(repo, &deployment.revision)).await??;
     let hash = digest(&data);
     let total = data.len() as u64;
@@ -260,8 +279,12 @@ async fn transfer(
             .await?;
         offset = end;
     }
-    let step = |command| {
-        let mut step = deployment_step(command);
+    for step in request
+        .plan
+        .steps
+        .iter_mut()
+        .chain(&mut request.plan.rollback_steps)
+    {
         step.environment
             .insert("JEWEL_ARCHIVE_SHA256".into(), hash.clone());
         step.environment
@@ -270,18 +293,8 @@ async fn transfer(
             "JEWEL_ROLLBACK_REVISION".into(),
             deployment.rollback_revision.clone().unwrap_or_default(),
         );
-        step
-    };
-    let plan = DeploymentPlan {
-        plan_id: format!("release-{}", deployment.id),
-        revision: deployment.revision.clone(),
-        steps: config.steps.into_iter().map(step).collect(),
-        rollback_steps: config.rollback_steps.into_iter().map(step).collect(),
-        health_check: deployment_health(config.health),
-        rollback_health_check: deployment_health(config.rollback_health),
-    };
-    require_compose_preflight(session, &plan).await?;
-    Ok(plan)
+    }
+    Ok(request)
 }
 
 async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> Result<()> {
@@ -337,7 +350,7 @@ async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> 
         RpcRequest {
             id: 1000,
             method: "deploy.plan".into(),
-            params: json!({"deployment_id":id,"plan":plan,"lease_seconds":300}),
+            params: json!(plan),
         }
     };
     let response = session.request(request).await?;

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 deploy:
   strategy: script
+  timeout_seconds: 30
   expose:
     - {host: app.test, port: 8080, tls: true}
     - {host: plain.app.test, port: 8080, tls: false}
@@ -17,4 +18,7 @@ deploy:
     port: 8080
     path: /healthz
     timeout_ms: 2000
+    attempts: 6
+    consecutive_successes: 2
+    interval_ms: 200
   rollback_health: *check

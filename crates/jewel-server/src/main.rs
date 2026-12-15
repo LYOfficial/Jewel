@@ -13,9 +13,7 @@ use axum::{
 };
 use base64::Engine;
 use clap::{Parser, Subcommand};
-use jewel_actions::{
-    build_job_plan, parse_deployment_config, parse_workflow, DeployCommandConfig, HealthCheckConfig,
-};
+use jewel_actions::{build_job_plan, parse_deployment_config, parse_workflow, DeployCommandConfig};
 use jewel_core::{ExternalProvider, RunState};
 use jewel_git::{
     append_checkpoint, bare_repo_path, branch_head, branches, checkpoint_head, checkpoint_history,
@@ -24,8 +22,7 @@ use jewel_git::{
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, ArtifactRemoveRequest, DeployIdRequest,
-    DeployPlanRequest, DeployRenewRequest, DeployStep, DeploymentPlan, DockerRpcParams,
-    HealthCheck, RpcRequest,
+    DeployPlanRequest, DeployRenewRequest, DeployStep, DeploymentPlan, DockerRpcParams, RpcRequest,
 };
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
@@ -3986,40 +3983,6 @@ fn deployment_step(config: DeployCommandConfig) -> DeployStep {
     }
 }
 
-fn deployment_health(config: Option<HealthCheckConfig>) -> Option<HealthCheck> {
-    config.map(|check| match check {
-        HealthCheckConfig::Tcp {
-            host,
-            port,
-            timeout_ms,
-        } => HealthCheck::Tcp {
-            host,
-            port,
-            timeout_ms,
-        },
-        HealthCheckConfig::Http {
-            host,
-            port,
-            path,
-            timeout_ms,
-            expected_status,
-        } => HealthCheck::Http {
-            host,
-            port,
-            path,
-            timeout_ms,
-            expected_status,
-        },
-        HealthCheckConfig::Command {
-            command,
-            timeout_ms,
-        } => HealthCheck::Command {
-            command,
-            timeout_ms,
-        },
-    })
-}
-
 async fn generate_deployment_plan(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -4086,8 +4049,9 @@ async fn generate_deployment_plan(
             .into_iter()
             .map(deployment_step)
             .collect(),
-        health_check: deployment_health(generated.health),
-        rollback_health_check: deployment_health(generated.rollback_health),
+        timeout_seconds: Some(generated.timeout_seconds),
+        health_check: generated.health,
+        rollback_health_check: generated.rollback_health,
     };
     (
         StatusCode::OK,
@@ -4110,8 +4074,11 @@ fn node_deployment_state(state: &str) -> Option<&'static str> {
     }
 }
 
-async fn require_compose_preflight(session: &mut NodeSession, plan: &DeploymentPlan) -> Result<()> {
-    if plan.uses_compose() {
+async fn require_deployment_capabilities(
+    session: &mut NodeSession,
+    plan: &DeploymentPlan,
+) -> Result<()> {
+    if plan.uses_compose() || plan.requires_policy() {
         let info = session
             .request(RpcRequest {
                 id: 999,
@@ -4119,12 +4086,57 @@ async fn require_compose_preflight(session: &mut NodeSession, plan: &DeploymentP
                 params: json!({}),
             })
             .await?;
-        anyhow::ensure!(
-            info.error.is_none() && info.result.is_some_and(|v| v["compose_preflight"] == 1),
-            "upgrade jewel-node: Compose loopback preflight is required"
-        );
+        let capabilities = info
+            .result
+            .filter(|_| info.error.is_none())
+            .context("node.info failed")?;
+        check_deployment_capabilities(plan, &capabilities)?;
     }
     Ok(())
+}
+
+fn check_deployment_capabilities(
+    plan: &DeploymentPlan,
+    capabilities: &serde_json::Value,
+) -> Result<()> {
+    anyhow::ensure!(
+        !plan.uses_compose() || capabilities["compose_preflight"] == 1,
+        "upgrade jewel-node: Compose loopback preflight is required"
+    );
+    anyhow::ensure!(
+        !plan.requires_policy() || capabilities["deployment_policy"] == 1,
+        "upgrade jewel-node: deployment deadlines and health stability are required"
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_target_cannot_silently_skip_rollback_stability_or_deadlines() {
+    let mut plan: DeploymentPlan = serde_json::from_value(json!({
+        "plan_id":"manual", "revision":"r", "steps":[],
+        "rollback_health_check":{"kind":"tcp", "host":"localhost", "port":8080}
+    }))
+    .unwrap();
+    let legacy = json!({"compose_preflight":1});
+    check_deployment_capabilities(&plan, &legacy).unwrap();
+    plan.timeout_seconds = Some(1800);
+    assert!(check_deployment_capabilities(&plan, &legacy).is_err());
+    plan.timeout_seconds = None;
+    plan.rollback_health_check
+        .as_mut()
+        .unwrap()
+        .consecutive_successes = 2;
+    assert!(check_deployment_capabilities(&plan, &legacy).is_err());
+    let current = json!({"deployment_policy":1});
+    check_deployment_capabilities(&plan, &current).unwrap();
+    plan.steps.push(DeployStep {
+        id: "switch".into(),
+        command: vec!["docker".into(), "compose".into(), "up".into()],
+        environment: Default::default(),
+    });
+    assert!(check_deployment_capabilities(&plan, &current).is_err());
+    check_deployment_capabilities(&plan, &json!({"deployment_policy":1,"compose_preflight":1}))
+        .unwrap();
 }
 
 async fn execute_deployment(
@@ -4134,6 +4146,14 @@ async fn execute_deployment(
 ) -> impl IntoResponse {
     if store.is_managed_deployment(&id).await.unwrap_or(true) {
         return StatusCode::CONFLICT.into_response();
+    }
+    let request = DeployPlanRequest {
+        deployment_id: id.clone(),
+        plan: request.plan,
+        lease_seconds: request.lease_seconds,
+    };
+    if let Err(error) = jewel_node::validate_deployment_plan(&request) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
     }
     let (deployment, _server, mut session) = match deployment_node_session(&store, &id).await {
         Ok(value) => value,
@@ -4147,7 +4167,7 @@ async fn execute_deployment(
         )
             .into_response();
     }
-    if let Err(error) = require_compose_preflight(&mut session, &request.plan).await {
+    if let Err(error) = require_deployment_capabilities(&mut session, &request.plan).await {
         let _ = session.close().await;
         return (
             StatusCode::CONFLICT,
@@ -4168,12 +4188,7 @@ async fn execute_deployment(
         .request(RpcRequest {
             id: 1,
             method: "deploy.plan".into(),
-            params: serde_json::to_value(DeployPlanRequest {
-                deployment_id: deployment.id.clone(),
-                plan: request.plan,
-                lease_seconds: request.lease_seconds,
-            })
-            .unwrap_or_else(|_| json!({})),
+            params: json!(request),
         })
         .await;
     let _ = session.close().await;

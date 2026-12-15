@@ -141,8 +141,7 @@ impl<'a> Projects<'a> {
         Ok(())
     }
 
-    pub(super) async fn run(&self, step: &DeployStep) -> Result<(), String> {
-        let timeout = Duration::from_secs(1800);
+    pub(super) async fn run(&self, step: &DeployStep, timeout: Duration) -> Result<(), String> {
         let status = if is_compose(step) {
             let (prefix, action) = split(step)?;
             let model = self

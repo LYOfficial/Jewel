@@ -756,6 +756,14 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     operator = api('notifications', token=manager)
     assert operator['total'] == 11 and all(i['run_id'] is None and i['kind'] == 'deployment' for i in operator['items'])
     detail = 'deployments/' + ids[-1]
+    config = (ROOT / 'scripts/demo-service/.jewel/jewel.yml').read_text(encoding='utf8')
+    plan = api(detail + '/plan', dict(config=config), admin)['plan']
+    check = plan['health_check']
+    assert plan['timeout_seconds'] == 30 and check == plan['rollback_health_check']
+    assert (check['attempts'], check['consecutive_successes'], check['interval_ms']) == (6, 2, 200)
+    api(detail + '/plan', dict(config=config.replace('attempts: 6', 'attempts: 1')), admin, 400)
+    api(detail + '/execute', dict(plan=dict(plan, timeout_seconds=0)), admin, 400)
+    api(detail + '/execute', dict(plan=dict(plan, rollback_health_check=dict(check, attempts=1))), admin, 400)
     original = api(detail, token=manager)
     assert original['run_id'] is None and original['transfer'] is None and original['release_phase'] is None and original['retry'] is None
     assert api(detail, token=user)['run_id'] == run

@@ -324,6 +324,17 @@ New `run.created` and `run.transition` audit rows reference the exact event (inc
 
 ### Managed releases
 
+`POST /api/v1/deployments/{id}/plan` maps `deploy.timeout_seconds` (1–86400, default 1800) to `plan.timeout_seconds`. It maps `health` and `rollback_health` to `health_check` and `rollback_health_check`. Both support the same flat fields for `http`, `tcp` and `command`:
+
+| Field | Default | Constraint |
+|---|---:|---|
+| `attempts` | 3 | 1–30 total probes, including the first |
+| `consecutive_successes` | 1 | 1–`attempts`; any failure resets the streak |
+| `interval_ms` | 100 | 100–60000 between the end of a probe and the next start |
+| `timeout_ms` | 5000 | 1–60000 for TCP or HTTP, 1–600000 for command |
+
+The node stops once the required streak is reached or becomes impossible. HTTP uses one time budget for connection, request and response. Generated plans require `node.info.deployment_policy=1` before archive transfer. A manual `/execute` plan without a deadline and using default retry settings remains compatible with legacy nodes. An unsupported policy returns 409 before claiming a manual deployment. Malformed policy values return 400 after JSON decoding.
+
 Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
 
 The target receives a Git tar archive (up to 64 MiB) under its node state directory at `artifacts/$JEWEL_ARCHIVE_SHA256`. Commands receive that digest, `JEWEL_REVISION` and `JEWEL_ROLLBACK_REVISION` (empty on first delivery). The deployment commands must install the archive and preserve the last healthy revision. A verified rollback ends in `RolledBack`; a failed rollback or delivery requires human intervention. Read `follow_up_task_id` for the failed revision and diagnostic context. See `scripts/demo-service/.jewel/jewel.yml` and `scripts/demo-release.py` for the isolated demo.

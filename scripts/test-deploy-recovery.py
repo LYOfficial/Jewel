@@ -97,6 +97,31 @@ def main(good, broken):
     for case in ('cancel', 'disconnect'):
         assert compose('sshd-deploy', 'cat', f'/home/jewel/.jewel/{case}-actions') == 'rollback\n'
     check_interrupted_rollback(good)
+    check_health_policy(good)
+
+
+def check_health_policy(revision):
+    for case in ('unstable', 'deadline'):
+        marker = f'.jewel/{case}-probes'
+        probe = f'echo probe >> {marker}; test "$(wc -l < {marker})" != 2'
+        # A single 200-equivalent success must not promote the deployment. A
+        # timeout while waiting for stability must still permit verified rollback.
+        health = dict(kind='command', command=['sh', '-ec', probe], attempts=3,
+                      consecutive_successes=2, interval_ms=100 if case == 'unstable' else 3000)
+        rollback = dict(kind='command', command=['sh', '-ec', 'echo checked >> ' + marker],
+                        attempts=2, consecutive_successes=2)
+        plan = dict(plan_id='release-' + case, revision=revision, timeout_seconds=1 if case == 'deadline' else 10,
+                    steps=[dict(id='prepare', command=['true'])], health_check=health,
+                    rollback_steps=[dict(id='restore', command=['sh', '-ec', 'echo restored >> ' + marker])],
+                    rollback_health_check=rollback)
+        params = dict(deployment_id=case, plan=plan, lease_seconds=30)
+        result = rpc('plan', params)
+        assert result['state'] == 'rolled_back' and result['failure_phase'] == 'verify', result
+        assert ('timed out' if case == 'deadline' else 'status 1') in result['last_error'], result
+        assert result == rpc('plan', params)
+        expected = 'probe\n' * (1 if case == 'deadline' else 2) + 'restored\nchecked\nchecked\n'
+        assert compose('sshd-deploy', 'cat', '/home/jewel/' + marker) == expected
+    print('Unstable checks and deadline during verification: single rollback and two consecutive recovery checks OK')
 
 
 def check_interrupted_rollback(revision):

@@ -320,6 +320,14 @@ service. Its named socket volume is shared only with the simulated deployment
 node. Run the demo on a Linux Docker host supporting nested cgroups. Production
 Compose does not need this service.
 
+### Deployment deadline and health stability
+
+Upgrade deployment nodes before sending generated plans. The controller requires `deployment_policy: 1` in `node.info`, even for the default 1800-second budget. Reconciliation of already dispatched plans does not require an upgrade.
+
+Set `deploy.timeout_seconds` in `.jewel/jewel.yml`. The budget starts on the node after transfer and covers Compose preflight, all forward commands and verification together. Lease renewal does not extend it. A timeout during preflight fails without running hooks. After preflight, a timeout triggers the configured rollback. Each rollback command retains an independent 1800-second limit; rollback verification has its own attempts and timeouts.
+
+For example, the [demo configuration](../scripts/demo-service/.jewel/jewel.yml) requires two consecutive HTTP 200 responses in at most six probes, 200 ms apart, both after deployment and after rollback. Allow enough time for startup and the observation window. See [policy ranges](API.md#managed-releases).
+
 ### Compose deployment preflight
 
 Upgrade `jewel-node` before deploying a generated Compose plan. The server

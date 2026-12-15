@@ -1,5 +1,11 @@
 # Security model and current hardening
 
+The disposable Compose acceptance run checks its own generated credentials and
+fixture markers in API responses, joined job logs, checkpoints, service logs,
+SQLite/WAL and node user/temporary files. It also checks for persistent Docker
+login files. These checks cover known values and key formats, not arbitrary
+secrets. The offline OAuth and import fixtures check their own credentials.
+
 ## Boundaries
 
 * Model credentials, OAuth client secrets, ACME accounts and proxy certificate material are encrypted

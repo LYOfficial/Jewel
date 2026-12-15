@@ -12,6 +12,13 @@ The container runs as UID 10001, drops Linux capabilities, uses a read-only
 root filesystem, and writes only to the `/data` volume. It does not mount
 `docker.sock`.
 
+For the isolated 16-scenario acceptance suite use a disposable Linux Docker
+host with Compose, `sch_netem`, Git, curl and Python 3. Run
+`JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
+This builds images, runs a privileged nested demo Engine, checks the temporary
+project for fixture key leakage, then removes its volumes. The Compose acceptance
+workflow runs this suite for code pushes to main and on manual dispatch.
+
 ## Git over SSH
 
 Git SSH is off by default. Use a dedicated persistent OpenSSH host key,

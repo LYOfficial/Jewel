@@ -1,5 +1,19 @@
 # Jewel 状态
 
+## 2026-12-15 M7 · SQLite 回环压测
+
+- **已实现**：空数据目录启动、空闲 RSS、100 个并发 Git HTTP 克隆与内容核对、20 个并发创建及排队、一万条真实事件 JSON 和 SSE 回放逐项比对。
+- **测试结果**：`82fa715` Linux 容器（4 CPU 限额、2 GiB、临时内存盘、断网、单轮）代理开/关启动 143.3/127.8 ms，空闲 RSS 18.38/17.91 MB。256 KiB 克隆 100/100，p95 1660.6 ms；排队 20/20，p95 78.6 ms；回放 JSON 154.4 ms、SSE 228.7 ms，内容与顺序一致。
+- **未实现与已知问题**：不含模型执行、外部网络和物理磁盘延迟；尚未比较 PostgreSQL，单轮数据仅为基线。
+- **演示命令**：Linux 上 `cargo build --release --locked -p jewel-server` 后 `python3 scripts/bench-forge.py`。
+
+## 2026-12-15 M7 · 全流程回归与明文检查
+
+- **已实现**：独立 Compose 验收工作流、临时演示环境已知密钥检查，覆盖服务日志、SQLite/WAL、工作机与部署机临时状态及 Docker 登录残留。
+- **测试结果**：`956c343` 的 Web、Agent、Rust CI 均通过；该版本加扫描脚本在 Linux 单轮输出 `No plaintext demo keys: 54 API responses, 13 log rows, 7 checkpoints`、`E2E demo passed (16/16)`。
+- **未实现与已知问题**：只覆盖已知夹具值及部分私钥格式；新工作流仍待 GitHub 托管环境验证。尚未测试真实镜像仓库凭据。
+- **演示命令**：`JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`。
+
 ## 2026-12-15 M1 · Git SSH 与分支保护
 
 - **已实现**：可选 Git SSH 监听，个人 Ed25519 公钥登记、移除与审计，仓库克隆窗口显示地址及主机指纹。SSH 和 Smart HTTP 对人类账号按仓库归属、组织角色、可见性授权；允许首次推送初始化，之后保护默认分支和 `main`，隐藏内部引用。网页编辑也检查自定义默认分支。

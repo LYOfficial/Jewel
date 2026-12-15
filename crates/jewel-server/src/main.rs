@@ -2810,7 +2810,7 @@ struct JobStateRequest {
 }
 
 #[derive(Debug, Deserialize)]
-struct JobLogsQuery {
+struct ReplayQuery {
     #[serde(default)]
     after: Option<i64>,
 }
@@ -2856,7 +2856,7 @@ fn default_artifact_chunk_size() -> u64 {
 async fn get_job_logs(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Query(query): Query<JobLogsQuery>,
+    Query(query): Query<ReplayQuery>,
 ) -> impl IntoResponse {
     match store.job_logs(&id, query.after.unwrap_or(-1).max(-1)).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
@@ -3093,40 +3093,13 @@ async fn relay_artifact_remove(store: &Store, server_id: &str, digest: &str) -> 
 async fn job_logs_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Query(query): Query<JobLogsQuery>,
-) -> impl IntoResponse {
-    if store.job(&id).await.is_err() {
-        return store_error(StoreError::NotFound);
+    Query(query): Query<ReplayQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(error) = store.job(&id).await {
+        return store_error(error);
     }
-    let (sender, receiver) = mpsc::channel(16);
-    tokio::spawn(async move {
-        let mut sequence = query.after.unwrap_or(-1).max(-1);
-        loop {
-            match store.job_logs(&id, sequence).await {
-                Ok(items) => {
-                    for item in items {
-                        sequence = item.sequence;
-                        let event = match Event::default().json_data(item) {
-                            Ok(event) => event,
-                            Err(_) => return,
-                        };
-                        if sender
-                            .send(Ok::<Event, std::convert::Infallible>(event))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-                Err(_) => return,
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    });
-    Sse::new(ReceiverStream::new(receiver))
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    replay_stream(store, ReplayLog::Job(id), query, headers)
 }
 
 async fn update_job_state(
@@ -4235,36 +4208,83 @@ async fn run_events_json(State(store): State<Store>, Path(id): Path<String>) -> 
 async fn run_events_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    if store.run(&id).await.is_err() {
-        return store_error(StoreError::NotFound);
+    Query(query): Query<ReplayQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(error) = store.run(&id).await {
+        return store_error(error);
     }
+    replay_stream(store, ReplayLog::Run(id), query, headers)
+}
+
+enum ReplayLog {
+    Run(String),
+    Job(String),
+}
+
+impl ReplayLog {
+    async fn page(&self, store: &Store, after: i64, limit: i64) -> Result<Vec<(i64, Event)>> {
+        fn encode(sequence: i64, value: impl Serialize) -> Result<(i64, Event)> {
+            Ok((
+                sequence,
+                Event::default().id(sequence.to_string()).json_data(value)?,
+            ))
+        }
+        match self {
+            Self::Run(id) => store
+                .run_event_page(id, after, limit)
+                .await?
+                .into_iter()
+                .map(|row| encode(row.sequence, row))
+                .collect(),
+            Self::Job(id) => store
+                .job_log_page(id, after, limit)
+                .await?
+                .into_iter()
+                .map(|row| encode(row.sequence, row))
+                .collect(),
+        }
+    }
+}
+
+fn replay_stream(store: Store, log: ReplayLog, query: ReplayQuery, headers: HeaderMap) -> Response {
+    // EventSource keeps the original URL on reconnect, so its cursor supersedes ?after=.
+    let mut sequence = match headers.get("last-event-id") {
+        Some(raw) if !raw.is_empty() => match raw.to_str().ok().and_then(|s| s.parse::<i64>().ok())
+        {
+            Some(id) if id >= 0 => id,
+            _ => return store_error(StoreError::InvalidValue("Last-Event-ID".into())),
+        },
+        _ => query.after.unwrap_or(-1).max(-1),
+    };
+    const PAGE: i64 = 16;
     let (sender, receiver) = mpsc::channel(16);
     tokio::spawn(async move {
-        let mut sequence = 0;
         loop {
-            match store.run_events(&id).await {
-                Ok(events) => {
-                    for event in events {
-                        if event.sequence <= sequence {
-                            continue;
-                        }
-                        sequence = event.sequence;
-                        let item = Event::default()
-                            .json_data(event)
-                            .expect("event serialization");
-                        if sender
-                            .send(Ok::<Event, std::convert::Infallible>(item))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
+            let page = match log.page(&store, sequence, PAGE).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, "SSE replay interrupted");
+                    return;
                 }
-                Err(_) => return,
+            };
+            let caught_up = page.len() < PAGE as usize;
+            for (id, item) in page {
+                if sender
+                    .send(Ok::<_, std::convert::Infallible>(item))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                sequence = id;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            if caught_up {
+                tokio::select! {
+                    _ = sender.closed() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => (),
+                }
+            }
         }
     });
     Sse::new(ReceiverStream::new(receiver))

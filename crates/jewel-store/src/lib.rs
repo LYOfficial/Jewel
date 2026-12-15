@@ -2370,11 +2370,21 @@ impl Store {
         after: i64,
     ) -> Result<Vec<JobLogRecord>, StoreError> {
         self.job(job_id).await?;
+        self.job_log_page(job_id, after, -1).await
+    }
+
+    pub async fn job_log_page(
+        &self,
+        job_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<JobLogRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id = ? AND sequence > ? ORDER BY sequence",
+            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id = ? AND sequence > ? ORDER BY sequence LIMIT ?",
         )
         .bind(job_id)
         .bind(after)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?)
     }
@@ -2571,8 +2581,17 @@ impl Store {
 
     pub async fn run_events(&self, id: &str) -> Result<Vec<RunEventRecord>, StoreError> {
         self.run(id).await?;
-        Ok(sqlx::query_as("SELECT sequence, state, message, created_at FROM run_events WHERE run_id = ? ORDER BY sequence")
-            .bind(id).fetch_all(&self.pool).await?)
+        self.run_event_page(id, -1, -1).await
+    }
+
+    pub async fn run_event_page(
+        &self,
+        id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<RunEventRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT sequence, state, message, created_at FROM run_events WHERE run_id = ? AND sequence > ? ORDER BY sequence LIMIT ?")
+            .bind(id).bind(after).bind(limit).fetch_all(&self.pool).await?)
     }
 
     pub async fn run_takeover(

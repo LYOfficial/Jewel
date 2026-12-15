@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 Run 事件和 Job 日志续传
+
+- **已实现**：两条 SSE 流从序号 0 开始，共用 `Last-Event-ID` / `after` 排他游标，按 16 条分页读取；客户端断开后退出空闲轮询。Web 增量追加事件、订阅所选 Job 日志，遇断线按最后完整事件重连。
+- **未实现**：Agent 自动派发产生的结构化事件和检查点回放仍待接入。
+- **已知问题**：浏览器仍保留当前页已接收的日志，长任务需要后续增加渲染窗口。
+- **测试结果**：Rust 工作区 build、77 项测试、Clippy、fmt 和 Web 构建通过。Python 3.12 对真实 HTTP 服务输出 `Run and Job SSE first event + pagination + reconnect OK`，覆盖跨页、游标优先级、非法游标及 JSON 对照。Job 分段由离线测试写入 SQLite，实际工作机执行另由 Compose 演示验证。
+- **演示命令**：`cargo build --workspace --locked` 后执行 `uv run --no-project --python 3.12 scripts/test-agent-gateway.py`。
+
 ## 2026-12-15 合并后受管部署与健康失败回流
 
 - **已实现**：管理员为 Run 绑定已验钥部署机，固定默认分支 `.jewel/jewel.yml` 摘要。人工审批与双引用 CAS 合并后，服务端按目标串行派发合并提交的 Git 归档，SSH 分块传输并核验 SHA-256，按节点 journal 推进 Run。健康失败后执行回滚和二次健康检查；失败上下文与后续 Task 在同一事务写入。重复对账只生成一份 Task。

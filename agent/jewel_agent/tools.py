@@ -2,7 +2,8 @@
 """Constrained workspace tools used by the native Agent runtime."""
 from __future__ import annotations
 
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import subprocess
 from typing import Any
 
@@ -11,49 +12,96 @@ class WorkspaceTools:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).resolve()
 
-    def _path(self, value: str) -> Path:
-        path = (self.root / value).resolve()
-        if path != self.root and self.root not in path.parents:
-            raise PermissionError("path escapes workspace")
+    @staticmethod
+    def _restricted(name: str) -> bool:
+        name = name.casefold().rstrip(' .')
+        return (name in {'.git', '.ssh', '.aws', '.gnupg', '.netrc', '.npmrc', '.pypirc', '.docker',
+                         'id_rsa', 'id_ed25519', 'credentials', 'credentials.json'}
+                or name.startswith('.env') or name.endswith(('.key', '.pem', '.p12', '.pfx')))
+
+    def _path(self, value: str, *, writable: bool = False) -> Path:
+        if not value or any(c in value for c in ('\\', ':', '\0')):
+            raise PermissionError('invalid workspace path')
+        path = self.root
+        for name in value.split('/'):
+            if name in {'', '.', '..'} or self._restricted(name) or name != name.rstrip(' .'):
+                raise PermissionError('restricted workspace path')
+            if writable and name.casefold() in {'.jewel', '.github', '.gitlab-ci.yml', '.gitmodules', '.gitattributes'}:
+                raise PermissionError('protected configuration')
+            path /= name
+            if path.is_symlink() or path.resolve() != path:
+                raise PermissionError('workspace link denied')
+        if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise PermissionError('expected a regular workspace file')
         return path
 
     def read(self, path: str) -> str:
-        return self._path(path).read_text(encoding="utf-8")
+        target = self._path(path)
+        if target.stat().st_size > 128 * 1024:
+            raise ValueError('file too large')
+        return target.read_text(encoding="utf-8")
 
     def write(self, path: str, content: str) -> str:
-        target = self._path(path)
+        target = self._path(path, writable=True)
+        if len(content.encode()) > 128 * 1024 or '\0' in content:
+            raise ValueError('expected bounded text')
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return path
 
     def edit(self, path: str, old: str, new: str, count: int = 1) -> dict[str, Any]:
-        target = self._path(path)
-        content = target.read_text(encoding="utf-8")
-        if content.count(old) < count:
+        self._path(path, writable=True)
+        content = self.read(path)
+        if not old or count < 1 or content.count(old) < count:
             raise ValueError("edit target not found enough times")
-        target.write_text(content.replace(old, new, count), encoding="utf-8")
+        if len(content) + (len(new) - len(old)) * count > 128 * 1024:
+            raise ValueError('edit too large')
+        self.write(path, content.replace(old, new, count))
         return {"path": path, "replacements": count}
 
+    def _files(self):
+        for root, dirs, files in os.walk(self.root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not self._restricted(d) and not (Path(root) / d).is_symlink())
+            for name in sorted(files):
+                relative = (Path(root) / name).relative_to(self.root).as_posix()
+                try:
+                    self._path(relative)
+                except (OSError, RuntimeError):
+                    continue
+                yield relative
+
     def glob(self, pattern: str) -> list[str]:
-        return [str(path.relative_to(self.root)) for path in self.root.glob(pattern) if path.is_file()]
+        if not pattern or pattern.startswith('/') or '..' in pattern.split('/'):
+            raise PermissionError('invalid glob pattern')
+        results = []
+        for path in self._files():
+            if PurePosixPath(path).match(pattern) or (pattern.startswith('**/') and PurePosixPath(path).match(pattern[3:])):
+                results.append(path)
+                if len(results) >= 1000:
+                    break
+        return results
 
     def search(self, pattern: str) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        for path in self.root.rglob("*"):
-            if not path.is_file() or ".git" in path.parts:
-                continue
+        for path in self._files():
             try:
-                for line, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                for line, text in enumerate(self.read(path).splitlines(), 1):
                     if pattern in text:
-                        results.append({"path": str(path.relative_to(self.root)), "line": line, "text": text[:400]})
-            except UnicodeDecodeError:
+                        results.append({"path": path, "line": line, "text": text[:400]})
+                        if len(results) >= 256:
+                            return results
+            except (OSError, ValueError):
                 continue
-        return results[:1000]
+        return results
 
     def git(self, args: list[str]) -> str:
-        if not args or args[0] not in {"status", "diff", "log", "show", "branch"}:
+        commands = {"status": ["status", "--short"], "diff": ["diff", "--no-ext-diff", "--stat"],
+                    "log": ["log", "-20", "--oneline"], "show": ["show", "--no-patch", "--oneline"],
+                    "branch": ["branch", "--list"]}
+        if not isinstance(args, list) or len(args) != 1 or args[0] not in commands:
             raise PermissionError("git subcommand is not allowed")
-        result = subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True, text=True)
+        result = subprocess.run(["git", "--no-pager", *commands[args[0]]], cwd=self.root, check=True,
+                                capture_output=True, text=True, timeout=10)
         return result.stdout[-100_000:]
 
     def as_mapping(self) -> dict[str, Any]:

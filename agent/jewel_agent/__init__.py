@@ -13,5 +13,4 @@ from .harness import (
 )
 from .loop import HttpModel, MockModel, run_loop
 from .tools import WorkspaceTools
-from .tools import WorkspaceTools
 from .policy import ToolPolicy

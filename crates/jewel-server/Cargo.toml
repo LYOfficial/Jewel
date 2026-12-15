@@ -11,6 +11,7 @@ axum.workspace = true
 base64.workspace = true
 hex.workspace = true
 jewel-actions = { path = "../jewel-actions" }
+jewel-agent-bridge = { path = "../jewel-agent-bridge" }
 jewel-gateway = { path = "../jewel-gateway" }
 clap.workspace = true
 jewel-core = { path = "../jewel-core" }

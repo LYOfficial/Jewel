@@ -165,6 +165,7 @@ def exercise(directory, provider, node, base):
     expect_error(403, models, dict(coder=reviewer), method="PUT")
     expect_error(409, f"models/{reviewer}/tokens", dict(run_id=run))
     previous = None
+    previous_checkpoint = None
     for index, (protocol, cancel) in enumerate([("openai_compatible", False), ("anthropic", False), ("openai_compatible", True)]):
         started.clear()
         release.clear()
@@ -229,6 +230,43 @@ def exercise(directory, provider, node, base):
                 assert len(list(bundle.iterdir())) == 5
                 for file in bundle.iterdir():
                     assert KEY not in file.read_text() and token not in file.read_text()
+                # Publish the real tool result, then bind the Python bundle to this exact SHA.
+                repo = directory / 'repos' / 'acme' / 'demo.git'
+                def git(*args):
+                    return subprocess.check_output(['git', '-C', str(work), *args], text=True).strip()
+
+                git('init', '-q', '-b', 'main')
+                git('add', 'version.txt')
+                git('-c', 'user.name=Agent', '-c', 'user.email=agent@localhost', 'commit', '-qm', 'version')
+                revision = git('rev-parse', 'HEAD')
+                git('push', '-q', str(repo), f'HEAD:refs/heads/agent/{run}')
+                endpoint = f'runs/{run}/checkpoints'
+                files = {f.name: f.read_text() for f in bundle.iterdir()}
+                files['plan.md'] += ' ' + KEY
+                files['transcript.ndjson'] = files['transcript.ndjson'].replace('"done"', '"' + API + '"')
+                files['tools.ndjson'] += 'untrusted alternate data'
+                body = dict(business_commit=revision, files=[dict(path=k, content=v) for k, v in files.items()])
+                expect_error(422, endpoint, dict(body, files=body['files'][:-1]))
+                expect_error(409, endpoint, dict(body, business_commit='0' * len(revision)))
+                assert api(endpoint + '/history')['head'] is None
+                first = api(endpoint, body)['commit_id']
+                expect_error(409, endpoint, body)
+                second = api(endpoint, dict(body, expected_commit=first))
+                assert second['previous_commit'] == first
+                assert [row['id'] for row in api(endpoint + '/history')['items']] == [second['commit_id'], first]
+                expect_error(404, endpoint + '/' + revision)
+                if previous_checkpoint:
+                    expect_error(404, endpoint + '/' + previous_checkpoint)
+                previous_checkpoint = first
+                saved = api(endpoint + '/' + first)['files']
+                assert set(saved) == set(files) and saved['plan.md'] == '[REDACTED]'
+                assert KEY not in str(saved) and API not in str(saved) and 'untrusted alternate data' not in str(saved)
+                assert len(saved['tools.ndjson'].splitlines()) == 2
+                assert json.loads(saved['manifest.json']) == dict(run_id=run, role='coder', business_commit=revision, redactions=2)
+                event = json.loads(api(f'runs/{run}/events')['items'][-1]['message'])
+                assert event['checkpoint'] == second['commit_id'] and event['business_commit'] == revision
+                assert git('ls-remote', str(repo), f'refs/heads/agent/{run}').split()[0] == revision
+                print(protocol, 'Git checkpoint replay + redaction + dual CAS + Run isolation OK')
                 break
             time.sleep(0.03)
         else:

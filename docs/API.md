@@ -41,12 +41,16 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
+| POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single-agent Run with a pinned coder. Requires a superadmin session after password rotation. No body; returns 202. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run using a superadmin session after password rotation |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
+| POST | `/api/v1/runs/{id}/checkpoints` | Append a native Agent bundle: `business_commit` must be the full current `agent/{id}` SHA; `expected_commit` is null on creation and the current checkpoint SHA thereafter. Supply `files` as five `{path,content}` objects: `transcript.ndjson`, `tools.ndjson`, `usage.json`, `manifest.json`, `plan.md`. Stale heads return 409, invalid bundles 422. |
+| GET | `/api/v1/runs/{id}/checkpoints/history` | Current private head and newest-first checkpoint history, optional `limit` |
+| GET | `/api/v1/runs/{id}/checkpoints/{commit}` | Replay a full SHA on this Run's private chain. Returns `files` keyed by name, including reconstructed tools and a manifest with business SHA and redaction count. |
 | GET | `/api/v1/jobs/{id}/logs/stream` | Stream persisted Job log segments as Server-Sent Events |
 | GET/POST | `/api/v1/runs/{id}/jobs` | List jobs or enqueue a workflow; request `labels` supplement `runs-on` |
 | GET | `/api/v1/jobs/{id}/logs` | Read persisted log segments after an optional exclusive `after` cursor |
@@ -75,6 +79,20 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 Use `instance`, `organization:acme` (registered organization slug) or `repository:acme/api` as a profile's `scope`. Send `{"coder":"<profile-id>","reviewer":"<other-profile-id>"}` to replace both bindings; omit `reviewer` for a coder-only binding. Both profiles must match the repository and use `openai_compatible` or `anthropic`. An invalid replacement preserves the previous bindings.
 
 Creating a Run snapshots the bindings and records a `models.selected` event. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching profile selected for that Run; Runs created without bindings retain instance-profile access only. The selection does not start an Agent.
+
+### Native Agent dispatch
+
+Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, an installed `python3 -I -m jewel_agent.cli` and SSH loopback forwarding. Agent and Job attempts share worker capacity. Up to eight Agents can run concurrently, one per repository. An expired 120-second worker lease requires manual reconciliation.
+
+`agent.assigned` identifies the attempt. Native events include tool calls and results. The server verifies the live transcript against the checkpoint, updates `agent/<run_id>` and `refs/jewel/runs/<run_id>` in one Git transaction and emits `checkpoint.appended` and `agent.published` (PR ID and source SHA). A human `request_changes` automatically schedules another attempt on the same branch and PR, subject to the Task budget. A merge conflict on a dispatched Run goes to `NeedsHuman`.
+
+Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
+
+### Independent Agent review
+
+When the Run has a pinned `reviewer`, each native publication queues a read-only model request with a separate context and Gateway token. Evidence includes the task, bounded patch, checkpoint plan and usage, target `AGENTS.md` when present, and Run job states. No tool schemas or worker access are supplied. The reviewer emits `review.started` and `review.completed`; the latter includes `review_id`, `model_id`, `source_oid`, `target_oid`, `pull_request_id`, and `verdict`.
+
+`GET /api/v1/pull-requests/{id}/reviews` returns the `jewel[reviewer]` entry with the serialized report in `body`: `{"verdict":"request_changes","findings":[{"severity":"error","file":"health.py","line":7,"message":"Missing coverage","suggestion":"Add a test"}],"confidence":0.96}`. A request for changes consumes the existing rework budget; escalation, invalid output, timeout or a revision change during review sends the Run to `NeedsHuman`. An Agent approval cannot satisfy a human signature. A merge attempted with human approval for a new target but an old Agent approval returns 409 and queues a fresh review.
 
 ### Job dispatch
 

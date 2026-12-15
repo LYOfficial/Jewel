@@ -165,11 +165,22 @@ fn validate_session_id(session_id: &str) -> Result<(), NodeRequestError> {
 async fn start_exec_session(
     request: ExecSpawnRequest,
 ) -> Result<ExecStartResponse, NodeRequestError> {
+    start_session(request, None).await
+}
+
+async fn start_session(
+    request: ExecSpawnRequest,
+    task: Option<Vec<u8>>,
+) -> Result<ExecStartResponse, NodeRequestError> {
     validate_exec_request(&request)?;
     let mut command = tokio::process::Command::new(&request.argv[0]);
     command
         .args(&request.argv[1..])
-        .stdin(std::process::Stdio::null())
+        .stdin(if task.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -178,6 +189,16 @@ async fn start_exec_session(
         command.current_dir(cwd);
     }
     let (mut child, group) = CommandGroup::spawn(&mut command)?;
+    if let Some(input) = task {
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| NodeRequestError::InvalidParams("missing task pipe".into()))?;
+        tokio::time::timeout(Duration::from_secs(5), pipe.write_all(&input))
+            .await
+            .map_err(|_| CommandExecutionError::Timeout)?
+            .map_err(CommandExecutionError::Spawn)?;
+    }
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let (cancel_sender, mut cancel_receiver) = oneshot::channel();
@@ -766,6 +787,46 @@ pub struct NodeConnection {
 }
 
 impl NodeConnection {
+    // Only return regular text files named by completed edit/write calls. Do not
+    // accept absolute paths, follow a link or walk the entire checkout.
+    fn edited_files(&self, paths: &[serde_json::Value]) -> Option<BTreeMap<String, String>> {
+        if paths.is_empty() || paths.len() > 16 {
+            return None;
+        }
+        let repo = self.workspace.as_ref()?.join("repo");
+        if repo.is_symlink() {
+            return None;
+        }
+        let mut files = BTreeMap::new();
+        for item in paths {
+            let name = item.as_str()?;
+            let mut file = repo.clone();
+            for part in name.split('/') {
+                if part.is_empty()
+                    || part.ends_with(['.', ' '])
+                    || part.contains(['\\', ':'])
+                    || part.eq_ignore_ascii_case(".git")
+                {
+                    return None;
+                }
+                file.push(part);
+                if file.is_symlink() {
+                    return None;
+                }
+            }
+            let info = file.symlink_metadata().ok()?;
+            if !info.is_file() || info.len() > 128 * 1024 {
+                return None;
+            }
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&info) != 1 {
+                return None;
+            }
+            files.insert(name.to_owned(), std::fs::read_to_string(file).ok()?);
+        }
+        Some(files)
+    }
+
     fn open_workspace(
         &mut self,
         root: &Path,
@@ -796,6 +857,97 @@ impl NodeConnection {
     }
 
     pub async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
+        if request.method == "agent.files" {
+            return match request.params["paths"]
+                .as_array()
+                .and_then(|paths| self.edited_files(paths))
+            {
+                Some(files) => RpcResponse {
+                    id: request.id,
+                    result: Some(serde_json::json!(files)),
+                    error: None,
+                },
+                None => invalid_params_response(request.id, "invalid edited file".into()),
+            };
+        }
+        if request.method == "agent.run" {
+            let Some(root) = &self.workspace else {
+                return invalid_params_response(request.id, "workspace required".into());
+            };
+            let repo = root.join("repo");
+            if !repo.is_dir() || repo.is_symlink() {
+                return invalid_params_response(request.id, "missing checkout".into());
+            }
+            let mut task = request.params;
+            if !task.is_object()
+                || task.get("mock_responses").is_some()
+                || !task["gateway_token"].is_string()
+            {
+                return invalid_params_response(request.id, "invalid agent task".into());
+            }
+            task["workspace"] = serde_json::json!(repo);
+            task["checkpoint_dir"] = serde_json::json!(root.join("checkpoint"));
+            let input = task.to_string().into_bytes();
+            if input.len() > 512 * 1024 {
+                return invalid_params_response(request.id, "task too large".into());
+            }
+            let exec = ExecSpawnRequest {
+                argv: [
+                    "python3",
+                    "-I",
+                    "-m",
+                    "jewel_agent.cli",
+                    "run",
+                    "--task-file",
+                    "-",
+                ]
+                .map(String::from)
+                .into(),
+                cwd: Some(repo.to_string_lossy().into_owned()),
+                env: BTreeMap::new(),
+                timeout_ms: Some(600_000),
+            };
+            return match start_session(exec, Some(input)).await {
+                Ok(session) => RpcResponse {
+                    id: request.id,
+                    result: Some(serde_json::json!(session)),
+                    error: None,
+                },
+                Err(_) => invalid_params_response(request.id, "agent launch failed".into()),
+            };
+        }
+        if request.method == "agent.checkpoint" {
+            let Some(root) = &self.workspace else {
+                return invalid_params_response(request.id, "workspace required".into());
+            };
+            let directory = root.join("checkpoint");
+            let mut files = BTreeMap::new();
+            for name in [
+                "transcript.ndjson",
+                "tools.ndjson",
+                "usage.json",
+                "manifest.json",
+                "plan.md",
+            ] {
+                let path = directory.join(name);
+                if directory.is_symlink()
+                    || !path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+                {
+                    return invalid_params_response(request.id, "invalid checkpoint file".into());
+                }
+                let Ok(content) = std::fs::read_to_string(path) else {
+                    return invalid_params_response(request.id, "unreadable checkpoint".into());
+                };
+                files.insert(name, content);
+            }
+            return RpcResponse {
+                id: request.id,
+                result: Some(serde_json::json!(files)),
+                error: None,
+            };
+        }
         if request.method != "workspace.open" {
             return dispatch_request(request).await;
         }
@@ -2519,6 +2671,34 @@ mod tests {
         .await;
         assert_eq!(invalid.error.unwrap().code, -32000);
         drop(listener);
+    }
+
+    #[test]
+    fn agent_collects_only_requested_regular_files() {
+        let root = std::env::temp_dir().join(format!("jewel-collect-{}", next_session_id()));
+        let mut connection = NodeConnection::default();
+        let workspace = connection.open_workspace(&root, "run", 1).unwrap();
+        let repo = workspace.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/ok"), "edited").unwrap();
+        std::fs::write(repo.join("large"), vec![0; 128 * 1024 + 1]).unwrap();
+        std::fs::write(workspace.join("outside"), "private").unwrap();
+        let collect = |name: &str| connection.edited_files(&[serde_json::json!(name)]);
+        let files = collect("src/ok").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files["src/ok"], "edited");
+        for name in ["../outside", "/src/ok", "src", "large", "src/../src/ok"] {
+            assert!(collect(name).is_none());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&workspace, repo.join("link")).unwrap();
+            std::fs::hard_link(workspace.join("outside"), repo.join("alias")).unwrap();
+            assert!(collect("link/outside").is_none());
+            assert!(collect("alias").is_none());
+        }
+        drop(connection);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

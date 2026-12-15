@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,7 @@ def main() -> int:
     parser.add_argument("run", choices=["run"])
     parser.add_argument("--task-file", required=True, type=Path)
     args = parser.parse_args()
-    task = json.loads(args.task_file.read_text(encoding="utf-8"))
+    task = json.load(sys.stdin.buffer) if str(args.task_file) == '-' else json.loads(args.task_file.read_text(encoding="utf-8"))
     run_id = str(task.get("run_id", ""))
     tools = WorkspaceTools(Path(str(task.get("workspace", "."))).resolve())
     mapping = tools.as_mapping()

@@ -637,6 +637,9 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   `jewel_server_ready_ratio` divides `jewel_servers_ready` by `jewel_servers`
   using the last recorded status, not a network probe at scrape time. Both
   report `NaN` without a denominator.
+- `jewel_releases_retrying` counts managed deployments awaiting recovery.
+  `jewel_releases_stalled` counts those with an active five-minute alert,
+  including alerts read by an operator. Both are gauges persisted across restarts.
 - `jewel_gateway_requests_total` counts authorized gateway reservations.
   `jewel_gateway_input_tokens` and `jewel_gateway_output_tokens` are gauges:
   they include outstanding reservations and can decrease at settlement.
@@ -660,6 +663,19 @@ otherwise at least 4096). This includes base64 and RPC framing, excluding SSH
 overhead and control messages. The `relay.sending` Run events contain the
 measured round-trip time, throughput, encoded size, estimate and deadline for
 each missing chunk. Acknowledgements include measured elapsed milliseconds.
+
+On connection failure Jewel schedules a retry after 2, 4, 8, 16, then 30
+seconds, capped at 30 seconds. Allow for the two-second scheduler tick and
+individual request timeouts. The deployment detail shows the next scheduled
+attempt. On the first failure at or beyond five minutes without progress,
+check the inbox for the affected target and verify the SSH connection and
+node health. A new manifest advancing the confirmed offset or a chunk
+acknowledgement clears the retry episode. A repeated unchanged manifest does
+not. At the first failure after 30 minutes **before execution**, Jewel stops
+the transfer and creates a follow-up task. Once execution may have started,
+the target stays reserved until the matching journal can be reconciled.
+Restore connectivity to the original node and preserve its journal. Jewel
+does not resend the plan or infer a rollback from a timeout.
 
 `sh scripts/e2e-demo.sh` uses a disposable `NET_ADMIN` helper in the demo
 deployment container's network namespace to apply Linux `netem` during both

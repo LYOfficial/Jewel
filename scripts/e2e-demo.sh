@@ -378,7 +378,24 @@ test "$parents" = "$base $source" || { echo "Expected parents $base $source, got
 revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
 api_curl -fsS "$pr_api/diff" | python3 -c 'import sys,json
 d=json.load(sys.stdin); assert [d[k] for k in ("source_oid","target_oid","merge_oid")]==sys.argv[1:] and "test_health.py" in d["patch"]' "$source" "$base" "$revision"
+deployment_id=$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/release" | json_field '["deployment_id"]')
+# The node has switched successfully but the controller has no receipt. Drop
+# the first reconciliation too, so the persisted retry is observable under load.
+i=0
+until api_curl -fsS "$BASE_URL/api/v1/deployments/$deployment_id" | python3 -c 'import json,sys
+d=json.load(sys.stdin); r=d["retry"]
+if d["release_phase"]!="executing" or not r or r["failures"]<2: sys.exit(1)
+assert not r["alerted"] and r["since"]<r["retry_at"] and d["state"]=="deploying",d
+print("Unconfirmed switch: journal-only retry",r)'; do
+  i=$((i+1))
+  [ "$i" -lt 120 ] || { echo 'Journal retry did not appear' >&2; exit 1; }
+  sleep 1
+done
+api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_retrying 1'
+docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel && test -f dropped-plan && touch allow-reconcile'
 release=$(wait_release "$run_id" Succeeded)
+docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel && test "$(grep -xc deploy.plan release-calls)" = 1 && test "$(grep -xc deploy.reconcile release-calls)" -ge 2'
+echo 'Lost deployment receipt reconciled without repeating the switch OK'
 docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel/bin && mv jewel-node.real jewel-node && rm fault.py'
 api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/events" | python3 -c 'import json,re,sys
 messages = [e["message"] for e in json.load(sys.stdin)["items"]]
@@ -392,10 +409,10 @@ verified = [tuple(map(int, m.groups())) for line in events if (m := re.search(r"
 total = verified[0][1]
 assert verified == [(0,total),(524288,total),(total,total)] and len(events)==3, events
 print("SSH relay resumed at 524288 and reused the complete archive after two lost replies OK")' "${JEWEL_E2E_NETEM:-1}"
-deployment_id=$(printf '%s' "$release" | json_field '["deployment_id"]')
+test "$deployment_id" = "$(printf '%s' "$release" | json_field '["deployment_id"]')"
 api_curl -fsS "$BASE_URL/api/v1/deployments/$deployment_id" | python3 -c 'import json,sys
 d=json.load(sys.stdin); p=d["transfer"]
-assert d["release_phase"]=="finished" and d["state"]=="succeeded", d
+assert d["release_phase"]=="finished" and d["state"]=="succeeded" and d["retry"] is None, d
 assert p["manifests"]==3 and p["confirmed"]==p["total"]==p["resumed_at"]>524288, p
 assert p["estimate_ms"] is None and p["elapsed_ms"] is None and 0<p["bytes_per_second"]<=131072, p
 print("Target-confirmed SSH archive after lost replies:",p)'
@@ -584,6 +601,7 @@ values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
 assert values["jewel_jobs_total"]=="3" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
+assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values
 assert int(values["jewel_gateway_requests_total"])>0 and int(values["jewel_gateway_input_tokens"])>0, values
 print("Persisted activity totals:",values)'

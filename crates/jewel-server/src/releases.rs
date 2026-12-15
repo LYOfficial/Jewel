@@ -247,7 +247,7 @@ async fn transfer(
     Ok(plan)
 }
 
-async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> Result<()> {
+async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> Result<()> {
     let id = binding
         .deployment_id
         .as_deref()
@@ -276,7 +276,7 @@ async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> R
             params: json!({"deployment_id":id,"plan_id":format!("release-{id}"),"revision":deployment.revision}),
         }
     } else {
-        let plan = match transfer(store, &mut session, &deployment, &binding, rate).await {
+        let plan = match transfer(store, &mut session, &deployment, binding, rate).await {
             Ok(plan) => plan,
             Err(error) => {
                 if error.is::<jewel_ssh::SshClientError>() {
@@ -329,7 +329,10 @@ async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> R
         "succeeded" => ReleaseOutcome::Healthy,
         "rolled_back" => ReleaseOutcome::RolledBack,
         "rollback_failed" => ReleaseOutcome::RollbackFailed,
-        "running" | "verify_failed" | "rolling_back" | "cancelling" => return Ok(()),
+        "running" | "verify_failed" | "rolling_back" | "cancelling" => {
+            store.release_responded(id).await?;
+            return Ok(());
+        }
         "failed" | "lease_expired" | "cancelled" => ReleaseOutcome::Failed,
         _ => anyhow::bail!("unexpected deployment state"),
     };
@@ -383,9 +386,14 @@ pub(super) async fn scheduler(store: Store, rate: relay::Rate) {
             active.insert(
                 binding.server_id.clone(),
                 tokio::spawn(async move {
-                    let run = binding.run_id.clone();
-                    if let Err(error) = process(&store, binding, rate).await {
+                    let run = &binding.run_id;
+                    if let Err(error) = process(&store, &binding, rate).await {
                         tracing::warn!(%run,%error,"release pending reconciliation");
+                        if let Some(id) = &binding.deployment_id {
+                            if let Err(error) = store.defer_release(id).await {
+                                tracing::error!(%run,%error,"cannot persist release retry");
+                            }
+                        }
                     }
                 }),
             );

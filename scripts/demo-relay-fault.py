@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Demo-only SSH stdio shim: drop two replies after the real node fsyncs them."""
+"""Drop two chunk replies and the successful switch receipt on the demo target."""
 import json
 from pathlib import Path
 import subprocess
@@ -8,17 +8,27 @@ import sys
 
 def main():
     binary = Path(__file__).with_name('jewel-node.real')
+    home = Path.home() / '.jewel'
     with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as node:
         for line in sys.stdin.buffer:
+            request = json.loads(line)
+            method = request['method']
+            if method in ('deploy.plan', 'deploy.reconcile'):
+                with (home / 'release-calls').open('a') as log:
+                    print(method, file=log)
+                if method == 'deploy.reconcile' and not (home / 'allow-reconcile').exists():
+                    break
             node.stdin.write(line)
             node.stdin.flush()
             reply = node.stdout.readline()
             if not reply:
                 break
-            request = json.loads(line)
-            if request['method'] == 'artifact.put_chunk' and 'result' in json.loads(reply):
+            if method == 'deploy.plan' and (json.loads(reply).get('result') or {}).get('state') == 'succeeded':
+                (home / 'dropped-plan').touch()
+                break
+            if method == 'artifact.put_chunk' and 'result' in json.loads(reply):
                 stage = 'complete' if request['params']['complete'] else 'prefix'
-                marker = Path.home() / '.jewel' / ('dropped-' + stage)
+                marker = home / ('dropped-' + stage)
                 try:
                     marker.touch(exist_ok=False)
                 except FileExistsError:

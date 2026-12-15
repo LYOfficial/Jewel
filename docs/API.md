@@ -118,7 +118,7 @@ alone does not return a new source snapshot.
 | GET | `/api/v1/models/{id}/usage` | Provider usage in `items` and `harness` counters by Run, role and pinned version, including the number of attempts |
 | PUT | `/api/v1/models/{id}/harness` | Superadmin: `{"harness":"minimal@1"}` overrides future Runs and resets adaptation status to `unadapted` |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |
-| GET | `/api/v1/deployments/{id}` | Single record with the same access as the list, plus `release_phase` and `transfer`. Returns 404 for missing or inaccessible records. |
+| GET | `/api/v1/deployments/{id}` | Single record with the same access as the list, plus `release_phase`, `transfer` and `retry`. Returns 404 for missing or inaccessible records. |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node`. Generated Compose plans require `compose_preflight=1` (409 on an incompatible node). Inspect `node.state`, `node.failure_phase` and `node.last_error`; a rejected configuration returns a failed journal with phase `preflight`. |
 | POST | `/api/v1/deployments/{id}/plan` | Parse repository `.jewel/jewel.yml` deployment configuration into a typed node plan |
@@ -136,6 +136,8 @@ alone does not return a new source snapshot.
 ### Managed deployment progress
 
 `release_phase` is `queued`, `transferring`, `executing`, `finished`, or `null` for an unmanaged record. The detail response is `private, no-store`. `transfer` is null until the first verified SSH archive manifest, including for historical releases lacking samples. List and bootstrap responses omit these fields.
+
+`retry` is null outside a retry episode. Otherwise it contains `failures`, `since` (first failure, UTC), `retry_at` (earliest scheduled retry, UTC) and `alerted` (boolean). After five minutes of repeated failures the inbox shows a `deployment` item with state `release_stalled` under the usual deployment access rules. Reading it does not cancel retries. The alert retires on recovery or completion. A terminal failure or rollback has its own unread receipt. An `executing` retry checks the existing journal; it never submits another plan.
 
 `transfer.confirmed` and `total` count uncompressed archive bytes, not wire traffic. Sending a chunk does not advance the offset. Each validated manifest increments `manifests` and sets `resumed_at` and `confirmed` to the target's verified prefix, which can decrease after a target reset. `rtt_us` and `bytes_per_second` are the last link measurement. `estimate_ms` is for one framed chunk; `elapsed_ms` is null until its acknowledgement. Both times reset on a fresh manifest. `updated_at` is the UTC time of the latest transfer event. A fully transferred archive can still fail verification or roll back: check `state` and `health` separately.
 

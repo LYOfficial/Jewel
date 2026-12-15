@@ -71,8 +71,9 @@ visible AS (
     JOIN runs r ON r.id=j.run_id JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id JOIN viewer u
     WHERE u.is_superadmin OR EXISTS (SELECT 1 FROM authorized_jobs v WHERE v.id=j.id AND v.delegated_by=u.id)
     UNION ALL
-    SELECT n.*,d.state,s.name,substr(d.revision,1,12),CASE WHEN u.is_superadmin THEN d.run_id ELSE a.visible_run END
+    SELECT n.*,CASE WHEN rr.alerted THEN 'release_stalled' ELSE d.state END,s.name,substr(d.revision,1,12),CASE WHEN u.is_superadmin THEN d.run_id ELSE a.visible_run END
     FROM notification_items n JOIN deployments d ON n.kind='deployment' AND d.id=n.resource
+    LEFT JOIN release_retries rr ON rr.deployment_id=d.id
     JOIN servers s ON s.id=d.server_id JOIN viewer u
     LEFT JOIN authorized_deployments a ON a.user_id=u.id AND a.deployment_id=d.id
     WHERE u.is_superadmin OR a.user_id IS NOT NULL

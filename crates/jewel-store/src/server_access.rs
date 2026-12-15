@@ -233,11 +233,16 @@ impl Store {
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
+        let retry = sqlx::query_as("SELECT * FROM release_retries WHERE deployment_id=?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(super::releases::DeploymentDetail {
             record,
             release_phase,
             transfer,
+            retry,
         })
     }
 

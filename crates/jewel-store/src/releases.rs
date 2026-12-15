@@ -17,7 +17,23 @@ pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS release_retries (
+        deployment_id TEXT PRIMARY KEY REFERENCES deployments(id) ON DELETE CASCADE,
+        failures INTEGER NOT NULL, since TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        retry_at TEXT NOT NULL, alerted INTEGER NOT NULL DEFAULT 0)",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ReleaseRetry {
+    pub failures: i64,
+    pub since: String,
+    pub retry_at: String,
+    pub alerted: bool,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -39,6 +55,7 @@ pub struct DeploymentDetail {
     pub record: super::DeploymentRecord<Option<String>>,
     pub release_phase: Option<String>,
     pub transfer: Option<TransferProgress>,
+    pub retry: Option<ReleaseRetry>,
 }
 
 pub enum RelayUpdate {
@@ -78,6 +95,65 @@ pub enum ReleaseOutcome {
 }
 
 impl Store {
+    /// An unconfirmed switch must retain its target until the node journal is available.
+    /// A transfer that never reached the switch can safely be retired after 30 minutes.
+    pub async fn defer_release(&self, id: &str) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(phase) = sqlx::query_scalar::<_, String>(
+            "SELECT phase FROM run_releases WHERE deployment_id=? AND phase IN ('transferring','executing')",
+        ).bind(id).fetch_optional(&mut *tx).await? else { return Ok(()) };
+        let (alert, expire): (bool, bool) = sqlx::query_as(
+            "INSERT INTO release_retries(deployment_id,failures,retry_at) VALUES(?,1,datetime('now','+2 seconds'))
+             ON CONFLICT(deployment_id) DO UPDATE SET failures=failures+1,
+             retry_at=datetime('now','+'||min(30,2 << min(failures,4))||' seconds')
+             RETURNING NOT alerted AND since<=datetime('now','-5 minutes'),since<=datetime('now','-30 minutes')",
+        ).bind(id).fetch_one(&mut *tx).await?;
+        if expire && phase == "transferring" {
+            Self::finish_release_in(
+                &mut tx,
+                id,
+                ReleaseOutcome::Failed,
+                "SSH transfer stalled for 30 minutes before plan execution",
+                false,
+            )
+            .await?;
+        } else if alert {
+            sqlx::query("UPDATE release_retries SET alerted=1 WHERE deployment_id=?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO notification_items(kind,resource) VALUES('deployment',?)")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn clear_retry(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<(), StoreError> {
+        let alerted: Option<bool> = sqlx::query_scalar(
+            "DELETE FROM release_retries WHERE deployment_id=? RETURNING alerted",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if alerted == Some(true) {
+            sqlx::query("DELETE FROM notification_items WHERE kind='deployment' AND resource=?")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn release_responded(&self, id: &str) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::clear_retry(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Keep the latest target-confirmed offset and its Run event in the same transaction.
     /// A fresh manifest can move backwards if the target lost its partial archive.
     pub async fn record_transfer(
@@ -97,6 +173,11 @@ impl Store {
         .ok_or(StoreError::Conflict)?;
         let changed = match update {
             RelayUpdate::Manifest { total, received } => {
+                let previous: Option<i64> = sqlx::query_scalar("SELECT confirmed FROM release_transfers WHERE deployment_id=?")
+                    .bind(id).fetch_optional(&mut *tx).await?;
+                if previous.is_none_or(|n| n < received as i64) {
+                    Self::clear_retry(&mut tx, id).await?;
+                }
                 sqlx::query("INSERT INTO release_transfers(deployment_id,digest,total,confirmed,resumed_at,manifests)
                     VALUES(?,?,?,?,?,1) ON CONFLICT(deployment_id) DO UPDATE SET
                     confirmed=excluded.confirmed,resumed_at=excluded.confirmed,manifests=manifests+1,
@@ -112,6 +193,7 @@ impl Store {
                     .bind(id).bind(digest).bind(offset as i64).execute(&mut *tx).await?
             }
             RelayUpdate::Confirmed { offset, end, elapsed_ms } => {
+                Self::clear_retry(&mut tx, id).await?;
                 sqlx::query("UPDATE release_transfers SET confirmed=?,elapsed_ms=?,updated_at=CURRENT_TIMESTAMP
                     WHERE deployment_id=? AND digest=? AND confirmed=? AND confirmed<? AND estimate_ms IS NOT NULL AND elapsed_ms IS NULL")
                     .bind(end as i64).bind(elapsed_ms as i64).bind(id).bind(digest).bind(offset as i64)
@@ -228,7 +310,10 @@ impl Store {
     pub async fn pending_releases(&self) -> Result<Vec<ManagedRelease>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT b.* FROM run_releases b JOIN deployments d ON d.id=b.deployment_id
-            WHERE b.phase IN ('queued','executing','transferring') ORDER BY d.rowid",
+            LEFT JOIN release_retries r ON r.deployment_id=d.id
+            WHERE b.phase IN ('queued','executing','transferring') AND (r.retry_at IS NULL OR r.retry_at<=CURRENT_TIMESTAMP)
+            AND (b.phase!='queued' OR NOT EXISTS (SELECT 1 FROM deployments active WHERE active.server_id=d.server_id AND active.state IN ('deploying','verifying')))
+            ORDER BY d.rowid",
         )
         .fetch_all(&self.pool)
         .await?)
@@ -256,6 +341,7 @@ impl Store {
         if updated.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
+        Self::clear_retry(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -291,10 +377,22 @@ impl Store {
         failed_during_deploy: bool,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::finish_release_in(&mut tx, id, outcome, reason, failed_during_deploy).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn finish_release_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+        outcome: ReleaseOutcome,
+        reason: &str,
+        failed_during_deploy: bool,
+    ) -> Result<(), StoreError> {
         let binding: ManagedRelease =
             sqlx::query_as("SELECT * FROM run_releases WHERE deployment_id=?")
                 .bind(id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await?
                 .ok_or(StoreError::NotFound)?;
         if binding.phase == "finished" {
@@ -306,6 +404,7 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         let run = &binding.run_id;
+        Self::clear_retry(tx, id).await?;
         let (state, health) = match outcome {
             ReleaseOutcome::Healthy => ("succeeded", "healthy"),
             ReleaseOutcome::RolledBack => ("rolled_back", "failed"),
@@ -313,9 +412,9 @@ impl Store {
         };
         let mut follow_up = None;
         if outcome == ReleaseOutcome::Failed {
-            Self::transition_in(&mut tx, run, RunState::DeployFailed, reason).await?;
+            Self::transition_in(tx, run, RunState::DeployFailed, reason).await?;
             Self::transition_in(
-                &mut tx,
+                tx,
                 run,
                 RunState::NeedsHuman,
                 "deployment did not complete; verify target",
@@ -324,7 +423,7 @@ impl Store {
         } else {
             if outcome == ReleaseOutcome::Healthy || !failed_during_deploy {
                 Self::transition_in(
-                    &mut tx,
+                    tx,
                     run,
                     RunState::Verifying,
                     "node reported health check result",
@@ -333,7 +432,7 @@ impl Store {
             }
             if outcome == ReleaseOutcome::Healthy {
                 Self::transition_in(
-                    &mut tx,
+                    tx,
                     run,
                     RunState::Succeeded,
                     "deployment health check passed",
@@ -345,17 +444,12 @@ impl Store {
                 } else {
                     RunState::VerifyFailed
                 };
-                Self::transition_in(&mut tx, run, failure, reason).await?;
-                Self::transition_in(
-                    &mut tx,
-                    run,
-                    RunState::RollingBack,
-                    "node attempted rollback",
-                )
-                .await?;
+                Self::transition_in(tx, run, failure, reason).await?;
+                Self::transition_in(tx, run, RunState::RollingBack, "node attempted rollback")
+                    .await?;
                 if outcome == ReleaseOutcome::RolledBack {
                     Self::transition_in(
-                        &mut tx,
+                        tx,
                         run,
                         RunState::RolledBack,
                         "rollback health check passed",
@@ -363,7 +457,7 @@ impl Store {
                     .await?;
                 } else {
                     Self::transition_in(
-                        &mut tx,
+                        tx,
                         run,
                         RunState::NeedsHuman,
                         "rollback failed; inspect target",
@@ -377,7 +471,7 @@ impl Store {
             sqlx::query("INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework)
                 SELECT ?,t.repository_id,'Investigate failed deployment',json_object('deployment_id',d.id,'run_id',r.id,'revision',d.revision,'server_id',d.server_id,'rollback_revision',d.rollback_revision,'result',?,'reason',?,'checkpoint_ref','refs/jewel/runs/'||r.id),'single','human_required',t.max_rework
                 FROM deployments d JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id WHERE d.id=?")
-                .bind(&task_id).bind(format!("{outcome:?}")).bind(reason).bind(id).execute(&mut *tx).await?;
+                .bind(&task_id).bind(format!("{outcome:?}")).bind(reason).bind(id).execute(&mut **tx).await?;
             follow_up = Some(task_id);
         }
         sqlx::query(
@@ -386,26 +480,20 @@ impl Store {
         .bind(state)
         .bind(health)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             "UPDATE run_releases SET phase='finished', follow_up_task_id=? WHERE deployment_id=?",
         )
         .bind(follow_up)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         if outcome == ReleaseOutcome::Healthy {
-            super::proxy::check_release(
-                &mut tx,
-                &binding.server_id,
-                run,
-                Some(&binding.config_digest),
-            )
-            .await?;
-            super::proxy::advance(&mut tx, id, &binding.server_id).await?;
+            super::proxy::check_release(tx, &binding.server_id, run, Some(&binding.config_digest))
+                .await?;
+            super::proxy::advance(tx, id, &binding.server_id).await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 }
@@ -417,6 +505,115 @@ mod tests {
         CreatePullRequestInput, CreateReviewInput, CreateServerInput, CreateTaskInput,
         CreateUserInput,
     };
+
+    #[tokio::test]
+    async fn stalled_release_alerts_survive_restart_and_only_expire_before_execution(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-retry-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        sqlx::raw_sql("INSERT INTO users(id,username,display_name,kind,is_superadmin) VALUES
+            ('admin','admin','Admin','human',1),('op','op','Operator','human',0);
+            INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES('repo','admin','app','main','private');
+            INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework)
+                VALUES('task','repo','App','','single','human_required',2);
+            INSERT INTO servers(id,name,host,port,user,role,region) VALUES('s','deploy','localhost',22,'user','deploy','local');
+            INSERT INTO runs(id,task_id,state) VALUES('one','task','Deploying'),('two','task','Merged');
+            INSERT INTO deployments(id,run_id,server_id,revision,state,health) VALUES
+                ('d1','one','s','a','deploying','pending'),('d2','two','s','b','queued','pending');
+            INSERT INTO run_releases(run_id,server_id,deployment_id,config_digest,phase) VALUES
+                ('one','s','d1','digest','transferring'),('two','s','d2','digest','queued');")
+            .execute(store.pool()).await?;
+        let manifest = |received| RelayUpdate::Manifest {
+            total: 100,
+            received,
+        };
+        store
+            .record_transfer("d1", "sha", manifest(20), "start")
+            .await?;
+        store.defer_release("d1").await?;
+        assert_eq!(store.activity_counts().await?.retrying_releases, 1);
+        assert!(
+            !store
+                .visible_deployment("d1", None)
+                .await?
+                .retry
+                .unwrap()
+                .alerted
+        );
+        sqlx::query("UPDATE release_retries SET since=datetime('now','-6 minutes')")
+            .execute(store.pool())
+            .await?;
+        store.defer_release("d1").await?;
+        let alert = store
+            .notifications("admin", 1, 10, false)
+            .await?
+            .items
+            .remove(0);
+        assert_eq!(alert.state, "release_stalled");
+        assert_eq!(store.notifications("op", 1, 10, false).await?.total, 0);
+        store
+            .read_notifications("admin", std::slice::from_ref(&alert.id))
+            .await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        store
+            .record_transfer("d1", "sha", manifest(20), "unchanged")
+            .await?;
+        for _ in 0..5 {
+            store.defer_release("d1").await?;
+        }
+        let retry = store.visible_deployment("d1", None).await?.retry.unwrap();
+        assert_eq!(retry.failures, 7);
+        assert!(retry.alerted);
+        let wait: i64 =
+            sqlx::query_scalar("SELECT unixepoch(retry_at)-unixepoch() FROM release_retries")
+                .fetch_one(store.pool())
+                .await?;
+        assert!((25..=30).contains(&wait));
+        assert!(store.pending_releases().await?.is_empty());
+        let inbox = store.notifications("admin", 1, 10, false).await?;
+        assert_eq!((inbox.total, inbox.unread), (1, 0));
+        assert_eq!(inbox.items[0].id, alert.id);
+        store
+            .record_transfer("d1", "sha", manifest(80), "progress")
+            .await?;
+        assert_eq!(store.notifications("admin", 1, 10, false).await?.total, 0);
+        assert_eq!(store.pending_releases().await?[0].run_id, "one");
+        for id in ["d1", "d2"] {
+            store.defer_release(id).await?;
+            sqlx::query("UPDATE release_retries SET since=datetime('now','-31 minutes'), retry_at=CURRENT_TIMESTAMP")
+                .execute(store.pool()).await?;
+            assert_eq!(store.pending_releases().await?.len(), 1);
+            let (a, b) = tokio::join!(store.defer_release(id), store.defer_release(id));
+            a?;
+            b?;
+            if id == "d1" {
+                assert_eq!(store.run("one").await?.state, "NeedsHuman");
+                assert_eq!(store.tasks().await?.len(), 2);
+                assert_eq!(
+                    store.notifications("admin", 1, 10, true).await?.items[0].state,
+                    "failed"
+                );
+                assert_eq!(store.pending_releases().await?[0].run_id, "two");
+                store.claim_deployment("d2").await?;
+                store.start_release_plan("d2").await?;
+            } else {
+                assert_eq!(store.release("two").await?.phase, "executing");
+                assert_eq!(store.activity_counts().await?.stalled_releases, 1);
+                store.release_responded(id).await?;
+                assert_eq!(store.activity_counts().await?.retrying_releases, 0);
+                store.defer_release(id).await?;
+                store
+                    .finish_release(id, ReleaseOutcome::Healthy, "recovered")
+                    .await?;
+                assert!(store.visible_deployment(id, None).await?.retry.is_none());
+                assert_eq!(store.notifications("admin", 1, 10, false).await?.total, 1);
+            }
+        }
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn release_requires_publication_and_reconciles_failure_only_once(

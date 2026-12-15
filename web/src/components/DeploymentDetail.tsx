@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useState, type ComponentType } from "react";
-import { ApiError, MessageError, asError, useErrorText, useLanguage } from "../i18n";
+import { ApiError, MessageError, asError, parseDate, useErrorText, useLanguage } from "../i18n";
 import type { Api, Deployment } from "./JewelApp";
 
 type Progress = {
@@ -17,7 +17,20 @@ type Progress = {
 type Detail = Deployment & {
   release_phase: "queued" | "transferring" | "executing" | "finished" | null;
   transfer: Progress | null;
+  retry: { failures: number; since: string; retry_at: string; alerted: boolean } | null;
 };
+
+function RetryNotice({ retry, executing }: { retry: NonNullable<Detail["retry"]>; executing: boolean }) {
+  const { tr, term, locale, time } = useLanguage();
+  const next = parseDate(retry.retry_at).toLocaleTimeString(locale);
+  return (
+    <aside className="mx-4 mt-4 space-y-1 rounded-xl bg-[var(--warn-soft)] p-4 text-sm wrap-anywhere" role="status">
+      <h3 className="font-semibold">{retry.alerted ? term("release_stalled") : tr("releaseRetrying")}</h3>
+      <p>{tr(executing ? "releaseCheckJournal" : "releaseResumeTransfer")}</p>
+      <p className="text-xs tabular-nums">{tr("releaseRetrySchedule", time(retry.since), retry.failures, next)}</p>
+    </aside>
+  );
+}
 
 function Transfer({ progress: p }: { progress: Progress }) {
   const { tr, locale, time } = useLanguage();
@@ -65,7 +78,7 @@ export default function DeploymentDetail({
   servers: { id: string; name: string }[];
   Chip: ComponentType<{ value: string }>;
 }) {
-  const { tr, time } = useLanguage();
+  const { tr, term, time } = useLanguage();
   const errorText = useErrorText();
   const [item, setItem] = useState<Detail>();
   const [error, setError] = useState<Error>();
@@ -138,17 +151,18 @@ export default function DeploymentDetail({
                 <Chip value={item.state} />
               </span>
             </div>
+            {item.retry && <RetryNotice retry={item.retry} executing={item.release_phase === "executing"} />}
             {item.transfer && <Transfer progress={item.transfer} />}
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-4 p-5 text-sm [&_dd]:wrap-anywhere [&_dt]:text-[var(--muted)]">
               {item.release_phase && item.release_phase !== "finished" && (
                 <>
                   <dt>{tr("relayPhase")}</dt>
                   <dd>
-                    {tr(
-                      ({ queued: "queued", transferring: "relayTransferring", executing: "relayExecuting" } as const)[
-                        item.release_phase
-                      ],
-                    )}
+                    {item.release_phase === "transferring"
+                      ? tr("relayTransferring")
+                      : item.release_phase === "executing"
+                        ? tr("relayExecuting")
+                        : term(item.release_phase)}
                   </dd>
                 </>
               )}

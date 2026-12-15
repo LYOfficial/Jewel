@@ -652,6 +652,10 @@ def check_path_approvals(directory, base, page, member, admin, user):
     member.locator(f'a[href="#/pr/{pr}"]').filter(has_text=m['inboxReview']).click()
     expect(member).to_have_url(url)
     expect(member.get_by_text(m['platformRule'], exact=True)).to_be_visible()
+    expect(member.get_by_text(m['checksUnlinked'], exact=True)).to_be_visible()
+    assert api(path + '/checks', token=user)['dispatch'] == 'unlinked'
+    api(path + '/checks', dict(path='.github/workflows/ci.yml', source_oid=diff['source_oid'],
+                               target_oid=diff['target_oid']), user, 409)
     with member.expect_response(base + '/api/v1/' + path + '/reviews') as review:
         member.get_by_role('button', name=m['terms']['approve'], exact=True).click()
     assert review.value.status == 201
@@ -676,6 +680,109 @@ def check_path_approvals(directory, base, page, member, admin, user):
         assert entry['id'] == pr and len(entry['path_approvals']) == 2
         assert all(r['approved'] for r in entry['path_approvals'])
     print('Mobile path approvals: binary rename, rule deletion, missing approval, two signatures and merge audit OK')
+
+
+def check_repository_checks(directory, base, member, admin, user, manager, task, permissions, grant, alice):
+    run = api(f'tasks/{task}/runs', {}, user, 201)['id']
+    branch = 'agent/' + run
+    repo = directory / 'repos/alice/demo.git'
+    work = directory / 'seed'
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', work, '-c', 'user.name=Demo',
+                                        '-c', 'user.email=test@example.org', *args], text=True).strip()
+
+    git('fetch', '-q', repo, 'main')
+    git('checkout', '-q', '--detach', 'FETCH_HEAD')
+    ci = '.github/workflows/ci.yml'
+    workflow = (ROOT / 'scripts/demo-service' / ci).read_text(encoding='utf8')
+    (work / ci).parent.mkdir(parents=True)
+    (work / ci).write_text(workflow, encoding='utf8')
+    (work / '.github/workflows/docs.yml').write_text(workflow.replace('**/*.py', 'docs/**'), encoding='utf8')
+    git('add', '.')
+    git('commit', '-qm', 'add checks')
+    git('push', '-q', repo, 'HEAD:refs/heads/main')
+    target = git('rev-parse', 'HEAD')
+    (work / 'health.py').write_text('def health(): return {"status": "ok"}\n')
+    (work / ci).write_text('on: push\njobs: {}\n')
+    git('add', '.')
+    git('commit', '-qm', 'proposal')
+    git('push', '-q', repo, 'HEAD:refs/heads/' + branch)
+    source = git('rev-parse', 'HEAD')
+    pr = api('pull-requests', dict(owner='alice', repository='demo', title='Verify checks',
+             source_branch=branch, target_branch='main'), user, 201)['id']
+    path = 'pull-requests/' + pr + '/checks'
+    body = dict(source_oid=source, target_oid=target, path=ci)
+    api(path, token=manager, status=403)
+    api(path, body, manager, 403)
+    api(path, body, user, 403)
+    page = member.context.new_page()
+    page.set_viewport_size(dict(width=360, height=800))
+    page.goto(base + '/#/pr/' + pr)
+    panel = page.locator('.j-repo-checks')
+    start = panel.get_by_role('button', name=m['startCheck'])
+    expect(panel.get_by_text(m['checksForbidden'])).to_be_visible()
+    expect(start).to_have_count(0)
+    api(permissions, grant(alice, can_use=True), admin)
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(start).to_be_enabled()
+    expect(page.locator('.j-new-task')).to_be_hidden()
+    draft = page.get_by_label(m['reviews'], exact=True)
+    draft.fill('Keep this review while the source changes')
+    git('commit', '--allow-empty', '-qm', 'updated proposal')
+    git('push', '-q', repo, 'HEAD:refs/heads/' + branch)
+    endpoint = base + '/api/v1/' + path
+    with page.expect_response(lambda r: r.url == endpoint and r.request.method == 'POST') as stale:
+        start.click()
+    assert stale.value.status == 409 and stale.value.request.post_data_json == body
+    expect(panel.get_by_role('alert')).to_have_text(m['branchesChangedReviewTheDiffAndApprovals'])
+    expect(panel.get_by_role('link')).to_have_count(0)
+    panel.get_by_role('button', name=m['refreshDiff']).click()
+    expect(start).to_be_enabled()
+    body['source_oid'] = git('rev-parse', 'HEAD')
+    with page.expect_response(lambda r: r.url == endpoint and r.request.method == 'POST') as created:
+        start.click()
+    assert created.value.status == 201 and created.value.request.post_data_json == body
+    rows = created.value.json()['items']
+    assert len(rows) == 3 and all(row['state'] == 'queued' for row in rows)
+    job = rows[0]['id']
+    links = panel.get_by_role('link')
+    expect(links).to_have_count(3)
+    expect(links.first.get_by_text('variant=normal', exact=True)).to_be_visible()
+    expect(start).to_have_count(0)
+    api(path, body, user, 409)
+    api(f'jobs/{job}/cancel', {}, user)
+    expect(links.first).to_contain_text(m['terms']['cancelled'], timeout=8000)
+    for lang, width in [('en', 360), ('zh-TW', 390), ('zh-CN', 1440)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=900))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        page.evaluate('theme=>document.documentElement.dataset.theme=theme', 'dark' if lang == 'zh-TW' else 'light')
+        for key in ('checksChanged', 'checksPaths', 'repoChecks'):
+            expect(panel.get_by_text(messages[key], exact=True)).to_be_visible()
+        expect(panel).to_contain_text(messages['checksAdvisory'].format(body['source_oid'][:8], target[:8]))
+        expect(links.first).to_contain_text(messages['terms']['cancelled'])
+        expect(draft if lang == 'zh-CN' else page.get_by_label(messages['reviews'], exact=True)).to_have_value(
+            'Keep this review while the source changes')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            panel.evaluate('el => el.scrollIntoView({block:"center"})')
+            page.screenshot(path=Path(folder) / f'checks-{lang}.png', animations='disabled')
+    link = f'#/run/{run}?job={job}'
+    expect(links.first).to_have_attribute('href', link)
+    with page.expect_request(base + f'/api/v1/jobs/{job}/logs/stream'):
+        links.first.click()
+    expect(page).to_have_url(base + '/' + link)
+    expect(page.locator('button[aria-expanded=true]').filter(has_text='verify[')).to_contain_text(ci)
+    page.go_back()
+    expect(links).to_have_count(3)
+    api(permissions, grant(alice), admin)
+    expect(panel.get_by_text(m['checksForbidden'])).to_be_visible(timeout=8000)
+    expect(links).to_have_count(0)
+    assert not api(path, token=user)['items'] and len(api(path, token=admin)['items']) == 3
+    api(f'jobs/{job}/logs', token=user, status=403)
+    page.close()
+    print('PR checks: current pair, retained review, trilingual matrix results, exact log link and revoked access OK')
 
 
 def check_notifications(directory, base, member, admin, user, manager, run, extra, job):
@@ -1151,6 +1258,7 @@ def exercise(directory, admin, password, browser):
     check_path_approvals(directory, base, page, member, admin, user)
     api(deploy_permissions, grant(alice, deploy=True), admin)
     check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id, page)
+    check_repository_checks(directory, base, member, admin, user, manager, task, permissions, grant, alice)
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.

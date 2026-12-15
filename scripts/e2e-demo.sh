@@ -203,6 +203,9 @@ source=$(printf '%s' "$published" | json_field '["source_oid"]')
 pr_id=$(printf '%s' "$published" | json_field '["pull_request_id"]')
 
 pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
+api_curl -fsS "$pr_api" | python3 -c 'import sys,json
+p=json.load(sys.stdin)["publication"]; event=json.loads(sys.argv[2])
+assert p==dict(run_id=sys.argv[1],source_oid=event["source_oid"],checkpoint=event["checkpoint"]),p' "$run_id" "$published"
 api_curl -fsS "$pr_api/diff" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["source_oid"]==sys.argv[1] and "version" in d["patch"] and "test_health.py" in d["patch"]' "$source"
 first_source=$(api_curl -fsS "$pr_api/reviews" | python3 -c 'import json,sys
 reviews=json.load(sys.stdin)["items"]
@@ -318,6 +321,8 @@ wait_auto_merge "$run_id" 1
 parents=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)
 test "$parents" = "$base $source" || { echo "Expected parents $base $source, got $parents" >&2; exit 1; }
 revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
+api_curl -fsS "$pr_api/diff" | python3 -c 'import sys,json
+d=json.load(sys.stdin); assert [d[k] for k in ("source_oid","target_oid","merge_oid")]==sys.argv[1:] and "test_health.py" in d["patch"]' "$source" "$base" "$revision"
 release=$(wait_release "$run_id" Succeeded)
 docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel/bin && mv jewel-node.real jewel-node && rm fault.py'
 api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/events" | python3 -c 'import json,re,sys

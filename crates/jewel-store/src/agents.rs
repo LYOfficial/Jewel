@@ -12,6 +12,8 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         worker TEXT REFERENCES servers(id), attempt TEXT UNIQUE, expires TEXT,
         pr_id TEXT REFERENCES pull_requests(id), queued_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         .execute(pool).await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS dispatch_by_pr ON agent_dispatch(pr_id) WHERE pr_id IS NOT NULL")
+        .execute(pool).await?;
     sqlx::query(
         "CREATE VIEW IF NOT EXISTS agent_slots AS
         SELECT a.worker, a.run_id, CASE t.mode WHEN 'group' THEN 2 ELSE 1 END AS slots
@@ -46,6 +48,48 @@ pub struct AgentClaim {
 }
 
 impl Store {
+    /// Only trust the dispatch binding and the two events written together by
+    /// publish_agent. A branch name or a user-supplied PR body is not evidence.
+    pub async fn pull_publication(
+        &self,
+        pr: &str,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        let pair: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT d.run_id,e.message,c.message FROM agent_dispatch d
+             JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
+             JOIN pull_requests p ON p.id=d.pr_id AND p.repository_id=t.repository_id
+                AND p.source_branch='agent/'||d.run_id
+             JOIN run_events e ON e.run_id=d.run_id AND e.state='PrCreated'
+             JOIN run_events c ON c.run_id=e.run_id AND c.sequence=e.sequence-1
+             WHERE d.pr_id=? ORDER BY e.sequence DESC LIMIT 1",
+        )
+        .bind(pr)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((run, published, checkpoint)) = pair else {
+            return Ok(None);
+        };
+        let (Ok(event), Ok(snapshot)) = (
+            serde_json::from_str::<serde_json::Value>(&published),
+            serde_json::from_str::<serde_json::Value>(&checkpoint),
+        ) else {
+            return Ok(None);
+        };
+        if event["kind"] != "agent.published"
+            || event["pull_request_id"] != pr
+            || snapshot["kind"] != "checkpoint.appended"
+            || snapshot["run_id"] != run
+            || !snapshot["checkpoint"].is_string()
+            || !event["source_oid"].is_string()
+            || snapshot["business_commit"] != event["source_oid"]
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            json!({"run_id":run,"source_oid":event["source_oid"],"checkpoint":snapshot["checkpoint"]}),
+        ))
+    }
+
     pub async fn enqueue_agent(&self, run: &str, actor: &str) -> Result<(), StoreError> {
         self.enqueue_agent_for(run, actor, false).await
     }

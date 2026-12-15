@@ -150,6 +150,7 @@ type Deployment = {
   updated_at: string;
 };
 type PullRequest = Origin & {
+  publication?: { run_id: string; source_oid: string; checkpoint: string };
   id: string;
   repository_id: string;
   repository_owner: string;
@@ -176,6 +177,7 @@ type Issue = Origin & {
 };
 type IssueComment = Origin & { id: string; issue_id: string; author: string; body: string; created_at: string };
 type DiffSummary = {
+  merge_oid?: string;
   source_branch: string;
   target_branch: string;
   source_oid: string;
@@ -266,9 +268,19 @@ function shortId(value: string) {
 }
 function statusKind(value: string) {
   if (
-    ["Succeeded", "succeeded", "Completed", "healthy", "online", "ready", "merged", "approved", "approve"].includes(
-      value,
-    )
+    [
+      "Succeeded",
+      "succeeded",
+      "Completed",
+      "healthy",
+      "online",
+      "ready",
+      "Merged",
+      "Approved",
+      "merged",
+      "approved",
+      "approve",
+    ].includes(value)
   )
     return "ok";
   if (["NeedsHuman", "Paused", "Review", "pending", "degraded"].includes(value)) return "warn";
@@ -619,7 +631,7 @@ function Layout({
           {children}
         </div>
         <button
-          className="fixed bottom-[76px] right-4 z-20 hidden h-12 w-12 place-items-center rounded-full bg-gradient-to-br from-[var(--brand)] to-[var(--brand2)] text-white shadow-xl max-[820px]:grid"
+          className="j-new-task fixed bottom-[76px] right-4 z-20 hidden h-12 w-12 place-items-center rounded-full bg-gradient-to-br from-[var(--brand)] to-[var(--brand2)] text-white shadow-xl max-[820px]:grid"
           onClick={onNewTask}
           aria-label={tr("newTask")}
         >
@@ -1097,7 +1109,14 @@ function parseActivity(event: RunEvent): Activity {
   }
   return { kind: event.message };
 }
+function activityLabel(kind: string, state: string, { tr, term }: Translator) {
+  if (kind === "ui.transition") return tr("uiAction", term(state));
+  const merged = /^merged ([a-f0-9]{40}|[a-f0-9]{64})(?:; deployment ([a-f0-9-]+) queued)?$/.exec(kind);
+  if (merged) return merged[2] ? tr("mergedAndQueued", merged[1], merged[2]) : `${term("merged")} ${merged[1]}`;
+  return term(kind);
+}
 function RunActivity({
+  initialCheckpoint,
   detail,
   data,
   api,
@@ -1107,15 +1126,18 @@ function RunActivity({
   data: DataState;
   api: Api;
   models: Resource<{ items: ModelSelection[] }>;
+  initialCheckpoint: string;
 }) {
   const { tr, term, time } = useLanguage();
   const { run, events } = detail;
   const task = data.tasks.find((t) => t.id === run.task_id);
   const base = `/api/v1/runs/${encodeURIComponent(run.id)}`;
-  const [tab, setTab] = useState<"live" | "logs" | "changes" | "checkpointsTab">("live");
+  const [tab, setTab] = useState<"live" | "logs" | "changes" | "checkpointsTab">(
+    initialCheckpoint ? "checkpointsTab" : "live",
+  );
   const [follow, setFollow] = useState(true);
   const [selected, setSelected] = useState<number>();
-  const [checkpoint, setCheckpoint] = useState("");
+  const [checkpoint, setCheckpoint] = useState(initialCheckpoint);
   const [filename, setFilename] = useState("plan.md");
   const log = useRef<HTMLDivElement>(null);
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
@@ -1308,12 +1330,7 @@ function RunActivity({
                 <span className="text-slate-400">
                   #{e.sequence} {time(e.created_at)}{" "}
                 </span>
-                {term(e.state)} ·{" "}
-                {tab === "logs"
-                  ? e.message
-                  : e.info.kind === "ui.transition"
-                    ? tr("uiAction", term(e.state))
-                    : term(e.info.kind)}
+                {term(e.state)} · {tab === "logs" ? e.message : activityLabel(e.info.kind, e.state, { tr, term })}
               </div>
             ))}
           </div>
@@ -1336,7 +1353,7 @@ function RunActivity({
                 {e.info.data?.text}
               </p>
             ))}
-            {history.value?.items.length ? (
+            {history.value?.items.length || (checkpoint && replay.value) ? (
               <>
                 <select
                   aria-label={tr("selectCheckpoint")}
@@ -1344,9 +1361,15 @@ function RunActivity({
                   value={commit}
                   onChange={(e) => setCheckpoint(e.target.value)}
                 >
-                  {history.value.items.map((c) => (
+                  {checkpoint && !history.value?.items.some((c) => c.id === checkpoint) && (
+                    <option value={checkpoint}>
+                      {tr("checkpointLabel")} · {checkpoint}
+                    </option>
+                  )}
+                  {history.value?.items.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {time(c.authored_at)} · {shortId(c.id)} · {c.subject}
+                      {time(c.authored_at)} · {shortId(c.id)} ·{" "}
+                      {c.subject.replace(/^Checkpoint for (?=[a-f0-9]{40,64}$)/, `${tr("codeCommit")} `)}
                     </option>
                   ))}
                 </select>
@@ -1487,6 +1510,7 @@ function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onCo
 }
 
 function RunDetailPage({
+  initialCheckpoint,
   detail,
   data,
   api,
@@ -1500,6 +1524,7 @@ function RunDetailPage({
   onTransition: (id: string, state: string) => Promise<void>;
   onTakeover: (id: string) => Promise<void>;
   onReturnTakeover: (id: string) => Promise<void>;
+  initialCheckpoint: string;
 }) {
   const { tr, term, time } = useLanguage();
   const errorText = useErrorText();
@@ -1711,7 +1736,14 @@ function RunDetailPage({
           ))}
         </div>
       </div>
-      <RunActivity detail={detail} data={data} api={api} models={models} />
+      <RunActivity
+        key={initialCheckpoint}
+        initialCheckpoint={initialCheckpoint}
+        detail={detail}
+        data={data}
+        api={api}
+        models={models}
+      />
       <WorkflowJobs jobs={jobs} api={api} />
     </>
   );
@@ -2956,6 +2988,8 @@ function PullRequestPage({
   if (!detail) return <Empty title={tr("pullRequestNotFound")} detail={tr("selectAValidPullRequestFromThe")} />;
   const { pullRequest: pr, reviews } = detail;
   if (pr.source_provider) return <HistoricalPull api={api} pr={pr} key={pr.id} />;
+  const publication = pr.publication;
+  const runLink = publication && `#/run/${encodeURIComponent(publication.run_id)}`;
   const current = (r: Review) => !!diff && r.source_oid === diff.source_oid && r.target_oid === diff.target_oid;
   const decide = async (decision: string, command?: string) => {
     if (!diff || busy) return;
@@ -2974,20 +3008,45 @@ function PullRequestPage({
   return (
     <>
       <div className="mb-4">
-        <div className="mb-1 text-xs text-[var(--brand)]">
-          {pr.repository_owner}/{pr.repository_name} {tr("pullRequest")}
+        <div className="mb-1 text-xs text-[var(--muted)]">
+          <a
+            className="hover:underline"
+            href={`#/r/${encodeURIComponent(`${pr.repository_owner}~${pr.repository_name}`)}/pulls`}
+          >
+            {pr.repository_owner}/{pr.repository_name}
+          </a>{" "}
+          {tr("pullRequest")}
         </div>
-        <h1 className="text-[25px] font-bold">
+        <h1 className="text-[25px] font-bold [overflow-wrap:anywhere]">
           {pr.title} <span className="text-[var(--faint)]">#{shortId(pr.id)}</span>
         </h1>
         <div className="mt-2 flex flex-wrap gap-2">
           <Chip value={pr.state} />
-          <span className="j-chip h-auto max-w-full whitespace-normal py-1">
+          <span className="j-chip h-auto max-w-full whitespace-normal py-1 [overflow-wrap:anywhere]">
             {pr.source_branch} → {pr.target_branch}
           </span>
+          {publication && (
+            <>
+              <a className="j-chip j-chip-run hover:underline" href={runLink} title={publication.run_id}>
+                {tr("runLabel")} {shortId(publication.run_id)}
+              </a>
+              <span className="j-chip" title={publication.source_oid}>
+                {tr("codeCommit")} {shortId(publication.source_oid)}
+              </span>
+              <a
+                className="j-chip j-chip-run hover:underline"
+                href={`${runLink}?checkpoint=${encodeURIComponent(publication.checkpoint)}`}
+                title={publication.checkpoint}
+              >
+                {tr("checkpointLabel")} {shortId(publication.checkpoint)}
+              </a>
+            </>
+          )}
         </div>
       </div>
-      {pr.body && <p className="mb-4 whitespace-pre-wrap break-words text-sm">{pr.body}</p>}
+      {!publication && pr.body && (
+        <p className="mb-4 whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{pr.body}</p>
+      )}
       {detail.refreshError && (
         <p role="alert" className="mb-3 text-sm text-[var(--warn)]">
           {tr("refreshFailedShowingPreviousStatus")}
@@ -2997,7 +3056,7 @@ function PullRequestPage({
       <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block">
         <div className="j-card overflow-hidden">
           <div className="j-card-head">
-            <h2 className="text-sm font-semibold">{tr("gitChanges")}</h2>
+            <h2 className="text-sm font-semibold">{tr(diff?.merge_oid ? "reviewedChanges" : "gitChanges")}</h2>
             <button
               disabled={busy}
               className="j-btn j-btn-sm"
@@ -3015,7 +3074,7 @@ function PullRequestPage({
             </p>
           )}
           {diff ? (
-            <pre className="max-h-[620px] overflow-auto whitespace-pre-wrap bg-[var(--code)] p-[18px] font-mono text-xs leading-6">
+            <pre className="max-h-[620px] overflow-auto bg-[var(--code)] p-[18px] font-mono text-xs leading-6">
               {diff.patch || tr("noFileDifferencesBetweenTheseBranches")}
             </pre>
           ) : (
@@ -3029,8 +3088,13 @@ function PullRequestPage({
             <CardHead title={tr("mergeChecks")} />
             <div className="p-4 text-[13px]">
               {diff && (
-                <p className="font-mono">
+                <p className="font-mono" title={`${diff.source_oid} → ${diff.target_oid}`}>
                   {shortId(diff.source_oid)} → {shortId(diff.target_oid)}
+                </p>
+              )}
+              {diff?.merge_oid && (
+                <p title={diff.merge_oid}>
+                  {tr("mergeCommit")} <code>{shortId(diff.merge_oid)}</code>
                 </p>
               )}
               {!auto ? (
@@ -3127,9 +3191,9 @@ function PullRequestPage({
                 value={comment}
                 onChange={(event) => setComment(event.target.value)}
               />
-              <div className="flex gap-2">
+              <div className="j-review-actions flex gap-2">
                 <button
-                  className="j-btn flex-1"
+                  className="j-btn j-btn-danger flex-1"
                   disabled={!diff || busy}
                   onClick={() => void decide("request_changes")}
                 >
@@ -3146,7 +3210,7 @@ function PullRequestPage({
                   </button>
                 ) : (
                   <button
-                    className="j-btn flex-1 bg-[var(--ok)] text-white"
+                    className="j-btn flex-1 bg-[var(--ok)] text-white hover:bg-[var(--ok)] hover:brightness-105"
                     disabled={!diff?.patch || busy}
                     onClick={() => void decide("approve")}
                   >
@@ -4699,6 +4763,7 @@ export default function JewelApp() {
 function Application() {
   const { tr } = useLanguage();
   const [path, setPath] = useState("/");
+  const [initialCheckpoint, setInitialCheckpoint] = useState("");
   const [data, setData] = useState<DataState>(EMPTY_DATA);
   const [detail, setDetail] = useState<DetailState>(null);
   const [prDetail, setPrDetail] = useState<PrDetailState>(null);
@@ -4718,7 +4783,10 @@ function Application() {
   const [mustChangePassword, setMustChangePassword] = useState(false);
 
   const readRoute = useCallback(() => {
-    const raw = window.location.hash.slice(1).split("?")[0] || "/";
+    const [rawPath, query] = window.location.hash.slice(1).split("?");
+    const raw = rawPath || "/";
+    const checkpoint = new URLSearchParams(query).get("checkpoint") ?? "";
+    setInitialCheckpoint(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(checkpoint) ? checkpoint : "");
     try {
       decodeURIComponent(raw);
       setPath(raw);
@@ -5220,6 +5288,7 @@ function Application() {
     ) : (
       <RunDetailPage
         key={detail.run.id}
+        initialCheckpoint={initialCheckpoint}
         detail={detail}
         data={data}
         api={api}

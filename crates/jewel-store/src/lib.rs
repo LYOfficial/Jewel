@@ -723,6 +723,28 @@ impl Store {
         proxy::migrate(&pool).await?;
         oauth::migrate(&pool).await?;
         imports::migrate(&pool).await?;
+        // A merged PR must keep showing the reviewed pair after either ref moves.
+        // Backfill old installations only from the matching merge audit, never
+        // from the latest review (which may belong to a different revision).
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='merge_revisions')")
+            .fetch_one(&mut *tx).await? {
+            sqlx::query("CREATE TABLE merge_revisions (pr_id TEXT PRIMARY KEY REFERENCES pull_requests(id),
+                source_oid TEXT NOT NULL, target_oid TEXT NOT NULL, merge_oid TEXT NOT NULL)")
+                .execute(&mut *tx).await?;
+            sqlx::query("WITH audit AS MATERIALIZED (SELECT CASE WHEN json_valid(event) THEN event END AS e
+                FROM audit_log WHERE instr(event,'pull_request.merged')>0)
+                INSERT OR IGNORE INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid)
+                SELECT p.id,e->>'$.source_oid',e->>'$.target_oid',e->>'$.merge_oid'
+                FROM audit JOIN pull_requests p ON p.id=e->>'$.id'
+                WHERE e->>'$.event'='pull_request.merged' AND p.state='merged'
+                AND NOT EXISTS (SELECT 1 FROM import_origins WHERE local_id=p.id)
+                AND EXISTS (SELECT 1 FROM reviews r JOIN review_revisions v ON v.review_id=r.id
+                    WHERE r.pull_request_id=p.id AND r.decision='approve'
+                    AND v.source_oid=e->>'$.source_oid' AND v.target_oid=e->>'$.target_oid')")
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         git_access::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
@@ -1645,6 +1667,18 @@ impl Store {
             .bind(id).fetch_optional(&mut **tx).await?)
     }
 
+    pub async fn merged_revisions(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, String, String)>, StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT source_oid,target_oid,merge_oid FROM merge_revisions WHERE pr_id=?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     pub async fn merge_pull_request(
         &self,
         id: &str,
@@ -1769,6 +1803,15 @@ impl Store {
         if let Some(run) = run {
             Self::record_merge(&mut transaction, &run.id, &merge_oid).await?;
         }
+        sqlx::query(
+            "INSERT INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid) VALUES(?,?,?,?)",
+        )
+        .bind(id)
+        .bind(source_oid)
+        .bind(target_oid)
+        .bind(&merge_oid)
+        .execute(&mut *transaction)
+        .await?;
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
             .bind(serde_json::json!({"event":"pull_request.merged", "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid}).to_string())
             .execute(&mut *transaction).await?;
@@ -3730,6 +3773,7 @@ mod tests {
             .await
             .is_err());
         assert_eq!(store.pull_request(id).await.unwrap().state, "open");
+        assert!(store.merged_revisions(id).await.unwrap().is_none());
         let merged = store
             .merge_pull_request(id, "source", "target", || Ok("merged-oid".into()))
             .await
@@ -3740,6 +3784,19 @@ mod tests {
             .await
             .is_err());
         assert_eq!(store.reviews(id).await.unwrap().len(), 4);
+        let revisions = Some(("source".into(), "target".into(), "merged-oid".into()));
+        assert_eq!(store.merged_revisions(id).await.unwrap(), revisions);
+        sqlx::query("DROP TABLE merge_revisions")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO audit_log(event) VALUES ('legacy pull_request.merged')")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store.pool().close().await;
+        let store = Store::connect(&path).await.unwrap();
+        assert_eq!(store.merged_revisions(id).await.unwrap(), revisions);
         drop(store);
         let _ = std::fs::remove_file(path);
     }
@@ -4592,6 +4649,11 @@ mod tests {
             sqlx::query_scalar("SELECT pr_id FROM agent_dispatch WHERE run_id='first'")
                 .fetch_one(store.pool())
                 .await?;
+        assert_eq!(
+            store.pull_publication(&pr).await?,
+            Some(serde_json::json!({"run_id":"first","source_oid":"one","checkpoint":"snapshot"}))
+        );
+        assert!(store.pull_publication("unrelated").await?.is_none());
         store
             .create_user(
                 "human",

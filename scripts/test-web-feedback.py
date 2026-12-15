@@ -3,6 +3,7 @@
 import json
 import runpy
 import sqlite3
+import subprocess
 from contextlib import closing
 from pathlib import Path
 
@@ -108,6 +109,89 @@ def check_legacy_job(page, directory, admin):
     print('Scheduler retired legacy job; mobile recovery diagnostics in all three languages OK')
 
 
+def check_review(page, directory, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    api('repositories', dict(owner='admin', name='review'), admin, 201)
+    task = api('tasks', dict(owner='admin', repository='review', title='Review'), admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    repo = directory / 'repos/admin/review.git'
+    work = directory / 'work'
+    work.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(work), '-c', 'user.name=Test',
+                                        '-c', 'user.email=test@localhost', *args], text=True).strip()
+
+    git('init', '-q', '-b', 'main')
+    git('commit', '-qm', 'base', '--allow-empty')
+    target = git('rev-parse', 'HEAD')
+    git('push', '-q', repo, 'main')
+    (work / 'change').write_text('visible after merge\n')
+    git('add', 'change')
+    git('commit', '-qm', 'work')
+    source = git('rev-parse', 'HEAD')
+    branch = 'agent/' + run
+    git('push', '-q', repo, 'HEAD:refs/heads/' + branch)
+    usage = dict(input_tokens=3, output_tokens=4)
+    transcript = ''.join(json.dumps(dict(kind=k, run_id=run, data=d)) + '\n' for k, d in (
+        ('run.started', dict(prompt='test')), ('message', dict(text='done')),
+        ('run.finished', dict(steps=1, usage=usage))))
+    files = {'transcript.ndjson': transcript, 'tools.ndjson': '', 'plan.md': 'review snapshot',
+             'manifest.json': json.dumps(dict(run_id=run, role='coder')), 'usage.json': json.dumps(usage)}
+
+    def snapshot(**kwargs):
+        return api(f'runs/{run}/checkpoints', dict(business_commit=source, **kwargs,
+                   files=[dict(path=k, content=v) for k, v in files.items()]), admin, 201)['commit_id']
+
+    first = snapshot()
+    body = f'Run {run}\n\nCommit: {source}\n\n[Checkpoint](/api/v1/runs/{run}/checkpoints/{first})'
+    pr = api('pull-requests', dict(owner='admin', repository='review', title='Review', body=body,
+                                  source_branch=branch, target_branch='main'), admin, 201)['id']
+    path = 'pull-requests/' + pr
+    assert 'publication' not in api(path, token=admin)  # User-supplied Markdown is insufficient.
+    # Seed only the scheduler's binding and transition in the disposable DB.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO agent_dispatch(run_id,pr_id,phase) VALUES(?,?,'review')", (run, pr))
+        db.execute("UPDATE runs SET state='Reviewing' WHERE id=?", (run,))
+        db.execute("INSERT INTO run_events(run_id,sequence,state,message) SELECT ?,max(sequence)+1,'PrCreated',? "
+                   "FROM run_events WHERE run_id=?", (run, json.dumps(dict(kind='agent.published',
+                   pull_request_id=pr, source_oid=source)), run))
+    files['plan.md'] = 'newer snapshot'
+    second = snapshot(expected_commit=first)
+    assert api(path, token=admin)['publication']['checkpoint'] == first != second
+    page.goto(base + '/#/pr/' + pr)
+    page.reload()
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+    for lang, m in messages.items():
+        picker.select_option(lang)
+        expect(page.get_by_role('link', name=m['checkpointLabel'] + ' ' + first[:8])).to_be_visible()
+        expect(page.get_by_role('button', name=m['approveAndMerge'])).to_be_enabled()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert page.locator('.j-review-actions').evaluate('e => getComputedStyle(e).position === "fixed" && e.getBoundingClientRect().bottom <= innerHeight - 60')
+    m = messages['zh-CN']
+    page.get_by_role('link', name=m['checkpointLabel'] + ' ' + first[:8]).click()
+    for _ in range(2):
+        expect(page.get_by_label(m['selectCheckpoint'])).to_have_value(first)
+        expect(page.get_by_text('review snapshot', exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if not _:
+            page.reload()
+    page.go_back()
+    page.get_by_role('textbox', name=m['reviews']).fill('approved revision')
+    page.get_by_role('button', name=m['approveAndMerge']).click()
+    expect(page.get_by_text(m['reviewedChanges'], exact=True)).to_be_visible()
+    assert api(f'runs/{run}', token=admin)['state'] == 'Merged'
+    git('--git-dir=' + str(repo), 'update-ref', '-d', 'refs/heads/' + branch)
+    page.reload()
+    expect(page.locator('pre')).to_contain_text('+visible after merge')
+    assert m['olderVersion'].strip() not in page.locator('main').inner_text()
+    diff = api(path + '/diff', token=admin)
+    assert (diff['source_oid'], diff['target_oid']) == (source, target)
+    assert diff['merge_oid'] == git('--git-dir=' + str(repo), 'rev-parse', 'main')
+    print('Mobile review, signed-in pinned checkpoint, merge and historical diff after branch deletion OK')
+
+
 if __name__ == '__main__':
     with fixture['instance']() as (directory, admin, password), sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel='chrome')
@@ -115,5 +199,6 @@ if __name__ == '__main__':
             page = browser.new_page()
             exercise(page, fixture['api'].__globals__['base'], password)
             check_legacy_job(page, directory, admin)
+            check_review(page, directory, admin)
         finally:
             browser.close()

@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 前端依赖维护
+
+- **已实现**：按 Dependabot #8 升级 Autoprefixer 至 10.7.1，同步锁文件与静态导出。
+- **未实现**：其余跨主版本升级仍需兼容性验证。
+- **已知问题**：Next.js 重建会更新静态资源清单的构建 ID。
+- **测试结果**：`npm run build` 编译、类型检查、4 个静态页面生成和导出成功；`b90dd53` CI 成功。
+- **演示命令**：`npm --prefix web run build`。
+
 ## 2026-12-15 双 SSH 节点与 PR 实测
 
 - **已实现**：默认要求 API 和 Git 认证；Job 令牌仅允许读取对应仓库，Smart HTTP 隐藏内部引用。`doctor` 检查真实写入、Git 退出码、HTTP 和嵌入资源。服务器登记后保持 pending，经固定指纹的 SSH `node.info` 探测后才标为 ready 并写入能力审计。演示推送含 Dockerfile 的示例服务，通过两个独立 sshd 容器验证工作机和部署机，在工作机检出 PR 分支、匹配提交 SHA 并执行 `test_health.py`。

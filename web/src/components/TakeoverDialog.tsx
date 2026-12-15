@@ -12,7 +12,8 @@ export type TakeoverPreview = {
 };
 
 export type TakeoverAction = { preview: TakeoverPreview } & (
-  { kind: "acquire" } | { kind: "return" | "release"; lease: { id: string; holder: string; expires_at: string } }
+  | { kind: "acquire" }
+  | { kind: "return" | "release"; lease: { id: string; holder: string; expires_at: string }; discard?: boolean }
 );
 
 const outcome = {
@@ -127,6 +128,9 @@ export default function TakeoverDialog({
             {acquire && <p>{tr("takeoverEffect")}</p>}
             {acquire && preview.attempt && (
               <p className="rounded-lg bg-[var(--warn-soft)] p-3">{tr("takeoverDiscard")}</p>
+            )}
+            {!acquire && (action.discard || preview.attempt) && (
+              <p className="rounded-lg bg-[var(--warn-soft)] p-3">{tr("workspaceDiscard")}</p>
             )}
             <p className="j-muted">
               {force ? tr("releaseTakeoverReason", action.lease.holder) : tr(outcome[preview.return_state])}

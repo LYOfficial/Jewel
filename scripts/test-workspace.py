@@ -145,6 +145,7 @@ try:
     result = api(commit, submit)
     returned = result['takeover']
     human = returned['commit_id']
+    assert returned['workspace_attempt'] == workspace['attempt']
     assert returned['status'] == 'returned' and returned['diff_summary'] == 'test_health.py +1 -1'
     assert git('log', '-1', '--format=%an|%cn|%s|%P', human) == f'admin|admin|Verify the health test|{base}'
     assert git('show', human + ':test_health.py') == edited.strip()
@@ -161,6 +162,7 @@ assert api(run)['rework_count'] == 0 and api(run)['state'] == 'Reviewing'
 first, second = events_of('agent.checkout')
 assert first['attempt'] != second['attempt'] and [first['data']['base'], second['data']['base']] == [base, human]
 record, = events_of('workspace.committed')
+assert api(lock)['takeover'] == returned
 assert record['commit_id'] == human and record['attempt'] == first['attempt']
 published, = events_of('agent.published')
 checkpoint, = events_of('checkpoint.appended')

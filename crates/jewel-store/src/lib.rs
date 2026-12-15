@@ -161,6 +161,8 @@ pub struct RunTakeoverRecord {
     pub note: Option<String>,
     pub commit_id: Option<String>,
     pub diff_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_attempt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -3233,7 +3235,7 @@ impl Store {
         self.run(run_id).await?;
         Ok(sqlx::query_as(
             "SELECT id, run_id, holder, CASE WHEN status='active' AND expires_at<=CURRENT_TIMESTAMP THEN 'expired' ELSE status END status,
-             expires_at, acquired_at, returned_at, note, commit_id, diff_summary FROM run_takeovers WHERE run_id = ? ORDER BY rowid DESC LIMIT 1",
+             expires_at, acquired_at, returned_at, note, commit_id, diff_summary, workspace_attempt FROM run_takeovers WHERE run_id = ? ORDER BY rowid DESC LIMIT 1",
         )
         .bind(run_id)
         .fetch_optional(&self.pool)
@@ -3924,6 +3926,11 @@ mod tests {
         assert_eq!(returned.status, "returned");
         assert_eq!(returned.note.as_deref(), Some("reviewed"));
         assert_eq!(returned.commit_id.as_deref(), Some("abc123"));
+        assert!(returned.workspace_attempt.is_none());
+        assert_eq!(
+            store.run_takeover(&run.id).await.unwrap().unwrap(),
+            returned
+        );
         assert_eq!(store.run(&run.id).await.unwrap().state, "Working");
         let events = store.run_events(&run.id).await.unwrap();
         assert_eq!(events.last().unwrap().state, "Working");
@@ -4680,6 +4687,8 @@ mod tests {
             )
             .await?;
             assert_eq!(result.commit_id.as_deref(), Some(revision));
+            assert_eq!(result.workspace_attempt.as_ref(), Some(&claim.attempt));
+            assert_eq!(store.run_takeover("live").await?.unwrap(), result);
             assert!(with_request_actor(
                 actor.clone(),
                 store.return_workspace(&claim, input(), |_, _| panic!())
@@ -4713,6 +4722,21 @@ mod tests {
                 .await?
         );
         assert!(store.pending_handoff("live").await?.is_none());
+        assert_eq!(
+            store
+                .run_takeover("live")
+                .await?
+                .unwrap()
+                .commit_id
+                .as_deref(),
+            Some("human2")
+        );
+        assert!(store
+            .run_takeover("live")
+            .await?
+            .unwrap()
+            .workspace_attempt
+            .is_some());
         let run = store.run("live").await?;
         assert_eq!((run.state.as_str(), run.rework_count), ("Reviewing", 0));
         assert_eq!(store.pull_requests().await?.len(), 1);

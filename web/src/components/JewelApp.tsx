@@ -31,6 +31,7 @@ import { RunPanels, type RunTab } from "./RunPanels";
 import { collectTools } from "./toolHistory";
 import type { GroupEventData } from "./GroupHistory";
 import type { TakeoverAction, TakeoverPreview } from "./TakeoverDialog";
+import type { Workspace } from "./WorkspaceEditor";
 import type { Anchor, DiffFile, Review } from "./ReviewDiff";
 import { PersonalKeys } from "./PersonalKeys";
 import { InstallApp, useInstallApp } from "./InstallApp";
@@ -47,6 +48,7 @@ const VirtualLog = lazy(() =>
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
 const RunGuidance = lazy(() => import("./RunGuidance"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
+const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
 const RepoFile = lazy(() => import("./RepoFile"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
@@ -132,6 +134,7 @@ type RunTakeover = {
   note?: string | null;
   commit_id?: string | null;
   diff_summary?: string | null;
+  workspace_attempt?: string;
 };
 type Job = {
   id: string;
@@ -250,14 +253,16 @@ type DataState = {
   users: User[];
   organizations: { id: string; slug: string; name: string }[];
 };
-type DetailState = {
-  run: Run;
-  events: RunEvent[];
-  stream?: ReplayState;
-  jobs: Job[];
-  takeover: RunTakeover | null;
-  refreshError?: Error;
-} | null;
+type LeaseState = { takeover: RunTakeover | null; workspace?: Workspace };
+type DetailState =
+  | (LeaseState & {
+      run: Run;
+      events: RunEvent[];
+      stream?: ReplayState;
+      jobs: Job[];
+      refreshError?: Error;
+    })
+  | null;
 type MergePool = {
   run_id: string | null;
   state?: string;
@@ -1876,6 +1881,12 @@ function RunDetailPage({
   const takeoverActive = takeover?.status === "active";
   const preview = run.takeover_preview;
   const [handoff, setHandoff] = useState<TakeoverAction>();
+  const [editing, setEditing] = useState<Workspace>();
+  const verifiedCommit = takeover?.status === "returned" && takeover.workspace_attempt && takeover.commit_id;
+  const workspace =
+    takeoverActive && takeover.holder === data.identity?.user.username && detail.workspace?.takeover_id === takeover.id
+      ? detail.workspace
+      : undefined;
   const isAuto = task?.merge_policy === "auto";
   const admin = !!data.identity?.is_superadmin;
   const workers = data.servers.filter((s) => s.role === "worker" && (admin || s.permissions?.can_use));
@@ -1946,6 +1957,12 @@ function RunDetailPage({
             {!task && <p className="mt-1 text-sm text-[var(--muted)]">{tr("noLinkedTask")}</p>}
           </div>
           <div className="j-run-actions flex flex-wrap gap-2 self-center">
+            {workspace && (
+              <button className="j-btn j-btn-sm j-btn-primary" disabled={busy} onClick={() => setEditing(workspace)}>
+                <Icon name="file" size={15} />
+                {tr("workspaceEdit")}
+              </button>
+            )}
             {canDispatch && (
               <button
                 className="j-btn j-btn-sm j-btn-primary"
@@ -1973,7 +1990,7 @@ function RunDetailPage({
                 <button
                   className="j-btn j-btn-sm j-btn-warn"
                   disabled={busy}
-                  onClick={() => setHandoff({ kind: "return", lease: takeover, preview })}
+                  onClick={() => setHandoff({ kind: "return", lease: takeover, preview, discard: !!workspace })}
                 >
                   {tr("returnWorkspace")}
                 </button>
@@ -2082,12 +2099,19 @@ function RunDetailPage({
             </span>
           </p>
         )}
-        {takeover?.status === "returned" && takeover.note && (
+        {takeover?.status === "returned" && (takeover.note || verifiedCommit) && (
           <details className="mt-3 rounded-[10px] bg-[var(--bg2)] px-3 py-2 text-sm">
             <summary className="cursor-pointer">
               {tr("handoffHistory", takeover.holder, time(takeover.returned_at ?? undefined))}
             </summary>
             <p className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap">{takeover.note}</p>
+            {verifiedCommit && (
+              <pre className="mt-2 max-h-40 overflow-auto text-xs">
+                {verifiedCommit}
+                {"\n"}
+                {takeover.diff_summary}
+              </pre>
+            )}
           </details>
         )}
         {run.state === "Paused" && (takeover?.status === "released" || takeover?.status === "expired") && (
@@ -2138,6 +2162,24 @@ function RunDetailPage({
         models={models}
       />
       <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} />
+      {editing && (
+        <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
+          <WorkspaceEditor
+            session={editing}
+            current={workspace}
+            receipt={
+              takeover?.id === editing.takeover_id && takeover.workspace_attempt === editing.attempt
+                ? verifiedCommit || undefined
+                : undefined
+            }
+            run={run.id}
+            api={api}
+            refresh={refreshTakeover}
+            close={() => setEditing(undefined)}
+            events={events}
+          />
+        </Suspense>
+      )}
       {handoff && (
         <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
           <TakeoverDialog
@@ -5534,13 +5576,20 @@ function Application() {
         const [run, jobs, takeover] = await Promise.all([
           api<Run>(url, { signal }),
           api<{ items: Job[] }>(`${url}/jobs`, { signal }),
-          api<{ takeover: RunTakeover | null }>(`${url}/takeover`, { signal }),
+          api<LeaseState>(`${url}/takeover`, { signal }),
         ]);
         if (!signal?.aborted && runVersion.current === version) {
           setData((current) => ({ ...current, runs: current.runs.map((item) => (item.id === id ? run : item)) }));
           setDetail((current) =>
             current?.run.id === id
-              ? { ...current, run, jobs: jobs.items, takeover: takeover.takeover, refreshError: undefined }
+              ? {
+                  ...current,
+                  run,
+                  jobs: jobs.items,
+                  takeover: takeover.takeover,
+                  workspace: takeover.workspace,
+                  refreshError: undefined,
+                }
               : current,
           );
         }
@@ -5648,7 +5697,7 @@ function Application() {
             api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }),
             api<Run>(url, { signal: initial }),
             api<{ items: Job[] }>(`${url}/jobs`, { signal: initial }),
-            api<{ takeover: RunTakeover | null }>(`${url}/takeover`, { signal: initial }),
+            api<LeaseState>(`${url}/takeover`, { signal: initial }),
           ]);
           if (signal.aborted) return;
           if (
@@ -5660,7 +5709,13 @@ function Application() {
             !("takeover" in takeover)
           )
             throw new ApiError("Failed to fetch", 0);
-          setDetail({ run, events: items, jobs: jobs.items, takeover: takeover.takeover });
+          setDetail({
+            run,
+            events: items,
+            jobs: jobs.items,
+            takeover: takeover.takeover,
+            workspace: takeover.workspace,
+          });
           stop = subscribe<RunEvent>(
             `${url}/events/stream`,
             items.at(-1)?.sequence ?? -1,

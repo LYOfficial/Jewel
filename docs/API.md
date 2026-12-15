@@ -217,6 +217,8 @@ For a checked takeover of a running single Agent, poll `GET /api/v1/runs/{id}/ta
 
 `POST /api/v1/runs/{id}/takeover/commit` commits selected files **and returns the lease**. Send the current `workspace` fields, `files` (map of 1–16 paths to exact SHA-256 values), a single-line `message` (1–500 UTF-8 bytes) and optional `note` (≤20000 bytes). The server re-reads the selected files, checks their digests, and derives the author, parent and line statistics. Empty changes, binary files and unsupported inputs return 422. A stale selection, lease or branch returns 409. Success returns `{takeover,files}` with the human commit ID in `takeover.commit_id`. On an uncertain response check the takeover and `workspace.committed` event before retrying. Unselected edits are discarded.
 
+The commit transaction sets `takeover.workspace_attempt` to the exact worker attempt. It remains available on the latest takeover after publication. On a lost reply, match both the lease ID and this attempt before displaying the recorded commit; another tab could have returned the same lease, so verify the contents. A legacy `commit_id` or `diff_summary` without `workspace_attempt` is self-reported, not a commit receipt. Old records are not inferred from log messages.
+
 Only the new dispatch can adopt the recorded private commit. There is no immediate push to the PR branch. Successful Agent publication makes the human commit its parent and appends one checkpoint. Rework still compares against the original PR head. A plain return cannot select a Git parent. Reviewers see the combined patch, not the handoff prompt.
 
 ### Worktree playback

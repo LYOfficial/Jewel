@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Server grants, personal repository boundaries and first sign-in on a disposable instance."""
+import hashlib
 import json
 import os
 import runpy
@@ -100,6 +101,179 @@ def check_guidance(directory, base, member, worker, user, manager, alice):
     print('Guidance: mobile role selection, three locales, idempotency, authorization, stale drafts and replay OK')
 
 
+def check_workspace_editor(member, base, lease, first):
+    # Browser contract only: the local test worker has no SSH service. The
+    # Compose suite checks the actual checkout, Git parent and reviewer.
+    page = member.context.new_page()
+    errors, commits = [], []
+    page.on('pageerror', lambda e: errors.append(str(e)))
+    endpoint = base + '/api/v1/' + lease
+    active = dict(takeover_id=first['id'], attempt='current', base='a'*40)
+    state = dict(takeover=first, workspace=active)
+    receipt = dict(first, status='returned', workspace_attempt=active['attempt'], commit_id='b'*40,
+                   diff_summary='说明.md +1 -0', note='继续执行')
+    url = base + '/#/run/' + first['run_id']
+    original = {'src/demo.py': 'return 1\r\n', '说明.md': None}
+    files = {'src/demo.py': 'return 2\r\n', '说明.md': '确认修改\n'}
+
+    def digest(name):
+        return hashlib.sha256(files[name].encode()).hexdigest()
+
+    def respond(route):
+        if route.request.url == endpoint:
+            return route.fulfill(json=state)
+        body = route.request.post_data_json
+        assert all(body[k] == active[k] for k in ('takeover_id', 'attempt'))
+        name = body.get('path')
+        if route.request.url.endswith('/list'):
+            items = ([dict(name='demo.py', directory=False)] if name == 'src' else
+                     [dict(name='src', directory=True), dict(name='说明.md', directory=False)])
+            return route.fulfill(json=dict(path=name, items=items, truncated=False))
+        if route.request.url.endswith('/commit'):
+            commits.append(body)
+            if len(commits) == 1:
+                return route.fulfill(status=409, json={'error': 'workspace_changed'})
+            state.clear()
+            state.update(takeover=receipt)
+            if len(commits) == 2:
+                return route.abort('connectionreset')
+            return route.fulfill(json=dict(takeover=receipt, files=[]))
+        if name not in files:
+            return route.fulfill(status=422, json={'error': 'workspace_file_unavailable'})
+        if 'content' in body:
+            if body['expected_sha256'] != digest(name):
+                return route.fulfill(status=409, json={'error': 'workspace_changed'})
+            files[name] = body['content']
+            return route.fulfill(json=dict(path=name, content=files[name], sha256=digest(name)))
+        assert body['compare']
+        route.fulfill(json=dict(path=name, content=files[name], sha256=digest(name),
+                                base=active['base'], original=original[name]))
+
+    page.route(endpoint + '**', respond)
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.goto(url)
+    page.get_by_role('button', name=m['workspaceEdit']).click()
+    dialog = page.locator('dialog.j-workspace')
+
+    def button(key):
+        return dialog.get_by_role('button', name=m[key], exact=True)
+
+    def snap(width, height):
+        page.set_viewport_size(dict(width=width, height=height))
+        assert dialog.evaluate('el=>el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().bottom<=innerHeight')
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(folder) / f'workspace-{width}.png')
+
+    dialog.get_by_label(m['workspacePath']).fill('missing')
+    button('workspaceOpen').click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['workspaceUnavailable'])
+    dialog.get_by_role('button', name='说明.md').click()
+    include = dialog.get_by_role('checkbox', name=m['workspaceSelect'])
+    include.check()
+    dialog.get_by_role('button', name='src', exact=True).click()
+    dialog.get_by_role('button', name='demo.py', exact=True).click()
+    field = dialog.locator('.cm-content')
+    expect(field).to_contain_text('return 2')
+    button('editPreview').click()
+    expect(dialog.locator('.cm-deletedChunk')).to_contain_text('return 1')
+    button('editBack').click()
+    field.click()
+    page.keyboard.press('Control+Home')
+    page.keyboard.press('End')
+    page.keyboard.insert_text('0')
+    expect(field).to_contain_text('return 20')
+    expect(include).to_be_disabled()
+    page.once('dialog', lambda d: d.dismiss())
+    page.keyboard.press('Escape')
+    expect(field).to_contain_text('return 20')
+    files['src/demo.py'] = 'return 3\r\n'
+    button('workspaceSave').click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['workspaceConflict'])
+    expect(field).to_contain_text('return 20')
+    page.once('dialog', lambda d: d.accept())
+    button('workspaceReopen').click()
+    expect(field).to_contain_text('return 3')
+    field.click()
+    page.keyboard.press('Control+Home')
+    page.keyboard.press('End')
+    page.keyboard.insert_text('1')
+    button('workspaceSave').click()
+    expect(dialog.get_by_text(m['workspaceSaved'])).to_be_visible()
+    assert files['src/demo.py'] == 'return 31\r\n'
+    include.check()
+    dialog.locator('textarea').fill('继续执行')
+    title = dialog.locator('aside input')
+    title.fill('测'*167)
+    expect(button('workspaceReview')).to_be_disabled()
+    title.fill('人工校对')
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        page.evaluate('lang=>window.dispatchEvent(new StorageEvent("storage",{key:"jewel_locale",newValue:lang}))', lang)
+        catalog = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(dialog.locator('h2')).to_have_text(catalog['workspaceEdit'])
+        expect(title).to_have_value('人工校对')
+    snap(1440, 900)
+    page.evaluate('document.documentElement.dataset.theme="dark"')
+    snap(375, 812)
+    expect(button('workspaceReview')).to_be_disabled()
+    expect(field).to_have_attribute('contenteditable', 'false')
+    page.set_viewport_size(dict(width=960, height=768))
+    button('workspaceReview').click()
+    expect(button('editBack')).to_be_focused()
+    expect(field).to_have_attribute('contenteditable', 'false')
+    expect(field).to_contain_text('确认修改')
+    dialog.get_by_role('button', name='src/demo.py').click()
+    expect(field).to_contain_text('return 31')
+    expect(dialog.locator('.cm-deletedChunk')).to_contain_text('return 1')
+    snap(960, 768)
+    page.keyboard.press('Escape')
+    assert not commits
+    button('workspaceReview').click()
+    button('workspaceCommit').click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['workspaceConflict'])
+    assert commits == [dict(active, files={k: digest(k) for k in files}, note='继续执行', message='人工校对')]
+    button('editBack').click()
+    expect(title).to_have_value('人工校对')
+    state.pop('workspace')
+    page.context.set_offline(True)
+    page.context.set_offline(False)
+    expect(dialog.get_by_role('alert')).to_have_text(m['workspaceLost'], timeout=15000)
+    expect(button('workspaceReview')).to_be_disabled()
+    expect(field).to_have_attribute('contenteditable', 'false')
+    expect(title).to_have_value('人工校对')
+    page.once('dialog', lambda d: d.accept())
+    button('close').click()
+    for lost in [True, False]:
+        state.update(takeover=first, workspace=active)
+        page.set_viewport_size(dict(width=390, height=844))
+        page.reload()
+        page.get_by_role('button', name=m['workspaceEdit']).click()
+        dialog.get_by_role('button', name='说明.md').click()
+        include.check()
+        title.fill('人工校对')
+        dialog.locator('textarea').fill('继续执行')
+        button('workspaceReview').click()
+        snap(390, 844)
+        button('workspaceCommit').click()
+        if lost:
+            expect(dialog.get_by_text(m['workspaceReceipt'].format(receipt['commit_id']))).to_be_visible()
+            expect(button('workspaceCommit')).to_be_disabled()
+            button('editBack').click()
+            expect(title).to_have_value('人工校对')
+            page.once('dialog', lambda d: d.accept())
+            button('close').click()
+        expect(dialog).to_have_count(0)
+        page.locator('summary').filter(has_text='alice').click()
+        expect(page.locator('details pre').filter(has_text=receipt['commit_id'])).to_contain_text(receipt['diff_summary'])
+    assert len(commits) == 3 and all(c['files'] == {'说明.md': digest('说明.md')} for c in commits[1:])
+    del receipt['workspace_attempt']
+    page.reload()
+    page.locator('summary').filter(has_text='alice').click()
+    expect(page.locator('details pre').filter(has_text=receipt['commit_id'])).to_have_count(0)
+    page.close()
+    assert not errors, errors
+    print('Workspace UI: changed and new files, CRLF, 409 drafts, selection, review, lost lease and three locales OK')
+
+
 def check_takeover(directory, base, admin_page, member, path, admin, user, static, audit_user, alice):
     lease = path + '/takeover'
     url = base + '/#/run/' + path.split('/')[1]
@@ -138,6 +312,8 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
     assert created.value.status == 201 and first['holder'] == 'alice'
     assert not api(path, token=user)['can_resume']
     expect(member.get_by_role('button', name=m['returnWorkspace'])).to_be_visible()
+    expect(member.get_by_role('button', name=m['workspaceEdit'])).to_have_count(0)
+    check_workspace_editor(member, base, lease, first)
     expect(member.get_by_role('button', name=m['releaseTakeover'])).to_have_count(0)
     member.get_by_role('button', name=m['returnWorkspace']).click()
     dialog.get_by_role('textbox').fill('保留旧交接草稿')

@@ -20,6 +20,18 @@ pub struct WorkspaceReturn<'a> {
 }
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+    // Only the commit transaction records an attempt. Older clients may have
+    // supplied commit_id and diff_summary on an ordinary return.
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_takeovers') WHERE name='workspace_attempt')",
+    )
+    .fetch_one(pool)
+    .await?
+    {
+        sqlx::query("ALTER TABLE run_takeovers ADD COLUMN workspace_attempt TEXT")
+            .execute(pool)
+            .await?;
+    }
     sqlx::query("CREATE TABLE IF NOT EXISTS pending_handoffs(
         run_id TEXT PRIMARY KEY REFERENCES agent_dispatch(run_id), takeover_id TEXT UNIQUE NOT NULL REFERENCES run_takeovers(id),
         original TEXT NOT NULL, revision TEXT NOT NULL)").execute(pool).await?;
@@ -102,6 +114,12 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         pin(&branch, &original)?;
+        sqlx::query("UPDATE run_takeovers SET workspace_attempt=? WHERE id=? AND run_id=?")
+            .bind(&claim.attempt)
+            .bind(lease)
+            .bind(run)
+            .execute(&mut *tx)
+            .await?;
         let event = serde_json::json!({"kind":"workspace.committed","takeover_id":lease,"attempt":claim.attempt,
             "actor":actor,"holder":holder,"base":base,"commit_id":revision,"diff_summary":summary});
         Self::lease_event(&mut tx, run, &event, &actor).await?;

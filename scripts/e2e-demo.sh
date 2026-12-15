@@ -320,6 +320,29 @@ wait_job
 api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
 review comment /hold
 api_curl -fsS "$pr_api/merge-pool" | grep -q '"held":true'
+workflow=$(api_curl -fsS "$pr_api/checks" | python3 -c 'import json,sys
+v=json.load(sys.stdin); path=".github/workflows/ci.yml"
+assert not v["workflow_changed"] and not v["items"] and v["workflows"]==[dict(path=path,matches=True,reason=None)],v
+assert [v["source_oid"],v["target_oid"]]==sys.argv[1:]
+print(json.dumps(dict(path=path,source_oid=sys.argv[1],target_oid=sys.argv[2])))' "$source" "$base")
+jobs=$(api_curl -fsS -H 'content-type: application/json' -d "$workflow" "$pr_api/checks")
+for index in 0 1 2; do
+  wait_job "$index"
+  test "$(printf '%s' "$job" | json_field '["attempts"]')" = 1
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+tokens=["first-check-passed","second-check-passed","both-checks-passed"]
+assert [k for k in tokens if k in out]==[tokens[int(sys.argv[1])]],out
+if sys.argv[1]!="2": assert sys.argv[2] in out,out' "$index" "$source"
+done
+check_matrix_results() {
+  api_curl -fsS "$pr_api/checks" | python3 -c 'import json,sys
+v=json.load(sys.stdin); checks=v["items"]
+assert [v["source_oid"],v["target_oid"]]==sys.argv[1:]
+assert len(checks)==3 and all(c["state"]=="succeeded" and c["finished_at"] for c in checks),checks' "$source" "$base"
+}
+check_matrix_results
+echo 'Repository CI: distinct matrix commands on SSH, pinned revision, conditional steps and dependent report OK'
 # The second PR starts before the version field exists. Its required command
 # can only pass after a fresh review and a checkout containing both changes.
 docs_task=$(api_curl -fsS -H 'content-type: application/json' \
@@ -330,6 +353,8 @@ confirm_pool "$docs_run"
 dispatch "$docs_run"
 docs_change=$(wait_review 1)
 docs_pr=$(printf '%s' "$docs_change" | json_field '["pull_request_id"]')
+api_curl -fsS "$BASE_URL/api/v1/pull-requests/$docs_pr/checks" | python3 -c 'import json,sys
+v=json.load(sys.stdin); assert not v["items"] and not v["workflows"][0]["matches"],v'
 echo "[8/16] create a conflicting change against the same base before merge"
 # Both PRs must start at the original base. Merge the first one only after
 # the parallel Agent has published its independent change to the same line.
@@ -389,6 +414,7 @@ assert [(r["reviewer"],r["target_oid"]) for r in approvals if r not in agents]==
 echo "[9/16] verify automatic merge, post-merge SSH delivery and live HTTP health"
 review comment /unhold
 wait_auto_merge "$run_id" 1
+check_matrix_results
 parents=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)
 test "$parents" = "$base $source" || { echo "Expected parents $base $source, got $parents" >&2; fail "${LINENO:-1}"; }
 revision=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse refs/heads/main)
@@ -472,18 +498,6 @@ test "$(printf '%s' "$job" | json_field '["attempts"]')" = 2
 api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys; out="".join(x["content"] for x in json.load(sys.stdin)["items"]); assert "retrying" in out and "[REDACTED]health version OK" in out and "mask-example" not in out'
 docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
 echo 'Postsubmit private checkout, clean retry, split log masking and workspace cleanup OK'
-
-workflow=$(git -C "$demo_dir" show "$base:.github/workflows/ci.yml" | python3 -c 'import json,sys; print(json.dumps(dict(workflow=sys.stdin.read())))')
-jobs=$(api_curl -fsS -H 'content-type: application/json' -d "$workflow" "$BASE_URL/api/v1/runs/$run_id/jobs")
-for index in 0 1 2; do
-  wait_job "$index"
-  test "$(printf '%s' "$job" | json_field '["attempts"]')" = 1
-  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
-out="".join(x["content"] for x in json.load(sys.stdin)["items"])
-tokens=["first-check-passed","second-check-passed","both-checks-passed"]
-assert [k for k in tokens if k in out]==[tokens[int(sys.argv[1])]],out' "$index"
-done
-echo 'Repository CI file: distinct matrix commands on SSH, conditional steps and dependent report OK'
 
 echo "Escalate the parallel Agent's Git conflict for manual resolution"
 source=$(printf '%s' "$parallel_change" | json_field '["source_oid"]')

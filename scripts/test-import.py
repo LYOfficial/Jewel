@@ -201,6 +201,10 @@ def exercise(directory, admin):
         pulls = [p for p in api('pull-requests', token=admin)['items'] if p['source_provider'] == provider]
         assert sorted((p['original_number'], p['state']) for p in pulls) == [('8', 'merged')]*2 + [('9', 'open')]*2
         assert api('notifications', token=admin)['total'] == 0
+        for pull in pulls:
+            check = 'pull-requests/' + pull['id'] + '/checks'
+            api(check, token=admin, status=409)
+            api(check, dict(path='.github/workflows/ci.yml', source_oid='1'*40, target_oid='2'*40), admin, 409)
         pr = 'pull-requests/' + next(p['id'] for p in pulls if p['original_number'] == '8')
         assert len(api(pr + '/history', token=admin)['items']) == (3 if provider == 'github' else 1)
         api(pr + '/merge', {}, admin, 409)

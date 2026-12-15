@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 mod plan;
+mod triggers;
 pub use plan::{build_job_plan, WorkflowJobPlan};
+pub use triggers::{changed_paths_match, Triggers};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum JobKind {
@@ -20,7 +22,7 @@ pub enum JobKind {
 pub struct Workflow {
     pub name: Option<String>,
     #[serde(rename = "on")]
-    pub triggers: Option<serde_yaml::Value>,
+    pub triggers: Option<Triggers>,
     pub jobs: BTreeMap<String, Job>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -126,7 +128,9 @@ pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
     if workflow.jobs.len() > 256 {
         return Err(WorkflowError::TooManyJobs);
     }
-    validate_triggers(workflow.triggers.as_ref())?;
+    if let Some(triggers) = &workflow.triggers {
+        triggers.validate()?;
+    }
     if workflow.permissions.is_some() {
         return Err(WorkflowError::InvalidYaml(
             "permissions are not supported".into(),
@@ -204,40 +208,6 @@ pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
         }
     }
     Ok(workflow)
-}
-
-fn validate_triggers(value: Option<&serde_yaml::Value>) -> Result<(), WorkflowError> {
-    let Some(value) = value else {
-        return Ok(());
-    };
-    let allowed = [
-        "push",
-        "pull_request",
-        "workflow_dispatch",
-        "schedule",
-        "jewel.merged",
-        "jewel.run",
-    ];
-    let keys: Vec<&str> = match value {
-        serde_yaml::Value::String(name) => vec![name.as_str()],
-        serde_yaml::Value::Mapping(mapping) => mapping
-            .keys()
-            .filter_map(serde_yaml::Value::as_str)
-            .collect(),
-        serde_yaml::Value::Sequence(items) => {
-            items.iter().filter_map(serde_yaml::Value::as_str).collect()
-        }
-        serde_yaml::Value::Null => return Ok(()),
-        _ => {
-            return Err(WorkflowError::InvalidYaml(
-                "workflow trigger must be a string, list, or map".into(),
-            ))
-        }
-    };
-    if let Some(name) = keys.into_iter().find(|name| !allowed.contains(name)) {
-        return Err(WorkflowError::UnsupportedTrigger(name.to_owned()));
-    }
-    Ok(())
 }
 
 /// Return jobs in deterministic dependency order and reject cycles.
@@ -451,36 +421,6 @@ fn expand_matrix(
         })
         .filter(|instance| seen.insert(instance.key.clone()))
         .collect())
-}
-
-pub fn changed_paths_match(patterns: &[String], changed_paths: &[String]) -> bool {
-    if patterns.is_empty() {
-        return true;
-    }
-    changed_paths.iter().any(|path| {
-        patterns.iter().any(|pattern| {
-            let pattern = pattern.replace("**", "*");
-            wildcard_match(&pattern, path)
-        })
-    })
-}
-
-fn wildcard_match(pattern: &str, value: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == value;
-    }
-    if !value.starts_with(parts[0]) || !value.ends_with(parts[parts.len() - 1]) {
-        return false;
-    }
-    let mut cursor = parts[0].len();
-    for part in parts.iter().skip(1).take(parts.len().saturating_sub(2)) {
-        let Some(offset) = value[cursor..].find(part) else {
-            return false;
-        };
-        cursor += offset + part.len();
-    }
-    true
 }
 
 pub fn workflow_paths() -> [&'static str; 3] {

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: Health checks
-on: workflow_dispatch
+on:
+  pull_request:
+    paths: ['**/*.py']
+  workflow_dispatch:
 jobs:
   verify:
     strategy:
@@ -12,6 +15,7 @@ jobs:
       MODE: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v7
+      - run: test -z "${GIT_CONFIG_VALUE_0:-}${JEWEL_API_TOKEN:-}" && git rev-parse HEAD
       - if: matrix.variant == 'normal'
         run: test "$MODE" = normal && python3 -c 'import health; assert health.health()["status"] == "ok"' && echo first-check-passed
       - if: ${{ matrix.variant == 'isolated' }}

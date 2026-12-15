@@ -74,6 +74,7 @@ mod relay;
 mod releases;
 mod reviewer;
 mod server_access;
+mod workflow_checks;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -285,6 +286,10 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/pull-requests/{id}", get(get_pull_request))
         .route("/api/v1/pull-requests/{id}/diff", get(pull_request_diff))
+        .route(
+            "/api/v1/pull-requests/{id}/checks",
+            get(workflow_checks::list).post(workflow_checks::dispatch),
+        )
         .route(
             "/api/v1/pull-requests/{id}/reviews",
             get(list_reviews).post(create_review),
@@ -2875,6 +2880,16 @@ async fn create_run_jobs(
     auth: server_access::Session,
     Json(request): Json<CreateRunJobsRequest>,
 ) -> impl IntoResponse {
+    enqueue_workflow(store, run_id, auth, request, None).await
+}
+
+async fn enqueue_workflow(
+    store: Store,
+    run_id: String,
+    auth: server_access::Session,
+    request: CreateRunJobsRequest,
+    source: Option<jewel_store::CheckSource>,
+) -> Response {
     let delegated_by = server_access::member(&auth).map(|u| u.user.id.as_str());
     if delegated_by.is_some() && request.trust_level != "presubmit" {
         return store_error(StoreError::Forbidden);
@@ -2889,7 +2904,7 @@ async fn create_run_jobs(
                 .into_response()
         }
     };
-    let plan = match build_job_plan(&workflow) {
+    let mut plan = match build_job_plan(&workflow) {
         Ok(plan) => plan,
         Err(error) => {
             return (
@@ -2899,6 +2914,11 @@ async fn create_run_jobs(
                 .into_response()
         }
     };
+    if let Some(check) = &source {
+        if let Err(error) = workflow_checks::pin_plan(&mut plan, check, &run_id) {
+            return store_error(error);
+        }
+    }
     if !matches!(
         request.trust_level.as_str(),
         "presubmit" | "postsubmit" | "periodic"
@@ -2975,7 +2995,10 @@ async fn create_run_jobs(
             )
         })
         .collect::<Vec<_>>();
-    match store.create_jobs_for(&jobs, delegated_by).await {
+    match store
+        .enqueue_jobs(&jobs, delegated_by, source.as_ref())
+        .await
+    {
         Ok(created) => (
             StatusCode::CREATED,
             Json(json!({"workflow": workflow_name, "items": created})),
@@ -3348,6 +3371,15 @@ async fn execute_job(
     if let Err(response) = merge_pool::allow_manual_job(&store, &id).await {
         return response;
     }
+    match store.is_workflow_check(&id).await {
+        Ok(true) => {
+            return store_error(StoreError::InvalidTransition(
+                "repository checks use the committed plan".into(),
+            ))
+        }
+        Err(error) => return store_error(error),
+        Ok(false) => (),
+    }
     let job = match store.job(&id).await {
         Ok(job) => job,
         Err(error) => return store_error(error),
@@ -3667,6 +3699,11 @@ async fn run_job_steps(
             // an ancestor of the Agent branch. Ordinary checkouts stay narrow.
             if argv.get(3).map(String::as_str) != Some("merge") {
                 clone.push("--single-branch".into());
+            }
+            // The branch may have advanced since dispatch. Only materialize the
+            // requested commit, after the temporary clone grant has been revoked.
+            if argv.get(3).is_some_and(|mode| mode == "pinned") {
+                clone.push("--no-checkout".into());
             }
             if !reference.is_empty() {
                 clone.extend(["--branch".into(), reference]);

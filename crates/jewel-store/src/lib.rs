@@ -55,9 +55,11 @@ mod server_access;
 pub use server_access::ServerGrant;
 mod ssh_keys;
 mod task_runs;
+mod workflow_checks;
 pub use reviewer::ReviewClaim;
 pub use ssh_keys::PersonalKey;
 pub use task_runs::TaskPreview;
+pub use workflow_checks::{CheckSource, WorkflowCheck};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -817,6 +819,7 @@ impl Store {
         git_access::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
+        workflow_checks::migrate(&pool).await?;
         handoff::migrate(&pool).await?;
         guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
@@ -2526,6 +2529,15 @@ impl Store {
         jobs: &[(&str, CreateJobInput<'_>)],
         delegated_by: Option<&str>,
     ) -> Result<Vec<JobRecord>, StoreError> {
+        self.enqueue_jobs(jobs, delegated_by, None).await
+    }
+
+    pub async fn enqueue_jobs(
+        &self,
+        jobs: &[(&str, CreateJobInput<'_>)],
+        delegated_by: Option<&str>,
+        source: Option<&CheckSource>,
+    ) -> Result<Vec<JobRecord>, StoreError> {
         let Some((_, first)) = jobs.first() else {
             return Err(StoreError::InvalidValue("empty workflow".into()));
         };
@@ -2570,6 +2582,9 @@ impl Store {
                 .map_err(|_| StoreError::InvalidValue("job step environment".into()))?;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(check) = source {
+            check.validate(&mut tx, first).await?;
+        }
         if let Some(user) = delegated_by {
             server_access::check_run_server(
                 &mut tx,
@@ -2594,6 +2609,9 @@ impl Store {
                 .bind(input.runner_server_id).bind(input.max_attempts).bind(input.runner_server_id.is_none())
                 .bind(delegated_by).bind(if input.skipped {"skipped"} else {"queued"}).bind(input.skipped)
                 .fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+            if let Some(check) = source {
+                check.attach(&mut tx, id, input.job_key).await?;
+            }
             created.push(job);
         }
         tx.commit().await?;

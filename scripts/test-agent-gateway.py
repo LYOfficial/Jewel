@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Offline integration: built Rust server + node RPC + native Python Agent + HTTP fixture."""
 import base64
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -359,7 +360,7 @@ def exercise(directory, provider, node, base):
     skipped = workflow.replace('    strategy:', "    if: matrix.variant != 'normal'\n    strategy:")
     normal, isolated, report = api(jobs, dict(workflow=skipped))['items']
     assert isolated['state'] == 'queued' and json.loads(isolated['required_labels']) == ['linux']
-    assert json.loads(isolated['step_env'])[1] == {'FLAG': '-I', 'MODE': 'isolated'}
+    assert json.loads(isolated['step_env'])[-1] == {'FLAG': '-I', 'MODE': 'isolated'}
     assert 'first-check-passed' not in isolated['commands'] and 'exit 1' not in isolated['commands']
     assert 'second-check-passed' in isolated['commands']
     for item in (normal, report):
@@ -368,6 +369,7 @@ def exercise(directory, provider, node, base):
         expect_error(409, f"jobs/{item['id']}/retry", {})
         expect_error(409, f"jobs/{item['id']}/execute", dict(argv=['true']))
     print('Matrix labels, conditional steps, skipped dependencies and replay refusal OK')
+    test_pr_checks(api, expect_error, directory, task, workflow)
     # Simulate schema unavailability only in this disposable database.
     with sqlite3.connect(directory / 'jewel.db') as db:
         db.execute('ALTER TABLE runs RENAME TO unavailable_runs')
@@ -387,6 +389,77 @@ def exercise(directory, provider, node, base):
     with urlopen(base + '/readyz', timeout=5) as response:
         assert json.load(response) == {'status': 'ready'}
     print('Readiness and metrics detect storage failure and recovery; liveness remains available')
+
+
+def test_pr_checks(api, expect_error, directory, task, workflow):
+    run = api(f"tasks/{task['id']}/runs", {})['id']
+    branch = 'agent/' + run
+    bare = directory / 'repos/acme/demo.git'
+    src = directory / 'pr-checks'
+    src.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(src), '-c', 'user.name=Tester',
+                                        '-c', 'user.email=test@localhost', *args], text=True).strip()
+
+    git('init', '-q', '-b', 'main')
+    ci = '.github/workflows/ci.yml'
+    docs = '.gitea/workflows/docs.yaml'
+    bad = '.jewel/workflows/oops.yml'
+    for path, text in [(ci, workflow), (docs, workflow.replace('**/*.py', 'docs/**')),
+                       (bad, workflow.replace('paths:', 'typo:'))]:
+        (src / path).parent.mkdir(parents=True)
+        (src / path).write_text(text, encoding='utf8')
+    (src / 'old.py').write_text('pass\n')
+    git('add', '.')
+    git('commit', '-qm', 'workflows')
+    git('branch', branch)
+    (src / 'docs').mkdir()
+    (src / 'docs/target.md').write_text('only the target changed this')
+    git('add', '.')
+    git('commit', '-qm', 'target-only edit')
+    target = git('rev-parse', 'HEAD')
+    git('checkout', '-q', branch)
+    git('mv', 'old.py', 'old.txt')
+    (src / ci).write_text('on: pull_request\njobs: {replace: {steps: [{run: echo unreviewed}]}}\n')
+    git('commit', '-qam', 'rename and proposed workflow edit')
+    git('push', '-q', str(bare), 'main', branch)
+    head = git('rev-parse', 'HEAD')
+    pr = api('pull-requests', dict(owner='acme', repository='demo', title='CI', source_branch=branch, target_branch='main'))
+    checks = f"pull-requests/{pr['id']}/checks"
+    preview = api(checks)
+    assert preview['workflow_changed'] and not preview['items']
+    assert {f['path']: f['matches'] for f in preview['workflows']} == {ci: True, docs: False, bad: False}, preview
+    request = dict(path=ci, target_oid=target, source_oid=head)
+    expect_error(409, checks, dict(request, target_oid=head))
+    expect_error(400, checks, dict(request, path=docs))
+    expect_error(400, checks, dict(request, path=bad))
+    expect_error(404, checks, dict(request, path='old.py'))
+    expect_error(422, checks, dict(request, trust_level='postsubmit'))
+    assert not api(checks)['items']
+    rows = api(checks, request)['items']
+    assert len(rows) == 3 and 'unreviewed' not in str(rows)
+    assert all(row['trust_level'] == 'presubmit' for row in rows)
+    assert json.loads(rows[0]['commands'])[:2] == [['__jewel_checkout__', branch, '', 'pinned'], ['git', 'checkout', '--detach', head]]
+    assert rows[0]['job_key'].startswith(json.loads(rows[-1]['needs'])[0] + '[')
+    expect_error(409, checks, request)
+    assert len(api(f'runs/{run}/jobs')['items']) == 3
+    job = 'jobs/' + rows[0]['id']
+    expect_error(409, job + '/execute', dict(argv=['true']))
+    api(job + '/cancel', {})
+    assert api(checks)['items'][0]['state'] == 'cancelled'
+    api(job + '/retry', {})
+    assert api(checks)['items'][0]['state'] == 'queued'
+    git('commit', '--allow-empty', '-qm', 'new PR revision')
+    git('push', '-q', str(bare), branch)
+    assert not api(checks)['items']
+    expect_error(409, checks, request)
+    rows2 = api(checks, dict(request, source_oid=git('rev-parse', 'HEAD')))['items']
+    assert rows2[0]['job_key'] != rows[0]['job_key'] and len(api(checks)['items']) == 3
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        events = db.execute("SELECT event FROM audit_log WHERE event LIKE '%workflow.requested%'").fetchall()
+        assert [json.loads(e)['actor'] for e, in events] == ['api-token'] * 2
+    print('PR checks: target definitions, rename filters, pinned checkout, revision isolation and replay refusal OK')
 
 
 def main():

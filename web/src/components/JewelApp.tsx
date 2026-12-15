@@ -3,7 +3,10 @@
 import {
   useLanguage,
   type Translator,
-  type Message,
+  asError,
+  MessageError,
+  useErrorText,
+  useFeedback,
   LanguagePicker,
   LanguageProvider,
   ApiError,
@@ -201,7 +204,7 @@ type DetailState = {
   events: RunEvent[];
   jobs: Job[];
   takeover: RunTakeover | null;
-  refreshError?: string;
+  refreshError?: Error;
 } | null;
 type MergePool = {
   run_id: string | null;
@@ -216,7 +219,7 @@ type MergePool = {
     tree_oid: string | null;
   };
 };
-type PrDetailState = { pullRequest: PullRequest; reviews: Review[]; pool: MergePool; refreshError?: string } | null;
+type PrDetailState = { pullRequest: PullRequest; reviews: Review[]; pool: MergePool; refreshError?: Error } | null;
 
 const EMPTY_DATA: DataState = {
   identity: null,
@@ -1024,7 +1027,8 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
 
 type Resource<T> = { value?: T; error?: string };
 function useResource<T>(api: Api, url: string | undefined, revision?: string | number): Resource<T> {
-  const [snapshot, setSnapshot] = useState<Resource<T> & { key: string }>({ key: "" });
+  const errorText = useErrorText();
+  const [snapshot, setSnapshot] = useState<{ key: string; value?: T; error?: Error }>({ key: "" });
   const key = JSON.stringify([url, revision]);
   useEffect(() => {
     if (!url) return;
@@ -1035,11 +1039,12 @@ function useResource<T>(api: Api, url: string | undefined, revision?: string | n
         if (!signal.aborted) setSnapshot({ key, value });
       })
       .catch((reason) => {
-        if (!signal.aborted) setSnapshot({ key, error: String(reason) });
+        if (!signal.aborted) setSnapshot({ key, error: asError(reason) });
       });
     return () => controller.abort();
   }, [api, key, url]);
-  return snapshot.key === key ? snapshot : {};
+  if (snapshot.key !== key) return {};
+  return snapshot.error ? { error: errorText(snapshot.error) } : { value: snapshot.value };
 }
 
 type Activity = {
@@ -1402,13 +1407,13 @@ function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onCo
   const [command, setCommand] = useState("");
   const [held, setHeld] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   async function confirm(e: FormEvent) {
     e.preventDefault();
     if (saving) return;
     const args = command.trim().split(/\r?\n/);
     if (!args[0] || args.length > 64 || args.some((a) => !a.trim())) {
-      setError(tr("enterAProgramAndArgumentsOnePer"));
+      setError("enterAProgramAndArgumentsOnePer");
       return;
     }
     if (
@@ -1427,7 +1432,7 @@ function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onCo
       await api(url, { method: "POST", body: JSON.stringify({ command: args, held, confirm: true }) });
       onConfirmed();
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
     } finally {
       setSaving(false);
     }
@@ -1476,6 +1481,7 @@ function RunDetailPage({
   onReturnTakeover: (id: string) => Promise<void>;
 }) {
   const { tr, term, time } = useLanguage();
+  const errorText = useErrorText();
   const { run, events, jobs, takeover } = detail;
   const [busy, setBusy] = useState(false);
   async function act(action: () => Promise<void>) {
@@ -1587,7 +1593,7 @@ function RunDetailPage({
         {detail.refreshError && (
           <p role="alert" className="mt-3 text-sm text-[var(--warn)]">
             {tr("refreshFailedShowingThePreviousResultAnd")}
-            {detail.refreshError}
+            {errorText(detail.refreshError)}
           </p>
         )}
         {task?.mode === "group" &&
@@ -1880,7 +1886,7 @@ function NewPullRequest({
   const choices = branches.value?.items.filter((b) => !b.name.startsWith("agent/")) ?? [];
   const [source, setSource] = useState(initial);
   const [target, setTarget] = useState(repo.default_branch);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const [busy, setBusy] = useState(false);
   const valid = source !== target && [source, target].every((ref) => choices.some((b) => b.name === ref));
   async function create(event: FormEvent<HTMLFormElement>) {
@@ -1903,7 +1909,7 @@ function NewPullRequest({
       });
       onCreated(pr);
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
       setBusy(false);
     }
   }
@@ -2003,8 +2009,8 @@ function RepoCode({
   const [head, setHead] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [commitError, setCommitError] = useState("");
-  const [error, setError] = useState("");
+  const [commitError, setCommitError] = useFeedback();
+  const [error, setError] = useFeedback();
   const [committed, setCommitted] = useState("");
   const [reload, refresh] = useState(0);
   const pendingFile = useRef<AbortController | null>(null);
@@ -2040,7 +2046,7 @@ function RepoCode({
       }
     })()
       .catch((e) => {
-        if (!signal.aborted) setError(String(e));
+        if (!signal.aborted) setError(asError(e));
       })
       .finally(() => {
         if (!signal.aborted) setLoading(false);
@@ -2083,7 +2089,7 @@ function RepoCode({
         setDraft(content);
       }
     } catch (e) {
-      if (!controller.signal.aborted) setError(String(e));
+      if (!controller.signal.aborted) setError(asError(e));
     }
   }
   async function save() {
@@ -2119,7 +2125,7 @@ function RepoCode({
       setEditing(false);
       setCommitted(result.commit_id);
     } catch (e) {
-      setCommitError(String(e));
+      setCommitError(asError(e));
     } finally {
       setBusy(false);
     }
@@ -2308,7 +2314,7 @@ function RepositoryCommits({
   const [refName, setRefName] = useState(defaultBranch);
   const [branches, setBranches] = useState<BranchSummary[]>([]);
   const [items, setItems] = useState<CommitSummary[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFeedback();
   const base = `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
   useEffect(() => {
     void api<{ items: BranchSummary[] }>(`${base}/branches`)
@@ -2316,7 +2322,7 @@ function RepositoryCommits({
         setBranches(result.items);
         if (result.items[0] && !result.items.some((b) => b.name === defaultBranch)) setRefName(result.items[0].name);
       })
-      .catch((reason) => setError(String(reason)));
+      .catch((reason) => setError(asError(reason)));
   }, [api, base, defaultBranch]);
   useEffect(() => {
     if (!branches.length) return;
@@ -2332,7 +2338,7 @@ function RepositoryCommits({
       .catch((reason) => {
         if (controller.signal.aborted) return;
         setItems([]);
-        setError(String(reason));
+        setError(asError(reason));
       });
     return () => controller.abort();
   }, [api, base, refName, branches]);
@@ -2382,13 +2388,13 @@ function RepositoryBranches({
 }) {
   const { tr } = useLanguage();
   const [items, setItems] = useState<BranchSummary[]>([]);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   useEffect(() => {
     void api<{ items: BranchSummary[] }>(
       `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/branches`,
     )
       .then((result) => setItems(result.items))
-      .catch((reason) => setError(String(reason)));
+      .catch((reason) => setError(asError(reason)));
   }, [api, owner, name]);
   if (error) return <Empty title={tr("cannotLoadBranches")} detail={error} />;
   return (
@@ -2468,13 +2474,13 @@ function IssuesPage({
   const [draftTitle, setDraftTitle] = useState("");
   const [draftBody, setDraftBody] = useState("");
   const commentsVersion = useRef(0);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFeedback();
   const base = `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues`;
   const load = useCallback(() => {
     setError(null);
     void api<{ items: Issue[] }>(base)
       .then((result) => setItems(result.items))
-      .catch((reason) => setError(String(reason)));
+      .catch((reason) => setError(asError(reason)));
   }, [api, base]);
   const loadComments = useCallback(
     (issue: Issue) => {
@@ -2490,7 +2496,7 @@ function IssuesPage({
           if (version === commentsVersion.current) setComments(result.items);
         })
         .catch((reason) => {
-          if (version === commentsVersion.current) setError(String(reason));
+          if (version === commentsVersion.current) setError(asError(reason));
         });
     },
     [api],
@@ -2511,7 +2517,7 @@ function IssuesPage({
       setOpen(false);
       load();
     } catch (reason) {
-      setError(String(reason));
+      setError(asError(reason));
     }
   };
   const saveIssue = async () => {
@@ -2525,7 +2531,7 @@ function IssuesPage({
       setEditing(false);
       load();
     } catch (reason) {
-      setError(String(reason));
+      setError(asError(reason));
     }
   };
   const toggleState = async () => {
@@ -2542,7 +2548,7 @@ function IssuesPage({
       setSelected(updated);
       load();
     } catch (reason) {
-      setError(String(reason));
+      setError(asError(reason));
     }
   };
   const submitComment = async (event: FormEvent) => {
@@ -2556,7 +2562,7 @@ function IssuesPage({
       setComment("");
       loadComments(selected);
     } catch (reason) {
-      setError(String(reason));
+      setError(asError(reason));
     }
   };
   return (
@@ -2745,7 +2751,7 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
   const [reviewer, setReviewer] = useState("");
   const [busy, setBusy] = useState(true);
   const [saved, setSaved] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const scopes = ["instance", `repository:${repo.owner}/${repo.name}`];
   if (data.organizations.some((o) => o.slug === repo.owner)) scopes.push(`organization:${repo.owner}`);
   const eligible = data.models.filter(
@@ -2759,7 +2765,7 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
         setReviewer(items.find((m) => m.role === "reviewer")?.model_id ?? "");
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setError(String(e));
+        if (!controller.signal.aborted) setError(asError(e));
       })
       .finally(() => {
         if (!controller.signal.aborted) setBusy(false);
@@ -2775,7 +2781,7 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
       await api(endpoint, { method: "PUT", body: JSON.stringify({ coder, reviewer: reviewer || null }) });
       setSaved(true);
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
     } finally {
       setBusy(false);
     }
@@ -2883,7 +2889,8 @@ function PullRequestPage({
 }) {
   const { tr, term } = useLanguage();
   const [diff, setDiff] = useState<DiffSummary | null>(null);
-  const [diffError, setDiffError] = useState<string | null>(null);
+  const errorText = useErrorText();
+  const [diffError, setDiffError] = useFeedback();
   const pullRequestId = detail?.pullRequest.source_provider ? undefined : detail?.pullRequest.id;
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
@@ -2911,7 +2918,7 @@ function PullRequestPage({
           if (!controller.signal.aborted) setDiff(value);
         })
         .catch((reason) => {
-          if (!controller.signal.aborted) setDiffError(String(reason));
+          if (!controller.signal.aborted) setDiffError(asError(reason));
         });
     return () => controller.abort();
   }, [api, pullRequestId, revision, open, candidate?.source_oid, candidate?.target_oid]);
@@ -2928,7 +2935,7 @@ function PullRequestPage({
       if (!command) setComment("");
       if (!auto && decision === "approve") await onMerge(pr.id);
     } catch (error) {
-      setDiffError(String(error));
+      setDiffError(asError(error));
     } finally {
       setBusy(false);
     }
@@ -2953,7 +2960,7 @@ function PullRequestPage({
       {detail.refreshError && (
         <p role="alert" className="mb-3 text-sm text-[var(--warn)]">
           {tr("refreshFailedShowingPreviousStatus")}
-          {detail.refreshError}
+          {errorText(detail.refreshError)}
         </p>
       )}
       <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block">
@@ -3194,14 +3201,14 @@ function ServerCard({
   onProbe: (install: boolean) => Promise<Probe>;
   admin: boolean;
 }) {
-  const { tr, term, diagnostic, time, locale } = useLanguage();
+  const { tr, term, time, locale } = useLanguage();
   const [expanded, setExpanded] = useState(false);
   const [latest, setLatest] = useState<Probe | null>(null);
   const result = server.last_probe ?? latest;
   const gib = (value?: number | null) =>
     value == null ? "—" : `${(value / 2 ** 30).toLocaleString(locale, { maximumFractionDigits: 2 })} GiB`;
   const [busy, setBusy] = useState<"probe" | "install" | null>(null);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   async function probe(install = false) {
     if (install && !window.confirm(tr("confirmNodeInstall", `${server.user}@${server.host}:${server.port}`))) return;
     setBusy(install ? "install" : "probe");
@@ -3210,7 +3217,7 @@ function ServerCard({
     try {
       setLatest(await onProbe(install));
     } catch (e) {
-      setError(e instanceof ApiError && typeof e.code === "string" ? e.code : String(e));
+      setError(asError(e));
     } finally {
       setBusy(null);
     }
@@ -3298,7 +3305,7 @@ function ServerCard({
           )}
           {error && (
             <p role="alert" className="text-[var(--bad)]">
-              {diagnostic(error)}
+              {error}
             </p>
           )}
         </div>
@@ -3337,7 +3344,7 @@ function ModelProbe({ api, id }: { api: Api; id: string }) {
   const { tr } = useLanguage();
   const [result, setResult] = useState<ModelProbeResult>();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   async function probe() {
     if (busy) return;
     setBusy(true);
@@ -3346,7 +3353,7 @@ function ModelProbe({ api, id }: { api: Api; id: string }) {
     try {
       setResult(await api<ModelProbeResult>(`/api/v1/models/${encodeURIComponent(id)}/probe`, { method: "POST" }));
     } catch (e) {
-      setError(e instanceof ApiError && e.status === 429 ? tr("tooManyTestsTryAgainInSeconds") : String(e));
+      setError(e instanceof ApiError && e.status === 429 ? "tooManyTestsTryAgainInSeconds" : asError(e));
     } finally {
       setBusy(false);
     }
@@ -3613,7 +3620,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
   const [keys, setKeys] = useState<GitKey[]>([]);
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const endpoint = "/api/v1/git-keys";
   const load = useCallback(
     async (signal?: AbortSignal) => {
@@ -3625,7 +3632,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
   useEffect(() => {
     const controller = new AbortController();
     load(controller.signal).catch((e) => {
-      if (!controller.signal.aborted) setError(e.message);
+      if (!controller.signal.aborted) setError(asError(e));
     });
     return () => controller.abort();
   }, [load]);
@@ -3633,7 +3640,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
     if (key && !confirm(tr("removeKeyPrompt", key.title))) return;
     const public_key = String(form?.get("public_key") ?? "").trim();
     if (form && !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(public_key)) {
-      setError(tr("pasteOnePublicKeyLineBeginningWith"));
+      setError("pasteOnePublicKeyLineBeginningWith");
       return;
     }
     setBusy(true);
@@ -3646,7 +3653,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
       setAdding(false);
       await load();
     } catch (e) {
-      setError((e as Error).message);
+      setError(asError(e));
     } finally {
       setBusy(false);
     }
@@ -4148,7 +4155,7 @@ function FormModal({
     api_key: "",
   });
   const [checking, setChecking] = useState(false);
-  const [identityError, setIdentityError] = useState("");
+  const [identityError, setIdentityError] = useFeedback();
   const [method, setMethod] = useState("password");
   const set = (key: string, value: string | number | boolean) =>
     setValues((current) => ({
@@ -4171,7 +4178,7 @@ function FormModal({
         set("host_key_fingerprint", fingerprint);
         requestAnimationFrame(() => document.getElementById("server-identity")?.scrollIntoView({ block: "start" }));
       } catch (e) {
-        setIdentityError(e instanceof Error ? e.message : tr("cannotReadServerIdentity"));
+        setIdentityError(asError(e, "cannotReadServerIdentity"));
       } finally {
         setChecking(false);
       }
@@ -4618,27 +4625,19 @@ export default function JewelApp() {
   );
 }
 function Application() {
-  const { tr, diagnostic } = useLanguage();
+  const { tr } = useLanguage();
   const [path, setPath] = useState("/");
   const [data, setData] = useState<DataState>(EMPTY_DATA);
   const [detail, setDetail] = useState<DetailState>(null);
   const [prDetail, setPrDetail] = useState<PrDetailState>(null);
-  const [failure, setApiError] = useState<Error | Message | null>(null);
-  const apiError =
-    failure instanceof ApiError && typeof failure.code === "string"
-      ? diagnostic(failure.code)
-      : failure instanceof Error
-        ? diagnostic(failure.message)
-        : failure
-          ? tr(failure)
-          : null;
+  const [apiError, setApiError] = useFeedback();
   const [token, setToken] = useState("");
   const [tokenInput, setTokenInput] = useState("");
   const [modal, setModal] = useState<ModalName | null>(null);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [loaded, setLoaded] = useState(false);
-  const [detailError, setDetailError] = useState("");
-  const [formError, setFormError] = useState("");
+  const [detailError, setDetailError] = useFeedback();
+  const [formError, setFormError] = useFeedback();
   const [saving, setSaving] = useState(false);
   const loadVersion = useRef(0);
   const runVersion = useRef(0);
@@ -4754,7 +4753,7 @@ function Application() {
         }
       } catch (e) {
         if (!signal?.aborted && runVersion.current === version)
-          setDetail((current) => (current?.run.id === id ? { ...current, refreshError: String(e) } : current));
+          setDetail((current) => (current?.run.id === id ? { ...current, refreshError: asError(e) } : current));
       }
     },
     [api],
@@ -4776,8 +4775,9 @@ function Application() {
         setData((d) => ({ ...d, pullRequests: d.pullRequests.map((p) => (p.id === id ? pullRequest : p)) }));
       } catch (error) {
         if (!active()) return;
-        setDetailError(String(error));
-        setPrDetail((current) => (current?.pullRequest.id === id ? { ...current, refreshError: String(error) } : null));
+        const failure = asError(error);
+        setDetailError(failure);
+        setPrDetail((current) => (current?.pullRequest.id === id ? { ...current, refreshError: failure } : null));
       }
     },
     [api],
@@ -4788,7 +4788,7 @@ function Application() {
     const storedTheme = localStorage.getItem("jewel_theme");
     setToken(storedToken);
     if (storedTheme === "dark") setTheme("dark");
-    const finish = finishOAuth(api, tr);
+    const finish = finishOAuth(api);
     readRoute();
     const changed = (event: StorageEvent) => {
       if (event.key === "jewel_token" || event.key === null) location.reload();
@@ -4843,7 +4843,7 @@ function Application() {
               }, 250);
           });
         } catch (error) {
-          if (!signal.aborted) setDetailError(String(error));
+          if (!signal.aborted) setDetailError(asError(error));
         }
       })();
       const timer = window.setInterval(() => {
@@ -4932,12 +4932,12 @@ function Application() {
             `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/models`,
           );
           const coder = bindings.items.find((m) => m.role === "coder");
-          if (!coder && payload.mode === "group") throw new Error(tr("assignACodingModelInRepositorySettings"));
+          if (!coder && payload.mode === "group") throw new MessageError("assignACodingModelInRepositorySettings");
           if (
             payload.merge_policy === "auto" &&
             (!coder || !bindings.items.some((m) => m.role === "reviewer" && m.model_id !== coder.model_id))
           )
-            throw new Error(tr("assignDifferentCodingAndReviewModelsIn"));
+            throw new MessageError("assignDifferentCodingAndReviewModelsIn");
         }
         const task = await api<Task>("/api/v1/tasks", {
           method: "POST",
@@ -5005,7 +5005,7 @@ function Application() {
       await load();
       window.location.hash = destination;
     } catch (error) {
-      setFormError(error instanceof Error ? error.message : tr("operationFailed"));
+      setFormError(asError(error));
     } finally {
       setSaving(false);
     }

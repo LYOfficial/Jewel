@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLanguage, type Translator } from "../i18n";
+import { asError, useFeedback, useLanguage, type Translator } from "../i18n";
 import { useEffect, useState } from "react";
 import { subscribe } from "./replay";
 
@@ -30,11 +30,11 @@ type Pull = Origin & {
 export function HistoricalPull({ api, pr }: { api: Api; pr: Pull }) {
   const { tr, term, time } = useLanguage();
   const [notes, setNotes] = useState<Note[]>();
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   useEffect(() => {
     void api<{ items: Note[] }>(`/api/v1/pull-requests/${pr.id}/history`)
       .then((r) => setNotes(r.items))
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError(asError(e)));
   }, [api, pr.id]);
   return (
     <div className="grid min-w-0 gap-4 break-words text-sm">
@@ -167,7 +167,7 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
   const [report, setReport] = useState<Report>();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const access = { provider, pat };
   const plan = { access, repositories: selected, history, collision };
   useEffect(() => {
@@ -176,7 +176,7 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
     if (!id) {
       void api<{ items: Job[] }>(root)
         .then((r) => setJobs(r.items))
-        .catch((e) => setError(String(e)));
+        .catch((e) => setError(asError(e)));
       return;
     }
     const path = `${root}/${encodeURIComponent(id)}`;
@@ -199,7 +199,7 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
           }
         });
       } catch (e) {
-        if (!ignore) setError(String(e));
+        if (!ignore) setError(asError(e));
       }
     }
     void load();
@@ -231,7 +231,7 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
       }
       setStep(step + 1);
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
     } finally {
       setBusy(false);
     }

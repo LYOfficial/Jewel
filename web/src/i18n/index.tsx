@@ -132,9 +132,40 @@ export class ApiError extends Error {
     readonly code: unknown,
     readonly status: number,
   ) {
-    super(typeof code === "string" ? translateDiagnostic(current(), code) : `HTTP ${status}`);
+    super(typeof code === "string" ? code : `HTTP ${status}`);
   }
-  override toString() {
-    return this.message;
+}
+
+export class MessageError extends Error {
+  constructor(readonly key: Message) {
+    super(key);
   }
+}
+
+export function asError(reason: unknown, fallback: Message = "operationFailed"): Error {
+  return reason instanceof Error ? reason : new MessageError(fallback);
+}
+
+// Keep the original error or a typed message until render. In particular,
+// requests can finish after the user has selected a different language.
+export function useErrorText() {
+  const { tr, diagnostic } = useLanguage();
+  return (failure: Error | Message | null | "" | undefined) => {
+    if (!failure) return "";
+    if (failure instanceof MessageError) return tr(failure.key);
+    return failure instanceof Error ? diagnostic(failure.message) : tr(failure);
+  };
+}
+
+export function useFeedback() {
+  const render = useErrorText();
+  const [failure, setFailure] = useState<Error | Message | null | "">(null);
+  return [render(failure), setFailure] as const;
+}
+
+export type Notice = (tr: Translator["tr"]) => string;
+export function useNotice() {
+  const { tr } = useLanguage();
+  const [notice, setNotice] = useState<Notice | null>(null);
+  return [notice?.(tr), (next: Notice | "") => setNotice(() => next || null)] as const;
 }

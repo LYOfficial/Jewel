@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLanguage } from "../i18n";
+import { asError, useFeedback, useLanguage, useNotice, type Message, type Notice } from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type Owner = { repo: string; env: string; deployment: string };
@@ -70,7 +70,7 @@ function Drawer({
   container: Container;
   query: Query;
   close: () => void;
-  changed: (s: string) => void;
+  changed: (message: Notice) => void;
 }) {
   const { tr, term, time } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -78,16 +78,16 @@ function Drawer({
   const [logs, setLogs] = useState<string>();
   const [stats, setStats] = useState<Stats>();
   const [inspect, setInspect] = useState<Inspect>();
-  const [error, setError] = useState("");
-  const [actionError, setActionError] = useState("");
+  const [error, setError] = useFeedback();
+  const [actionError, setActionError] = useFeedback();
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [follow, setFollow] = useState(true);
   const [copied, setCopied] = useState(false);
   const [action, setAction] = useState("");
   const [name, setName] = useState("");
-  const actions: Record<string, string> =
-    c.state === "running" ? { restart: tr("restart"), stop: tr("stop") } : { start: tr("start"), rm: tr("delete") };
+  const actions: Record<string, Message> =
+    c.state === "running" ? { restart: "restart", stop: "stop" } : { start: "start", rm: "delete" };
   useEffect(() => {
     const d = dialog.current!;
     d.showModal();
@@ -116,7 +116,7 @@ function Drawer({
           if (follow && tab !== "details") timer = window.setTimeout(read, 5000);
         }
       } catch (e) {
-        if (!signal.aborted) setError(String(e));
+        if (!signal.aborted) setError(asError(e));
       }
     }
     void read();
@@ -131,9 +131,9 @@ function Drawer({
     setActionError("");
     try {
       await query(action, { resource: c.id, confirmation: name });
-      changed(tr("actionCompleted", c.name, actions[action]));
+      changed((tr) => tr("actionCompleted", c.name, tr(actions[action])));
     } catch (e) {
-      setActionError(String(e));
+      setActionError(asError(e));
       setBusy(false);
       setFollow(false);
     }
@@ -250,7 +250,7 @@ function Drawer({
               );
               setCopied(true);
             } catch {
-              setActionError(tr("yourBrowserCannotAccessTheClipboardCopy"));
+              setActionError("yourBrowserCannotAccessTheClipboardCopy");
             }
           }}
         >
@@ -269,18 +269,18 @@ function Drawer({
                 setName("");
               }}
             >
-              {label}
+              {tr(label)}
             </button>
           ))}
           {action && (
             <div className="grid w-full gap-2 rounded-lg bg-[var(--bg2)] p-3">
               <label>
                 {tr("enterTheContainerName")} {c.name} {tr("toConfirm")}
-                {actions[action]}
+                {tr(actions[action])}
                 <input className="j-input mt-2" value={name} onChange={(e) => setName(e.target.value)} />
               </label>
               <button className="j-btn j-btn-primary" disabled={busy || name !== c.name} onClick={operate}>
-                {busy ? tr("working") : tr("confirmAction", actions[action])}
+                {busy ? tr("working") : tr("confirmAction", tr(actions[action]))}
               </button>
             </div>
           )}
@@ -302,8 +302,8 @@ export function EnginePanel({
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [selected, setSelected] = useState<Container>();
   const [refresh, setRefresh] = useState(0);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [error, setError] = useFeedback();
+  const [notice, setNotice] = useNotice();
   const [keep, setKeep] = useState("5");
   const [preview, setPreview] = useState<Plan>();
   const [busy, setBusy] = useState(false);
@@ -338,7 +338,7 @@ export function EnginePanel({
           ).items;
         if (!signal.aborted) setSnapshot(result);
       } catch (e) {
-        if (!signal.aborted) setError(String(e));
+        if (!signal.aborted) setError(asError(e));
       } finally {
         if (!signal.aborted) setLoading(false);
       }
@@ -350,7 +350,7 @@ export function EnginePanel({
   const info = current?.info;
   const images = preview ?? current?.images;
   const candidates = preview?.items.filter((i) => i.reclaimable) ?? [];
-  function changed(message: string) {
+  function changed(message: Notice) {
     setSelected(undefined);
     setPreview(undefined);
     setNotice(message);
@@ -367,10 +367,10 @@ export function EnginePanel({
           keep: preview.keep,
           confirmation: preview.preview,
         });
-        changed(tr("removedImages", result.removed.length));
+        changed((tr) => tr("removedImages", result.removed.length));
       } else setPreview(await query<Plan>("images.prune", { keep: Number(keep) }));
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
       setPreview(undefined);
     } finally {
       setBusy(false);

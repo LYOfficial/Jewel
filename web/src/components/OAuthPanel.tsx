@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLanguage, type Translator } from "../i18n";
+import { asError, MessageError, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
 
 type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
@@ -10,21 +10,21 @@ const labels = { github: "GitHub", gitee: "Gitee" };
 const path = "/api/v1/oauth";
 const browserKey = "jewel_oauth_browser";
 
-async function begin(api: Api, provider: Provider, intent: "link" | "login", tr: Translator["tr"]) {
+async function begin(api: Api, provider: Provider, intent: "link" | "login") {
   const { url, browser } = await api<{ url: string; browser: string }>(`${path}/start`, {
     method: "POST",
     body: JSON.stringify({ provider, intent }),
   });
   const callback = new URL(url).searchParams.get("redirect_uri");
   if (!callback || new URL(callback).origin !== location.origin)
-    throw new Error(tr("startAuthorizationFromTheJewelAddressConfigured"));
+    throw new MessageError("startAuthorizationFromTheJewelAddressConfigured");
   sessionStorage.setItem(browserKey, browser);
   location.assign(url);
 }
 
 // Authorization codes are removed before rendering any user interface. The tab
 // secret and the original session are both required to complete a link.
-export function finishOAuth(api: Api, tr: Translator["tr"]) {
+export function finishOAuth(api: Api) {
   const provider = location.pathname.match(/^\/oauth\/(github|gitee)\/callback$/)?.[1];
   if (!provider) return null;
   const params = new URLSearchParams(location.search);
@@ -34,7 +34,8 @@ export function finishOAuth(api: Api, tr: Translator["tr"]) {
   const destination = localStorage.getItem("jewel_token") ? "/#/settings" : "/#/login";
   history.replaceState(null, "", destination);
   sessionStorage.removeItem(browserKey);
-  if (!browser || !code || !state) return Promise.reject(new Error(tr("authorizationWasCancelledOrExpiredTryAgain")));
+  if (!browser || !code || !state)
+    return Promise.reject(new MessageError("authorizationWasCancelledOrExpiredTryAgain"));
   return api<{ token: string | null }>(`${path}/finish`, {
     method: "POST",
     body: JSON.stringify({ provider, code, state, browser }),
@@ -49,7 +50,7 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
   const { tr } = useLanguage();
   const [providers, setProviders] = useState<Provider[]>([]);
   const [links, setLinks] = useState<Link[]>([]);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
@@ -65,7 +66,7 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
         }
       })
       .catch((e) => {
-        if (!signal.aborted) setError(String(e));
+        if (!signal.aborted) setError(asError(e));
       });
     return () => controller.abort();
   }, [api, link]);
@@ -74,11 +75,11 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
     setError("");
     setBusy(true);
     try {
-      if (!linked) return await begin(api, provider, link ? "link" : "login", tr);
+      if (!linked) return await begin(api, provider, link ? "link" : "login");
       await api(`/api/v1/external-identities/${provider}/unlink`, { method: "POST", body: "{}" });
       setLinks((current) => current.filter((item) => item.provider !== provider));
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
     } finally {
       setBusy(false);
     }
@@ -130,7 +131,7 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
 export function OAuthAdmin({ api }: { api: Api }) {
   const { tr } = useLanguage();
   const [clients, setClients] = useState<Client[]>([]);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
   useEffect(() => {
@@ -141,7 +142,7 @@ export function OAuthAdmin({ api }: { api: Api }) {
         if (!signal.aborted) setClients(r.items);
       })
       .catch((e) => {
-        if (!signal.aborted) setError(String(e));
+        if (!signal.aborted) setError(asError(e));
       });
     return () => controller.abort();
   }, [api, revision]);
@@ -162,7 +163,7 @@ export function OAuthAdmin({ api }: { api: Api }) {
       form?.reset();
       setRevision((n) => n + 1);
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
     } finally {
       setBusy(false);
     }
@@ -213,7 +214,7 @@ export function OAuthAdmin({ api }: { api: Api }) {
                       await navigator.clipboard.writeText(c.callback!);
                       setError("");
                     } catch {
-                      setError(tr("copyTheCallbackUrlManually"));
+                      setError("copyTheCallbackUrlManually");
                     }
                   }}
                 >

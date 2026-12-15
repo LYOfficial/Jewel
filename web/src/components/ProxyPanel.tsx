@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLanguage, type Translator, ApiError } from "../i18n";
+import { asError, useFeedback, useLanguage, useNotice, type Notice, type Translator, ApiError } from "../i18n";
 import { useEffect, useState } from "react";
 
 type Api = <T>(path: string, options?: RequestInit) => Promise<T>;
@@ -42,9 +42,9 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
   const [domain, setDomain] = useState("");
   const [custom, setCustom] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [loadError, setLoadError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [error, setError] = useFeedback();
+  const [loadError, setLoadError] = useFeedback();
+  const [notice, setNotice] = useNotice();
   const [adding, setAdding] = useState(false);
   const server = (id: string) => servers.find((s) => s.id === id)?.name ?? id;
   const selected = entries?.find((e) => e.host === domain);
@@ -65,7 +65,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
           setLoadError("");
         }
       } catch (e) {
-        if (!signal.aborted) setLoadError(String(e));
+        if (!signal.aborted) setLoadError(asError(e));
       }
       if (!signal.aborted) timer = window.setTimeout(load, pending ? 2500 : 30000);
     }
@@ -85,7 +85,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
       })
       .catch((e) => {
         if (!signal.aborted) {
-          setError(String(e));
+          setError(asError(e));
           setEntries([]);
         }
       });
@@ -99,7 +99,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
     setNotice("");
     setCustom(false);
   }
-  async function post(path: string, body: object, message: string) {
+  async function post(path: string, body: object, message: Notice) {
     setBusy(true);
     setError("");
     setNotice("");
@@ -111,7 +111,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
       }
       setNotice(message);
     } catch (e) {
-      setError(e instanceof ApiError && e.status === 409 ? tr("theDomainIsTakenOrDeploymentStatus") : String(e));
+      setError(e instanceof ApiError && e.status === 409 ? "theDomainIsTakenOrDeploymentStatus" : asError(e));
     } finally {
       setBusy(false);
       setRefresh((n) => n + 1);
@@ -199,7 +199,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                     source,
                     ...(source === "custom" ? { chain: fields.get("chain"), private_key: fields.get("key") } : {}),
                   },
-                  tr("approvedDomain", domain, source === "acme-http01" ? tr("requestingCertificate") : ""),
+                  (tr) => tr("approvedDomain", domain, source === "acme-http01" ? tr("requestingCertificate") : ""),
                 );
               }}
             >
@@ -319,12 +319,10 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
           )}
           {config.items.map((r) => {
             const [label, tone] = status(r, tr);
-            const act = (action: string, title: string) => {
+            const act = (action: "delete" | "disable" | "enable") => {
               if (action !== "delete" || window.confirm(tr("deleteRoutePrompt", r.hostname)))
-                void post(
-                  `${endpoint}/${encodeURIComponent(r.hostname)}`,
-                  { generation: r.generation, action },
-                  tr("actionCompleted", r.hostname, title),
+                void post(`${endpoint}/${encodeURIComponent(r.hostname)}`, { generation: r.generation, action }, (tr) =>
+                  tr("actionCompleted", r.hostname, tr(action)),
                 );
             };
             return (
@@ -336,15 +334,11 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                     <button
                       className="j-btn j-btn-sm"
                       disabled={busy || (!r.enabled && !r.current)}
-                      onClick={() => (r.enabled ? act("disable", tr("disable")) : act("enable", tr("enable")))}
+                      onClick={() => act(r.enabled ? "disable" : "enable")}
                     >
                       {r.enabled ? tr("disable") : tr("enable")}
                     </button>
-                    <button
-                      className="j-btn j-btn-sm text-[var(--bad)]"
-                      disabled={busy}
-                      onClick={() => act("delete", tr("delete"))}
-                    >
+                    <button className="j-btn j-btn-sm text-[var(--bad)]" disabled={busy} onClick={() => act("delete")}>
                       {tr("delete")}
                     </button>
                   </div>

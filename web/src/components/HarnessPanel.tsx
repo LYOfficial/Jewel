@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLanguage } from "../i18n";
+import { asError, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
 import { Icon } from "./Icon";
 
@@ -146,7 +146,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
   const [refresh, setRefresh] = useState(0);
   const [loadError, setLoadError] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const [plan, setPlan] = useState<Plan>();
   const [profiles, setProfiles] = useState<string[]>([]);
   const [repeats, setRepeats] = useState(3);
@@ -175,7 +175,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
         if (!controller.signal.aborted) showPlan(p);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setError(tr("couldNotLoadEvaluationSettingsTryAgain"));
+        if (!controller.signal.aborted) setError("couldNotLoadEvaluationSettingsTryAgain");
       })
       .finally(() => {
         if (!controller.signal.aborted) setBusy(false);
@@ -218,7 +218,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
     try {
       await fn();
     } catch (e) {
-      setError(e instanceof Error ? e.message : tr("operationFailed"));
+      setError(asError(e));
     } finally {
       setBusy(false);
     }

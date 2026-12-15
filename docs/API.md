@@ -65,6 +65,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET/POST | `/api/v1/servers` | List or register a server-pool entry |
 | POST | `/api/v1/servers/{id}/probe` | Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
+| POST | `/api/v1/models/{id}/probe` | Superadmin session after password rotation; send one fixed connectivity and tool-call challenge to the configured model |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node` |
@@ -78,6 +79,8 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | GET | `/` | Embedded dashboard shell |
 
 ### Repository model selection
+
+The optional `probe` request has no parameters. It uses the Gateway's provider format and credentials, sends no repository data, never executes tools, and is limited to one request per profile per 30 seconds (HTTP 429), 256 output tokens, 30 seconds and 128 KiB. `result` is `tool_call`, `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. The audit record and response include `elapsed_ms` and available token counts, never the raw reply. This may incur provider charges and is separate from Run usage and offline adaptation.
 
 Use `instance`, `organization:acme` (registered organization slug) or `repository:acme/api` as a profile's `scope`. Send `{"coder":"<profile-id>","reviewer":"<other-profile-id>"}` to replace both bindings; omit `reviewer` for a coder-only binding. Both profiles must match the repository and use `openai_compatible` or `anthropic`. An invalid replacement preserves the previous bindings.
 

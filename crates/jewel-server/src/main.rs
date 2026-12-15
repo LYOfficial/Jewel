@@ -60,6 +60,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 mod agents;
 mod checkpoints;
 mod merge_pool;
+mod model_probe;
 mod model_wire;
 mod relay;
 mod releases;
@@ -305,6 +306,7 @@ async fn serve() -> Result<()> {
             get(repository_models).put(set_repository_models),
         )
         .route("/api/v1/models/{id}/adapt", post(adapt_model))
+        .route("/api/v1/models/{id}/probe", post(model_probe::probe))
         .route("/api/v1/models/{id}/tokens", post(issue_model_token))
         .route(
             "/api/v1/models/{id}/tokens/{token_id}/revoke",
@@ -2353,32 +2355,10 @@ async fn model_chat(
             return (status, Json(json!({"error": error.to_string()}))).into_response();
         }
     };
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(120))
-        .build()
-    {
-        Ok(client) => client,
+    let outbound = match model_wire::outbound(&profile, &api_key, &body) {
+        Ok(request) => request,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
-    let base = profile
-        .base_url
-        .trim_end_matches('/')
-        .trim_end_matches("/v1");
-    let endpoint = if anthropic {
-        format!("{base}/v1/messages")
-    } else {
-        format!("{base}/v1/chat/completions")
-    };
-    let mut outbound = client.post(endpoint).json(&body);
-    if profile.protocol == "anthropic" {
-        if !api_key.is_empty() {
-            outbound = outbound.header("x-api-key", api_key);
-        }
-        outbound = outbound.header("anthropic-version", "2023-06-01");
-    } else if !api_key.is_empty() {
-        outbound = outbound.bearer_auth(api_key);
-    }
     match timeout(Duration::from_secs(120), outbound.send()).await {
         Ok(Ok(response)) if !response.status().is_success() => {
             let status = response.status();

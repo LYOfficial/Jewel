@@ -35,6 +35,21 @@ class Provider(BaseHTTPRequestHandler):
         assert "run_id" not in data and "gateway_token" not in data
         assert "x-jewel-gateway-token" not in self.headers
         anthropic = self.path == "/v1/messages"
+        tool = data["tools"][0]
+        if tool.get("function", tool)["name"] == "jewel_ping":
+            assert data["max_tokens"] == 256 and not data["stream"]
+            assert len(data["messages"]) == 1 and data["messages"][0]["role"] == "user"
+            if anthropic:
+                assert self.headers["x-api-key"] == KEY and self.headers["anthropic-version"]
+                reply = dict(content=[dict(type="tool_use", id="a", name="jewel_ping", input={"value":"ready"})])
+            else:
+                assert self.headers["Authorization"] == f"Bearer {KEY}"
+                fn = dict(name="jewel_ping", arguments=json.dumps(dict(value="ready")))
+                reply = dict(choices=[dict(message=dict(tool_calls=[dict(id="b", function=fn)]))])
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(dict(**reply, secret=KEY, usage=dict(input_tokens=30,output_tokens=8))).encode())
+            return
         if anthropic:
             assert self.headers["x-api-key"] == KEY and self.headers["anthropic-version"]
             assert data["tools"][0]["input_schema"]["required"] == ["path", "content"]
@@ -186,6 +201,13 @@ def exercise(directory, provider, node, base):
         expect_error(409, f"models/{fallback}/tokens", dict(run_id=run))
         expect_error(409, f"models/{other}/tokens", dict(run_id=run))
         path = f"models/{profile['id']}"
+        if not cancel:
+            expect_error(403, path + '/probe', {})
+            probe = api(path + '/probe', {}, token=admin)
+            assert probe['result'] == 'tool_call' and KEY not in str(probe)
+            assert probe['usage'] == dict(input_tokens=30,output_tokens=8)
+            expect_error(429, path + '/probe', {}, token=admin)
+            print(protocol, 'administrator probe, usage, redaction and cooldown OK')
         token = api(path + "/tokens", {"run_id": run})["token"]
         work = directory / run
         work.mkdir()

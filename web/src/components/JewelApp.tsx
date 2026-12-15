@@ -2816,7 +2816,64 @@ function ServerCard({ server, onProbe }: { server: Server; onProbe: () => Promis
   );
 }
 
+type ModelProbeResult = {
+  result: string;
+  status?: number;
+  elapsed_ms: number;
+  usage?: { input_tokens: number; output_tokens: number };
+};
+function ModelProbe({ api, id }: { api: Api; id: string }) {
+  const [result, setResult] = useState<ModelProbeResult>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function probe() {
+    if (busy) return;
+    setBusy(true);
+    setResult(undefined);
+    setError("");
+    try {
+      setResult(await api<ModelProbeResult>(`/api/v1/models/${encodeURIComponent(id)}/probe`, { method: "POST" }));
+    } catch (e) {
+      setError(String(e).includes("429") ? "测试过于频繁，请在 30 秒后重试。" : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const messages: Record<string, string> = {
+    tool_call: "连接成功，工具调用有效",
+    text_only: "连接成功，仅返回文本",
+    truncated: "响应达到输出上限，无法确认工具调用",
+    rejected: `供应商拒绝请求（HTTP ${result?.status}）`,
+    invalid_response: "未收到有效的工具调用或文本",
+    unavailable: "无法连接模型服务，请检查端点和网络",
+    timeout: "模型在 30 秒内未响应",
+    oversized: "响应超出 128 KiB 限制",
+  };
+  return (
+    <div className="space-y-2 text-xs text-[var(--muted)]">
+      <button className="j-btn j-btn-sm w-full" disabled={busy} onClick={probe}>
+        {busy ? "测试中…" : "测试连接与工具调用"}
+      </button>
+      <p>向供应商发送 1 次固定请求，最多输出 256 token。</p>
+      <div role="status" aria-live="polite">
+        {error && <p className="text-[var(--bad)]">{error}</p>}
+        {result && (
+          <>
+            <p className={result.result === "tool_call" ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
+              {messages[result.result] ?? "未知响应"}
+            </p>
+            <p>
+              {result.elapsed_ms} ms
+              {result.usage && ` · 输入 ${result.usage.input_tokens} / 输出 ${result.usage.output_tokens} token`}
+            </p>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
 function ModelsPage({
+  api,
   data,
   onAdd,
   onAdapt,
@@ -2826,12 +2883,13 @@ function ModelsPage({
   onAdd: () => void;
   onAdapt: (id: string) => void;
   reports: Record<string, AdaptationReport>;
+  api: Api;
 }) {
   return (
     <>
       <PageHead
         title="模型与 Harness"
-        description="管理模型端点与离线预适配报告。在仓库设置中绑定工作和审校模型。"
+        description="测试模型连接，查看离线预适配报告。在仓库设置中绑定工作和审校模型。"
         action={
           <button className="j-btn j-btn-primary" onClick={onAdd}>
             <Icon name="plus" size={16} />
@@ -2885,6 +2943,7 @@ function ModelsPage({
                     </pre>
                   </details>
                 )}
+                {data.identity?.is_superadmin && <ModelProbe api={api} id={model.id} />}
                 <button className="j-btn j-btn-sm" onClick={() => onAdapt(model.id)}>
                   <Icon name="sparkle" size={15} />
                   运行离线预适配
@@ -4178,7 +4237,13 @@ export default function JewelApp() {
     content = <ServersPage data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
   else if (path === "/models")
     content = (
-      <ModelsPage data={data} onAdd={() => setModal("model")} onAdapt={adaptModel} reports={adaptationReports} />
+      <ModelsPage
+        api={api}
+        data={data}
+        onAdd={() => setModal("model")}
+        onAdapt={adaptModel}
+        reports={adaptationReports}
+      />
     );
   else if (path === "/deploys") content = <DeploymentsPage data={data} />;
   else if (path === "/admin") content = <AdminPage data={data} />;

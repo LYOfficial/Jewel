@@ -41,10 +41,10 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | Auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
 | GET/POST | `/api/v1/runs/{id}/auto-merge` | Read `{configuration: null \| {command, held}}` or confirm automatic merge and pin the required command before dispatch (superadmin session) |
-| POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run |
+| POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run. Optional JSON `{"tester_harness":"jewel-native@1"}` for a group Task with a bound coder. |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
-| POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single-agent Run with a pinned coder. Requires a superadmin session after password rotation. No body; returns 202. |
+| POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Requires a superadmin session after password rotation. No body; returns 202. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run using a superadmin session after password rotation |
@@ -88,7 +88,11 @@ Creating a Run snapshots the bindings and records a `models.selected` event. Reb
 
 ### Native Agent dispatch
 
-Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, an installed `python3 -I -m jewel_agent.cli` and SSH loopback forwarding. Agent and Job attempts share worker capacity. Up to eight Agents can run concurrently, one per repository. An expired 120-second worker lease requires manual reconciliation.
+Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, an installed `python3 -I -m jewel_agent.cli` and SSH loopback forwarding. Agent and Job attempts share worker capacity. Agents use up to eight slots globally, one Run per repository. An expired 120-second worker lease requires manual reconciliation.
+
+Set `mode` to `group` on the Task. The Run reserves two free slots on a single worker. A read-only planner delegates to `coder` and `tester`. Both inherit the coder profile; only the tester's Harness version may be overridden when creating the Run. The three independent contexts receive separate input/output token budgets (20,000/2,000 for planning, 40,000/7,000 per child). The worker starts two detached worktrees at the same base, then cherry-picks both commits before returning the combined files. The total limit is 16 distinct edited files. Children must each produce a nonempty change.
+
+Follow `group.plan`, `child.started`, and `child.finished` for the assignments, pinned versions, changed files, risks, reported tests and usage. Tool IDs carry a role prefix. Child `patch_ref` values identify temporary worker commits; the combined `agent.published.source_oid` is the durable business commit. `Completed` means a child reported its patch; only joint publication marks the children `Succeeded`. On conflicting patches `group.conflict` lists the paths and the Run enters `NeedsHuman` without publishing partial results. Child reports are not platform test results.
 
 `agent.assigned` identifies the attempt. Native events include tool calls and results. The server verifies the live transcript against the checkpoint, updates `agent/<run_id>` and `refs/jewel/runs/<run_id>` in one Git transaction and emits `checkpoint.appended` and `agent.published` (PR ID and source SHA). A human `request_changes` automatically schedules another attempt on the same branch and PR, subject to the Task budget. A merge conflict on a dispatched Run goes to `NeedsHuman`.
 
@@ -102,7 +106,7 @@ When the Run has a pinned `reviewer`, each native publication queues a read-only
 
 ### Automatic merge pool
 
-The default Task policy remains `human_required`. For a single `auto` Task, bind distinct coder and reviewer profiles before creating the Run. A superadmin with a rotated password must POST `{"confirm":true,"command":["python3","test_health.py"],"held":true}` to the Run's `auto-merge` endpoint before dispatch. The command is a non-secret argument vector, runs on a worker and is immutable for this Run. A deployment token cannot confirm. A release binding is optional and separate.
+The default Task policy remains `human_required`. For an `auto` Task, bind distinct coder and reviewer profiles before creating the Run. A superadmin with a rotated password must POST `{"confirm":true,"command":["python3","test_health.py"],"held":true}` to the Run's `auto-merge` endpoint before dispatch. The command is a non-secret argument vector, runs on a worker and is immutable for this Run. A deployment token cannot confirm. A release binding is optional and separate.
 
 The PR's `merge-pool` endpoint returns `run_id: null` for manual PRs. For managed PRs it includes the current Run `state` and `held` flag even before approval or after the `candidate` has retired. A null candidate does not imply manual approval is allowed.
 

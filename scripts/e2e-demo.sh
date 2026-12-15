@@ -86,7 +86,7 @@ register_node() {
   fingerprint=$(docker compose exec -T "sshd-$1" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
   test -n "$fingerprint"
   server=$(api_curl -fsS -H 'content-type: application/json' \
-    -d '{"name":"'"$2"'","host":"sshd-'"$1"'","port":22,"user":"jewel","role":"'"$1"'","labels":["linux"],"region":"local","host_key_confirmed":true,"host_key_fingerprint":"'"$fingerprint"'"}' \
+    -d '{"name":"'"$2"'","host":"sshd-'"$1"'","port":22,"user":"jewel","role":"'"$1"'","capacity":2,"labels":["linux"],"region":"local","host_key_confirmed":true,"host_key_fingerprint":"'"$fingerprint"'"}' \
     "$BASE_URL/api/v1/servers")
   id=$(printf '%s' "$server" | json_field '["id"]')
   if ! probe=$(api_curl --fail-with-body -sS -X POST "$BASE_URL/api/v1/servers/$id/probe"); then
@@ -428,16 +428,34 @@ api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys;
 check_service
 echo "HTTP 503 triggered rollback to $revision; follow-up task $follow_up"
 
-echo "[10/11] verify group child records only (parallel execution pending)"
+echo "[10/11] plan two parallel worktrees and verify the combined commit"
 group_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Parallel task","description":"two independent changes","mode":"group","max_rework":2}' \
   "$BASE_URL/api/v1/tasks")
 group_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$group_task" | json_field '["id"]')/runs")
+  -d '{"tester_harness":"jewel-native@1"}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$group_task" | json_field '["id"]')/runs")
 group_run_id=$(printf '%s' "$group_run" | json_field '["id"]')
-children=$(api_curl --fail --silent "$BASE_URL/api/v1/runs/$group_run_id/children")
-printf '%s' "$children" | grep -q 'planner'
-printf '%s' "$children" | grep -q 'coder'
+dispatch "$group_run_id"
+group_change=$(wait_review 1)
+group_checkpoint=$(printf '%s' "$group_change" | json_field '["checkpoint"]')
+api_curl -fsS "$run_api/children" | python3 -c 'import json,sys
+assert [(c["role"],c["state"]) for c in json.load(sys.stdin)["items"]]==[("coder","Succeeded"),("tester","Succeeded")]'
+api_curl -fsS "$run_api/checkpoints/$group_checkpoint" | python3 -c 'import json,sys
+f=json.load(sys.stdin)["files"]
+manifest=json.loads(f["manifest.json"])
+assert (manifest["harness"],manifest["tester_harness"])==("minimal@1","jewel-native@1")
+assert "test_contract.py" in f["plan.md"] and "contract.py" in f["plan.md"]
+events=[json.loads(line) for line in f["transcript.ndjson"].splitlines()]
+assert [e["kind"] for e in events if e["kind"].startswith("child.")]==["child.started"]*2+["child.finished"]*2
+results=[e["data"] for e in events if e["kind"]=="child.finished"]
+assert len({r["patch_ref"] for r in results})==2 and all(r["usage"]["input_tokens"]>0 for r in results)
+assert json.loads(f["usage.json"])["input_tokens"]==6*23
+print("Parallel child reports:",results)'
+demo_git fetch -q "$git_url" "refs/heads/agent/$group_run_id"
+test "$(git -C "$demo_dir" rev-parse FETCH_HEAD)" = "$(printf '%s' "$group_change" | json_field '["source_oid"]')"
+git -C "$demo_dir" show FETCH_HEAD:contract.py | grep -qx 'VERSION = 1'
+git -C "$demo_dir" show FETCH_HEAD:test_contract.py | grep -qx 'assert VERSION == 1'
+docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
 
 echo "[11/11] replay events, SSE, metrics, and persisted records"
 api_curl --fail --silent "$BASE_URL/api/v1/runs/$run_id/events" | grep -q 'Succeeded'

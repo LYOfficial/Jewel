@@ -56,16 +56,36 @@ pub(super) async fn snapshot(
     tx: &mut Transaction<'_, Sqlite>,
     run: &str,
     repo: &str,
+    group: bool,
+    tester_harness: Option<&str>,
 ) -> Result<(), StoreError> {
+    if let Some(harness) = tester_harness {
+        if !group
+            || !matches!(
+                harness,
+                "minimal@1"
+                    | "text-tools@1"
+                    | "jewel-native@1"
+                    | "edit-apply-patch@1"
+                    | "edit-str-replace@1"
+                    | "edit-unified-diff@1"
+            )
+        {
+            return Err(StoreError::InvalidValue("invalid tester Harness".into()));
+        }
+    }
     let expected: i64 =
         sqlx::query_scalar("SELECT count(*) FROM repository_models WHERE repository_id=?")
             .bind(repo)
             .fetch_one(&mut **tx)
             .await?;
     if expected == 0 {
+        if tester_harness.is_some() {
+            return Err(StoreError::InvalidValue("bind a coder first".into()));
+        }
         return Ok(());
     }
-    let pinned: Vec<ModelSelection> = sqlx::query_as(
+    let mut pinned: Vec<ModelSelection> = sqlx::query_as(
         "INSERT INTO run_models(run_id,role,model_id,model,protocol,harness)
         SELECT ?, b.role, m.model_id, m.model, m.protocol, m.harness FROM repository_models b
         JOIN eligible_models m USING(repository_id,model_id) WHERE b.repository_id=?
@@ -79,6 +99,14 @@ pub(super) async fn snapshot(
         return Err(StoreError::InvalidValue(
             "repository model unavailable".into(),
         ));
+    }
+    if group {
+        let tester: ModelSelection = sqlx::query_as(
+            "INSERT INTO run_models(run_id,role,model_id,model,protocol,harness)
+             SELECT run_id,'tester',model_id,model,protocol,coalesce(?,harness) FROM run_models WHERE run_id=? AND role='coder'
+             RETURNING role,model_id,model,protocol,harness")
+            .bind(tester_harness).bind(run).fetch_one(&mut **tx).await?;
+        pinned.push(tester);
     }
     let event =
         serde_json::json!({"kind":"models.selected","run_id":run,"models":pinned}).to_string();

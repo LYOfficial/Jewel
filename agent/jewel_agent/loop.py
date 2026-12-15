@@ -97,6 +97,7 @@ def run_loop(
     on_event: Callable[[AgentEvent], None] | None = None,
     max_tokens: int | None = None,
     codec: Codec | None = None,
+    complete: Callable[[], bool] | None = None,
 ) -> list[AgentEvent]:
     events: list[AgentEvent] = []
     def emit(kind: EventKind, **data: Any) -> None:
@@ -177,6 +178,9 @@ def run_loop(
                 corrections += 1
                 result = {'error': 'Edit failed. Read the current file and retry with exact context.'}
             emit(EventKind.TOOL_RESULT, name=name, result=result, call_id=call_id)
+            if complete and complete():
+                emit(EventKind.RUN_FINISHED, steps=count + 1, usage=totals)
+                return events
             if codec:
                 messages.extend(codec.history(raw, result, call_id))
                 continue

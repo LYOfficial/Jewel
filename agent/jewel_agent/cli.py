@@ -25,6 +25,10 @@ def _schemas(names: list[str]) -> list[dict[str, Any]]:
         "glob": {"pattern": {"type": "string"}},
         "search": {"pattern": {"type": "string"}},
         "git": {"args": {"type": "array", "items": {"type": "string"}}},
+        "delegate": {"role": {"type": "string", "enum": ["coder", "tester"]},
+                     "brief": {"type": "string"}, "files_hint": {"type": "array", "items": {"type": "string"}}},
+        "report": {"summary": {"type": "string"}, "risks": {"type": "array", "items": {"type": "string"}},
+                   "tests": {"type": "array", "items": {"type": "string"}}},
     }
     return [{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": properties[name], "required": list(properties[name]), "additionalProperties": False}}} for name in names]
 
@@ -43,13 +47,15 @@ def main() -> int:
         allowed = [name for name in allowed if name in {"read", "glob", "search"}]
     policy = ToolPolicy.from_names(allowed, int(task.get("max_tool_calls", 16)))
     token = str(task.get("gateway_token", ""))
+    tokens = [token, *task.get('child_tokens', {}).values()]
     prompt = str(task.get("prompt", task.get("task", "")))
     transcript = []
 
     def emit(event: AgentEvent) -> None:
         line = json.dumps(redact(event.to_dict()), separators=(",", ":"))
-        if token:
-            line = line.replace(token, "[REDACTED]")
+        for secret in tokens:
+            if secret:
+                line = line.replace(secret, "[REDACTED]")
         transcript.append(json.loads(line))
         print(line, flush=True)
 
@@ -59,14 +65,20 @@ def main() -> int:
         model: Any = MockModel(task["mock_responses"]) if task.get("mock_responses") is not None else HttpModel(
             str(task["model_url"]), str(task.get("model", "")), gateway_token=token, run_id=run_id,
         )
-        run_loop(run_id, model, policy, mapping, prompt, int(task.get("max_steps", 16)),
-                 max_seconds=task.get("max_seconds"), max_tokens=task.get("max_tokens"),
-                 codec=codec, on_event=emit)
+        plan = prompt
+        if task.get('mode') == 'group':
+            from .group import run_group
+            plan = run_group(task, tools.root, model, _schemas, emit)
+        else:
+            run_loop(run_id, model, policy, mapping, prompt, int(task.get("max_steps", 16)),
+                     max_seconds=task.get("max_seconds"), max_tokens=task.get("max_tokens"),
+                     codec=codec, on_event=emit)
         if task.get("checkpoint_dir"):
             write_checkpoint(task["checkpoint_dir"], {
                 "transcript": transcript, "tools": [e for e in transcript if e["kind"].startswith("tool.")],
-                "plan": transcript[0]["data"]["prompt"], "usage": transcript[-1]["data"]["usage"],
-                "manifest": {"run_id": run_id, "role": task.get("role", "coder"), "harness": harness},
+                "plan": plan, "usage": transcript[-1]["data"]["usage"],
+                "manifest": {"run_id": run_id, "role": task.get("role", "coder"), "harness": harness,
+                             "tester_harness": task.get('tester_harness')},
             })
     except Exception as error:
         emit(AgentEvent(EventKind.ERROR, run_id, {"error": type(error).__name__}))

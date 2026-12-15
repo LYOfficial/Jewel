@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A dispatch owns one worker slot until its SSH session is closed. Never replay
+//! A dispatch reserves its peak worker slots until its SSH session is closed. Never replay
 //! a lost publish: an expired executor needs reconciliation by a human.
 use super::{Store, StoreError};
 use jewel_core::RunState;
@@ -12,6 +12,14 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         worker TEXT REFERENCES servers(id), attempt TEXT UNIQUE, expires TEXT,
         pr_id TEXT REFERENCES pull_requests(id), queued_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         .execute(pool).await?;
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS agent_slots AS
+        SELECT a.worker, a.run_id, CASE t.mode WHEN 'group' THEN 2 ELSE 1 END AS slots
+        FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
+        WHERE a.worker IS NOT NULL",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query(
         "CREATE TRIGGER IF NOT EXISTS stop_agent AFTER UPDATE OF state ON runs
         WHEN NEW.state IN ('Cancelled','NeedsHuman') BEGIN
@@ -44,7 +52,7 @@ impl Store {
             "INSERT OR IGNORE INTO agent_dispatch(run_id,phase)
             SELECT r.id,'queued' FROM runs r JOIN tasks t ON t.id=r.task_id
             JOIN run_models m ON m.run_id=r.id AND m.role='coder'
-             WHERE r.id=? AND r.state='Created' AND t.mode='single'
+             WHERE r.id=? AND r.state='Created' AND t.mode IN ('single','group')
              AND (t.merge_policy!='auto' OR EXISTS(SELECT 1 FROM merge_pool WHERE run_id=r.id))
              AND (t.merge_policy='human_required' OR EXISTS(SELECT 1 FROM run_models WHERE run_id=r.id AND role='reviewer'))
             AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.repository_id=t.repository_id AND p.source_branch='agent/'||r.id)",
@@ -54,7 +62,7 @@ impl Store {
         .await?;
         if queued.rows_affected() != 1 {
             return Err(StoreError::InvalidTransition(
-                "expected a new single Run with a pinned coder".into(),
+                "expected a new Run with pinned models and required confirmations".into(),
             ));
         }
         Self::transition_in(
@@ -70,21 +78,23 @@ impl Store {
 
     pub async fn claim_agent(&self) -> Result<Option<AgentClaim>, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let worker:Option<String>=sqlx::query_scalar("SELECT s.id FROM servers s LEFT JOIN jobs j ON j.runner_server_id=s.id AND j.state='running'
-            WHERE s.role='worker' AND s.status='ready' AND s.host_key_confirmed=1
-            GROUP BY s.id HAVING count(j.id)+(SELECT count(*) FROM agent_dispatch WHERE worker=s.id)<s.capacity
-            ORDER BY count(j.id),s.id LIMIT 1").fetch_optional(&mut *tx).await?;
-        let Some(worker) = worker else {
+        let pair:Option<(String,String)>=sqlx::query_as("WITH available AS (
+            SELECT s.id,s.capacity-count(j.id)-coalesce((SELECT sum(slots) FROM agent_slots WHERE worker=s.id),0) AS free
+            FROM servers s LEFT JOIN jobs j ON j.runner_server_id=s.id AND j.state='running'
+            WHERE s.role='worker' AND s.status='ready' AND s.host_key_confirmed=1 GROUP BY s.id)
+            SELECT a.run_id,w.id FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
+            JOIN available w ON w.free >= CASE t.mode WHEN 'group' THEN 2 ELSE 1 END
+            WHERE a.phase='queued' AND a.worker IS NULL AND r.state IN ('Queued','Rework')
+            AND (SELECT coalesce(sum(slots),0) FROM agent_slots) + CASE t.mode WHEN 'group' THEN 2 ELSE 1 END <= 8 AND NOT EXISTS (
+              SELECT 1 FROM agent_dispatch x JOIN runs xr ON x.run_id=xr.id JOIN tasks xt ON xt.id=xr.task_id
+              WHERE x.worker IS NOT NULL AND xt.repository_id=t.repository_id)
+            ORDER BY a.queued_at,a.rowid,w.free DESC,w.id LIMIT 1").fetch_optional(&mut *tx).await?;
+        let Some((run, worker)) = pair else {
             return Ok(None);
         };
         let claim:Option<AgentClaim>=sqlx::query_as("UPDATE agent_dispatch SET worker=?,phase='running',attempt=?,expires=datetime('now','+120 seconds')
-            WHERE run_id=(SELECT a.run_id FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
-            WHERE a.phase='queued' AND a.worker IS NULL AND r.state IN ('Queued','Rework')
-            AND (SELECT count(worker) FROM agent_dispatch)<8 AND NOT EXISTS (
-              SELECT 1 FROM agent_dispatch x JOIN runs xr ON x.run_id=xr.id JOIN tasks xt ON xt.id=xr.task_id
-              WHERE x.worker IS NOT NULL AND xt.repository_id=t.repository_id)
-            ORDER BY a.queued_at,a.rowid LIMIT 1) RETURNING run_id,worker,attempt,pr_id")
-            .bind(worker).bind(uuid::Uuid::now_v7().to_string()).fetch_optional(&mut *tx).await?;
+            WHERE run_id=? RETURNING run_id,worker,attempt,pr_id")
+            .bind(worker).bind(uuid::Uuid::now_v7().to_string()).bind(run).fetch_optional(&mut *tx).await?;
         if let Some(c) = &claim {
             if sqlx::query_scalar::<_, String>("SELECT state FROM runs WHERE id=?")
                 .bind(&c.run_id)
@@ -122,13 +132,36 @@ impl Store {
     }
 
     pub async fn agent_event(&self, claim: &AgentClaim, message: &str) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let inserted=sqlx::query("INSERT INTO run_events(run_id,sequence,state,message)
             SELECT a.run_id,(SELECT coalesce(max(sequence),-1)+1 FROM run_events WHERE run_id=a.run_id),'Working',?
             FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE a.run_id=? AND attempt=? AND phase='running' AND r.state='Working' AND expires>CURRENT_TIMESTAMP")
-            .bind(message).bind(&claim.run_id).bind(&claim.attempt).execute(&self.pool).await?;
+            .bind(message).bind(&claim.run_id).bind(&claim.attempt).execute(&mut *tx).await?;
         if inserted.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
+        if let Ok(event) = serde_json::from_str::<serde_json::Value>(message) {
+            let transition = match event["kind"].as_str() {
+                Some("child.started") => Some(("Planning", "Working")),
+                Some("child.finished") => Some(("Working", "Completed")),
+                _ => None,
+            };
+            if let Some((from, to)) = transition {
+                let updated = sqlx::query(
+                    "UPDATE run_children SET state=? WHERE run_id=? AND role=? AND state=?",
+                )
+                .bind(to)
+                .bind(&claim.run_id)
+                .bind(event["data"]["role"].as_str())
+                .bind(from)
+                .execute(&mut *tx)
+                .await?;
+                if updated.rows_affected() != 1 {
+                    return Err(StoreError::Conflict);
+                }
+            }
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -171,7 +204,22 @@ impl Store {
         {
             return Err(StoreError::Conflict);
         }
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM run_children WHERE run_id=? AND state!='Completed')",
+        )
+        .bind(run)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::Conflict);
+        }
         let (revision, checkpoint, redactions) = publish()?;
+        sqlx::query(
+            "UPDATE run_children SET state='Succeeded' WHERE run_id=? AND state='Completed'",
+        )
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
         let event=json!({"kind":"checkpoint.appended","run_id":run,"business_commit":revision,"checkpoint":checkpoint,"redactions":redactions}).to_string();
         sqlx::query("INSERT INTO run_events(run_id,sequence,state,message) SELECT ?,coalesce(max(sequence),-1)+1,'Working',? FROM run_events WHERE run_id=?")
             .bind(run).bind(&event).bind(run).execute(&mut *tx).await?;

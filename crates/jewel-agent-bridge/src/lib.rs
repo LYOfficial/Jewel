@@ -2,7 +2,7 @@
 //! Native Agent wire format and checkpoint validation. Never include raw input in errors.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const FILES: [&str; 5] = [
     "transcript.ndjson",
@@ -32,10 +32,40 @@ pub enum Event {
     },
     #[serde(rename = "message")]
     Message { text: String },
+    #[serde(rename = "group.plan")]
+    Plan {
+        coder: Assignment,
+        tester: Assignment,
+    },
+    #[serde(rename = "child.started")]
+    ChildStarted {
+        role: String,
+        harness: String,
+        base: String,
+    },
+    #[serde(rename = "child.finished")]
+    ChildFinished {
+        role: String,
+        summary: String,
+        risks: Vec<String>,
+        tests: Vec<String>,
+        changed_files: Vec<String>,
+        patch_ref: String,
+        usage: Usage,
+    },
+    #[serde(rename = "group.conflict")]
+    Conflict { paths: Vec<String> },
     #[serde(rename = "run.finished")]
     Finished { steps: u64, usage: Usage },
     #[serde(rename = "error")]
     Error { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    pub brief: String,
+    pub files_hint: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +172,16 @@ pub struct Decoder {
     started: bool,
     call: Option<(String, Option<String>)>,
     terminal: bool,
+    children: Option<BTreeMap<String, ChildProgress>>,
+    pending_edit: Option<(String, String)>,
+    conflict: bool,
     pub redactions: usize,
+}
+
+#[derive(Default)]
+struct ChildProgress {
+    paths: BTreeSet<String>,
+    finished: bool,
 }
 
 impl Decoder {
@@ -173,19 +212,114 @@ impl Decoder {
             match &event.event {
                 Event::Started { .. } if !self.started => self.started = true,
                 Event::Error { .. } => self.terminal = true,
-                Event::Requested { name, call_id, .. } if self.started && self.call.is_none() => {
+                Event::Requested {
+                    name,
+                    call_id,
+                    args,
+                } if self.started && self.call.is_none() => {
+                    if let Some(children) = &self.children {
+                        let (role, id) = call_id
+                            .as_deref()
+                            .and_then(|id| id.split_once(':'))
+                            .ok_or("missing child identity")?;
+                        if id.is_empty() || children.get(role).is_none_or(|c| c.finished) {
+                            return Err("inactive child");
+                        }
+                        if matches!(name.as_str(), "write" | "edit") {
+                            let path = args
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .ok_or("missing child path")?;
+                            self.pending_edit = Some((role.to_owned(), path.to_owned()));
+                        }
+                    }
                     self.call = Some((name.clone(), call_id.clone()))
                 }
-                Event::Result { name, call_id, .. }
-                    if self
-                        .call
-                        .as_ref()
-                        .is_some_and(|(n, id)| n == name && id == call_id) =>
+                Event::Result {
+                    name,
+                    call_id,
+                    result,
+                } if self
+                    .call
+                    .as_ref()
+                    .is_some_and(|(n, id)| n == name && id == call_id) =>
                 {
+                    if let Some((role, path)) = self
+                        .pending_edit
+                        .take()
+                        .filter(|_| result.get("error").is_none())
+                    {
+                        self.children
+                            .as_mut()
+                            .and_then(|c| c.get_mut(&role))
+                            .ok_or("missing child")?
+                            .paths
+                            .insert(path);
+                    }
                     self.call = None
                 }
                 Event::Message { .. } if self.started && self.call.is_none() => {}
-                Event::Finished { .. } if self.started && self.call.is_none() => {
+                Event::Plan { coder, tester }
+                    if self.started
+                        && self.call.is_none()
+                        && self.children.is_none()
+                        && [coder, tester].iter().all(|v| {
+                            !v.brief.trim().is_empty()
+                                && v.brief.len() <= 8000
+                                && v.files_hint.len() <= 8
+                        }) =>
+                {
+                    self.children = Some(BTreeMap::new());
+                }
+                Event::ChildStarted { role, .. }
+                    if self.call.is_none() && matches!(role.as_str(), "coder" | "tester") =>
+                {
+                    if self
+                        .children
+                        .as_mut()
+                        .ok_or("missing plan")?
+                        .insert(role.clone(), ChildProgress::default())
+                        .is_some()
+                    {
+                        return Err("duplicate child");
+                    }
+                }
+                Event::ChildFinished {
+                    role,
+                    patch_ref,
+                    summary,
+                    changed_files,
+                    ..
+                } if self.call.is_none()
+                    && !summary.trim().is_empty()
+                    && (1..=16).contains(&changed_files.len())
+                    && matches!(patch_ref.len(), 40 | 64)
+                    && patch_ref.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    let child = self
+                        .children
+                        .as_mut()
+                        .and_then(|c| c.get_mut(role))
+                        .ok_or("missing child")?;
+                    if child.finished
+                        || child.paths.len() != changed_files.len()
+                        || child.paths != changed_files.iter().cloned().collect()
+                    {
+                        return Err("inconsistent child result");
+                    }
+                    child.finished = true;
+                }
+                Event::Conflict { .. } if self.children.is_some() && self.call.is_none() => {
+                    self.conflict = true
+                }
+                Event::Finished { .. }
+                    if self.started
+                        && self.call.is_none()
+                        && !self.conflict
+                        && self.children.as_ref().is_none_or(|c| {
+                            c.len() == 2 && c.values().all(|child| child.finished)
+                        }) =>
+                {
                     self.terminal = true
                 }
                 _ => return Err("invalid agent event order"),
@@ -249,7 +383,16 @@ pub fn canonical_bundle(
         }
         transcript.push_str(&line);
     }
-    let mut plan = json!(files["plan.md"]);
+    let mut plan = events
+        .iter()
+        .find_map(|event| match &event.event {
+            Event::Plan { coder, tester } => Some(json!(format!(
+                "- coder: {}\n- tester: {}",
+                coder.brief, tester.brief
+            ))),
+            _ => None,
+        })
+        .unwrap_or_else(|| json!(files["plan.md"]));
     mask(&mut plan, secrets, &mut decoder.redactions);
     let manifest = json!({"run_id":run,"role":role,"business_commit":revision,"redactions":decoder.redactions});
     Ok(BTreeMap::from([
@@ -284,6 +427,49 @@ mod tests {
             assert_eq!(decoder.redactions, 1);
         }
     }
+    #[test]
+    fn child_reports_cannot_claim_sibling_edits_or_publish_early() {
+        let mut decoder = Decoder::default();
+        let mut push = |kind: &str, data: Value| {
+            decoder.push(
+                "r",
+                &(json!({"kind":kind,"run_id":"r","data":data}).to_string() + "\n"),
+                &[],
+            )
+        };
+        push("run.started", json!({"prompt":"test"})).unwrap();
+        let assignment = json!({"brief":"task","files_hint":[]});
+        push(
+            "group.plan",
+            json!({"coder":assignment,"tester":assignment}),
+        )
+        .unwrap();
+        for role in ["coder", "tester"] {
+            push(
+                "child.started",
+                json!({"role":role,"harness":"minimal@1","base":"base"}),
+            )
+            .unwrap();
+            let id = format!("{role}:1");
+            push(
+                "tool.requested",
+                json!({"name":"write","call_id":id,"args":{"path":role}}),
+            )
+            .unwrap();
+            push(
+                "tool.result",
+                json!({"name":"write","call_id":id,"result":role}),
+            )
+            .unwrap();
+        }
+        let usage = json!({"input_tokens":1,"output_tokens":1});
+        let mut report = json!({"role":"coder","summary":"wrote file","risks":[],"tests":[],"changed_files":["tester"],"patch_ref":"a".repeat(40),"usage":usage});
+        assert!(push("child.finished", report.clone()).is_err());
+        report["changed_files"] = json!(["coder"]);
+        push("child.finished", report).unwrap();
+        assert!(push("run.finished", json!({"steps":2,"usage":usage})).is_err());
+    }
+
     #[test]
     fn rejects_foreign_truncated_or_duplicate_terminal_events() {
         assert!(Decoder::default().push("other", STREAM, &[]).is_err());

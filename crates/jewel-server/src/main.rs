@@ -2691,9 +2691,23 @@ async fn merge_pull_request(
     }
 }
 
-async fn create_run(State(store): State<Store>, Path(task_id): Path<String>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RunOptions {
+    tester_harness: Option<String>,
+}
+
+async fn create_run(
+    State(store): State<Store>,
+    Path(task_id): Path<String>,
+    options: Option<Json<RunOptions>>,
+) -> impl IntoResponse {
     let id = uuid::Uuid::now_v7().to_string();
-    match store.create_run(&id, &task_id).await {
+    let Json(options) = options.unwrap_or_default();
+    match store
+        .create_run_with_tester(&id, &task_id, options.tester_harness.as_deref())
+        .await
+    {
         Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
         Err(error) => store_error(error),
     }

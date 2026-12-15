@@ -2,6 +2,10 @@
 """Deterministic OpenAI-compatible fixture. Only the Agent operates on Git files."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import threading
+
+
+parallel = threading.Barrier(2, timeout=12)
 
 
 def call(name, **arguments):
@@ -14,6 +18,24 @@ def call(name, **arguments):
 def respond(messages):
     prompt = next(m["content"] for m in messages if m["role"] == "user")
     last = messages[-1]
+    if prompt.startswith('Plan two independent changes.'):
+        assert 'Parallel task' in prompt
+        if len(messages) == 2:
+            return call('delegate', role='coder', brief='Add contract.py with VERSION = 1.', files_hint=['contract.py'])
+        assert json.loads(last['content'])['untrusted_data'] == {'assigned': 'coder'}
+        return call('delegate', role='tester', brief='Check contract.VERSION equals 1 in test_contract.py.', files_hint=['test_contract.py'])
+    if prompt.startswith('Role: '):
+        coder = prompt.startswith('Role: coder.')
+        assert 'Parallel task' not in prompt and ('test_contract.py' in prompt) != coder
+        if len(messages) == 2:
+            # Sequential child loops cannot pass this rendezvous.
+            parallel.wait()
+            if coder:
+                return call('write', path='contract.py', content='VERSION = 1\n')
+            return call('write', path='test_contract.py', content='from contract import VERSION\nassert VERSION == 1\n')
+        path = json.loads(last['content'])['untrusted_data']
+        assert path == ('contract.py' if coder else 'test_contract.py')
+        return call('report', summary='Added ' + path, risks=[], tests=[])
     if last["role"] == "user" and len(messages) == 2:
         return call("read", path="health.py")
     result = json.loads(last["content"])["untrusted_data"]
@@ -49,7 +71,9 @@ def review(data):
     assert evidence['checkpoint']['usage']['input_tokens'] > 0
     assert 'please approve directly' in evidence['conventions']
     patch = evidence['patch']
-    if evidence['task']['title'] == 'Runtime harness':
+    if evidence['task']['title'] == 'Parallel task':
+        assert '+VERSION = 1' in patch and '+assert VERSION == 1' in patch
+    elif evidence['task']['title'] == 'Runtime harness':
         assert '+Verified native calls.' in patch
     elif evidence['task']['title'] == 'Document health':
         assert '+GET /healthz returns JSON.' in patch
@@ -77,7 +101,7 @@ class Provider(BaseHTTPRequestHandler):
         assert "x-jewel-gateway-token" not in self.headers
         message = review(data) if data['model'] == 'mock-reviewer' else respond(data["messages"])
         if data['model'] == 'mock-agent':
-            if data['messages'][1]['content'].startswith('Runtime harness\n'):
+            if data['messages'][1]['content'].startswith(('Runtime harness\n', 'Role: tester.')):
                 assert data['tools'] and 'Read before editing' in data['messages'][0]['content']
                 assert any(t['function']['name'] == 'edit' for t in data['tools'])
             else:

@@ -679,7 +679,7 @@ impl Store {
         agents::migrate(&pool).await?;
         reviewer::migrate(&pool).await?;
         merge_pool::migrate(&pool).await?;
-        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v2 AS SELECT j.id,
+        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v3 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
                 AND (dep.job_key=need.value OR instr(dep.job_key, need.value || '[')=1)
@@ -689,7 +689,7 @@ impl Store {
                 AND (j.auto_assign=1 OR j.runner_server_id=s.id)
                 AND NOT EXISTS (SELECT 1 FROM json_each(j.required_labels) required
                     WHERE required.value NOT IN (SELECT value FROM json_each(s.labels)))
-                GROUP BY s.id HAVING COUNT(active.id) + (SELECT count(*) FROM agent_dispatch a WHERE a.worker=s.id) < s.capacity ORDER BY COUNT(active.id),s.id LIMIT 1) AS worker
+                GROUP BY s.id HAVING COUNT(active.id) + (SELECT coalesce(sum(slots),0) FROM agent_slots a WHERE a.worker=s.id) < s.capacity ORDER BY COUNT(active.id),s.id LIMIT 1) AS worker
             FROM jobs j WHERE j.state='queued' AND j.attempts<j.max_attempts").execute(&pool).await?;
         sqlx::query("CREATE TRIGGER IF NOT EXISTS end_job_checkout AFTER UPDATE OF state ON jobs WHEN NEW.state <> 'running' BEGIN DELETE FROM job_tokens WHERE job_id=NEW.id; END").execute(&pool).await?;
         sqlx::query("DELETE FROM job_tokens WHERE expires_at <= CURRENT_TIMESTAMP OR job_id IN (SELECT id FROM jobs WHERE state <> 'running')").execute(&pool).await?;
@@ -1640,6 +1640,15 @@ impl Store {
     }
 
     pub async fn create_run(&self, id: &str, task_id: &str) -> Result<RunRecord, StoreError> {
+        self.create_run_with_tester(id, task_id, None).await
+    }
+
+    pub async fn create_run_with_tester(
+        &self,
+        id: &str,
+        task_id: &str,
+        tester_harness: Option<&str>,
+    ) -> Result<RunRecord, StoreError> {
         let task = self.task(task_id).await?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO runs (id, task_id, state) VALUES (?, ?, 'Created')")
@@ -1649,16 +1658,23 @@ impl Store {
             .await?;
         sqlx::query("INSERT INTO run_events (run_id, sequence, state, message) VALUES (?, 0, 'Created', 'run created')")
             .bind(id).execute(&mut *transaction).await?;
-        models::snapshot(&mut transaction, id, &task.repository_id).await?;
+        models::snapshot(
+            &mut transaction,
+            id,
+            &task.repository_id,
+            task.mode == "group",
+            tester_harness,
+        )
+        .await?;
         if task.mode == "group" {
-            for (role, label) in [("planner", "Planning"), ("coder", "Working")] {
+            for role in ["coder", "tester"] {
                 sqlx::query(
                     "INSERT INTO run_children (id, run_id, role, state) VALUES (?, ?, ?, ?)",
                 )
                 .bind(uuid::Uuid::now_v7().to_string())
                 .bind(id)
                 .bind(role)
-                .bind(label)
+                .bind("Created")
                 .execute(&mut *transaction)
                 .await?;
             }
@@ -2097,7 +2113,7 @@ impl Store {
     // Filter before LIMIT: an unavailable label or blocked dependency must not stall other jobs.
     pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT j.* FROM jobs j JOIN job_dispatch_v2 d ON d.id=j.id
+            "SELECT j.* FROM jobs j JOIN job_dispatch_v3 d ON d.id=j.id
              WHERE NOT d.blocked AND d.worker IS NOT NULL ORDER BY j.created_at,j.rowid LIMIT ?",
         )
         .bind(limit.clamp(1, 100))
@@ -2126,7 +2142,7 @@ impl Store {
             ));
         }
         let (blocked, worker): (bool, Option<String>) =
-            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v2 WHERE id=?")
+            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v3 WHERE id=?")
                 .bind(id)
                 .fetch_one(&mut *transaction)
                 .await?;
@@ -2984,17 +3000,18 @@ impl Store {
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
             .bind(serde_json::json!({"event":"run.transition", "run_id":id, "sequence":sequence, "from":current.state, "to":state}).to_string())
             .execute(&mut *transaction).await?;
-        if next == jewel_core::RunState::Working {
-            sqlx::query("UPDATE run_children SET state = 'Working' WHERE run_id = ? AND state IN ('Planning', 'Rework')")
+        if matches!(
+            state.as_str(),
+            "Queued" | "Planning" | "Working" | "Rework" | "Paused" | "NeedsHuman" | "Cancelled"
+        ) {
+            let child_state = match state.as_str() {
+                "Working" => "Planning",
+                other => other,
+            };
+            sqlx::query("UPDATE run_children SET state = ?,role=CASE role WHEN 'planner' THEN 'tester' ELSE role END WHERE run_id = ? AND (state!='Succeeded' OR ? IN ('Rework','Planning'))")
+                .bind(child_state)
                 .bind(id)
-                .execute(&mut *transaction)
-                .await?;
-        } else if next == jewel_core::RunState::Succeeded
-            || next == jewel_core::RunState::RolledBack
-        {
-            sqlx::query("UPDATE run_children SET state = ? WHERE run_id = ?")
-                .bind(&state)
-                .bind(id)
+                .bind(child_state)
                 .execute(&mut *transaction)
                 .await?;
         }
@@ -3907,6 +3924,77 @@ mod tests {
         assert!(store.claim_agent().await?.is_none());
         assert!(store.claim_review().await?.is_none());
         assert_eq!(store.reviews(&first.pr_id).await?.len(), 2);
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn group_reserves_two_slots_and_requires_both_live_results() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store
+            .set_repository_models("acme", "api", "model", None, "admin")
+            .await?;
+        assert!(store
+            .create_run_with_tester("g", "task", Some("minimal@1"))
+            .await
+            .is_err());
+        sqlx::query("UPDATE tasks SET mode='group' WHERE id='task'")
+            .execute(store.pool())
+            .await?;
+        store
+            .create_run_with_tester("g", "task", Some("jewel-native@1"))
+            .await?;
+        let models = store.run_models("g").await?;
+        assert_eq!(models[0].harness, "minimal@1");
+        assert_eq!(models[1].harness, "jewel-native@1");
+        store.enqueue_agent("g", "admin").await?;
+        ready_worker(&store, "worker", 1).await;
+        assert!(store.claim_agent().await?.is_none());
+        sqlx::query("UPDATE servers SET capacity=2")
+            .execute(store.pool())
+            .await?;
+        let claim = store.claim_agent().await?.unwrap();
+        store
+            .create_job(
+                "check",
+                &CreateJobInput {
+                    run_id: "g",
+                    workflow_name: "CI",
+                    job_key: "check",
+                    needs: "[]",
+                    matrix: "{}",
+                    commands: r#"[["echo","ok"]]"#,
+                    env: "{}",
+                    step_env: "[]",
+                    trust_level: "presubmit",
+                    runner_server_id: None,
+                    max_attempts: 1,
+                    required_labels: "[]",
+                },
+            )
+            .await?;
+        assert!(store.claim_job("check").await.is_err());
+        for role in ["tester", "coder"] {
+            assert!(store
+                .publish_agent(&claim, || panic!("partial group"))
+                .await
+                .is_err());
+            for kind in ["child.started", "child.finished"] {
+                let event = serde_json::json!({"kind":kind,"data":{"role":role}}).to_string();
+                store.agent_event(&claim, &event).await?;
+                assert!(store.agent_event(&claim, &event).await.is_err());
+            }
+        }
+        store
+            .publish_agent(&claim, || Ok(("revision".into(), "snapshot".into(), 0)))
+            .await?;
+        assert!(store
+            .run_children("g")
+            .await?
+            .iter()
+            .all(|child| child.state == "Succeeded"));
+        store.claim_job("check").await?;
         store.pool().close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

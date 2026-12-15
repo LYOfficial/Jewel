@@ -986,6 +986,12 @@ type Activity = {
   source_oid?: string;
   checkpoint?: string;
   data?: {
+    coder?: { brief: string };
+    tester?: { brief: string };
+    role?: string;
+    summary?: string;
+    changed_files?: string[];
+    paths?: string[];
     name?: string;
     call_id?: string;
     args?: { path?: string; content?: string };
@@ -1024,6 +1030,24 @@ function RunActivity({
   const log = useRef<HTMLDivElement>(null);
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
   const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
+  const group = task?.mode === "group";
+  const children = useResource<{ items: { role: "coder" | "tester"; state: string }[] }>(
+    api,
+    group ? `${base}/children` : undefined,
+    events.at(-1)?.sequence,
+  );
+  const attempt = group
+    ? activity.slice(
+        Math.max(
+          0,
+          activity.findLastIndex(
+            (e) => ["agent.assigned", "agent.queued"].includes(e.info.kind) || e.state === "Rework",
+          ),
+        ),
+      )
+    : [];
+  const plan = attempt.find((e) => e.info.kind === "group.plan")?.info.data;
+  const conflict = attempt.find((e) => e.info.kind === "group.conflict")?.info.data?.paths;
   const published = activity.findLast((e) => e.info.kind === "agent.published")?.info;
   const pr =
     published?.pull_request_id ??
@@ -1070,6 +1094,33 @@ function RunActivity({
         <CardHead title="任务 / 时间线" icon="clock" />
         <div className="max-h-[440px] space-y-3 overflow-auto p-4 text-[13px] max-[820px]:max-h-48">
           {task?.description && <p className="whitespace-pre-wrap">{task.description}</p>}
+          {group && (
+            <div className="space-y-3 border-b border-[var(--line)] pb-3 [overflow-wrap:anywhere]">
+              <b>群组计划</b>
+              {children.error && <p role="alert">{children.error}</p>}
+              {children.value?.items.map((child) => {
+                const report = attempt.find((e) => e.info.kind === "child.finished" && e.info.data?.role === child.role)
+                  ?.info.data;
+                return (
+                  <div key={child.role} className="space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <strong>{child.role}</strong>
+                      <Chip value={child.state} />
+                    </div>
+                    <p>{plan?.[child.role]?.brief ?? "等待任务拆分"}</p>
+                    {report && (
+                      <p className="j-muted">
+                        {report.summary}
+                        <br />
+                        {report.changed_files?.join(" · ")}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+              {conflict?.length && <p className="text-[var(--bad)]">补丁冲突，需人工处理：{conflict.join("、")}</p>}
+            </div>
+          )}
           {timeline.map((e) => (
             <div key={e.sequence} className="flex flex-wrap items-center justify-between gap-1">
               <Chip value={e.state} />
@@ -1123,7 +1174,8 @@ function RunActivity({
                     className={`block w-full rounded-md p-2 text-left text-xs ${t === tool ? "bg-[var(--card)] text-[var(--brand)]" : ""}`}
                   >
                     <b>
-                      #{t.sequence} · {String(t.info.data?.name ?? "工具")}
+                      #{t.sequence} · {group && `${t.info.data?.call_id?.split(":")[0]} · `}
+                      {String(t.info.data?.name ?? "工具")}
                     </b>
                     <br />
                     {String(t.info.data?.args?.path ?? "")}
@@ -1362,7 +1414,7 @@ function RunDetailPage({
   const terminal = ["Succeeded", "RolledBack", "Cancelled"].includes(run.state);
   const takeoverActive = takeover?.status === "active";
   const isAuto = task?.merge_policy === "auto";
-  const eligible = run.state === "Created" && task?.mode === "single" && coder && data.identity?.is_superadmin;
+  const eligible = run.state === "Created" && task && coder && data.identity?.is_superadmin;
   const dual = models.value?.items.some(
     (m) => m.role === "reviewer" && m.model_id !== models.value?.items.find((c) => c.role === "coder")?.model_id,
   );
@@ -1452,6 +1504,13 @@ function RunDetailPage({
             刷新失败，显示上次结果，将自动重试：{detail.refreshError}
           </p>
         )}
+        {task?.mode === "group" &&
+          ["Created", "Queued"].includes(run.state) &&
+          !data.servers.some((s) => s.role === "worker" && s.status === "ready" && s.capacity >= 2) && (
+            <p className="mt-3 text-sm text-[var(--warn)]">
+              群组需要一台并发容量至少为 2 的就绪工作机。派发后将等待可用容量。
+            </p>
+          )}
         {eligible &&
           isAuto &&
           (!dual ? (
@@ -3747,6 +3806,38 @@ function FormModal({
                   onChange={(event) => set("description", event.target.value)}
                 />
               </Field>
+              <Field label="执行模式" full={values.mode !== "group"}>
+                <select
+                  className="j-input"
+                  value={String(values.mode ?? "single")}
+                  onChange={(e) => set("mode", e.target.value)}
+                >
+                  <option value="single">单 Agent</option>
+                  <option value="group">群组 · 编码与测试并行</option>
+                </select>
+                {values.mode === "group" && <span>需要同一台工作机的两个空闲名额。</span>}
+              </Field>
+              {values.mode === "group" && (
+                <Field label="测试 Agent 的 Harness">
+                  <select
+                    className="j-input"
+                    value={String(values.tester_harness ?? "")}
+                    onChange={(e) => set("tester_harness", e.target.value)}
+                  >
+                    <option value="">跟随工作模型</option>
+                    {[
+                      "jewel-native@1",
+                      "minimal@1",
+                      "text-tools@1",
+                      "edit-str-replace@1",
+                      "edit-apply-patch@1",
+                      "edit-unified-diff@1",
+                    ].map((h) => (
+                      <option key={h}>{h}</option>
+                    ))}
+                  </select>
+                </Field>
+              )}
               {data.identity?.is_superadmin && (
                 <Field label="合并策略" full>
                   <select
@@ -3854,6 +3945,19 @@ function FormModal({
                   placeholder="production"
                 />
               </Field>
+              {values.role === "worker" && (
+                <Field label="并发容量" full>
+                  <input
+                    className="j-input"
+                    type="number"
+                    min="1"
+                    max="1024"
+                    required
+                    value={String(values.capacity ?? 1)}
+                    onChange={(e) => set("capacity", Number(e.target.value))}
+                  />
+                </Field>
+              )}
               <Field label="主机指纹" full>
                 <input
                   className="j-input font-mono text-xs"
@@ -4298,12 +4402,16 @@ export default function JewelApp() {
     try {
       if (type === "task") {
         const [owner, repository] = String(payload.repository || "").split("/");
-        if (payload.merge_policy === "auto") {
+        if (payload.merge_policy === "auto" || payload.mode === "group") {
           const bindings = await api<{ items: ModelSelection[] }>(
             `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/models`,
           );
           const coder = bindings.items.find((m) => m.role === "coder");
-          if (!coder || !bindings.items.some((m) => m.role === "reviewer" && m.model_id !== coder.model_id))
+          if (!coder && payload.mode === "group") throw new Error("请先在仓库设置中绑定工作模型，再创建群组任务。");
+          if (
+            payload.merge_policy === "auto" &&
+            (!coder || !bindings.items.some((m) => m.role === "reviewer" && m.model_id !== coder.model_id))
+          )
             throw new Error("请先在仓库设置中绑定不同的工作和审校模型，再选择自动合并。");
         }
         const task = await api<Task>("/api/v1/tasks", {
@@ -4313,12 +4421,17 @@ export default function JewelApp() {
             repository,
             title: payload.title,
             description: payload.description,
-            mode: "single",
+            mode: payload.mode ?? "single",
             merge_policy: payload.merge_policy ?? "human_required",
             max_rework: 2,
           }),
         });
-        const created = await api<Run>(`/api/v1/tasks/${task.id}/runs`, { method: "POST", body: "{}" });
+        const created = await api<Run>(`/api/v1/tasks/${task.id}/runs`, {
+          method: "POST",
+          body: JSON.stringify(
+            task.mode === "group" && payload.tester_harness ? { tester_harness: payload.tester_harness } : {},
+          ),
+        });
         destination = `#/run/${created.id}`;
       }
       if (type === "repo")

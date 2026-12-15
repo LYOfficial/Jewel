@@ -8,7 +8,7 @@ use jewel_node::{ExecPollResponse, ExecSpawnResponse, ExecStartResponse};
 use jewel_store::{AgentClaim, IssueGatewayTokenInput, ModelSelection};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -80,6 +80,8 @@ struct Endpoint {
     model_id: String,
     run: String,
     token: String,
+    child_tokens: BTreeMap<String, String>,
+    tester_harness: Option<String>,
     store: Store,
 }
 
@@ -110,7 +112,9 @@ async fn chat(
         || headers
             .get("x-jewel-gateway-token")
             .and_then(|s| s.to_str().ok())
-            != Some(endpoint.token.as_str())
+            .is_none_or(|t| {
+                t != endpoint.token && !endpoint.child_tokens.values().any(|child| child == t)
+            })
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -181,11 +185,15 @@ impl Worker {
 
     async fn stream(
         &mut self,
-        store: &Store,
+        endpoint: &Endpoint,
         claim: &AgentClaim,
         id: &str,
         secrets: &[String],
+        base: &str,
+        model: &ModelSelection,
     ) -> Result<(String, BTreeSet<String>)> {
+        let store = &endpoint.store;
+        let mut planned = false;
         let mut decoder = Decoder::default();
         let mut transcript = String::new();
         let mut paths = BTreeSet::new();
@@ -212,6 +220,36 @@ impl Worker {
                 .push(&claim.run_id, &chunk.stdout, secrets)
                 .map_err(anyhow::Error::msg)?
             {
+                match &event.event {
+                    WireEvent::Plan { .. } => {
+                        ensure!(endpoint.tester_harness.is_some(), "unexpected group");
+                        planned = true;
+                    }
+                    WireEvent::ChildStarted {
+                        role,
+                        harness,
+                        base: actual,
+                    } => {
+                        let expected = if role == "tester" {
+                            endpoint.tester_harness.as_ref().context("missing tester")?
+                        } else {
+                            &model.harness
+                        };
+                        ensure!(
+                            harness == expected && actual == base,
+                            "unexpected child snapshot"
+                        );
+                    }
+                    WireEvent::Requested { name, .. }
+                        if endpoint.tester_harness.is_some() && !planned =>
+                    {
+                        ensure!(
+                            matches!(name.as_str(), "read" | "glob" | "search" | "delegate"),
+                            "unexpected planner tool"
+                        );
+                    }
+                    _ => {}
+                }
                 let line = serde_json::to_string(&event)?;
                 store.agent_event(claim, &line).await?;
                 transcript.push_str(&line);
@@ -237,6 +275,10 @@ impl Worker {
             if let Some(status) = chunk.status {
                 decoder.finish().map_err(anyhow::Error::msg)?;
                 ensure!(status == 0, "agent exited unsuccessfully");
+                ensure!(
+                    planned == endpoint.tester_harness.is_some(),
+                    "inconsistent group results"
+                );
                 return Ok((transcript, paths));
             }
             tokio::time::sleep(Duration::from_millis(350)).await;
@@ -314,7 +356,8 @@ async fn work(
         .await?;
     endpoint.checkout.store(false, Ordering::Release);
     let store = &endpoint.store;
-    let mut secrets = vec![endpoint.token.clone(), endpoint.git_key];
+    let mut secrets = vec![endpoint.token.clone(), endpoint.git_key.clone()];
+    secrets.extend(endpoint.child_tokens.values().cloned());
     for profile in store.run_models(&claim.run_id).await? {
         secrets.push(model_key(store, &profile.model_id).await?);
     }
@@ -324,9 +367,13 @@ async fn work(
         }
     }
     store.agent_heartbeat(claim).await?;
-    let started:ExecStartResponse=worker.rpc("agent.run",json!({"run_id":claim.run_id,"model_url":format!("{url}/chat"),"model":model.model,"harness":model.harness,"role":"coder","gateway_token":endpoint.token,"prompt":prompt,"max_seconds":570})).await?;
+    let started:ExecStartResponse=worker.rpc("agent.run",json!({
+        "run_id":claim.run_id,"model_url":format!("{url}/chat"),"model":model.model,"harness":model.harness,
+        "mode":if endpoint.tester_harness.is_some(){"group"}else{"single"},"tester_harness":endpoint.tester_harness,
+        "child_tokens":endpoint.child_tokens,"role":"coder","gateway_token":endpoint.token,"prompt":prompt,"max_seconds":570
+    })).await?;
     let (transcript, paths) = match worker
-        .stream(store, claim, &started.session_id, &secrets)
+        .stream(&endpoint, claim, &started.session_id, &secrets, base, model)
         .await
     {
         Ok(result) => result,
@@ -342,7 +389,8 @@ async fn work(
     let manifest: Value =
         serde_json::from_str(files.get("manifest.json").context("missing manifest")?)?;
     ensure!(
-        manifest["harness"] == model.harness,
+        manifest["harness"] == model.harness
+            && manifest["tester_harness"] == json!(endpoint.tester_harness),
         "worker harness differs from Run snapshot"
     );
     let edited: Bundle = worker.rpc("agent.files", json!({"paths":paths})).await?;
@@ -371,13 +419,20 @@ async fn work(
 
 async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     let run = &claim.run_id;
-    let model = store
-        .run_models(run)
-        .await?
-        .into_iter()
+    let models = store.run_models(run).await?;
+    let model = models
+        .iter()
         .find(|m| m.role == "coder")
         .context("missing coder")?;
     let task = store.task_for_run(run).await?;
+    let tester_harness = (task.mode == "group").then(|| {
+        models
+            .iter()
+            .find(|m| m.role == "tester")
+            .unwrap_or(model)
+            .harness
+            .clone()
+    });
     let target = store.repository(&task.repository_id).await?.default_branch;
     let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
         .map_err(|_| anyhow::anyhow!("missing repository"))?;
@@ -426,6 +481,12 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
             16_000,
         )
     };
+    let mut child_tokens = BTreeMap::new();
+    if tester_harness.is_some() {
+        for role in ["coder", "tester"] {
+            child_tokens.insert(role.to_owned(), issue()?.value);
+        }
+    }
     let endpoint = Endpoint {
         repo: repo.clone(),
         checkout: Arc::new(AtomicBool::new(true)),
@@ -433,37 +494,62 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
         model_id: model.model_id.clone(),
         run: run.clone(),
         token: issue()?.value,
+        child_tokens,
+        tester_harness: tester_harness.clone(),
         store: store.clone(),
     };
-    store
-        .issue_gateway_token(
-            &claim.attempt,
-            &endpoint.token,
-            &IssueGatewayTokenInput {
-                run_id: run,
-                model_id: &model.model_id,
-                ttl_seconds: 720,
-                input_budget: 100_000,
-                output_budget: 16_000,
-                requests_per_minute: 60,
-            },
+    let mut issued = Vec::new();
+    let output = async {
+        // Split the same total budget across planner and children. Each role has
+        // its own durable reservation, rate limit and usage accounting.
+        let group = tester_harness.is_some();
+        for (role, token) in std::iter::once(("planner", &endpoint.token))
+            .chain(endpoint.child_tokens.iter().map(|(r, t)| (r.as_str(), t)))
+        {
+            let id = if group {
+                format!("{}-{role}", claim.attempt)
+            } else {
+                claim.attempt.clone()
+            };
+            let (input_budget, output_budget) = match (group, role) {
+                (false, _) => (100_000, 16_000),
+                (true, "planner") => (20_000, 2_000),
+                _ => (40_000, 7_000),
+            };
+            store
+                .issue_gateway_token(
+                    &id,
+                    token,
+                    &IssueGatewayTokenInput {
+                        run_id: run,
+                        model_id: &model.model_id,
+                        ttl_seconds: 720,
+                        input_budget,
+                        output_budget,
+                        requests_per_minute: 60,
+                    },
+                )
+                .await?;
+            issued.push(id);
+        }
+        timeout(
+            Duration::from_secs(680),
+            work(&mut worker, claim, endpoint, model, &branch, &base, prompt),
         )
-        .await?;
-    let output = timeout(
-        Duration::from_secs(680),
-        work(&mut worker, claim, endpoint, &model, &branch, &base, prompt),
-    )
+        .await?
+    }
     .await;
     let _ = worker.session.close().await;
-    store
-        .revoke_gateway_token(&model.model_id, &claim.attempt)
-        .await?;
+    for id in issued {
+        store.revoke_gateway_token(&model.model_id, &id).await?;
+    }
     let Output {
         files,
         changes,
         secrets,
         transcript,
-    } = output??;
+    } = output?;
+    let harness = model.harness.clone();
     let run_id = run.clone();
     let (publication, redactions) = tokio::task::spawn_blocking(move || {
         let mut redactions = 0;
@@ -484,7 +570,10 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
                     ));
                 }
                 redactions = manifest["redactions"].as_u64().unwrap_or_default() as usize;
-                manifest["harness"] = json!(model.harness);
+                manifest["harness"] = json!(harness);
+                if let Some(tester) = &tester_harness {
+                    manifest["tester_harness"] = json!(tester);
+                }
                 bundle.insert("manifest.json".into(), manifest.to_string());
                 Ok(bundle
                     .into_iter()

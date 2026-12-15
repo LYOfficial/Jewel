@@ -1,5 +1,13 @@
 # Jewel 状态
 
+## 2026-12-15 Web 构建链升级
+
+- **已实现**：升级 Next.js 16.5.1、React/DOM 19.3.1、TypeScript 7、Tailwind CSS 4.3.5 及配套类型。迁移 PostCSS 插件和基础样式层，更新嵌入式静态导出，CI 增加 Node 22 构建与依赖审计。
+- **未实现**：全路由视觉、交互与移动端回归。
+- **已知问题**：默认 npm 镜像不提供审计接口，CI 指定 npm 官方源执行审计。
+- **测试结果**：`npm ci`、静态构建、`tsc --noEmit`、Rust 工作区四项检查通过；npm 官方源审计为 0 项。浏览器打开本地 Rust 服务可加载登录表单，检查到 480 px 卡片样式与未登录重定向。
+- **演示命令**：在 `web/` 执行 `npm ci`、`npm run build`、`npm run typecheck` 和 `npm audit --registry=https://registry.npmjs.org`。
+
 ## 2026-12-15 持久化活动指标
 
 - **已实现**：`/metrics` 从同一 SQLite 快照获取 Run、Job 与部署记录总数，存储不可用时返回 503。重试不重复计数。

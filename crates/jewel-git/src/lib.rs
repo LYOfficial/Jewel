@@ -729,6 +729,28 @@ pub fn diff_branches(
     validate_branch(target_branch)?;
     let source_oid = branch_head(repo, source_branch)?;
     let target_oid = branch_head(repo, target_branch)?;
+    diff_revisions(
+        repo,
+        source_branch,
+        target_branch,
+        source_oid,
+        target_oid,
+        max_bytes,
+    )
+}
+
+/// Replay a recorded review even if the source branch was subsequently removed.
+pub fn diff_revisions(
+    repo: &Path,
+    source_branch: &str,
+    target_branch: &str,
+    source_oid: String,
+    target_oid: String,
+    max_bytes: usize,
+) -> Result<DiffSummary, GitError> {
+    if !full_oid(&source_oid) || !full_oid(&target_oid) || source_oid.len() != target_oid.len() {
+        return Err(GitError::InvalidRef);
+    }
     let output = git_output(
         repo,
         "diff",
@@ -1448,6 +1470,18 @@ mod tests {
         )
         .unwrap();
         let merged = merge(&diff.source_oid, &diff.target_oid).unwrap();
+        assert_eq!(
+            diff_revisions(
+                &repo,
+                "agent/run-1",
+                "main",
+                diff.source_oid.clone(),
+                diff.target_oid.clone(),
+                1024
+            )
+            .unwrap(),
+            diff
+        );
         assert!(matches!(
             merge_bare_ref(&repo, "parallel", "main", &parallel.commit_id, &merged, "conflicting change"),
             Err(GitError::MergeConflict(paths)) if paths == ["README.md"]

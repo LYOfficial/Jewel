@@ -51,7 +51,7 @@ use tokio::{
     time::{timeout, Duration},
 };
 use tokio_stream::wrappers::ReceiverStream;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::cors::CorsLayer;
 
 mod adaptation;
 mod agents;
@@ -61,6 +61,7 @@ mod enrollment;
 mod git_http;
 mod git_ssh;
 mod imports;
+mod logging;
 mod merge_pool;
 mod metrics;
 mod model_probe;
@@ -111,7 +112,7 @@ async fn main() -> Result<()> {
     if let Ok(value) = std::env::var("JEWEL_IMPORT_ASKPASS") {
         return imports::askpass(value);
     }
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    logging::init();
     match Cli::parse().command {
         Command::GenMasterKey => println!("{}", MasterKey::generate().to_base64()),
         Command::Doctor => doctor().await?,
@@ -392,12 +393,12 @@ async fn serve() -> Result<()> {
         .layer(axum::Extension(proxy))
         .layer(axum::Extension(oauth::Flows::default()))
         .layer(CorsLayer::new())
-        .layer(TraceLayer::new_for_http())
         .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn_with_state(
             store.clone(),
             require_api_token,
         ))
+        .layer(axum::middleware::from_fn(logging::access))
         .with_state(store.clone());
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
@@ -2388,10 +2389,16 @@ async fn create_pull_request(
 }
 
 async fn get_pull_request(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.pull_request(&id).await {
-        Ok(item) => (StatusCode::OK, Json(item)).into_response(),
-        Err(error) => store_error(error),
+    let mut item = match store.pull_request(&id).await {
+        Ok(item) => json!(item),
+        Err(error) => return store_error(error),
+    };
+    match store.pull_publication(&id).await {
+        Ok(Some(publication)) => item["publication"] = publication,
+        Ok(None) => (),
+        Err(error) => return store_error(error),
     }
+    Json(item).into_response()
 }
 
 async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
@@ -2427,18 +2434,45 @@ async fn pull_request_diff(
                 .into_response()
         }
     };
-    match diff_branches(
-        &repository_path,
-        &pull_request.source_branch,
-        &pull_request.target_branch,
-        2 * 1024 * 1024,
-    ) {
-        Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+    let revisions = if pull_request.state == "merged" {
+        match store.merged_revisions(&id).await {
+            Ok(Some(pair)) => Some(pair),
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error":"reviewed_revisions_unavailable"})),
+                )
+                    .into_response()
+            }
+            Err(error) => return store_error(error),
+        }
+    } else {
+        None
+    };
+    match tokio::task::spawn_blocking(move || {
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let source = &pull_request.source_branch;
+        let target = &pull_request.target_branch;
+        if let Some((before, base, merged)) = revisions {
+            let mut diff = json!(jewel_git::diff_revisions(
+                &repository_path,
+                source,
+                target,
+                before,
+                base,
+                LIMIT
+            )?);
+            diff["merge_oid"] = json!(merged);
+            Ok(diff)
+        } else {
+            diff_branches(&repository_path, source, target, LIMIT).map(|diff| json!(diff))
+        }
+    })
+    .await
+    {
+        Ok(Ok(diff)) => Json(diff).into_response(),
+        Ok(Err(error)) => git_edit_error(error),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

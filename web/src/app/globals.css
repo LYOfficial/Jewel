@@ -90,3 +90,18 @@ h1, h2, h3, h4, p { margin: 0; }
 .j-pulse { animation: jewel-pulse 1.4s infinite; }
 .j-scrollbar::-webkit-scrollbar { width: 8px; height: 8px; }
 .j-scrollbar::-webkit-scrollbar-thumb { border-radius: 99px; background: var(--line); }
+
+@media (width < 820px) {
+  .j-review-actions {
+    position: fixed;
+    inset: auto 0 60px;
+    z-index: 21;
+    padding: 10px 14px;
+    background: color-mix(in srgb, var(--card) 92%, transparent);
+    backdrop-filter: blur(10px);
+    border-top: 1px solid var(--line);
+  }
+  .j-review-actions .j-btn { height: 46px; padding: 0 6px; white-space: normal; }
+  #view:has(.j-review-actions) { padding-bottom: 196px; }
+  #view:has(.j-review-actions) + .j-new-task { bottom: 140px; }
+}

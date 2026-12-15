@@ -49,8 +49,8 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 | POST | `/api/v1/tasks` | Create a Task |
 | GET | `/api/v1/pull-requests` | List persisted Pull Requests |
 | POST | `/api/v1/pull-requests` | Create a Pull Request |
-| GET | `/api/v1/pull-requests/{id}` | Read a Pull Request |
-| GET | `/api/v1/pull-requests/{id}/diff` | Read the bounded Git diff between source and target branches |
+| GET | `/api/v1/pull-requests/{id}` | Read a Pull Request; a verified Agent publication adds `publication: {run_id, source_oid, checkpoint}` for the latest published revision |
+| GET | `/api/v1/pull-requests/{id}/diff` | Read the bounded Git diff. Open PRs compare live branch heads. Merged PRs replay the reviewed `source_oid` and `target_oid` and include `merge_oid`; 404 `reviewed_revisions_unavailable` if the pair was not recorded |
 | GET | `/api/v1/pull-requests/{id}/reviews` | List Pull Request reviews |
 | POST | `/api/v1/pull-requests/{id}/reviews` | Submit a review |
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |

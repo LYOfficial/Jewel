@@ -723,6 +723,28 @@ impl Store {
         proxy::migrate(&pool).await?;
         oauth::migrate(&pool).await?;
         imports::migrate(&pool).await?;
+        // A merged PR must keep showing the reviewed pair after either ref moves.
+        // Backfill old installations only from the matching merge audit, never
+        // from the latest review (which may belong to a different revision).
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='merge_revisions')")
+            .fetch_one(&mut *tx).await? {
+            sqlx::query("CREATE TABLE merge_revisions (pr_id TEXT PRIMARY KEY REFERENCES pull_requests(id),
+                source_oid TEXT NOT NULL, target_oid TEXT NOT NULL, merge_oid TEXT NOT NULL)")
+                .execute(&mut *tx).await?;
+            sqlx::query("WITH audit AS MATERIALIZED (SELECT CASE WHEN json_valid(event) THEN event END AS e
+                FROM audit_log WHERE instr(event,'pull_request.merged')>0)
+                INSERT OR IGNORE INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid)
+                SELECT p.id,e->>'$.source_oid',e->>'$.target_oid',e->>'$.merge_oid'
+                FROM audit JOIN pull_requests p ON p.id=e->>'$.id'
+                WHERE e->>'$.event'='pull_request.merged' AND p.state='merged'
+                AND NOT EXISTS (SELECT 1 FROM import_origins WHERE local_id=p.id)
+                AND EXISTS (SELECT 1 FROM reviews r JOIN review_revisions v ON v.review_id=r.id
+                    WHERE r.pull_request_id=p.id AND r.decision='approve'
+                    AND v.source_oid=e->>'$.source_oid' AND v.target_oid=e->>'$.target_oid')")
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         git_access::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
@@ -1645,6 +1667,18 @@ impl Store {
             .bind(id).fetch_optional(&mut **tx).await?)
     }
 
+    pub async fn merged_revisions(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, String, String)>, StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT source_oid,target_oid,merge_oid FROM merge_revisions WHERE pr_id=?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     pub async fn merge_pull_request(
         &self,
         id: &str,
@@ -1769,6 +1803,15 @@ impl Store {
         if let Some(run) = run {
             Self::record_merge(&mut transaction, &run.id, &merge_oid).await?;
         }
+        sqlx::query(
+            "INSERT INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid) VALUES(?,?,?,?)",
+        )
+        .bind(id)
+        .bind(source_oid)
+        .bind(target_oid)
+        .bind(&merge_oid)
+        .execute(&mut *transaction)
+        .await?;
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
             .bind(serde_json::json!({"event":"pull_request.merged", "id":id, "source_oid":source_oid, "target_oid":target_oid, "merge_oid":merge_oid}).to_string())
             .execute(&mut *transaction).await?;
@@ -2243,15 +2286,14 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("job fields".into()));
         }
-        if input.commands.trim().is_empty() || input.max_attempts == 0 || input.max_attempts > 10 {
+        if !(1..=10).contains(&input.max_attempts) {
             return Err(StoreError::InvalidValue("job execution policy".into()));
         }
         serde_json::from_str::<Vec<String>>(input.required_labels)
             .map_err(|_| StoreError::InvalidValue("job labels".into()))?;
         serde_json::from_str::<Vec<String>>(input.needs)
             .map_err(|_| StoreError::InvalidValue("job dependencies".into()))?;
-        serde_json::from_str::<Vec<Vec<String>>>(input.commands)
-            .map_err(|_| StoreError::InvalidValue("job commands".into()))?;
+        validate_job_commands(input.commands)?;
         serde_json::from_str::<std::collections::HashMap<String, String>>(input.env)
             .map_err(|_| StoreError::InvalidValue("job environment".into()))?;
         serde_json::from_str::<Vec<std::collections::HashMap<String, String>>>(input.step_env)
@@ -2327,6 +2369,7 @@ impl Store {
         if current.state != "queued" {
             return Err(StoreError::Conflict);
         }
+        validate_job_commands(&current.commands)?;
         if current.attempts >= current.max_attempts {
             return Err(StoreError::InvalidTransition(
                 "job retry budget exhausted".into(),
@@ -2659,6 +2702,7 @@ impl Store {
 
     pub async fn retry_job(&self, id: &str) -> Result<JobRecord, StoreError> {
         let current = self.job(id).await?;
+        validate_job_commands(&current.commands)?;
         if !matches!(current.state.as_str(), "failed" | "cancelled") {
             return Err(StoreError::InvalidTransition(format!(
                 "job cannot be retried from {}",
@@ -2680,13 +2724,34 @@ impl Store {
     }
 
     pub async fn recover_orphaned_jobs(&self, older_than_seconds: i64) -> Result<u64, StoreError> {
+        // Before persisted commands and leases, a running row did not prove that
+        // any particular attempt was claimed. Never replay such work implicitly.
+        let cutoff = format!("-{} seconds", older_than_seconds.max(1));
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let legacy = sqlx::query_as::<_, (String, String, String)>(
+            "UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'failed' END,
+                error=CASE WHEN commands='[]' THEN 'job has no commands' ELSE 'job has no heartbeat' END,
+                finished_at=CURRENT_TIMESTAMP, heartbeat_at=NULL
+             WHERE (state='queued' AND commands='[]') OR
+                (state='running' AND (heartbeat_at IS NULL OR commands='[]')
+                 AND coalesce(heartbeat_at,started_at,created_at)<datetime('now',?))
+             RETURNING id,state,error",
+        ).bind(&cutoff).fetch_all(&mut *tx).await?;
+        for (id, state, reason) in &legacy {
+            let event = serde_json::json!({"kind":"job.legacy_recovered", "job_id":id, "state":state, "reason":reason});
+            sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
+                .bind(event.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
         let result = sqlx::query(
             "UPDATE jobs SET state = CASE WHEN attempts < max_attempts THEN 'queued' ELSE 'failed' END, error = 'dispatcher heartbeat expired', finished_at = CASE WHEN attempts >= max_attempts THEN CURRENT_TIMESTAMP ELSE NULL END, heartbeat_at = NULL WHERE state = 'running' AND heartbeat_at < datetime('now', ?)",
         )
-        .bind(format!("-{} seconds", older_than_seconds.max(1)))
-        .execute(&self.pool)
+        .bind(cutoff)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.rows_affected())
+        tx.commit().await?;
+        Ok(result.rows_affected() + legacy.len() as u64)
     }
 
     pub async fn append_job_log(
@@ -3317,6 +3382,19 @@ impl MasterKey {
     }
 }
 
+fn validate_job_commands(commands: &str) -> Result<(), StoreError> {
+    let commands = serde_json::from_str::<Vec<Vec<String>>>(commands)
+        .map_err(|_| StoreError::InvalidValue("job commands".into()))?;
+    if commands.is_empty()
+        || commands
+            .iter()
+            .any(|argv| argv.first().is_none_or(|program| program.trim().is_empty()))
+    {
+        return Err(StoreError::InvalidValue("job commands".into()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3695,6 +3773,7 @@ mod tests {
             .await
             .is_err());
         assert_eq!(store.pull_request(id).await.unwrap().state, "open");
+        assert!(store.merged_revisions(id).await.unwrap().is_none());
         let merged = store
             .merge_pull_request(id, "source", "target", || Ok("merged-oid".into()))
             .await
@@ -3705,6 +3784,19 @@ mod tests {
             .await
             .is_err());
         assert_eq!(store.reviews(id).await.unwrap().len(), 4);
+        let revisions = Some(("source".into(), "target".into(), "merged-oid".into()));
+        assert_eq!(store.merged_revisions(id).await.unwrap(), revisions);
+        sqlx::query("DROP TABLE merge_revisions")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO audit_log(event) VALUES ('legacy pull_request.merged')")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store.pool().close().await;
+        let store = Store::connect(&path).await.unwrap();
+        assert_eq!(store.merged_revisions(id).await.unwrap(), revisions);
         drop(store);
         let _ = std::fs::remove_file(path);
     }
@@ -4557,6 +4649,11 @@ mod tests {
             sqlx::query_scalar("SELECT pr_id FROM agent_dispatch WHERE run_id='first'")
                 .fetch_one(store.pool())
                 .await?;
+        assert_eq!(
+            store.pull_publication(&pr).await?,
+            Some(serde_json::json!({"run_id":"first","source_oid":"one","checkpoint":"snapshot"}))
+        );
+        assert!(store.pull_publication("unrelated").await?.is_none());
         store
             .create_user(
                 "human",
@@ -4593,6 +4690,88 @@ mod tests {
         store.fail_agent(&retry, "drained").await?;
         assert_eq!(store.run("first").await?.state, "Cancelled");
         store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_jobs_are_retired_without_replaying_untracked_commands() -> Result<(), StoreError>
+    {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        ready_worker(&store, "worker", 5).await;
+        let input = CreateJobInput {
+            run_id: "run",
+            workflow_name: "CI",
+            job_key: "first",
+            needs: "[]",
+            matrix: "{}",
+            commands: r#"[["echo","ok"]]"#,
+            env: "{}",
+            step_env: "[]",
+            trust_level: "presubmit",
+            runner_server_id: None,
+            max_attempts: 2,
+            required_labels: "[]",
+        };
+        for commands in ["[]", "[[]]", r#"[[" "]]"#] {
+            assert!(matches!(
+                store
+                    .create_job("invalid", &CreateJobInput { commands, ..input })
+                    .await,
+                Err(StoreError::InvalidValue(_))
+            ));
+        }
+        for id in ["blocked", "old", "fresh", "unknown", "retry", "live"] {
+            store
+                .create_job(
+                    id,
+                    &CreateJobInput {
+                        job_key: id,
+                        ..input
+                    },
+                )
+                .await?;
+            if id != "blocked" {
+                store.claim_job(id).await?;
+            }
+        }
+        let token = store.issue_job_git_token("old", 1, 60).await?;
+        sqlx::query("UPDATE jobs SET commands='[]', needs='[\"missing\"]', attempts=0, runner_server_id=NULL WHERE id IN ('blocked','old')").execute(store.pool()).await?;
+        sqlx::query("UPDATE jobs SET started_at=datetime('now','-1 hour'),heartbeat_at=NULL WHERE id IN ('old','unknown')").execute(store.pool()).await?;
+        sqlx::query("UPDATE jobs SET heartbeat_at=NULL WHERE id='fresh'")
+            .execute(store.pool())
+            .await?;
+        sqlx::query("UPDATE jobs SET heartbeat_at=datetime('now','-1 hour') WHERE id='retry'")
+            .execute(store.pool())
+            .await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.recover_orphaned_jobs(120).await?, 4);
+        assert_eq!(store.recover_orphaned_jobs(120).await?, 0);
+        assert_eq!(store.job("blocked").await?.state, "cancelled");
+        assert_eq!(store.job("old").await?.state, "failed");
+        assert_eq!(
+            store.job("unknown").await?.error.as_deref(),
+            Some("job has no heartbeat")
+        );
+        assert!(store.retry_job("old").await.is_err());
+        assert!(!store.job_git_token_allows(&token, "acme", "api").await?);
+        let counts = store.activity_counts().await?;
+        assert_eq!(
+            (counts.jobs, counts.queued_jobs, counts.running_jobs),
+            (6, 1, 2)
+        );
+        assert_eq!(store.claim_job("retry").await?.attempts, 2);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE event LIKE '%job.legacy_recovered%'"
+            )
+            .fetch_one(store.pool())
+            .await?,
+            3
+        );
+        store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
     }

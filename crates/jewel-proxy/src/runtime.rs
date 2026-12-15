@@ -348,7 +348,11 @@ impl Engine {
             });
         }
         strip(res.headers_mut(), switched);
-        tracing::info!(%host, status=res.status().as_u16(), elapsed_ms=start.elapsed().as_millis(), "proxy response");
+        tracing::info!(
+            status = res.status().as_u16(),
+            elapsed_ms = start.elapsed().as_millis() as u64,
+            "proxy response"
+        );
         Ok(res.map(Body::new))
     }
 }

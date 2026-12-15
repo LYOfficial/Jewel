@@ -2703,16 +2703,30 @@ mod tests {
         })
         .await;
         let start: ExecStartResponse = serde_json::from_value(started.result.unwrap()).unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let polled = dispatch_request(RpcRequest {
-            id: 21,
-            method: "exec.poll".into(),
-            params: serde_json::json!({"session_id": start.session_id, "stdout_after": 0}),
+        // Process startup and the stdout reader race the first poll on busy hosts.
+        let poll = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let polled = dispatch_request(RpcRequest {
+                    id: 21,
+                    method: "exec.poll".into(),
+                    params: serde_json::json!({"session_id": start.session_id, "stdout_after": 0}),
+                })
+                .await;
+                let poll: ExecPollResponse =
+                    serde_json::from_value(polled.result.unwrap()).unwrap();
+                assert!(
+                    poll.status.is_none(),
+                    "process exited before cancellation: {poll:?}"
+                );
+                if poll.stdout.starts_with("first") {
+                    assert!(!poll.stdout.contains("second"));
+                    break poll;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         })
-        .await;
-        let poll: ExecPollResponse = serde_json::from_value(polled.result.unwrap()).unwrap();
-        assert!(poll.stdout.starts_with("first"));
-        assert!(poll.status.is_none());
+        .await
+        .expect("first output must stream before the process exits");
         let cancelled = dispatch_request(RpcRequest {
             id: 22,
             method: "exec.cancel".into(),

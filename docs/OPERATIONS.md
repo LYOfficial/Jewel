@@ -640,6 +640,8 @@ Except for the gateway histogram and proxy counters, samples come from a single 
 - `jewel_releases_retrying` counts managed deployments awaiting recovery.
   `jewel_releases_stalled` counts those with an active five-minute alert,
   including alerts read by an operator. Both are gauges persisted across restarts.
+  `jewel_releases_interrupted` counts separate inspection holds. Alert on any
+  nonzero value: these targets will not resume without a human decision.
 - `jewel_gateway_requests_total` counts authorized gateway reservations.
   `jewel_gateway_input_tokens` and `jewel_gateway_output_tokens` are gauges:
   they include outstanding reservations and can decrease at settlement.
@@ -685,6 +687,23 @@ the transfer and creates a follow-up task. Once execution may have started,
 the target stays reserved until the matching journal can be reconciled.
 Restore connectivity to the original node and preserve its journal. Jewel
 does not resend the plan or infer a rollback from a timeout.
+
+If an executor disappears or its journal is missing, open the **Deployment**
+notification. The server remains reserved across restarts. For a managed
+deployment, `POST /api/v1/deployments/{id}/status` returns the node journal
+without releasing the queue. Preserve `~/.jewel/deploys/<id>.json`. Check the
+last confirmed forward and rollback steps, the pending action if present, the
+running service revision, remaining processes and health. Missing receipts do
+not prove a command had no effect. Reconcile the service manually if needed;
+do not replay the plan or reconstruct Compose input from mutable files.
+
+Once the server is safe for the next deployment, a signed-in superadmin can
+record findings in the detail page and choose **Mark failed and resume queue**.
+The note is visible to repository readers of the Run and follow-up task. The
+action does not change the running service or promote it to a healthy release.
+The node keeps its interrupted receipt to reject late plan delivery. If the
+target is still unsafe, leave the hold in place. Reading the notification
+does not release it. This procedure applies to managed post-merge releases.
 
 `sh scripts/e2e-demo.sh` uses a disposable `NET_ADMIN` helper in the demo
 deployment container's network namespace to apply Linux `netem` during both

@@ -14,6 +14,43 @@ pub(super) struct BindRelease {
     server_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Inspection {
+    server_id: String,
+    revision: String,
+    reason: String,
+    confirm: bool,
+}
+
+pub(super) async fn inspect(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    Json(body): Json<Inspection>,
+) -> Response {
+    let Some(actor) = auth.filter(|a| a.is_superadmin) else {
+        return store_error(StoreError::Forbidden);
+    };
+    if !body.confirm {
+        return store_error(StoreError::InvalidValue("inspection confirmation".into()));
+    }
+    match store
+        .close_interrupted_release(
+            &id,
+            &actor.user.id,
+            &body.server_id,
+            &body.revision,
+            &body.reason,
+        )
+        .await
+    {
+        Ok(()) => get_deployment(State(store), Some(actor), Path(id)).await,
+        Err(StoreError::Conflict) => StatusCode::CONFLICT.into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
 fn digest(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
@@ -312,6 +349,17 @@ async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> 
             && journal.revision == deployment.revision,
         "deployment journal identity mismatch"
     );
+    if journal.needs_inspection() {
+        let _ = session.close().await;
+        store
+            .hold_interrupted_release(
+                id,
+                journal.completed_steps.len(),
+                journal.completed_rollback_steps.len(),
+            )
+            .await?;
+        return Ok(());
+    }
     // Reconnects use a new channel. Only renew a matching, still running plan;
     // an expired lease cannot be revived by a late response.
     if journal.state == "running" {

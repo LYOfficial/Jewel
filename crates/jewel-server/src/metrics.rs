@@ -80,6 +80,7 @@ pub(super) async fn scrape(
         ("deployments_succeeded", "gauge", s.succeeded),
         ("releases_retrying", "gauge", s.retrying_releases),
         ("releases_stalled", "gauge", s.stalled_releases),
+        ("releases_interrupted", "gauge", s.interrupted_releases),
         ("servers", "gauge", s.servers),
         ("servers_ready", "gauge", s.ready),
         ("gateway_requests_total", "counter", s.requests),

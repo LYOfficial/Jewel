@@ -310,6 +310,7 @@ api_curl -fsS "$pr_api/merge-pool" | grep -q '"held":true'
 docs_task=$(api_curl -fsS -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Document health","description":"Document the health endpoint","merge_policy":"auto"}' "$BASE_URL/api/v1/tasks" | json_field '["id"]')
 docs_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$docs_task/runs" | json_field '["id"]')
+bind_release "$docs_run"
 confirm_pool "$docs_run"
 dispatch "$docs_run"
 docs_change=$(wait_review 1)
@@ -722,11 +723,51 @@ done
 test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse main)" = "$base"
 api_curl -fsS "$pr_api/diff" | python3 -c 'import sys,json
 d=json.load(sys.stdin); assert d["path_approvals"]["items"]==[dict(pattern="health.md",username="admin",platform=True,approved=False)],d'
+docker compose exec -T sshd-deploy touch /home/jewel/.jewel/test-interrupt
 review approve 'approve the tested documentation change'
 wait_auto_merge "$docs_run" 2 1
 echo 'Automatic merge waited for a human path approval after the required test succeeded'
 test "$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git log -1 --format=%P main)" = "$base $source"
 docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git show main:health.md | grep -q 'GET /healthz'
+interrupted=$(api_curl -fsS "$BASE_URL/api/v1/runs/$docs_run/release" | json_field '["deployment_id"]')
+detail="$BASE_URL/api/v1/deployments/$interrupted"
+i=0
+until api_curl -fsS "$detail" | grep -q '"release_phase":"inspection"'; do
+  i=$((i+1))
+  [ "$i" -lt 90 ] || { api_curl -fsS "$detail" >&2; exit 1; }
+  sleep 1
+done
+api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_interrupted 1'
+curl -fsS -H "Authorization: Bearer $session" -X POST "$detail/status" | python3 -c 'import json,sys
+n=json.load(sys.stdin)["node"]; assert n["state"]=="interrupted" and not n["completed_steps"] and n["pending_action"]==dict(phase="deploy",step="publish"),n'
+docker compose restart jewel >/dev/null
+docker compose up -d --no-deps --no-build --pull never --wait jewel >/dev/null
+api_curl -fsS "$detail" | python3 -c 'import sys,json
+d=json.load(sys.stdin); assert d["release_phase"]=="inspection" and d["state"]=="deploying" and d["retry"] is None,d'
+curl -fsS -H "Authorization: Bearer $session" "$BASE_URL/api/v1/notifications" | python3 -c 'import json,sys
+assert any(n["state"]=="release_interrupted" and n["resource"]==sys.argv[1] for n in json.load(sys.stdin)["items"])' "$interrupted"
+docs_head=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse main)
+test "$(docker compose exec -T sshd-deploy cat /home/jewel/.jewel/staged)" = "$docs_head"
+docker compose exec -T sshd-deploy rm /home/jewel/.jewel/test-interrupt
+check_service
+inspect_target() {
+  curl -sS -H "Authorization: Bearer $session" -H 'content-type: application/json' -o /dev/null -w '%{http_code}' \
+    -d '{"server_id":"'"$deploy_id"'","revision":"'"$1"'","confirm":true,"reason":"Checked previous revision and live HTTP service"}' "$detail/inspection"
+}
+test "$(inspect_target "$revision")" = 409
+if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
+  printf '%s\n' "$account" | python3 scripts/test-deploy-recovery.py inspect "$BASE_URL" "$interrupted"
+else
+  test "$(inspect_target "$docs_head")" = 200
+fi
+test "$(inspect_target "$docs_head")" = 409
+wait_release "$docs_run" NeedsHuman | grep -q '"follow_up_task_id":"'
+api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_interrupted 0'
+api_curl -fsS "$BASE_URL/api/v1/runs/$docs_run/events" | python3 -c 'import json,sys
+events=[json.loads(e["message"]) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
+assert [e["kind"] for e in events if e.get("kind", "").startswith("release_")]==["release_interrupted","release_inspected"]'
+check_service
+echo 'Managed executor interruption, restart, notification, inspection and stale receipt rejection OK'
 echo "[14/16] inspect and restart a managed container; preview and reclaim only old images"
 docker compose up -d --wait demo-engine >/dev/null
 docker save python:3.11-slim | docker compose exec -T demo-engine docker load >/dev/null

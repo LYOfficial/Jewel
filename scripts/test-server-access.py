@@ -739,7 +739,7 @@ def check_notifications(directory, base, member, admin, user, manager, run, extr
     print('Inbox: authorized job link, pagination, receipts, reload, keyboard and cross-account isolation OK')
 
 
-def check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob):
+def check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob, admin_page):
     permissions = 'servers/' + target + '/permissions'
     api(permissions, grant(bob, operate=True), admin)
     ids = []
@@ -831,11 +831,48 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     expect(page.get_by_text(m['releaseRetrying'])).to_have_count(0, timeout=7000)
     expect(page.get_by_text('100%', exact=True)).to_be_visible()
     expect(page.get_by_text(m['terms']['rolled_back'], exact=True)).to_have_count(0)
+    snapshot.update(release_phase='inspection', revision='a' * 40)
+    expect(page.get_by_text(m['inspectionHold'])).to_be_visible(timeout=7000)
+    expect(page.locator('.j-deployment-detail form')).to_have_count(0)
+    body = dict(server_id=target, revision=snapshot['revision'], reason='checked', confirm=True)
+    for actor in (user, manager, fixture['STATIC']):
+        api(detail + '/inspection', body, actor, 403)
+    api(detail + '/inspection', dict(body, confirm=False), admin, 400)
+    api(detail + '/inspection', body, admin, 409)
+    view = admin_page.context.new_page()
+    view.set_viewport_size(dict(width=360, height=740))
+    view.route(url, lambda route: route.fulfill(json=snapshot))
+    view.goto(base + '/#/deploys/' + ids[-1])
+    form = view.locator('.j-deployment-detail form')
+    notes = form.get_by_role('textbox')
+    submit = form.get_by_role('button')
+    expect(submit).to_be_disabled()
+    notes.fill('查' * 667)
+    form.get_by_role('checkbox').check()
+    expect(submit).to_be_disabled()
+    notes.fill('checked')
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        view.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(submit).to_have_text(messages['inspectionClose'])
+        expect(submit).to_be_enabled()
+        assert view.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert submit.evaluate('e=>e.getBoundingClientRect().bottom <= innerHeight - 60')
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            view.screenshot(path=Path(folder) / f'inspection-{lang}.png', full_page=True)
+    with view.expect_response(url + '/inspection') as response:
+        submit.click()
+    assert response.value.status == 409 and response.value.request.post_data_json == body
+    expect(form.get_by_role('alert')).to_be_visible()
+    expect(submit).to_be_disabled()
+    expect(notes).to_have_value('checked')
+    view.close()
     api(permissions, grant(alice), admin)
     api(permissions, grant(bob), admin)
     page.unroute(url)
     expect(page.get_by_text(m['inboxExpired'])).to_be_visible(timeout=7000)
     expect(page.get_by_role('progressbar')).to_have_count(0)
+    expect(page.get_by_text(m['inspectionHold'])).to_have_count(0)
     page.close()
     for token in (manager, user):
         api(detail, token=token, status=404)
@@ -1095,7 +1132,7 @@ def exercise(directory, admin, password, browser):
     print('Mobile release binding, trilingual cross-region assignment, worker and target revocation OK')
     check_path_approvals(directory, base, page, member, admin, user)
     api(deploy_permissions, grant(alice, deploy=True), admin)
-    check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id)
+    check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id, page)
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.

@@ -29,6 +29,15 @@ def main(action):
             if tar.pax_headers.get('comment') != revision or not member.isfile():
                 raise ValueError('wrong release')
             service.write_bytes(tar.extractfile(member).read())
+        # The isolated acceptance test can interrupt its own executor after
+        # staging the file, before the active service is touched.
+        if (state / 'test-interrupt').exists():
+            parent = os.getppid()
+            assert Path(f'/proc/{parent}/exe').resolve() == state / 'bin/jewel-node'
+            with (state / 'staged').open('a') as log:
+                print(revision, file=log)
+            os.kill(parent, signal.SIGKILL)
+            return
     if not service.is_file():
         raise ValueError('missing release')
     pidfile = state / 'health.pid'

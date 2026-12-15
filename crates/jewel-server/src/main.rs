@@ -447,6 +447,10 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/deployments/{id}/cancel", post(cancel_deployment))
         .route("/api/v1/deployments/{id}/renew", post(renew_deployment))
+        .route(
+            "/api/v1/deployments/{id}/inspection",
+            post(releases::inspect),
+        )
         .route("/assets/{*path}", get(asset))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             2 * 1024 * 1024,

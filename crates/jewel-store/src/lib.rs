@@ -307,6 +307,7 @@ pub struct ActivityCounts {
     pub deployments: i64,
     pub retrying_releases: i64,
     pub stalled_releases: i64,
+    pub interrupted_releases: i64,
     pub finished: i64,
     pub succeeded: i64,
     pub servers: i64,
@@ -911,6 +912,7 @@ impl Store {
              CROSS JOIN (SELECT count(*) deployments, count(*) FILTER (WHERE state='succeeded') succeeded,
                          count(*) FILTER (WHERE state IN ('succeeded','failed','rolled_back')) finished FROM deployments)
              CROSS JOIN (SELECT count(*) retrying_releases, count(*) FILTER (WHERE alerted) stalled_releases FROM release_retries)
+             CROSS JOIN (SELECT count(*) interrupted_releases FROM run_releases WHERE phase='inspection')
              CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE status='ready') ready FROM servers)
              CROSS JOIN (SELECT coalesce(sum(request_count),0) requests,
                          coalesce(sum(used_input),0) input_tokens, coalesce(sum(used_output),0) output_tokens

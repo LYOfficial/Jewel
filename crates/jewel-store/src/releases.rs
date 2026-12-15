@@ -104,6 +104,99 @@ pub enum ReleaseOutcome {
 }
 
 impl Store {
+    /// Stop dispatch without releasing the deployment's exclusive target. An
+    /// interrupted command may have outlived its node process or changed the host.
+    pub async fn hold_interrupted_release(
+        &self,
+        id: &str,
+        steps: usize,
+        rollback_steps: usize,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(run) = sqlx::query_scalar::<_, String>(
+            "UPDATE run_releases SET phase='inspection'
+            WHERE deployment_id=? AND phase='executing' RETURNING run_id",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(());
+        };
+        Self::clear_retry(&mut tx, id).await?;
+        sqlx::query("UPDATE deployments SET updated_at=CURRENT_TIMESTAMP WHERE id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let event = serde_json::json!({"kind":"release_interrupted", "deployment_id":id,
+            "completed_steps":steps, "completed_rollback_steps":rollback_steps});
+        sqlx::query(
+            "INSERT INTO run_events(run_id,sequence,state,message)
+            SELECT ?,coalesce(max(sequence),-1)+1,'Deploying',? FROM run_events WHERE run_id=?",
+        )
+        .bind(&run)
+        .bind(event.to_string())
+        .bind(&run)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(serde_json::json!({"event":"release.interrupted","actor":"system","run_id":run,"deployment_id":id}).to_string())
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO notification_items(kind,resource) VALUES('deployment',?)")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Only a human administrator can release the hold. No plan can be replayed,
+    /// marked healthy, or made eligible for proxy promotion by this action.
+    pub async fn close_interrupted_release(
+        &self,
+        id: &str,
+        actor: &str,
+        server: &str,
+        revision: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        let reason = reason.trim();
+        if reason.is_empty() || reason.len() > 2000 {
+            return Err(StoreError::InvalidValue("inspection reason".into()));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)",
+        )
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
+        // Re-enter the normal failure path inside this transaction only. Neither
+        // scheduling nor a late result can observe an executable intermediate state.
+        let run = sqlx::query_scalar::<_,String>("UPDATE run_releases SET phase='executing'
+            WHERE deployment_id=?1 AND server_id=?2 AND phase='inspection'
+            AND EXISTS (SELECT 1 FROM deployments WHERE id=?1 AND server_id=?2 AND revision=?3 AND state='deploying') RETURNING run_id")
+            .bind(id).bind(server).bind(revision).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
+            .bind(serde_json::json!({"event":"release.inspected","actor":actor,"run_id":run,"deployment_id":id,"server_id":server,"revision":revision}).to_string())
+            .execute(&mut *tx).await?;
+        let message =
+            serde_json::json!({"kind":"release_inspected", "reason":jewel_core::redact(reason)});
+        Self::finish_release_in(
+            &mut tx,
+            id,
+            ReleaseOutcome::Failed,
+            &message.to_string(),
+            true,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// An unconfirmed switch must retain its target until the node journal is available.
     /// A transfer that never reached the switch can safely be retired after 30 minutes.
     pub async fn defer_release(&self, id: &str) -> Result<(), StoreError> {
@@ -518,10 +611,99 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn stalled_release_alerts_survive_restart_and_only_expire_before_execution(
-    ) -> Result<(), StoreError> {
-        let path = std::env::temp_dir().join(format!("jewel-retry-{}.db", uuid::Uuid::now_v7()));
+    async fn interrupted_release_holds_queue_until_audited_inspection() -> Result<(), StoreError> {
+        let path =
+            std::env::temp_dir().join(format!("jewel-inspection-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        store.start_release_plan("d1").await?;
+        store.defer_release("d1").await?;
+        sqlx::query("UPDATE release_retries SET since=datetime('now','-6 minutes')")
+            .execute(store.pool())
+            .await?;
+        store.defer_release("d1").await?;
+        let alert = store
+            .notifications("admin", 1, 10, true)
+            .await?
+            .items
+            .remove(0);
+        let (a, b) = tokio::join!(
+            store.hold_interrupted_release("d1", 2, 1),
+            store.hold_interrupted_release("d1", 2, 1)
+        );
+        a?;
+        b?;
+        store.pool.close().await;
         let store = Store::connect(&path).await?;
+        store.defer_release("d1").await?;
+        assert!(store
+            .finish_release("d1", ReleaseOutcome::Healthy, "late")
+            .await
+            .is_err());
+        assert_eq!(store.run_events("one").await?.len(), 1);
+        let counts = store.activity_counts().await?;
+        assert_eq!(
+            (
+                counts.interrupted_releases,
+                counts.retrying_releases,
+                counts.finished
+            ),
+            (1, 0, 0)
+        );
+        let pending = store
+            .notifications("admin", 1, 10, true)
+            .await?
+            .items
+            .remove(0);
+        assert_ne!(alert.id, pending.id);
+        assert_eq!(pending.state, "release_interrupted");
+        assert_eq!(store.notifications("op", 1, 10, true).await?.total, 0);
+        assert!(matches!(
+            store
+                .close_interrupted_release("d1", "op", "s", "a", "checked")
+                .await,
+            Err(StoreError::Forbidden)
+        ));
+        for (server, revision, reason) in [
+            ("wrong", "a", "checked"),
+            ("s", "b", "checked"),
+            ("s", "a", " "),
+        ] {
+            assert!(store
+                .close_interrupted_release("d1", "admin", server, revision, reason)
+                .await
+                .is_err());
+        }
+        assert_eq!(store.release("one").await?.phase, "inspection");
+        assert!(store.pending_releases().await?.is_empty());
+        assert!(matches!(
+            store.claim_deployment("d2").await,
+            Err(StoreError::Conflict)
+        ));
+        let close =
+            || store.close_interrupted_release("d1", "admin", "s", "a", "verified old revision");
+        let (a, b) = tokio::join!(close(), close());
+        assert!(matches!(
+            (a, b),
+            (Ok(()), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(()))
+        ));
+        assert_eq!(store.run("one").await?.state, "NeedsHuman");
+        assert_eq!(store.tasks().await?.len(), 2);
+        assert_eq!(store.deployment("d1").await?.state, "failed");
+        assert_eq!(store.activity_counts().await?.interrupted_releases, 0);
+        assert_eq!(
+            store.notifications("admin", 1, 10, true).await?.items[0].state,
+            "failed"
+        );
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE json_extract(event,'$.event')='release.inspected' AND json_extract(event,'$.actor')='admin'").fetch_one(store.pool()).await?,1);
+        assert_eq!(store.pending_releases().await?[0].run_id, "two");
+        store.claim_deployment("d2").await?;
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    async fn release_queue(path: &std::path::Path) -> Result<Store, StoreError> {
+        let store = Store::connect(path).await?;
         sqlx::raw_sql("INSERT INTO users(id,username,display_name,kind,is_superadmin) VALUES
             ('admin','admin','Admin','human',1),('op','op','Operator','human',0);
             INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES('repo','admin','app','main','private');
@@ -534,6 +716,14 @@ mod tests {
             INSERT INTO run_releases(run_id,server_id,deployment_id,config_digest,phase) VALUES
                 ('one','s','d1','digest','transferring'),('two','s','d2','digest','queued');")
             .execute(store.pool()).await?;
+        Ok(store)
+    }
+
+    #[tokio::test]
+    async fn stalled_release_alerts_survive_restart_and_only_expire_before_execution(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-retry-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
         let manifest = |received| RelayUpdate::Manifest {
             total: 100,
             received,

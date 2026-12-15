@@ -112,7 +112,7 @@ export function InboxLink({ item, onOpen }: { item: Item; onOpen: () => void }) 
   const kind =
     item.kind === "review" || item.state === "Reviewing"
       ? "run"
-      : item.kind === "signature" || item.state === "NeedsHuman" || item.state === "release_stalled"
+      : item.kind === "signature" || ["NeedsHuman", "release_stalled", "release_interrupted"].includes(item.state)
         ? "warn"
         : "bad";
   return (

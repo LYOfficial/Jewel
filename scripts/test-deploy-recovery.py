@@ -1,26 +1,33 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise deployment B via independent SSH channels inside the demo project."""
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 
 def compose(service, *args, data=None, expected=0):
     result = subprocess.run(['docker', 'compose', 'exec', '-T', service, *args],
                             input=data, text=True, stdout=subprocess.PIPE, timeout=25)
-    assert result.returncode == expected, (result.returncode, result.stdout)
+    assert result.returncode in (expected if isinstance(expected, tuple) else (expected,)), (result.returncode, result.stdout)
     return result.stdout
 
 
-def rpc(method, params, disconnect=False):
+def rpc(method, params, disconnect=False, interrupted=False):
     command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
                '-o', 'UserKnownHostsFile=/tmp/demo_known_hosts', '-i', '/data/demo_ed25519',
                'jewel@sshd-deploy', '.jewel/bin/jewel-node']
     if disconnect:
         command = ['timeout', '2', *command]
     line = json.dumps(dict(id=1, method='deploy.' + method, params=params)) + '\n'
-    output = compose('jewel', *command, data=line, expected=124 if disconnect else 0)
+    # An SSH login shell may exec the node directly (signal) or report 128+9.
+    output = compose('jewel', *command, data=line, expected=124 if disconnect else (137, 255) if interrupted else 0)
+    if interrupted:
+        assert not output
+        return
     if not disconnect:
         response = json.loads(output)
         assert response['id'] == 1 and 'result' in response, response
@@ -76,6 +83,8 @@ def main(good, broken):
             assert 'private-diagnostic' not in str(result)
         expected = {'renew': 'succeeded', 'rollback_health': 'rollback_failed'}.get(case, 'rolled_back')
         assert result['state'] == expected and result['lease_expires_at'] is None, result
+        assert 'pending_action' not in result, result
+        assert result.get('completed_rollback_steps', []) == ([] if case == 'renew' else ['restore', 'record']), result
         if case == 'rollback_health':
             assert 'rollback: health:' in result['last_error'], result
         assert rpc('plan', params) == rpc('reconcile', identity) == result
@@ -86,6 +95,62 @@ def main(good, broken):
     # After the original checks would have finished, no late verification may have run.
     for case in ('cancel', 'disconnect'):
         assert compose('sshd-deploy', 'cat', f'/home/jewel/.jewel/{case}-actions') == 'rollback\n'
+    check_interrupted_rollback(good)
+
+
+def check_interrupted_rollback(revision):
+    # Only this process's direct parent in the disposable target is stopped.
+    assert os.environ['COMPOSE_PROJECT_NAME'].startswith('jewel-e2e-')
+    identity = dict(deployment_id='interrupted', plan_id='release-interrupted', revision=revision)
+    marker = '/home/jewel/.jewel/rollback-progress'
+    stop = '''import os, signal, pathlib
+parent = os.getppid()
+assert pathlib.Path(f'/proc/{parent}/exe').resolve() == pathlib.Path('/home/jewel/.jewel/bin/jewel-node')
+with open('/home/jewel/.jewel/rollback-progress', 'a') as f: print('partial', file=f)
+os.kill(parent, signal.SIGKILL)'''
+    plan = dict(plan_id=identity['plan_id'], revision=revision, steps=[dict(id='fail', command=['false'])],
+                rollback_steps=[dict(id='first', command=['sh', '-ec', 'echo first >> ' + marker]),
+                                dict(id='second', command=['python3', '-I', '-c', stop]),
+                                dict(id='third', command=['sh', '-ec', 'echo third >> ' + marker])])
+    params = dict(deployment_id=identity['deployment_id'], plan=plan, lease_seconds=30)
+    rpc('plan', params, interrupted=True)
+    result = rpc('reconcile', identity)
+    assert result['state'] == 'interrupted' and result['completed_rollback_steps'] == ['first'], result
+    assert result['pending_action'] == dict(phase='rollback', step='second'), result
+    assert result['failure_phase'] == 'deploy' and result['lease_expires_at'] is None
+    assert rpc('plan', params) == rpc('reconcile', identity) == result
+    assert compose('sshd-deploy', 'cat', marker) == 'first\npartial\n'
+    print('Interrupted rollback: first receipt durable, partial step not repeated, third step not started')
+
+
+def inspect_in_browser(base, deployment):
+    from playwright.sync_api import expect, sync_playwright
+
+    assert urlsplit(base).hostname in ('127.0.0.1', 'localhost', '::1')
+    messages = json.loads((Path(__file__).resolve().parents[1] / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
+    account = json.loads(sys.stdin.readline())
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel=os.getenv('JEWEL_E2E_BROWSER_CHANNEL'))
+        try:
+            page = browser.new_page(locale='zh-CN', viewport={'width': 375, 'height': 812})
+            page.goto(base)
+            page.locator('[autocomplete=username]').fill(account['username'])
+            page.locator('[autocomplete=current-password]').fill(account['password'])
+            page.get_by_role('button', name=messages['signIn'], exact=True).click()
+            page.locator('aside nav').wait_for(state='attached')
+            page.goto(base + '/#/deploys/' + deployment)
+            detail = page.locator('.j-deployment-detail')
+            expect(detail.get_by_text(messages['inspectionHold'])).to_be_visible()
+            detail.get_by_role('textbox').fill('Checked previous revision and live HTTP service')
+            detail.get_by_role('checkbox').check()
+            with page.expect_response(base + '/api/v1/deployments/' + deployment + '/inspection') as receipt:
+                detail.get_by_role('button', name=messages['inspectionClose']).click()
+            assert receipt.value.status == 200 and receipt.value.json()['state'] == 'failed'
+            expect(detail.locator('form')).to_have_count(0)
+            expect(detail.locator('.j-card-head')).to_contain_text(messages['terms']['failed'])
+            print('Chromium: mobile administrator inspected and closed the interrupted release')
+        finally:
+            browser.close()
 
 
 def check_compose(revision):
@@ -132,5 +197,7 @@ def check_compose(revision):
 if __name__ == '__main__':
     if sys.argv[1] == 'compose':
         check_compose(sys.argv[2])
+    elif sys.argv[1] == 'inspect':
+        inspect_in_browser(*sys.argv[2:])
     else:
         main(*sys.argv[1:])

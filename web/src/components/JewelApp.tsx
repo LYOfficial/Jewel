@@ -1650,9 +1650,9 @@ function RunActivity({
               {tab === "live" && e.state === "Working" && e.info.kind === "guidance.responded" && (
                 <span> · #{String(e.info.data?.sequence)}</span>
               )}
-              {tab === "live" && e.info.kind === "takeover.released" && typeof e.info.reason === "string" && (
-                <span className="break-all"> · {e.info.reason}</span>
-              )}
+              {tab === "live" &&
+                ["takeover.released", "release_inspected"].includes(e.info.kind) &&
+                typeof e.info.reason === "string" && <span className="break-all"> · {e.info.reason}</span>}
             </>
           )}
         />
@@ -4290,7 +4290,17 @@ function ModelsPage({
 
 function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: string }) {
   const { tr, time } = useLanguage();
-  if (id) return <DeploymentDetail key={id} api={api} id={id} servers={data.servers} Chip={Chip} />;
+  if (id)
+    return (
+      <DeploymentDetail
+        key={id}
+        api={api}
+        id={id}
+        admin={!!data.identity?.is_superadmin}
+        servers={data.servers}
+        Chip={Chip}
+      />
+    );
   return (
     <>
       <PageHead title={tr("deploymentsLabel")} description={tr("viewDeploymentTargetsHealthChecksAndRollbacks")} />

@@ -15,10 +15,95 @@ type Progress = {
   updated_at: string;
 };
 type Detail = Deployment & {
-  release_phase: "queued" | "transferring" | "executing" | "finished" | null;
+  release_phase: "queued" | "transferring" | "executing" | "inspection" | "finished" | null;
   transfer: Progress | null;
   retry: { failures: number; since: string; retry_at: string; alerted: boolean } | null;
 };
+
+function Inspection({ item, admin, api, reload }: { item: Detail; admin: boolean; api: Api; reload: () => void }) {
+  const { tr, term } = useLanguage();
+  const errorText = useErrorText();
+  const [reason, setReason] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error>();
+  const bytes = new TextEncoder().encode(reason.trim()).length;
+  const disabled = busy || !confirmed || !bytes || bytes > 2000;
+  async function close() {
+    if (disabled) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api(`/api/v1/deployments/${encodeURIComponent(item.id)}/inspection`, {
+        method: "POST",
+        signal: AbortSignal.timeout(12000),
+        body: JSON.stringify({
+          server_id: item.server_id,
+          revision: item.revision,
+          reason: reason.trim(),
+          confirm: true,
+        }),
+      });
+    } catch (e) {
+      setError(asError(e));
+    } finally {
+      setConfirmed(false);
+      setBusy(false);
+      reload();
+    }
+  }
+  return (
+    <aside className="mx-4 mt-4 space-y-2 rounded-xl border-l-2 border-[var(--warn)] bg-[var(--warn-soft)] p-4 text-sm wrap-anywhere">
+      <h3 className="font-semibold" role="status">
+        {term("release_interrupted")}
+      </h3>
+      <p>{tr("inspectionHold")}</p>
+      {admin && (
+        <form
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void close();
+          }}
+        >
+          <p className="font-mono text-xs">{item.revision}</p>
+          <label className="block">
+            <span className="flex flex-wrap justify-between gap-1 text-xs font-semibold">
+              {tr("inspectionNotes")}
+              <span>{tr("handoffBytes", bytes, 2000)}</span>
+            </span>
+            <textarea
+              className="j-input mt-2 min-h-20 resize-y py-2 text-base"
+              required
+              readOnly={busy}
+              aria-invalid={bytes > 2000}
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+            />
+          </label>
+          <label className="flex min-h-11 items-start gap-2">
+            <input
+              type="checkbox"
+              className="mt-0.5 size-4 shrink-0"
+              checked={confirmed}
+              disabled={busy}
+              onChange={(e) => setConfirmed(e.target.checked)}
+            />
+            {tr("inspectionConfirm")}
+          </label>
+          {error && (
+            <p role="alert">
+              {error instanceof ApiError && error.status === 409 ? tr("inboxExpired") : errorText(error)}
+            </p>
+          )}
+          <button className="j-btn h-auto min-h-11 w-full scroll-mb-24 whitespace-normal" disabled={disabled}>
+            {tr(busy ? "working" : "inspectionClose")}
+          </button>
+        </form>
+      )}
+    </aside>
+  );
+}
 
 function RetryNotice({ retry, executing }: { retry: NonNullable<Detail["retry"]>; executing: boolean }) {
   const { tr, term, locale, time } = useLanguage();
@@ -71,11 +156,13 @@ export default function DeploymentDetail({
   api,
   id,
   servers,
+  admin,
   Chip,
 }: {
   api: Api;
   id: string;
   servers: { id: string; name: string }[];
+  admin: boolean;
   Chip: ComponentType<{ value: string }>;
 }) {
   const { tr, term, time } = useLanguage();
@@ -86,7 +173,7 @@ export default function DeploymentDetail({
   useEffect(() => {
     const controller = new AbortController();
     let timer: number | undefined;
-    let active = false;
+    let active = revision > 0;
     async function read() {
       try {
         const next = await api<Detail>(`/api/v1/deployments/${encodeURIComponent(id)}`, {
@@ -148,13 +235,22 @@ export default function DeploymentDetail({
                 {servers.find((s) => s.id === item.server_id)?.name ?? item.server_id}
               </h2>
               <span role="status">
-                <Chip value={item.state} />
+                <Chip value={item.release_phase === "inspection" ? "NeedsHuman" : item.state} />
               </span>
             </div>
+            {item.release_phase === "inspection" && (
+              <Inspection
+                key={JSON.stringify([item.server_id, item.revision])}
+                api={api}
+                admin={admin}
+                item={item}
+                reload={() => refresh((n) => n + 1)}
+              />
+            )}
             {item.retry && <RetryNotice retry={item.retry} executing={item.release_phase === "executing"} />}
             {item.transfer && <Transfer progress={item.transfer} />}
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-4 p-5 text-sm [&_dd]:wrap-anywhere [&_dt]:text-[var(--muted)]">
-              {item.release_phase && item.release_phase !== "finished" && (
+              {item.release_phase && item.release_phase !== "finished" && item.release_phase !== "inspection" && (
                 <>
                   <dt>{tr("relayPhase")}</dt>
                   <dd>

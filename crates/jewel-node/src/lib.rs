@@ -1592,6 +1592,15 @@ pub struct DeployRenewRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "phase", content = "step", rename_all = "snake_case")]
+pub enum PendingAction {
+    Deploy(String),
+    Verify,
+    Rollback(String),
+    VerifyRollback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeploymentJournal {
     pub deployment_id: String,
     pub plan_id: String,
@@ -1599,10 +1608,35 @@ pub struct DeploymentJournal {
     pub state: String,
     pub next_step: usize,
     pub completed_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_rollback_steps: Vec<String>,
+    /// Written before dispatch, cleared with the receipt. This is an uncertainty
+    /// boundary, not evidence that the command started or can safely be retried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_action: Option<PendingAction>,
     pub last_error: Option<String>,
     pub lease_expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_phase: Option<String>,
+}
+
+impl DeploymentJournal {
+    fn begin_action(&mut self, path: &Path, action: PendingAction) -> Result<(), String> {
+        let _lock = journal_lock(path)?;
+        // A renewal or cancellation may have arrived on another channel.
+        *self = read_deployment_journal(&self.deployment_id)?;
+        self.pending_action = Some(action);
+        write_deployment_journal(path, self)
+    }
+
+    /// Older nodes used terminal states for lost executors and missing journals.
+    /// Neither proves that the target is safe for another deployment.
+    pub fn needs_inspection(&self) -> bool {
+        self.state == "interrupted"
+            || matches!(self.last_error.as_deref(),
+            Some("deployment executor interrupted; verify target manually" |
+                 "deployment journal missing; late execution blocked; verify target manually"))
+    }
 }
 
 const fn default_lease_seconds() -> u64 {
@@ -2057,6 +2091,7 @@ async fn rollback(
     journal.lease_expires_at = None;
     journal.last_error = Some(reason.clone());
     journal.failure_phase = Some(phase.into());
+    journal.pending_action = None;
     let has_rollback = !plan.rollback_steps.is_empty();
     journal.state = if has_rollback {
         "rolling_back"
@@ -2071,9 +2106,15 @@ async fn rollback(
     if has_rollback {
         let result = async {
             for step in &plan.rollback_steps {
+                journal.begin_action(path, PendingAction::Rollback(step.id.clone()))?;
                 projects.run(step).await?;
+                let _lock = journal_lock(path)?;
+                journal.pending_action = None;
+                journal.completed_rollback_steps.push(step.id.clone());
+                write_deployment_journal(path, &journal)?;
             }
             if let Some(check) = &plan.rollback_health_check {
+                journal.begin_action(path, PendingAction::VerifyRollback)?;
                 run_health_check_with_retries(check)
                     .await
                     .map_err(|error| format!("health: {error}"))?;
@@ -2081,6 +2122,7 @@ async fn rollback(
             Ok::<_, String>(())
         }
         .await;
+        journal.pending_action = None;
         match result {
             Ok(()) => journal.state = "rolled_back".into(),
             Err(error) => {
@@ -2098,9 +2140,12 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
     validate_deployment_plan(&request)?;
     let path = deployment_path(&request.deployment_id)?;
     let lock = journal_lock(&path)?;
-    if path.exists() {
+    if path.try_exists().map_err(|e| e.to_string())? {
         let existing = read_deployment_journal(&request.deployment_id)?;
-        if existing.plan_id != request.plan.plan_id || existing.revision != request.plan.revision {
+        if existing.deployment_id != request.deployment_id
+            || existing.plan_id != request.plan.plan_id
+            || existing.revision != request.plan.revision
+        {
             return Err("deployment_id already belongs to another plan".into());
         }
         return serde_json::to_value(existing).map_err(|error| error.to_string());
@@ -2113,6 +2158,8 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
         state: "running".into(),
         next_step: 0,
         completed_steps: Vec::new(),
+        completed_rollback_steps: Vec::new(),
+        pending_action: None,
         last_error: None,
         failure_phase: None,
         lease_expires_at: Some(now_epoch_seconds().saturating_add(request.lease_seconds)),
@@ -2136,6 +2183,7 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
         }
     }
     for (index, step) in request.plan.steps.iter().enumerate() {
+        journal.begin_action(&path, PendingAction::Deploy(step.id.clone()))?;
         let result = guarded_action(&request.deployment_id, projects.run(step)).await;
         if let Err(reason) = result {
             return rollback(&path, &request.plan, &projects, journal, "deploy", reason).await;
@@ -2143,10 +2191,12 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
         let _lock = journal_lock(&path)?;
         journal = read_deployment_journal(&request.deployment_id)?;
         journal.completed_steps.push(step.id.clone());
+        journal.pending_action = None;
         journal.next_step = index + 1;
         write_deployment_journal(&path, &journal)?;
     }
     if let Some(check) = &request.plan.health_check {
+        journal.begin_action(&path, PendingAction::Verify)?;
         if let Err(reason) =
             guarded_action(&request.deployment_id, run_health_check_with_retries(check)).await
         {
@@ -2168,6 +2218,7 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
         .await;
     }
     journal.state = "succeeded".into();
+    journal.pending_action = None;
     journal.lease_expires_at = None;
     write_deployment_journal(&path, &journal)?;
     serde_json::to_value(journal).map_err(|error| error.to_string())
@@ -2187,7 +2238,10 @@ fn reconcile_deployment(identity: DeployIdentity) -> Result<DeploymentJournal, S
     let lock = journal_lock(&path)?;
     if path.try_exists().map_err(|e| e.to_string())? {
         let existing = read_deployment_journal(&identity.deployment_id)?;
-        if existing.plan_id != identity.plan_id || existing.revision != identity.revision {
+        if existing.deployment_id != identity.deployment_id
+            || existing.plan_id != identity.plan_id
+            || existing.revision != identity.revision
+        {
             return Err("deployment journal identity mismatch".into());
         }
         drop(lock);
@@ -2198,9 +2252,11 @@ fn reconcile_deployment(identity: DeployIdentity) -> Result<DeploymentJournal, S
         deployment_id: identity.deployment_id,
         plan_id: identity.plan_id,
         revision: identity.revision,
-        state: "failed".into(),
+        state: "interrupted".into(),
         next_step: 0,
         completed_steps: Vec::new(),
+        completed_rollback_steps: Vec::new(),
+        pending_action: None,
         last_error: Some(
             "deployment journal missing; late execution blocked; verify target manually".into(),
         ),
@@ -2223,7 +2279,9 @@ fn deploy_status(deployment_id: &str) -> Result<DeploymentJournal, String> {
         "running" | "cancelling" | "rolling_back"
     ) && execution_lock(&path)?.is_some()
     {
-        journal.state = if lease_expired(&journal) {
+        journal.state = if journal.plan_id == format!("release-{deployment_id}") {
+            "interrupted"
+        } else if lease_expired(&journal) {
             "lease_expired"
         } else {
             "failed"
@@ -2243,6 +2301,8 @@ fn deploy_cancel(deployment_id: &str) -> Result<DeploymentJournal, String> {
     if journal.state == "running" {
         journal.state = if execution_lock(&path)?.is_none() {
             "cancelling"
+        } else if journal.plan_id == format!("release-{deployment_id}") {
+            "interrupted"
         } else {
             "cancelled"
         }
@@ -2260,7 +2320,7 @@ fn deploy_renew(deployment_id: &str, lease_seconds: u64) -> Result<DeploymentJou
     let path = deployment_path(deployment_id)?;
     let _lock = journal_lock(&path)?;
     let mut journal = read_deployment_journal(deployment_id)?;
-    if journal.state == "running" && !lease_expired(&journal) {
+    if journal.state == "running" && !lease_expired(&journal) && execution_lock(&path)?.is_none() {
         journal.lease_expires_at = Some(now_epoch_seconds().saturating_add(lease_seconds));
         write_deployment_journal(&path, &journal)?;
     }
@@ -3252,8 +3312,31 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(response["state"], "failed");
+        assert_eq!(response["state"], "interrupted");
+        assert!(fenced.needs_inspection());
         assert_eq!(deploy_status(id).unwrap(), fenced);
+        let mut legacy = response;
+        legacy["state"] = "failed".into();
+        let old: DeploymentJournal = serde_json::from_value(legacy).unwrap();
+        assert!(old.needs_inspection());
+        assert!(old.pending_action.is_none());
+        let mut orphan = DeploymentJournal {
+            state: "running".into(),
+            lease_expires_at: Some(now_epoch_seconds() + 30),
+            last_error: None,
+            ..old
+        };
+        let path = deployment_path(id).unwrap();
+        write_deployment_journal(&path, &orphan).unwrap();
+        orphan
+            .begin_action(&path, PendingAction::Deploy("switch".into()))
+            .unwrap();
+        assert_eq!(deploy_renew(id, 600).unwrap(), orphan);
+        let held = deploy_status(id).unwrap();
+        assert!(held.needs_inspection());
+        assert_eq!(held.pending_action, orphan.pending_action);
+        assert_eq!(deploy_cancel(id).unwrap(), held);
+        assert_eq!(deploy_status(id).unwrap(), held);
         std::env::remove_var("JEWEL_NODE_STATE_DIR");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3326,6 +3409,8 @@ mod tests {
                 state: "running".into(),
                 next_step: 0,
                 completed_steps: Vec::new(),
+                completed_rollback_steps: Vec::new(),
+                pending_action: None,
                 last_error: None,
                 lease_expires_at: Some(now_epoch_seconds().saturating_add(1)),
             },
@@ -3346,6 +3431,8 @@ mod tests {
                 state: "running".into(),
                 next_step: 1,
                 completed_steps: vec!["prepare".into()],
+                completed_rollback_steps: Vec::new(),
+                pending_action: None,
                 last_error: None,
                 lease_expires_at: Some(now_epoch_seconds().saturating_sub(1)),
             },
@@ -3366,11 +3453,14 @@ mod tests {
                 state: "running".into(),
                 next_step: 1,
                 completed_steps: vec!["prepare".into()],
+                completed_rollback_steps: Vec::new(),
+                pending_action: None,
                 last_error: None,
                 lease_expires_at: Some(now_epoch_seconds().saturating_add(1)),
             },
         )
         .unwrap();
+        let _owner = execution_lock(&renew_path).unwrap().unwrap();
         let renewed = deploy_renew("deploy-renew", 120).unwrap();
         assert_eq!(renewed.state, "running");
         assert!(renewed
@@ -3404,6 +3494,7 @@ mod tests {
         .unwrap();
         let health: DeploymentJournal = serde_json::from_value(health).unwrap();
         assert_eq!(health.state, "rolled_back");
+        assert_eq!(health.completed_rollback_steps, ["rollback"]);
         assert_eq!(health.failure_phase.as_deref(), Some("verify"));
         assert!(health.last_error.is_some());
 

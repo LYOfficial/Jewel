@@ -589,14 +589,23 @@ async fn auth_change_password(
     }
 }
 
-async fn metrics() -> impl IntoResponse {
+async fn metrics(State(store): State<Store>) -> Response {
+    let Ok((runs, jobs, deployments)) = store.activity_counts().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "jewel_up 0\n").into_response();
+    };
     (
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4"),
         )],
-        "jewel_up 1\njewel_runs_total 0\njewel_deployments_total 0\n",
+        format!(
+            "# TYPE jewel_up gauge\njewel_up 1\n\
+             # TYPE jewel_runs_total counter\njewel_runs_total {runs}\n\
+             # TYPE jewel_jobs_total counter\njewel_jobs_total {jobs}\n\
+             # TYPE jewel_deployments_total counter\njewel_deployments_total {deployments}\n"
+        ),
     )
+        .into_response()
 }
 
 async fn audit(

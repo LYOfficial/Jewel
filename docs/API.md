@@ -11,7 +11,7 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 |---|---|---|
 | GET | `/healthz` | Process health JSON |
 | GET | `/readyz` | Storage-ready JSON |
-| GET | `/metrics` | Prometheus text metrics |
+| GET | `/metrics` | Public Prometheus text: `jewel_up`, `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total`. Counts persisted records in one SQLite snapshot; retries are part of one Job. Returns 503 if the snapshot fails. |
 | GET | `/api/v1/status` | Build and development status |
 | POST | `/api/v1/audit` | Append a JSON audit event |
 | GET/POST | `/api/v1/users` | List or create local user records |

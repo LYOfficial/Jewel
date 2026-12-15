@@ -123,6 +123,14 @@ def exercise(directory, provider, node, base):
         assert "error" not in result, result.get("error")
         return result["result"]
 
+    def check_metrics(runs, jobs):
+        with urlopen(base + "/metrics", timeout=5) as response:
+            assert response.headers.get_content_type() == "text/plain"
+            values = dict(line.decode().split() for line in response if not line.startswith(b"#"))
+        assert values["jewel_up"] == "1" and values["jewel_deployments_total"] == "0", values
+        assert (int(values["jewel_runs_total"]), int(values["jewel_jobs_total"])) == (runs, jobs), values
+
+    check_metrics(0, 0)
     api("repositories", {"owner": "acme", "name": "demo"})
     task = api("tasks", dict(owner="acme", repository="demo", title="version"))
     run = api(f"tasks/{task['id']}/runs", {})["id"]
@@ -132,6 +140,8 @@ def exercise(directory, provider, node, base):
     events = f"runs/{run}/events"
     assert_replay(base, events, api(events)["items"])
     job = api(f"runs/{run}/jobs", {"workflow": "jobs:\n  build:\n    steps:\n      - run: echo hello\n"})["items"][0]
+    check_metrics(1, 1)
+    print("SQLite metrics before and after Run and Job creation OK")
     # This offline fixture has no SSH worker. Seed persisted segments for the HTTP replay test.
     with sqlite3.connect(next(directory.glob("*.db"))) as db:
         db.executemany("INSERT INTO job_logs(job_id,sequence,stream,content) VALUES (?,?,'stdout',?)",

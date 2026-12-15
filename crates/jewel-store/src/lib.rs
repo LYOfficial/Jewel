@@ -689,6 +689,17 @@ impl Store {
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    /// A single read snapshot, with no repository, user or job identifiers.
+    pub async fn activity_counts(&self) -> Result<(i64, i64, i64), StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM jobs),
+                    (SELECT count(*) FROM deployments)",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn append_audit(&self, event: &str) -> Result<(), StoreError> {
         sqlx::query("INSERT INTO audit_log (event) VALUES (?)")
             .bind(event)

@@ -409,7 +409,11 @@ printf '%s' "$children" | grep -q 'coder'
 echo "[11/11] replay events, SSE, metrics, and persisted records"
 api_curl --fail --silent "$BASE_URL/api/v1/runs/$run_id/events" | grep -q 'Succeeded'
 api_curl --fail --silent --no-buffer --max-time 5 -H 'accept: text/event-stream' "$BASE_URL/api/v1/runs/$run_id/events/stream" | grep -q 'Succeeded'
-api_curl --fail --silent "$BASE_URL/metrics" | grep -q '^jewel_up 1$'
+api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
+values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
+assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="4", values
+assert values["jewel_jobs_total"]=="2" and values["jewel_deployments_total"]=="2", values
+print("Persisted activity totals:",values)'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
 api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"
 echo "[12/16] run offline Harness pre-adaptation and persist the report"

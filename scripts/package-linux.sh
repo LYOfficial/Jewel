@@ -17,7 +17,7 @@ install -m 755 "target/$target/release/jewel-server" "$stage/$name/jewel"
 install -m 755 "target/$target/release/jewel-node" "$stage/$name/"
 install -m 644 LICENSE "$stage/$name/"
 install -Dm 644 docs/OPERATIONS.md "$stage/$name/docs/OPERATIONS.md"
-install -m 644 -t "$stage/$name/deploy" -D deploy/jewel.service deploy/Caddyfile deploy/nginx.conf
+install -m 644 -t "$stage/$name/deploy" -D deploy/jewel.service deploy/jewel.example.toml deploy/Caddyfile deploy/nginx.conf
 printf '%s\n' "$revision" > "$stage/$name/REVISION"
 install -m 644 target/dependencies.spdx.json "$stage/$name/dependencies.spdx.json"
 cp "$stage/$name/dependencies.spdx.json" "$stage/out/$name.spdx.json"

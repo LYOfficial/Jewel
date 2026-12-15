@@ -20,15 +20,8 @@ use provider::Forge;
 pub(super) static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type ApiResult = Result<Response, Response>;
 
-fn limit(key: &str, default: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
-        .clamp(1, 1_048_576)
-}
 fn max_size() -> u64 {
-    limit("JEWEL_IMPORT_MAX_MIB", 1024) * 1024 * 1024
+    config::get().import.max_mib * 1024 * 1024
 }
 fn directory() -> PathBuf {
     data_path().parent().unwrap().to_path_buf()
@@ -140,9 +133,7 @@ async fn prepare(
             .repository(&s.source, &account)
             .await
             .map_err(provider::failure)?;
-        if repo.permission == "read"
-            && (!s.allow_readonly || std::env::var("JEWEL_IMPORT_READONLY").as_deref() == Ok("0"))
-        {
+        if repo.permission == "read" && (!s.allow_readonly || !config::get().import.readonly) {
             return Err(error("只读仓库需确认复制权限，且实例策略必须允许"));
         }
         let mut name = s.name.clone();
@@ -172,9 +163,7 @@ async fn prepare(
         }
         if !skip {
             total = total.saturating_add(repo.size_kib);
-            if repo.size_kib > max_size() / 1024
-                || total > limit("JEWEL_IMPORT_BATCH_MIB", 4096) * 1024
-            {
+            if repo.size_kib > max_size() / 1024 || total > config::get().import.batch_mib * 1024 {
                 return Err(error("预计大小超过单仓库或批次限额"));
             }
         }
@@ -229,7 +218,7 @@ pub(super) async fn submit(
         account,
         plans,
         secret: input.access.pat,
-        seconds: limit("JEWEL_IMPORT_TIMEOUT", 3600) as i64,
+        seconds: config::get().import.timeout as i64,
     };
     store
         .enqueue_import(job, &configured_master_key().map_err(store_error)?)

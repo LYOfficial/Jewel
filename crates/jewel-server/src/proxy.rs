@@ -29,42 +29,44 @@ pub(super) struct Manager {
 }
 
 pub(super) async fn start(store: &Store) -> Result<Control> {
-    use std::env::var;
-    if var("JEWEL_PROXY_ENABLED").as_deref() != Ok("1") {
+    let settings = config::get();
+    let proxy = &settings.proxy;
+    if !proxy.enabled {
         return Ok(None);
     }
-    let public = reqwest::Url::parse(&var("JEWEL_PUBLIC_BASE_URL")?)?;
+    let public = reqwest::Url::parse(
+        settings
+            .http
+            .public_base_url
+            .as_deref()
+            .context("public URL required")?,
+    )?;
     let reserved = public
         .host_str()
         .context("public host required")?
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let http =
-        TokioListener::bind(var("JEWEL_PROXY_HTTP").unwrap_or_else(|_| "127.0.0.1:8081".into()))
-            .await?;
-    let https =
-        TokioListener::bind(var("JEWEL_PROXY_HTTPS").unwrap_or_else(|_| "127.0.0.1:8443".into()))
-            .await?;
-    let suffixes = var("JEWEL_PROXY_SUFFIXES")?
+    let http = TokioListener::bind(&proxy.http).await?;
+    let https = TokioListener::bind(&proxy.https).await?;
+    let suffixes = proxy
+        .suffixes
+        .as_deref()
+        .context("proxy suffixes required")?
         .split(',')
         .map(|s| s.trim().to_owned())
         .collect::<Vec<_>>();
-    for suffix in &suffixes {
-        validate_hostname(suffix.strip_prefix("*.").unwrap_or(suffix))?;
-    }
-    let directory =
-        var("JEWEL_ACME_DIRECTORY").unwrap_or_else(|_| LetsEncrypt::Staging.url().into());
-    let ingress = match var("JEWEL_PROXY_ADDRESSES") {
-        Ok(value) => value
+    let directory = settings
+        .acme
+        .directory
+        .clone()
+        .unwrap_or_else(|| LetsEncrypt::Staging.url().into());
+    let ingress = match &proxy.addresses {
+        Some(value) => value
             .split(',')
             .map(|s| s.trim().parse())
             .collect::<Result<Vec<_>, _>>()?,
-        Err(_) => Vec::new(),
+        None => Vec::new(),
     };
-    ensure!(
-        reqwest::Url::parse(&directory)?.scheme() == "https",
-        "ACME requires HTTPS"
-    );
     let manager = Arc::new(Manager {
         store: store.clone(),
         engine: Arc::default(),
@@ -75,17 +77,15 @@ pub(super) async fn start(store: &Store) -> Result<Control> {
         ports: vec![
             http.local_addr()?.port(),
             https.local_addr()?.port(),
-            var("JEWEL_HTTP_PORT")
-                .unwrap_or_else(|_| "3000".into())
-                .parse()?,
+            settings.http.port,
             public
                 .port_or_known_default()
                 .context("public port required")?,
             2222,
         ],
         directory,
-        root: std::env::var_os("JEWEL_ACME_ROOT").map(PathBuf::from),
-        acme: var("JEWEL_ACME_AGREE_TOS").as_deref() == Ok("1"),
+        root: settings.acme.root.clone(),
+        acme: settings.acme.agree_tos,
         refresh: Mutex::new(()),
         wake: Notify::new(),
     });

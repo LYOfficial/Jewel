@@ -35,6 +35,42 @@ This builds images, runs a privileged nested demo Engine, checks the temporary
 project for fixture key leakage, then removes its volumes. The Compose acceptance
 workflow runs this suite for code pushes to main and on manual dispatch.
 
+## Server configuration
+
+`serve`, `doctor`, `migrate`, `backup` and `restore` read the same settings at
+startup. Use a trusted working directory. Jewel reads `./jewel.toml` if present,
+or only the file named by `JEWEL_CONFIG` when set. An explicitly named file must
+exist. Relative paths resolve from the process working directory. See
+[`deploy/jewel.example.toml`](../deploy/jewel.example.toml) for the supported
+settings. Restart to apply changes.
+
+Precedence, highest first:
+
+1. Nested environment overrides, e.g. `JEWEL__HTTP__PORT=3001` and
+   `JEWEL__HTTP__PUBLIC_BASE_URL=https://jewel.example.org`.
+2. Existing flat variables such as `JEWEL_HTTP_PORT`, `JEWEL_PUBLIC_BASE_URL`
+   and `JEWEL_DATA_DIR`. The stock container supplies the internal HTTP host,
+   port and data directory. `JEWEL_HTTP_BIND` controls Compose port publishing.
+3. TOML values, then built-in defaults. Use `true`/`false` or `1`/`0` for
+   environment flags. Unknown TOML and nested environment fields, zero HTTP
+   ports, invalid quota values and malformed origins stop startup before the
+   database opens. Import limits are 1–1,048,576; `bench.max_cents` is 0–100,000.
+
+For systemd, set `JEWEL_CONFIG=/etc/jewel/jewel.toml` in the service environment.
+With Compose, mount the file read-only and pass the container path in an override:
+
+```yaml
+services:
+  jewel:
+    volumes: ["./jewel.toml:/etc/jewel/jewel.toml:ro"]
+    environment:
+      JEWEL_CONFIG: /etc/jewel/jewel.toml
+```
+
+Keep `JEWEL_MASTER_KEY`, `JEWEL_API_TOKEN` and the legacy `JEWEL_SSH_PRIVATE_KEY`
+path in the service environment. Do not put secrets in ordinary settings, URLs
+or paths. The Git SSH host key setting is a file path, not the key itself.
+
 ## Linux packages
 
 The **Linux packages** workflow runs for `v*` tags, packaging changes on main
@@ -343,9 +379,11 @@ Requests are limited to 2 MiB and 16 concurrent requests per upstream. A 502 ind
 
 Use a maintenance window. Stop the server and any external writers before
 backup, migration or restore. These commands and `serve` take an exclusive
-data-directory lock. v2 backups contain a consistent SQLite snapshot (including
+data-directory lock. v3 backups contain a consistent SQLite snapshot (including
 committed WAL records and configuration stored in the database), all bare Git
-repositories including internal refs, and a SHA-256 manifest. Keep the master
+repositories including internal refs, the effective non-secret server settings
+of the **backup process** and a SHA-256 manifest. Supply the same configuration
+as for `serve`. Comments, original files and secret inputs are excluded. Keep the master
 key, SSH keys, Compose overrides and environment separately. Worker-side
 artifacts and deployment journals are on the nodes and need their own backups.
 Protect the snapshot as private data; checksums detect damage, not forgery.
@@ -365,7 +403,9 @@ The explicit `migrate` command tests migrations on a snapshot before applying
 them to the source. Allow space for an extra database. To roll back, stop the
 new instance and use the previous image with the pre-upgrade snapshot. Restore
 requires an empty target volume and verifies files, SQLite integrity and Git
-connectivity before activation. v1 backups lack checksums. For a local Docker
+connectivity before activation. v1 backups lack checksums; v1 and v2 have no
+separate settings snapshot. Use a v3-aware binary to restore a v3 backup.
+For a local Docker
 installation with a fresh named volume and a readable snapshot:
 
 ```sh
@@ -374,11 +414,14 @@ docker run --rm -v jewel-restored:/data -v "$PWD/pre-upgrade:/backup:ro" \
   jewel:local restore --input /backup
 ```
 
+Review `jewel.restored.toml` in the restored data directory. Adjust paths, host
+keys, public URLs, listeners and proxy policy for the new machine before copying
+it to your trusted config location. Restore never loads it automatically.
 Point the Compose `jewel-data` volume at the restored external volume and supply
 the original master key before starting. If activation was interrupted the
 `.restore-in-progress` marker blocks startup; keep that volume for diagnosis
 and repeat the restore on a fresh one. Run `python scripts/test-backup.py`
-after a local debug build to exercise crash recovery and a full restore.
+with Python 3.11+ after a local debug build to exercise crash recovery and a full restore.
 
 ## Diagnostics
 

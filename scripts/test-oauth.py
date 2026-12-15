@@ -161,7 +161,7 @@ def exercise(directory, admin):
 
 
 @contextmanager
-def instance(handler=Provider):
+def instance(handler=Provider, *, git_host_key=None):
     global base
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), handler) as provider:
         directory = Path(temp)
@@ -181,10 +181,15 @@ def instance(handler=Provider):
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         base = f'http://127.0.0.1:{port}'
-        env = dict(os.environ, JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
+        config = directory / 'fixture.toml'
+        config.write_text('')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('JEWEL_')}
+        env.update(JEWEL_CONFIG=str(config), JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
                    JEWEL_PUBLIC_BASE_URL=base, JEWEL_HTTP_HOST='127.0.0.1', JEWEL_HTTP_PORT=str(port),
                    JEWEL_FORGE_CA=str(ca), JEWEL_FORGE_PROXY=f'127.0.0.1:{provider.server_port}',
                    JEWEL_DATA_DIR=temp, JEWEL_API_TOKEN=STATIC, JEWEL_PROXY_ENABLED='0')
+        if git_host_key is not None:
+            env.update(JEWEL_GIT_SSH_BIND='127.0.0.1:0', JEWEL_GIT_SSH_HOST_KEY=str(git_host_key))
         with (directory / 'server.log').open('wb') as log:
             server = None
             def restart():

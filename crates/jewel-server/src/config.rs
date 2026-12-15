@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Parse once, before opening the database. Secrets are deliberately not fields.
+use anyhow::{anyhow, ensure, Context, Result};
+use figment::{providers::Serialized, Figment};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, env, fs, path::PathBuf, sync::OnceLock};
+
+static SETTINGS: OnceLock<Settings> = OnceLock::new();
+
+pub fn get() -> &'static Settings {
+    SETTINGS.get().expect("initialized before command dispatch")
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub data: Data,
+    pub http: Http,
+    pub git_ssh: GitSsh,
+    pub proxy: Proxy,
+    pub acme: Acme,
+    pub relay: Relay,
+    pub bench: Bench,
+    pub import: Import,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Data {
+    pub dir: PathBuf,
+}
+
+impl Default for Data {
+    fn default() -> Self {
+        Self { dir: "data".into() }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Http {
+    pub host: String,
+    pub port: u16,
+    pub public_base_url: Option<String>,
+}
+
+impl Default for Http {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 3000,
+            public_base_url: None,
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GitSsh {
+    pub bind: Option<String>,
+    pub host_key: Option<PathBuf>,
+    pub public_port: Option<u16>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Proxy {
+    pub enabled: bool,
+    pub http: String,
+    pub https: String,
+    pub suffixes: Option<String>,
+    pub addresses: Option<String>,
+}
+
+impl Default for Proxy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            http: "127.0.0.1:8081".into(),
+            https: "127.0.0.1:8443".into(),
+            suffixes: None,
+            addresses: None,
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Acme {
+    pub directory: Option<String>,
+    pub root: Option<PathBuf>,
+    pub agree_tos: bool,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Relay {
+    pub bytes_per_second: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Bench {
+    pub max_cents: u64,
+}
+
+impl Default for Bench {
+    fn default() -> Self {
+        Self { max_cents: 100 }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Import {
+    pub max_mib: u64,
+    pub batch_mib: u64,
+    pub timeout: u64,
+    pub readonly: bool,
+}
+
+impl Default for Import {
+    fn default() -> Self {
+        Self {
+            max_mib: 1024,
+            batch_mib: 4096,
+            timeout: 3600,
+            readonly: true,
+        }
+    }
+}
+
+impl Settings {
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.data.dir.as_os_str().is_empty(), "empty data.dir");
+        ensure!(
+            !self.http.host.trim().is_empty() && self.http.port != 0,
+            "invalid HTTP listener"
+        );
+        if let Some(base) = &self.http.public_base_url {
+            let url = reqwest::Url::parse(base).context("invalid http.public_base_url")?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.port() != Some(0),
+                "http.public_base_url must be an HTTP(S) origin"
+            );
+        }
+        ensure!(
+            self.git_ssh.public_port != Some(0),
+            "invalid git_ssh.public_port"
+        );
+        if self.git_ssh.bind.is_some() {
+            ensure!(
+                self.git_ssh.host_key.is_some(),
+                "set git_ssh.host_key for Git SSH"
+            );
+        }
+        if self.proxy.enabled {
+            ensure!(
+                self.http.public_base_url.is_some(),
+                "proxy requires http.public_base_url"
+            );
+            self.proxy
+                .suffixes
+                .as_deref()
+                .context("proxy requires proxy.suffixes")?
+                .split(',')
+                .try_for_each(|s| {
+                    let s = s.trim();
+                    jewel_proxy::validate_hostname(s.strip_prefix("*.").unwrap_or(s)).map(|_| ())
+                })?;
+        }
+        if let Some(addresses) = &self.proxy.addresses {
+            ensure!(
+                addresses
+                    .split(',')
+                    .all(|s| s.trim().parse::<std::net::IpAddr>().is_ok()),
+                "invalid proxy.addresses"
+            );
+        }
+        if let Some(directory) = &self.acme.directory {
+            let url = reqwest::Url::parse(directory).context("invalid acme.directory")?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "invalid ACME directory URL"
+            );
+        }
+        ensure!(
+            matches!(self.relay.bytes_per_second, 0 | 4096..),
+            "relay.bytes_per_second must be zero or at least 4096"
+        );
+        ensure!(self.bench.max_cents <= 100_000, "invalid bench.max_cents");
+        ensure!(
+            [
+                self.import.max_mib,
+                self.import.batch_mib,
+                self.import.timeout
+            ]
+            .into_iter()
+            .all(|n| (1..=1_048_576).contains(&n)),
+            "invalid import limits"
+        );
+        Ok(())
+    }
+}
+
+// Keep the old flat environment interface for existing systemd and Compose
+// deployments. Only explicitly supported keys may enter the backup snapshot.
+const KEYS: &[&str] = &[
+    "data.dir",
+    "http.host",
+    "http.port",
+    "http.public_base_url",
+    "git_ssh.bind",
+    "git_ssh.host_key",
+    "git_ssh.public_port",
+    "proxy.enabled",
+    "proxy.http",
+    "proxy.https",
+    "proxy.suffixes",
+    "proxy.addresses",
+    "acme.directory",
+    "acme.root",
+    "acme.agree_tos",
+    "relay.bytes_per_second",
+    "bench.max_cents",
+    "import.max_mib",
+    "import.batch_mib",
+    "import.timeout",
+    "import.readonly",
+];
+
+fn parse(text: &str, vars: &BTreeMap<String, String>) -> Result<Settings> {
+    // Don't format parser errors: a misplaced secret could appear in a source excerpt.
+    let table: toml::Table =
+        toml::from_str(text).map_err(|_| anyhow!("invalid TOML in Jewel configuration"))?;
+    let mut source = Figment::from(Serialized::defaults(table));
+    for (key, value) in vars {
+        ensure!(
+            KEYS.contains(&key.as_str()),
+            "unknown JEWEL__ configuration option"
+        );
+        source = source.merge(Serialized::default(key, value));
+    }
+    let settings: Settings = source.extract_lossy().map_err(|e| {
+        let field = e.path.join(".");
+        if KEYS.contains(&field.as_str()) {
+            anyhow!("invalid configuration field: {field}")
+        } else {
+            anyhow!("unknown or invalid Jewel configuration field")
+        }
+    })?;
+    settings.validate()?;
+    Ok(settings)
+}
+
+pub fn snapshot() -> Result<String> {
+    toml::to_string_pretty(get()).map_err(|_| anyhow!("cannot serialize Jewel configuration"))
+}
+
+pub fn check_snapshot(text: &str) -> Result<()> {
+    parse(text, &BTreeMap::new()).map(|_| ())
+}
+
+pub fn init() -> Result<()> {
+    let explicit = env::var_os("JEWEL_CONFIG");
+    let path = PathBuf::from(explicit.as_deref().unwrap_or_else(|| "jewel.toml".as_ref()));
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if explicit.is_none() && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).context("cannot read Jewel configuration"),
+    };
+    let mut vars = BTreeMap::new();
+    for &key in KEYS {
+        let flat = if key == "http.public_base_url" {
+            "JEWEL_PUBLIC_BASE_URL".into()
+        } else {
+            format!("JEWEL_{}", key.replace('.', "_").to_ascii_uppercase())
+        };
+        if let Some(value) = env::var_os(flat) {
+            vars.insert(
+                key.to_owned(),
+                value
+                    .into_string()
+                    .map_err(|_| anyhow!("invalid encoding for {key}"))?,
+            );
+        }
+    }
+    for (name, value) in env::vars_os() {
+        if let Some(name) = name.to_str().and_then(|s| s.strip_prefix("JEWEL__")) {
+            let (section, field) = name
+                .split_once("__")
+                .context("expected JEWEL__SECTION__KEY")?;
+            let key = format!("{section}.{field}").to_ascii_lowercase();
+            ensure!(
+                !section.contains('.') && !field.contains('.'),
+                "invalid JEWEL__ option"
+            );
+            vars.insert(
+                key,
+                value
+                    .into_string()
+                    .map_err(|_| anyhow!("invalid Jewel environment encoding"))?,
+            );
+        }
+    }
+    SETTINGS
+        .set(parse(&text, &vars)?)
+        .map_err(|_| anyhow!("configuration already initialized"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_with_optional_listeners_and_paths() -> Result<()> {
+        let defaults = parse("", &BTreeMap::new())?;
+        let example = parse(
+            include_str!("../../../deploy/jewel.example.toml"),
+            &BTreeMap::new(),
+        )?;
+        assert_eq!(toml::to_string(&defaults)?, toml::to_string(&example)?);
+        let text = r#"
+            [http]
+            public_base_url = "https://forge.example.org"
+            [proxy]
+            enabled = true
+            addresses = "192.0.2.1, 2001:db8::1"
+            suffixes = "apps.example.org,*.example.net"
+            [git_ssh]
+            bind = "127.0.0.1:2222"
+            host_key = 'C:\Jewel data\host'
+            public_port = 2223
+        "#;
+        let settings = parse(
+            text,
+            &BTreeMap::from([("acme.agree_tos".into(), "1".into())]),
+        )?;
+        let stored = toml::to_string(&settings)?;
+        let restored = parse(&stored, &BTreeMap::new())?;
+        assert!(restored.acme.agree_tos && restored.proxy.enabled);
+        assert_eq!(restored.git_ssh.public_port, Some(2223));
+        assert_eq!(
+            restored.git_ssh.host_key,
+            Some(r"C:\Jewel data\host".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_unknown_or_invalid_values_without_echoing_them() {
+        for input in [
+            "[http]\nport = 'private-value'",
+            "[proxy]\nenabled = true",
+            "[http]\npublic_base_url = 'https://private-value@host'",
+            "[data]\nmaster_key = 'private-value'",
+            "api_token = 'private-value'",
+            "[relay]\nbytes_per_second = 1024",
+            "[import]\nmax_mib = 0",
+            "[bench]\nmax_cents = 100001",
+            "[acme]\ndirectory = 'http://private-value'",
+            "[git_ssh]\nbind = '0.0.0.0:2222'",
+            "[http]\nport = 'private-value",
+        ] {
+            let error = check_snapshot(input).unwrap_err();
+            assert!(!format!("{error:#}").contains("private-value"));
+        }
+    }
+}

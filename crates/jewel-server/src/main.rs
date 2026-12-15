@@ -56,6 +56,7 @@ mod adaptation;
 mod agents;
 mod backup;
 mod checkpoints;
+mod config;
 mod doctor;
 mod enrollment;
 mod git_http;
@@ -114,7 +115,11 @@ async fn main() -> Result<()> {
         return imports::askpass(value);
     }
     logging::init();
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    if !matches!(command, Command::GenMasterKey) {
+        config::init()?;
+    }
+    match command {
         Command::GenMasterKey => println!("{}", MasterKey::generate().to_base64()),
         Command::Doctor => doctor::check().await?,
         Command::Migrate => {
@@ -133,8 +138,8 @@ async fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
-    let (host, port) = http_bind()?;
-    let relay_rate = relay::configured_rate()?;
+    let (host, port) = http_bind();
+    let relay_rate = std::num::NonZeroU32::new(config::get().relay.bytes_per_second);
     let _lock = backup::lock_data()?;
     let store = Store::connect(data_path())
         .await
@@ -414,7 +419,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(reviewer::scheduler(store.clone()));
     tokio::spawn(merge_pool::scheduler(store.clone()));
     tokio::spawn(imports::scheduler(store.clone()));
-    let listener = TokioListener::bind((host.as_str(), port))
+    let listener = TokioListener::bind((host, port))
         .await
         .context("bind HTTP listener")?;
     tracing::info!(port, "Jewel HTTP server started");
@@ -3398,10 +3403,12 @@ async fn run_job_steps(
         .task_for_run(&job.run_id)
         .await
         .map_err(|error| error.to_string())?;
-    let public_base = std::env::var("JEWEL_PUBLIC_BASE_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:3000".into())
-        .trim_end_matches('/')
-        .to_owned();
+    let public_base = config::get()
+        .http
+        .public_base_url
+        .as_deref()
+        .unwrap_or("http://127.0.0.1:3000")
+        .trim_end_matches('/');
     let clone_url = format!(
         "{public_base}/git/{}/{}.git",
         task.repository_owner, task.repository_name
@@ -4614,10 +4621,7 @@ async fn next_asset(Path(path): Path<String>) -> Response {
 }
 
 fn data_path() -> PathBuf {
-    std::env::var_os("JEWEL_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("data"))
-        .join("jewel.db")
+    config::get().data.dir.join("jewel.db")
 }
 
 fn ensure_data_dir() -> Result<()> {
@@ -4628,11 +4632,7 @@ fn ensure_data_dir() -> Result<()> {
     Ok(())
 }
 
-fn http_bind() -> Result<(String, u16)> {
-    let host = std::env::var("JEWEL_HTTP_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
-    let port = std::env::var("JEWEL_HTTP_PORT")
-        .unwrap_or_else(|_| "3000".into())
-        .parse::<u16>()
-        .context("invalid JEWEL_HTTP_PORT")?;
-    Ok((host, port))
+fn http_bind() -> (&'static str, u16) {
+    let http = &config::get().http;
+    (&http.host, http.port)
 }

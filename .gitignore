@@ -4,6 +4,8 @@
 *.db-shm
 *.db-wal
 .env
+jewel.toml
+jewel.restored.toml
 __pycache__/
 .pytest_cache/
 .ruff_cache/

@@ -23,9 +23,7 @@ def exercise(root):
     known = root / 'known_hosts'
     for path in [host, key]:
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', path], check=True)
-    os.environ.update(JEWEL_GIT_SSH_BIND='127.0.0.1:0', JEWEL_GIT_SSH_HOST_KEY=str(host))
-    os.environ.pop('JEWEL_GIT_SSH_PUBLIC_PORT', None)
-    with fixture['instance']() as (data, admin, _):
+    with fixture['instance'](git_host_key=host) as (data, admin, _):
         endpoint = api('status', token=admin)['git_ssh']
         port = endpoint['port']
         assert endpoint['fingerprint'] == subprocess.check_output(['ssh-keygen', '-lf', host]).decode().split()[1]

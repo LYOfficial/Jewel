@@ -4,10 +4,13 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 
 def verify(root, target):
     arch = target.split('-')[0]
+    example = tomllib.loads((root / 'deploy/jewel.example.toml').read_text())
+    assert example['http']['host'] == '127.0.0.1' and not example['proxy']['enabled']
     sbom = json.loads((root / 'dependencies.spdx.json').read_bytes())
     names = {package['name'] for package in sbom['packages']}
     required = {'jewel-server', 'jewel-node', 'sqlx', 'next', 'react'}

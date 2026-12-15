@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Measure the authenticated SSH data path, including framing and flow control.
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use jewel_node::RpcRequest;
 use jewel_ssh::NodeSession;
 use serde_json::json;
@@ -8,21 +8,6 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 pub type Rate = Option<NonZeroU32>;
-
-pub fn configured_rate() -> Result<Rate> {
-    let Some(value) = std::env::var_os("JEWEL_RELAY_BYTES_PER_SECOND") else {
-        return Ok(None);
-    };
-    let rate = value
-        .to_string_lossy()
-        .parse::<u32>()
-        .context("invalid JEWEL_RELAY_BYTES_PER_SECOND")?;
-    ensure!(
-        rate == 0 || rate >= 4096,
-        "JEWEL_RELAY_BYTES_PER_SECOND must be 0 or at least 4096"
-    );
-    Ok(NonZeroU32::new(rate))
-}
 
 #[derive(serde::Serialize)]
 pub struct Link {

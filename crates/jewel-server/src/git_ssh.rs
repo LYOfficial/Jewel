@@ -175,18 +175,18 @@ pub struct Endpoint {
 }
 
 pub async fn start(store: Store) -> Result<Option<Endpoint>> {
-    let Some(bind) = std::env::var_os("JEWEL_GIT_SSH_BIND") else {
+    let git = &config::get().git_ssh;
+    let Some(bind) = &git.bind else {
         return Ok(None);
     };
-    let path = std::env::var_os("JEWEL_GIT_SSH_HOST_KEY")
+    let path = git
+        .host_key
+        .as_ref()
         .context("set JEWEL_GIT_SSH_HOST_KEY for Git SSH")?;
-    let host = keys::load_secret_key(PathBuf::from(path), None).context("load Git SSH host key")?;
-    let listener = TokioListener::bind(bind.to_str().context("invalid Git SSH address")?)
-        .await
-        .context("bind Git SSH")?;
+    let host = keys::load_secret_key(path, None).context("load Git SSH host key")?;
+    let listener = TokioListener::bind(bind).await.context("bind Git SSH")?;
     let endpoint = Endpoint {
-        port: std::env::var("JEWEL_GIT_SSH_PUBLIC_PORT")
-            .map_or(Ok(listener.local_addr()?.port()), |p| p.parse())?,
+        port: git.public_port.unwrap_or(listener.local_addr()?.port()),
         fingerprint: fingerprint(host.public_key()),
     };
     ensure!(endpoint.port != 0, "invalid Git SSH public port");

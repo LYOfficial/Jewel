@@ -10,6 +10,7 @@ anyhow.workspace = true
 async-compression = { version = "0.4", features = ["gzip", "tokio"] }
 axum.workspace = true
 base64.workspace = true
+figment.workspace = true
 hex.workspace = true
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
 jewel-actions = { path = "../jewel-actions" }

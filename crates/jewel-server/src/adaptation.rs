@@ -136,8 +136,7 @@ pub(super) async fn flag_changes(store: &Store) -> Result<()> {
 }
 
 fn ceiling() -> u64 {
-    std::env::var("JEWEL_BENCH_MAX_CENTS")
-        .map_or(100, |s| s.parse::<u64>().unwrap_or(0).min(100_000))
+    config::get().bench.max_cents
 }
 
 pub(super) async fn plan(

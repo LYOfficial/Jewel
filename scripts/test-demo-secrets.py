@@ -24,6 +24,7 @@ def main(base):
         'master': master, 'binary master': base64.b64decode(master, validate=True),
         'coder': b'demo-secret', 'reviewer': b'review-fixture',
         'worker login': os.environ['DEMO_WORKER_PASSWORD'].encode(),
+        'key passphrase': os.environ['DEMO_KEY_PHRASE'].encode(),
     }
     formats = {
         'TLS key': b'-----BEGIN PRIVATE KEY-----', 'ACME account': b'key_pkcs8',

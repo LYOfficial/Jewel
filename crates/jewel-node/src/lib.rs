@@ -18,6 +18,7 @@ use tokio::sync::{oneshot, Mutex};
 
 mod compose;
 mod engine;
+mod runtime;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest<T = serde_json::Value> {
@@ -365,14 +366,24 @@ async fn cancel_exec_session(
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeInfo {
+    #[serde(default)]
+    pub version: String,
     pub os: String,
     pub arch: String,
     pub hostname: String,
+    pub parallelism: Option<usize>,
+    pub memory_total_bytes: Option<u64>,
+    pub disk_available_bytes: Option<u64>,
+    pub user_namespace: Option<bool>,
+    pub systemd_user: Option<bool>,
+    pub agent_runtime: Option<bool>,
     pub git: bool,
     pub bubblewrap: bool,
     pub docker: bool,
     pub docker_rootless: Option<bool>,
+    #[serde(default)]
     pub docker_rpc: u8,
+    #[serde(default)]
     pub compose_preflight: u8,
     pub podman: bool,
 }
@@ -742,9 +753,9 @@ async fn run_health_check_with_retries(check: &HealthCheck) -> Result<(), String
     Err(last_error)
 }
 
-async fn command_available(program: &str) -> bool {
+async fn probe_command(argv: &[&str]) -> bool {
     run_argv(
-        &[program.to_owned(), "--version".into()],
+        &argv.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         None,
         &BTreeMap::new(),
         Duration::from_secs(2),
@@ -753,19 +764,76 @@ async fn command_available(program: &str) -> bool {
     .is_ok_and(|result| result.status == 0)
 }
 
+fn disk_available() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let fs = nix::sys::statvfs::statvfs(node_state_root().as_path()).ok()?;
+        (fs.blocks_available() as u128 * fs.fragment_size() as u128)
+            .try_into()
+            .ok()
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+fn memory_total(meminfo: &str) -> Option<u64> {
+    let mut fields = meminfo
+        .lines()
+        .find_map(|s| s.strip_prefix("MemTotal:"))?
+        .split_whitespace();
+    let kib = fields.next()?.parse::<u64>().ok()?;
+    if fields.next()? != "kB" {
+        return None;
+    }
+    kib.checked_mul(1024)
+}
+
 pub async fn node_info() -> NodeInfo {
-    let docker_rootless = engine::probe().await;
+    // A version string alone says nothing about kernel/container restrictions.
+    let (docker_rootless, git, podman, bubblewrap, user_namespace, systemd_user, agent_runtime) = tokio::join!(
+        engine::probe(),
+        probe_command(&["git", "--version"]),
+        probe_command(&["podman", "--version"]),
+        probe_command(&[
+            "bwrap",
+            "--unshare-all",
+            "--die-with-parent",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--",
+            "/usr/bin/true"
+        ]),
+        probe_command(&["unshare", "--user", "--map-root-user", "/usr/bin/true"]),
+        probe_command(&["systemctl", "--user", "show", "--property=Version"]),
+        runtime::Runtime::available(),
+    );
     NodeInfo {
+        version: env!("CARGO_PKG_VERSION").into(),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         hostname: std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into()),
-        git: command_available("git").await,
-        bubblewrap: command_available("bwrap").await,
+        parallelism: std::thread::available_parallelism().ok().map(usize::from),
+        memory_total_bytes: std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| memory_total(&s)),
+        disk_available_bytes: disk_available(),
+        user_namespace: Some(user_namespace),
+        systemd_user: Some(systemd_user),
+        agent_runtime: Some(agent_runtime),
+        git,
+        bubblewrap,
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
         compose_preflight: 1,
-        podman: command_available("podman").await,
+        podman,
     }
 }
 
@@ -774,6 +842,7 @@ pub async fn node_info() -> NodeInfo {
 #[derive(Default)]
 pub struct NodeConnection {
     workspace: Option<PathBuf>,
+    runtime: Option<runtime::Runtime>,
 }
 
 impl NodeConnection {
@@ -886,24 +955,14 @@ impl NodeConnection {
             if input.len() > 512 * 1024 {
                 return invalid_params_response(request.id, "task too large".into());
             }
+            if self.runtime.is_none() {
+                self.runtime = runtime::Runtime::unpack().ok();
+            }
+            let Some(runtime) = &self.runtime else {
+                return invalid_params_response(request.id, "agent runtime unavailable".into());
+            };
             let exec = ExecSpawnRequest {
-                argv: if bench {
-                    ["python3", "-I", "-m", "jewel_agent.bench"]
-                        .map(String::from)
-                        .into()
-                } else {
-                    [
-                        "python3",
-                        "-I",
-                        "-m",
-                        "jewel_agent.cli",
-                        "run",
-                        "--task-file",
-                        "-",
-                    ]
-                    .map(String::from)
-                    .into()
-                },
+                argv: runtime.command(bench),
                 cwd: Some(repo.to_string_lossy().into_owned()),
                 env: if bench {
                     BTreeMap::from([("TMPDIR".into(), repo.to_string_lossy().into_owned())])
@@ -2369,6 +2428,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_node_does_not_imply_new_capabilities_or_resource_values() {
+        let node: NodeInfo = serde_json::from_value(serde_json::json!({
+            "os":"linux", "arch":"aarch64", "hostname":"worker", "git":true,
+            "docker":true, "podman":false, "bubblewrap":false
+        }))
+        .unwrap();
+        assert_eq!((node.docker_rpc, node.compose_preflight), (0, 0));
+        assert_eq!(node.agent_runtime, None);
+        assert_eq!(
+            (
+                node.memory_total_bytes,
+                node.disk_available_bytes,
+                node.user_namespace
+            ),
+            (None, None, None)
+        );
+        assert_eq!(
+            memory_total("MemFree:  64 kB\nMemTotal:  2048 kB\n"),
+            Some(2097152)
+        );
+        assert_eq!(memory_total("MemTotal: 18446744073709551615 kB"), None);
+        assert_eq!(memory_total("MemTotal: 2048 MB"), None);
+    }
     use std::sync::Mutex;
 
     static DEPLOYMENT_TEST_LOCK: Mutex<()> = Mutex::new(());

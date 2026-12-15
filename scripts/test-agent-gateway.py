@@ -138,12 +138,25 @@ def exercise(directory, provider, node, base):
         assert "error" not in result, result.get("error")
         return result["result"]
 
-    def check_metrics(runs, jobs):
+    def check_metrics(runs, jobs, calls=0):
         with urlopen(base + "/metrics", timeout=5) as response:
             assert response.headers.get_content_type() == "text/plain"
-            values = dict(line.decode().split() for line in response if not line.startswith(b"#"))
+            text = response.read().decode()
+            assert not any(v in text for v in (API, KEY, 'acme', 'demo', '127.0.0.1'))
+            values = dict(line.split() for line in text.splitlines() if not line.startswith('#'))
         assert values["jewel_up"] == "1" and values["jewel_deployments_total"] == "0", values
         assert (int(values["jewel_runs_total"]), int(values["jewel_jobs_total"])) == (runs, jobs), values
+        assert int(values['jewel_jobs_queued']) == jobs and int(values['jewel_jobs_running']) == 0
+        assert int(values['jewel_runs_queued']) == int(runs > 0), values
+        assert values['jewel_deployment_success_ratio'] == values['jewel_server_ready_ratio'] == 'NaN'
+        assert int(values['jewel_gateway_requests_total']) == calls
+        assert int(values['jewel_gateway_input_tokens']) == 11 * calls
+        assert int(values['jewel_gateway_output_tokens']) == 7 * calls
+        prefix = 'jewel_gateway_response_headers_seconds'
+        buckets = [int(v) for k,v in values.items() if k.startswith(prefix + '_bucket')]
+        assert buckets == sorted(buckets) and buckets[-1] == int(values[prefix + '_count']) == calls
+        assert int(values[prefix + '_bucket{le="+Inf"}']) == calls
+        assert (float(values[prefix + '_sum']) > 0) == bool(calls)
 
     check_metrics(0, 0)
     api("repositories", {"owner": "acme", "name": "demo"})
@@ -273,6 +286,8 @@ def exercise(directory, provider, node, base):
                 assert (work / "version.txt").read_text() == protocol
                 usage = api(path + "/usage")["items"]
                 assert usage == [dict(run_id=run, model_id=profile["id"], input_tokens=22, output_tokens=14, requests=2)], usage
+                check_metrics(2 + index, 1, 2 * (index + 1))
+                print(protocol, 'gateway histogram, reconciled token totals and queue gauges OK')
                 assert json.loads((bundle / "usage.json").read_text()) == dict(input_tokens=22, output_tokens=14)
                 assert len(list(bundle.iterdir())) == 5
                 for file in bundle.iterdir():
@@ -320,6 +335,25 @@ def exercise(directory, provider, node, base):
             raise TimeoutError("agent session timed out")
         print(protocol, "cancelled" if cancel else "write + usage + checkpoint", "OK")
     print("Repository model scopes, atomic replacement, Run snapshots and gateway selection OK")
+    # Simulate schema unavailability only in this disposable database.
+    with sqlite3.connect(directory / 'jewel.db') as db:
+        db.execute('ALTER TABLE runs RENAME TO unavailable_runs')
+        try:
+            for endpoint in ('readyz', 'metrics'):
+                try:
+                    urlopen(base + '/' + endpoint, timeout=5)
+                except HTTPError as error:
+                    assert error.code == 503 and b'unavailable_runs' not in error.read()
+                else:
+                    raise AssertionError(endpoint + ' remained available without the Run table')
+            with urlopen(base + '/healthz', timeout=5) as response:
+                assert json.load(response) == {'status': 'ok'}
+        finally:
+            db.execute('ALTER TABLE unavailable_runs RENAME TO runs')
+    db.close()
+    with urlopen(base + '/readyz', timeout=5) as response:
+        assert json.load(response) == {'status': 'ready'}
+    print('Readiness and metrics detect storage failure and recovery; liveness remains available')
 
 
 def main():

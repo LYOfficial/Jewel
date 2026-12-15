@@ -18,11 +18,11 @@ use std::{
 pub(super) async fn dispatch(
     State(store): State<Store>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    auth: server_access::Session,
 ) -> Result<StatusCode, Response> {
-    let actor = superadmin_id(&store, &headers).await?;
+    let actor = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
     store
-        .enqueue_agent(&id, &actor)
+        .enqueue_agent_for(&id, &actor.user.id, !actor.is_superadmin)
         .await
         .map_err(store_error)?;
     Ok(StatusCode::ACCEPTED)
@@ -364,6 +364,7 @@ async fn work(
     let _server = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     }));
+    endpoint.store.agent_heartbeat(claim).await?;
     worker
         .checkout(claim, branch, base, &url, &endpoint.git_key)
         .await?;

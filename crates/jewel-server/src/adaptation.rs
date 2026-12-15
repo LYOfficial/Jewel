@@ -247,6 +247,7 @@ pub(super) async fn start(
             1,
         );
         let Ok(token) = token else {
+            progress["failure"] = json!("bench_setup");
             let _ = store
                 .finish_trial(&report, "failed", None, 0, &progress.to_string())
                 .await;
@@ -274,8 +275,18 @@ pub(super) async fn start(
             Ok(Ok(Some((name, score)))) if !usage.exhausted => ("adapted", Some(name), score),
             Ok(Ok(None)) if !usage.exhausted => ("needs_retest", None, 0),
             _ if usage.exhausted => ("budget_exhausted", None, 0),
-            _ => ("failed", None, 0),
+            _ => {
+                progress["failure"] = if outcome.is_err() {
+                    json!("bench_timeout")
+                } else if usage.pending {
+                    json!("bench_provider")
+                } else {
+                    progress["stage"].take()
+                };
+                ("failed", None, 0)
+            }
         };
+        progress.as_object_mut().unwrap().remove("stage");
         drop(usage);
         if let Err(error) = store
             .finish_trial(
@@ -541,12 +552,22 @@ async fn execute(
     worker: &str,
     progress: &mut Value,
 ) -> Result<Option<(String, i64)>> {
+    progress["stage"] = json!("bench_ssh");
     let mut worker = agents::Worker {
         session: node_session_for_server(&e.store, worker)
             .await
             .map_err(anyhow::Error::msg)?,
         next: 0,
     };
+    progress["stage"] = json!("bench_node");
+    let info: jewel_node::NodeInfo = worker.rpc("node.info", json!({})).await?;
+    ensure!(info.agent_runtime.is_some(), "node upgrade required");
+    progress["stage"] = json!("bench_python");
+    ensure!(
+        info.agent_runtime == Some(true),
+        "worker runtime unavailable"
+    );
+    progress["stage"] = json!("bench_tunnel");
     let listener = TokioListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let port = worker
         .session
@@ -559,11 +580,13 @@ async fn execute(
     let _proxy = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     }));
+    progress["stage"] = json!("bench_setup");
     worker
         .rpc::<Value>("workspace.open", json!({"job_id":e.report,"attempt":1}))
         .await?;
     let launched:ExecStartResponse=worker.rpc("bench.run",json!({"model_url":format!("http://127.0.0.1:{port}/chat"),"gateway_token":e.token,"run_id":e.report,
         "model":e.model.model,"profiles":e.options.profiles,"repeats":e.options.repeats})).await?;
+    progress["stage"] = json!("bench_incomplete");
     let result = collect(&e, &mut worker, &launched.session_id, progress).await;
     if result.is_err() {
         let _ = worker

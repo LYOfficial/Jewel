@@ -18,7 +18,8 @@ def main(base, role, name, fingerprint):
                                        input=data, text=True, timeout=20)
 
     def post(path, body, expected, auth=token):
-        request = Request(base + '/api/v1/servers' + path, json.dumps(body).encode(),
+        endpoint = path if path.startswith('/ssh-keys') else '/servers' + path
+        request = Request(base + '/api/v1' + endpoint, json.dumps(body).encode(),
                           {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + auth})
         try:
             response = urlopen(request, timeout=45)
@@ -38,13 +39,33 @@ def main(base, role, name, fingerprint):
         compose(host, 'chpasswd', data='jewel:' + password + '\n')
         login = dict(method='password', password=password)
     else:
-        login = dict(method='private_key', private_key=compose('jewel', 'cat', '/data/demo_ed25519'))
+        phrase = os.environ['DEMO_KEY_PHRASE']
+        encrypted = compose('jewel', 'sh', '-ec', '''
+            key=$(mktemp)
+            trap 'rm -f "$key"' EXIT
+            cp /data/demo_ed25519 "$key"
+            read -r phrase
+            ssh-keygen -p -P '' -N "$phrase" -f "$key" >/dev/null
+            cat "$key"
+        ''', data=phrase + '\n')
+        login = dict(method='private_key', private_key=encrypted, passphrase=phrase)
     request = dict(**address, name=name, user='jewel', role=role, capacity=2, region='local', labels=['linux'],
                    host_key_fingerprint=fingerprint, host_key_confirmed=True, login=login)
     path = '/home/jewel/.ssh/authorized_keys'
     before = compose(host, 'cat', path)
     post('', dict(request, host_key_confirmed=False), 400)
     post('', dict(request, host_key_fingerprint='SHA256:mismatch'), 409)
+    if role == 'worker':
+        post('', dict(request, login=dict(login, password='wrong')), 502)
+    else:
+        post('', dict(request, login=dict(login, passphrase='wrong')), 400)
+        entry = dict(method='import', title='bootstrap', private_key=encrypted, passphrase=phrase)
+        post('/ssh-keys', entry, 403, os.environ['JEWEL_API_TOKEN'])
+        post('/ssh-keys', dict(entry, passphrase='wrong'), 400)
+        saved = post('/ssh-keys', entry, 201)
+        assert set(saved) == {'id', 'title', 'fingerprint', 'public_key', 'created_at'}
+        post('/ssh-keys', dict(entry, title='duplicate'), 409)
+        request['login'] = dict(method='saved_key', key_id=saved['id'])
     assert compose(host, 'cat', path) == before
     result = post('', request, 201)
     keys = compose(host, 'cat', path)
@@ -53,6 +74,32 @@ def main(base, role, name, fingerprint):
     assert compose(host, 'cat', path).split() == keys.split()
     if role == 'worker':
         compose(host, 'passwd', '-d', 'jewel')
+    else:
+        post('/ssh-keys/' + saved['id'] + '/remove', {}, 200)
+        post('', request, 404)
+    node = '/home/jewel/.jewel/bin/jewel-node'
+    install = '/' + result['id'] + '/install-node'
+    post(install, dict(confirm=True), 403, os.environ['JEWEL_API_TOKEN'])
+    post(install, dict(confirm=False), 400)
+    compose(host, 'test', '!', '-e', node)
+    probe = post(install, dict(confirm=True), 200)
+    assert probe['server']['status'] == 'ready' and probe['node']['version'] and probe['node']['git']
+    info = probe['node']
+    assert info['agent_runtime'] is True
+    compose(host, 'python3', '-I', '-c', 'import importlib.util; assert importlib.util.find_spec("jewel_agent") is None')
+    assert info['parallelism'] >= 1 and info['memory_total_bytes'] > 0 and info['disk_available_bytes'] > 0
+    assert all(isinstance(info[k], bool) for k in ('user_namespace', 'systemd_user', 'bubblewrap'))
+    assert probe['server']['probed_at'] and probe['server']['last_probe'] == dict(node=info, link=probe['link'])
+    with urlopen(Request(base + '/api/v1/bootstrap', headers={'Authorization': 'Bearer ' + token}), timeout=5) as r:
+        row = next(row for row in json.load(r)['servers'] if row['id'] == result['id'])
+        assert row == probe['server']
+    assert compose(host, 'stat', '-c', '%a %U', node).strip() == '700 jewel'
+    expected = compose('jewel', 'sha256sum', '/usr/local/bin/jewel-node').split()[0]
+    inode = compose(host, 'stat', '-c', '%i', node)
+    post(install, dict(confirm=True), 409)
+    assert compose(host, 'stat', '-c', '%i', node) == inode
+    assert compose(host, 'sha256sum', node).split()[0] == expected
+    print(role, 'SSH login, dedicated key, non-root node installation, digest and overwrite refusal OK', file=sys.stderr)
     print(json.dumps(result))
 
 

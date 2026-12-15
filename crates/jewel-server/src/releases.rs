@@ -34,13 +34,20 @@ pub(super) fn config_at(
 pub(super) async fn bind(
     State(store): State<Store>,
     Path(run): Path<String>,
-    headers: HeaderMap,
+    auth: server_access::Session,
     Json(request): Json<BindRelease>,
 ) -> Response {
-    let actor = match superadmin_id(&store, &headers).await {
-        Ok(id) => id,
-        Err(response) => return response,
+    let Some(ref actor) = auth else {
+        return store_error(StoreError::Forbidden);
     };
+    if !actor.is_superadmin {
+        if let Err(e) = store
+            .check_run_server(&run, &actor.user.id, Some(&request.server_id), true)
+            .await
+        {
+            return store_error(e);
+        }
+    }
     let task = match store.task_for_run(&run).await {
         Ok(task) => task,
         Err(error) => return store_error(error),
@@ -62,17 +69,37 @@ pub(super) async fn bind(
         Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
     };
     if let Err(error) = store
-        .bind_release(&run, &request.server_id, &hash, &actor)
+        .bind_release_for(
+            &run,
+            &request.server_id,
+            &hash,
+            &actor.user.id,
+            !actor.is_superadmin,
+        )
         .await
     {
         return store_error(error);
     }
-    get(State(store), Path(run)).await
+    get(State(store), Path(run), auth).await
 }
 
-pub(super) async fn get(State(store): State<Store>, Path(run): Path<String>) -> Response {
+pub(super) async fn get(
+    State(store): State<Store>,
+    Path(run): Path<String>,
+    auth: server_access::Session,
+) -> Response {
     match store.release(&run).await {
-        Ok(binding) => Json(binding).into_response(),
+        Ok(binding) => {
+            if let Some(user) = auth.filter(|u| !u.is_superadmin) {
+                if let Err(e) = store
+                    .check_run_server(&run, &user.user.id, Some(&binding.server_id), true)
+                    .await
+                {
+                    return store_error(e);
+                }
+            }
+            Json(binding).into_response()
+        }
         Err(error) => store_error(error),
     }
 }
@@ -224,6 +251,12 @@ async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> R
             Err(StoreError::Conflict) => return Ok(()),
             Err(error) => return Err(error.into()),
         }
+    }
+    if binding.phase != "executing" && !store.release_authorized(id).await? {
+        store
+            .finish_release(id, ReleaseOutcome::Failed, "server_access_denied")
+            .await?;
+        return Ok(());
     }
     let (deployment, _, mut session) = deployment_node_session(store, id)
         .await

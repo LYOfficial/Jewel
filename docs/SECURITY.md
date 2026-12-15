@@ -3,8 +3,13 @@
 SSH enrollment uses a verified host fingerprint before sending the one-time
 login. The forge installs a separate Ed25519 public key in the account's
 `~/.ssh/authorized_keys` and authenticates again before saving the server,
-encrypted dedicated key and audit entry together. The bootstrap password,
-private key and passphrase are not saved. Use TLS or a local tunnel for the
+encrypted dedicated key and audit entry together. The one-time login never
+saves a password, inline key or passphrase. Explicit imports and generated
+keys in the personal vault are separately encrypted using the master key,
+with the owner and key IDs as authenticated data. Only the owner can select
+or remove a key; the API never exports private material. Removing it does
+not remove remote public keys or affect existing dedicated connections.
+Use TLS or a local tunnel for the
 browser and API, and disable request body logging at the reverse proxy.
 After a crash or interrupted enrollment, check for an unused `jewel-<server-id>`
 key on the host. Remove the matching line on the host to revoke access.
@@ -42,6 +47,13 @@ secrets. The offline OAuth and import fixtures check their own credentials.
   default branch and `main`. Hidden refs are not an object confidentiality boundary.
 * Agent tool policy, prompt data filtering, checkpoint redaction, host-key
   confirmation, and bubblewrap-before-Docker selection are explicit policies.
+* Grants are per host and human account, denied by default. Grant changes and
+  audit entries commit together. Delegated execution requires a personal repository
+  and is checked again at dispatch and before starting a release. Grants control
+  scheduling, not OS isolation: jobs and deployments can run repository commands
+  as the SSH account. Only delegate to people trusted with that account and
+  its files, network and socket privileges. Use separate hosts for different
+  trust domains. A server manager can grant these rights to others.
 * Keep deployment nodes separate from job workers. Only the deployment node
   needs access to a Docker socket. The node checks managed labels and container
   identity before changing a resource; trust administrators of that Engine.

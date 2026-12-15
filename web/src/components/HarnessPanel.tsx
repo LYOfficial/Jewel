@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLanguage } from "../i18n";
+import { asError, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
 import { Icon } from "./Icon";
 
@@ -28,6 +28,7 @@ type Candidate = {
   failed: string[];
 };
 type Checks = {
+  failure?: string;
   suite: string;
   model: string;
   total: number;
@@ -49,7 +50,7 @@ function running(report?: Report) {
 }
 
 function Summary({ report, date }: { report: Report; date: string }) {
-  const { tr } = useLanguage();
+  const { tr, diagnostic } = useLanguage();
   const labels: Record<string, string> = {
     running: tr("evaluating"),
     cancelling: tr("cancelling"),
@@ -78,6 +79,9 @@ function Summary({ report, date }: { report: Report; date: string }) {
       <summary className="cursor-pointer font-semibold text-[var(--brand)]">
         {tr("evaluationReport")} {labels[report.status] ?? report.status} · {checks.completed}/{checks.total}
       </summary>
+      {report.status === "failed" && (checks.failure || u?.requests === 0) && (
+        <p className="mt-2 text-[var(--warn)]">{diagnostic(checks.failure || "bench_no_requests")}</p>
+      )}
       <p className="mt-2">
         {checks.model} · {date}
       </p>
@@ -146,7 +150,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
   const [refresh, setRefresh] = useState(0);
   const [loadError, setLoadError] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const [plan, setPlan] = useState<Plan>();
   const [profiles, setProfiles] = useState<string[]>([]);
   const [repeats, setRepeats] = useState(3);
@@ -175,7 +179,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
         if (!controller.signal.aborted) showPlan(p);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setError(tr("couldNotLoadEvaluationSettingsTryAgain"));
+        if (!controller.signal.aborted) setError("couldNotLoadEvaluationSettingsTryAgain");
       })
       .finally(() => {
         if (!controller.signal.aborted) setBusy(false);
@@ -218,7 +222,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
     try {
       await fn();
     } catch (e) {
-      setError(e instanceof Error ? e.message : tr("operationFailed"));
+      setError(asError(e));
     } finally {
       setBusy(false);
     }

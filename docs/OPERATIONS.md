@@ -146,15 +146,61 @@ scripts, host processes, or custom network drivers. Prefer Docker Engine 28+
 and restrict ingress at the network perimeter: older engines could expose
 loopback publications to adjacent hosts. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/).
 
+## Grant access to a server
+
+In **Admin**, create a member and deliver the displayed initial password privately.
+After the member changes it, they can use their personal namespace. On a server
+card open **Permissions**, select the account, choose independent rights and save.
+Managers can install the node and delegate rights to non-managers. Operators can
+probe and manage Docker on deployment machines. Worker use permits presubmit jobs
+and Agent dispatch; a superadmin must first bind the model in repository settings.
+Deployment access permits selection in a personal Run before merge. The default branch
+must already define the health and rollback plan in `.jewel/jewel.yml`.
+
+Revoking worker use prevents new claims on that host and cancels running delegated
+jobs. Active Agents move to `NeedsHuman`. Revoking deployment removes unmerged
+bindings; an executing release continues through journal reconciliation. Revocation
+does not undo effects of already executed commands.
+
 ## Enroll an SSH server
 
 As a super administrator, open Servers over HTTPS or through a local SSH tunnel.
 Use a dedicated account with a writable home directory and Ed25519 public-key
 authentication enabled. Enter its address, port and username. Compare the
 displayed SHA-256 fingerprint with the one from the host console or operator.
-Sign in once using its password or private key. The browser then requests a
-capability check. Install the matching `~/.jewel/bin/jewel-node` executable on
-the host first, or retry the check after installation. Only ready nodes run work.
+Choose a password or select a key from your personal vault. **New private key**
+imports a private key (with its passphrase if encrypted) or generates an
+Ed25519 pair. Copy the public key to the target account's `~/.ssh/authorized_keys`
+before using a newly generated pair. The same vault is in personal settings;
+the separate Git SSH listener is only for cloning and pushing repositories.
+Sign in once. The browser then requests a
+capability check. Only ready nodes run work.
+
+If the program is missing, choose **Install jewel-node and check capabilities**
+on the server card. This copies the Linux executable next to the running forge
+binary (included in the Docker image) into `~/.jewel/bin/jewel-node` as the
+SSH user. The host needs compatible CPU and runtime libraries, a writable,
+executable home, `mktemp`, `sha256sum`, `grep` and `ln -T`. The installer
+checks SHA-256 and runs `node.health` before publishing the file with mode
+0700. Existing files are never replaced. If the connection drops, retry the
+capability check first. For upgrades or a different architecture, install a
+matching binary manually and check capabilities again. Workers need Git,
+Python 3.11+ (`python3`), and SSH loopback forwarding. The node includes
+the Python agent and Harness profiles. It extracts them outside the checkout
+for the SSH channel, runs with `-I -S -B`, and removes them on normal close.
+No pip installation is needed. Check **Agent runtime** in server details:
+a dash indicates an old probe or node, and a failed check means Python or
+temporary storage needs attention. A ready SSH connection alone does not
+establish that the worker can run the agent.
+
+Server details show the last **successful** measurement and its timestamp,
+even when the server is currently offline. CPU parallelism is the estimate
+available to the node process. Linux memory is `/proc/meminfo` `MemTotal`,
+not a container quota. Disk space is available to the account on the node
+state filesystem. The Bubblewrap check runs a minimal isolated command;
+user namespace and systemd checks run `unshare` and `systemctl --user`.
+A failed check can also mean a missing utility or timeout. These probes do
+not enable job isolation. Check capabilities again after changing the host.
 
 Keep `JEWEL_MASTER_KEY` stable across restarts and restores. Servers registered
 without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.
@@ -229,6 +275,26 @@ after a local debug build to exercise crash recovery and a full restore.
 Use `docker compose ps`, `docker compose logs jewel`, `/healthz`, `/readyz`, and
 `/metrics`. `jewel doctor` checks Git, data directory permissions, and the
 default HTTP port.
+
+`/metrics` exposes instance-wide Prometheus aggregates without resource IDs.
+Except for the histogram, samples come from a single SQLite read snapshot.
+
+- `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total` count
+  records, not attempts. `jewel_runs_queued`, `jewel_jobs_queued` and
+  `jewel_jobs_running` count records currently in each state, including
+  queued jobs waiting for dependencies or workers.
+- `jewel_deployment_success_ratio` divides `jewel_deployments_succeeded` by
+  `jewel_deployments_finished` (succeeded, failed or rolled back).
+  `jewel_server_ready_ratio` divides `jewel_servers_ready` by `jewel_servers`
+  using the last recorded status, not a network probe at scrape time. Both
+  report `NaN` without a denominator.
+- `jewel_gateway_requests_total` counts authorized gateway reservations.
+  `jewel_gateway_input_tokens` and `jewel_gateway_output_tokens` are gauges:
+  they include outstanding reservations and can decrease at settlement.
+- `jewel_gateway_response_headers_seconds` measures time to provider response
+  headers, transport failure or timeout, excluding local authorization, model
+  probes and body streaming. The histogram resets on process restart. Example
+  p95: `histogram_quantile(0.95, sum by (le) (rate(jewel_gateway_response_headers_seconds_bucket[5m])))`.
 
 ## SSH archive delivery
 

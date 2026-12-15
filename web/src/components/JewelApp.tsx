@@ -3,7 +3,10 @@
 import {
   useLanguage,
   type Translator,
-  type Message,
+  asError,
+  MessageError,
+  useErrorText,
+  useFeedback,
   LanguagePicker,
   LanguageProvider,
   ApiError,
@@ -15,6 +18,8 @@ import { subscribe } from "./replay";
 import { HarnessPanel } from "./HarnessPanel";
 import { EnginePanel } from "./EnginePanel";
 import { ProxyPanel } from "./ProxyPanel";
+import { PersonalKeys } from "./PersonalKeys";
+import { MemberForm, ReleaseTarget, ServerAccess, type Grant } from "./ServerAccess";
 import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
 import { ImportPage, HistoricalPull, type Origin, attribution } from "./ImportPage";
 
@@ -34,7 +39,24 @@ declare global {
   }
 }
 type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
-type Probe = { node: unknown; link: unknown };
+type Probe = {
+  node: {
+    os: string;
+    arch: string;
+    version?: string;
+    parallelism?: number | null;
+    memory_total_bytes?: number | null;
+    disk_available_bytes?: number | null;
+    user_namespace?: boolean | null;
+    systemd_user?: boolean | null;
+    agent_runtime?: boolean | null;
+    git: boolean;
+    docker: boolean;
+    podman: boolean;
+    bubblewrap: boolean;
+  };
+  link: { rtt_us: number; bytes_per_second: number } | null;
+};
 type CommitSummary = { id: string; author_name: string; author_email: string; authored_at: string; subject: string };
 type BranchSummary = { name: string; object_id: string; subject: string };
 type Task = {
@@ -49,7 +71,15 @@ type Task = {
   max_rework: number;
   created_at: string;
 };
-type Run = { id: string; task_id: string; state: string; rework_count: number; created_at: string; updated_at: string };
+type Run = {
+  id: string;
+  task_id: string;
+  state: string;
+  rework_count: number;
+  created_at: string;
+  updated_at: string;
+  can_control?: boolean;
+};
 type RunEvent = { sequence: number; state: string; message: string; created_at: string };
 type RunTakeover = {
   id: string;
@@ -81,6 +111,7 @@ type Job = {
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
 type JobArtifact = { digest: string; size: number; media_type: string; retention_until: string; created_at: string };
 type Server = {
+  permissions?: Grant;
   id: string;
   name: string;
   host: string;
@@ -93,6 +124,8 @@ type Server = {
   host_key_fingerprint: string;
   labels: string;
   capacity: number;
+  last_probe?: Probe | null;
+  probed_at?: string | null;
 };
 type Model = {
   id: string;
@@ -183,7 +216,7 @@ type DetailState = {
   events: RunEvent[];
   jobs: Job[];
   takeover: RunTakeover | null;
-  refreshError?: string;
+  refreshError?: Error;
 } | null;
 type MergePool = {
   run_id: string | null;
@@ -198,7 +231,7 @@ type MergePool = {
     tree_oid: string | null;
   };
 };
-type PrDetailState = { pullRequest: PullRequest; reviews: Review[]; pool: MergePool; refreshError?: string } | null;
+type PrDetailState = { pullRequest: PullRequest; reviews: Review[]; pool: MergePool; refreshError?: Error } | null;
 
 const EMPTY_DATA: DataState = {
   identity: null,
@@ -223,6 +256,10 @@ const navItems = [
   ["/deploys", "cloud", "deployments"],
   ["/admin", "shield", "admin"],
 ] as const;
+
+function navigation(data: DataState) {
+  return data.identity?.is_superadmin === false ? navItems.filter(([href]) => href !== "/admin") : navItems;
+}
 
 function shortId(value: string) {
   return value ? value.slice(0, 8) : "—";
@@ -336,7 +373,7 @@ function QuickSearch({ data }: { data: DataState }) {
   const results = useMemo(() => {
     const tasks = new Map(data.tasks.map((t) => [t.id, t]));
     return [
-      ...navItems.map(([href, , label]) => ({ href, label: tr(label), group: tr("navigation") })),
+      ...navigation(data).map(([href, , label]) => ({ href, label: tr(label), group: tr("navigation") })),
       { href: "/settings", label: tr("personalSettings"), group: tr("navigation") },
       ...data.repositories.map((r) => ({
         href: `/r/${r.owner}~${r.name}`,
@@ -467,7 +504,7 @@ function Layout({
           <span className="text-xs">Jewel</span>
         </a>
         <nav className="flex w-full flex-col items-center gap-1">
-          {navItems.map(([href, icon, label]) => (
+          {navigation(data).map(([href, icon, label]) => (
             <a
               key={href}
               href={`#${href}`}
@@ -538,9 +575,11 @@ function Layout({
                 <a className="p-2" href="#/deploys">
                   {tr("deploymentsLabel")}
                 </a>
-                <a className="p-2" href="#/admin">
-                  {tr("admin")}
-                </a>
+                {data.identity?.is_superadmin !== false && (
+                  <a className="p-2" href="#/admin">
+                    {tr("admin")}
+                  </a>
+                )}
                 <button className="p-2 text-left" onClick={onNotifications}>
                   {tr("notifications")}
                 </button>
@@ -1006,7 +1045,8 @@ function WorkflowJobs({ jobs, api }: { jobs: Job[]; api: <T>(endpoint: string, o
 
 type Resource<T> = { value?: T; error?: string };
 function useResource<T>(api: Api, url: string | undefined, revision?: string | number): Resource<T> {
-  const [snapshot, setSnapshot] = useState<Resource<T> & { key: string }>({ key: "" });
+  const errorText = useErrorText();
+  const [snapshot, setSnapshot] = useState<{ key: string; value?: T; error?: Error }>({ key: "" });
   const key = JSON.stringify([url, revision]);
   useEffect(() => {
     if (!url) return;
@@ -1017,11 +1057,12 @@ function useResource<T>(api: Api, url: string | undefined, revision?: string | n
         if (!signal.aborted) setSnapshot({ key, value });
       })
       .catch((reason) => {
-        if (!signal.aborted) setSnapshot({ key, error: String(reason) });
+        if (!signal.aborted) setSnapshot({ key, error: asError(reason) });
       });
     return () => controller.abort();
   }, [api, key, url]);
-  return snapshot.key === key ? snapshot : {};
+  if (snapshot.key !== key) return {};
+  return snapshot.error ? { error: errorText(snapshot.error) } : { value: snapshot.value };
 }
 
 type Activity = {
@@ -1384,13 +1425,13 @@ function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onCo
   const [command, setCommand] = useState("");
   const [held, setHeld] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   async function confirm(e: FormEvent) {
     e.preventDefault();
     if (saving) return;
     const args = command.trim().split(/\r?\n/);
     if (!args[0] || args.length > 64 || args.some((a) => !a.trim())) {
-      setError(tr("enterAProgramAndArgumentsOnePer"));
+      setError("enterAProgramAndArgumentsOnePer");
       return;
     }
     if (
@@ -1409,7 +1450,7 @@ function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onCo
       await api(url, { method: "POST", body: JSON.stringify({ command: args, held, confirm: true }) });
       onConfirmed();
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
     } finally {
       setSaving(false);
     }
@@ -1458,6 +1499,7 @@ function RunDetailPage({
   onReturnTakeover: (id: string) => Promise<void>;
 }) {
   const { tr, term, time } = useLanguage();
+  const errorText = useErrorText();
   const { run, events, jobs, takeover } = detail;
   const [busy, setBusy] = useState(false);
   async function act(action: () => Promise<void>) {
@@ -1478,7 +1520,10 @@ function RunDetailPage({
   const terminal = ["Succeeded", "RolledBack", "Cancelled"].includes(run.state);
   const takeoverActive = takeover?.status === "active";
   const isAuto = task?.merge_policy === "auto";
-  const eligible = run.state === "Created" && task && coder && data.identity?.is_superadmin;
+  const admin = !!data.identity?.is_superadmin;
+  const workers = data.servers.filter((s) => s.role === "worker" && (admin || s.permissions?.can_use));
+  const targets = data.servers.filter((s) => s.role === "deploy" && (admin || s.permissions?.deploy));
+  const eligible = run.state === "Created" && task && coder && (admin || (!isAuto && workers.length > 0));
   const dual = models.value?.items.some(
     (m) => m.role === "reviewer" && m.model_id !== models.value?.items.find((c) => c.role === "coder")?.model_id,
   );
@@ -1490,13 +1535,17 @@ function RunDetailPage({
     configVersion,
   );
   const canDispatch = eligible && (!isAuto || !!config.value?.configuration);
+  const canControl = !data.identity || admin || run.can_control;
   const canPause =
-    !takeoverActive && ["Queued", "Planning", "Working", "Reviewing", "Paused", "Rework"].includes(run.state);
+    canControl &&
+    !takeoverActive &&
+    ["Queued", "Planning", "Working", "Reviewing", "Paused", "Rework"].includes(run.state);
   const canTakeover =
+    canControl &&
     data.identity &&
     !takeoverActive &&
     ["Queued", "Planning", "Working", "Reviewing", "Rework", "NeedsHuman", "MergeConflict"].includes(run.state);
-  const canCancel = !takeoverActive && (canPause || run.state === "Created");
+  const canCancel = canControl && !takeoverActive && (canPause || run.state === "Created");
   return (
     <>
       <div className="j-card mb-4 p-4">
@@ -1546,7 +1595,7 @@ function RunDetailPage({
                 {tr("takeOver")}
               </button>
             )}
-            {takeoverActive && takeover.holder === data.identity?.user.username && (
+            {canControl && takeoverActive && takeover.holder === data.identity?.user.username && (
               <button
                 className="j-btn j-btn-sm j-btn-warn"
                 disabled={busy}
@@ -1569,12 +1618,15 @@ function RunDetailPage({
         {detail.refreshError && (
           <p role="alert" className="mt-3 text-sm text-[var(--warn)]">
             {tr("refreshFailedShowingThePreviousResultAnd")}
-            {detail.refreshError}
+            {errorText(detail.refreshError)}
           </p>
+        )}
+        {targets.length > 0 && ["Created", "Queued", "Planning", "Working", "Reviewing"].includes(run.state) && (
+          <ReleaseTarget key={run.id} api={api} run={run.id} targets={targets} />
         )}
         {task?.mode === "group" &&
           ["Created", "Queued"].includes(run.state) &&
-          !data.servers.some((s) => s.role === "worker" && s.status === "ready" && s.capacity >= 2) && (
+          !workers.some((s) => s.status === "ready" && s.capacity >= 2) && (
             <p className="mt-3 text-sm text-[var(--warn)]">{tr("groupsNeedAReadyWorkerWithAt")}</p>
           )}
         {eligible &&
@@ -1616,7 +1668,7 @@ function RunDetailPage({
             {tr("linkAModelAndCreateANew")}
           </p>
         )}
-        {canDispatch && !data.servers.some((s) => s.status === "ready" && s.role === "worker") && (
+        {canDispatch && !workers.some((s) => s.status === "ready") && (
           <p className="mt-3 text-sm text-[var(--warn)]">
             {tr("waitingForWorker")}{" "}
             <a href="#/servers" className="underline">
@@ -1862,7 +1914,7 @@ function NewPullRequest({
   const choices = branches.value?.items.filter((b) => !b.name.startsWith("agent/")) ?? [];
   const [source, setSource] = useState(initial);
   const [target, setTarget] = useState(repo.default_branch);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const [busy, setBusy] = useState(false);
   const valid = source !== target && [source, target].every((ref) => choices.some((b) => b.name === ref));
   async function create(event: FormEvent<HTMLFormElement>) {
@@ -1885,7 +1937,7 @@ function NewPullRequest({
       });
       onCreated(pr);
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
       setBusy(false);
     }
   }
@@ -1985,8 +2037,8 @@ function RepoCode({
   const [head, setHead] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [commitError, setCommitError] = useState("");
-  const [error, setError] = useState("");
+  const [commitError, setCommitError] = useFeedback();
+  const [error, setError] = useFeedback();
   const [committed, setCommitted] = useState("");
   const [reload, refresh] = useState(0);
   const pendingFile = useRef<AbortController | null>(null);
@@ -2022,7 +2074,7 @@ function RepoCode({
       }
     })()
       .catch((e) => {
-        if (!signal.aborted) setError(String(e));
+        if (!signal.aborted) setError(asError(e));
       })
       .finally(() => {
         if (!signal.aborted) setLoading(false);
@@ -2065,7 +2117,7 @@ function RepoCode({
         setDraft(content);
       }
     } catch (e) {
-      if (!controller.signal.aborted) setError(String(e));
+      if (!controller.signal.aborted) setError(asError(e));
     }
   }
   async function save() {
@@ -2101,7 +2153,7 @@ function RepoCode({
       setEditing(false);
       setCommitted(result.commit_id);
     } catch (e) {
-      setCommitError(String(e));
+      setCommitError(asError(e));
     } finally {
       setBusy(false);
     }
@@ -2290,7 +2342,7 @@ function RepositoryCommits({
   const [refName, setRefName] = useState(defaultBranch);
   const [branches, setBranches] = useState<BranchSummary[]>([]);
   const [items, setItems] = useState<CommitSummary[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFeedback();
   const base = `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
   useEffect(() => {
     void api<{ items: BranchSummary[] }>(`${base}/branches`)
@@ -2298,7 +2350,7 @@ function RepositoryCommits({
         setBranches(result.items);
         if (result.items[0] && !result.items.some((b) => b.name === defaultBranch)) setRefName(result.items[0].name);
       })
-      .catch((reason) => setError(String(reason)));
+      .catch((reason) => setError(asError(reason)));
   }, [api, base, defaultBranch]);
   useEffect(() => {
     if (!branches.length) return;
@@ -2314,7 +2366,7 @@ function RepositoryCommits({
       .catch((reason) => {
         if (controller.signal.aborted) return;
         setItems([]);
-        setError(String(reason));
+        setError(asError(reason));
       });
     return () => controller.abort();
   }, [api, base, refName, branches]);
@@ -2364,13 +2416,13 @@ function RepositoryBranches({
 }) {
   const { tr } = useLanguage();
   const [items, setItems] = useState<BranchSummary[]>([]);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   useEffect(() => {
     void api<{ items: BranchSummary[] }>(
       `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/branches`,
     )
       .then((result) => setItems(result.items))
-      .catch((reason) => setError(String(reason)));
+      .catch((reason) => setError(asError(reason)));
   }, [api, owner, name]);
   if (error) return <Empty title={tr("cannotLoadBranches")} detail={error} />;
   return (
@@ -2450,13 +2502,13 @@ function IssuesPage({
   const [draftTitle, setDraftTitle] = useState("");
   const [draftBody, setDraftBody] = useState("");
   const commentsVersion = useRef(0);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFeedback();
   const base = `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues`;
   const load = useCallback(() => {
     setError(null);
     void api<{ items: Issue[] }>(base)
       .then((result) => setItems(result.items))
-      .catch((reason) => setError(String(reason)));
+      .catch((reason) => setError(asError(reason)));
   }, [api, base]);
   const loadComments = useCallback(
     (issue: Issue) => {
@@ -2472,7 +2524,7 @@ function IssuesPage({
           if (version === commentsVersion.current) setComments(result.items);
         })
         .catch((reason) => {
-          if (version === commentsVersion.current) setError(String(reason));
+          if (version === commentsVersion.current) setError(asError(reason));
         });
     },
     [api],
@@ -2493,7 +2545,7 @@ function IssuesPage({
       setOpen(false);
       load();
     } catch (reason) {
-      setError(String(reason));
+      setError(asError(reason));
     }
   };
   const saveIssue = async () => {
@@ -2507,7 +2559,7 @@ function IssuesPage({
       setEditing(false);
       load();
     } catch (reason) {
-      setError(String(reason));
+      setError(asError(reason));
     }
   };
   const toggleState = async () => {
@@ -2524,7 +2576,7 @@ function IssuesPage({
       setSelected(updated);
       load();
     } catch (reason) {
-      setError(String(reason));
+      setError(asError(reason));
     }
   };
   const submitComment = async (event: FormEvent) => {
@@ -2538,7 +2590,7 @@ function IssuesPage({
       setComment("");
       loadComments(selected);
     } catch (reason) {
-      setError(String(reason));
+      setError(asError(reason));
     }
   };
   return (
@@ -2727,7 +2779,7 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
   const [reviewer, setReviewer] = useState("");
   const [busy, setBusy] = useState(true);
   const [saved, setSaved] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const scopes = ["instance", `repository:${repo.owner}/${repo.name}`];
   if (data.organizations.some((o) => o.slug === repo.owner)) scopes.push(`organization:${repo.owner}`);
   const eligible = data.models.filter(
@@ -2741,7 +2793,7 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
         setReviewer(items.find((m) => m.role === "reviewer")?.model_id ?? "");
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setError(String(e));
+        if (!controller.signal.aborted) setError(asError(e));
       })
       .finally(() => {
         if (!controller.signal.aborted) setBusy(false);
@@ -2757,7 +2809,7 @@ function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; 
       await api(endpoint, { method: "PUT", body: JSON.stringify({ coder, reviewer: reviewer || null }) });
       setSaved(true);
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
     } finally {
       setBusy(false);
     }
@@ -2865,7 +2917,8 @@ function PullRequestPage({
 }) {
   const { tr, term } = useLanguage();
   const [diff, setDiff] = useState<DiffSummary | null>(null);
-  const [diffError, setDiffError] = useState<string | null>(null);
+  const errorText = useErrorText();
+  const [diffError, setDiffError] = useFeedback();
   const pullRequestId = detail?.pullRequest.source_provider ? undefined : detail?.pullRequest.id;
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
@@ -2893,7 +2946,7 @@ function PullRequestPage({
           if (!controller.signal.aborted) setDiff(value);
         })
         .catch((reason) => {
-          if (!controller.signal.aborted) setDiffError(String(reason));
+          if (!controller.signal.aborted) setDiffError(asError(reason));
         });
     return () => controller.abort();
   }, [api, pullRequestId, revision, open, candidate?.source_oid, candidate?.target_oid]);
@@ -2910,7 +2963,7 @@ function PullRequestPage({
       if (!command) setComment("");
       if (!auto && decision === "approve") await onMerge(pr.id);
     } catch (error) {
-      setDiffError(String(error));
+      setDiffError(asError(error));
     } finally {
       setBusy(false);
     }
@@ -2935,7 +2988,7 @@ function PullRequestPage({
       {detail.refreshError && (
         <p role="alert" className="mb-3 text-sm text-[var(--warn)]">
           {tr("refreshFailedShowingPreviousStatus")}
-          {detail.refreshError}
+          {errorText(detail.refreshError)}
         </p>
       )}
       <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block">
@@ -3107,13 +3160,15 @@ function PullRequestPage({
   );
 }
 function ServersPage({
+  api,
   data,
   onAdd,
   onProbe,
 }: {
+  api: Api;
   data: DataState;
   onAdd: () => void;
-  onProbe: (id: string) => Promise<Probe>;
+  onProbe: (id: string, install?: boolean) => Promise<Probe>;
 }) {
   const { tr } = useLanguage();
   return (
@@ -3139,9 +3194,10 @@ function ServersPage({
         {data.servers.length ? (
           data.servers.map((server) => (
             <ServerCard
+              api={api}
               server={server}
               admin={!!data.identity?.is_superadmin}
-              onProbe={() => onProbe(server.id)}
+              onProbe={(install) => onProbe(server.id, install)}
               key={server.id}
             />
           ))
@@ -3167,28 +3223,44 @@ function ServersPage({
     </>
   );
 }
-function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () => Promise<Probe>; admin: boolean }) {
-  const { tr, term } = useLanguage();
+function ServerCard({
+  api,
+  server,
+  onProbe,
+  admin,
+}: {
+  api: Api;
+  server: Server;
+  onProbe: (install: boolean) => Promise<Probe>;
+  admin: boolean;
+}) {
+  const { tr, term, time, locale } = useLanguage();
+  const manage = admin || server.permissions?.manage;
+  const operate = admin || server.permissions?.operate;
+  const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const [result, setResult] = useState<Probe | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  async function probe() {
-    setBusy(true);
+  const [latest, setLatest] = useState<Probe | null>(null);
+  const result = server.last_probe ?? latest;
+  const gib = (value?: number | null) =>
+    value == null ? "—" : `${(value / 2 ** 30).toLocaleString(locale, { maximumFractionDigits: 2 })} GiB`;
+  const [busy, setBusy] = useState<"probe" | "install" | null>(null);
+  const [error, setError] = useFeedback();
+  async function probe(install = false) {
+    if (install && !window.confirm(tr("confirmNodeInstall", `${server.user}@${server.host}:${server.port}`))) return;
+    setBusy(install ? "install" : "probe");
     setError("");
     setExpanded(true);
-    setResult(null);
     try {
-      setResult(await onProbe());
+      setLatest(await onProbe(install));
     } catch (e) {
-      setError(String(e));
+      setError(asError(e));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
   const online = statusKind(server.status) === "ok" || server.status === "online";
   return (
-    <div className="j-card flex flex-col gap-3 p-4">
+    <div className="j-card flex min-w-0 flex-col gap-3 p-4 [overflow-wrap:anywhere]">
       <div className="flex items-center justify-between">
         <h2 className="flex items-center gap-2 text-[15px] font-bold">
           <span className={`h-2 w-2 rounded-full ${online ? "bg-[var(--ok)]" : "bg-[var(--faint)]"}`} />
@@ -3207,6 +3279,24 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
           {server.host_key_confirmed ? tr("identityVerified") : tr("awaitingVerification")}
         </span>
         <span className="j-chip">SSH</span>
+        {server.permissions &&
+          (["manage", "operate", "can_use", "deploy"] as const).map(
+            (k) =>
+              server.permissions?.[k] && (
+                <span key={k} className="j-chip">
+                  {tr(
+                    (
+                      {
+                        manage: "rightManage",
+                        operate: "rightOperate",
+                        can_use: "rightUse",
+                        deploy: "rightDeploy",
+                      } as const
+                    )[k],
+                  )}
+                </span>
+              ),
+          )}
       </div>
       {server.host_key_fingerprint && (
         <p className="truncate font-mono text-[10px] text-[var(--faint)]" title={server.host_key_fingerprint}>
@@ -3214,20 +3304,59 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
         </p>
       )}
       {expanded && (
-        <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs">
+        <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs [overflow-wrap:anywhere]">
           <p>
             {tr("concurrency")}
             {server.capacity} {tr("labels")}
-            {server.labels === "[]" ? tr("noneLabel") : server.labels}
+            {server.labels === "[]" ? tr("noneLabel") : JSON.parse(server.labels).join(" · ")}
           </p>
           <p>
             {tr("hostFingerprint")}
             {server.host_key_fingerprint || tr("notSet")}
           </p>
           {result && (
-            <pre className="max-h-64 overflow-auto whitespace-pre-wrap">
-              {JSON.stringify({ node: result.node, link: result.link }, null, 2)}
-            </pre>
+            <div className="space-y-2" role="status">
+              {server.probed_at && (
+                <p className="text-[var(--muted)]">{tr("lastSuccessfulProbe", time(server.probed_at))}</p>
+              )}
+              <p>
+                jewel-node {result.node.version || "—"} · {result.node.os} / {result.node.arch}
+              </p>
+              <p>
+                {tr(
+                  "nodeResources",
+                  result.node.parallelism,
+                  gib(result.node.memory_total_bytes),
+                  gib(result.node.disk_available_bytes),
+                )}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ["Git", result.node.git],
+                    [tr("nodeAgentRuntime"), result.node.agent_runtime],
+                    ["Docker", result.node.docker],
+                    ["Podman", result.node.podman],
+                    ["Bubblewrap", result.node.bubblewrap],
+                    [tr("nodeUserNamespace"), result.node.user_namespace],
+                    [tr("nodeSystemdUser"), result.node.systemd_user],
+                  ] as const
+                ).map(([label, present]) => (
+                  <span key={label} className="j-chip">
+                    {label} · {present == null ? "—" : present ? tr("nodeDetected") : tr("nodeNotDetected")}
+                  </span>
+                ))}
+              </div>
+              {result.link && (
+                <p>
+                  {tr(
+                    "nodeLink",
+                    (result.link.rtt_us / 1000).toFixed(1),
+                    (result.link.bytes_per_second / 1024).toFixed(1),
+                  )}
+                </p>
+              )}
+            </div>
           )}
           {error && (
             <p role="alert" className="text-[var(--bad)]">
@@ -3240,17 +3369,33 @@ function ServerCard({ server, onProbe, admin }: { server: Server; onProbe: () =>
         <button className="j-btn j-btn-sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? tr("collapse") : tr("details")}
         </button>
-        {admin && (
-          <button className="j-btn j-btn-sm" disabled={busy || !server.host_key_confirmed} onClick={probe}>
-            {busy ? tr("checking") : tr("checkCapabilities")}
+        {(manage || operate) && (
+          <button className="j-btn j-btn-sm" disabled={!!busy || !server.host_key_confirmed} onClick={() => probe()}>
+            {busy === "probe" ? tr("checking") : tr("checkCapabilities")}
           </button>
         )}
-        {admin && server.role === "deploy" && server.status === "ready" && (
+        {manage && !!server.host_key_confirmed && !online && (
+          <button className="j-btn j-btn-sm col-span-full" disabled={!!busy} onClick={() => probe(true)}>
+            {busy === "install" ? tr("nodeInstalling") : tr("installNode")}
+          </button>
+        )}
+        {operate && server.role === "deploy" && server.status === "ready" && (
           <a className="j-btn j-btn-sm col-span-full" href={`#/servers/${server.id}/engine`}>
             {tr("containersAndImages")}
           </a>
         )}
+        {manage && (
+          <button
+            className="j-btn j-btn-sm col-span-full"
+            aria-expanded={permissionsOpen}
+            onClick={() => setPermissionsOpen(!permissionsOpen)}
+          >
+            <Icon name="shield" size={14} />
+            {tr("serverPermissions")}
+          </button>
+        )}
       </div>
+      {manage && permissionsOpen && <ServerAccess api={api} id={server.id} role={server.role} admin={admin} />}
     </div>
   );
 }
@@ -3265,7 +3410,7 @@ function ModelProbe({ api, id }: { api: Api; id: string }) {
   const { tr } = useLanguage();
   const [result, setResult] = useState<ModelProbeResult>();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   async function probe() {
     if (busy) return;
     setBusy(true);
@@ -3274,7 +3419,7 @@ function ModelProbe({ api, id }: { api: Api; id: string }) {
     try {
       setResult(await api<ModelProbeResult>(`/api/v1/models/${encodeURIComponent(id)}/probe`, { method: "POST" }));
     } catch (e) {
-      setError(e instanceof ApiError && e.status === 429 ? tr("tooManyTestsTryAgainInSeconds") : String(e));
+      setError(e instanceof ApiError && e.status === 429 ? "tooManyTestsTryAgainInSeconds" : asError(e));
     } finally {
       setBusy(false);
     }
@@ -3326,16 +3471,19 @@ function ModelsPage({
   api: Api;
 }) {
   const { tr, term, time } = useLanguage();
+  const manage = !data.identity || data.identity.is_superadmin;
   return (
     <>
       <PageHead
         title={tr("modelsAndHarness")}
         description={tr("testConnectionsAndEvaluateToolAndEditing")}
         action={
-          <button className="j-btn j-btn-primary" onClick={onAdd}>
-            <Icon name="plus" size={16} />
-            {tr("addModel")}
-          </button>
+          manage && (
+            <button className="j-btn j-btn-primary" onClick={onAdd}>
+              <Icon name="plus" size={16} />
+              {tr("addModel")}
+            </button>
+          )
         }
       />
       <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
@@ -3376,20 +3524,24 @@ function ModelsPage({
                     <span className="text-[var(--muted)]">Harness</span>
                     <b>{model.harness}</b>
                   </div>
-                  <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">{tr("key")}</span>
-                    <b>•••• {model.api_key_last4 || tr("notSet")}</b>
-                  </div>
+                  {manage && (
+                    <div className="model-line flex justify-between text-xs">
+                      <span className="text-[var(--muted)]">{tr("key")}</span>
+                      <b>•••• {model.api_key_last4 || tr("notSet")}</b>
+                    </div>
+                  )}
                   {data.identity?.is_superadmin && <ModelProbe api={api} id={model.id} />}
-                  <HarnessPanel
-                    setup={setup === model.id}
-                    model={model}
-                    admin={!!data.identity?.is_superadmin}
-                    available={data.servers.some((s) => s.role === "worker" && s.status === "ready")}
-                    api={api}
-                    reload={reload}
-                    time={time}
-                  />
+                  {manage && (
+                    <HarnessPanel
+                      setup={setup === model.id}
+                      model={model}
+                      admin={!!data.identity?.is_superadmin}
+                      available={data.servers.some((s) => s.role === "worker" && s.status === "ready")}
+                      api={api}
+                      reload={reload}
+                      time={time}
+                    />
+                  )}
                 </div>
               );
             })
@@ -3397,12 +3549,14 @@ function ModelsPage({
           <div className="j-card col-span-full">
             <Empty
               title={tr("noModelsConfigured")}
-              detail={tr("addAnOpenaiCompatibleEndpointOrAnother")}
+              detail={manage ? tr("addAnOpenaiCompatibleEndpointOrAnother") : tr("memberModelHint")}
               action={
-                <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
-                  <Icon name="plus" size={15} />
-                  {tr("addModel")}
-                </button>
+                manage && (
+                  <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
+                    <Icon name="plus" size={15} />
+                    {tr("addModel")}
+                  </button>
+                )
               }
             />
           </div>
@@ -3464,7 +3618,7 @@ function DeploymentsPage({ data }: { data: DataState }) {
   );
 }
 
-function AdminPage({ data, api }: { data: DataState; api: Api }) {
+function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh: () => Promise<void> }) {
   const { tr, term } = useLanguage();
   return (
     <>
@@ -3487,6 +3641,7 @@ function AdminPage({ data, api }: { data: DataState; api: Api }) {
         />
         <Metric icon="shield" value="GPL" label={tr("license")} delta="v3-or-later" />
       </div>
+      {data.identity?.is_superadmin && <MemberForm api={api} refresh={refresh} />}
       <div className="grid grid-cols-2 gap-4 max-[820px]:grid-cols-1">
         <div className="j-card">
           <CardHead title={tr("users")} />
@@ -3541,7 +3696,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
   const [keys, setKeys] = useState<GitKey[]>([]);
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useFeedback();
   const endpoint = "/api/v1/git-keys";
   const load = useCallback(
     async (signal?: AbortSignal) => {
@@ -3553,7 +3708,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
   useEffect(() => {
     const controller = new AbortController();
     load(controller.signal).catch((e) => {
-      if (!controller.signal.aborted) setError(e.message);
+      if (!controller.signal.aborted) setError(asError(e));
     });
     return () => controller.abort();
   }, [load]);
@@ -3561,7 +3716,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
     if (key && !confirm(tr("removeKeyPrompt", key.title))) return;
     const public_key = String(form?.get("public_key") ?? "").trim();
     if (form && !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(public_key)) {
-      setError(tr("pasteOnePublicKeyLineBeginningWith"));
+      setError("pasteOnePublicKeyLineBeginningWith");
       return;
     }
     setBusy(true);
@@ -3574,7 +3729,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
       setAdding(false);
       await load();
     } catch (e) {
-      setError((e as Error).message);
+      setError(asError(e));
     } finally {
       setBusy(false);
     }
@@ -3661,6 +3816,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
 }
 
 function SettingsPage({
+  member,
   api,
   sshEnabled,
   theme,
@@ -3670,6 +3826,7 @@ function SettingsPage({
   mustChangePassword,
   onChangePassword,
 }: {
+  member: boolean;
   api?: Api;
   sshEnabled: boolean;
   theme: "light" | "dark";
@@ -3684,22 +3841,27 @@ function SettingsPage({
   const [password, setPassword] = useState("");
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    onChangePassword(username, password);
+    onChangePassword(member ? account : username, password);
   };
   return (
     <>
       <PageHead title={tr("personalSettings")} description={tr("manageThisBrowserSConnectionAndAppearance")} />
       {mustChangePassword && (
         <form className="j-card mb-4 border-2 p-5" style={{ borderColor: "var(--warn)" }} onSubmit={submit}>
-          <h2 className="text-lg font-bold">{tr("changeYourUsernameAndPasswordToContinue")}</h2>
-          <p className="mt-1 text-sm text-[var(--muted)]">{tr("chooseANewAdministratorUsernameAndA")}</p>
+          <h2 className="text-lg font-bold">
+            {tr(member ? "firstSignIn" : "changeYourUsernameAndPasswordToContinue")}
+          </h2>
+          <p className="mt-1 text-sm text-[var(--muted)]">
+            {tr(member ? "memberChangePassword" : "chooseANewAdministratorUsernameAndA")}
+          </p>
           <div className="mt-4 grid grid-cols-2 gap-3 max-[620px]:grid-cols-1">
-            <Field label={tr("newUsername")}>
+            <Field label={tr(member ? "username" : "newUsername")}>
               <input
                 className="j-input"
                 required
                 minLength={3}
-                value={username}
+                readOnly={member}
+                value={member ? account : username}
                 onChange={(event) => setUsername(event.target.value)}
                 placeholder={tr("exampleLy")}
               />
@@ -3746,6 +3908,7 @@ function SettingsPage({
             </div>
           </div>
           {api && !mustChangePassword && <OAuthButtons api={api} link />}
+          {api && !mustChangePassword && <PersonalKeys api={api} />}
           {api && !mustChangePassword && <GitKeys api={api} enabled={sshEnabled} />}
           <div className="j-card">
             <CardHead title={tr("appearance")} />
@@ -4030,10 +4193,7 @@ function UtilityModal({
   );
 }
 
-type FormPayload = Record<
-  string,
-  string | number | boolean | { method: string; password?: string; private_key?: string; passphrase?: string }
->;
+type FormPayload = Record<string, string | number | boolean | { method: string; password?: string; key_id?: string }>;
 function FormModal({
   type,
   api,
@@ -4076,8 +4236,9 @@ function FormModal({
     api_key: "",
   });
   const [checking, setChecking] = useState(false);
-  const [identityError, setIdentityError] = useState("");
+  const [identityError, setIdentityError] = useFeedback();
   const [method, setMethod] = useState("password");
+  const [keyId, setKeyId] = useState("");
   const set = (key: string, value: string | number | boolean) =>
     setValues((current) => ({
       ...current,
@@ -4087,7 +4248,7 @@ function FormModal({
   const identify = type === "server" && !values.host_key_fingerprint;
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (checking || saving) return;
+    if (checking || saving || (type === "server" && method === "private_key" && !keyId)) return;
     if (identify) {
       setIdentityError("");
       setChecking(true);
@@ -4099,7 +4260,7 @@ function FormModal({
         set("host_key_fingerprint", fingerprint);
         requestAnimationFrame(() => document.getElementById("server-identity")?.scrollIntoView({ block: "start" }));
       } catch (e) {
-        setIdentityError(e instanceof Error ? e.message : tr("cannotReadServerIdentity"));
+        setIdentityError(asError(e, "cannotReadServerIdentity"));
       } finally {
         setChecking(false);
       }
@@ -4111,11 +4272,7 @@ function FormModal({
       const login =
         method === "password"
           ? { method, password: String(form.get("password") ?? "") }
-          : {
-              method,
-              private_key: String(form.get("private_key") ?? ""),
-              passphrase: String(form.get("passphrase") ?? ""),
-            };
+          : { method: "saved_key", key_id: keyId };
       for (const input of event.currentTarget.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[name]")) {
         input.value = "";
       }
@@ -4247,6 +4404,7 @@ function FormModal({
                   className="j-input"
                   required
                   value={String(values.owner)}
+                  readOnly={data.identity?.is_superadmin === false}
                   pattern="[A-Za-z0-9_.\-]{1,100}"
                   title={tr("useOnlyLettersNumbersUnderscoresDotsAnd")}
                   onChange={(event) => set("owner", event.target.value)}
@@ -4356,13 +4514,19 @@ function FormModal({
                 <select
                   className="j-input"
                   value={method}
-                  onChange={(e) => setMethod(e.target.value)}
-                  disabled={saving}
+                  onChange={(e) => {
+                    setMethod(e.target.value);
+                    setKeyId("");
+                  }}
+                  disabled={saving || checking}
                 >
                   <option value="password">{tr("passwordLabel")}</option>
                   <option value="private_key">{tr("privateKey")}</option>
                 </select>
               </Field>
+              {method === "private_key" && (
+                <PersonalKeys api={api} selection={{ value: keyId, change: setKeyId, disabled: saving || checking }} />
+              )}
               {identify ? (
                 <p className="col-span-full text-xs text-[var(--muted)]">
                   {tr("checkTheServerIdentityBeforeEnteringCredentials")}
@@ -4391,29 +4555,13 @@ function FormModal({
                     />{" "}
                     {tr("iVerifiedTheHostFingerprint")}
                   </label>
-                  {method === "password" ? (
+                  {method === "password" && window.isSecureContext && (
                     <Field full label={tr("sshPassword")}>
                       <input className="j-input" required type="password" autoComplete="off" name="password" />
                     </Field>
-                  ) : (
-                    <>
-                      <Field full label={tr("sshPrivateKey")}>
-                        <textarea
-                          className="j-input min-h-28 font-mono text-xs"
-                          autoComplete="off"
-                          spellCheck={false}
-                          required
-                          name="private_key"
-                          placeholder={tr("pasteTheCompleteOpensshOrPemPrivate")}
-                        />
-                      </Field>
-                      <Field full label={tr("privateKeyPassphraseOptional")}>
-                        <input className="j-input" type="password" autoComplete="off" name="passphrase" />
-                      </Field>
-                    </>
                   )}
                   <p className="col-span-full text-xs text-[var(--muted)]">{tr("credentialsAreUsedOnlyForTheFirst")}</p>
-                  {!window.isSecureContext && (
+                  {method === "password" && !window.isSecureContext && (
                     <p role="alert" className="col-span-full text-xs text-[var(--bad)]">
                       {tr("thisConnectionIsNotEncryptedOpenJewel")}
                     </p>
@@ -4505,7 +4653,7 @@ function FormModal({
               saving ||
               checking ||
               (type === "task" && !values.repository) ||
-              (type === "server" && !identify && !window.isSecureContext)
+              (type === "server" && ((!identify && !window.isSecureContext) || (method === "private_key" && !keyId)))
             }
             className="j-btn j-btn-primary max-[420px]:h-auto max-[420px]:min-h-9 max-[420px]:whitespace-normal"
             type="submit"
@@ -4546,27 +4694,19 @@ export default function JewelApp() {
   );
 }
 function Application() {
-  const { tr, diagnostic } = useLanguage();
+  const { tr } = useLanguage();
   const [path, setPath] = useState("/");
   const [data, setData] = useState<DataState>(EMPTY_DATA);
   const [detail, setDetail] = useState<DetailState>(null);
   const [prDetail, setPrDetail] = useState<PrDetailState>(null);
-  const [failure, setApiError] = useState<Error | Message | null>(null);
-  const apiError =
-    failure instanceof ApiError && typeof failure.code === "string"
-      ? diagnostic(failure.code)
-      : failure instanceof Error
-        ? diagnostic(failure.message)
-        : failure
-          ? tr(failure)
-          : null;
+  const [apiError, setApiError] = useFeedback();
   const [token, setToken] = useState("");
   const [tokenInput, setTokenInput] = useState("");
   const [modal, setModal] = useState<ModalName | null>(null);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [loaded, setLoaded] = useState(false);
-  const [detailError, setDetailError] = useState("");
-  const [formError, setFormError] = useState("");
+  const [detailError, setDetailError] = useFeedback();
+  const [formError, setFormError] = useFeedback();
   const [saving, setSaving] = useState(false);
   const loadVersion = useRef(0);
   const runVersion = useRef(0);
@@ -4645,12 +4785,21 @@ function Application() {
       if (version !== loadVersion.current) return;
       const authenticationError = error instanceof ApiError && error.status === 401;
       const passwordChangeRequired = error instanceof ApiError && error.code === "password change required";
+      if (passwordChangeRequired) {
+        const me = await api<Pick<DataState, "identity">>("/api/v1/auth/me").catch(() => null);
+        if (version !== loadVersion.current || session !== localStorage.getItem("jewel_token")) return;
+        if (!me?.identity) {
+          setApiError("couldNotLoadDataTryAgain");
+          return;
+        }
+        setData({ ...EMPTY_DATA, identity: me.identity });
+      }
       setMustChangePassword(passwordChangeRequired);
       setApiError(
         authenticationError
           ? "signInWithAnAdministratorAccountOr"
           : passwordChangeRequired
-            ? "changeTheInitialCredentialsFirst"
+            ? null
             : error instanceof Error
               ? error
               : "apiRequestFailed",
@@ -4682,7 +4831,7 @@ function Application() {
         }
       } catch (e) {
         if (!signal?.aborted && runVersion.current === version)
-          setDetail((current) => (current?.run.id === id ? { ...current, refreshError: String(e) } : current));
+          setDetail((current) => (current?.run.id === id ? { ...current, refreshError: asError(e) } : current));
       }
     },
     [api],
@@ -4704,8 +4853,9 @@ function Application() {
         setData((d) => ({ ...d, pullRequests: d.pullRequests.map((p) => (p.id === id ? pullRequest : p)) }));
       } catch (error) {
         if (!active()) return;
-        setDetailError(String(error));
-        setPrDetail((current) => (current?.pullRequest.id === id ? { ...current, refreshError: String(error) } : null));
+        const failure = asError(error);
+        setDetailError(failure);
+        setPrDetail((current) => (current?.pullRequest.id === id ? { ...current, refreshError: failure } : null));
       }
     },
     [api],
@@ -4716,7 +4866,7 @@ function Application() {
     const storedTheme = localStorage.getItem("jewel_theme");
     setToken(storedToken);
     if (storedTheme === "dark") setTheme("dark");
-    const finish = finishOAuth(api, tr);
+    const finish = finishOAuth(api);
     readRoute();
     const changed = (event: StorageEvent) => {
       if (event.key === "jewel_token" || event.key === null) location.reload();
@@ -4771,7 +4921,7 @@ function Application() {
               }, 250);
           });
         } catch (error) {
-          if (!signal.aborted) setDetailError(String(error));
+          if (!signal.aborted) setDetailError(asError(error));
         }
       })();
       const timer = window.setInterval(() => {
@@ -4860,12 +5010,12 @@ function Application() {
             `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/models`,
           );
           const coder = bindings.items.find((m) => m.role === "coder");
-          if (!coder && payload.mode === "group") throw new Error(tr("assignACodingModelInRepositorySettings"));
+          if (!coder && payload.mode === "group") throw new MessageError("assignACodingModelInRepositorySettings");
           if (
             payload.merge_policy === "auto" &&
             (!coder || !bindings.items.some((m) => m.role === "reviewer" && m.model_id !== coder.model_id))
           )
-            throw new Error(tr("assignDifferentCodingAndReviewModelsIn"));
+            throw new MessageError("assignDifferentCodingAndReviewModelsIn");
         }
         const task = await api<Task>("/api/v1/tasks", {
           method: "POST",
@@ -4933,7 +5083,7 @@ function Application() {
       await load();
       window.location.hash = destination;
     } catch (error) {
-      setFormError(error instanceof Error ? error.message : tr("operationFailed"));
+      setFormError(asError(error));
     } finally {
       setSaving(false);
     }
@@ -4991,9 +5141,12 @@ function Application() {
     await load();
     await loadPr(id);
   };
-  const probeServer = async (id: string) => {
+  const probeServer = async (id: string, install = false) => {
     try {
-      return await api<Probe>(`/api/v1/servers/${encodeURIComponent(id)}/probe`, { method: "POST", body: "{}" });
+      return await api<Probe>(`/api/v1/servers/${encodeURIComponent(id)}/${install ? "install-node" : "probe"}`, {
+        method: "POST",
+        body: JSON.stringify(install ? { confirm: true } : {}),
+      });
     } finally {
       await load();
     }
@@ -5015,6 +5168,7 @@ function Application() {
   const username = data.identity?.user.username || (data.status ? tr("apiToken") : "");
   const settings = (
     <SettingsPage
+      member={data.identity?.is_superadmin === false}
       api={data.identity ? api : undefined}
       sshEnabled={!!data.status?.git_ssh}
       theme={theme}
@@ -5107,7 +5261,7 @@ function Application() {
         />
       );
   else if (path === "/servers")
-    content = <ServersPage data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
+    content = <ServersPage api={api} data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
   else if (path === "/servers/proxy")
     content = data.identity?.is_superadmin ? (
       <ProxyPanel api={api} servers={data.servers} />
@@ -5117,7 +5271,7 @@ function Application() {
   else if (/^\/servers\/[^/]+\/engine$/.test(path)) {
     const server = data.servers.find((s) => s.id === path.split("/")[2] && s.role === "deploy");
     content =
-      server && data.identity?.is_superadmin ? (
+      server && (data.identity?.is_superadmin || server.permissions?.operate) ? (
         <EnginePanel key={server.id} server={server} api={api} />
       ) : (
         <Empty title={tr("cannotAccessDeploymentHost")} detail={tr("checkServerStatusAndAdministratorPermissions")} />
@@ -5127,7 +5281,13 @@ function Application() {
       <ModelsPage api={api} data={data} setup={path.split("/")[2]} onAdd={() => setModal("model")} reload={load} />
     );
   else if (path === "/deploys") content = <DeploymentsPage data={data} />;
-  else if (path === "/admin") content = <AdminPage api={api} data={data} />;
+  else if (path === "/admin")
+    content =
+      data.identity?.is_superadmin === false ? (
+        <Empty title={tr("superAdministratorAccessRequired")} />
+      ) : (
+        <AdminPage api={api} data={data} refresh={load} />
+      );
   else if (path === "/settings" || path === "/login") content = settings;
   else if (path === "/setup") content = <SetupPage onToken={() => setModal("token")} />;
   else if (path === "/states") content = <StatesPage />;

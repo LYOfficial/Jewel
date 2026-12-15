@@ -31,12 +31,26 @@ impl Store {
         digest: &str,
         actor: &str,
     ) -> Result<(), StoreError> {
+        self.bind_release_for(run, server, digest, actor, false)
+            .await
+    }
+
+    pub async fn bind_release_for(
+        &self,
+        run: &str,
+        server: &str,
+        digest: &str,
+        actor: &str,
+        delegated: bool,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if delegated && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM authorized_run_servers WHERE run_id=? AND user_id=? AND server_id=? AND deploy)")
+            .bind(run).bind(actor).bind(server).fetch_one(&mut *tx).await? {return Err(StoreError::Forbidden);}
         super::proxy::check_release(&mut tx, server, run, Some(digest)).await?;
-        let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest)
-            SELECT r.id, s.id, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
+        let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest, delegated_by)
+            SELECT r.id, s.id, ?, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
             AND s.id = ? AND s.role = 'deploy' AND s.status = 'ready' AND s.host_key_confirmed = 1")
-            .bind(digest).bind(run).bind(server).execute(&mut *tx).await?;
+            .bind(digest).bind(delegated.then_some(actor)).bind(run).bind(server).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(StoreError::InvalidTransition(
                 "release already bound or target not ready".into(),
@@ -110,6 +124,9 @@ impl Store {
 
     pub async fn start_release_plan(&self, id: &str) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !Self::release_allowed(&mut tx, id).await? {
+            return Err(StoreError::InvalidTransition("server_access_denied".into()));
+        }
         let binding: ManagedRelease =
             sqlx::query_as("SELECT * FROM run_releases WHERE deployment_id=?")
                 .bind(id)
@@ -129,6 +146,20 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn release_allowed(
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases b WHERE b.deployment_id=? AND b.delegated_by IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM authorized_run_servers a WHERE a.user_id=b.delegated_by AND a.run_id=b.run_id AND a.server_id=b.server_id AND a.deploy))")
+            .bind(id).fetch_one(&mut **tx).await?)
+    }
+
+    pub async fn release_authorized(&self, id: &str) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::release_allowed(&mut tx, id).await
     }
 
     pub async fn finish_release(

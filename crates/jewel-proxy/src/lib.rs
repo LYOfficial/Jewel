@@ -3,6 +3,9 @@
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
+mod runtime;
+pub use runtime::{Certificate, Engine, Site};
+
 pub trait ProxyEngine {
     fn name(&self) -> &'static str;
 }
@@ -26,8 +29,11 @@ pub struct RouteTable {
 }
 
 impl RouteTable {
-    pub fn new(routes: Vec<ProxyHost>, suffixes: &[&str]) -> Result<Self, ProxyValidationError> {
-        validate_routes(&routes, suffixes)?;
+    pub fn new(
+        mut routes: Vec<ProxyHost>,
+        suffixes: &[&str],
+    ) -> Result<Self, ProxyValidationError> {
+        validate_routes(&mut routes, suffixes)?;
         Ok(Self {
             snapshot: Arc::new(RwLock::new(routes)),
         })
@@ -35,10 +41,10 @@ impl RouteTable {
 
     pub fn replace(
         &self,
-        routes: Vec<ProxyHost>,
+        mut routes: Vec<ProxyHost>,
         suffixes: &[&str],
     ) -> Result<(), ProxyValidationError> {
-        validate_routes(&routes, suffixes)?;
+        validate_routes(&mut routes, suffixes)?;
         let mut snapshot = self
             .snapshot
             .write()
@@ -85,11 +91,15 @@ pub enum ProxyValidationError {
     PublicPortBinding,
 }
 
-fn validate_routes(routes: &[ProxyHost], suffixes: &[&str]) -> Result<(), ProxyValidationError> {
+fn validate_routes(
+    routes: &mut [ProxyHost],
+    suffixes: &[&str],
+) -> Result<(), ProxyValidationError> {
     let mut hostnames = std::collections::HashSet::new();
     for route in routes {
         validate_proxy_host(route, suffixes)?;
-        if !hostnames.insert(validate_hostname(&route.hostname)?) {
+        route.hostname = validate_hostname(&route.hostname)?;
+        if !hostnames.insert(route.hostname.clone()) {
             return Err(ProxyValidationError::InvalidHostname);
         }
     }
@@ -97,30 +107,38 @@ fn validate_routes(routes: &[ProxyHost], suffixes: &[&str]) -> Result<(), ProxyV
 }
 
 pub fn validate_hostname(value: &str) -> Result<String, ProxyValidationError> {
-    let hostname = value.trim().trim_end_matches('.').to_ascii_lowercase();
+    let value = value.trim();
+    let hostname = value
+        .strip_suffix('.')
+        .unwrap_or(value)
+        .to_ascii_lowercase();
     if hostname.is_empty() {
         return Err(ProxyValidationError::EmptyHostname);
     }
     if hostname == "localhost"
+        || hostname.ends_with(".localhost")
         || hostname.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Err(ProxyValidationError::ReservedHostname);
+    }
+    if !hostname.contains('.')
+        || !hostname
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_alphabetic()))
         || hostname.len() > 253
         || hostname.split('.').any(|label| {
             label.is_empty()
                 || label.len() > 63
                 || label.starts_with('-')
+                || label.starts_with("xn--")
                 || label.ends_with('-')
                 || !label
                     .chars()
                     .all(|character| character.is_ascii_alphanumeric() || character == '-')
         })
     {
-        return Err(
-            if hostname == "localhost" || hostname.parse::<std::net::IpAddr>().is_ok() {
-                ProxyValidationError::ReservedHostname
-            } else {
-                ProxyValidationError::InvalidHostname
-            },
-        );
+        return Err(ProxyValidationError::InvalidHostname);
     }
     Ok(hostname)
 }
@@ -130,8 +148,17 @@ pub fn is_allowed_suffix(hostname: &str, suffixes: &[&str]) -> bool {
         return false;
     };
     suffixes.iter().any(|suffix| {
-        let suffix = suffix.trim().trim_start_matches('.').to_ascii_lowercase();
-        hostname == suffix || hostname.ends_with(&format!(".{suffix}"))
+        let suffix = suffix.trim();
+        let wildcard = suffix.starts_with("*.");
+        let Ok(suffix) = validate_hostname(
+            suffix
+                .strip_prefix("*.")
+                .unwrap_or(suffix)
+                .trim_start_matches('.'),
+        ) else {
+            return false;
+        };
+        (!wildcard && hostname == suffix) || hostname.ends_with(&format!(".{suffix}"))
     })
 }
 
@@ -279,6 +306,22 @@ mod tests {
             tls: false,
         };
         let table = RouteTable::new(vec![first.clone()], &["example.com"]).unwrap();
+        let mut upper = first.clone();
+        upper.hostname = "API.Example.com.".into();
+        assert!(table
+            .replace(vec![first.clone(), upper.clone()], &[])
+            .is_err());
+        table.replace(vec![upper], &["*.example.com"]).unwrap();
+        assert!(!is_allowed_suffix("example.com", &["*.example.com"]));
+        for domain in [
+            "app.localhost",
+            "xn--pp-6kc.example.com",
+            "аpp.example.com",
+            "api.example.com..",
+            "127.1",
+        ] {
+            assert!(validate_hostname(domain).is_err());
+        }
         assert_eq!(table.lookup("API.EXAMPLE.COM").unwrap(), first);
         table
             .replace(vec![second.clone()], &["example.com"])

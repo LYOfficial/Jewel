@@ -2,14 +2,30 @@
 # Overlay for scripts/e2e-demo.sh. No host ports for either SSH server.
 services:
   jewel:
+    networks:
+      default:
+        aliases: [app.test, plain.app.test]
     environment:
       JEWEL_SSH_PRIVATE_KEY: /data/demo_ed25519
       JEWEL_PUBLIC_BASE_URL: http://jewel:3000
+      JEWEL_PROXY_ENABLED: '1'
+      JEWEL_PROXY_HTTP: 0.0.0.0:5002
+      JEWEL_PROXY_HTTPS: 0.0.0.0:8443
+      JEWEL_PROXY_SUFFIXES: app.test
+      JEWEL_ACME_DIRECTORY: https://pebble:14000/dir
+      JEWEL_ACME_ROOT: /data/pebble.minica.pem
+      JEWEL_ACME_AGREE_TOS: '1'
     entrypoint: ["/usr/bin/tini", "--", "sh", "-ec"]
     command:
       - |
         test -f /data/demo_ed25519 || ssh-keygen -q -t ed25519 -N '' -f /data/demo_ed25519
         exec jewel serve
+  pebble:
+    profiles: [demo]
+    image: ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+    environment:
+      PEBBLE_VA_NOSLEEP: '1'
+      PEBBLE_WFE_NONCEREJECT: '0'
   sshd-worker: &ssh
     build:
       context: .
@@ -25,6 +41,9 @@ services:
       retries: 20
   sshd-deploy:
     <<: *ssh
+    networks:
+      default:
+        aliases: [wrong.app.test]
     build: !reset null
     volumes:
       - demo-engine:/var/run/jewel-engine

@@ -14,8 +14,7 @@ struct Engine {
     base: String,
 }
 
-#[cfg(unix)]
-fn local() -> Result<Engine> {
+pub(super) fn socket_path() -> Result<std::path::PathBuf> {
     let socket = std::env::var_os("JEWEL_DOCKER_SOCKET")
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -27,9 +26,14 @@ fn local() -> Result<Engine> {
     if !socket.is_absolute() {
         return Err(Error::Engine);
     }
+    Ok(socket)
+}
+
+#[cfg(unix)]
+fn local() -> Result<Engine> {
     let client = reqwest::Client::builder()
         .no_proxy()
-        .unix_socket(socket)
+        .unix_socket(socket_path()?)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()

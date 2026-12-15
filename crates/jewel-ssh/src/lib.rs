@@ -254,61 +254,103 @@ pub struct NodeSession {
 
 impl NodeSession {
     pub async fn connect(options: SshConnectOptions) -> Result<Self, SshClientError> {
-        options.server.validate()?;
-        let expected_fingerprint = normalize_fingerprint(&options.server.host_key_fingerprint);
-        let observed_fingerprint = Arc::new(Mutex::new(None));
-        let forward = Arc::new(Mutex::new(None));
-        let handler = ClientHandler {
-            forward: forward.clone(),
-            expected_fingerprint: expected_fingerprint.clone(),
-            observed_fingerprint: observed_fingerprint.clone(),
-        };
-        let config = Arc::new(client::Config {
-            inactivity_timeout: Some(options.connect_timeout),
-            ..Default::default()
-        });
-        let address = (options.server.host.as_str(), options.server.port);
-        let mut session = match tokio::time::timeout(
-            options.connect_timeout,
-            client::connect(config, address, handler),
-        )
-        .await
-        {
-            Ok(result) => result?,
-            Err(_) => return Err(SshClientError::Timeout),
-        };
-        let key = keys::load_secret_key(&options.private_key_path, None)?;
-        let authentication = session
-            .authenticate_publickey(
-                options.server.user,
-                keys::PrivateKeyWithHashAlg::new(
-                    Arc::new(key),
-                    session.best_supported_rsa_hash().await?.flatten(),
-                ),
-            )
-            .await?;
-        if !authentication.success() {
-            return Err(SshClientError::Authentication);
-        }
+        let (session, forward) = authenticate(options, false).await?;
         let channel = session.channel_open_session().await?;
         channel.exec(true, b"~/.jewel/bin/jewel-node").await?;
-        if let Ok(observed) = observed_fingerprint.lock() {
-            if let Some(actual) = observed.clone() {
-                if normalize_fingerprint(&actual) != expected_fingerprint {
-                    return Err(SshClientError::FingerprintMismatch {
-                        expected: expected_fingerprint,
-                        actual,
-                    });
-                }
-            }
-        }
         Ok(Self {
             channel,
             session,
             forward,
         })
     }
+}
 
+/// A dedicated SSH transport with no command or reverse-forward API. HTTP
+/// requests share the authenticated transport but each gets its own channel.
+pub struct LoopbackSession(client::Handle<ClientHandler>);
+
+impl LoopbackSession {
+    pub async fn connect(options: SshConnectOptions) -> Result<Self, SshClientError> {
+        Ok(Self(authenticate(options, true).await?.0))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    pub async fn open(
+        &self,
+        port: u16,
+    ) -> Result<
+        impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        SshClientError,
+    > {
+        if port == 0 {
+            return Err(SshClientError::InvalidServer(SshError::InvalidServer));
+        }
+        Ok(self
+            .0
+            .channel_open_direct_tcpip("127.0.0.1", port.into(), "127.0.0.1", 0)
+            .await?
+            .into_stream())
+    }
+}
+
+async fn authenticate(
+    options: SshConnectOptions,
+    persistent: bool,
+) -> Result<(client::Handle<ClientHandler>, Forward), SshClientError> {
+    options.server.validate()?;
+    let expected_fingerprint = normalize_fingerprint(&options.server.host_key_fingerprint);
+    let observed_fingerprint = Arc::new(Mutex::new(None));
+    let forward = Arc::new(Mutex::new(None));
+    let handler = ClientHandler {
+        forward: forward.clone(),
+        expected_fingerprint: expected_fingerprint.clone(),
+        observed_fingerprint: observed_fingerprint.clone(),
+    };
+    let config = Arc::new(client::Config {
+        inactivity_timeout: (!persistent).then_some(options.connect_timeout),
+        keepalive_interval: persistent.then_some(Duration::from_secs(15)),
+        ..Default::default()
+    });
+    let address = (options.server.host.as_str(), options.server.port);
+    let mut session = match tokio::time::timeout(
+        options.connect_timeout,
+        client::connect(config, address, handler),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => return Err(SshClientError::Timeout),
+    };
+    let key = keys::load_secret_key(&options.private_key_path, None)?;
+    let authentication = session
+        .authenticate_publickey(
+            options.server.user,
+            keys::PrivateKeyWithHashAlg::new(
+                Arc::new(key),
+                session.best_supported_rsa_hash().await?.flatten(),
+            ),
+        )
+        .await?;
+    if !authentication.success() {
+        return Err(SshClientError::Authentication);
+    }
+    if let Ok(observed) = observed_fingerprint.lock() {
+        if let Some(actual) = observed.clone() {
+            if normalize_fingerprint(&actual) != expected_fingerprint {
+                return Err(SshClientError::FingerprintMismatch {
+                    expected: expected_fingerprint,
+                    actual,
+                });
+            }
+        }
+    }
+    Ok((session, forward))
+}
+
+impl NodeSession {
     pub async fn forward_loopback(&mut self, local: u16) -> Result<u16, SshClientError> {
         if local == 0
             || self

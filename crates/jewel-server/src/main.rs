@@ -63,6 +63,7 @@ mod checkpoints;
 mod merge_pool;
 mod model_probe;
 mod model_wire;
+mod proxy;
 mod relay;
 mod releases;
 mod reviewer;
@@ -151,7 +152,11 @@ async fn serve() -> Result<()> {
             }
         }
     }
+    let proxy = proxy::start(&store).await?;
     let app = Router::new()
+        .route("/api/v1/proxy", get(proxy::list).post(proxy::create))
+        .route("/api/v1/proxy/{host}", post(proxy::change))
+        .route("/api/v1/deployments/{id}/expose", get(proxy::proposals))
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/readyz", get(|| async { Json(json!({"status":"ready"})) }))
         .route("/metrics", get(metrics))
@@ -357,6 +362,7 @@ async fn serve() -> Result<()> {
         .route("/_next/{*path}", get(next_asset))
         .route("/assets/{*path}", get(asset))
         .fallback(get(index))
+        .layer(axum::Extension(proxy))
         .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
@@ -4132,6 +4138,23 @@ fn node_deployment_state(state: &str) -> Option<&'static str> {
     }
 }
 
+async fn require_compose_preflight(session: &mut NodeSession, plan: &DeploymentPlan) -> Result<()> {
+    if plan.uses_compose() {
+        let info = session
+            .request(RpcRequest {
+                id: 999,
+                method: "node.info".into(),
+                params: json!({}),
+            })
+            .await?;
+        anyhow::ensure!(
+            info.error.is_none() && info.result.is_some_and(|v| v["compose_preflight"] == 1),
+            "upgrade jewel-node: Compose loopback preflight is required"
+        );
+    }
+    Ok(())
+}
+
 async fn execute_deployment(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -4149,6 +4172,14 @@ async fn execute_deployment(
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "deployment plan revision does not match persisted deployment"})),
+        )
+            .into_response();
+    }
+    if let Err(error) = require_compose_preflight(&mut session, &request.plan).await {
+        let _ = session.close().await;
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":error.to_string()})),
         )
             .into_response();
     }

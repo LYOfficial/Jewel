@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 deploy:
   strategy: script
+  expose:
+    - {host: app.test, port: 8080, tls: true}
+    - {host: plain.app.test, port: 8080, tls: false}
+    - {host: wrong.app.test, port: 8080, tls: false}
   commands:
     - id: publish
       command: [python3, /usr/local/bin/demo-release, publish]

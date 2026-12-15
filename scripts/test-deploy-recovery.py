@@ -88,5 +88,49 @@ def main(good, broken):
         assert compose('sshd-deploy', 'cat', f'/home/jewel/.jewel/{case}-actions') == 'rollback\n'
 
 
+def check_compose(revision):
+    project = '/home/jewel/preflight'
+    compose('sshd-deploy', 'install', '-d', '-o', 'jewel', '-g', 'jewel', project)
+    prefix = ['docker', 'compose', '--project-directory', project, '--project-name', 'preflight']
+    marker = project + '/changed'
+    hook = dict(id='hook', command=['touch', marker])
+    switch = dict(id='switch', command=prefix + ['up', '-d', '--remove-orphans'])
+    plan = dict(plan_id='compose', revision=revision, steps=[hook, switch], rollback_steps=[hook])
+    def write(name, text):
+        compose('sshd-deploy', 'sh', '-ec', 'cat > "$1"; chown jewel:jewel "$1"',
+                'write', project + '/' + name, data=text)
+
+    base = 'services:\n  web:\n    image: python:3.11-slim\n    environment: {DEMO: private-preflight}\n'
+    for case, extra in [('implicit', '    ports: ["8080:80"]'),
+                        ('expanded', '    ports: ["${BIND:-0.0.0.0}:8080:80"]'),
+                        ('hidden', '    profiles: [optional]\n    ports: ["0.0.0.0:8080:80"]'),
+                        ('host', '    network_mode: host'),
+                        ('override', '    ports: ["127.0.0.1:8080:80"]')]:
+        write('compose.yaml', base + extra + '\n')
+        if case == 'override':
+            write('compose.override.yaml', 'services:\n  web:\n    ports: ["8080:80"]\n')
+        request = dict(deployment_id='compose-' + case, plan=plan, lease_seconds=20)
+        journal = rpc('plan', request)
+        assert journal['state'] == 'failed' and journal['failure_phase'] == 'preflight', journal
+        assert not journal['completed_steps'] and 'private-preflight' not in str(journal)
+        assert ('network_mode' if case == 'host' else '127.0.0.1:8080:80') in journal['last_error'], journal
+        assert rpc('plan', request) == journal
+        compose('sshd-deploy', 'test', '!', '-e', marker)
+    # A hook changes the source after validation. The checked stdin model must
+    # still run as-is, with neither an extra port nor a host network.
+    compose('sshd-deploy', 'rm', project + '/compose.override.yaml')
+    write('compose.yaml', base + '    network_mode: none\n    pull_policy: never\n    command: ["sleep", "60"]\n')
+    plan['steps'][0] = dict(id='replace', command=['rm', project + '/compose.yaml'])
+    result = rpc('plan', dict(deployment_id='compose-safe', plan=plan, lease_seconds=20))
+    assert result['state'] == 'succeeded', result
+    network = compose('demo-engine', 'docker', 'inspect', '--format', '{{.HostConfig.NetworkMode}}', 'preflight-web-1')
+    assert network.strip() == 'none', network
+    compose('demo-engine', 'docker', 'rm', '-f', 'preflight-web-1')
+    print('Compose preflight: implicit, interpolated, profiled, host and merged ports blocked; validated snapshot applied')
+
+
 if __name__ == '__main__':
-    main(*sys.argv[1:])
+    if sys.argv[1] == 'compose':
+        check_compose(sys.argv[2])
+    else:
+        main(*sys.argv[1:])

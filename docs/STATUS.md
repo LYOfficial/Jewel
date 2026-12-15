@@ -1,5 +1,26 @@
 # Jewel 状态
 
+## 2026-12-15 受管域名、SSH 上游和 HTTPS
+
+- **已实现**：独立的可选 HTTP/HTTPS 监听、域名后缀与地址核对、部署声明和管理员审批、SSH 回环上游、热更新、Web 域名管理、自定义 PEM、ACME HTTP-01、加密持久化与续期退避。同仓同配置成功发布继承审批；跨仓或配置变更须先删除审批。
+- **未实现**：DNS-01、细分权限、路径与访问策略、域名验证触发回滚、请求速率和指标、整机性能验收。第 15 步 OAuth 迁入尚缺。**已知问题**：每台部署机仅最后一次成功发布可供审批，DNS 仅在审批时检查，端口占用依赖部署机可信。模拟 CA 不代表公网签发。
+- **测试结果**：Rust 工作区构建、101 项测试、Clippy、格式检查、Web 类型与构建、双协议 Gateway 通过；数据库验证续期边界、失败保留旧证书、停用丢弃过期结果、连续发布和跨仓隔离。隔离 Compose 已实测第 1–14、16 步，包括 Pebble 签发、HTTP/1.1、HTTP/2、WebSocket、SSE、转发头、请求体限制、部署机监听核对及重启恢复。
+- **演示命令**：`sh scripts/e2e-demo.sh`、`cargo test -p jewel-store release_requires_publication`。配置见[运维文档](OPERATIONS.md#application-domains)，管理界面 `#/servers/proxy`。
+
+## 2026-12-15 Compose 部署前回环检查
+
+- **已实现**：受管与手动生成的 Compose 计划均要求目标节点声明 `compose_preflight=1`。节点在首个步骤前展开配置及全部 profile，拒绝隐式或非回环发布、主机网络与无效配置。检查通过后从内存向 CLI 传递同一份配置。预检失败记录 `preflight`，不执行部署或回滚脚本。
+- **未实现**：自动生成 override、部署后主机监听审计、域名转发与签发。**已知问题**：部署机的项目目录及脚本必须可信；预检仅覆盖直接生成的 Compose 动作，展开配置合计上限 2 MiB。
+- **测试结果**：工作区构建、101 项 Rust 测试、Clippy 和格式检查通过。隔离 Compose 第 1–14 步全量通过（含群组失败路径）。经真实 SSH 和 Compose 5.8.1 验证省略地址、变量展开、可选 profile、主机网络、合并 override 五种拒绝场景，均无步骤执行；预检后删除原配置，仍以已检查快照启动预期容器。`1c1d414`、`a69fcdc`、`4eff9d3` 的公开 CI 均通过。
+- **演示命令**：`cargo test -p jewel-node compose::tests`、`sh scripts/e2e-demo.sh`。部署要求见 [运维文档](OPERATIONS.md#compose-deployment-preflight)。
+
+## 2026-12-15 代理引擎对比实验
+
+- **已实现**：对照进程内 Rust、Caddy 和 nginx 的回环 HTTP 转发；选型及可复核的测试条件见 [ADR 0009](adr/0009-proxy-engine.md)。
+- **未实现**：产品监听、SSH 上游、证书签发与域名页面。**已知问题**：并发客户端与共享机器带来波动，未测完整 Jewel 的 TLS 和 SSH 增量。
+- **测试结果**：每种路径 3 × 4000 次，无错误。Rust 实验空闲 492 KiB，p50 比直连增加 0.355 ms，nginx 增加 0.597 ms，Caddy 增加 2.113 ms。
+- **演示命令**：`cargo info instant-acme`、`cargo info rustls-acme` 核对选型；临时性能实验未作为产品端到端验收。
+
 ## 2026-12-15 群组失败路径端到端验收
 
 - **已实现**：第 11 步追加两个独立 Run。两个 worktree 同时新增内容不同的 `contract.py`，以及 tester 只报告不提交修改；两种情况均核对父子状态、事件、Git 引用和工作区清理。

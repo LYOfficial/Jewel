@@ -17,3 +17,9 @@ M11 扩展点以 `external_id` 和相关注释字段保留在模型中，当前�
 - [Dokploy](https://github.com/Dokploy/dokploy) 的容器、镜像、卷与监控功能用于对照交互范围；不推断其远端连接方式。
 - [JewelDocker](https://github.com/LYOfficial/JewelDocker) 已归档，GitHub 标记 GPL-3.0。参考项目聚合、日志遮盖、复制诊断与 Docker 权限说明；不复用代码。实现边界见 [ADR 0008](adr/0008-container-and-proxy-boundaries.md)。
 - [Docker Engine API v1.44](https://docs.docker.com/reference/api/engine/version/v1.44/) 对照容器日志分帧、状态、指标和镜像删除参数。演示使用官方 `docker:29-dind` 内置的 `dind` 初始化嵌套 cgroup v2。
+
+## M10 · 代理与域名（2026-12-15 核对）
+
+- [Nginx Proxy Manager](https://github.com/NginxProxyManager/nginx-proxy-manager) README 列出域名转发、重定向、404、证书、访问列表和审计。仅参考功能划分；不提供原始 nginx 配置或 Streams。
+- `cargo info` 核对 [instant-acme 0.8.6](https://docs.rs/instant-acme/0.8.6/) 和 [rustls-acme 0.15.4](https://docs.rs/rustls-acme/0.15.4/) 的许可证及加密特性。引擎对比见 [ADR 0009](adr/0009-proxy-engine.md)。
+- [Pebble](https://github.com/letsencrypt/pebble) 默认 HTTP-01 验证端口 5002，ACME 目录 `/dir`，测试签发根证书从管理接口 `/roots/0` 获取，每次重启会变化。测试 CA 不能加入生产信任库。

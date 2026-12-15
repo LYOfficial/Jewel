@@ -32,6 +32,7 @@ impl Store {
         actor: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::proxy::check_release(&mut tx, server, run, Some(digest)).await?;
         let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest)
             SELECT r.id, s.id, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
             AND s.id = ? AND s.role = 'deploy' AND s.status = 'ready' AND s.host_key_confirmed = 1")
@@ -108,11 +109,25 @@ impl Store {
     }
 
     pub async fn start_release_plan(&self, id: &str) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let binding: ManagedRelease =
+            sqlx::query_as("SELECT * FROM run_releases WHERE deployment_id=?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        super::proxy::check_release(
+            &mut tx,
+            &binding.server_id,
+            &binding.run_id,
+            Some(&binding.config_digest),
+        )
+        .await?;
         let updated = sqlx::query("UPDATE run_releases SET phase='executing' WHERE deployment_id=? AND phase='transferring'")
-            .bind(id).execute(&self.pool).await?;
+            .bind(id).execute(&mut *tx).await?;
         if updated.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -237,6 +252,16 @@ impl Store {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+        if outcome == ReleaseOutcome::Healthy {
+            super::proxy::check_release(
+                &mut tx,
+                &binding.server_id,
+                run,
+                Some(&binding.config_digest),
+            )
+            .await?;
+            super::proxy::advance(&mut tx, id, &binding.server_id).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -311,6 +336,7 @@ mod tests {
             ("third", ReleaseOutcome::RollbackFailed),
             ("fourth", ReleaseOutcome::Failed),
             ("step-failed", ReleaseOutcome::RolledBack),
+            ("next", ReleaseOutcome::Healthy),
         ] {
             if run != "first" {
                 store.create_run(run, "task").await?;
@@ -404,10 +430,91 @@ mod tests {
                 let events = store.run_events(run).await?;
                 assert!(events.iter().any(|event| event.state == "DeployFailed"));
                 assert!(!events.iter().any(|event| event.state == "Verifying"));
+                let original = store.proxy_targets().await?.remove(0);
+                assert_eq!(original.revision, "first");
+                store
+                    .approve_proxy("admin", "app.test", &original.id, 8080, "acme-http01", None)
+                    .await?;
             }
         }
         assert_eq!(store.tasks().await?.len(), 5);
-        assert_eq!(store.protected_revisions("target", 1).await?, ["first"]);
+        let targets = store.proxy_targets().await?;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].revision, "next");
+        let rejected = store.release("second").await?.deployment_id.unwrap();
+        assert!(store
+            .approve_proxy("admin", "failed.app.test", &rejected, 8080, "none", None)
+            .await
+            .is_err());
+        let pending = store.proxy_routes().await?.remove(0);
+        assert!(pending.current);
+        assert_eq!(pending.deployment_id, targets[0].id);
+        store
+            .create_repository("another", "acme", "other", "main", "private")
+            .await?;
+        store
+            .create_task(
+                "other-task",
+                &CreateTaskInput {
+                    owner: "acme",
+                    repository: "other",
+                    title: "Publish",
+                    description: "Ship",
+                    mode: "single",
+                    merge_policy: "human_required",
+                    max_rework: 2,
+                },
+            )
+            .await?;
+        store.create_run("cross-repo", "other-task").await?;
+        assert!(matches!(
+            store
+                .bind_release("cross-repo", "target", "digest", "admin")
+                .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        store.create_run("different", "task").await?;
+        assert!(store
+            .bind_release("different", "target", "changed", "admin")
+            .await
+            .is_err());
+        store
+            .bind_release("different", "target", "digest", "admin")
+            .await?;
+        assert!(pending.due(1));
+        let expiry = 4_000_000_000;
+        store
+            .finish_certificate(&pending, Ok((b"opaque-blob", expiry)))
+            .await?;
+        let issued = store.proxy_routes().await?.remove(0);
+        assert!(!issued.due(expiry - 30 * 86400 - 1));
+        assert!(issued.due(expiry - 30 * 86400));
+        store.finish_certificate(&issued, Err("CA offline")).await?;
+        let retry = store.proxy_routes().await?.remove(0);
+        assert_eq!(retry.certificate, issued.certificate);
+        assert_eq!(retry.expires, issued.expires);
+        assert_eq!(retry.failures, 1);
+        assert!(!retry.due(retry.retry_at - 1));
+        store
+            .change_proxy("admin", "app.test", &retry.generation, "disable")
+            .await?;
+        assert!(store
+            .finish_certificate(&retry, Ok((b"late", expiry)))
+            .await
+            .is_err());
+        assert!(!store.proxy_routes().await?[0].due(expiry));
+        let events: Vec<String> = sqlx::query_scalar(
+            "SELECT event FROM audit_log WHERE event LIKE '%\"kind\":\"proxy\"%'",
+        )
+        .fetch_all(&store.pool)
+        .await?;
+        assert_eq!(events.len(), 5);
+        assert!(!events.join("").contains("opaque-blob"));
+        assert!(store
+            .protected_revisions("target", 1)
+            .await?
+            .iter()
+            .any(|v| v == "next"));
         assert!(store.protected_revisions("other", 1).await?.is_empty());
         store.pool.close().await;
         let _ = std::fs::remove_file(path);

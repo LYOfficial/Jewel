@@ -18,7 +18,7 @@ fn digest(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-fn config_at(
+pub(super) fn config_at(
     repo: &FsPath,
     revision: &str,
 ) -> Result<(String, jewel_actions::GeneratedDeploymentPlan)> {
@@ -201,14 +201,16 @@ async fn transfer(
         );
         step
     };
-    Ok(DeploymentPlan {
+    let plan = DeploymentPlan {
         plan_id: format!("release-{}", deployment.id),
         revision: deployment.revision.clone(),
         steps: config.steps.into_iter().map(step).collect(),
         rollback_steps: config.rollback_steps.into_iter().map(step).collect(),
         health_check: deployment_health(config.health),
         rollback_health_check: deployment_health(config.rollback_health),
-    })
+    };
+    require_compose_preflight(session, &plan).await?;
+    Ok(plan)
 }
 
 async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> Result<()> {
@@ -246,7 +248,15 @@ async fn process(store: &Store, binding: ManagedRelease, rate: relay::Rate) -> R
                 return Ok(());
             }
         };
-        store.start_release_plan(id).await?;
+        if let Err(error) = store.start_release_plan(id).await {
+            if let StoreError::InvalidTransition(reason) = error {
+                store
+                    .finish_release(id, ReleaseOutcome::Failed, &reason)
+                    .await?;
+                return Ok(());
+            }
+            return Err(error.into());
+        }
         RpcRequest {
             id: 1000,
             method: "deploy.plan".into(),

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { useLanguage, type Translator } from "../i18n";
 import { useEffect, useState } from "react";
 
 type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
@@ -9,21 +10,21 @@ const labels = { github: "GitHub", gitee: "Gitee" };
 const path = "/api/v1/oauth";
 const browserKey = "jewel_oauth_browser";
 
-async function begin(api: Api, provider: Provider, intent: "link" | "login") {
+async function begin(api: Api, provider: Provider, intent: "link" | "login", tr: Translator["tr"]) {
   const { url, browser } = await api<{ url: string; browser: string }>(`${path}/start`, {
     method: "POST",
     body: JSON.stringify({ provider, intent }),
   });
   const callback = new URL(url).searchParams.get("redirect_uri");
   if (!callback || new URL(callback).origin !== location.origin)
-    throw new Error("请从管理员配置的 Jewel 地址发起授权。");
+    throw new Error(tr("startAuthorizationFromTheJewelAddressConfigured"));
   sessionStorage.setItem(browserKey, browser);
   location.assign(url);
 }
 
 // Authorization codes are removed before rendering any user interface. The tab
 // secret and the original session are both required to complete a link.
-export function finishOAuth(api: Api) {
+export function finishOAuth(api: Api, tr: Translator["tr"]) {
   const provider = location.pathname.match(/^\/oauth\/(github|gitee)\/callback$/)?.[1];
   if (!provider) return null;
   const params = new URLSearchParams(location.search);
@@ -33,7 +34,7 @@ export function finishOAuth(api: Api) {
   const destination = localStorage.getItem("jewel_token") ? "/#/settings" : "/#/login";
   history.replaceState(null, "", destination);
   sessionStorage.removeItem(browserKey);
-  if (!browser || !code || !state) return Promise.reject(new Error("授权已取消或已过期，请重新发起。"));
+  if (!browser || !code || !state) return Promise.reject(new Error(tr("authorizationWasCancelledOrExpiredTryAgain")));
   return api<{ token: string | null }>(`${path}/finish`, {
     method: "POST",
     body: JSON.stringify({ provider, code, state, browser }),
@@ -45,6 +46,7 @@ export function finishOAuth(api: Api) {
 }
 
 export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }) {
+  const { tr } = useLanguage();
   const [providers, setProviders] = useState<Provider[]>([]);
   const [links, setLinks] = useState<Link[]>([]);
   const [error, setError] = useState("");
@@ -68,11 +70,11 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
     return () => controller.abort();
   }, [api, link]);
   async function act(provider: Provider, linked: boolean) {
-    if (linked && !confirm(`解除 ${labels[provider]} 关联？历史贡献将不再按此关联归属。`)) return;
+    if (linked && !confirm(tr("unlinkPrompt", labels[provider]))) return;
     setError("");
     setBusy(true);
     try {
-      if (!linked) return await begin(api, provider, link ? "link" : "login");
+      if (!linked) return await begin(api, provider, link ? "link" : "login", tr);
       await api(`/api/v1/external-identities/${provider}/unlink`, { method: "POST", body: "{}" });
       setLinks((current) => current.filter((item) => item.provider !== provider));
     } catch (e) {
@@ -87,9 +89,9 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
     <div className={link ? "j-card grid gap-3 p-[18px] text-sm" : "mt-3 grid gap-2"}>
       {link && (
         <>
-          <h2 className="font-bold">关联账号</h2>
+          <h2 className="font-bold">{tr("linkedAccounts")}</h2>
           <p className="text-[var(--muted)]">
-            {providers.length ? "关联后可用对应账号登录。此操作不会申请仓库权限。" : "管理员尚未启用第三方登录。"}
+            {providers.length ? tr("linkAnAccountToSignInWith") : tr("thirdPartySignInIsNotEnabled")}
           </p>
         </>
       )}
@@ -104,8 +106,8 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
           <div key={provider} className="flex flex-wrap items-center gap-3">
             {link && (
               <span className="min-w-0 flex-1 break-all">
-                {labels[provider]} {existing ? `· @${existing.login} · ${existing.aliases} 个署名别名` : ""}
-                {!providers.includes(provider) && " · 已停用"}
+                {labels[provider]} {existing ? tr("linkedAliases", existing.login, existing.aliases) : ""}
+                {!providers.includes(provider) && tr("disabled")}
               </span>
             )}
             <button
@@ -114,7 +116,9 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
               disabled={busy}
               onClick={() => void act(provider, !!existing)}
             >
-              {link ? `${existing ? "解除关联" : "关联"} ${labels[provider]}` : `使用 ${labels[provider]} 登录`}
+              {link
+                ? `${existing ? tr("unlink") : tr("link")} ${labels[provider]}`
+                : tr("providerLogin", labels[provider])}
             </button>
           </div>
         );
@@ -124,6 +128,7 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
 }
 
 export function OAuthAdmin({ api }: { api: Api }) {
+  const { tr } = useLanguage();
   const [clients, setClients] = useState<Client[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -141,7 +146,7 @@ export function OAuthAdmin({ api }: { api: Api }) {
     return () => controller.abort();
   }, [api, revision]);
   async function update(provider: Provider, form?: HTMLFormElement) {
-    if (!form && !confirm(`停用 ${labels[provider]} 登录并删除应用凭据？已关联的账号会保留。`)) return;
+    if (!form && !confirm(tr("disableLoginPrompt", labels[provider]))) return;
     setBusy(true);
     setError("");
     try {
@@ -164,8 +169,8 @@ export function OAuthAdmin({ api }: { api: Api }) {
   }
   return (
     <section className="j-card mt-4 grid gap-4 p-5 text-sm">
-      <h2 className="font-bold">第三方登录</h2>
-      <p className="text-[var(--muted)]">仅允许已关联的本地账号登录。请在提供方登记回调地址，再填写应用凭据。</p>
+      <h2 className="font-bold">{tr("thirdPartySignIn")}</h2>
+      <p className="text-[var(--muted)]">{tr("onlyLinkedLocalAccountsCanSignIn")}</p>
       {error && (
         <p className="text-[var(--bad)]" role="alert">
           {error}
@@ -183,7 +188,9 @@ export function OAuthAdmin({ api }: { api: Api }) {
           >
             <div className="flex items-center gap-3">
               <b>{labels[c.provider]}</b>
-              <span className={`j-chip ${c.client_id ? "j-chip-ok" : ""}`}>{c.client_id ? "已启用" : "未启用"}</span>
+              <span className={`j-chip ${c.client_id ? "j-chip-ok" : ""}`}>
+                {c.client_id ? tr("enabled") : tr("disabledLabel")}
+              </span>
               {c.client_id && (
                 <button
                   type="button"
@@ -191,7 +198,7 @@ export function OAuthAdmin({ api }: { api: Api }) {
                   disabled={busy}
                   onClick={() => void update(c.provider)}
                 >
-                  停用
+                  {tr("disable")}
                 </button>
               )}
             </div>
@@ -206,21 +213,21 @@ export function OAuthAdmin({ api }: { api: Api }) {
                       await navigator.clipboard.writeText(c.callback!);
                       setError("");
                     } catch {
-                      setError("请手动复制回调地址");
+                      setError(tr("copyTheCallbackUrlManually"));
                     }
                   }}
                 >
-                  复制回调地址
+                  {tr("copyCallbackUrl")}
                 </button>
               </div>
             ) : (
-              <p className="break-all text-[var(--muted)]">请将 JEWEL_PUBLIC_BASE_URL 配置为 HTTPS 或本机回环地址。</p>
+              <p className="break-all text-[var(--muted)]">{tr("setJewelPublicBaseUrlToAn")}</p>
             )}
             {c.callback &&
               (window.isSecureContext ? (
                 <>
                   <label>
-                    Client ID
+                    {tr("clientId")}
                     <input
                       required
                       maxLength={256}
@@ -230,7 +237,7 @@ export function OAuthAdmin({ api }: { api: Api }) {
                     />
                   </label>
                   <label>
-                    Client Secret
+                    {tr("clientSecret")}
                     <input
                       required
                       maxLength={4096}
@@ -241,11 +248,11 @@ export function OAuthAdmin({ api }: { api: Api }) {
                     />
                   </label>
                   <button className="j-btn j-btn-primary" disabled={busy}>
-                    {c.client_id ? "更新凭据" : "启用"} {labels[c.provider]}
+                    {c.client_id ? tr("updateCredentials") : tr("enable")} {labels[c.provider]}
                   </button>
                 </>
               ) : (
-                <p>请使用 HTTPS 或本机回环地址配置应用凭据。</p>
+                <p>{tr("useHttpsOrALoopbackAddressTo")}</p>
               ))}
           </form>
         ))}

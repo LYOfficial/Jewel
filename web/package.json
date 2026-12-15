@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
+    "check:locales": "node scripts/check-locales.mjs",
     "build": "next build",
     "typecheck": "tsc --noEmit"
   },

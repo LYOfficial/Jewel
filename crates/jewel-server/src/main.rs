@@ -57,6 +57,8 @@ mod adaptation;
 mod agents;
 mod backup;
 mod checkpoints;
+mod enrollment;
+mod git_http;
 mod git_ssh;
 mod imports;
 mod merge_pool;
@@ -157,8 +159,19 @@ async fn serve() -> Result<()> {
         }
     }
     let proxy = proxy::start(&store).await?;
-    let git_ssh = git_ssh::start(store.clone()).await?;
+    let status = json!({"name":"Jewel", "git_ssh":git_ssh::start(store.clone()).await?,
+                       "version":env!("CARGO_PKG_VERSION"), "status":"early-development"});
     let app = Router::new()
+        .route(
+            "/api/v1/bootstrap",
+            get(bootstrap).layer(axum::Extension(status.clone())),
+        )
+        .route("/api/v1/status", get(move || async move { Json(status) }))
+        .route("/_next/{*path}", get(next_asset))
+        .route("/logo.svg", get(logo))
+        .route("/favicon.ico", get(logo))
+        .fallback(get(index))
+        .layer(tower_http::compression::CompressionLayer::new())
         .route("/api/v1/proxy", get(proxy::list).post(proxy::create))
         .route("/api/v1/proxy/{host}", post(proxy::change))
         .route("/api/v1/deployments/{id}/expose", get(proxy::proposals))
@@ -167,18 +180,6 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route("/logo.svg", get(logo))
-        .route(
-            "/api/v1/status",
-            get(move || async move {
-                Json(json!({
-                    "name": "Jewel",
-                    "git_ssh": git_ssh,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "status": "early-development"
-                }))
-            }),
-        )
         .route("/api/v1/auth/status", get(auth_status))
         .route("/api/v1/auth/me", get(auth_me))
         .route("/api/v1/git-keys", get(git_ssh::list).post(git_ssh::add))
@@ -316,6 +317,7 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route("/api/v1/servers", get(list_servers).post(create_server))
+        .route("/api/v1/servers/identity", post(enrollment::identity))
         .route("/api/v1/servers/{id}/probe", post(probe_server))
         .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route("/api/v1/models", get(list_models).post(create_model))
@@ -366,17 +368,15 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/deployments/{id}/cancel", post(cancel_deployment))
         .route("/api/v1/deployments/{id}/renew", post(renew_deployment))
-        .route("/git/{*path}", any(git_dispatch))
-        .route("/_next/{*path}", get(next_asset))
         .route("/assets/{*path}", get(asset))
-        .fallback(get(index))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            2 * 1024 * 1024,
+        ))
+        .route("/git/{*path}", any(git_dispatch))
         .layer(axum::Extension(proxy))
         .layer(axum::Extension(oauth::Flows::default()))
         .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(
-            2 * 1024 * 1024,
-        ))
         .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn_with_state(
             store.clone(),
@@ -598,6 +598,49 @@ async fn auth_me(State(store): State<Store>, headers: HeaderMap) -> Response {
         .await
     {
         Ok(identity) => Json(json!({"identity":identity})).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+// Use the authenticated request identity and the same public records as the
+// list endpoints. One round trip, including on HTTP/1.1 with limited sockets.
+async fn bootstrap(
+    State(store): State<Store>,
+    axum::Extension(status): axum::Extension<serde_json::Value>,
+    identity: Option<axum::Extension<jewel_store::AuthUserRecord>>,
+) -> Response {
+    let rows = tokio::try_join!(
+        store.repositories(),
+        store.tasks(),
+        store.runs(),
+        store.servers(),
+        store.model_profiles(),
+        store.deployments(),
+        store.pull_requests(),
+        store.users(),
+        store.organizations()
+    );
+    match rows {
+        Ok((
+            repositories,
+            tasks,
+            runs,
+            servers,
+            models,
+            deployments,
+            pulls,
+            users,
+            organizations,
+        )) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(
+                json!({"identity":identity.map(|auth| auth.0), "status":status,
+                "repositories":repositories, "tasks":tasks, "runs":runs, "servers":servers,
+                "models":models, "deployments":deployments, "pullRequests":pulls,
+                "users":users, "organizations":organizations}),
+            ),
+        )
+            .into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -915,54 +958,7 @@ async fn git_rpc(
         Ok(path) => path,
         Err(status) => return git_error(status),
     };
-    git_rpc_at(path, command, headers, body).await
-}
-
-async fn git_rpc_at(path: PathBuf, command: &str, headers: HeaderMap, body: Body) -> Response {
-    let payload = match to_bytes(body, 64 * 1024 * 1024).await {
-        Ok(payload) => payload,
-        Err(_) => return git_error(StatusCode::PAYLOAD_TOO_LARGE),
-    };
-    let Ok((mut process, _guard)) = git_ssh::pack(&path, command).await else {
-        return git_error(StatusCode::INTERNAL_SERVER_ERROR);
-    };
-    process
-        .args(["--stateless-rpc", "--"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    if let Some(protocol) = headers
-        .get("git-protocol")
-        .and_then(|value| value.to_str().ok())
-    {
-        process.env("GIT_PROTOCOL", protocol);
-    }
-    let mut child = match process.spawn() {
-        Ok(child) => child,
-        Err(_) => return git_error(StatusCode::INTERNAL_SERVER_ERROR),
-    };
-    let mut stdin = child.stdin.take().expect("piped git input");
-    let exchange = async move {
-        let send = async move { stdin.write_all(&payload).await };
-        let (_, output) = tokio::try_join!(send, child.wait_with_output())?;
-        Ok::<_, std::io::Error>(output)
-    };
-    match timeout(Duration::from_secs(120), exchange).await {
-        Ok(Ok(output)) if output.status.success() => {
-            let content_type =
-                HeaderValue::from_str(&format!("application/x-git-{command}-result"))
-                    .expect("static git result content type");
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, content_type)],
-                output.stdout,
-            )
-                .into_response()
-        }
-        _ => git_error(StatusCode::BAD_REQUEST),
-    }
+    git_http::rpc(path, command, headers, body).await
 }
 
 fn git_http_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode> {
@@ -1436,8 +1432,9 @@ async fn create_issue_comment(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct CreateServerRequest {
+    login: Option<enrollment::Login>,
     name: String,
     host: String,
     #[serde(default = "default_ssh_port")]
@@ -1509,27 +1506,27 @@ async fn list_servers(State(store): State<Store>) -> impl IntoResponse {
 
 async fn create_server(
     State(store): State<Store>,
+    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
     Json(request): Json<CreateServerRequest>,
 ) -> impl IntoResponse {
     let id = uuid::Uuid::now_v7().to_string();
-    match store
-        .create_server(
-            &id,
-            &CreateServerInput {
-                name: &request.name,
-                host: &request.host,
-                port: request.port,
-                user: &request.user,
-                role: &request.role,
-                region: &request.region,
-                host_key_confirmed: request.host_key_confirmed,
-                host_key_fingerprint: &request.host_key_fingerprint,
-                labels: &serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into()),
-                capacity: request.capacity,
-            },
-        )
-        .await
-    {
+    let input = CreateServerInput {
+        name: &request.name,
+        host: &request.host,
+        port: request.port,
+        user: &request.user,
+        role: &request.role,
+        region: &request.region,
+        host_key_confirmed: request.host_key_confirmed,
+        host_key_fingerprint: &request.host_key_fingerprint,
+        labels: &serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into()),
+        capacity: request.capacity,
+    };
+    let result = match request.login {
+        Some(login) => return enrollment::create(store, id, input, login, &auth.user.id).await,
+        None => store.create_server(&id, &input).await,
+    };
+    match result {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
@@ -1547,34 +1544,10 @@ async fn probe_server(State(store): State<Store>, Path(id): Path<String>) -> imp
         )
             .into_response();
     }
-    let key_path = match std::env::var_os("JEWEL_SSH_PRIVATE_KEY") {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
-            )
-                .into_response()
-        }
+    let options = match enrollment::options(&store, &server).await {
+        Ok(options) => options,
+        Err(error) => return store_error(error),
     };
-    let port = match u16::try_from(server.port) {
-        Ok(port) => port,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "server SSH port is invalid"})),
-            )
-                .into_response()
-        }
-    };
-    let ssh_server = SshServer {
-        id: server.id.clone(),
-        host: server.host.clone(),
-        port,
-        user: server.user.clone(),
-        host_key_fingerprint: server.host_key_fingerprint.clone(),
-    };
-    let options = SshConnectOptions::with_default_timeout(ssh_server, key_path);
     let mut session = match NodeSession::connect(options).await {
         Ok(session) => session,
         Err(error) => {
@@ -1683,36 +1656,10 @@ async fn server_docker(
         )
             .into_response();
     }
-    let key_path = match std::env::var_os("JEWEL_SSH_PRIVATE_KEY") {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
-            )
-                .into_response()
-        }
+    let options = match enrollment::options(&store, &server).await {
+        Ok(options) => options,
+        Err(error) => return store_error(error),
     };
-    let port = match u16::try_from(server.port) {
-        Ok(port) => port,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "server SSH port is invalid"})),
-            )
-                .into_response()
-        }
-    };
-    let options = SshConnectOptions::with_default_timeout(
-        SshServer {
-            id: server.id.clone(),
-            host: server.host.clone(),
-            port,
-            user: server.user.clone(),
-            host_key_fingerprint: server.host_key_fingerprint.clone(),
-        },
-        key_path,
-    );
     let mut session = match NodeSession::connect(options).await {
         Ok(session) => session,
         Err(error) => {
@@ -2994,20 +2941,11 @@ async fn node_session_for_server(store: &Store, server_id: &str) -> Result<NodeS
     if server.role != "worker" || server.host_key_confirmed == 0 || server.status != "ready" {
         return Err("a ready, confirmed worker is required".into());
     }
-    let key_path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
-        .map(PathBuf::from)
-        .ok_or_else(|| "JEWEL_SSH_PRIVATE_KEY is not configured".to_owned())?;
-    let port = u16::try_from(server.port).map_err(|_| "invalid SSH port".to_owned())?;
-    NodeSession::connect(SshConnectOptions::with_default_timeout(
-        SshServer {
-            id: server.id,
-            host: server.host,
-            port,
-            user: server.user,
-            host_key_fingerprint: server.host_key_fingerprint,
-        },
-        key_path,
-    ))
+    NodeSession::connect(
+        enrollment::options(store, &server)
+            .await
+            .map_err(|e| e.to_string())?,
+    )
     .await
     .map_err(|error| error.to_string())
 }
@@ -3716,33 +3654,9 @@ async fn deployment_node_session(
         )
             .into_response());
     }
-    let key_path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "JEWEL_SSH_PRIVATE_KEY is not configured"})),
-            )
-                .into_response()
-        })?;
-    let port = u16::try_from(server.port).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "server SSH port is invalid"})),
-        )
-            .into_response()
-    })?;
-    let options = SshConnectOptions::with_default_timeout(
-        SshServer {
-            id: server.id.clone(),
-            host: server.host.clone(),
-            port,
-            user: server.user.clone(),
-            host_key_fingerprint: server.host_key_fingerprint.clone(),
-        },
-        key_path,
-    );
+    let options = enrollment::options(store, &server)
+        .await
+        .map_err(store_error)?;
     let session = NodeSession::connect(options).await.map_err(|error| {
         (
             StatusCode::BAD_GATEWAY,
@@ -4483,23 +4397,40 @@ fn store_error(error: StoreError) -> Response {
     (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
-async fn index() -> Response {
-    match WebAssets::get("index.html") {
-        Some(file) => (
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            file.data,
-        )
-            .into_response(),
-        None => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            "<h1>Jewel</h1>",
-        )
-            .into_response(),
+// Only the public, account-independent shell can be revalidated. OAuth
+// callbacks and other fallback URLs may carry sensitive query parameters.
+async fn index(uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    let Some(file) = WebAssets::get("index.html") else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let html = [(header::CONTENT_TYPE, "text/html; charset=utf-8")];
+    if uri.path() != "/" || uri.query().is_some() {
+        return (html, [(header::CACHE_CONTROL, "no-store")], file.data).into_response();
     }
+    // A weak tag also identifies tower-http's gzip representation.
+    let hash = format!("\"{}\"", hex::encode(file.metadata.sha256_hash()));
+    let unchanged = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == hash);
+    let mut response = if unchanged {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (html, file.data).into_response()
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::ETAG, format!("W/{hash}").parse().unwrap());
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    if unchanged {
+        headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    response
 }
 
 async fn manifest() -> Response {
@@ -4522,7 +4453,14 @@ async fn service_worker() -> Response {
 
 async fn logo() -> Response {
     match WebAssets::get("logo.svg") {
-        Some(file) => ([(header::CONTENT_TYPE, "image/svg+xml")], file.data).into_response(),
+        Some(file) => (
+            [
+                (header::CONTENT_TYPE, "image/svg+xml"),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            file.data,
+        )
+            .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -4551,6 +4489,12 @@ async fn next_asset(Path(path): Path<String>) -> Response {
     match WebAssets::get(&format!("_next/{path}")) {
         Some(file) => {
             let mut response = Response::new(file.data.into());
+            if path.starts_with("static/chunks/") {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+            }
             let content_type = if path.ends_with(".js") {
                 "text/javascript"
             } else if path.ends_with(".css") {

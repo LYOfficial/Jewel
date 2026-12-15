@@ -144,20 +144,47 @@ pub enum SandboxBackend {
     Docker,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SshConnectOptions {
     pub server: SshServer,
-    pub private_key_path: PathBuf,
+    credential: Credential,
     pub connect_timeout: Duration,
+}
+
+type LoadKey = Arc<dyn Fn() -> Result<keys::PrivateKey, SshClientError> + Send + Sync>;
+
+#[derive(Clone)]
+enum Credential {
+    File(PathBuf),
+    Managed(Vec<u8>, LoadKey),
+    Password(String),
+    Key(Arc<keys::PrivateKey>),
 }
 
 impl SshConnectOptions {
     pub fn with_default_timeout(server: SshServer, private_key_path: PathBuf) -> Self {
         Self {
             server,
-            private_key_path,
+            credential: Credential::File(private_key_path),
             connect_timeout: Duration::from_secs(15),
         }
+    }
+
+    pub fn managed(server: SshServer, revision: Vec<u8>, load: LoadKey) -> Self {
+        Self {
+            server,
+            credential: Credential::Managed(revision, load),
+            connect_timeout: Duration::from_secs(15),
+        }
+    }
+
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.server == other.server
+            && match (&self.credential, &other.credential) {
+                (Credential::File(a), Credential::File(b)) => a == b,
+                (Credential::Managed(a, _), Credential::Managed(b, _)) => a == b,
+                _ => false,
+            }
     }
 }
 
@@ -171,8 +198,10 @@ pub enum SshClientError {
     Ssh(#[from] russh::Error),
     #[error("SSH connection timed out")]
     Timeout,
-    #[error("SSH public-key authentication failed")]
+    #[error("SSH authentication failed")]
     Authentication,
+    #[error("cannot decrypt SSH key")]
+    Decryption,
     #[error("host-key fingerprint mismatch: expected {expected}, got {actual}")]
     FingerprintMismatch { expected: String, actual: String },
     #[error("node protocol failed: {0}")]
@@ -321,34 +350,44 @@ async fn authenticate(
     )
     .await
     {
-        Ok(result) => result?,
+        Ok(Ok(session)) => session,
+        Ok(Err(error)) => {
+            if let Some(actual) = observed_fingerprint.lock().ok().and_then(|g| g.clone()) {
+                if actual != expected_fingerprint {
+                    return Err(SshClientError::FingerprintMismatch {
+                        expected: expected_fingerprint,
+                        actual,
+                    });
+                }
+            }
+            return Err(error.into());
+        }
         Err(_) => return Err(SshClientError::Timeout),
     };
-    let key = keys::load_secret_key(&options.private_key_path, None)?;
-    let authentication = session
-        .authenticate_publickey(
-            options.server.user,
-            keys::PrivateKeyWithHashAlg::new(
-                Arc::new(key),
-                session.best_supported_rsa_hash().await?.flatten(),
-            ),
-        )
-        .await?;
+    let user = options.server.user;
+    let authentication = match options.credential {
+        Credential::Password(password) => session.authenticate_password(user, password).await?,
+        other => {
+            let key = match other {
+                Credential::File(path) => Arc::new(keys::load_secret_key(path, None)?),
+                Credential::Managed(_, load) => Arc::new(load()?),
+                Credential::Key(key) => key,
+                Credential::Password(_) => unreachable!(),
+            };
+            let hash = session.best_supported_rsa_hash().await?.flatten();
+            session
+                .authenticate_publickey(user, keys::PrivateKeyWithHashAlg::new(key, hash))
+                .await?
+        }
+    };
     if !authentication.success() {
         return Err(SshClientError::Authentication);
     }
-    if let Ok(observed) = observed_fingerprint.lock() {
-        if let Some(actual) = observed.clone() {
-            if normalize_fingerprint(&actual) != expected_fingerprint {
-                return Err(SshClientError::FingerprintMismatch {
-                    expected: expected_fingerprint,
-                    actual,
-                });
-            }
-        }
-    }
     Ok((session, forward))
 }
+
+mod enrollment;
+pub use enrollment::{host_identity, Enrollment, Login};
 
 impl NodeSession {
     pub async fn forward_loopback(&mut self, local: u16) -> Result<u16, SshClientError> {

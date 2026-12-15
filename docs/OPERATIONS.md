@@ -19,6 +19,14 @@ This builds images, runs a privileged nested demo Engine, checks the temporary
 project for fixture key leakage, then removes its volumes. The Compose acceptance
 workflow runs this suite for code pushes to main and on manual dispatch.
 
+## Interface language
+
+Use the language menu at the top right of the sign-in page or the workspace
+to choose 简体中文, 繁體中文 or English. This browser stores `jewel_locale`
+for the current origin and shares changes with its other tabs. Changing the
+language preserves form values and the current page. Repository content,
+user-written text and raw logs are displayed as supplied.
+
 ## Git over SSH
 
 Git SSH is off by default. Use a dedicated persistent OpenSSH host key,
@@ -138,9 +146,22 @@ scripts, host processes, or custom network drivers. Prefer Docker Engine 28+
 and restrict ingress at the network perimeter: older engines could expose
 loopback publications to adjacent hosts. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/).
 
+## Enroll an SSH server
+
+As a super administrator, open Servers over HTTPS or through a local SSH tunnel.
+Use a dedicated account with a writable home directory and Ed25519 public-key
+authentication enabled. Enter its address, port and username. Compare the
+displayed SHA-256 fingerprint with the one from the host console or operator.
+Sign in once using its password or private key. The browser then requests a
+capability check. Install the matching `~/.jewel/bin/jewel-node` executable on
+the host first, or retry the check after installation. Only ready nodes run work.
+
+Keep `JEWEL_MASTER_KEY` stable across restarts and restores. Servers registered
+without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.
+
 ## Application domains
 
-The application proxy is off by default. It has its own listeners, separate from the forge. Set `JEWEL_PUBLIC_BASE_URL` to the forge URL, provide a stable `JEWEL_MASTER_KEY` and `JEWEL_SSH_PRIVATE_KEY` path, and allow SSH forwarding to the intended loopback port on the pinned deployment node. Example Compose override for the Jewel service:
+The application proxy is off by default. It has its own listeners, separate from the forge. Set `JEWEL_PUBLIC_BASE_URL` to the forge URL, provide a stable `JEWEL_MASTER_KEY`, and allow SSH forwarding to the intended loopback port on the pinned deployment node. Example Compose override for the Jewel service:
 
 ```yaml
 services:

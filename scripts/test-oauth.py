@@ -215,6 +215,28 @@ def instance(handler=Provider):
         print('No fixture OAuth secrets in SQLite, WAL or server output')
 
 
+def check_shell_cache(admin):
+    with urlopen(Request(base + '/', headers={'Accept-Encoding': 'gzip'}), timeout=5) as first:
+        tag = first.headers['ETag']
+        assert tag and first.headers['Content-Encoding'] == 'gzip' and first.read()
+        assert 'no-cache' in first.headers['Cache-Control']
+    conditional = {'If-None-Match': '"older", ' + tag, 'Accept-Encoding': 'gzip'}
+    try:
+        urlopen(Request(base + '/', headers=conditional), timeout=5)
+        raise AssertionError('A matching shell should not be downloaded again')
+    except HTTPError as cached:
+        assert cached.code == 304 and cached.headers['ETag'] == tag and not cached.read()
+    with urlopen(Request(base + '/', headers={'If-None-Match': '"older"'}), timeout=5) as changed:
+        assert changed.status == 200 and b'jewelBootstrap' in changed.read()
+    for path in ['/oauth/github/callback?code=fixture', '/api/v1/bootstrap']:
+        request = Request(base + path, headers={**conditional, 'Authorization': 'Bearer ' + admin})
+        with urlopen(request, timeout=5) as response:
+            assert response.status == 200 and 'no-store' in response.headers['Cache-Control']
+            assert 'ETag' not in response.headers
+    print('HTML revalidation, version changes and non-cacheable OAuth/dashboard data OK')
+
+
 if __name__ == '__main__':
     with instance() as (directory, admin, _):
+        check_shell_cache(admin)
         exercise(directory, admin)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Use stock Git and OpenSSH with ephemeral, pinned keys and an isolated Jewel."""
+import gzip
 import os
 from contextlib import closing
 from pathlib import Path
@@ -8,6 +9,8 @@ import secrets
 import sqlite3
 import subprocess
 import tempfile
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 
 fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
@@ -64,6 +67,39 @@ def exercise(root):
         git('clone', '-q', http, 'via-http')
         for clone in ('via-ssh', 'via-http'):
             assert (root / clone / 'payload.bin').read_bytes() == payload
+        # Exercise a real chunked HTTP push beyond the old API body limit.
+        extra = secrets.token_bytes(3 * 1024 * 1024)
+        (root / 'next.bin').write_bytes(extra)
+        git('add', 'next.bin')
+        git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '-qm', 'large')
+        git('-c', 'http.postBuffer=65536', 'push', http, 'HEAD:refs/heads/large')
+        git('-C', 'via-http', 'fetch', 'origin', 'large')
+        assert git('-C', 'via-http', 'show', 'FETCH_HEAD:next.bin') == extra
+
+        def rpc(data, encoding, status, endpoint='git-upload-pack'):
+            headers = {'Authorization': 'Bearer ' + admin, 'Content-Encoding': encoding,
+                       'Content-Type': f'application/x-{endpoint}-request', 'Git-Protocol': 'version=2'}
+            try:
+                reply = urlopen(Request(http + '/' + endpoint, data, headers), timeout=30)
+            except HTTPError as error:
+                reply = error
+            with reply:
+                assert reply.status == status, (reply.status, status)
+                return reply.read()
+
+        query = gzip.compress(b'0014command=ls-refs\n00010000')
+        refs = rpc(iter((query[:9], query[9:])), 'gzip', 200)
+        assert sha + b' refs/heads/trunk' in refs and b'refs/jewel' not in refs
+        rpc(query, 'deflate', 415)
+        rpc(query[:-2], 'gzip', 400)
+        rpc(gzip.compress(bytes(64 * 1024 * 1024 + 1), compresslevel=1), 'gzip', 413)
+        # A corrupted trailer must be rejected before receive-pack can delete a ref.
+        old = git('rev-parse', 'HEAD').strip()
+        delete = old + b' ' + b'0' * 40 + b' refs/heads/large\0report-status\n'
+        body = gzip.compress(f'{len(delete)+4:04x}'.encode() + delete + b'0000')
+        rpc(body[:-1], 'gzip', 400, 'git-receive-pack')
+        assert git('-C', bare, 'rev-parse', 'refs/heads/large').strip() == old
+        print('Chunked 3 MiB HTTP push and fetch, gzip ls-refs, size limit and corrupt trailer rejection OK')
         git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '--allow-empty', '-qm', 'change')
         for i, url in enumerate([remote, http]):
             git('push', url, f'HEAD:refs/heads/topic{i}')

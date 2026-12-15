@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { useLanguage } from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type Owner = { repo: string; env: string; deployment: string };
@@ -34,7 +35,7 @@ type Stats = {
 };
 type Inspect = { started_at: string; image: string; env_names: string[]; restarts: number; state: string };
 type Query = <T>(method: string, params?: Record<string, unknown>, signal?: AbortSignal) => Promise<T>;
-const tabs = ["概览", "容器", "镜像", "卷", "网络", "项目"] as const;
+const tabs = ["overview", "containers", "images", "volumes", "networks", "projects"] as const;
 type Tab = (typeof tabs)[number];
 type Snapshot = {
   tab: Tab;
@@ -50,12 +51,13 @@ function bytes(value: number | null) {
   return `${(value / 1024 ** index).toFixed(index ? 1 : 0)} ${["B", "KiB", "MiB", "GiB", "TiB"][index]}`;
 }
 function Ownership({ owner }: { owner: Owner | null }) {
+  const { tr } = useLanguage();
   return owner ? (
     <p className="text-xs text-[var(--muted)]">
-      {owner.repo} · {owner.env} · 部署 {owner.deployment}
+      {owner.repo} · {owner.env} {tr("deployment")} {owner.deployment}
     </p>
   ) : (
-    <span className="j-chip">非受管 · 只读</span>
+    <span className="j-chip">{tr("unmanagedReadOnly")}</span>
   );
 }
 
@@ -70,8 +72,9 @@ function Drawer({
   close: () => void;
   changed: (s: string) => void;
 }) {
+  const { tr, term, time } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState("日志");
+  const [tab, setTab] = useState<"logs" | "metrics" | "details">("logs");
   const [logs, setLogs] = useState<string>();
   const [stats, setStats] = useState<Stats>();
   const [inspect, setInspect] = useState<Inspect>();
@@ -84,7 +87,7 @@ function Drawer({
   const [action, setAction] = useState("");
   const [name, setName] = useState("");
   const actions: Record<string, string> =
-    c.state === "running" ? { restart: "重启", stop: "停止" } : { start: "启动", rm: "删除" };
+    c.state === "running" ? { restart: tr("restart"), stop: tr("stop") } : { start: tr("start"), rm: tr("delete") };
   useEffect(() => {
     const d = dialog.current!;
     d.showModal();
@@ -98,10 +101,10 @@ function Drawer({
     async function read() {
       try {
         const params = { resource: c.id };
-        if (tab === "日志") {
+        if (tab === "logs") {
           const data = await query<{ logs: string }>("logs", params, signal);
           if (!signal.aborted) setLogs(data.logs);
-        } else if (tab === "指标") {
+        } else if (tab === "metrics") {
           const data = await query<Stats>("stats", params, signal);
           if (!signal.aborted) setStats(data);
         } else {
@@ -110,7 +113,7 @@ function Drawer({
         }
         if (!signal.aborted) {
           setError("");
-          if (follow && tab !== "详情") timer = window.setTimeout(read, 5000);
+          if (follow && tab !== "details") timer = window.setTimeout(read, 5000);
         }
       } catch (e) {
         if (!signal.aborted) setError(String(e));
@@ -128,7 +131,7 @@ function Drawer({
     setActionError("");
     try {
       await query(action, { resource: c.id, confirmation: name });
-      changed(`${c.name} 已${actions[action]}`);
+      changed(tr("actionCompleted", c.name, actions[action]));
     } catch (e) {
       setActionError(String(e));
       setBusy(false);
@@ -138,7 +141,7 @@ function Drawer({
   return (
     <dialog
       ref={dialog}
-      aria-label={`容器 ${c.name}`}
+      aria-label={tr("containerName", c.name)}
       onCancel={(e) => {
         e.preventDefault();
         if (!busy) close();
@@ -148,7 +151,7 @@ function Drawer({
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-lg font-bold">{c.name}</h2>
         <button className="j-btn j-btn-sm" disabled={busy} onClick={close}>
-          关闭
+          {tr("close")}
         </button>
       </div>
       <div className="my-3 space-y-1 break-all">
@@ -156,7 +159,7 @@ function Drawer({
         <p className="font-mono text-xs">{c.image}</p>
       </div>
       <div className="flex flex-wrap items-center gap-2 border-y border-[var(--line2)] py-3">
-        {["日志", "指标", "详情"].map((t) => (
+        {(["logs", "metrics", "details"] as const).map((t) => (
           <button
             key={t}
             className={`j-btn j-btn-sm ${t === tab ? "j-btn-primary" : ""}`}
@@ -166,17 +169,17 @@ function Drawer({
               setCopied(false);
             }}
           >
-            {t}
+            {tr(t)}
           </button>
         ))}
-        {tab !== "详情" && (
+        {tab !== "details" && (
           <label className="ml-auto flex items-center gap-1 text-xs">
             <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
-            自动刷新
+            {tr("autoRefresh")}
           </label>
         )}
         <button className="j-btn j-btn-sm" onClick={() => setRefresh((n) => n + 1)}>
-          刷新
+          {tr("refresh")}
         </button>
       </div>
       {(actionError || error) && (
@@ -185,21 +188,21 @@ function Drawer({
         </p>
       )}
       <div className="my-4 grid gap-3">
-        {tab === "日志" ? (
+        {tab === "logs" ? (
           <>
             <pre className="max-h-[50vh] min-h-28 overflow-auto rounded-lg bg-[var(--bg2)] p-3 font-mono text-xs whitespace-pre-wrap break-all">
-              {logs === undefined ? "读取日志中…" : logs || "暂无日志"}
+              {logs === undefined ? tr("loadingLogs") : logs || tr("noLogsYet")}
             </pre>
-            <p className="text-xs text-[var(--muted)]">最近 100 行 · 已遮盖已登记密钥和常见凭据</p>
+            <p className="text-xs text-[var(--muted)]">{tr("lastLinesRegisteredKeysAndCommonCredentials")}</p>
           </>
-        ) : tab === "指标" ? (
+        ) : tab === "metrics" ? (
           stats ? (
             <div className="grid grid-cols-2 gap-2">
               {Object.entries({
                 CPU: stats.cpu == null ? "—" : `${stats.cpu.toFixed(2)}%`,
-                内存: `${bytes(stats.memory)} / ${bytes(stats.limit)}`,
-                "网络接收 / 发送": `${bytes(stats.rx)} / ${bytes(stats.tx)}`,
-                "磁盘读取 / 写入": `${bytes(stats.read)} / ${bytes(stats.write)}`,
+                [tr("memory")]: `${bytes(stats.memory)} / ${bytes(stats.limit)}`,
+                [tr("networkIO")]: `${bytes(stats.rx)} / ${bytes(stats.tx)}`,
+                [tr("diskIO")]: `${bytes(stats.read)} / ${bytes(stats.write)}`,
               }).map(([k, v]) => (
                 <div key={k} className="rounded-lg bg-[var(--bg2)] p-3">
                   <p className="text-xs text-[var(--muted)]">{k}</p>
@@ -208,15 +211,27 @@ function Drawer({
               ))}
             </div>
           ) : (
-            "读取指标中…"
+            tr("loadingMetrics")
           )
         ) : inspect ? (
           <div className="space-y-2 break-all">
-            <p>状态：{inspect.state}</p>
-            <p>启动时间：{inspect.started_at}</p>
-            <p>镜像：{inspect.image}</p>
-            <p>重启计数：{inspect.restarts}</p>
-            <p>环境变量</p>
+            <p>
+              {tr("status")}
+              {term(inspect.state)}
+            </p>
+            <p>
+              {tr("started")}
+              {time(inspect.started_at)}
+            </p>
+            <p>
+              {tr("image")}
+              {inspect.image}
+            </p>
+            <p>
+              {tr("restarts")}
+              {inspect.restarts}
+            </p>
+            <p>{tr("environmentVariables")}</p>
             {inspect.env_names.map((n, i) => (
               <p key={i} className="font-mono text-xs">
                 {n}=••••••
@@ -224,7 +239,7 @@ function Drawer({
             ))}
           </div>
         ) : (
-          "读取详情中…"
+          tr("loadingDetails")
         )}
         <button
           className="j-btn j-btn-sm justify-self-start"
@@ -235,11 +250,11 @@ function Drawer({
               );
               setCopied(true);
             } catch {
-              setActionError("当前浏览器无法写入剪贴板，请手动复制。");
+              setActionError(tr("yourBrowserCannotAccessTheClipboardCopy"));
             }
           }}
         >
-          {copied ? "已复制" : "复制当前诊断"}
+          {copied ? tr("copied") : tr("copyDiagnostics")}
         </button>
       </div>
       {c.owner && (
@@ -260,11 +275,12 @@ function Drawer({
           {action && (
             <div className="grid w-full gap-2 rounded-lg bg-[var(--bg2)] p-3">
               <label>
-                输入容器名 {c.name} 以确认{actions[action]}
+                {tr("enterTheContainerName")} {c.name} {tr("toConfirm")}
+                {actions[action]}
                 <input className="j-input mt-2" value={name} onChange={(e) => setName(e.target.value)} />
               </label>
               <button className="j-btn j-btn-primary" disabled={busy || name !== c.name} onClick={operate}>
-                {busy ? "操作中…" : `确认${actions[action]}`}
+                {busy ? tr("working") : tr("confirmAction", actions[action])}
               </button>
             </div>
           )}
@@ -281,7 +297,8 @@ export function EnginePanel({
   server: { id: string; name: string };
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
 }) {
-  const [tab, setTab] = useState<Tab>("概览");
+  const { tr, term } = useLanguage();
+  const [tab, setTab] = useState<Tab>("overview");
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [selected, setSelected] = useState<Container>();
   const [refresh, setRefresh] = useState(0);
@@ -311,13 +328,13 @@ export function EnginePanel({
       setPreview(undefined);
       try {
         const result: Snapshot = { tab };
-        if (tab === "概览") result.info = await query("info", {}, signal);
-        else if (tab === "容器" || tab === "项目")
+        if (tab === "overview") result.info = await query("info", {}, signal);
+        else if (tab === "containers" || tab === "projects")
           result.containers = (await query<{ items: Container[] }>("ps", {}, signal)).items;
-        else if (tab === "镜像") result.images = await query("images.ls", {}, signal);
+        else if (tab === "images") result.images = await query("images.ls", {}, signal);
         else
           result.resources = (
-            await query<{ items: Resource[] }>(tab === "卷" ? "volumes.ls" : "networks.ls", {}, signal)
+            await query<{ items: Resource[] }>(tab === "volumes" ? "volumes.ls" : "networks.ls", {}, signal)
           ).items;
         if (!signal.aborted) setSnapshot(result);
       } catch (e) {
@@ -350,7 +367,7 @@ export function EnginePanel({
           keep: preview.keep,
           confirmation: preview.preview,
         });
-        changed(`已回收 ${result.removed.length} 个镜像`);
+        changed(tr("removedImages", result.removed.length));
       } else setPreview(await query<Plan>("images.prune", { keep: Number(keep) }));
     } catch (e) {
       setError(String(e));
@@ -360,12 +377,12 @@ export function EnginePanel({
     }
   }
   const containers = current?.containers ?? [];
-  const groups = tab === "项目" ? [...new Set(containers.map((c) => c.owner?.repo).filter(Boolean))] : [""];
+  const groups = tab === "projects" ? [...new Set(containers.map((c) => c.owner?.repo).filter(Boolean))] : [""];
   return (
     <div className="grid min-w-0 gap-4 text-sm">
       <div className="flex flex-wrap items-center gap-3">
         <a className="text-[var(--brand)]" href="#/servers">
-          服务器池
+          {tr("serverPool")}
         </a>
         <span>/</span>
         <h1 className="text-xl font-bold">{server.name}</h1>
@@ -377,7 +394,7 @@ export function EnginePanel({
             setRefresh((n) => n + 1);
           }}
         >
-          刷新清单
+          {tr("refreshInventory")}
         </button>
       </div>
       <div className="flex flex-wrap gap-2">
@@ -396,7 +413,7 @@ export function EnginePanel({
             }}
             className={`j-btn j-btn-sm ${t === tab ? "j-btn-primary" : ""}`}
           >
-            {t}
+            {tr(t)}
           </button>
         ))}
       </div>
@@ -410,21 +427,24 @@ export function EnginePanel({
           {notice}
         </p>
       )}
-      {loading && <p>读取部署机数据中…</p>}
+      {loading && <p>{tr("loadingDeploymentHost")}</p>}
       {info && (
         <section className="j-card grid gap-3 p-5">
           <h2 className="font-bold">Docker Engine · {info.version}</h2>
           <p>
-            {info.containers} 个容器 · {info.images} 个镜像
+            {info.containers} {tr("containersLabel")} {info.images} {tr("imagesLabel")}
           </p>
           <p className={info.rootless ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
-            {info.rootless
-              ? "Rootless 模式"
-              : "标准模式 · Docker 访问权限等同于主机 root 权限，建议使用 Rootless Docker。"}
+            {info.rootless ? tr("rootlessMode") : tr("standardModeDockerAccessGrantsRootPrivileges")}
           </p>
         </section>
       )}
-      {current?.containers && (!containers.length || !groups.length) && <p>暂无可显示的{tab}</p>}
+      {current?.containers && (!containers.length || !groups.length) && (
+        <p>
+          {tr("nothingToShow")}
+          {tr(tab)}
+        </p>
+      )}
       {current?.containers &&
         groups.map((group) => (
           <section className="j-card divide-y divide-[var(--line2)]" key={group}>
@@ -435,7 +455,7 @@ export function EnginePanel({
                 <div className="flex items-center gap-3 p-4" key={c.id}>
                   <div className="min-w-0 flex-1 space-y-1">
                     <b>{c.name}</b>{" "}
-                    <span className={`j-chip ${c.state === "running" ? "j-chip-ok" : ""}`}>{c.status}</span>
+                    <span className={`j-chip ${c.state === "running" ? "j-chip-ok" : ""}`}>{term(c.state)}</span>
                     <p className="font-mono text-xs">{c.image}</p>
                     <Ownership owner={c.owner} />
                     {c.ports
@@ -449,8 +469,12 @@ export function EnginePanel({
                         </p>
                       ))}
                   </div>
-                  <button className="j-btn j-btn-sm" aria-label={`查看 ${c.name}`} onClick={() => setSelected(c)}>
-                    查看
+                  <button
+                    className="j-btn j-btn-sm"
+                    aria-label={tr("viewNamed", c.name)}
+                    onClick={() => setSelected(c)}
+                  >
+                    {tr("view")}
                   </button>
                 </div>
               ))}
@@ -460,7 +484,7 @@ export function EnginePanel({
         <>
           <div className="j-card flex flex-wrap items-center gap-3 p-4 max-sm:hidden">
             <label>
-              每个仓库和环境保留最近{" "}
+              {tr("forEachRepositoryAndEnvironmentKeepThe")}{" "}
               <input
                 className="j-input inline-block max-w-20"
                 type="number"
@@ -473,18 +497,20 @@ export function EnginePanel({
                   setPreview(undefined);
                 }}
               />{" "}
-              个版本
+              {tr("releases")}
             </label>
             <button
               className="j-btn j-btn-sm"
               disabled={loading || busy || !Number.isInteger(+keep) || +keep < 1 || +keep > 100}
               onClick={() => prune(false)}
             >
-              预览清理
+              {tr("previewCleanup")}
             </button>
             {preview && (
               <div className="w-full space-y-2">
-                <p>预览：可回收 {candidates.length} 个镜像，保留使用中和已钉住的版本。</p>
+                <p>
+                  {tr("previewRemove")} {candidates.length} {tr("imagesInUseAndPinnedVersionsWill")}
+                </p>
                 {candidates.map((i) => (
                   <p className="font-mono text-xs" key={i.id}>
                     {i.tags?.join(", ")} · {bytes(i.size)}
@@ -496,21 +522,26 @@ export function EnginePanel({
                     disabled={busy || loading}
                     onClick={() => prune(true)}
                   >
-                    确认回收 {candidates.length} 个镜像
+                    {tr("confirmCleanup")} {candidates.length} {tr("imagesLabel")}
                   </button>
                 )}
               </div>
             )}
           </div>
           <div className="j-card divide-y divide-[var(--line2)]">
-            {!images.items.length && <p className="p-4">暂无镜像</p>}
+            {!images.items.length && <p className="p-4">{tr("noImages")}</p>}
             {images.items.map((i) => (
               <div key={i.id} className="space-y-1 p-4">
                 <b>{i.tags?.join(", ") || i.id}</b> <span className="j-chip">{bytes(i.size)}</span>{" "}
-                {i.pinned && <span className="j-chip j-chip-run">已钉住</span>}{" "}
-                {i.reclaimable && <span className="j-chip j-chip-warn">可回收</span>}
+                {i.pinned && <span className="j-chip j-chip-run">{tr("pinned")}</span>}{" "}
+                {i.reclaimable && <span className="j-chip j-chip-warn">{tr("removable")}</span>}
                 <Ownership owner={i.owner} />
-                {i.used_by && <p className="text-xs">使用中：{i.used_by.join("、")}</p>}
+                {i.used_by && (
+                  <p className="text-xs">
+                    {tr("inUse")}
+                    {i.used_by.join(tr("listSeparator"))}
+                  </p>
+                )}
               </div>
             ))}
           </div>
@@ -518,10 +549,15 @@ export function EnginePanel({
       )}
       {current?.resources && (
         <div className="j-card divide-y divide-[var(--line2)]">
-          {!current.resources.length && <p className="p-4">暂无{tab}</p>}
+          {!current.resources.length && (
+            <p className="p-4">
+              {tr("none")}
+              {tr(tab)}
+            </p>
+          )}
           {current.resources.map((v, i) => (
             <div key={i} className="space-y-1 p-4">
-              <b>{v.name}</b> · {v.driver} · {v.scope}
+              <b>{v.name}</b> · {v.driver} · {term(v.scope)}
               <Ownership owner={v.owner} />
             </div>
           ))}

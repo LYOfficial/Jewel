@@ -127,11 +127,7 @@ impl Engine {
                 .values()
                 .chain(previous.routes.values())
                 .map(|(b, _)| b)
-                .find(|b| {
-                    b.ssh.server == site.ssh.server
-                        && b.ssh.private_key_path == site.ssh.private_key_path
-                        && b.port == site.port
-                })
+                .find(|b| b.ssh.same_target(&site.ssh) && b.port == site.port)
                 .cloned()
                 .unwrap_or_else(|| {
                     Arc::new(Backend {

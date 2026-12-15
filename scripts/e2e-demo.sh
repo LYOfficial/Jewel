@@ -82,12 +82,11 @@ DEMO_AUTHORIZED_KEY=$(docker compose exec -T jewel cat /data/demo_ed25519.pub)
 export DEMO_AUTHORIZED_KEY
 docker compose build sshd-worker >/dev/null
 docker compose up -d --no-build --pull never --wait sshd-worker sshd-deploy >/dev/null
+export DEMO_WORKER_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 register_node() {
   fingerprint=$(docker compose exec -T "sshd-$1" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
   test -n "$fingerprint"
-  server=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
-    -d '{"name":"'"$2"'","host":"sshd-'"$1"'","port":22,"user":"jewel","role":"'"$1"'","capacity":2,"labels":["linux"],"region":"local","host_key_confirmed":true,"host_key_fingerprint":"'"$fingerprint"'"}' \
-    "$BASE_URL/api/v1/servers")
+  server=$(printf '%s\n' "$session" | python3 scripts/test-enroll.py "$BASE_URL" "$1" "$2" "$fingerprint")
   id=$(printf '%s' "$server" | json_field '["id"]')
   if ! probe=$(curl -H "Authorization: Bearer $session" --fail-with-body -sS -X POST "$BASE_URL/api/v1/servers/$id/probe"); then
     echo "SSH probe $2 failed: $probe" >&2

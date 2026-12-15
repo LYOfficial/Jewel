@@ -285,6 +285,14 @@ impl Store {
             // Invalidate the attempt in this transaction. A rapid re-grant must
             // never revive an old checkout token, lease or pending Git publish.
             sqlx::query(
+                "DELETE FROM takeover_workspaces WHERE attempt IN (
+                SELECT attempt FROM agent_dispatch WHERE worker=? AND delegated_by=?)",
+            )
+            .bind(server)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
                 "UPDATE jobs SET state='cancelled',error='worker access revoked',
                 finished_at=CURRENT_TIMESTAMP,heartbeat_at=NULL
                 WHERE runner_server_id=? AND delegated_by=? AND state='running'",

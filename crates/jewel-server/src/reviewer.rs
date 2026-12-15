@@ -119,6 +119,9 @@ async fn review(store: &Store, c: &ReviewClaim) -> Result<()> {
     let run = c.run_id.clone();
     let source_ref = pr.source_branch.clone();
     let target_ref = pr.target_branch.clone();
+    // A single Agent's plan is a copy of its entire prompt, including private
+    // handoff notes. Never forward it, even when reviewing older checkpoints.
+    let include_plan = task.mode == "group" && store.run_takeover(&c.run_id).await?.is_none();
     let (diff, plan, usage, conventions) = tokio::task::spawn_blocking(move || -> Result<_> {
         let diff = diff_branches(&dir, &source_ref, &target_ref, 192 * 1024)?;
         ensure!(
@@ -132,7 +135,9 @@ async fn review(store: &Store, c: &ReviewClaim) -> Result<()> {
             manifest["business_commit"] == source && manifest["run_id"] == run,
             "wrong checkpoint"
         );
-        let plan = read_blob(&dir, &checkpoint, "plan.md", 64 * 1024)?;
+        let plan = include_plan
+            .then(|| read_blob(&dir, &checkpoint, "plan.md", 64 * 1024))
+            .transpose()?;
         let usage: Value =
             serde_json::from_str(&read_blob(&dir, &checkpoint, "usage.json", 4096)?)?;
         let conventions = match read_blob(&dir, &diff.target_oid, "AGENTS.md", 32 * 1024) {

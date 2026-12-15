@@ -1,0 +1,107 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.j-workspace {
+  margin: auto;
+  width: min(1380px, 96vw);
+  max-width: none;
+  max-height: 94dvh;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  color: var(--text);
+  background: var(--card);
+  box-shadow: 0 20px 80px rgb(0 0 0 / 22%);
+  overflow: hidden;
+}
+.j-workspace[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.j-workspace::backdrop {
+  background: rgb(10 19 42 / 50%);
+  backdrop-filter: blur(4px);
+}
+.j-workspace-body {
+  display: grid;
+  grid-template-columns: minmax(180px, 19%) minmax(0, 1fr) minmax(245px, 23%);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  accent-color: var(--brand);
+}
+.j-workspace-body nav,
+.j-workspace-body aside {
+  min-width: 0;
+  max-height: 72dvh;
+  overflow: auto;
+}
+.j-workspace-body nav {
+  border-right: 1px solid var(--line);
+  padding: 8px;
+  background: var(--bg2);
+}
+.j-workspace-body aside {
+  border-left: 1px solid var(--line);
+}
+.j-workspace-body h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 8px 0;
+}
+.j-workspace-body nav h3 {
+  padding: 8px;
+  color: var(--muted);
+}
+.j-workspace-body svg {
+  flex: none;
+}
+.j-workspace-body aside label {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.j-workspace-body aside .j-input {
+  font-weight: 400;
+}
+.j-workspace-body .j-tree-row {
+  min-width: 0;
+}
+.j-workspace-body .cm-editor .cm-scroller {
+  height: clamp(230px, 46dvh, 500px);
+}
+@media (width < 1000px) {
+  .j-workspace-body {
+    grid-template-columns: minmax(160px, 24%) minmax(0, 1fr);
+  }
+  .j-workspace-body aside {
+    grid-column: 1/-1;
+    border-left: none;
+    border-top: 1px solid var(--line);
+    max-height: none;
+  }
+}
+@media (width < 820px) {
+  .j-workspace {
+    width: 100%;
+    max-height: 100dvh;
+    border-radius: 0;
+  }
+  .j-workspace-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .j-workspace-body nav {
+    max-height: 21dvh;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+  }
+  .j-workspace button {
+    min-height: 42px;
+  }
+  .j-workspace .j-input {
+    font-size: 16px;
+  }
+  .j-workspace-body .cm-editor .cm-scroller {
+    height: 36dvh;
+  }
+}

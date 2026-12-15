@@ -14,11 +14,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, watch, Mutex};
 
 mod compose;
 mod engine;
 mod runtime;
+mod workspace;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest<T = serde_json::Value> {
@@ -94,6 +95,9 @@ pub struct ExecCancelRequest {
 pub struct ExecCancelResponse {
     pub session_id: String,
     pub cancelled: bool,
+    /// Older workers acknowledged only receipt of the cancellation request.
+    #[serde(default)]
+    pub stopped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,7 +119,7 @@ struct ExecSession {
     cancel: Mutex<Option<oneshot::Sender<()>>>,
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
-    status: Arc<Mutex<Option<i32>>>,
+    status: watch::Receiver<Option<i32>>,
 }
 
 // Dropping a command future (timeout, cancellation, expired deployment lease)
@@ -132,18 +136,27 @@ impl CommandGroup {
         let group = Self(child.id());
         Ok((child, group))
     }
+
+    fn stop(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(id) = self.0.take() {
+            use nix::{
+                errno::Errno,
+                sys::signal::{killpg, Signal},
+                unistd::Pid,
+            };
+            match killpg(Pid::from_raw(id as i32), Signal::SIGKILL) {
+                Ok(()) | Err(Errno::ESRCH) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for CommandGroup {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(id) = self.0.take() {
-            use nix::{
-                sys::signal::{killpg, Signal},
-                unistd::Pid,
-            };
-            let _ = killpg(Pid::from_raw(id as i32), Signal::SIGKILL);
-        }
+        let _ = self.stop();
     }
 }
 
@@ -172,6 +185,26 @@ async fn start_exec_session(
     start_session(request, None).await
 }
 
+async fn drain_exec_output(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    output: Arc<Mutex<Vec<u8>>>,
+) -> io::Result<()> {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let size = match pipe.read(&mut buffer).await {
+            Ok(0) => return Ok(()),
+            Ok(size) => size,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        // Continue draining after the capture limit so writers cannot block.
+        let mut output = output.lock().await;
+        let remaining = LIMIT - output.len();
+        output.extend_from_slice(&buffer[..size.min(remaining)]);
+    }
+}
+
 async fn start_session(
     request: ExecSpawnRequest,
     task: Option<Vec<u8>>,
@@ -192,7 +225,7 @@ async fn start_session(
     if let Some(cwd) = request.cwd.as_deref() {
         command.current_dir(cwd);
     }
-    let (mut child, group) = CommandGroup::spawn(&mut command)?;
+    let (mut child, mut group) = CommandGroup::spawn(&mut command)?;
     if let Some(input) = task {
         let mut pipe = child
             .stdin
@@ -203,67 +236,39 @@ async fn start_session(
             .map_err(|_| CommandExecutionError::Timeout)?
             .map_err(CommandExecutionError::Spawn)?;
     }
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| NodeRequestError::InvalidParams("missing stdout pipe".into()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| NodeRequestError::InvalidParams("missing stderr pipe".into()))?;
     let (cancel_sender, mut cancel_receiver) = oneshot::channel();
     let stdout = Arc::new(Mutex::new(Vec::new()));
     let stderr = Arc::new(Mutex::new(Vec::new()));
-    let status = Arc::new(Mutex::new(None));
-    let stdout_task = if let Some(mut pipe) = stdout_pipe {
-        let output = stdout.clone();
-        Some(tokio::spawn(async move {
-            let mut buffer = [0_u8; 16 * 1024];
-            while let Ok(size) = pipe.read(&mut buffer).await {
-                if size == 0 {
-                    break;
-                }
-                let mut output = output.lock().await;
-                if output.len() < 16 * 1024 * 1024 {
-                    let remaining = 16 * 1024 * 1024 - output.len();
-                    output.extend_from_slice(&buffer[..size.min(remaining)]);
-                }
-            }
-        }))
-    } else {
-        None
-    };
-    let stderr_task = if let Some(mut pipe) = stderr_pipe {
-        let output = stderr.clone();
-        Some(tokio::spawn(async move {
-            let mut buffer = [0_u8; 16 * 1024];
-            while let Ok(size) = pipe.read(&mut buffer).await {
-                if size == 0 {
-                    break;
-                }
-                let mut output = output.lock().await;
-                if output.len() < 16 * 1024 * 1024 {
-                    let remaining = 16 * 1024 * 1024 - output.len();
-                    output.extend_from_slice(&buffer[..size.min(remaining)]);
-                }
-            }
-        }))
-    } else {
-        None
-    };
-    let wait_status = status.clone();
+    let (finished, status) = watch::channel(None);
+    let stdout_task = tokio::spawn(drain_exec_output(stdout_pipe, stdout.clone()));
+    let stderr_task = tokio::spawn(drain_exec_output(stderr_pipe, stderr.clone()));
     let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(30_000));
     tokio::spawn(async move {
-        let code = tokio::select! {
-            result = child.wait() => result.ok().and_then(|value| value.code()).unwrap_or(-1),
-            _ = tokio::time::sleep(timeout) => -1,
-            _ = &mut cancel_receiver => -1,
+        let exited = tokio::select! {
+            result = child.wait() => Some(result),
+            _ = tokio::time::sleep(timeout) => None,
+            _ = &mut cancel_receiver => None,
         };
-        drop(group);
-        if child.id().is_some() {
-            let _ = child.kill().await;
+        // A closed watch without a final status means cleanup failed. Never
+        // acknowledge a reusable workspace on that path, even after a panic.
+        let signalled = group.stop();
+        let code = match exited {
+            Some(Ok(status)) => status.code().unwrap_or(-1),
+            None if child.kill().await.is_ok() => -1,
+            _ => return,
+        };
+        let drained = tokio::join!(stdout_task, stderr_task);
+        if signalled.is_ok() && matches!(drained, (Ok(Ok(())), Ok(Ok(())))) {
+            let _ = finished.send(Some(code));
         }
-        if let Some(task) = stdout_task {
-            let _ = task.await;
-        }
-        if let Some(task) = stderr_task {
-            let _ = task.await;
-        }
-        *wait_status.lock().await = Some(code);
     });
     let session_id = format!("{}-{}", std::process::id(), next_session_id());
     exec_sessions().lock().await.insert(
@@ -322,7 +327,15 @@ async fn poll_exec_session(request: ExecPollRequest) -> Result<ExecPollResponse,
     let stderr_after = usize::try_from(request.stderr_after)
         .map_err(|_| NodeRequestError::InvalidParams("stderr_after is too large".into()))?
         .min(stderr.len());
-    let status = *session.status.lock().await;
+    // Observe closure before reading the final value: send may race this poll.
+    let closed = session.status.has_changed().is_err();
+    let status = *session.status.borrow();
+    if closed && status.is_none() {
+        exec_sessions().lock().await.remove(&request.session_id);
+        return Err(NodeRequestError::InvalidParams(
+            "exec cleanup failed".into(),
+        ));
+    }
     let (out, stdout_next) = poll_text(&stdout, stdout_after, status.is_some());
     let (err, stderr_next) = poll_text(&stderr, stderr_after, status.is_some());
     let drained = stdout_next == stdout.len() as u64 && stderr_next == stderr.len() as u64;
@@ -358,9 +371,15 @@ async fn cancel_exec_session(
         .take()
         .map(|sender| sender.send(()).is_ok())
         .unwrap_or(false);
+    let mut status = session.status.clone();
+    tokio::time::timeout(Duration::from_secs(5), status.wait_for(Option::is_some))
+        .await
+        .map_err(|_| CommandExecutionError::Timeout)?
+        .map_err(|_| NodeRequestError::InvalidParams("exec cleanup failed".into()))?;
     Ok(ExecCancelResponse {
         session_id: request.session_id,
         cancelled,
+        stopped: true,
     })
 }
 
@@ -843,6 +862,7 @@ pub async fn node_info() -> NodeInfo {
 pub struct NodeConnection {
     workspace: Option<PathBuf>,
     runtime: Option<runtime::Runtime>,
+    handoff: workspace::Handoff,
 }
 
 impl NodeConnection {
@@ -916,6 +936,17 @@ impl NodeConnection {
     }
 
     pub async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
+        if matches!(
+            request.method.as_str(),
+            "workspace.attach" | "workspace.file" | "workspace.list"
+        ) {
+            return self.handoff.dispatch(self.workspace.as_deref(), request);
+        }
+        if request.method == "exec.cancel" {
+            let reply = dispatch_request(request).await;
+            self.handoff.stopped(&reply);
+            return reply;
+        }
         if request.method == "agent.child_diff" {
             let Some(repo) = self.workspace.as_ref().map(|path| path.join("repo")) else {
                 return invalid_params_response(request.id, "workspace required".into());
@@ -953,6 +984,9 @@ impl NodeConnection {
             };
         }
         if request.method == "agent.run" || request.method == "bench.run" {
+            if !self.handoff.idle() {
+                return invalid_params_response(request.id, "workspace already in use".into());
+            }
             let Some(root) = &self.workspace else {
                 return invalid_params_response(request.id, "workspace required".into());
             };
@@ -995,11 +1029,16 @@ impl NodeConnection {
                 timeout_ms: Some(600_000),
             };
             return match start_session(exec, Some(input)).await {
-                Ok(session) => RpcResponse {
-                    id: request.id,
-                    result: Some(serde_json::json!(session)),
-                    error: None,
-                },
+                Ok(session) => {
+                    if !bench && task["mode"] == "single" {
+                        self.handoff.started(session.session_id.clone());
+                    }
+                    RpcResponse {
+                        id: request.id,
+                        result: Some(serde_json::json!(session)),
+                        error: None,
+                    }
+                }
                 Err(_) => invalid_params_response(request.id, "agent launch failed".into()),
             };
         }
@@ -2814,9 +2853,10 @@ mod tests {
     async fn exec_session_streams_output_and_can_be_cancelled() {
         #[cfg(windows)]
         let argv = vec![
-            "cmd".to_owned(),
-            "/C".to_owned(),
-            "<nul set /p =first & ping 127.0.0.1 -n 20 >nul & <nul set /p =second".to_owned(),
+            "powershell.exe".to_owned(),
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            "[Console]::Write('first'); Start-Sleep 20; [Console]::Write('second')".to_owned(),
         ];
         #[cfg(not(windows))]
         let argv = vec![
@@ -2858,6 +2898,7 @@ mod tests {
         })
         .await
         .expect("first output must stream before the process exits");
+        let session = exec_sessions().lock().await[&poll.session_id].clone();
         let cancelled = dispatch_request(RpcRequest {
             id: 22,
             method: "exec.cancel".into(),
@@ -2867,6 +2908,131 @@ mod tests {
         let cancelled: ExecCancelResponse =
             serde_json::from_value(cancelled.result.unwrap()).unwrap();
         assert!(cancelled.cancelled);
+        assert!(cancelled.stopped);
+        assert_eq!(*session.status.borrow(), Some(-1));
+        assert!(!exec_sessions().lock().await.contains_key(&poll.session_id));
+        let legacy: ExecCancelResponse = serde_json::from_value(serde_json::json!({
+            "session_id": poll.session_id, "cancelled": true
+        }))
+        .unwrap();
+        assert!(!legacy.stopped);
+    }
+
+    #[tokio::test]
+    async fn cancellation_requires_a_final_status_even_if_the_signal_was_delivered() {
+        for complete in [false, true] {
+            let session_id = format!("drain-{}", next_session_id());
+            let (cancel, requested) = oneshot::channel();
+            let (done, status) = watch::channel(None);
+            exec_sessions().lock().await.insert(
+                session_id.clone(),
+                Arc::new(ExecSession {
+                    cancel: tokio::sync::Mutex::new(Some(cancel)),
+                    stdout: Default::default(),
+                    stderr: Default::default(),
+                    status,
+                }),
+            );
+            let pending = tokio::spawn(cancel_exec_session(ExecCancelRequest { session_id }));
+            requested.await.unwrap();
+            assert!(!pending.is_finished());
+            if complete {
+                done.send(Some(-1)).unwrap();
+            }
+            drop(done);
+            assert_eq!(pending.await.unwrap().is_ok_and(|r| r.stopped), complete);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_times_out_without_a_stop_receipt_and_cannot_be_replayed() {
+        let session_id = format!("timeout-{}", next_session_id());
+        let (cancel, requested) = oneshot::channel();
+        let (done, status) = watch::channel(None);
+        exec_sessions().lock().await.insert(
+            session_id.clone(),
+            Arc::new(ExecSession {
+                cancel: tokio::sync::Mutex::new(Some(cancel)),
+                stdout: Default::default(),
+                stderr: Default::default(),
+                status,
+            }),
+        );
+        let request = ExecCancelRequest { session_id };
+        let start = tokio::time::Instant::now();
+        let result = cancel_exec_session(request.clone()).await;
+        requested.await.unwrap();
+        assert!(matches!(
+            result,
+            Err(NodeRequestError::Command(CommandExecutionError::Timeout))
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(done.send(Some(-1)).is_err());
+        assert!(cancel_exec_session(request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn broken_output_reader_is_not_eof() {
+        struct Broken;
+        impl tokio::io::AsyncRead for Broken {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+        }
+        let output = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let pipe = (&b"partial"[..]).chain(Broken);
+        let error = drain_exec_output(pipe, output.clone()).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(*output.lock().await, b"partial");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_closes_descendant_pipes_on_cancellation_and_normal_exit() {
+        for cancel in [true, false] {
+            // The background sleep inherits both descriptors. Killing only the
+            // direct child would keep the readers open well past the deadline.
+            let end = if cancel { "wait" } else { "exit 7" };
+            let started = start_exec_session(ExecSpawnRequest {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("sleep 20 & printf out; printf err >&2; {end}"),
+                ],
+                env: Default::default(),
+                cwd: None,
+                timeout_ms: Some(30_000),
+            })
+            .await
+            .unwrap();
+            let session = exec_sessions().lock().await[&started.session_id].clone();
+            let mut status = session.status.clone();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                if cancel {
+                    while session.stderr.lock().await.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    status.wait_for(Option::is_some).await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            let response = cancel_exec_session(ExecCancelRequest {
+                session_id: started.session_id,
+            })
+            .await
+            .unwrap();
+            assert!(response.stopped);
+            assert_eq!(response.cancelled, cancel);
+            assert_eq!(*status.borrow(), Some(if cancel { -1 } else { 7 }));
+            assert_eq!(*session.stdout.lock().await, b"out");
+            assert_eq!(*session.stderr.lock().await, b"err");
+        }
     }
 
     #[test]

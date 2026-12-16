@@ -430,7 +430,7 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     invalid = '.jewel/workflows/ref.yml'
     missing = '.jewel/workflows/axis.yml'
     for path, text in [(ci, workflow), (docs, workflow.replace('**/*.py', 'docs/**')),
-                       (other, workflow.replace('pull_request:', 'push:')),
+                       (other, workflow.replace("  pull_request:\n    paths: ['**/*.py']\n", '')),
                        (invalid, workflow.replace('checkout@v7', 'checkout@v7\n        with: {ref: main}')),
                        (missing, workflow.replace('matrix.variant', 'matrix.missing')),
                        (bad, workflow.replace('paths:', 'typo:'))]:

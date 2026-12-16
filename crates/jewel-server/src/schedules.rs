@@ -38,7 +38,7 @@ fn plan(target: &Target, path: &str) -> Result<Option<Plan>, String> {
     }))
 }
 
-fn authorized(auth: &server_access::Session) -> bool {
+pub(super) fn authorized(auth: &server_access::Session) -> bool {
     auth.as_ref()
         .is_some_and(|u| u.is_superadmin && u.user.kind == "human")
 }

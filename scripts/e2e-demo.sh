@@ -573,6 +573,34 @@ assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out 
 done
 echo "schedule: one UTC slot, pinned SSH matrix and dependent report after timer removal OK"
 
+push_api="$BASE_URL/api/v1/runs/$run_id/pushes"
+push_body=$(printf '%s' "$schedule" | python3 -c 'import json,sys; print(json.dumps(dict(json.load(sys.stdin),watch="ci/health")))')
+grant=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$push_body" "$push_api" | json_field '["id"]')
+demo_git fetch -q "$git_url" main
+push_oid=$(git -C "$demo_dir" -c user.name=Demo -c user.email=demo@localhost commit-tree 'FETCH_HEAD^{tree}' -p "$revision" -m 'Check branch creation')
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Bearer $session" \
+  GIT_TERMINAL_PROMPT=0 git -C "$demo_dir" push -q "$git_url" "$push_oid:refs/heads/ci/health"
+i=0
+while :; do
+  jobs=$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/jobs" | python3 -c 'import json,sys
+rows=[j for j in json.load(sys.stdin)["items"] if j.get("push_oid")]
+if rows:
+    assert len(rows)==3 and all(j["trust_level"]=="presubmit" and j["push_oid"]==sys.argv[1] and j["push_branch"]=="ci/health" for j in rows)
+    assert sum(bool(json.loads(j["needs"])) for j in rows)==1
+    print(json.dumps(dict(items=sorted(rows,key=lambda j:bool(json.loads(j["needs"]))))))' "$push_oid")
+  [ -z "$jobs" ] || break
+  i=$((i + 1)); [ "$i" -lt 30 ] || fail "${LINENO:-1}"
+  sleep 1
+done
+curl -fsS -X POST -H "Authorization: Bearer $session" "$push_api/$grant/stop" | grep -q '"stopped":true'
+for index in 0 1 2; do
+  wait_job "$index"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$push_oid" "$index"
+done
+echo "push: authenticated branch creation, pinned SSH matrix and dependent report OK"
+
 postsubmit=$(python3 - "$revision" "$worker_id" <<'PY'
 import json, sys
 workflow = '''name: Postsubmit
@@ -801,7 +829,7 @@ PY
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
-assert values["jewel_jobs_total"]=="18" and values["jewel_deployments_total"]=="2", values
+assert values["jewel_jobs_total"]=="21" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values

@@ -1271,6 +1271,78 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     page.close()
     print('Schedules: admin only, stale preview, UTC, unique path, pinned jobs, busy skip, changed definition and removal OK')
 
+    endpoint = f'runs/{run}/pushes'
+    body = dict(branch='main', revision=git('rev-parse', 'HEAD'), path=path, watch='feature/login')
+    for token in (user, manager, fixture['STATIC']):
+        api(endpoint, token=token, status=403)
+        api(endpoint, body, token, 403)
+    page = admin_page.context.new_page()
+    page.goto(base + '/#/run/' + run)
+    panel = page.locator('.j-pushes')
+    panel.get_by_role('button', name=m['pushWorkflows']).click()
+    expect(panel).to_contain_text(body['revision'])
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        branch = panel.get_by_label(messages['watchBranch'])
+        start = panel.get_by_role('button', name=messages['enablePush'].format(3))
+        branch.fill('main')
+        expect(start).to_be_disabled()
+        branch.fill(body['watch'])
+        expect(start).to_be_enabled()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.once('dialog', lambda d: d.dismiss())
+    start.click()
+    assert not api(endpoint, token=admin)['grants']
+    page.on('dialog', lambda d: d.accept())
+    body['revision'] = advance()
+    start.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['pushConflict'])
+    expect(panel).to_contain_text(body['revision'])
+    start.click()
+    expect(panel).to_contain_text(m['pushWaiting'])
+    entry, = api(endpoint, token=admin)['grants']
+    assert all(entry[k] == v for k, v in body.items())
+    stop = endpoint + '/' + entry['id'] + '/stop'
+    api(stop, {}, user, 403)
+    api(initial + '/pushes', body, admin, 409)
+    # The repository owner and static automation can push but cannot spend
+    # the administrator's worker grant. Use the same branch for all three.
+    def push(token):
+        env = dict(os.environ, GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraHeader',
+                   GIT_CONFIG_VALUE_0='Authorization: Bearer ' + token, GIT_TERMINAL_PROMPT='0')
+        subprocess.run(['git', '-C', work, 'push', '-q', base + '/git/alice/demo.git',
+                        'HEAD:refs/heads/' + body['watch']], env=env, check=True, timeout=20)
+
+    for token in (user, fixture['STATIC'], admin):
+        (work / 'health.py').write_text(secrets.token_hex(10), encoding='utf8')
+        git('add', 'health.py')
+        git('commit', '-qm', 'check writer')
+        push(token)
+    tip = git('rev-parse', 'HEAD')
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        assert db.execute('SELECT new_oid FROM pending_pushes WHERE grant_id=?', (entry['id'],)).fetchall() == [(tip,)]
+    deadline = time.monotonic() + 15
+    while api(endpoint, token=admin)['grants'][0]['last_oid'] != tip:
+        assert time.monotonic() < deadline
+        time.sleep(.2)
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel).to_contain_text(m['scheduleQueued'])
+    expect(panel).to_contain_text(tip[:8])
+    panel.get_by_role('button', name=m['remove']).click()
+    expect(start).to_be_enabled()
+    api(stop, {}, admin, 404)
+    page.reload()
+    jobs = page.get_by_role('button').filter(has_text=m['pushVersion'])
+    expect(jobs).to_have_count(3)
+    jobs.first.click()
+    expect(page.locator('code').filter(has_text=tip)).to_be_visible()
+    assert not api(f'runs/{run}/jobs?limit=25', token=user)['items']
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.close()
+    print('Push: trilingual preview, confirmation, admin writer isolation, pinned history, stale grant and removal OK')
+
 
 def check_notifications(directory, base, member, admin, user, manager, run, extra, job):
     api('notifications', token=fixture['STATIC'], status=403)

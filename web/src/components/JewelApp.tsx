@@ -158,6 +158,8 @@ type Job = {
   dispatch_oid?: string;
   run_oid?: string;
   schedule_oid?: string;
+  push_oid?: string;
+  push_branch?: string;
   scheduled_at?: number;
   state_version: number;
   max_attempts: number;
@@ -476,6 +478,7 @@ function jobMeta(job: Job, { tr, term }: Translator) {
     if (job.dispatch_oid) parts.unshift(`${tr("manualWorkflow")} · ${job.dispatch_oid.slice(0, 8)}`);
     if (job.run_oid) parts.unshift(`${tr("runBaseline")} · ${job.run_oid.slice(0, 8)}`);
     if (job.schedule_oid) parts.unshift(`${tr("scheduledVersion")} · ${job.schedule_oid.slice(0, 8)}`);
+    if (job.push_oid) parts.unshift(`${tr("pushVersion")} · ${job.push_branch} · ${job.push_oid.slice(0, 8)}`);
     const values = Object.entries(matrix).map(([key, value]) => key + "=" + value);
     if (values.length) parts.push(values.join(" · "));
     parts.push(term(job.trust_level));
@@ -1363,6 +1366,179 @@ function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
   );
 }
 
+type PushPreview = WorkflowPreview & {
+  unavailable?: boolean;
+  grants: {
+    id: string;
+    path: string;
+    watch: string;
+    paused: boolean;
+    last_oid: string | null;
+    outcome: string | null;
+  }[];
+};
+
+function PushWorkflows({ api, run }: { api: Api; run: string }) {
+  const { tr, diagnostic } = useLanguage();
+  const [open, setOpen] = useState(false);
+  const [version, reload] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [watch, setWatch] = useState("");
+  const [error, setError] = useFeedback();
+  const url = `/api/v1/runs/${encodeURIComponent(run)}/pushes`;
+  const { value, error: readError } = useResource<PushPreview>(api, open ? url : undefined, version);
+  const button = "j-btn j-btn-sm max-[820px]:min-h-11";
+  function refresh() {
+    setError(null);
+    reload((v) => v + 1);
+  }
+  async function change(path: string, branch: string, id?: string) {
+    if (!value || busy || !window.confirm(tr(id ? "confirmStopPush" : "confirmPush", branch, path))) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
+        method: "POST",
+        body: id ? undefined : JSON.stringify({ branch: value.branch, revision: value.revision, path, watch: branch }),
+        signal: AbortSignal.timeout(30000),
+      });
+    } catch (e) {
+      const status = e instanceof ApiError ? e.status : 0;
+      setError(
+        status === 409
+          ? "pushConflict"
+          : status === 403
+            ? "checksForbidden"
+            : status === 400
+              ? "pushInvalid"
+              : "pushUnconfirmed",
+      );
+    } finally {
+      setBusy(false);
+      reload((v) => v + 1);
+    }
+  }
+  return (
+    <section className="j-pushes j-divider border-b px-[18px] py-2 text-[13px] [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          className={button}
+          aria-expanded={open}
+          disabled={busy}
+          onClick={() => {
+            setOpen(!open);
+            refresh();
+          }}
+        >
+          <Icon name="branch" size={15} />
+          {tr("pushWorkflows")}
+        </button>
+        {open && (
+          <button
+            className={`${button} max-[820px]:min-w-11`}
+            aria-label={tr("refresh")}
+            disabled={busy || (!value && !readError)}
+            onClick={refresh}
+          >
+            <Icon name="rotate" size={15} />
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="space-y-2 py-2" aria-busy={busy}>
+          {(error || readError) && (
+            <p role="alert" className="text-[var(--warn)]">
+              {error || readError}
+            </p>
+          )}
+          {!value && !readError && <p role="status">{tr("loadingDetails")}</p>}
+          {value && (
+            <>
+              <p className="j-muted text-xs leading-5">
+                {tr("pushHint")}{" "}
+                {value.unavailable ? (
+                  tr("workflowNoBranch")
+                ) : (
+                  <code>
+                    {value.branch} · {value.revision}
+                  </code>
+                )}
+              </p>
+              {value.grants.map((s) => (
+                <div key={s.id} className="j-divider flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+                  <div className="min-w-0">
+                    <code>
+                      {s.watch} · {s.path}
+                    </code>
+                    <p role="status" className="j-muted text-xs">
+                      {s.last_oid && `${s.last_oid.slice(0, 8)} · `}
+                      {tr(
+                        s.paused
+                          ? "pushPaused"
+                          : s.outcome === "queued"
+                            ? "scheduleQueued"
+                            : s.outcome === "filtered"
+                              ? "pushFiltered"
+                              : s.outcome === "unavailable"
+                                ? "pushUnavailable"
+                                : "pushWaiting",
+                      )}
+                    </p>
+                  </div>
+                  <button className={button} disabled={busy} onClick={() => change(s.path, s.watch, s.id)}>
+                    {tr("remove")}
+                  </button>
+                </div>
+              ))}
+              {!value.unavailable && !value.items.length && <p>{tr("noPushWorkflows")}</p>}
+              {value.items.some((f) => f.jobs) && (
+                <label className="block">
+                  {tr("watchBranch")}
+                  <input
+                    className="j-input mt-1 w-full min-w-0 font-mono"
+                    value={watch}
+                    maxLength={255}
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    placeholder="feature/login"
+                    disabled={busy}
+                    onChange={(e) => {
+                      setWatch(e.target.value);
+                      setError(null);
+                    }}
+                  />
+                </label>
+              )}
+              {value.items.map((f) => (
+                <div key={f.path} className="j-divider flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+                  <code className="min-w-0">{f.path}</code>
+                  {f.reason ? (
+                    <span className="text-[var(--warn)]">{diagnostic(f.reason)}</span>
+                  ) : (
+                    <button
+                      className={button}
+                      disabled={
+                        busy ||
+                        !watch.trim() ||
+                        watch === value.branch ||
+                        watch === "main" ||
+                        value.grants.some((s) => s.watch === watch && s.path === f.path)
+                      }
+                      onClick={() => change(f.path, watch)}
+                    >
+                      {tr("enablePush", f.jobs!)}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function ManualWorkflows({ api, run, refresh }: { api: Api; run: string; refresh: () => Promise<void> }) {
   const { tr, diagnostic } = useLanguage();
   const [open, setOpen] = useState(false);
@@ -1740,7 +1916,7 @@ function WorkflowJobs({
                 )}
                 {selected === job.id && (
                   <>
-                    {(job.merge_oid || job.dispatch_oid || job.run_oid || job.schedule_oid) && (
+                    {(job.merge_oid || job.dispatch_oid || job.run_oid || job.schedule_oid || job.push_oid) && (
                       <p className="mt-2 text-xs text-[var(--muted)]">
                         {tr(
                           job.merge_oid
@@ -1749,10 +1925,12 @@ function WorkflowJobs({
                               ? "runBaseline"
                               : job.schedule_oid
                                 ? "scheduledVersion"
-                                : "manualWorkflow",
+                                : job.push_oid
+                                  ? "pushVersion"
+                                  : "manualWorkflow",
                         )}{" "}
                         <code className="break-all">
-                          {job.merge_oid ?? job.dispatch_oid ?? job.run_oid ?? job.schedule_oid}
+                          {job.merge_oid ?? job.dispatch_oid ?? job.run_oid ?? job.schedule_oid ?? job.push_oid}
                         </code>
                         {job.scheduled_at && ` · ${time(new Date(job.scheduled_at * 1000).toISOString())}`}
                       </p>
@@ -2916,6 +3094,7 @@ function RunDetailPage({
       <WorkflowJobs key={initialJob} history={history} api={api} initial={initialJob} refresh={refreshTakeover}>
         {(admin || workers.length > 0) && <ManualWorkflows api={api} run={run.id} refresh={refreshTakeover} />}
         {admin && <WorkflowSchedules api={api} run={run.id} />}
+        {admin && <PushWorkflows api={api} run={run.id} />}
       </WorkflowJobs>
       {editing && (
         <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>

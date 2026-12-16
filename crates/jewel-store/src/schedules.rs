@@ -56,7 +56,7 @@ pub struct WorkflowSchedule {
 
 type ScheduledPlan<'a> = (&'a str, &'a [(&'a str, CreateJobInput<'a>)]);
 
-async fn admin(tx: &mut Transaction<'_, Sqlite>) -> Result<String, StoreError> {
+pub(super) async fn admin(tx: &mut Transaction<'_, Sqlite>) -> Result<String, StoreError> {
     let actor = audit_actor();
     if !sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND is_superadmin AND kind='human')",
@@ -70,7 +70,7 @@ async fn admin(tx: &mut Transaction<'_, Sqlite>) -> Result<String, StoreError> {
     Ok(actor)
 }
 
-async fn audit(
+pub(super) async fn audit(
     tx: &mut Transaction<'_, Sqlite>,
     event: serde_json::Value,
 ) -> Result<(), StoreError> {

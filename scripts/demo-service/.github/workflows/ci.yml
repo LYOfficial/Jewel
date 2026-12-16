@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: Health checks
 on:
+  push:
+    paths: ['health.py']
   pull_request:
     paths: ['**/*.py']
   workflow_dispatch:

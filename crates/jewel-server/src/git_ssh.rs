@@ -122,18 +122,27 @@ impl Drop for Seed {
 
 // Share receive policy across SSH and Smart HTTP. Recheck at RPC time, not
 // just when advertising. A freshly initialized branch can be seeded once.
-pub async fn pack(repo: &FsPath, command: &str) -> Result<(TokioCommand, Option<Seed>)> {
+pub async fn pack(
+    repo: &FsPath,
+    command: &str,
+    hook: Option<pushes::Hook>,
+) -> Result<(TokioCommand, Option<Seed>)> {
     let mut guard = None;
     let mut git = TokioCommand::new("git");
     git.args([
         "-c",
         "transfer.hideRefs=refs/jewel/",
         "-c",
+        "transfer.hideRefs=refs/replace/",
+        "-c",
         "receive.fsckObjects=true",
         "-c",
         "receive.maxInputSize=1g",
     ]);
     if command == "receive-pack" {
+        if let Some(hook) = hook {
+            hook.attach(&mut git)?;
+        }
         let head = default_ref(repo)?;
         if head != "refs/heads/main" {
             git.args(["-c", "receive.hideRefs=refs/heads/main"]);
@@ -339,6 +348,14 @@ impl server::Handler for Client {
         let Ok(repo) = browse_repository_path(owner, name) else {
             return session.channel_failure(id);
         };
+        let hook = if cmd == "receive-pack" {
+            let Ok(hook) = pushes::Hook::load(&self.store, owner, name, user, "ssh").await else {
+                return session.channel_failure(id);
+            };
+            hook
+        } else {
+            None
+        };
         let Some(channel) = self.channel.take().filter(|c| c.id() == id) else {
             return session.channel_failure(id);
         };
@@ -347,7 +364,7 @@ impl server::Handler for Client {
         self.task = Some(AbortOnDrop(tokio::spawn(async move {
             let (mut rx, tx) = channel.split();
             let work = async {
-                let (mut process, _guard) = pack(&repo, cmd).await?;
+                let (mut process, _guard) = pack(&repo, cmd, hook).await?;
                 if v2 {
                     process.env("GIT_PROTOCOL", "version=2");
                 }

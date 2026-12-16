@@ -50,6 +50,7 @@ mod probes;
 pub use oauth::{OAuthClient, ProviderProfile};
 pub use probes::{ProbeFailure, ProbeSample};
 mod proxy;
+pub mod pushes;
 pub use models::ModelSelection;
 pub use proxy::ProxyRoute;
 mod releases;
@@ -373,6 +374,10 @@ pub struct JobRecord {
     pub run_oid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_at: Option<i64>,
     pub workflow_name: String,
@@ -809,6 +814,7 @@ impl Store {
                 .await?;
         }
         schedules::migrate(&pool, &job_columns).await?;
+        pushes::migrate(&pool, &job_columns).await?;
         // SQLite RETURNING precedes AFTER triggers. Writers returning a job inline
         // increment explicitly; this covers bulk recovery, expiry and revocations.
         sqlx::query(
@@ -7127,6 +7133,88 @@ mod tests {
             2
         );
         reopened.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn push_receipt_survives_restart_rollback_and_duplicate_delivery(
+    ) -> Result<(), StoreError> {
+        use pushes::{record, Outcome};
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)").execute(store.pool()).await?;
+        let rev = "a".repeat(40);
+        let tip = "b".repeat(40);
+        let digest = "a".repeat(64);
+        let grant = with_request_actor(
+            "admin".into(),
+            store.enable_push("run", "main", &rev, "ci.yml", &digest, "topic"),
+        )
+        .await?;
+        assert!(store.push_ids("acme", "api", "other").await?.is_empty());
+        let ids = store.push_ids("acme", "api", "admin").await?;
+        assert_eq!(ids, [grant.id]);
+        let updates = std::collections::HashMap::from([("topic".to_owned(), (rev, tip.clone()))]);
+        let receive = |receipt| record(&path, &ids, receipt, "http", &updates);
+        receive("one").await?;
+        receive("one").await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let events = store.pending_pushes().await?;
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        let build = |key| CreateJobInput {
+            run_id: "run",
+            workflow_name: "ci.yml",
+            job_key: key,
+            trust_level: "presubmit",
+            commands: r#"[["true"]]"#,
+            needs: "[]",
+            matrix: "{}",
+            env: "{}",
+            step_env: "[]",
+            required_labels: "[]",
+            runner_server_id: None,
+            skipped: false,
+            max_attempts: 1,
+            timeout_minutes: 30,
+            workflow_timeout_minutes: 360,
+        };
+        let jobs = [("one", build("test")), ("two", build("build"))];
+        let fire = || store.finish_push(event, Outcome::Queue(&jobs));
+        sqlx::query("CREATE TRIGGER fail_push BEFORE INSERT ON audit_log WHEN NEW.event LIKE '%push.processed%' BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+        assert!(fire().await.is_err());
+        assert!(store.jobs_for_run("run").await?.is_empty());
+        assert_eq!(store.pending_pushes().await?, events);
+        sqlx::query("DROP TRIGGER fail_push")
+            .execute(store.pool())
+            .await?;
+        let (a, b) = tokio::join!(fire(), fire());
+        a?;
+        b?;
+        receive("one").await?;
+        assert!(store.pending_pushes().await?.is_empty());
+        let rows = store.jobs_for_run("run").await?;
+        assert_eq!(rows.len(), 2);
+        for job in rows {
+            assert_eq!(job.push_oid.as_ref(), Some(&tip));
+            assert_eq!(job.push_branch.as_deref(), Some("topic"));
+            assert!(store.is_workflow_check(&job.id).await?);
+        }
+        receive("two").await?;
+        let stale = &store.pending_pushes().await?[0];
+        sqlx::raw_sql("UPDATE users SET is_superadmin=0; UPDATE users SET is_superadmin=1;")
+            .execute(store.pool())
+            .await?;
+        store.finish_push(stale, Outcome::Queue(&jobs)).await?;
+        receive("three").await?;
+        assert!(store.pending_pushes().await?.is_empty());
+        assert_eq!(
+            store.push_grants("run").await?[0].outcome.as_deref(),
+            Some("revoked")
+        );
+        store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
     }

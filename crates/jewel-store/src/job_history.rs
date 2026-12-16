@@ -54,6 +54,10 @@ pub struct JobSummary {
     run_oid: Option<String>,
     schedule_oid: Option<String>,
     scheduled_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    push_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    push_branch: Option<String>,
 }
 
 macro_rules! history {
@@ -130,7 +134,7 @@ impl Store {
             "SELECT j.id,j.run_id,j.workflow_name,j.job_key,j.needs,j.matrix,j.state,j.state_version,
                 j.trust_level,j.runner_server_id,j.error,j.attempts,j.max_attempts,j.timeout_minutes,
                 j.workflow_deadline,j.attempt_deadline,j.created_at,j.started_at,j.finished_at,
-                j.merge_oid,j.dispatch_oid,j.run_oid,j.schedule_oid,j.scheduled_at
+                j.merge_oid,j.dispatch_oid,j.run_oid,j.schedule_oid,j.scheduled_at,j.push_oid,j.push_branch
              FROM workflow_job_details j JOIN (
                 SELECT id FROM filtered ", $range, " LIMIT ?4
              ) page ON page.id=j.id ORDER BY j.created_at DESC,j.id DESC"

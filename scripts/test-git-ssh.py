@@ -151,6 +151,14 @@ def personal_tokens(data, admin, repository, root, http, sha, git):
     for extra in (dict(username='jewel[reviewer]'), dict(scope='../../'), dict(scope='main/'), dict(days=31)):
         api(bots, dict(spec, **extra), admin, 400)
     bot = api(bots, spec, admin, 201)
+    for name in ('build-bot', 'Build-Bot'):
+        api('organizations', dict(name='Build', slug=name), admin, 400)
+        api('repositories', dict(owner=name, name='occupied'), admin, 400)
+        assert not (data / 'repos' / name / 'occupied.git').exists()
+        api('users', dict(username=name, display_name='Human'), admin, 400)
+    api('users', dict(username='ADMIN', display_name='Collision', kind='agent'), admin, 400)
+    api('auth/change-password', dict(username='Build-Bot', password=secrets.token_hex(20)), admin, 409)
+    print('Agent namespace: case-insensitive organization, repository, user and rename conflicts rejected OK')
     api(bots, spec, admin, 409)
     api(bots, token=bot['token'], status=401)
     api('bootstrap', token=bot['token'], status=401)

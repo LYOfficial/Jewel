@@ -59,20 +59,22 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(StoreError::NotFound)?;
-        // Never repurpose a human, system identity, or an existing namespace.
+        // Check the same eligibility for new and reused identities. A conflict
+        // rolls back the tentative insertion with the rest of this transaction.
         sqlx::query(
-            "INSERT INTO users(id,username,display_name,kind) SELECT ?1,?2,?2,'agent'
-            WHERE NOT EXISTS(SELECT 1 FROM users WHERE username=?2 COLLATE NOCASE)
-            AND NOT EXISTS(SELECT 1 FROM organizations WHERE slug=?2 COLLATE NOCASE)
-            AND NOT EXISTS(SELECT 1 FROM repositories WHERE owner=?2 COLLATE NOCASE)",
+            "INSERT INTO users(id,username,display_name,kind) VALUES(?1,?2,?2,'agent')
+             ON CONFLICT(username) DO NOTHING",
         )
         .bind(uuid::Uuid::now_v7().to_string())
         .bind(username)
         .execute(&mut *tx)
         .await?;
-        let agent:String=sqlx::query_scalar("SELECT id FROM users u WHERE username=? AND kind='agent'
-            AND NOT is_superadmin AND id NOT LIKE 'system:%' AND NOT EXISTS(SELECT 1 FROM auth_accounts WHERE user_id=u.id)")
-            .bind(username).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+        let agent: String =
+            sqlx::query_scalar("SELECT id FROM eligible_git_agents WHERE username=?")
+                .bind(username)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::Conflict)?;
         sqlx::query("DELETE FROM agent_git_tokens WHERE expires_at<=CURRENT_TIMESTAMP")
             .execute(&mut *tx)
             .await?;
@@ -132,6 +134,20 @@ mod tests {
             sqlx::raw_sql(change).execute(store.pool()).await?;
             assert!(!grant.check(&store, false).await?);
             assert!(matches!(grant.prepare_agent_push(&path, uuid::Uuid::now_v7(), "").await, Err(StoreError::Forbidden)));
+        }
+        // A legacy collision must also block an existing receive pin and
+        // reissuance under a *different* scope, independent of prefix uniqueness.
+        let (_, secret) = with_request_actor("a".into(), issue()).await?;
+        let pin = store.authenticate_git_token(&secret, None).await?.unwrap();
+        for (insert, remove) in [
+            ("INSERT INTO organizations(id,name,slug) VALUES('o','Team','BOT')", "DELETE FROM organizations WHERE id='o'"),
+            ("INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES('s','Bot','foo','main','private')", "DELETE FROM repositories WHERE id='s'"),
+            ("INSERT INTO users(id,username,display_name) VALUES('c','BoT','Human')", "DELETE FROM users WHERE id='c'"),
+        ] {
+            sqlx::query(insert).execute(store.pool()).await?;
+            assert!(!pin.check_receive(&path).await?);
+            assert!(matches!(with_request_actor("a".into(), store.issue_agent_git_token(&session, "bot", "r", "second", 1)).await, Err(StoreError::Conflict)));
+            sqlx::query(remove).execute(store.pool()).await?;
         }
         store.revoke_session(&session).await?;
         assert!(matches!(

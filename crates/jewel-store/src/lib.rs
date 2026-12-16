@@ -1185,7 +1185,10 @@ impl Store {
         if input.display_name.trim().is_empty() || input.kind.trim().is_empty() {
             return Err(StoreError::InvalidValue("user fields".into()));
         }
-        sqlx::query("INSERT INTO users (id, username, display_name, kind) VALUES (?, ?, ?, ?)")
+        let inserted = sqlx::query("INSERT INTO users (id, username, display_name, kind) SELECT ?1, ?2, ?3, ?4
+            WHERE NOT EXISTS(SELECT 1 FROM users WHERE username=?2 COLLATE NOCASE AND (kind='agent' OR ?4='agent'))
+            AND (?4<>'agent' OR (NOT EXISTS(SELECT 1 FROM organizations WHERE slug=?2 COLLATE NOCASE)
+                AND NOT EXISTS(SELECT 1 FROM repositories WHERE owner=?2 COLLATE NOCASE)))")
             .bind(id)
             .bind(input.username)
             .bind(input.display_name)
@@ -1200,6 +1203,9 @@ impl Store {
                 }
                 other => StoreError::Database(other),
             })?;
+        if inserted.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
         self.user(id).await
     }
 
@@ -1426,7 +1432,8 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         git_tokens::password_changed(&mut transaction, user_id).await?;
-        sqlx::query("UPDATE users SET username = ?, display_name = ? WHERE id = ?")
+        let updated = sqlx::query("UPDATE users SET username = ?1, display_name = ?2 WHERE id = ?3
+            AND (username=?1 OR NOT EXISTS(SELECT 1 FROM users WHERE username=?1 COLLATE NOCASE AND kind='agent'))")
             .bind(username)
             .bind(username)
             .bind(user_id)
@@ -1440,6 +1447,9 @@ impl Store {
                 }
                 other => StoreError::Database(other),
             })?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
         sqlx::query(
             "UPDATE auth_accounts SET password_hash = ?, must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
         )
@@ -1629,7 +1639,9 @@ impl Store {
         if input.name.trim().is_empty() {
             return Err(StoreError::InvalidValue("organization name".into()));
         }
-        let inserted=sqlx::query("INSERT INTO organizations (id, name, slug) SELECT ?, ?, ? WHERE NOT EXISTS(SELECT 1 FROM users u JOIN auth_accounts a ON a.user_id=u.id WHERE u.username=? COLLATE NOCASE AND NOT u.is_superadmin)")
+        let inserted=sqlx::query("INSERT INTO organizations (id, name, slug) SELECT ?, ?, ?
+            WHERE NOT EXISTS(SELECT 1 FROM users u LEFT JOIN auth_accounts a ON a.user_id=u.id
+                WHERE u.username=? COLLATE NOCASE AND (u.kind='agent' OR (a.user_id IS NOT NULL AND NOT u.is_superadmin)))")
             .bind(id)
             .bind(input.name)
             .bind(input.slug)
@@ -1682,10 +1694,12 @@ impl Store {
         if !matches!(visibility, "private" | "internal" | "public") {
             return Err(StoreError::InvalidValue("visibility".into()));
         }
-        let result = sqlx::query("INSERT INTO repositories (id, owner, name, default_branch, visibility) VALUES (?, ?, ?, ?, ?)")
+        let result = sqlx::query("INSERT INTO repositories (id, owner, name, default_branch, visibility) SELECT ?1, ?2, ?3, ?4, ?5
+            WHERE NOT EXISTS(SELECT 1 FROM users WHERE username=?2 COLLATE NOCASE AND kind='agent')")
             .bind(id).bind(owner).bind(name).bind(default_branch).bind(visibility)
             .execute(&self.pool).await;
         match result {
+            Ok(result) if result.rows_affected() != 1 => Err(StoreError::Conflict),
             Ok(_) => self.repository(id).await,
             Err(sqlx::Error::Database(error))
                 if error.message().to_ascii_lowercase().contains("unique") =>

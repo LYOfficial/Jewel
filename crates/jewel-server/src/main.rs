@@ -1045,7 +1045,8 @@ async fn create_user(
     {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(StoreError::Conflict) => match store.user_by_username(&request.username).await {
-            Ok(item) => (StatusCode::OK, Json(item)).into_response(),
+            Ok(item) if item.kind == request.kind => (StatusCode::OK, Json(item)).into_response(),
+            Ok(_) | Err(StoreError::NotFound) => store_error(StoreError::Conflict),
             Err(error) => store_error(error),
         },
         Err(error) => store_error(error),

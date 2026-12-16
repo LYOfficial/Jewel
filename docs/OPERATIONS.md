@@ -368,6 +368,11 @@ with a lowercase ASCII letter and contain only lowercase letters, digits and
 hyphens. Each repository and prefix pair can have one active token. The
 instance limit is 256. Copy the token once and store it in a credential helper.
 
+Agent usernames reserve a case-insensitive namespace, including after the last
+token expires. Do not use the name as a repository owner, organization slug or
+human login. Existing collisions block both issuance and Git access; resolve
+the naming conflict and revoke old tokens before issuing replacements.
+
 For username `build-bot` and scope `docs`, enter `build-bot` and the token
 at the HTTPS prompts, then push under the prefix shown in the form:
 

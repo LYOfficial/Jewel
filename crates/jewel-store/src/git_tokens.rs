@@ -17,6 +17,15 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         issuer TEXT NOT NULL REFERENCES auth_accounts(user_id) ON DELETE CASCADE,
         prefix TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL,
         UNIQUE(repository_id,prefix));
+        CREATE INDEX IF NOT EXISTS repo_owner_nocase ON repositories(owner COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS user_name_nocase ON users(username COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS org_slug_nocase ON organizations(slug COLLATE NOCASE);
+        CREATE VIEW IF NOT EXISTS eligible_git_agents AS
+            SELECT u.id,u.username FROM users u WHERE u.kind='agent' AND NOT u.is_superadmin
+            AND u.id NOT LIKE 'system:%' AND NOT EXISTS(SELECT 1 FROM auth_accounts WHERE user_id=u.id)
+            AND NOT EXISTS(SELECT 1 FROM users WHERE username=u.username COLLATE NOCASE AND id<>u.id)
+            AND NOT EXISTS(SELECT 1 FROM organizations WHERE slug=u.username COLLATE NOCASE)
+            AND NOT EXISTS(SELECT 1 FROM repositories WHERE owner=u.username COLLATE NOCASE);
         CREATE TRIGGER IF NOT EXISTS invalidate_agent_issuer AFTER UPDATE OF is_superadmin,kind ON users
         WHEN NEW.kind<>'human' OR NOT NEW.is_superadmin BEGIN
             INSERT INTO audit_log(event) SELECT json_object('event','agent_git.invalidated','agent',user_id,'token_id',id,'issuer',issuer)
@@ -57,12 +66,10 @@ impl GitTokenGrant {
         if let Some(prefix) = &self.agent_prefix {
             return Ok(sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM agent_git_tokens t
-                JOIN users u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id
+                JOIN eligible_git_agents u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id
                 JOIN users i ON i.id=t.issuer JOIN auth_accounts a ON a.user_id=t.issuer
                 WHERE t.id=? AND t.user_id=? AND r.owner=? AND r.name=? AND t.prefix=?
-                AND u.kind='agent' AND NOT u.is_superadmin AND i.kind='human' AND i.is_superadmin
-                AND NOT a.must_change_password AND t.expires_at>CURRENT_TIMESTAMP
-                AND NOT EXISTS(SELECT 1 FROM auth_accounts WHERE user_id=u.id))",
+                AND i.kind='human' AND i.is_superadmin AND NOT a.must_change_password AND t.expires_at>CURRENT_TIMESTAMP)",
             )
             .bind(&self.id)
             .bind(&self.user_id)

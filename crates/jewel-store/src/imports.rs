@@ -143,9 +143,10 @@ async fn owners(conn: &mut SqliteConnection, actor: &str) -> Result<Vec<String>,
     Ok(sqlx::query_scalar(
         "WITH actor AS (SELECT u.id,u.username,u.is_superadmin FROM users u
             JOIN auth_accounts a ON a.user_id=u.id WHERE u.id=? AND u.kind='human' AND a.must_change_password=0)
-         SELECT username FROM actor UNION SELECT o.slug FROM organizations o JOIN actor u
-         WHERE u.is_superadmin OR EXISTS(SELECT 1 FROM organization_memberships m
-            WHERE m.organization_id=o.id AND m.user_id=u.id AND m.role IN ('admin','owner'))",
+         , destinations(name) AS (SELECT username FROM actor UNION SELECT o.slug FROM organizations o JOIN actor u
+          WHERE u.is_superadmin OR EXISTS(SELECT 1 FROM organization_memberships m
+            WHERE m.organization_id=o.id AND m.user_id=u.id AND m.role IN ('admin','owner')))
+         SELECT name FROM destinations WHERE NOT EXISTS(SELECT 1 FROM users WHERE username=destinations.name COLLATE NOCASE AND kind='agent')",
     ).bind(actor).fetch_all(conn).await?)
 }
 

@@ -1490,6 +1490,15 @@ fn validate_checkpoint_run_id(run_id: &str) -> Result<(), GitError> {
     Ok(())
 }
 
+fn reject_symbolic_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
+    let name = format!("refs/heads/{branch}");
+    let symbolic = git_output(repo, "symbolic-ref", &["-q", "--no-recurse", &name])?;
+    if symbolic.status.code() != Some(1) {
+        return Err(GitError::ProtectedBranch);
+    }
+    Ok(())
+}
+
 /// Keep the branch locks from verification through the final policy check.
 /// An explicit `start` makes EOF abort, including on callback error or panic.
 fn publish_branch(
@@ -1508,7 +1517,7 @@ fn publish_branch(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| GitError::Operation(e.to_string()))?;
-    let result = (|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut input = child.stdin.take().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut step = |command: &str, expected: &str| {
@@ -1522,30 +1531,24 @@ fn publish_branch(
             Ok(())
         };
         step("start", "start: ok")?;
-        step(&format!("{commands}prepare"), "prepare: ok")?;
-        // --no-deref protects the referent. Also preserve the alias itself,
-        // including a dangling symbolic ref that Git would allow us to create.
-        let symbolic = Command::new("git")
-            .args([
-                "symbolic-ref",
-                "-q",
-                "--no-recurse",
-                &format!("refs/heads/{branch}"),
-            ])
-            .current_dir(repo)
-            .output()
-            .map_err(|e| GitError::Operation(e.to_string()))?;
-        if symbolic.status.code() != Some(1) {
-            return Err(GitError::ProtectedBranch);
-        }
+        // Some Git versions reject dangling aliases at prepare, others lock
+        // them for replacement. Classify both consistently; never skip the
+        // locked check when prepare succeeds.
+        let prepared = step(&format!("{commands}prepare"), "prepare: ok");
+        reject_symbolic_branch(repo, branch)?;
+        prepared?;
         before_publish(repo)?;
         step("commit", "commit: ok")
-    })();
-    let status = child
-        .wait()
-        .map_err(|e| GitError::Operation(e.to_string()))?;
-    result?;
-    if !status.success() {
+    }));
+    let status = child.wait();
+    match result {
+        Ok(result) => result?,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+    if !status
+        .map_err(|e| GitError::Operation(e.to_string()))?
+        .success()
+    {
         return Err(GitError::CasRejected);
     }
     Ok(())
@@ -2388,6 +2391,14 @@ mod tests {
                 .success());
         }
         let head = branch_head(&repo, "main").unwrap();
+        let aborted = std::panic::catch_unwind(|| {
+            create_branch_cas(&repo, "agent/editor", "main", |_| {
+                panic!("policy check failed")
+            })
+        });
+        assert!(aborted.is_err());
+        assert!(!repo.join("refs/heads/agent/editor.lock").exists());
+        assert!(branch_head(&repo, "agent/editor").is_err());
         create_branch_cas(&repo, "agent/editor", "main", |_| Ok(())).unwrap();
         let result = commit_files_cas(
             &repo,
@@ -2407,6 +2418,13 @@ mod tests {
             read_blob(&repo, &result.commit_id, "README.md", 1024).unwrap(),
             "after\n"
         );
+        let stale =
+            format!("verify refs/heads/agent/editor {head}\ncreate refs/heads/topic {head}\n");
+        assert!(matches!(
+            publish_branch(&repo, "topic", &stale, |_| panic!("stale source locked")),
+            Err(GitError::CasRejected)
+        ));
+        assert!(branch_head(&repo, "topic").is_err());
         assert!(matches!(
             commit_files_cas(
                 &repo,

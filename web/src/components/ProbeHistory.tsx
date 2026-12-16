@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useState } from "react";
 import { asError, useFeedback, useLanguage } from "../i18n";
+import { Chip, type Api, type Server } from "./JewelApp";
 import { NodeDisk, type DiskSample } from "./NodeDisk";
 
 type Sample = DiskSample & {
@@ -14,13 +15,124 @@ type Sample = DiskSample & {
 };
 type History = { items: Sample[]; interval_seconds: number };
 
-export function ProbeHistory({
+export function ServerStorage({
   api,
-  server,
+  id,
+  admin,
+  probe,
+  updateServers,
 }: {
-  api: <T>(path: string, init?: RequestInit) => Promise<T>;
-  server: { id: string };
+  api: Api;
+  id: string;
+  admin: boolean;
+  probe: (id: string) => Promise<unknown>;
+  updateServers: (servers: Server[]) => void;
 }) {
+  const { tr, term, time } = useLanguage();
+  const [server, setServer] = useState<Server | null>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useFeedback();
+  const [checkError, setCheckError] = useFeedback();
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    if (busy) return;
+    // Inbox updates can arrive long after bootstrap, even for a newly granted host.
+    const controller = new AbortController();
+    const refresh = () => {
+      if (!document.hidden) setRevision((n) => n + 1);
+    };
+    const timer = window.setInterval(refresh, 30000);
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("online", refresh);
+    api<{ items: Server[] }>("/api/v1/servers", {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+    })
+      .then(({ items }) => {
+        if (controller.signal.aborted) return;
+        updateServers(items);
+        const host = items.find((s) => s.id === id);
+        setServer(host && (admin || host.permissions?.operate || host.permissions?.manage) ? host : null);
+        setError("");
+      })
+      .catch((reason) => {
+        if (!controller.signal.aborted) {
+          setServer(undefined);
+          setError(asError(reason));
+        }
+      });
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("online", refresh);
+    };
+  }, [api, id, admin, busy, revision, setError, updateServers]);
+
+  async function check() {
+    setBusy(true);
+    setCheckError("");
+    try {
+      await probe(id);
+    } catch (reason) {
+      setCheckError(asError(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="grid max-w-3xl grid-cols-1 gap-4 text-sm [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center gap-3">
+        <a className="text-[var(--brand)]" href="#/servers">
+          {tr("serverPool")}
+        </a>
+        <span>/</span>
+        <h1 className="text-xl font-bold">{tr("nodeDisk")}</h1>
+        <button className="j-btn j-btn-sm ml-auto" disabled={busy} onClick={() => setRevision((n) => n + 1)}>
+          {tr("refresh")}
+        </button>
+      </div>
+      {error ? (
+        <p role="alert">{error}</p>
+      ) : server === null ? (
+        <p role="alert">{tr("inboxExpired")}</p>
+      ) : !server ? (
+        <p role="status">{tr("loadingDetails")}</p>
+      ) : (
+        <div className="j-card min-w-0 space-y-4 p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-base font-bold">{server.name}</h2>
+            <Chip value={server.status} />
+            <span className="text-xs text-[var(--muted)]">
+              {term(server.role)} · {server.region || tr("noRegion")}
+            </span>
+          </div>
+          {server.last_probe && <NodeDisk sample={server.last_probe.node} />}
+          {server.probed_at && (
+            <p className="text-xs text-[var(--muted)]">{tr("lastSuccessfulProbe", time(server.probed_at))}</p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button className="j-btn j-btn-sm" disabled={busy || !server.host_key_confirmed} onClick={check}>
+              {busy ? tr("checking") : tr("checkCapabilities")}
+            </button>
+            {server.role === "deploy" && server.status === "ready" && (admin || server.permissions?.operate) && (
+              <a className="j-btn j-btn-sm" href={`#/servers/${id}/engine`}>
+                {tr("containersAndImages")}
+              </a>
+            )}
+          </div>
+          {checkError && (
+            <p role="alert" className="text-[var(--bad)]">
+              {checkError}
+            </p>
+          )}
+          <ProbeHistory api={api} server={server} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ProbeHistory({ api, server }: { api: Api; server: { id: string } }) {
   const { tr, term, time, diagnostic, locale } = useLanguage();
   const [history, setHistory] = useState<History>();
   const [error, setError] = useFeedback();

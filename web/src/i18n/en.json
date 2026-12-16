@@ -1006,6 +1006,7 @@
   "inboxReview": "Open pull request",
   "inboxSignature": "Your path approval is required",
   "inboxJob": "Job failed",
+  "inboxCleanup": "Workspace cleanup errors",
   "inboxUnavailable": "Sign in to view personal notifications.",
   "inboxRefreshFailed": "Could not update notifications. Try again.",
   "inboxExpired": "Record unavailable or access revoked.",

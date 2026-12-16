@@ -1077,18 +1077,12 @@ impl Store {
                          count(*) FILTER (WHERE state IN ('succeeded','failed','rolled_back')) finished FROM deployments)
              CROSS JOIN (SELECT count(*) retrying_releases, count(*) FILTER (WHERE alerted) stalled_releases FROM release_retries)
              CROSS JOIN (SELECT count(*) interrupted_releases FROM run_releases WHERE phase='inspection')
-             CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE s.status='ready') ready,
-                         count(*) FILTER (WHERE s.status='ready' AND
-                            (h.disk_available_bytes IS NULL OR h.disk_available_bytes<0)) disk_unknown,
-                         count(*) FILTER (WHERE s.status='ready' AND h.disk_available_bytes>=0 AND
-                            (h.disk_available_bytes<2147483648 OR h.disk_available_bytes*10<h.disk_total_bytes)) disk_low,
-                         count(*) FILTER (WHERE s.status='ready' AND h.disk_available_bytes>=0 AND
-                            h.disk_available_bytes<1073741824) disk_critical,
-                         count(*) FILTER (WHERE s.status='ready' AND
-                            (json_extract(h.workspace_cleanup,'$.failed')=1 OR
-                             json_extract(h.workspace_cleanup,'$.errors')>0)) cleanup_errors
-                         FROM servers s LEFT JOIN probe_history h ON h.status='ready' AND h.id=(
-                            SELECT id FROM probe_history WHERE server_id=s.id ORDER BY id DESC LIMIT 1))
+             CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE status='ready') ready,
+                         count(*) FILTER (WHERE status='ready' AND disk='unknown') disk_unknown,
+                         count(*) FILTER (WHERE status='ready' AND disk IN ('disk_low','disk_critical')) disk_low,
+                         count(*) FILTER (WHERE status='ready' AND disk='disk_critical') disk_critical,
+                         count(*) FILTER (WHERE status='ready' AND cleanup_error) cleanup_errors
+                         FROM server_storage_v1)
              CROSS JOIN (SELECT coalesce(sum(request_count),0) requests,
                          coalesce(sum(used_input),0) input_tokens, coalesce(sum(used_output),0) output_tokens
                          FROM gateway_tokens)",
@@ -5016,6 +5010,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn storage_notifications_follow_probe_episodes_and_live_grants() -> Result<(), StoreError>
+    {
+        let path = std::env::temp_dir().join(format!("jewel-alert-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        unprobed_worker(&store, "host", 1).await;
+        sqlx::raw_sql(
+            "INSERT INTO users(id,username,display_name,is_superadmin) VALUES
+            ('admin','admin','Admin',1),('user','user','User',0);
+            INSERT INTO server_grants VALUES('host','user',0,0,1,1);
+            DROP TRIGGER notify_storage_v1;",
+        )
+        .execute(&store.pool)
+        .await?;
+        let warn =
+            serde_json::json!({"disk_available_bytes":3_i64<<30,"disk_total_bytes":40_i64<<30});
+        let link = serde_json::Value::Null;
+        store
+            .record_server_probe(&store.server("host").await?, None, Ok((&warn, &link)))
+            .await?;
+        // Backfill the old probe once, then carry its read receipt over a restart.
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.notifications("user", 1, 10, false).await?.total, 0);
+        sqlx::query("UPDATE server_grants SET operate=1")
+            .execute(&store.pool)
+            .await?;
+        let mut inbox = store.notifications("user", 1, 10, false).await?;
+        assert_eq!(inbox.unread, 1);
+        let item = inbox.items.pop().unwrap();
+        assert_eq!(item.kind, "server");
+        assert_eq!(item.state, "disk_low");
+        assert_eq!(item.resource, "host");
+        assert_eq!(item.context, "worker");
+        assert!(item.run_id.is_none());
+        let receipt = [item.id];
+        assert_eq!(store.read_notifications("user", &receipt).await?, 1);
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let host = store.server("host").await?;
+        let offline = store
+            .record_server_probe(&host, None, Err(ProbeFailure::Timeout))
+            .await?;
+        assert_eq!(store.notifications("admin", 1, 10, false).await?.total, 0);
+        let mut node = warn.clone();
+        node["workspace_cleanup"] = serde_json::json!({"failed":true});
+        store
+            .record_server_probe(&offline, None, Ok((&node, &link)))
+            .await?;
+        let inbox = store.notifications("user", 1, 10, true).await?;
+        assert_eq!((inbox.total, inbox.unread), (2, 1));
+        assert_eq!(inbox.items[0].state, "cleanup_error");
+        let cleanup = [inbox.items[0].id.clone()];
+        assert_eq!(store.notifications("admin", 1, 10, false).await?.unread, 2);
+        sqlx::query("UPDATE server_grants SET operate=0")
+            .execute(&store.pool)
+            .await?;
+        assert_eq!(store.read_notifications("user", &cleanup).await?, 0);
+        sqlx::query("UPDATE server_grants SET manage=1")
+            .execute(&store.pool)
+            .await?;
+        assert_eq!(store.read_notifications("user", &cleanup).await?, 1);
+        node["disk_available_bytes"] = 0.into();
+        node["workspace_cleanup"] = serde_json::json!({"errors":7});
+        for _ in 0..2 {
+            store
+                .record_server_probe(&host, None, Ok((&node, &link)))
+                .await?;
+        }
+        let inbox = store.notifications("user", 1, 10, true).await?;
+        assert_eq!((inbox.total, inbox.unread), (2, 1));
+        assert_eq!(inbox.items[0].state, "disk_critical");
+        assert_eq!(store.read_notifications("admin", &receipt).await?, 0);
+        sqlx::query("UPDATE servers SET role='trusted'")
+            .execute(&store.pool)
+            .await?;
+        assert_eq!(store.notifications("user", 1, 10, false).await?.total, 0);
+        assert_eq!(store.notifications("admin", 1, 10, false).await?.total, 2);
+        node =
+            serde_json::json!({"disk_available_bytes":4_i64<<30,"workspace_cleanup":{"errors":0}});
+        store
+            .record_server_probe(&host, None, Ok((&node, &link)))
+            .await?;
+        assert_eq!(store.notifications("admin", 1, 10, false).await?.total, 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notification_reads")
+                .fetch_one(&store.pool)
+                .await?,
+            0
+        );
+        store
+            .record_server_probe(&host, None, Ok((&warn, &link)))
+            .await?;
+        assert_ne!(
+            store.notifications("admin", 1, 10, false).await?.items[0].id,
+            receipt[0]
+        );
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn scheduled_probes_require_managed_verified_hosts_and_keep_bounded_history(
     ) -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-history-{}.db", uuid::Uuid::now_v7()));
@@ -5120,7 +5216,8 @@ mod tests {
         unprobed_worker(&store, "a", 1).await;
         unprobed_worker(&store, "b", 1).await;
         // Reopen a pre-capacity database with real history and migrate it in place.
-        sqlx::raw_sql("ALTER TABLE probe_history DROP COLUMN disk_total_bytes;
+        sqlx::raw_sql("DROP TRIGGER notify_storage_v1; DROP VIEW storage_alerts_v1; DROP VIEW server_storage_v1;
+            ALTER TABLE probe_history DROP COLUMN disk_total_bytes;
             ALTER TABLE probe_history DROP COLUMN workspace_cleanup;
             INSERT INTO probe_history(server_id,automatic,status,disk_available_bytes) VALUES('a',1,'ready',1024);")
             .execute(store.pool()).await?;

@@ -1723,6 +1723,73 @@ def check_notifications(directory, base, member, admin, user, manager, run, extr
     print('Inbox: authorized job link, pagination, receipts, reload, keyboard and cross-account isolation OK')
 
 
+def check_storage_inbox(directory, base, member, admin, user, host, alice, grant, sample):
+    path = 'servers/' + host
+    href = '#/' + path + '/storage'
+    page = member.context.new_page()
+    page.set_viewport_size(dict(width=375, height=812))
+    page.goto(base)
+    page.locator('aside nav').wait_for(state='attached')
+    # The session started before permission was granted. A live inbox link
+    # must work without refreshing bootstrap or leaking the SSH endpoint.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE servers SET status='ready' WHERE id=?", (host,))
+        db.execute('''INSERT INTO probe_history(server_id,automatic,status,disk_available_bytes,
+                      disk_total_bytes,workspace_cleanup) VALUES(?,1,'ready',0,?,?)''',
+                   (host, sample['disk_total_bytes'], json.dumps(sample['workspace_cleanup'])))
+
+    def alerts(token):
+        return [n for n in api('notifications?limit=50', token=token)['items'] if n['resource'] == host]
+
+    api(path + '/permissions', grant(alice, can_use=True), admin)
+    assert not alerts(user)
+    api(path + '/permissions', grant(alice, operate=True), admin)
+    items = alerts(user)
+    assert {n['state'] for n in items} == {'disk_critical', 'cleanup_error'}
+    assert all(n['kind'] == 'server' and n['context'] == 'worker' and n['unread'] and
+               n['title'] == 'legacy' and n['run_id'] is None for n in items)
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        page.get_by_role('button', name=messages['moreNavigation']).click()
+        page.get_by_role('button', name=messages['notifications']).click()
+        dialog = page.get_by_role('dialog', name=messages['notificationsLabel'])
+        links = dialog.locator(f'a[href="{href}"]')
+        expect(links).to_have_count(2)
+        expect(links.get_by_text(messages['inboxCleanup'], exact=True)).to_be_visible()
+        critical = links.filter(has_text=messages['diskCritical'])
+        expect(critical).to_contain_text(messages['worker'])
+        assert dialog.evaluate('el => el.scrollWidth <= el.clientWidth')
+        if locale != 'zh-CN':
+            page.keyboard.press('Escape')
+    with page.expect_response(base + '/api/v1/notifications/read') as read:
+        critical.click()
+    assert read.value.json()['changed'] == 1
+    page.wait_for_url(base + '/' + href)
+    expect(page.get_by_role('meter')).to_have_attribute('aria-valuenow', '0')
+    expect(page.get_by_role('heading', name=m['probeHistory'])).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert [n['state'] for n in alerts(user) if n['unread']] == ['cleanup_error']
+    assert all(n['unread'] for n in alerts(admin))
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.get_by_role('main').get_by_role('link', name=m['serverPool'], exact=True).click()
+    expect(page.get_by_role('meter')).to_have_attribute('aria-valuenow', '0')
+    page.go_back()
+    expect(page.get_by_role('heading', name=m['probeHistory'])).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    api(path + '/permissions', grant(alice, can_use=True), admin)
+    page.get_by_role('main').get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(page.get_by_text(m['inboxExpired'])).to_be_visible()
+    expect(page.get_by_role('meter')).to_have_count(0)
+    assert not alerts(user)
+    assert not api('notifications/read', dict(ids=[n['id'] for n in items]), user)['changed']
+    api(path + '/permissions', grant(alice), admin)
+    assert api(path + '/probe', {}, admin, 502)['error'] == 'probe_credentials'
+    assert not alerts(admin)
+    page.close()
+    print('Storage inbox: permission changes, personal receipts, three locales, live 375px deep link and offline OK')
+
+
 def check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob, admin_page):
     permissions = 'servers/' + target + '/permissions'
     api(permissions, grant(bob, operate=True), admin)
@@ -2530,6 +2597,7 @@ def exercise(directory, admin, password, browser):
         expect(region.get_by_text(messages['probeFreeDisk'].format(4), exact=True)).to_have_count(1)
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     print('Node disk: offline snapshot, zero free, relative warning, workspace pressure, failures and old samples OK')
+    check_storage_inbox(directory, base, member, admin, user, host, alice, grant, sample)
     assert not errors, errors
     print('Server-specific check history, 375px expansion and three localized failure states OK')
     check_task_dialog(base, page, member, admin, user, model)

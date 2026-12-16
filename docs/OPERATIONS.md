@@ -541,6 +541,16 @@ or the jobs directory is on another mount, monitor that mount separately.
 Each new history entry also records the workspace cleanup report when
 available, including pressure on the jobs filesystem and failed requests.
 
+Open a disk or cleanup alert in **Notifications** to see that server's last
+successful reading, recent checks and a manual check button. The page refreshes
+every 30 seconds while visible. Reading an alert only marks it read for you.
+Managers, operators and superadmins receive at most one current disk alert
+and one cleanup alert per ready server. Only superadmins see trusted workers.
+Repeated failures keep the same receipt. An offline or degraded server is
+hidden from these alerts; check readiness separately. A new successful probe
+updates both alerts, retiring any condition it no longer reports. Missing disk
+measurements appear in `jewel_servers_disk_unknown`, not as low space.
+
 On Linux workers and trusted workers, a probe also asks updated nodes to
 reclaim abandoned Job, agent and evaluation workspaces. Each new attempt
 locks its directory in `~/.jewel/jobs/` and a corresponding record in

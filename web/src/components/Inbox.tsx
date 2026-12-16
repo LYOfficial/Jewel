@@ -6,7 +6,7 @@ import { Icon } from "./Icon";
 type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Item = {
   id: string;
-  kind: "run" | "review" | "signature" | "job" | "deployment";
+  kind: "run" | "review" | "signature" | "job" | "deployment" | "server";
   resource: string;
   state: string;
   title: string;
@@ -28,6 +28,8 @@ function destination(item: Item) {
       return `#/run/${id}`;
     case "deployment":
       return `#/deploys/${id}`;
+    case "server":
+      return `#/servers/${id}/storage`;
     default:
       return `#/pr/${id}`;
   }
@@ -99,21 +101,30 @@ export function useInbox(api: Api, initial: Inbox | null, open: boolean) {
 export function InboxLink({ item, onOpen }: { item: Item; onOpen: () => void }) {
   const { tr, term, time } = useLanguage();
   const label =
-    item.kind === "review"
-      ? tr("inboxReview")
-      : item.kind === "signature"
-        ? tr("inboxSignature")
-        : item.kind === "job"
-          ? tr("inboxJob")
-          : item.kind === "deployment"
-            ? `${tr("deployments")} · ${term(item.state)}`
-            : term(item.state);
-  const icon = { review: "pr", signature: "shield", deployment: "cloud", job: "terminal", run: "hand" } as const;
+    item.kind === "server"
+      ? tr(item.state === "disk_low" ? "diskLow" : item.state === "disk_critical" ? "diskCritical" : "inboxCleanup")
+      : item.kind === "review"
+        ? tr("inboxReview")
+        : item.kind === "signature"
+          ? tr("inboxSignature")
+          : item.kind === "job"
+            ? tr("inboxJob")
+            : item.kind === "deployment"
+              ? `${tr("deployments")} · ${term(item.state)}`
+              : term(item.state);
+  const icon = {
+    review: "pr",
+    signature: "shield",
+    deployment: "cloud",
+    job: "terminal",
+    run: "hand",
+    server: "server",
+  } as const;
   const kind =
     item.kind === "review" || item.state === "Reviewing"
       ? "run"
       : item.kind === "signature" ||
-          ["NeedsHuman", "release_stalled", "release_interrupted", "awaiting_approval"].includes(item.state)
+          ["NeedsHuman", "release_stalled", "release_interrupted", "awaiting_approval", "disk_low"].includes(item.state)
         ? "warn"
         : "bad";
   return (
@@ -136,7 +147,9 @@ export function InboxLink({ item, onOpen }: { item: Item; onOpen: () => void }) 
         <span className={`block truncate text-sm ${item.unread ? "font-bold" : "font-medium"}`} title={item.title}>
           {item.title}
         </span>
-        <span className="block truncate text-xs text-[var(--muted)]">{item.context}</span>
+        <span className="block truncate text-xs text-[var(--muted)]">
+          {item.kind === "server" ? term(item.context) : item.context}
+        </span>
       </span>
     </a>
   );

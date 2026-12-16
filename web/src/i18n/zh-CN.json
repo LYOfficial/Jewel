@@ -1006,6 +1006,7 @@
   "inboxReview": "开放的拉取请求",
   "inboxSignature": "需要你批准路径变更",
   "inboxJob": "作业失败",
+  "inboxCleanup": "工作区回收异常",
   "inboxUnavailable": "通知仅供登录用户使用。",
   "inboxRefreshFailed": "通知更新失败，请重试。",
   "inboxExpired": "记录不存在或已无权查看。",

@@ -346,8 +346,18 @@ jobs:
         branch = dict(name='review-target', from_branch='trunk')
         api(repo + 'branches', branch, admin, 201)
         edit = dict(branch='review-topic', create_from='trunk', expected_head=sha.decode(), message='review',
-                    author_email='demo@example.org', changes=[dict(path='demo.txt', content='first')])
+                    author='Another User', author_email='demo@example.org', changes=[dict(path='demo.txt', content='first')])
         source = api(repo + 'commit', edit, admin, 201)['commit_id']
+        for principal, name, address, revision in [
+            (admin, 'admin', 'admin@users.noreply.jewel', source),
+            (fixture['STATIC'], 'Jewel [API]', 'api@automation.jewel', None),
+        ]:
+            if revision is None:
+                revision = api(repo + 'commit', dict(edit, branch='automation'), principal, 201)['commit_id']
+            identity = git('-C', bare, 'show', '-s', '--format=%an <%ae>%n%cn <%ce>', revision).decode().splitlines()
+            assert identity == [f'{name} <{address}>'] * 2, identity
+        del edit['author'], edit['author_email']
+        print('Editor: authenticated author and committer, distinct automation identity, client attribution ignored OK')
         pr = 'pull-requests/' + api('pull-requests', dict(owner='admin', repository='demo', title='Capacity',
                                    source_branch='review-topic', target_branch='review-target'), admin, 201)['id']
         api(pr + '/reviews', dict(source_oid=source, target_oid=sha.decode(), decision='approve'), admin, 201)

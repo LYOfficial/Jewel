@@ -1280,10 +1280,6 @@ struct CreateIssueCommentRequest {
     body: String,
 }
 
-fn default_issue_author() -> String {
-    "web-user".into()
-}
-
 fn default_branch() -> String {
     "main".into()
 }
@@ -1312,10 +1308,6 @@ struct RepositoryCommitRequest {
     create_from: Option<String>,
     expected_head: String,
     message: String,
-    #[serde(default = "default_issue_author")]
-    author: String,
-    #[serde(default)]
-    author_email: String,
     changes: Vec<RepositoryFileChange>,
 }
 
@@ -1513,32 +1505,42 @@ async fn repository_new_file(
 
 async fn repository_commit(
     Path((owner, repo)): Path<(String, String)>,
+    auth: server_access::Session,
     Json(request): Json<RepositoryCommitRequest>,
 ) -> Response {
+    // Older clients send author fields. Only the authenticated principal can
+    // supply Git identity. The static API token has no personal account.
+    let (author, email) = match auth.as_deref() {
+        Some(actor) if actor.user.kind == "human" => {
+            let name = actor.user.username.clone();
+            let address = format!("{name}@users.noreply.jewel");
+            (name, address)
+        }
+        Some(_) => return store_error(StoreError::Forbidden),
+        None => ("Jewel [API]".to_owned(), "api@automation.jewel".to_owned()),
+    };
     let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
         Err(status) => {
             return (status, Json(json!({"error":"repository not found"}))).into_response()
         }
     };
-    tokio::task::spawn_blocking(move || commit_response(&path, request))
+    tokio::task::spawn_blocking(move || commit_response(&path, request, &author, &email))
         .await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn commit_response(path: &FsPath, request: RepositoryCommitRequest) -> Response {
+fn commit_response(
+    path: &FsPath,
+    request: RepositoryCommitRequest,
+    author: &str,
+    email: &str,
+) -> Response {
     if git_ssh::default_ref(path)
         .ok()
         .is_none_or(|head| head == format!("refs/heads/{}", request.branch))
     {
         return git_edit_error(GitError::ProtectedBranch);
-    }
-    if request.author_email.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"author_email is required"})),
-        )
-            .into_response();
     }
     if request.changes.len() > 100 {
         return (
@@ -1577,8 +1579,8 @@ fn commit_response(path: &FsPath, request: RepositoryCommitRequest) -> Response 
         target,
         &request.expected_head,
         &request.message,
-        &request.author,
-        &request.author_email,
+        author,
+        email,
         &changes,
     ) {
         Ok(result) => (StatusCode::CREATED, Json(result)).into_response(),

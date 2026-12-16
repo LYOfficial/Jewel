@@ -155,17 +155,22 @@ pub(super) async fn list(
     let Ok(target) = Target::load(&store, &run).await else {
         return Ok(Json(json!({"items":[],"grants":grants,"unavailable":true})));
     };
-    tokio::task::spawn_blocking(move ||{
-        let mut items=Vec::new();
+    tokio::task::spawn_blocking(move || {
+        let mut items = Vec::new();
         for path in &target.files {
-            match definition(&target,path).and_then(|def|def.map(|(w,_)|plan(&w,path,&target.branch,&target.revision)).transpose()) {
-                Ok(Some(rows))=>items.push(json!({"path":path,"jobs":rows.len()})),
-                Ok(None)=>(),
-                Err(reason)=>items.push(json!({"path":path,"reason":reason})),
+            let preview = definition(&target, path).and_then(|def| {
+                def.map(|(w, _)| plan(&w, path, &target.branch, &target.revision)).transpose()
+            });
+            match preview {
+                Ok(Some(rows)) => items.push(json!({"path":path,"jobs":rows.len()})),
+                Ok(None) => (),
+                Err(reason) => items.push(json!({"path":path,"reason":reason})),
             }
         }
         Json(json!({"branch":target.branch,"revision":target.revision,"items":items,"grants":grants}))
-    }).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub(super) async fn start(
@@ -238,14 +243,19 @@ fn prepare(target: Target, event: &Pending) -> Result<Vec<WorkflowRow>, Outcome<
     if event.branch != target.branch || !target.files.contains(&event.path) {
         return Err(Outcome::Changed);
     }
-    let (workflow, digest) = definition(&target, &event.path)
-        .ok()
-        .flatten()
-        .ok_or(Outcome::Changed)?;
-    if digest != event.digest {
+    // A failed read is not evidence of a changed definition. Only pause
+    // permanently after comparing the trusted bytes or validating the plan.
+    let text = read_blob(&target.repo, &target.revision, &event.path, 256 * 1024)
+        .map_err(|_| Outcome::Unavailable)?;
+    if hex::encode(Sha256::digest(&text)) != event.digest {
         return Err(Outcome::Changed);
     }
-    let triggers = workflow.triggers.as_ref().unwrap();
+    let workflow = parse_workflow(&text).map_err(|_| Outcome::Changed)?;
+    let triggers = workflow
+        .triggers
+        .as_ref()
+        .filter(|t| t.contains("push"))
+        .ok_or(Outcome::Changed)?;
     if !triggers.matches("push", &[]) {
         // A new branch has no before commit: compare against the empty Git tree.
         let base = if event.old_oid == "0".repeat(40) {

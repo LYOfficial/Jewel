@@ -7203,7 +7203,50 @@ mod tests {
             assert!(store.is_workflow_check(&job.id).await?);
         }
         receive("two").await?;
+        receive("later").await?;
+        let other = with_request_actor(
+            "admin".into(),
+            store.enable_push("run", "main", &tip, "ci.yml", &digest, "other"),
+        )
+        .await?;
+        let other_updates =
+            std::collections::HashMap::from([("other".to_owned(), (tip.clone(), "c".repeat(40)))]);
+        record(&path, &[other.id], "independent", "ssh", &other_updates).await?;
+        let events = store.pending_pushes().await?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].receipt, "two");
+        assert_eq!(events[1].receipt, "independent");
+        store.finish_push(&events[0], Outcome::Unavailable).await?;
+        sqlx::query("UPDATE pending_pushes SET due=unixepoch()+60 WHERE receipt='two'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(store.pending_pushes().await?, events[1..]);
+        store.finish_push(&events[1], Outcome::Filtered).await?;
+        for failures in 1..=5 {
+            sqlx::query("UPDATE pending_pushes SET due=0 WHERE receipt='two'")
+                .execute(store.pool())
+                .await?;
+            // A delayed success from the original sweep must not consume a new retry.
+            store.finish_push(&events[0], Outcome::Filtered).await?;
+            let next = store.pending_pushes().await?;
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].receipt, "two");
+            assert_eq!(next[0].failures, failures);
+            store.finish_push(&next[0], Outcome::Unavailable).await?;
+        }
+        assert_eq!(
+            store
+                .push_grants("run")
+                .await?
+                .iter()
+                .find(|g| g.watch == "topic")
+                .unwrap()
+                .outcome
+                .as_deref(),
+            Some("unavailable")
+        );
         let stale = &store.pending_pushes().await?[0];
+        assert_eq!(stale.receipt, "later");
         sqlx::raw_sql("UPDATE users SET is_superadmin=0; UPDATE users SET is_superadmin=1;")
             .execute(store.pool())
             .await?;

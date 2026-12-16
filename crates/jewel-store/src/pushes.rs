@@ -41,6 +41,20 @@ pub(super) async fn migrate(pool: &SqlitePool, columns: &[String]) -> Result<(),
           UPDATE push_grants SET paused=1,outcome='revoked' WHERE actor=NEW.id AND NOT paused;
           DELETE FROM pending_pushes WHERE grant_id IN (SELECT id FROM push_grants WHERE actor=NEW.id);
         END;").execute(&mut *tx).await?;
+    // Existing unconsumed receipts are immediately eligible after upgrade.
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_pushes') WHERE name='failures')",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        sqlx::raw_sql(
+            "ALTER TABLE pending_pushes ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE pending_pushes ADD COLUMN due INTEGER NOT NULL DEFAULT 0;",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -62,6 +76,7 @@ pub struct Grant {
 #[derive(sqlx::FromRow, Debug, PartialEq, Eq)]
 pub struct Pending {
     pub id: i64,
+    pub failures: i64,
     pub receipt: String,
     pub transport: String,
     pub grant_id: String,
@@ -157,8 +172,12 @@ impl Store {
     }
 
     pub async fn pending_pushes(&self) -> Result<Vec<Pending>, StoreError> {
+        // A deferred receipt only blocks its own grant. Never let later pushes
+        // on that grant pass it, or fill the page with ineligible successors.
         Ok(sqlx::query_as("SELECT e.*,g.run_id,g.actor,g.branch,g.watch,g.path,g.digest FROM pending_pushes e
-            JOIN push_grants g ON g.id=e.grant_id WHERE e.done=0 AND NOT g.paused ORDER BY e.id LIMIT 8")
+            JOIN push_grants g ON g.id=e.grant_id WHERE e.done=0 AND NOT g.paused AND e.due<=unixepoch()
+            AND NOT EXISTS(SELECT 1 FROM pending_pushes prev WHERE prev.grant_id=e.grant_id AND prev.done=0 AND prev.id<e.id)
+            ORDER BY e.id LIMIT 8")
             .fetch_all(&self.pool).await?)
     }
 
@@ -169,7 +188,8 @@ impl Store {
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current:Option<Pending>=sqlx::query_as("SELECT e.*,g.run_id,g.actor,g.branch,g.watch,g.path,g.digest FROM pending_pushes e
-            JOIN push_grants g ON g.id=e.grant_id WHERE NOT g.paused AND e.id=? AND e.id=(SELECT min(id) FROM pending_pushes WHERE grant_id=g.id AND done=0)")
+            JOIN push_grants g ON g.id=e.grant_id WHERE NOT g.paused AND e.id=? AND e.due<=unixepoch()
+            AND e.id=(SELECT min(id) FROM pending_pushes WHERE grant_id=g.id AND done=0)")
             .bind(event.id).fetch_optional(&mut *tx).await?;
         if current.as_ref() != Some(event) {
             return Ok(());
@@ -207,6 +227,12 @@ impl Store {
                 }
                 Outcome::Filtered => "filtered",
                 Outcome::Changed => "changed",
+                Outcome::Unavailable if event.failures < 5 => {
+                    sqlx::query("UPDATE pending_pushes SET failures=failures+1,due=unixepoch()+(1 << failures) WHERE id=?")
+                        .bind(event.id).execute(&mut *tx).await?;
+                    tx.commit().await?;
+                    return Ok(());
+                }
                 Outcome::Unavailable => "unavailable",
             }
         };
@@ -225,7 +251,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         audit(&mut tx,json!({"event":"push.processed","actor":event.actor,"run_id":event.run_id,"id":event.grant_id,
-            "receipt":event.receipt,"transport":event.transport,"path":event.path,"branch":event.watch,"old":event.old_oid,"new":event.new_oid,"outcome":result,"jobs":ids})).await?;
+            "receipt":event.receipt,"retries":event.failures,"transport":event.transport,"path":event.path,"branch":event.watch,"old":event.old_oid,"new":event.new_oid,"outcome":result,"jobs":ids})).await?;
         tx.commit().await?;
         Ok(())
     }

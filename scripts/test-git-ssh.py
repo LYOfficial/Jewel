@@ -154,9 +154,35 @@ jobs:
         (root / path).write_text('on: push\njobs: {replace: {steps: [{run: echo untrusted}]}}\n', encoding='utf8')
         (root / 'first.py').write_text('pass')
         first = commit(path, 'first.py')
+        # Keep the successful receipt pending through a hard server restart.
+        with closing(sqlite3.connect(data / 'jewel.db')) as db, db:
+            db.execute("INSERT INTO scheduler_leases VALUES('pushes','fixture',datetime('now','+5 minutes'))")
         # One successful and one rejected ref in the same receive-pack.
         git('push', remote, spec, 'HEAD:refs/heads/main', fail=True)
+        with closing(sqlite3.connect(data / 'jewel.db')) as db:
+            assert db.execute('SELECT new_oid,done FROM pending_pushes').fetchall() == [(first, 0)]
+        fixture['Provider'].restart()
+        port = api('status', token=admin)['git_ssh']['port']
+        remote = f'ssh://git@127.0.0.1:{port}/admin/demo.git'
+        known.write_text(f'[127.0.0.1]:{port} ' + host.with_suffix('.pub').read_text())
+        # An unavailable Git tree must retry without pausing the grant or
+        # creating jobs from the untrusted pushed definition.
+        hidden = bare.with_suffix('.away')
+        bare.rename(hidden)
+        try:
+            with closing(sqlite3.connect(data / 'jewel.db')) as db:
+                with db:
+                    db.execute("DELETE FROM scheduler_leases WHERE name='pushes'")
+                deadline = time.monotonic() + 12
+                while not db.execute('SELECT failures FROM pending_pushes').fetchone()[0]:
+                    assert time.monotonic() < deadline
+                    time.sleep(.1)
+                assert db.execute('SELECT done FROM pending_pushes').fetchone() == (0,)
+                assert not api(f'runs/{run}/jobs', token=admin)['items']
+        finally:
+            hidden.rename(bare)
         outcome(first, 'queued')
+        print('Push: recovered persisted receipt after restart and temporary Git unavailability OK')
         git('push', remote, spec)
         (root / 'skip').mkdir()
         (root / 'skip/no.py').write_text('pass')

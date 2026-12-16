@@ -258,6 +258,32 @@ initialize the default branch. Push subsequent work to a topic branch and open
 a PR. An SSH transfer is limited to ten minutes and a 1 GiB input pack. Run
 `python scripts/test-git-ssh.py` after a debug build to exercise both protocols.
 
+## Interrupted push checks
+
+Opt-in push workflows require Git's files ref backend, executable service hooks
+and hard links within the bare repository. When Git prepares a matching ref,
+Jewel reserves the receipt in SQLite and links the ref lock file into
+`jewel-push-proofs/` outside `refs/`. A preparation error rejects the Git
+transaction. Inspect the remote refs after a failed multi-ref push: earlier
+transactions in a non-atomic push may already have succeeded.
+
+Git's committed callback marks the proof `.ok` before confirming the receipt
+in SQLite. `post-receive` repeats confirmation for successful refs. Aborted
+transactions discard their reservations. If both confirmations are interrupted,
+Jewel checks for the matching `.ok` file or verifies that the prepared file
+and published branch are still the same file with the expected commit. A
+matching OID alone is insufficient. The first check is due after five seconds;
+missing proof is checked again every ten seconds, in order per grant. After
+eleven minutes without proof the receipt is skipped, freeing the queue.
+Check `push.recovered` and `push.unconfirmed` in the audit log. On an unconfirmed
+result, inspect the remote history and run a separate check on the desired
+version. A later ref replacement or copying files to a fresh volume can lose
+file identity before confirmation. Never edit the proof files to force a run.
+
+Every minute Jewel removes up to 256 completed receipts older than 30 days.
+Removing the grant drops its receipts immediately. Jobs and audit records are
+independent of this cleanup.
+
 ## GitHub and Gitee sign-in
 
 Configure `JEWEL_MASTER_KEY` and set `JEWEL_PUBLIC_BASE_URL` to the exact HTTPS
@@ -724,6 +750,11 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   records, not attempts. `jewel_runs_queued`, `jewel_jobs_queued` and
   `jewel_jobs_running` count records currently in each state, including
   queued jobs waiting for dependencies or workers.
+- `jewel_pushes_pending` counts outstanding push workflow receipts, including
+  `jewel_pushes_unconfirmed` awaiting publication evidence and
+  `jewel_pushes_retrying` after read failures. `jewel_pushes_unresolved`
+  counts retained receipts skipped for missing evidence. Investigate increases
+  using the audit log; all four samples are gauges without branch or user labels.
 - `jewel_deployment_success_ratio` divides `jewel_deployments_succeeded` by
   `jewel_deployments_finished` (succeeded, failed or rolled back).
   `jewel_server_ready_ratio` divides `jewel_servers_ready` by `jewel_servers`

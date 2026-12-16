@@ -315,6 +315,10 @@ pub struct ActivityCounts {
     pub jobs: i64,
     pub queued_jobs: i64,
     pub running_jobs: i64,
+    pub pending_pushes: i64,
+    pub unconfirmed_pushes: i64,
+    pub retrying_pushes: i64,
+    pub unresolved_pushes: i64,
     pub deployments: i64,
     pub retrying_releases: i64,
     pub stalled_releases: i64,
@@ -994,6 +998,9 @@ impl Store {
              (SELECT count(*) runs, count(*) FILTER (WHERE state='Queued') queued_runs FROM runs)
              CROSS JOIN (SELECT count(*) jobs, count(*) FILTER (WHERE state='queued') queued_jobs,
                          count(*) FILTER (WHERE state='running') running_jobs FROM jobs)
+             CROSS JOIN (SELECT count(*) pending_pushes, count(*) FILTER (WHERE confirmed=0) unconfirmed_pushes,
+                         count(*) FILTER (WHERE failures>0) retrying_pushes FROM pending_pushes WHERE done=0)
+             CROSS JOIN (SELECT count(*) unresolved_pushes FROM pending_pushes WHERE done=1 AND confirmed=0 AND unresolved=1)
              CROSS JOIN (SELECT count(*) deployments, count(*) FILTER (WHERE state='succeeded') succeeded,
                          count(*) FILTER (WHERE state IN ('succeeded','failed','rolled_back')) finished FROM deployments)
              CROSS JOIN (SELECT count(*) retrying_releases, count(*) FILTER (WHERE alerted) stalled_releases FROM release_retries)
@@ -7138,9 +7145,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn push_reservations_block_only_until_confirmed_aborted_or_expired(
+    ) -> Result<(), StoreError> {
+        use pushes::{record, Outcome, Phase::*};
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)").execute(store.pool()).await?;
+        let rev = "a".repeat(40);
+        let tip = "b".repeat(40);
+        let mut ids = Vec::new();
+        for name in ["ci.yml", "lint.yml"] {
+            ids.push(
+                with_request_actor(
+                    "admin".into(),
+                    store.enable_push("run", "main", &rev, name, &"a".repeat(64), "topic"),
+                )
+                .await?
+                .id,
+            );
+        }
+        let updates = std::collections::HashMap::from([("topic".to_owned(), (rev, tip))]);
+        let write = |receipt, phase| record(&path, &ids, receipt, "http", &updates, phase);
+        assert_eq!(write("abort", Prepared).await?, ["topic"]);
+        write("abort", Aborted).await?;
+        write("abort", Committed).await?;
+        assert_eq!(store.activity_counts().await?.pending_pushes, 0);
+        write("first", Prepared).await?;
+        write("next", Prepared).await?;
+        write("next", Committed).await?;
+        write("next", Aborted).await?;
+        record(&path, &ids, "first", "ssh", &updates, Committed).await?;
+        assert!(store.pending_pushes().await?.is_empty());
+        let counts = store.activity_counts().await?;
+        assert_eq!((counts.pending_pushes, counts.unconfirmed_pushes), (4, 2));
+        sqlx::query("UPDATE pending_pushes SET confirm_after=0")
+            .execute(store.pool())
+            .await?;
+        let events = store.push_reservations().await?;
+        assert_eq!(events.len(), 2);
+        assert!(!store.reconcile_push(&events[0], false).await?);
+        assert!(store.reconcile_push(&events[1], true).await?);
+        assert!(!store.reconcile_push(&events[1], true).await?);
+        assert!(store.push_proof_needed("first", "topic").await?);
+        let ready = store.pending_pushes().await?;
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].receipt, "first");
+        store.finish_push(&ready[0], Outcome::Filtered).await?;
+        sqlx::query("UPDATE pending_pushes SET prepared_at=0,confirm_after=0")
+            .execute(store.pool())
+            .await?;
+        let expired = &store.push_reservations().await?[0];
+        sqlx::query("CREATE TRIGGER fail_reconcile BEFORE INSERT ON audit_log WHEN NEW.event LIKE '%push.unconfirmed%' BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+        assert!(store.reconcile_push(expired, false).await.is_err());
+        sqlx::query("DROP TRIGGER fail_reconcile")
+            .execute(store.pool())
+            .await?;
+        assert!(store.reconcile_push(expired, false).await?);
+        assert!(!store.push_proof_needed("first", "topic").await?);
+        assert_eq!(store.activity_counts().await?.unresolved_pushes, 1);
+        assert_eq!(store.prune_push_receipts().await?, 0);
+        sqlx::query("UPDATE pending_pushes SET done_at=0")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(store.prune_push_receipts().await?, 2);
+        write("first", Committed).await?;
+        let next = store.pending_pushes().await?;
+        assert_eq!(next.len(), 2);
+        assert!(next.iter().all(|event| event.receipt == "next"));
+        for event in &next {
+            store.finish_push(event, Outcome::Filtered).await?;
+        }
+        write("removed", Prepared).await?;
+        sqlx::query("UPDATE pending_pushes SET confirm_after=0")
+            .execute(store.pool())
+            .await?;
+        let stale = &store.push_reservations().await?[0];
+        with_request_actor("admin".into(), store.stop_push("run", &stale.grant_id)).await?;
+        assert!(!store.reconcile_push(stale, true).await?);
+        sqlx::query("UPDATE users SET is_superadmin=0")
+            .execute(store.pool())
+            .await?;
+        write("removed", Committed).await?;
+        assert_eq!(store.activity_counts().await?.pending_pushes, 0);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn push_receipt_survives_restart_rollback_and_duplicate_delivery(
     ) -> Result<(), StoreError> {
-        use pushes::{record, Outcome};
+        use pushes::{record, Outcome, Phase};
         let (store, path) = dispatch_fixture().await?;
         store.create_run("run", "task").await?;
         sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)").execute(store.pool()).await?;
@@ -7156,7 +7251,10 @@ mod tests {
         let ids = store.push_ids("acme", "api", "admin").await?;
         assert_eq!(ids, [grant.id]);
         let updates = std::collections::HashMap::from([("topic".to_owned(), (rev, tip.clone()))]);
-        let receive = |receipt| record(&path, &ids, receipt, "http", &updates);
+        let receive = async |receipt: &str| {
+            record(&path, &ids, receipt, "http", &updates, Phase::Prepared).await?;
+            record(&path, &ids, receipt, "http", &updates, Phase::Committed).await
+        };
         receive("one").await?;
         receive("one").await?;
         store.pool.close().await;
@@ -7211,7 +7309,17 @@ mod tests {
         .await?;
         let other_updates =
             std::collections::HashMap::from([("other".to_owned(), (tip.clone(), "c".repeat(40)))]);
-        record(&path, &[other.id], "independent", "ssh", &other_updates).await?;
+        for phase in [Phase::Prepared, Phase::Committed] {
+            record(
+                &path,
+                std::slice::from_ref(&other.id),
+                "independent",
+                "ssh",
+                &other_updates,
+                phase,
+            )
+            .await?;
+        }
         let events = store.pending_pushes().await?;
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].receipt, "two");

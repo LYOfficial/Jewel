@@ -1383,6 +1383,9 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     stop = endpoint + '/' + entry['id'] + '/stop'
     api(stop, {}, user, 403)
     api(initial + '/pushes', body, admin, 409)
+    # Hold the real receipt while inspecting the translated outstanding count.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT OR REPLACE INTO scheduler_leases VALUES('pushes','fixture',datetime('now','+5 minutes'))")
     # The repository owner and static automation can push but cannot spend
     # the administrator's worker grant. Use the same branch for all three.
     def push(token):
@@ -1399,12 +1402,23 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     tip = git('rev-parse', 'HEAD')
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         assert db.execute('SELECT new_oid FROM pending_pushes WHERE grant_id=?', (entry['id'],)).fetchall() == [(tip,)]
+        panel.get_by_role('button', name=m['refresh']).click()
+        for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+            messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+            page.set_viewport_size(dict(width=width, height=812))
+            page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+            expect(panel).to_contain_text(messages['pushPending'].format(1))
+            expect(panel).not_to_contain_text(messages['pushWaiting'])
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        with db:
+            db.execute("DELETE FROM scheduler_leases WHERE name='pushes'")
     deadline = time.monotonic() + 15
     while api(endpoint, token=admin)['grants'][0]['last_oid'] != tip:
         assert time.monotonic() < deadline
         time.sleep(.2)
     panel.get_by_role('button', name=m['refresh']).click()
     expect(panel).to_contain_text(m['scheduleQueued'])
+    expect(panel).not_to_contain_text(m['pushPending'].format(1))
     expect(panel).to_contain_text(tip[:8])
     panel.get_by_role('button', name=m['remove']).click()
     expect(start).to_be_enabled()

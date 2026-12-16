@@ -1641,6 +1641,7 @@ dependencies = [
  "reqwest",
  "russh",
  "rust-embed",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

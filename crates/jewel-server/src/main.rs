@@ -115,8 +115,11 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__jewel_post_receive")) {
-        return pushes::post_receive().await;
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__jewel_receive")) {
+        if pushes::receive().await.is_err() {
+            anyhow::bail!("cannot persist Jewel push receipt");
+        }
+        return Ok(());
     }
     if let Ok(value) = std::env::var("JEWEL_IMPORT_ASKPASS") {
         return imports::askpass(value);

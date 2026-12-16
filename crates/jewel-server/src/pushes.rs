@@ -2,9 +2,9 @@
 //! Explicit, writer-scoped push workflows. Only receive-pack receives this
 //! hook; imports, internal refs and ordinary Git commands never install it.
 use super::*;
-use jewel_store::pushes::{self as receipts, Outcome, Pending};
+use jewel_store::pushes::{self as receipts, Outcome, Pending, Phase, Reservation};
 use sha2::{Digest, Sha256};
-use std::{env, io::BufRead, sync::OnceLock};
+use std::{env, fs, io::BufRead, sync::OnceLock};
 use workflow_dispatch::Target;
 
 static HOOKS: OnceLock<PathBuf> = OnceLock::new();
@@ -15,15 +15,20 @@ pub(super) fn install() -> Result<tempfile::TempDir> {
     let dir = tempfile::Builder::new()
         .prefix(".receive-")
         .tempdir_in(data_path().parent().unwrap())?;
-    let script = dir.path().join("post-receive");
-    std::fs::write(
-        &script,
-        b"#!/bin/sh\nexec \"$JEWEL_RECEIVER\" __jewel_post_receive\n",
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+    for (name, phase) in [
+        ("reference-transaction", "$1"),
+        ("post-receive", "committed"),
+    ] {
+        let script = dir.path().join(name);
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nexec \"$JEWEL_RECEIVER\" __jewel_receive \"{phase}\"\n"),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        }
     }
     HOOKS
         .set(std::path::absolute(dir.path())?)
@@ -67,16 +72,41 @@ impl Hook {
     }
 }
 
-pub(super) async fn post_receive() -> Result<()> {
+// A reflog entry can precede the actual ref rename. Instead pin the *file*
+// Git prepared. Even another writer pushing the same OID cannot reproduce its
+// identity. Keep this outside refs/ so it is never advertised by Git.
+fn proof(repo: &FsPath, receipt: uuid::Uuid, branch: &str) -> PathBuf {
+    repo.join("jewel-push-proofs")
+        .join(format!("{receipt}-{}", hex::encode(Sha256::digest(branch))))
+}
+
+fn remove_proof(path: &FsPath) {
+    for file in [path.to_owned(), path.with_extension("ok")] {
+        if let Err(error) = fs::remove_file(file) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error,"cannot remove push proof");
+            }
+        }
+    }
+}
+
+pub(super) async fn receive() -> Result<()> {
+    let phase = match env::args().nth(2).as_deref() {
+        Some("prepared") => Phase::Prepared,
+        Some("committed") => Phase::Committed,
+        Some("aborted") => Phase::Aborted,
+        _ => anyhow::bail!("unknown reference transaction phase"),
+    };
     let db = PathBuf::from(env::var_os("JEWEL_RECEIVE_DB").context("missing receipt database")?);
     let ids = env::var("JEWEL_RECEIVE_GRANTS")?
         .split(',')
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let transport = env::var("JEWEL_RECEIVE_TRANSPORT")?;
-    let receipt = env::var("JEWEL_RECEIPT")?;
+    let receipt = uuid::Uuid::parse_str(&env::var("JEWEL_RECEIPT")?)?;
+    let repo = env::current_dir()?;
     let mut updates = HashMap::new();
-    // Read only the server's successful ref updates, not client proposals.
+    // Git supplies these lines, not the transport client.
     for line in std::io::stdin().lock().split(b'\n') {
         let line = line?;
         let Ok(line) = std::str::from_utf8(&line) else {
@@ -102,8 +132,76 @@ pub(super) async fn post_receive() -> Result<()> {
         }
         updates.insert(branch.to_owned(), (old.to_owned(), new.to_owned()));
     }
-    if !updates.is_empty() {
-        receipts::record(&db, &ids, &receipt, &transport, &updates).await?;
+    if updates.is_empty() {
+        return Ok(());
+    }
+    if phase == Phase::Committed {
+        // Preserve Git's positive acknowledgement if SQLite is temporarily
+        // unavailable and the next receive replaces the ref before recovery.
+        for watch in updates.keys() {
+            let path = proof(&repo, receipt, watch);
+            let _ = fs::rename(&path, path.with_extension("ok"));
+        }
+    }
+    let watches =
+        receipts::record(&db, &ids, &receipt.to_string(), &transport, &updates, phase).await?;
+    if phase == Phase::Prepared {
+        for watch in watches {
+            jewel_git::validate_branch(&watch)?;
+            let lock = repo.join(format!("refs/heads/{watch}.lock"));
+            let marker = proof(&repo, receipt, &watch);
+            fs::create_dir_all(marker.parent().unwrap())?;
+            anyhow::ensure!(fs::read(&lock)? == format!("{}\n", updates[&watch].1).as_bytes());
+            fs::hard_link(lock, marker)?;
+        }
+    } else {
+        for watch in updates.keys() {
+            remove_proof(&proof(&repo, receipt, watch));
+        }
+    }
+    Ok(())
+}
+
+fn proven(repo: &FsPath, path: &FsPath, event: &Reservation) -> bool {
+    if jewel_git::validate_branch(&event.watch).is_err() {
+        return false;
+    }
+    let expected = format!("{}\n", event.new_oid);
+    let matches = |file: &FsPath| fs::read(file).is_ok_and(|bytes| bytes == expected.as_bytes());
+    let head = repo.join("refs/heads").join(&event.watch);
+    matches(&path.with_extension("ok"))
+        || (matches(path) && same_file::is_same_file(path, head).unwrap_or(false))
+}
+
+async fn reconcile(store: &Store, event: Reservation) -> Result<()> {
+    let repo = browse_repository_path(&event.owner, &event.name).ok();
+    let marker = repo.as_ref().and_then(|repo| {
+        Some((
+            repo,
+            proof(
+                repo,
+                uuid::Uuid::parse_str(&event.receipt).ok()?,
+                &event.watch,
+            ),
+        ))
+    });
+    let success = marker
+        .as_ref()
+        .is_some_and(|(repo, path)| proven(repo, path, &event));
+    if store.reconcile_push(&event, success).await? {
+        if success {
+            tracing::info!(receipt=%event.receipt,"recovered interrupted push receipt");
+        } else {
+            tracing::warn!(receipt=%event.receipt,"push could not be confirmed; skipped workflow");
+        }
+        if let Some((_, path)) = marker {
+            if !store
+                .push_proof_needed(&event.receipt, &event.watch)
+                .await?
+            {
+                remove_proof(&path);
+            }
+        }
     }
     Ok(())
 }
@@ -290,10 +388,24 @@ async fn tick(store: &Store, event: Pending) -> Result<()> {
 
 pub(super) async fn scheduler(store: Store) {
     let holder = uuid::Uuid::now_v7().to_string();
+    let mut prune = std::time::Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        if prune.elapsed() >= Duration::from_secs(60) {
+            if let Err(error) = store.prune_push_receipts().await {
+                tracing::warn!(%error,"cannot prune push receipts");
+            }
+            prune = std::time::Instant::now();
+        }
+        let reservations = match store.push_reservations().await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error,"cannot read push reservations");
+                Vec::new()
+            }
+        };
         let events = match store.pending_pushes().await {
-            Ok(events) if !events.is_empty() => events,
+            Ok(events) if !events.is_empty() || !reservations.is_empty() => events,
             Ok(_) => continue,
             Err(error) => {
                 tracing::warn!(%error,"cannot read push receipts");
@@ -306,6 +418,11 @@ pub(super) async fn scheduler(store: Store) {
             .unwrap_or(false)
         {
             continue;
+        }
+        for event in reservations {
+            if let Err(error) = reconcile(&store, event).await {
+                tracing::warn!(%error,"cannot reconcile push receipt");
+            }
         }
         for event in events {
             if let Err(error) = tick(&store, event).await {

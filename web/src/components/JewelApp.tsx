@@ -1377,6 +1377,9 @@ type PushPreview = WorkflowPreview & {
     path: string;
     watch: string;
     paused: boolean;
+    pending: number;
+    unconfirmed: number;
+    retrying: number;
     last_oid: string | null;
     outcome: string | null;
   }[];
@@ -1474,20 +1477,33 @@ function PushWorkflows({ api, run }: { api: Api; run: string }) {
                     <code>
                       {s.watch} · {s.path}
                     </code>
-                    <p role="status" className="j-muted text-xs">
-                      {s.last_oid && `${s.last_oid.slice(0, 8)} · `}
-                      {tr(
-                        s.paused
-                          ? "pushPaused"
-                          : s.outcome === "queued"
-                            ? "scheduleQueued"
-                            : s.outcome === "filtered"
-                              ? "pushFiltered"
-                              : s.outcome === "unavailable"
-                                ? "pushUnavailable"
-                                : "pushWaiting",
+                    <div role="status" className="j-muted text-xs leading-5">
+                      {s.pending > 0 && (
+                        <p>
+                          {tr("pushPending", s.pending)}
+                          {s.unconfirmed > 0 && ` · ${tr("pushConfirming", s.unconfirmed)}`}
+                          {s.retrying > 0 && ` · ${tr("pushRetrying", s.retrying)}`}
+                        </p>
                       )}
-                    </p>
+                      {(s.outcome || !s.pending) && (
+                        <p className={s.outcome === "unconfirmed" ? "text-[var(--warn)]" : undefined}>
+                          {s.last_oid && `${s.last_oid.slice(0, 8)} · `}
+                          {tr(
+                            s.paused
+                              ? "pushPaused"
+                              : s.outcome === "queued"
+                                ? "scheduleQueued"
+                                : s.outcome === "filtered"
+                                  ? "pushFiltered"
+                                  : s.outcome === "unavailable"
+                                    ? "pushUnavailable"
+                                    : s.outcome === "unconfirmed"
+                                      ? "pushNotVerified"
+                                      : "pushWaiting",
+                          )}
+                        </p>
+                      )}
+                    </div>
                   </div>
                   <button className={button} disabled={busy} onClick={() => change(s.path, s.watch, s.id)}>
                     {tr("remove")}

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from uuid import UUID
 
 
@@ -18,10 +19,17 @@ import sqlite3, sys, time, json
 run = sys.argv[1]
 db = sqlite3.connect('file:/data/jewel.db?mode=rw', uri=True, timeout=10)
 '''
-    return subprocess.check_output([
-        'docker', 'run', '--rm', '-i', '--pull', 'never', '--network', 'none', '--read-only',
-        '--user', '10001:10001', '--volumes-from', container, 'python:3.11-slim', 'python', '-', run,
-    ], input=program + code, timeout=75, text=True).strip()
+    try:
+        return subprocess.check_output([
+            'docker', 'run', '--rm', '-i', '--pull', 'never', '--network', 'none', '--read-only',
+            '--user', '10001:10001', '--volumes-from', container, 'python:3.11-slim', 'python', '-', run,
+        ], input=program + code, timeout=75, text=True).strip()
+    except subprocess.SubprocessError:
+        if os.getenv('GITHUB_ACTIONS') == 'true':
+            line = traceback.extract_stack(limit=2)[0].lineno
+            print(f'::error file=scripts/test-publication.py,line={line}::Publication database check failed',
+                  file=sys.stderr)
+        raise
 
 
 def arm(number):
@@ -70,10 +78,21 @@ else:
 
 def recover():
     attempt, pr, source, checkpoint = interrupt(0)
-    # Acquire the SQLite writer lock after seeing Git advance: this also
-    # verifies that the failed transaction returned control to SQLite.
-    arm(1)
+    # Crash the publication, not unrelated SSH jobs. Their 120 s orphan
+    # lease outlives the demo's job wait. Keep the first abort armed even if
+    # a slow worker lets the live reconciliation pass run before shutdown.
+    database('''
+deadline = time.monotonic() + 60
+while True:
+    states = db.execute('SELECT state FROM jobs WHERE run_id=? AND run_oid IS NOT NULL', (run,)).fetchall()
+    assert len(states) == 3 and all(s in ('queued', 'running', 'succeeded') for s, in states), states
+    if all(s == 'succeeded' for s, in states):
+        break
+    assert time.monotonic() < deadline, states
+    time.sleep(.25)
+''')
     compose('stop', '-t', '0', 'jewel')
+    arm(1)
     # Check the interrupted snapshot with no network or access to the original
     # database for writes. A mismatched receipt must prevent startup.
     subprocess.run([

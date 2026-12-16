@@ -3569,6 +3569,9 @@ mod tests {
         assert_eq!(expired.state, "lease_expired");
         assert!(expired.last_error.is_some());
         let renew_path = deployment_path("deploy-renew").unwrap();
+        // Leases use whole Unix seconds. A one-second fixture may expire
+        // between the journal write and the read even on a fast filesystem.
+        let initial_expiry = now_epoch_seconds() + 30;
         write_deployment_journal(
             &renew_path,
             &DeploymentJournal {
@@ -3582,16 +3585,20 @@ mod tests {
                 completed_rollback_steps: Vec::new(),
                 pending_action: None,
                 last_error: None,
-                lease_expires_at: Some(now_epoch_seconds().saturating_add(1)),
+                lease_expires_at: Some(initial_expiry),
             },
         )
         .unwrap();
         let _owner = execution_lock(&renew_path).unwrap().unwrap();
         let renewed = deploy_renew("deploy-renew", 120).unwrap();
         assert_eq!(renewed.state, "running");
-        assert!(renewed
-            .lease_expires_at
-            .is_some_and(|expires_at| expires_at > now_epoch_seconds()));
+        assert!(renewed.lease_expires_at.is_some_and(|t| t > initial_expiry));
+        assert_eq!(
+            read_deployment_journal("deploy-renew")
+                .unwrap()
+                .lease_expires_at,
+            renewed.lease_expires_at
+        );
 
         let health = deploy_plan(DeployPlanRequest {
             deployment_id: "deploy-health-rollback".into(),

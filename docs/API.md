@@ -328,7 +328,21 @@ For both Agent and Job claims, binding a release **before** the claim gives elig
 
 Both scheduled and explicit execution claim a ready, host-key-confirmed worker with all required labels and available capacity. An explicit `runner_server_id` restricts the candidate set. All instances of each dependency in the workflow must succeed. Each attempt owns one SSH channel and a fresh node directory. Heartbeats, log writes, checkout grants and completion require that exact running attempt. Checkout uses a repository-scoped read grant, revoked at clone completion or when leaving `running`. Workflow `env` values are stored configuration, not a secret store.
 
-All Job trust levels require `last_probe.node.job_sandbox: 1`. Without it jobs remain queued and manual claims return 409. The node repeats the check at attempt start. One `actions/checkout` may run as the first active step. The node clones without checkout, then materializes files offline after revocation. Commands run in `/work` or `/work/<checkout path>` (default `/work/repo`), with a fresh `/tmp` per command and `JEWEL_JOB_ATTEMPT` set by the node. The command timeout is 600 seconds. `POST /api/v1/jobs/{id}/execute` rejects `allow_secrets:true` (403) and explicit non-null `cwd` (400), and discards caller environment overrides. Declaring `postsubmit` does not authorize access to credentials.
+All Job trust levels require `last_probe.node.job_sandbox: 1` and `last_probe.node.job_deadline: 1`. Without both, jobs remain queued until workflow expiry and manual claims return 409. The node repeats the check at attempt start. One `actions/checkout` may run as the first active step. The node clones without checkout, then materializes files offline after revocation. Commands run in `/work` or `/work/<checkout path>` (default `/work/repo`), with a fresh `/tmp` per command and `JEWEL_JOB_ATTEMPT` set by the node. `POST /api/v1/jobs/{id}/execute` rejects `allow_secrets:true` (403) and explicit non-null `cwd` (400), and discards caller environment overrides. Declaring `postsubmit` does not authorize access to credentials.
+
+`timeout-minutes` takes an integer from 1 through 360 at either level:
+
+```yaml
+timeout-minutes: 45  # Jewel extension: entire graph, including queue time and retries
+jobs:
+  verify:
+    timeout-minutes: 5  # per attempt, including connection, checkout and all steps
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m unittest
+```
+
+The defaults are 360 minutes per graph and 30 minutes per attempt. Each command still has a separate 600-second cap. Job responses include `timeout_minutes`, `workflow_deadline` and `attempt_deadline` (UTC Unix seconds, nullable for historical data or no current attempt). The attempt deadline is the earlier of the two limits. `job timeout` fails that attempt without automatic retry; an explicit retry needs both attempts and workflow time left. `workflow timeout` fails all remaining queued and running jobs, including blocked dependencies, and prevents retry (409). Expiration records `job.timed_out` once per affected Job and prevents late results, logs or checkout grants. Neither heartbeats nor service restarts extend a deadline.
 
 ### Review and conflict handling
 

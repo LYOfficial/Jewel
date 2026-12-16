@@ -2956,6 +2956,8 @@ fn workflow_rows(
         let matrix = json!(instance.matrix).to_string();
         let row = WorkflowRow {
             id: uuid::Uuid::now_v7().to_string(),
+            workflow_timeout_minutes: workflow.timeout_minutes,
+            timeout_minutes: job.timeout_minutes,
             key: instance.key,
             matrix,
             labels,
@@ -2997,6 +2999,8 @@ impl WorkflowBatch<'_> {
                     row.id.as_str(),
                     CreateJobInput {
                         run_id,
+                        workflow_timeout_minutes: row.workflow_timeout_minutes,
+                        timeout_minutes: row.timeout_minutes,
                         workflow_name: self.name,
                         job_key: &row.key,
                         skipped: row.skipped,
@@ -3034,6 +3038,8 @@ impl WorkflowBatch<'_> {
 }
 
 struct WorkflowRow {
+    workflow_timeout_minutes: i64,
+    timeout_minutes: i64,
     skipped: bool,
     id: String,
     key: String,
@@ -3469,6 +3475,9 @@ async fn job_scheduler(store: Store) {
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
+        if let Err(error) = store.expire_jobs().await {
+            tracing::warn!(%error, "cannot expire workflow jobs");
+        }
         let _ = store.recover_orphaned_jobs(120).await;
         artifact_cleanup_ticks = artifact_cleanup_ticks.saturating_add(1);
         if artifact_cleanup_ticks >= 30 {
@@ -3619,6 +3628,11 @@ async fn execute_job_claimed(
     capture: bool,
 ) -> Result<(jewel_store::JobRecord, jewel_node::ExecSpawnResponse), String> {
     let attempt = job.attempts;
+    let now = tokio::time::Instant::now();
+    let remaining = job.attempt_deadline.ok_or("missing job deadline")? * 1000
+        - jiff::Timestamp::now().as_millisecond();
+    let deadline =
+        now + Duration::from_millis(remaining.clamp(0, job.timeout_minutes * 60_000) as u64);
     let heartbeat_store = store.clone();
     let heartbeat_id = job.id.clone();
     let heartbeat_task = tokio::spawn(async move {
@@ -3637,10 +3651,27 @@ async fn execute_job_claimed(
     let _heartbeat_guard = AbortOnDrop(heartbeat_task);
     let result = async {
         let server = job.runner_server_id.as_deref().ok_or("missing worker")?;
-        let mut session = node_session_for_server(&store, server).await?;
-        let result = run_job_steps(&store, &job, commands, request, &mut session, capture).await;
-        let _ = session.close().await;
-        result
+        let mut session =
+            tokio::time::timeout_at(deadline, node_session_for_server(&store, server))
+                .await
+                .map_err(|_| "job timeout")??;
+        let result = tokio::time::timeout_at(
+            deadline,
+            run_job_steps(
+                &store,
+                &job,
+                commands,
+                request,
+                &mut session,
+                capture,
+                deadline,
+            ),
+        )
+        .await;
+        // Close even if an RPC was cancelled mid-frame. EOF makes the node
+        // stop the active command; never reuse a timed-out channel.
+        let _ = timeout(Duration::from_secs(3), session.close()).await;
+        result.map_err(|_| "job timeout")?
     }
     .await;
     let error = match &result {
@@ -3652,6 +3683,9 @@ async fn execute_job_claimed(
         .finish_job_attempt(&job.id, attempt, error.is_none(), error.as_deref())
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(reason @ ("job timeout" | "workflow timeout")) = updated.error.as_deref() {
+        return Err(reason.into());
+    }
     Ok((updated, result?))
 }
 
@@ -3662,6 +3696,7 @@ async fn run_job_steps(
     request: JobExecutionRequest,
     session: &mut NodeSession,
     capture: bool,
+    deadline: tokio::time::Instant,
 ) -> Result<jewel_node::ExecSpawnResponse, String> {
     let id = job.id.as_str();
     let attempt = job.attempts;
@@ -3688,11 +3723,12 @@ async fn run_job_steps(
         .request(RpcRequest {
             id: 0,
             method: "sandbox.open".into(),
-            params: json!({"job_id":id,"attempt":attempt}),
+            params: json!({"job_id":id,"attempt":attempt,"budget_ms":deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64}),
         })
         .await
         .map_err(|e| e.to_string())?
         .result
+        .filter(|v| v["job_deadline"] == 1)
         .and_then(|v| v["path"].as_str().map(str::to_owned))
         .ok_or("job sandbox unavailable")?;
     let mut working_cwd = checkout_root.clone();

@@ -361,8 +361,15 @@ def exercise(directory, provider, node, base):
     workflow = (ROOT / 'scripts/demo-service/.github/workflows/ci.yml').read_text(encoding='utf8')
     expect_error(400, jobs, dict(workflow=workflow.replace('matrix.variant', 'matrix.missing')))
     expect_error(400, jobs, dict(workflow=workflow.replace('if: false', 'if: always()')))
-    skipped = workflow.replace('    strategy:', "    if: matrix.variant != 'normal'\n    strategy:")
+    expect_error(400, jobs, dict(workflow='timeout-minutes: 0\n' + workflow))
+    expect_error(400, jobs, dict(workflow=workflow.replace('    strategy:', '    timeout-minutes: 361\n    strategy:')))
+    skipped = 'timeout-minutes: 5\n' + workflow.replace('    strategy:',
+        "    timeout-minutes: 2\n    if: matrix.variant != 'normal'\n    strategy:")
+    before = int(time.time())
     normal, isolated, report = api(jobs, dict(workflow=skipped))['items']
+    assert normal['timeout_minutes'] == isolated['timeout_minutes'] == 2 and report['timeout_minutes'] == 30
+    assert before + 300 <= normal['workflow_deadline'] == isolated['workflow_deadline'] == report['workflow_deadline'] <= time.time() + 300
+    assert all(j['attempt_deadline'] is None for j in (normal, isolated, report))
     assert isolated['state'] == 'queued' and json.loads(isolated['required_labels']) == ['linux']
     assert json.loads(isolated['step_env'])[-1] == {'FLAG': '-I', 'MODE': 'isolated'}
     assert 'first-check-passed' not in isolated['commands'] and 'unexpected-disabled-step' not in isolated['commands']

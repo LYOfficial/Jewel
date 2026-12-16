@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { useLanguage } from "../i18n";
 import { Icon } from "./Icon";
 
@@ -183,11 +183,11 @@ export function RunPanels({
     <div
       ref={grid}
       className="j-run-panels mb-4"
-      style={{
-        gridTemplateColumns: phone
-          ? undefined
-          : `${left ? `${width("timeline")}px 16px` : ""} minmax(0,1fr) ${right ? `16px ${width("info")}px` : ""}`,
-      }}
+      style={
+        {
+          "--run-columns": `${left ? `${width("timeline")}px 16px` : ""} minmax(0,1fr) ${right ? `16px ${width("info")}px` : ""}`,
+        } as CSSProperties
+      }
     >
       <div id="run-timeline" hidden={!left}>
         {timeline}

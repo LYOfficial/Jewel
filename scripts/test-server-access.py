@@ -793,11 +793,15 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     toggle = page.get_by_role('checkbox', name=m['autoChecks'])
     expect(toggle).not_to_be_checked()
     toggle.check()
+    panels = page.locator('.j-run-panels')
+    expect(panels).to_be_visible()
     for lang, width in [('en', 360), ('zh-TW', 390), ('zh-CN', 1440)]:
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         page.set_viewport_size(dict(width=width, height=850))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         expect(page.get_by_role('checkbox', name=messages['autoChecks'])).to_be_checked()
+        if width < 820:
+            assert panels.evaluate('el=>getComputedStyle(el).gridTemplateColumns.split(" ").length===1')
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     with page.expect_response(base + '/api/v1/' + dispatch) as accepted:
         page.get_by_role('button', name=m['dispatchAgent']).click()

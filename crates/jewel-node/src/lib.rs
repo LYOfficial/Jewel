@@ -409,6 +409,8 @@ pub struct NodeInfo {
     pub bubblewrap: bool,
     #[serde(default)]
     pub job_sandbox: u8,
+    #[serde(default)]
+    pub job_deadline: u8,
     pub docker: bool,
     pub docker_rootless: Option<bool>,
     #[serde(default)]
@@ -872,6 +874,7 @@ pub async fn node_info() -> NodeInfo {
         git,
         bubblewrap,
         job_sandbox: u8::from(sandbox),
+        job_deadline: 1,
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
@@ -1109,7 +1112,17 @@ impl NodeConnection {
                 error: None,
             };
         }
+        let mut sandbox_deadline = None;
         if request.method == "sandbox.open" {
+            let limit = jewel_core::MAX_WORKFLOW_MINUTES as u64 * 60_000;
+            let budget = match request.params.get("budget_ms") {
+                None => jewel_core::DEFAULT_JOB_MINUTES as u64 * 60_000,
+                Some(value) => value.as_u64().unwrap_or_default(),
+            };
+            if !(1..=limit).contains(&budget) {
+                return invalid_params_response(request.id, "invalid sandbox budget".into());
+            }
+            sandbox_deadline = Some(Instant::now() + Duration::from_millis(budget));
             if !sandbox::probe().await {
                 return invalid_params_response(request.id, "job sandbox unavailable".into());
             }
@@ -1120,12 +1133,16 @@ impl NodeConnection {
         let attempt = request.params["attempt"].as_u64().unwrap_or_default();
         match self.open_workspace(&node_state_root(), job, attempt) {
             Ok(path) => {
-                if request.method == "sandbox.open" {
-                    self.sandbox = Some(sandbox::Attempt::new(path.clone(), attempt));
+                if let Some(deadline) = sandbox_deadline {
+                    self.sandbox = Some(sandbox::Attempt::new(path.clone(), attempt, deadline));
                 }
                 RpcResponse {
                     id: request.id,
-                    result: Some(serde_json::json!({"path":path})),
+                    result: Some(if sandbox_deadline.is_some() {
+                        serde_json::json!({"path":path,"job_deadline":1})
+                    } else {
+                        serde_json::json!({"path":path})
+                    }),
                     error: None,
                 }
             }

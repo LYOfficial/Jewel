@@ -8,22 +8,24 @@ use super::{
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
 
 pub(super) struct Attempt {
     root: PathBuf,
     number: u64,
+    deadline: Instant,
     fresh: bool,
     session: Option<String>,
 }
 
 impl Attempt {
-    pub(super) fn new(root: PathBuf, number: u64) -> Self {
+    pub(super) fn new(root: PathBuf, number: u64, deadline: Instant) -> Self {
         Self {
             root,
             number,
+            deadline,
             fresh: true,
             session: None,
         }
@@ -75,7 +77,16 @@ impl Attempt {
             }
             _ => return invalid(),
         };
-        match spawn_session(command, None, timeout).await {
+        // A lost SSH channel must not let the active process outlive the
+        // remaining budget. Checkout and every step share this monotonic end.
+        let remaining = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        if remaining == 0 {
+            return invalid_params_response(id, "job timeout".into());
+        }
+        match spawn_session(command, None, timeout.min(remaining)).await {
             Ok(session) => {
                 self.session = Some(session.session_id.clone());
                 RpcResponse {
@@ -276,7 +287,11 @@ mod tests {
     #[tokio::test]
     async fn sandbox_channel_refuses_host_commands_and_late_checkout() {
         let root = tempfile::tempdir().unwrap();
-        let mut attempt = Attempt::new(root.path().to_owned(), 1);
+        let mut attempt = Attempt::new(
+            root.path().to_owned(),
+            1,
+            Instant::now() + Duration::from_secs(60),
+        );
         for method in [
             "exec.start",
             "exec.spawn",

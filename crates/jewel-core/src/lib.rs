@@ -9,6 +9,9 @@ use uuid::Uuid;
 mod health;
 pub use health::{HealthCheck, HealthProbe};
 
+pub const DEFAULT_JOB_MINUTES: i64 = 30;
+pub const MAX_WORKFLOW_MINUTES: i64 = 360;
+
 macro_rules! id_type {
     ($name:ident) => {
         #[derive(

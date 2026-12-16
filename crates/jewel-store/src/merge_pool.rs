@@ -176,9 +176,9 @@ test "$(git write-tree)" = "$3""#,
             ],
             check
         ]);
-        let result=sqlx::query("INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,auto_assign,max_attempts,delegated_by)
-             SELECT ?,run_id,'Jewel required',?,?,'presubmit',1,1,(SELECT delegated_by FROM agent_dispatch a WHERE a.run_id=merge_candidates.run_id) FROM merge_candidates JOIN merge_ready_queue USING(run_id) WHERE position=1 AND run_id=? AND review_id=? AND source_oid=? AND target_oid=? AND held=0 AND job_id IS NULL AND command=?")
-            .bind(&id).bind(format!("required-{id}")).bind(commands.to_string()).bind(&c.run_id).bind(&c.review_id).bind(&c.source_oid).bind(&c.target_oid).bind(&c.command).execute(&mut *tx).await?;
+        let result=sqlx::query("INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,auto_assign,max_attempts,workflow_deadline,delegated_by)
+             SELECT ?,run_id,'Jewel required',?,?,'presubmit',1,1,unixepoch()+?,(SELECT delegated_by FROM agent_dispatch a WHERE a.run_id=merge_candidates.run_id) FROM merge_candidates JOIN merge_ready_queue USING(run_id) WHERE position=1 AND run_id=? AND review_id=? AND source_oid=? AND target_oid=? AND held=0 AND job_id IS NULL AND command=?")
+            .bind(&id).bind(format!("required-{id}")).bind(commands.to_string()).bind(jewel_core::MAX_WORKFLOW_MINUTES*60).bind(&c.run_id).bind(&c.review_id).bind(&c.source_oid).bind(&c.target_oid).bind(&c.command).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }

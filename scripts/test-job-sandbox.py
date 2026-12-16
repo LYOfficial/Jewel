@@ -7,7 +7,7 @@ import subprocess
 import time
 
 
-def exercise():
+def exercise(shared_budget=False):
     home = Path.home()
     assert os.getuid() != 0 and home == Path('/home/jewel')
     node = home / '.jewel/bin/jewel-node'
@@ -29,11 +29,24 @@ def exercise():
                 time.sleep(.02)
             raise TimeoutError('sandbox command did not respond')
 
-        root = call('sandbox.open', job_id='sandbox-acceptance', attempt=2)['path']
+        if shared_budget:
+            for invalid in (0, -1, 360 * 60000 + 1, '300', True):
+                call('sandbox.open', reject=True, job_id='sandbox-acceptance', attempt=2, budget_ms=invalid)
+        opened = call('sandbox.open', job_id='sandbox-acceptance', attempt=2,
+                      **({'budget_ms': 3000} if shared_budget else {}))
+        assert opened['job_deadline'] == 1
+        root = opened['path']
         assert Path(root).parent == home / '.jewel/jobs'
         call('exec.start', reject=True, argv=['true'])
         call('sandbox.start', reject=True, argv=['true'], cwd=str(home))
-        for case in ('timeout', 'cancel', 'disconnect'):
+        if shared_budget:
+            assert poll(call('sandbox.start', cwd=root, argv=['sleep', '1']), True)['status'] == 0
+            session = call('sandbox.start', cwd=root, argv=['sleep', '30'], timeout_ms=60000)
+            assert poll(session, True)['status'] == -1
+            call('sandbox.start', reject=True, cwd=root, argv=['true'])
+            process.stdin.close()
+            assert process.wait(timeout=7) == 0
+        for case in (() if shared_budget else ('timeout', 'cancel', 'disconnect')):
             session = call('sandbox.start', cwd=root, env={'JEWEL_JOB_ATTEMPT': 'wrong'},
                            argv=['sh', '-ec', 'test -z "${JEWEL_FIXTURE_MARKER:-}"; test "$JEWEL_JOB_ATTEMPT" = 2; '
                                  'test "$PWD" = /work; echo ready; sleep 30 & wait'],
@@ -51,8 +64,9 @@ def exercise():
                 process.stdin.close()
                 assert process.wait(timeout=7) == 0
     assert not Path(root).exists()
-    print('Offline sandbox: clean environment, scoped session, timeout, cancel, EOF and cleanup OK')
 
 
 if __name__ == '__main__':
     exercise()
+    exercise(shared_budget=True)
+    print('Offline sandbox: clean environment, scoped session, step and shared deadlines, cancel, EOF and cleanup OK')

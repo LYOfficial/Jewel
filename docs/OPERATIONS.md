@@ -439,13 +439,22 @@ establish that the worker can run the agent.
 
 For **workflow jobs**, install `bubblewrap` and `util-linux` on a Linux worker
 with unprivileged user namespaces, `/usr/bin/git` and a non-root SSH account.
-Update `jewel-node`, probe the worker and check **Offline job sandbox** before
+Update `jewel-node`, probe the worker and check **Offline job sandbox** and
+**Job deadline enforcement** before
 dispatching jobs. The basic Bubblewrap badge alone does not qualify. Workers
 with old probes or unsupported kernels cannot claim jobs, including required
 merge checks. Use a compatible dedicated worker; the demo's outer container
 settings for nested namespaces are not a production host configuration.
 Steps cannot install dependencies from the network. Only the attempt directory
 persists across steps. No Docker socket, home directory or `/proc` is mounted.
+
+Queue time counts against the [workflow deadline](API.md#job-dispatch).
+On first upgrade, unfinished legacy jobs get a six-hour window and running
+attempts get at most 30 minutes. A retryable terminal legacy job without a
+deadline receives its window only on explicit retry. Keep server time in sync:
+SQLite persists Unix seconds; the dispatcher and worker use monotonic clocks
+for the remaining execution time. Expiry is enforced on writes even before
+the scheduler's next sweep. Check the Run's job details for both limits.
 
 Server details show the last **successful** measurement and its timestamp,
 even when the server is currently offline. CPU parallelism is the estimate

@@ -105,6 +105,7 @@ type Probe = {
     podman: boolean;
     bubblewrap: boolean;
     job_sandbox?: number;
+    job_deadline?: number;
   };
   link: { rtt_us: number; bytes_per_second: number } | null;
 };
@@ -150,6 +151,10 @@ type RunTakeover = {
 };
 type Job = {
   id: string;
+  attempts: number;
+  timeout_minutes: number;
+  attempt_deadline: number | null;
+  workflow_deadline: number | null;
   run_id: string;
   workflow_name: string;
   job_key: string;
@@ -1204,6 +1209,15 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
               )}
               {selected === job.id && (
                 <>
+                  {job.workflow_deadline && job.state !== "skipped" && (
+                    <p className="j-muted mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                      <span>{tr("jobBudget", job.attempts, job.timeout_minutes)}</span>
+                      {job.attempt_deadline && (
+                        <span>{tr("attemptEnd", time(new Date(job.attempt_deadline * 1000).toISOString()))}</span>
+                      )}
+                      <span>{tr("workflowEnd", time(new Date(job.workflow_deadline * 1000).toISOString()))}</span>
+                    </p>
+                  )}
                   <StreamNotice state={stream} />
                   {logs.length ? (
                     <VirtualLog
@@ -2228,7 +2242,9 @@ function RunDetailPage({
         models={models}
       />
       {jobs.some((job) => job.state === "queued") &&
-        !workers.some((s) => s.status === "ready" && s.last_probe?.node.job_sandbox === 1) && (
+        !workers.some(
+          (s) => s.status === "ready" && s.last_probe?.node.job_sandbox === 1 && s.last_probe.node.job_deadline === 1,
+        ) && (
           <p role="status" className="flex items-start gap-2 text-sm text-[var(--muted)]">
             <Icon name="alert" size={16} />
             {tr("waitingForSandbox")}
@@ -4086,6 +4102,7 @@ function ServerCard({
                     ["Podman", result.node.podman],
                     ["Bubblewrap", result.node.bubblewrap],
                     [tr("nodeSandbox"), result.node.job_sandbox === 1],
+                    [tr("nodeDeadline"), result.node.job_deadline === 1],
                     [tr("nodeUserNamespace"), result.node.user_namespace],
                     [tr("nodeSystemdUser"), result.node.systemd_user],
                   ] as const

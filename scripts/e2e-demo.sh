@@ -117,6 +117,7 @@ register_node() {
   test "$(printf '%s' "$probe" | json_field '["node"]["git"]')" = True
   if [ "$1" = worker ]; then
     test "$(printf '%s' "$probe" | json_field '["node"]["job_sandbox"]')" = 1 || fail "${LINENO:-1}"
+    test "$(printf '%s' "$probe" | json_field '["node"]["job_deadline"]')" = 1 || fail "${LINENO:-1}"
   fi
   printf '%s' "$probe" | python3 -c 'import json,sys; link=json.load(sys.stdin)["link"]; assert link["rtt_us"]>0 and link["bytes_per_second"]>0,link'
   printf '%s\n' "$id"
@@ -510,6 +511,8 @@ PY
 jobs=$(api_curl -fsS -H 'content-type: application/json' -d "$postsubmit" "$BASE_URL/api/v1/runs/$run_id/jobs")
 wait_job
 test "$(printf '%s' "$job" | json_field '["attempts"]')" = 2
+printf '%s' "$job" | python3 -c 'import json,sys
+j=json.load(sys.stdin); assert j["timeout_minutes"]==30 and j["attempt_deadline"]<j["workflow_deadline"],j'
 api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys; out="".join(x["content"] for x in json.load(sys.stdin)["items"]); assert "retrying" in out and "[REDACTED]health version OK" in out and "mask-example" not in out'
 docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
 echo 'Postsubmit private checkout, clean retry, split log masking and workspace cleanup OK'
@@ -706,6 +709,13 @@ assert {c["role"]:c["state"] for c in json.load(sys.stdin)["items"]}==dict(coder
 done
 printf '%s\n' "$session" "$account" | python3 scripts/test-workspace.py "$BASE_URL" "$run_id" "$deployment_id"
 echo "[12/16] benchmark pinned Harness candidates against the scripted HTTP provider"
+# Run a real one-minute job deadline alongside the benchmark. This disposable
+# workflow has no permissions or dependencies on the benchmark itself.
+timed=$(api_curl -fsS -H 'content-type: application/json' \
+  -d '{"workflow":"name: Deadline\ntimeout-minutes: 1\njobs:\n  clock:\n    steps:\n      - run: echo started\n      - run: sleep 90\n      - run: echo unexpected\n  blocked:\n    needs: clock\n    steps: [{run: echo unexpected}]\n"}' \
+  "$BASE_URL/api/v1/runs/$run_id/jobs")
+clock_api="$BASE_URL/api/v1/jobs/$(printf '%s' "$timed" | json_field '["items"][0]["id"]')"
+blocked_api="$BASE_URL/api/v1/jobs/$(printf '%s' "$timed" | json_field '["items"][1]["id"]')"
 bench_api="$BASE_URL/api/v1/models/$model_id"
 bench_plan=$(curl -fsS -H "Authorization: Bearer $session" "$bench_api/adapt")
 bench_request=$(printf '%s' "$bench_plan" | python3 -c 'import json,sys
@@ -763,6 +773,27 @@ api_curl -fsS "$bench_api/adaptation-reports" | python3 -c 'import json,sys
 h=json.load(sys.stdin)["health"];assert h["samples"]==1 and h["steps"]>=2,h
 print("Post-selection runtime health:",h)'
 echo 'Text and native Harness wire protocols, canonical checkpoints and pinned versions OK'
+i=0
+until [ "$(api_curl -fsS "$blocked_api" | json_field '["state"]')" = failed ]; do
+  i=$((i+1))
+  [ "$i" -lt 75 ] || fail "${LINENO:-1}"
+  sleep 1
+done
+api_curl -fsS "$clock_api" | python3 -c 'import json,sys
+j=json.load(sys.stdin); assert j["state"]=="failed" and j["error"]=="workflow timeout" and j["attempts"]==1,j
+assert j["attempt_deadline"]==j["workflow_deadline"] and j["finished_at"]'
+api_curl -fsS "$clock_api/logs" | python3 -c 'import json,sys
+out="".join(row["content"] for row in json.load(sys.stdin)["items"]); assert "started" in out and "unexpected" not in out,out'
+api_curl -fsS "$blocked_api" | python3 -c 'import json,sys
+j=json.load(sys.stdin); assert j["error"]=="workflow timeout" and not j["attempts"] and not j["started_at"],j'
+test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{}' "$clock_api/retry")" = 409
+i=0
+until docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'; do
+  i=$((i+1))
+  [ "$i" -lt 10 ] || fail "${LINENO:-1}"
+  sleep 1
+done
+echo 'Workflow timeout stopped active SSH execution, expired a blocked job, denied retry and cleaned up OK'
 echo "[13/16] exercise command failure, SSH disconnect, lease expiry and journal replay"
 broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
 test "$broken_revision" != "$revision"

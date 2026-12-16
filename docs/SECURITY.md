@@ -20,6 +20,16 @@ SQLite/WAL and node user/temporary files. It also checks for persistent Docker
 login files. These checks cover known values and key formats, not arbitrary
 secrets. The offline OAuth and import fixtures check their own credentials.
 
+The main Compose workflow scans the `docker save` archive before uploading it.
+It verifies the scanner download, uses a fresh Trivy database (maximum age
+48 hours), compares the image ID and checks the runtime package inventory.
+Any HIGH or CRITICAL match, including one without a published fix, blocks the
+image. A missing report, unsupported OS, database failure or scanner error also
+blocks publication. The pinned Alpine 3.25 series has an explicit support cutoff
+because Trivy can treat an unknown release as supported. Review that cutoff and
+the package checks together with any base upgrade. This gate covers recognized
+packages in the runtime image; Rust and Web dependencies require separate checks.
+
 ## Boundaries
 
 * Human sign-in returns a bearer token. Only its hash is persisted by Jewel;

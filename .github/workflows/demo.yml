@@ -66,12 +66,34 @@ jobs:
           test ! -s "$RUNNER_TEMP/leases"
       - name: Export the tested runtime image
         if: github.ref == 'refs/heads/main'
+        shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/verified"
           cd "$RUNNER_TEMP/verified"
           docker image inspect --format '{{.Id}}' "$JEWEL_E2E_IMAGE" > image.id
           docker save "$JEWEL_E2E_IMAGE" | gzip -1 > image.tar.gz
           sha256sum image.tar.gz
+      - name: Scan the exact archive before publishing
+        if: github.ref == 'refs/heads/main'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          stage=$(mktemp -d "$RUNNER_TEMP/trivy.XXXXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          cd "$stage"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 --max-time 120 \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o tool.tar.gz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  tool.tar.gz' | sha256sum --check -
+          tar -xzf tool.tar.gz trivy
+          python3 "$GITHUB_WORKSPACE/scripts/scan-image.py" "$stage/trivy" "$RUNNER_TEMP/verified" "$RUNNER_TEMP/scan.json"
+      - name: Keep the scan report separate from the release
+        if: always() && github.ref == 'refs/heads/main' && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jewel-runtime-scan-${{ github.sha }}
+          path: ${{ runner.temp }}/scan.json
+          if-no-files-found: warn
+          retention-days: 1
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main'
         with:

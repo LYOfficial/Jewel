@@ -69,7 +69,12 @@ sweep; there is no background service on the host.
 
 For a shared deployment host, build on the GitHub **Compose acceptance**
 runner. Successful main runs retain `jewel-linux-amd64-<full commit SHA>` for
-one day after checking a fresh install, a separate restore volume and cleanup.
+one day after checking a fresh install, a separate restore volume, cleanup and
+the exact exported image. The separate `jewel-runtime-scan-<full commit SHA>`
+artifact holds the Trivy JSON report for one day, including on scan rejection
+when available. For local verification, extract the image artifact and run
+`python3 scripts/scan-image.py /path/to/trivy /path/to/extracted /tmp/scan.json`
+with Trivy 0.77.0 and network access to the GHCR vulnerability database.
 Verify the artifact digest against the successful run for the intended commit,
 then load `image.tar.gz` with `docker load` and compare the full image ID of
 `jewel:verified-<full commit SHA>` with `image.id`. Use `--no-build --pull never`

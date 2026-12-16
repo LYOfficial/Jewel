@@ -11,6 +11,9 @@ COPY web/scripts ./scripts
 RUN npm run build
 
 FROM rust:1.100-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add "$(uname -m)-unknown-linux-musl"
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -21,16 +24,23 @@ ARG TARGETARCH
 # embedded Web and Python inputs can change without touching any Rust file.
 RUN --mount=type=cache,id=jewel-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=jewel-release-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo clean --release --workspace --locked \
-    && cargo build --release --locked -p jewel-server -p jewel-node \
-    && install -Dm755 -t /out target/release/jewel-server target/release/jewel-node
+    set -eu; target="$(uname -m)-unknown-linux-musl"; \
+    export "CC_$(echo "$target" | tr - _)=musl-gcc" RUSTFLAGS='-C target-feature=+crt-static'; \
+    cargo clean --release --workspace --locked --target "$target"; \
+    cargo build --release --locked --target "$target" -p jewel-server -p jewel-node; \
+    for exe in jewel-server jewel-node; do \
+        file="target/$target/release/$exe"; \
+        readelf -Wld "$file" > /tmp/elf; \
+        if grep -Eq 'INTERP|\(NEEDED\)' /tmp/elf; then exit 1; fi; \
+        install -Dm755 "$file" "/out/$exe"; \
+    done
 
-FROM debian:bookworm-slim AS runtime
-RUN apt-get update \
-    && apt-get install --no-install-recommends -y ca-certificates curl git openssh-client tini \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 10001 jewel \
-    && useradd --system --uid 10001 --gid jewel --home-dir /data --no-create-home jewel \
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates coreutils curl git git-init-template openssh-client-default tini \
+    && ln -s /sbin/tini /usr/bin/tini \
+    && addgroup -S -g 10001 jewel \
+    && adduser -S -D -H -u 10001 -G jewel -h /data jewel \
     && install -d -m 0700 -o jewel -g jewel /data
 COPY --from=builder /out/jewel-server /usr/local/bin/jewel
 COPY --from=builder /out/jewel-node /usr/local/bin/jewel-node

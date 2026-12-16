@@ -76,6 +76,11 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   The deployment credential remains instance-wide.
   Both transports hide `refs/jewel/` and block direct changes to an initialized
   default branch and `main`. Hidden refs are not an object confidentiality boundary.
+  Browser initialization shares the per-repository first-push reservation with
+  both transports. It accepts only new files, creates the exact default ref
+  without dereferencing aliases and rechecks the empty ref namespace, disk
+  reserve and writer while Git holds the ref lock. Do not write to the bare
+  repository outside Jewel: the reservation covers only Jewel's own writers.
   The web tree, file and history handlers resolve a direct branch, a direct tag
   that peels to a commit, or a full commit ID reachable from one of those roots.
   They ignore replacement objects and do not traverse submodule commits. Code

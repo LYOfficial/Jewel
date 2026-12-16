@@ -24,7 +24,7 @@ function Folder({ props, path, depth, added }: { props: Props; path: string; dep
   const [limit, setLimit] = useState(100);
   const { url, oid, api } = props;
   useEffect(() => {
-    if (added) {
+    if (added || !oid) {
       setItems([]);
       return;
     }

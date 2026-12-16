@@ -338,6 +338,16 @@ In **Administration → Organizations**, a signed-in human superadmin can create
 
 Select **Remove** to end membership. Signed-in users keep baseline read access to public and internal repositories. Existing Git tokens stay scoped to their repository and are checked against current permissions; restoring access can make an unexpired token usable again. Revoke the token separately if needed. After a conflict or a lost response, refresh the roster and check the current role before retrying.
 
+## First commit in the browser
+
+In an empty repository, choose **New file** on the Code page, enter a path
+such as `README.md` and write the content. Add other files if needed, enter
+a commit message and choose **Create first commit**. This creates the default
+branch and protects it from subsequent direct edits. An empty file is valid.
+If another user starts a push or initializes the repository, copy any drafts
+before refreshing. Check the new branch before trying again. You can also
+initialize the default branch by pushing with Git.
+
 ## Branches and tags
 
 Open **Repository → Branches** to filter branches by name or switch to **Tags**.

@@ -65,6 +65,7 @@ function RefRow({ item, repo, pulls, api, base }: Omit<Props, "history"> & { ite
             <Icon name={tag ? "git" : "branch"} size={16} />
             <b className="font-mono text-sm break-all">{item.name}</b>
             {primary && <span className="j-chip j-chip-ok">{tr("defaultBranchLabel")}</span>}
+            {!tag && item.name.startsWith("agent/") && <span className="j-chip">{tr("agent")}</span>}
             {!tag && (primary || item.name === "main") && (
               <span className="j-chip j-chip-warn">{tr("editProtected")}</span>
             )}

@@ -132,7 +132,11 @@
   .j-ed-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  .j-ed-files,
+  .j-ed-files > .j-btn {
+    width: auto;
+    min-height: 44px;
+    margin-bottom: 0;
+  }
   .j-edit-tree {
     display: none;
   }

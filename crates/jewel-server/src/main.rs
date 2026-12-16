@@ -1340,6 +1340,8 @@ struct GitBrowseQuery {
 #[derive(Debug, Deserialize)]
 struct RepositoryCommitRequest {
     branch: String,
+    #[serde(default)]
+    initialize: bool,
     create_from: Option<String>,
     expected_head: String,
     message: String,
@@ -1360,6 +1362,8 @@ struct RepositoryFileChange {
 #[serde(deny_unknown_fields)]
 struct NewFileRequest {
     branch: String,
+    #[serde(default)]
+    initialize: bool,
     expected_head: String,
     path: String,
 }
@@ -1462,7 +1466,20 @@ async fn repository_commits(
 }
 
 async fn repository_branches(Path(repo): Path<(String, String)>) -> Response {
-    browse_code(repo, |path| Ok(json!({"items": branches(path)?}))).await
+    browse_code(repo, |path| {
+        let items = branches(path)?;
+        let initial_branch = if items.is_empty() {
+            git_ssh::default_ref(path).ok().and_then(|head| {
+                let branch = head.strip_prefix("refs/heads/")?;
+                jewel_git::check_initial_branch(path, branch).ok()?;
+                Some(branch.to_owned())
+            })
+        } else {
+            None
+        };
+        Ok(json!({"items": items, "initial_branch": initial_branch}))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1584,18 +1601,30 @@ async fn repository_new_file(
     headers: HeaderMap,
     Json(request): Json<NewFileRequest>,
 ) -> Response {
-    if let Err(response) = WebWriter::authorize(store, &auth, &headers, &owner, &repo).await {
-        return response;
-    }
+    let writer = match WebWriter::authorize(store, &auth, &headers, &owner, &repo).await {
+        Ok(writer) => writer,
+        Err(response) => return response,
+    };
     let Ok(repo) = browse_repository_path(&owner, &repo) else {
         return git_edit_error(GitError::NotFound);
     };
     match tokio::task::spawn_blocking(move || {
+        if request.initialize {
+            if !request.expected_head.is_empty() {
+                return Err(GitError::InvalidRef);
+            }
+            jewel_git::validate_new_path(&request.path)?;
+            jewel_git::check_initial_branch(&repo, &request.branch)?;
+            writer.recheck()?;
+            return Ok(None);
+        }
         let head = branch_head(&repo, &request.branch)?;
         if head != request.expected_head {
+            writer.recheck()?;
             return Ok(Some(head));
         }
         jewel_git::check_new_file(&repo, &head, &request.path)?;
+        writer.recheck()?;
         Ok(None)
     })
     .await
@@ -1652,7 +1681,14 @@ fn commit_response(
     email: &str,
     writer: &WebWriter,
 ) -> Response {
-    if git_ssh::default_ref(path)
+    if request.initialize {
+        if !request.expected_head.is_empty()
+            || request.create_from.is_some()
+            || request.changes.iter().any(|change| !change.create_only)
+        {
+            return git_edit_error(GitError::InvalidRef);
+        }
+    } else if git_ssh::default_ref(path)
         .ok()
         .is_none_or(|head| head == format!("refs/heads/{}", request.branch))
     {
@@ -1689,6 +1725,28 @@ fn commit_response(
         .collect();
     if let Err(error) = data_disk::changes(path, &changes) {
         return git_edit_error(error);
+    }
+    if request.initialize {
+        // Hold the receive-pack reservation until the Git transaction exits,
+        // even if the HTTP client disconnects during the blocking work.
+        let Ok(_seed) = git_ssh::Seed::reserve(path) else {
+            return git_edit_error(GitError::CasRejected);
+        };
+        return match jewel_git::commit_initial_cas(
+            path,
+            &request.branch,
+            &request.message,
+            author,
+            email,
+            &changes,
+            |repo| {
+                data_disk::publish(repo)?;
+                writer.recheck()
+            },
+        ) {
+            Ok(result) => (StatusCode::CREATED, Json(result)).into_response(),
+            Err(error) => git_edit_error(error),
+        };
     }
     match commit_edit_cas(
         path,

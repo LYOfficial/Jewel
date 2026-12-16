@@ -49,7 +49,7 @@ export default function NewFile({ api, url, branch, head, directory, rename, pat
     try {
       await api(url + "/new-file", {
         method: "POST",
-        body: JSON.stringify({ branch, expected_head: checkHead, path }),
+        body: JSON.stringify({ branch, expected_head: checkHead, initialize: !checkHead || undefined, path }),
         signal: controller.signal,
       });
       if (!controller.signal.aborted) open(path);
@@ -84,7 +84,7 @@ export default function NewFile({ api, url, branch, head, directory, rename, pat
         <code className="j-muted ml-auto truncate text-xs" title={branch}>
           {branch}
         </code>
-        <code className="j-chip">{checkHead.slice(0, 8)}</code>
+        {checkHead && <code className="j-chip">{checkHead.slice(0, 8)}</code>}
       </header>
       <form
         className="space-y-3 p-4 text-sm"

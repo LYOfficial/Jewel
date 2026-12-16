@@ -53,7 +53,7 @@ pub fn prepare_handoff(
     }
     let revision = prepare_commit(
         repo,
-        base,
+        Some(base),
         message,
         username,
         &format!("{username}@users.jewel.localhost"),

@@ -1023,6 +1023,86 @@ def check_group_history(page, directory, admin):
     print('Parallel group: real worktree patches, isolated tools, usage, trilingual phone and rework reset OK')
 
 
+def check_first_commit(page, directory, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    branch = 'release/start'
+    api('repositories', dict(owner='admin', name='initial', default_branch=branch), admin, 201)
+    api('repositories', dict(owner='admin', name='initial-race'), admin, 201)
+    page.goto(base + '/#/r/admin~initial')
+    page.reload()
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+    card = page.locator('.j-repo-file')
+    field = card.locator('.cm-content[contenteditable=true]').first
+    requests = []
+
+    def observe(request):
+        if '/repositories/admin/initial/tree?' in request.url:
+            requests.append(request.url)
+
+    page.on('request', observe)
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=820))
+        picker.select_option(lang)
+        m = messages[lang]
+        expect(page.get_by_text(m['noCommitsYet'], exact=True)).to_be_visible()
+        page.get_by_role('button', name=m['newFile'], exact=True).click()
+        path = page.get_by_role('dialog').get_by_label(m['workspacePath'])
+        path.fill('README.md')
+        path.press('Enter')
+        expect(field).to_be_focused()
+        expect(card).to_contain_text(m['firstCommitHint'].replace('{0}', branch))
+        expect(card.locator('input[name=editTo]')).to_have_count(0)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if lang != 'zh-CN':
+            page.once('dialog', lambda d: d.accept())
+            card.get_by_role('button', name=m['cancel'], exact=True).click()
+            expect(card).to_have_count(0)
+    page.keyboard.insert_text('First file')
+    card.get_by_role('button', name=m['newFile'], exact=True).click()
+    path.fill('docs/empty.txt')
+    path.press('Enter')
+    expect(card.get_by_role('tab', name='docs/empty.txt')).to_be_visible()
+    message = card.get_by_label(m['commitMessage'], exact=True)
+    message.fill('Create repository')
+    assert not requests
+    page.remove_listener('request', observe)
+    submit = card.get_by_role('button', name=m['firstCommit'], exact=True)
+    with page.expect_response(base + '/api/v1/repositories/admin/initial/commit') as response:
+        submit.click()
+    assert response.value.status == 201 and response.value.json()['previous_head'] == ''
+    expect(card).to_contain_text(m['committed'])
+    repo = directory / 'repos/admin/initial.git'
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', repo, *args]).decode().strip()
+
+    assert git('rev-list', '--parents', 'HEAD') == response.value.json()['commit_id']
+    assert git('show', 'HEAD:README.md') == 'First file' and git('cat-file', '-s', 'HEAD:docs/empty.txt') == '0'
+    card.get_by_role('button', name=m['edit'], exact=True).click()
+    expect(card.locator('input[name=editTo]').last).to_be_disabled()
+    card.get_by_role('button', name=m['cancel'], exact=True).click()
+    page.goto(base + '/#/r/admin~initial-race')
+    page.get_by_role('button', name=m['newFile'], exact=True).click()
+    path.fill('README.md')
+    path.press('Enter')
+    expect(field).to_be_focused()
+    page.keyboard.insert_text('keep this draft')
+    message.fill('Concurrent writer')
+    other = directory / 'repos/admin/initial-race.git'
+    git('push', '-q', other, 'HEAD:refs/heads/main')
+    with page.expect_response(base + '/api/v1/repositories/admin/initial-race/commit') as conflict:
+        submit.click()
+    assert conflict.value.status == 409 and 'items' not in conflict.value.json()
+    expect(card.get_by_role('alert')).to_have_text(m['initialConflict'])
+    expect(field).to_contain_text('keep this draft')
+    expect(message).to_have_value('Concurrent writer')
+    assert git('ls-remote', other, 'refs/heads/main').split()[0] == response.value.json()['commit_id']
+    page.once('dialog', lambda d: d.accept())
+    card.get_by_role('button', name=m['cancel'], exact=True).click()
+    print('First commit: trilingual empty state, nested branch, two files, protected follow-up and stale drafts OK')
+
+
 def check_editor(page, directory, admin):
     errors = []
     page.on('pageerror', lambda e: errors.append(str(e)))
@@ -1802,6 +1882,7 @@ if __name__ == '__main__':
             check_run_panels(page, directory, admin)
             check_worktree(page, directory, admin)
             check_group_history(page, directory, admin)
+            check_first_commit(page, directory, admin)
             check_editor(page, directory, admin)
             check_code_search(page, directory, admin)
             check_review(page, directory, admin)

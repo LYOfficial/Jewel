@@ -418,10 +418,7 @@ pub struct EditTarget<'a> {
     pub before_publish: &'a dyn Fn(&Path) -> Result<(), GitError>,
 }
 
-/// Check an immutable tree, including every ancestor. A missing leaf alone is
-/// not sufficient: Git must never replace a file, symlink or submodule by a directory.
-pub fn check_new_file(repo: &Path, head: &str, path: &str) -> Result<(), GitError> {
-    check_oid(head)?;
+pub fn validate_new_path(path: &str) -> Result<(), GitError> {
     validate_relative_path(path)?;
     if path.is_empty()
         || path.len() > 1024
@@ -438,6 +435,14 @@ pub fn check_new_file(repo: &Path, head: &str, path: &str) -> Result<(), GitErro
     {
         return Err(GitError::InvalidPath);
     }
+    Ok(())
+}
+
+/// Check an immutable tree, including every ancestor. A missing leaf alone is
+/// not sufficient: Git must never replace a file, symlink or submodule by a directory.
+pub fn check_new_file(repo: &Path, head: &str, path: &str) -> Result<(), GitError> {
+    check_oid(head)?;
+    validate_new_path(path)?;
     // -t reports exactly the existing ancestor trees, but omits a blocking
     // non-directory parent. Check the first unresolved component explicitly.
     let entries = run_git(
@@ -471,36 +476,7 @@ pub fn check_new_file(repo: &Path, head: &str, path: &str) -> Result<(), GitErro
     Ok(())
 }
 
-/// For a protected source, create only the finished topic branch, in the
-/// same Git transaction that verifies the editor's original base.
-pub fn commit_edit_cas(
-    repo: &Path,
-    target: EditTarget<'_>,
-    expected_head: &str,
-    message: &str,
-    author_name: &str,
-    author_email: &str,
-    changes: &[FileChange],
-) -> Result<CommitResult, GitError> {
-    let EditTarget {
-        branch,
-        create_from,
-        create_only,
-        before_publish,
-    } = target;
-    check_oid(expected_head)?;
-    if message.trim().is_empty()
-        || author_name.trim().is_empty()
-        || author_email.trim().is_empty()
-        || changes.is_empty()
-    {
-        return Err(GitError::Operation("invalid commit input".into()));
-    }
-    validate_push_ref(&format!("refs/heads/{branch}"), false, &["main"])?;
-    let current_head = branch_head(repo, create_from.unwrap_or(branch))?;
-    if current_head != expected_head {
-        return Err(GitError::CasRejected);
-    }
+fn check_additions(create_only: &[String], changes: &[FileChange]) -> Result<(), GitError> {
     for path in create_only {
         let overlaps = |other: &str| {
             other == path
@@ -521,11 +497,113 @@ pub fn commit_edit_cas(
         {
             return Err(GitError::InvalidPath);
         }
+    }
+    Ok(())
+}
+
+/// An absent default branch alone is insufficient: another branch or tag may
+/// already contain history. Check again while holding the target ref lock.
+pub fn check_initial_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
+    check_empty_refs(repo, branch, false)
+}
+
+fn check_empty_refs(repo: &Path, branch: &str, prepared: bool) -> Result<(), GitError> {
+    validate_branch(branch)?;
+    if branch.starts_with("agent/")
+        || run_git(repo, &["symbolic-ref", "--no-recurse", "HEAD"], None)?
+            .trim_end_matches(['\r', '\n'])
+            != format!("refs/heads/{branch}")
+    {
+        return Err(GitError::ProtectedBranch);
+    }
+    reject_symbolic_branch(repo, branch)?;
+    let refs = git_output(repo, "for-each-ref", &["--count=1", "--format=%(refname)"])?;
+    if !refs.status.success() || !refs.stdout.is_empty() || !refs.stderr.is_empty() {
+        return Err(GitError::CasRejected);
+    }
+    // for-each-ref silently omits dangling symbolic refs. In our files
+    // backend the only loose file allowed during prepare is our own lock.
+    let lock = repo.join(format!("refs/heads/{branch}.lock"));
+    let mut dirs = vec![repo.join("refs")];
+    let mut remaining = 4096;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).map_err(|_| GitError::CasRejected)? {
+            if remaining == 0 {
+                return Err(GitError::CasRejected);
+            }
+            remaining -= 1;
+            let entry = entry.map_err(|_| GitError::CasRejected)?;
+            let kind = entry.file_type().map_err(|_| GitError::CasRejected)?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if !prepared || !kind.is_file() || entry.path() != lock {
+                return Err(GitError::CasRejected);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Caller holds the same per-repository reservation as receive-pack.
+pub fn commit_initial_cas(
+    repo: &Path,
+    branch: &str,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+    changes: &[FileChange],
+    before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
+) -> Result<CommitResult, GitError> {
+    check_initial_branch(repo, branch)?;
+    let mut paths = Vec::with_capacity(changes.len());
+    for change in changes {
+        validate_new_path(&change.path)?;
+        paths.push(change.path.clone());
+    }
+    check_additions(&paths, changes)?;
+    let commit_id = prepare_commit(repo, None, message, author_name, author_email, changes)?;
+    let commands = format!("create refs/heads/{branch} {commit_id}\n");
+    publish_branch(repo, branch, &commands, |locked| {
+        check_empty_refs(locked, branch, true)?;
+        before_publish(locked)
+    })?;
+    Ok(CommitResult {
+        commit_id,
+        branch: branch.to_owned(),
+        previous_head: String::new(),
+    })
+}
+
+/// For a protected source, create only the finished topic branch, in the
+/// same Git transaction that verifies the editor's original base.
+pub fn commit_edit_cas(
+    repo: &Path,
+    target: EditTarget<'_>,
+    expected_head: &str,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+    changes: &[FileChange],
+) -> Result<CommitResult, GitError> {
+    let EditTarget {
+        branch,
+        create_from,
+        create_only,
+        before_publish,
+    } = target;
+    check_oid(expected_head)?;
+    validate_push_ref(&format!("refs/heads/{branch}"), false, &["main"])?;
+    let current_head = branch_head(repo, create_from.unwrap_or(branch))?;
+    if current_head != expected_head {
+        return Err(GitError::CasRejected);
+    }
+    check_additions(create_only, changes)?;
+    for path in create_only {
         check_new_file(repo, expected_head, path)?;
     }
     let commit_id = prepare_commit(
         repo,
-        expected_head,
+        Some(expected_head),
         message,
         author_name,
         author_email,
@@ -704,7 +782,7 @@ pub fn prepare_agent_publication(
     }
     let revision = prepare_commit(
         repo,
-        base,
+        Some(base),
         &format!("Apply Agent changes for {run}"),
         "Jewel Agent",
         "agent@localhost",
@@ -759,12 +837,19 @@ fn edit_mode(repo: &Path, head: &str, path: &str) -> Result<&'static str, GitErr
 
 fn prepare_commit(
     repo: &Path,
-    expected_head: &str,
+    parent: Option<&str>,
     message: &str,
     author_name: &str,
     author_email: &str,
     changes: &[FileChange],
 ) -> Result<String, GitError> {
+    if message.trim().is_empty()
+        || author_name.trim().is_empty()
+        || author_email.trim().is_empty()
+        || changes.is_empty()
+    {
+        return Err(GitError::Operation("invalid commit input".into()));
+    }
     for change in changes {
         validate_relative_path(&change.path)?;
         if let Some(previous_path) = &change.previous_path {
@@ -779,15 +864,22 @@ fn prepare_commit(
     let index_path = std::env::temp_dir().join(format!("jewel-index-{}", uuid::Uuid::now_v7()));
     let index = index_path.to_string_lossy().into_owned();
     let result = (|| {
-        run_git(repo, &["read-tree", expected_head], Some((&index, "")))?;
+        run_git(
+            repo,
+            &["read-tree", parent.unwrap_or("--empty")],
+            Some((&index, "")),
+        )?;
         for change in changes {
-            let mode = edit_mode(
-                repo,
-                expected_head,
-                change.previous_path.as_deref().unwrap_or(&change.path),
-            )?;
+            let mode = match parent {
+                Some(head) => edit_mode(
+                    repo,
+                    head,
+                    change.previous_path.as_deref().unwrap_or(&change.path),
+                )?,
+                None => "100644",
+            };
             if let Some(previous_path) = &change.previous_path {
-                edit_mode(repo, expected_head, &change.path)?;
+                edit_mode(repo, parent.ok_or(GitError::InvalidPath)?, &change.path)?;
                 run_git(
                     repo,
                     &["update-index", "--force-remove", "--", previous_path],
@@ -814,15 +906,13 @@ fn prepare_commit(
             }
         }
         let tree = run_git(repo, &["write-tree"], Some((&index, "")))?;
-        let commit = Command::new("git")
-            .args([
-                "commit-tree",
-                tree.trim(),
-                "-p",
-                expected_head,
-                "-m",
-                message,
-            ])
+        let mut command = Command::new("git");
+        command.args(["commit-tree", tree.trim()]);
+        if let Some(head) = parent {
+            command.args(["-p", head]);
+        }
+        let commit = command
+            .args(["-m", message])
             .current_dir(repo)
             .env("GIT_AUTHOR_NAME", author_name)
             .env("GIT_AUTHOR_EMAIL", author_email)
@@ -2381,6 +2471,87 @@ mod tests {
                 .trim(),
             format!("{} {}", diff.target_oid, diff.source_oid)
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn initial_commit_requires_an_empty_repo_and_creates_one_root() {
+        let root = std::env::temp_dir().join(format!("jewel-initial-{}", uuid::Uuid::now_v7()));
+        let repo = init_bare_with_branch(&root, "owner", "demo", "release/start").unwrap();
+        let branch = "release/start";
+        let changes = ["docs/empty", "README.md"].map(|path| FileChange {
+            path: path.into(),
+            content: Some(String::new()),
+            previous_path: None,
+        });
+        let seed = |guard: &dyn Fn(&Path) -> Result<(), GitError>| {
+            commit_initial_cas(
+                &repo,
+                branch,
+                "initial",
+                "Editor",
+                "user@localhost",
+                &changes,
+                guard,
+            )
+        };
+        let allow = |_: &Path| Ok(());
+        run_git(
+            &repo,
+            &["symbolic-ref", "HEAD", "refs/heads/agent/reserved"],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_initial_branch(&repo, "agent/reserved"),
+            Err(GitError::ProtectedBranch)
+        ));
+        run_git(
+            &repo,
+            &["symbolic-ref", "HEAD", "refs/heads/release/start"],
+            None,
+        )
+        .unwrap();
+        run_git(
+            &repo,
+            &["symbolic-ref", "refs/heads/other", "refs/heads/missing"],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(seed(&allow), Err(GitError::CasRejected)));
+        run_git(
+            &repo,
+            &["symbolic-ref", "--delete", "refs/heads/other"],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_initial_branch(&repo, "main"),
+            Err(GitError::ProtectedBranch)
+        ));
+        let tag = hash_blob(&repo, "tag").unwrap();
+        run_git(&repo, &["tag", "data", &tag], None).unwrap();
+        assert!(matches!(seed(&allow), Err(GitError::CasRejected)));
+        run_git(&repo, &["tag", "-d", "data"], None).unwrap();
+        assert!(matches!(
+            seed(&|_| Err(GitError::StorageFull)),
+            Err(GitError::StorageFull)
+        ));
+        assert!(branches(&repo).unwrap().is_empty());
+        let result = seed(&allow).unwrap();
+        assert!(result.previous_head.is_empty());
+        assert_eq!(
+            run_git(&repo, &["rev-list", "--parents", "HEAD"], None)
+                .unwrap()
+                .trim(),
+            result.commit_id
+        );
+        assert_eq!(
+            read_blob(&repo, &result.commit_id, "docs/empty", 8).unwrap(),
+            ""
+        );
+        assert!(matches!(seed(&allow), Err(GitError::CasRejected)));
+        assert_eq!(branch_head(&repo, branch).unwrap(), result.commit_id);
         std::fs::remove_dir_all(root).unwrap();
     }
 

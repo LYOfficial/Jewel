@@ -221,7 +221,8 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   const [message, setMessage] = useState("");
   const [details, setDetails] = useState("");
   const [topic, setTopic] = useState(() => "web/" + author + "-" + Date.now());
-  const [create, setCreate] = useState(protectedRef);
+  const initial = !file.oid;
+  const [create, setCreate] = useState(protectedRef && !initial);
   const [review, setReview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [opening, setOpening] = useState("");
@@ -336,6 +337,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
     }
     const body = JSON.stringify({
       branch: target,
+      initialize: initial || undefined,
       create_from: create ? branch : undefined,
       expected_head: focus.oid,
       message: message.trim() + (details.trim() ? "\n\n" + details.trim() : ""),
@@ -360,7 +362,9 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
           body: details.trim(),
         });
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409 && e.code === "branch changed while editing") {
+      if (initial && e instanceof ApiError && e.status === 409) {
+        setError("initialConflict");
+      } else if (e instanceof ApiError && e.status === 409 && e.code === "branch changed while editing") {
         const snapshot = e.details as {
           current_head?: string;
           items?: { path: string; content: string | null; mode?: string; missing?: boolean }[];
@@ -423,7 +427,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
         {current.added && <span className="j-chip j-chip-ok">{tr("newFile")}</span>}
         {!editable(current) && <span className="j-chip">{tr("readOnly")}</span>}
         <code className="j-muted text-xs break-all">
-          {branch} · {file.oid.slice(0, 8)}
+          {branch} · {initial ? tr("firstCommit") : file.oid.slice(0, 8)}
         </code>
         <button className="j-btn j-btn-sm" disabled={busy} onClick={cancel}>
           {tr("cancel")}
@@ -609,28 +613,34 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
                 onChange={(e) => setDetails(e.target.value)}
               />
             </label>
-            <label className="j-ed-choice">
-              <input type="radio" name="editTo" checked={create} onChange={() => setCreate(true)} />
-              {tr("editNewBranch")}
-            </label>
-            {create && (
-              <input
-                aria-label={tr("editNewBranch")}
-                className="j-input font-mono"
-                value={topic}
-                onChange={(e) => setTopic(e.target.value)}
-              />
+            {initial ? (
+              <p className="rounded-lg bg-[var(--bg2)] p-3 [overflow-wrap:anywhere]">{tr("firstCommitHint", branch)}</p>
+            ) : (
+              <>
+                <label className="j-ed-choice">
+                  <input type="radio" name="editTo" checked={create} onChange={() => setCreate(true)} />
+                  {tr("editNewBranch")}
+                </label>
+                {create && (
+                  <input
+                    aria-label={tr("editNewBranch")}
+                    className="j-input font-mono"
+                    value={topic}
+                    onChange={(e) => setTopic(e.target.value)}
+                  />
+                )}
+                <label className="j-ed-choice">
+                  <input
+                    type="radio"
+                    name="editTo"
+                    disabled={protectedRef}
+                    checked={!create}
+                    onChange={() => setCreate(false)}
+                  />
+                  {tr("editDirect", branch)}
+                </label>
+              </>
             )}
-            <label className="j-ed-choice">
-              <input
-                type="radio"
-                name="editTo"
-                disabled={protectedRef}
-                checked={!create}
-                onChange={() => setCreate(false)}
-              />
-              {tr("editDirect", branch)}
-            </label>
             {create && propose && (
               <label className="flex items-center gap-2">
                 <input type="checkbox" checked={review} onChange={(e) => setReview(e.target.checked)} />
@@ -673,7 +683,13 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
               }
               onClick={() => void save(changed)}
             >
-              {busy ? tr("committing") : create ? tr("createBranchAndCommit") : tr("commitToCurrentBranch")}
+              {busy
+                ? tr("committing")
+                : initial
+                  ? tr("firstCommit")
+                  : create
+                    ? tr("createBranchAndCommit")
+                    : tr("commitToCurrentBranch")}
             </button>
           </fieldset>
         </section>

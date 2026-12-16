@@ -103,6 +103,56 @@ fi
     assert not list((bare / 'refs').rglob('*.lock'))
 
 
+def web_seed(data, admin, session, role, http, remote, git):
+    api('repositories', dict(owner='engineering', name='seed', default_branch='next/start'), admin, 201)
+    bare = data / 'repos/engineering/seed.git'
+    path = 'repositories/engineering/seed/'
+    branch = 'next/start'
+    spec = dict(branch=branch, initialize=True, expected_head='')
+    file = dict(path='docs/new.md', content='initial text', create_only=True)
+    edit = dict(spec, message='first', changes=[file, dict(file, path='empty', content='')])
+    check = dict(spec, path=file['path'])
+    assert api(path+'branches', token=session)['initial_branch'] == branch
+    api(path+'new-file', check, session, 204)
+    api(path+'new-file', dict(check, path='.git/config'), session, 400)
+    api(path+'commit', dict(edit, branch='main'), session, 403)
+    api(path+'commit', dict(edit, initialize=False), session, 403)
+    api(path+'commit', dict(edit, create_from='main'), session, 400)
+    api(path+'commit', dict(edit, expected_head='1'*40), session, 400)
+    for invalid in [dict(file, create_only=False), dict(file, previous_path='old'), dict(file, content=None),
+                    dict(file, path='.git/HEAD'), dict(file, content='bad\0file')]:
+        api(path+'commit', dict(edit, changes=[invalid]), session, 400)
+    api(path+'commit', dict(edit, changes=[file, dict(file, path='docs')]), session, 400)
+    assert not list((bare / 'objects').glob('??/*'))
+
+    def compete():
+        api(path+'commit', edit, admin, 409)
+        for address in (http, remote):
+            git('push', address.replace('/admin/demo.git', '/engineering/seed.git'), 'HEAD:refs/heads/'+branch, fail=True)
+        role('reporter')
+
+    locked_web_write(bare, path+'commit', edit, session, compete)
+    assert api(path+'branches', token=admin)['initial_branch'] == branch
+    api(path+'commit', edit, session, 403)
+    role('developer')
+    result = api(path+'commit', edit, session, 201)
+    assert result['branch'] == branch and result['previous_head'] == ''
+    assert git('-C', bare, 'rev-list', '--parents', 'HEAD').decode().strip() == result['commit_id']
+    assert git('-C', bare, 'show', 'HEAD:docs/new.md') == b'initial text'
+    assert git('-C', bare, 'show', 'HEAD:empty') == b''
+    assert git('-C', bare, 'show', '-s', '--format=%an', 'HEAD').strip() == b'contributor'
+    assert api(path+'branches', token=session)['initial_branch'] is None
+    api(path+'new-file', check, session, 409)
+    api(path+'commit', edit, session, 409)
+    api(path+'commit', dict(edit, initialize=False, expected_head=result['commit_id']), session, 403)
+    for address in (http, remote):
+        repo = address.replace('/admin/demo.git', '/engineering/seed.git')
+        assert result['commit_id'].encode() in git('ls-remote', repo)
+        git('push', '--force', repo, 'HEAD:refs/heads/'+branch, fail=True)
+    assert git('-C', bare, 'rev-parse', 'HEAD').decode().strip() == result['commit_id']
+    print('Web seed: empty files, nested default, competing HTTP/SSH/web, locked revocation and protection OK')
+
+
 def organization_push(data, admin, root, env, http, remote, git):
     org = api('organizations', dict(name='Engineering', slug='engineering'), admin, 201)
     members = f"admin/organizations/{org['id']}/members"
@@ -198,6 +248,7 @@ def organization_push(data, admin, root, env, http, remote, git):
     api(f"git-keys/{registered['id']}/remove", {}, session, 204)
     print('Repository grants: sibling isolation, inherited push and locked HTTP, SSH and web revocation OK')
     role('developer')
+    web_seed(data, admin, session, role, http, remote, git)
     path = 'repositories/engineering/demo/'
     branch = dict(name='web-branch', from_branch='trunk')
     head = git('-C', bare, 'rev-parse', target).strip().decode()
@@ -581,8 +632,12 @@ jobs:
                  'manifest.json': json.dumps(dict(run_id=run, role='coder')), 'usage.json': json.dumps(usage)}
         snapshot = dict(business_commit=source, files=[dict(path=k, content=v) for k, v in files.items()])
         checkpoint = f'runs/{run}/checkpoints'
+        api('repositories', dict(owner='admin', name='pressure-seed'), admin, 201)
+        initial = dict(branch='main', initialize=True, expected_head='', message='seed',
+                       changes=[dict(path='README.md', content='', create_only=True)])
         blocked = [('repositories', dict(owner='admin', name='blocked')), (repo + 'branches', dict(branch, name='blocked')),
                    (repo + 'commit', dict(edit, branch='blocked-edit')), (checkpoint, snapshot),
+                   ('repositories/admin/pressure-seed/commit', initial),
                    (f'runs/{run}/dispatch', {}), (pr + '/merge', {})]
         before = git('-C', bare, 'show-ref'), git('-C', bare, 'count-objects', '-v')
         # Raise only the isolated fixture's floor, never fill the host disk.
@@ -593,6 +648,7 @@ jobs:
         assert diff['source_oid'] == source and diff['patch'] and diff['path_approvals'] == dict(invalid=True, error='git_storage_full')
         assert api(checkpoint + '/history', token=admin)['head'] is None
         assert not (bare.parent / 'blocked.git').exists()
+        assert not list((bare.parent / 'pressure-seed.git/objects').glob('??/*'))
         with closing(sqlite3.connect(data / 'jewel.db')) as db:
             assert not db.execute("SELECT id FROM repositories WHERE name='blocked'").fetchall()
             assert not db.execute('SELECT attempt FROM merge_intents').fetchall()
@@ -609,12 +665,12 @@ jobs:
         assert git('-C', bare, 'rev-parse', 'refs/heads/large').strip() == old
         git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/pressure', fail=True)
         remote = restart()
-        for route, request in blocked[:4]:
+        for route, request in blocked[:5]:
             api(route, request, admin, 201)
         assert api(checkpoint + '/history', token=admin)['head']
         assert 'items' in api(pr + '/diff', token=admin)['path_approvals']
         assert api(pr + '/merge', {}, admin)['state'] == 'merged'
-        print('Internal Git: six HTTP 507 refusals, readable diff, untouched refs/objects, resumed writes and merge OK')
+        print('Internal Git: seven HTTP 507 refusals, readable diff, untouched refs/objects, resumed writes and merge OK')
         git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '--allow-empty', '-qm', 'change')
         # Inject pressure *after* unpacking. The ungranted case still needs
         # a capacity check and Git must discard the new object on rejection.

@@ -2741,6 +2741,7 @@ function RepoCode({
   const [currentPath, setCurrentPath] = useState("");
   const [entries, setEntries] = useState<TreeEntry[]>([]);
   const [branchItems, setBranchItems] = useState<BranchSummary[]>([]);
+  const [initialBranch, setInitialBranch] = useState<string | null>(null);
   const [file, setFile] = useState<import("./RepoFile").SourceFile | null>(null);
   const [adding, setAdding] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -2753,6 +2754,8 @@ function RepoCode({
   const pendingFile = useRef<AbortController | null>(null);
   const repositoryUrl = "/api/v1/repositories/" + encodeURIComponent(owner) + "/" + encodeURIComponent(name);
   const protectedRef = refName === defaultRef || refName === "main" || refName.startsWith("agent/");
+  const initial = !loading && !error && !head && initialBranch === refName && refName === defaultRef;
+  const canAdd = repo.can_push && (!!head || initial);
   const author = data.identity?.user.username ?? "api";
   useEffect(() => {
     const controller = new AbortController();
@@ -2762,15 +2765,17 @@ function RepoCode({
     setEntries([]);
     setHead("");
     void (async () => {
-      const { items } = await api<{ items: BranchSummary[] }>(repositoryUrl + "/branches", { signal });
+      const { items, initial_branch } = await api<{ items: BranchSummary[]; initial_branch: string | null }>(
+        repositoryUrl + "/branches",
+        { signal },
+      );
       if (signal.aborted) return;
       setBranchItems(items);
+      setInitialBranch(initial_branch);
       const branch = items.find((b) => b.name === refName);
       if (!branch) {
-        if (items.length) {
-          setRefName(items[0].name);
-          setCurrentPath("");
-        }
+        setRefName(items[0]?.name ?? defaultRef);
+        setCurrentPath("");
         return;
       }
       const tree = await api<{ items: TreeEntry[] }>(
@@ -2792,7 +2797,7 @@ function RepoCode({
       controller.abort();
       pendingFile.current?.abort();
     };
-  }, [api, repositoryUrl, refName, currentPath, reload]);
+  }, [api, repositoryUrl, refName, defaultRef, currentPath, reload]);
   function goToPath(path: string) {
     if (editing) return false;
     pendingFile.current?.abort();
@@ -2862,9 +2867,9 @@ function RepoCode({
                   {tr("codeSearch")}
                 </button>
               )}
-              {head && repo.can_push && (
+              {canAdd && (
                 <button
-                  className="j-btn j-btn-sm max-[820px]:min-h-11"
+                  className={`j-btn j-btn-sm max-[820px]:min-h-11 ${initial ? "j-btn-primary" : ""}`}
                   aria-haspopup="dialog"
                   onClick={() => {
                     pendingFile.current?.abort();
@@ -2875,7 +2880,7 @@ function RepoCode({
                   {tr("newFile")}
                 </button>
               )}
-              {adding && head && repo.can_push && (
+              {adding && canAdd && (
                 <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
                   <NewFile
                     key={head}
@@ -2972,8 +2977,14 @@ function RepoCode({
                 ))
               ) : (
                 <Empty
-                  title={error ? tr("cannotReadFileTree") : head ? tr("emptyDirectory") : tr("noCommitsYet")}
-                  detail={!head && !error && repo.can_push ? tr("useTheCloneUrlAboveToPush") : undefined}
+                  title={
+                    error
+                      ? tr("cannotReadFileTree")
+                      : head
+                        ? tr("emptyDirectory")
+                        : tr(initial ? "noCommitsYet" : "noBranches")
+                  }
+                  detail={initial && canAdd ? tr("useTheCloneUrlAboveToPush", refName) : undefined}
                 />
               )}
             </div>

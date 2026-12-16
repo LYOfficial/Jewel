@@ -60,6 +60,16 @@ occupied paths return 409 `file path is occupied`. A moved-base snapshot sets
 `missing:true` only for a requested addition still possible at `current_head`.
 Never infer this from null content. Keep `create_only` when resubmitting.
 
+For the first commit, use the non-null `initial_branch` from `GET .../branches`.
+Send `initialize:true`, that `branch` and `expected_head:""` to both `new-file`
+and `commit`. Omit `create_from` and use `create_only:true` for every file.
+The preflight reserves nothing. Publication requires write access, an empty
+ref namespace and the exact symbolic default branch outside `agent/`. Success
+returns 201 with `previous_head:""` and the ID of a parentless commit. A busy
+initialization or existing ref returns 409 without a replacement snapshot.
+Keep drafts and check the repository again. Omitting `initialize` retains the
+normal protected-branch policy, including for an empty `expected_head`.
+
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/healthz` | Process health JSON |
@@ -107,10 +117,10 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |
-| POST | `/api/v1/repositories/{owner}/{repo}/new-file` | Write permission. `{branch,expected_head,path}` (8 KiB body) → 204 if the path can be created. Read-only preflight; reserves nothing. Branch movement returns 409 with `current_head`. |
-| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,message,changes:[{path,content,previous_path?,create_only?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. `create_only` defaults to false. |
+| POST | `/api/v1/repositories/{owner}/{repo}/new-file` | Write permission. `{branch,expected_head,initialize?,path}` (8 KiB body) → 204 if the path can be created. Read-only preflight; reserves nothing. Movement of an existing branch returns 409 with `current_head`. |
+| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,initialize?,message,changes:[{path,content,previous_path?,create_only?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. `create_only` and `initialize` default to false. |
 | GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
-| GET | `/api/v1/repositories/{owner}/{repo}/branches` | Direct branch heads: `{items:[{name,object_id,subject,author,committed_at}]}`. The author and timestamp are from the tip commit. |
+| GET | `/api/v1/repositories/{owner}/{repo}/branches` | Direct branch heads: `{items:[{name,object_id,subject,author,committed_at}],initial_branch}`. The author and timestamp are from the tip commit. `initial_branch` is a candidate default branch for web initialization or null, not a write grant. |
 | GET | `/api/v1/repositories/{owner}/{repo}/tags?offset=0&limit=25` | Read permission. Direct tags: `{items:[{name,object_id,annotated,commit_id,created_at}],more}`. Limit clamped to 1–100, sorted by descending Git creator date then ref name. `object_id` is the actual ref value, `commit_id` the peeled commit or null. The date is the tagger date for annotated tags and the commit date or null for lightweight tags. The list can change between pages. |
 | POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch}` creates a new branch from an existing branch. |
 | GET/PUT | `/api/v1/repositories/{owner}/{repo}/models` | Read or replace Agent role bindings. PUT requires a superadmin session after password rotation. |

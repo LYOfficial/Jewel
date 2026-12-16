@@ -66,6 +66,29 @@ pub struct VisibleRepository {
 }
 
 impl Store {
+    pub async fn personal_namespace(&self, user: &str, owner: &str) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.username=?
+            AND u.kind='human' AND NOT EXISTS(SELECT 1 FROM organizations o WHERE o.slug=u.username))")
+            .bind(user).bind(owner).fetch_one(&self.pool).await?)
+    }
+
+    pub async fn project_access(
+        &self,
+        user: &str,
+        owner: &str,
+        name: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM repository_git_access
+            WHERE user_id=? AND owner=? AND name=? AND project_access)",
+        )
+        .bind(user)
+        .bind(owner)
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn git_keys(&self, user: &str) -> Result<Vec<GitKey>, StoreError> {
         Ok(sqlx::query_as("SELECT id,title,fingerprint,created_at FROM git_keys WHERE user_id=? ORDER BY rowid DESC")
             .bind(user).fetch_all(&self.pool).await?)

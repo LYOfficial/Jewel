@@ -257,6 +257,36 @@ def check_repository_visibility(directory, base, member, admin, user, alice):
     expect(view.get_by_text(m['repositoryNotFound'], exact=True)).to_be_visible()
     print('Repository discovery: org role changes, public/internal, code-only access, three locales and token scope OK')
 
+    # A restored database can predate the namespace collision checks. Even a
+    # matching organization owner role must not unlock personal project APIs.
+    personal = dict(owner='alice', repository='demo', title='personal only')
+    tid = api('tasks', personal, user, 201)['id']
+    rid = api(f'tasks/{tid}/runs', {}, user, 201)['id']
+    iid = api('repositories/alice/demo/issues', dict(title='personal issue'), user, 201)['id']
+    pr = dict(personal, source_branch='legacy-collision')
+    pid = api('pull-requests', pr, user, 201)['id']
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO organizations(id,name,slug) VALUES('legacy','Legacy','alice')")
+        db.execute("INSERT INTO organization_memberships VALUES('legacy',?,'owner')", (alice,))
+    try:
+        snapshot = api('bootstrap', token=user)
+        assert all(not row['project_access'] for row in snapshot['repositories'])
+        assert not any(snapshot[key] for key in ['tasks', 'pullRequests', 'runs', 'models'])
+        for key in ['tasks', 'pull-requests', 'runs', 'models']:
+            assert not api(key, token=user)['items']
+        for route in ('tasks/'+tid, 'runs/'+rid, 'issues/'+iid, 'pull-requests/'+pid,
+                      'repositories/alice/demo/issues', 'repositories/alice/demo/models'):
+            api(route, token=user, status=403)
+        api('repositories', dict(owner='alice', name='collision'), user, 403)
+        api('tasks', personal, user, 403)
+        api('pull-requests', dict(pr, source_branch='other'), user, 403)
+    finally:
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            db.execute("DELETE FROM organization_memberships WHERE organization_id='legacy'")
+            db.execute("DELETE FROM organizations WHERE id='legacy'")
+    assert api('tasks/'+tid, token=user)['id'] == tid
+    print('Legacy organization collision: personal listings, detail and mutations isolated OK')
+
 
 def check_account_change(member, base, password):
     # Keep a dirty task open while another tab signs out and changes user.

@@ -204,6 +204,8 @@ On upgraded deployment nodes the controller negotiates `archive_retention:1`;
 cleanup uses the final tar SHA-256 and a deployment-specific receipt. For
 `git-build` this SHA-256 is distinct from the transferred bundle identity.
 
+If an older database contains a user and an organization with the same name, the organization owns that namespace. The matching username grants neither personal project access nor a personal import destination. Authorized organization imports remain available.
+
 ### Smart HTTP limits
 
 For HTTP sessions and scoped Git tokens, a failed access check after body

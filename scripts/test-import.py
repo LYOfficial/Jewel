@@ -293,7 +293,12 @@ def check_grants(directory, admin, plan):
     api('auth/change-password', dict(username='importer', password=secrets.token_hex(16)), token)
     actor = member['user']['id']
     with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO organizations(id,name,slug) VALUES('legacy','Legacy','importer')")
         db.execute("INSERT INTO organization_memberships SELECT id,?,'admin' FROM organizations WHERE slug='team'", (actor,))
+    assert api('import-jobs/discover', plan['access'], token)['owners'] == ['team']
+    with db:
+        db.execute("DELETE FROM organizations WHERE id='legacy'")
+    assert set(api('import-jobs/discover', plan['access'], token)['owners']) == {'team', 'importer'}
     db.close()
     dest = directory / 'repos' / 'team' / 'grant.git'
     selection = dict(plan['repositories'][1], name='grant', allow_readonly=True)

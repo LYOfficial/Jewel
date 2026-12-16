@@ -1780,8 +1780,17 @@ impl Store {
     }
 
     pub async fn tasks(&self) -> Result<Vec<TaskRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT t.id, t.repository_id, r.owner AS repository_owner, r.name AS repository_name, t.title, t.description, t.mode, t.merge_policy, t.max_rework, t.created_at FROM tasks t JOIN repositories r ON r.id = t.repository_id ORDER BY t.created_at DESC")
-            .fetch_all(&self.pool).await?)
+        self.visible_tasks(None).await
+    }
+
+    pub async fn visible_tasks(
+        &self,
+        member: Option<&AuthUserRecord>,
+    ) -> Result<Vec<TaskRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT t.*, r.owner AS repository_owner, r.name AS repository_name
+            FROM tasks t JOIN repositories r ON r.id=t.repository_id WHERE ?1 IS NULL OR r.id IN
+            (SELECT id FROM repository_git_access WHERE user_id=?1 AND project_access) ORDER BY t.created_at DESC")
+            .bind(member.map(|u| &u.user.id)).fetch_all(&self.pool).await?)
     }
 
     pub async fn create_pull_request(
@@ -1844,11 +1853,16 @@ impl Store {
     }
 
     pub async fn pull_requests(&self) -> Result<Vec<PullRequestRecord>, StoreError> {
-        Ok(
-            sqlx::query_as("SELECT * FROM forge_pulls ORDER BY created_at DESC")
-                .fetch_all(&self.pool)
-                .await?,
-        )
+        self.visible_pull_requests(None).await
+    }
+
+    pub async fn visible_pull_requests(
+        &self,
+        member: Option<&AuthUserRecord>,
+    ) -> Result<Vec<PullRequestRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT * FROM forge_pulls WHERE ?1 IS NULL OR repository_id IN
+            (SELECT id FROM repository_git_access WHERE user_id=?1 AND project_access) ORDER BY created_at DESC")
+            .bind(member.map(|u| &u.user.id)).fetch_all(&self.pool).await?)
     }
 
     pub async fn create_issue(

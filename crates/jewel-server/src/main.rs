@@ -885,12 +885,12 @@ async fn bootstrap(
     };
     let rows = tokio::try_join!(
         store.visible_repositories(identity.as_ref().map(|a| a.user.id.as_str())),
-        store.tasks(),
-        store.visible_runs(server_access::member(&identity)),
+        store.visible_tasks(member),
+        store.visible_runs(member),
         store.visible_servers(identity.as_deref()),
         store.visible_models(member),
         store.deployment_history(identity.as_deref(), &recent),
-        store.pull_requests(),
+        store.visible_pull_requests(member),
         async {
             match identity.as_deref() {
                 Some(user) => store
@@ -918,20 +918,16 @@ async fn bootstrap(
     match rows {
         Ok((
             repositories,
-            mut tasks,
+            tasks,
             runs,
             servers,
             models,
             deployments,
-            mut pulls,
+            pulls,
             inbox,
             users,
             organizations,
         )) => {
-            if let Some(user) = server_access::member(&identity) {
-                tasks.retain(|t| t.repository_owner == user.user.username);
-                pulls.retain(|p| p.repository_owner == user.user.username);
-            }
             (
                 [(header::CACHE_CONTROL, "private, no-store")],
                 Json(
@@ -1652,7 +1648,7 @@ async fn create_repository(
     auth: server_access::Session,
     Json(request): Json<CreateRepositoryRequest>,
 ) -> impl IntoResponse {
-    if server_access::member(&auth).is_some_and(|u| u.user.username != request.owner) {
+    if !server_access::owns_namespace(&store, &auth, &request.owner).await {
         return store_error(StoreError::Forbidden);
     }
     let _guard = imports::INSTALL.lock().await;
@@ -2604,13 +2600,8 @@ fn default_rework() -> u8 {
 }
 
 async fn list_tasks(State(store): State<Store>, auth: server_access::Session) -> impl IntoResponse {
-    match store.tasks().await {
-        Ok(mut tasks) => {
-            if let Some(user) = server_access::member(&auth) {
-                tasks.retain(|t| t.repository_owner == user.user.username);
-            }
-            Json(json!({"items":tasks})).into_response()
-        }
+    match store.visible_tasks(server_access::member(&auth)).await {
+        Ok(tasks) => Json(json!({"items":tasks})).into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -2649,7 +2640,7 @@ async fn create_task_run(
     auth: server_access::Session,
     Json(request): Json<CreateTaskRunRequest>,
 ) -> Response {
-    if server_access::member(&auth).is_some_and(|u| u.user.username != request.task.owner)
+    if !server_access::owns_namespace(&store, &auth, &request.task.owner).await
         || (request.task.merge_policy == "auto" && !auth.is_some_and(|u| u.is_superadmin))
     {
         return store_error(StoreError::Forbidden);
@@ -2673,7 +2664,7 @@ async fn create_task(
     auth: server_access::Session,
     Json(request): Json<CreateTaskRequest>,
 ) -> impl IntoResponse {
-    if server_access::member(&auth).is_some_and(|u| u.user.username != request.owner) {
+    if !server_access::owns_namespace(&store, &auth, &request.owner).await {
         return store_error(StoreError::Forbidden);
     }
     let id = uuid::Uuid::now_v7().to_string();
@@ -2700,13 +2691,11 @@ async fn list_pull_requests(
     State(store): State<Store>,
     auth: server_access::Session,
 ) -> impl IntoResponse {
-    match store.pull_requests().await {
-        Ok(mut items) => {
-            if let Some(user) = server_access::member(&auth) {
-                items.retain(|p| p.repository_owner == user.user.username);
-            }
-            Json(json!({"items":items})).into_response()
-        }
+    match store
+        .visible_pull_requests(server_access::member(&auth))
+        .await
+    {
+        Ok(items) => Json(json!({"items":items})).into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -2716,7 +2705,7 @@ async fn create_pull_request(
     auth: server_access::Session,
     Json(request): Json<CreatePullRequestRequest>,
 ) -> impl IntoResponse {
-    if server_access::member(&auth).is_some_and(|u| u.user.username != request.owner) {
+    if !server_access::owns_namespace(&store, &auth, &request.owner).await {
         return store_error(StoreError::Forbidden);
     }
     let id = uuid::Uuid::now_v7().to_string();

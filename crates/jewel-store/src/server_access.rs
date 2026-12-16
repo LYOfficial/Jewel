@@ -186,9 +186,9 @@ impl Store {
             return self.model_profiles().await;
         };
         Ok(sqlx::query_as("SELECT m.id,m.name,'' AS base_url,m.model,m.protocol,m.scope,m.harness,m.adaptation_status,'' AS api_key_last4
-            FROM model_profiles m WHERE EXISTS (SELECT 1 FROM repository_models b JOIN repositories r ON r.id=b.repository_id
-            WHERE b.model_id=m.id AND r.owner=? AND NOT EXISTS(SELECT 1 FROM organizations WHERE slug=r.owner)) ORDER BY m.name")
-            .bind(&user.user.username).fetch_all(&self.pool).await?)
+            FROM model_profiles m WHERE EXISTS (SELECT 1 FROM repository_models b JOIN repository_git_access r ON r.id=b.repository_id
+            WHERE b.model_id=m.id AND r.user_id=? AND r.project_access) ORDER BY m.name")
+            .bind(&user.user.id).fetch_all(&self.pool).await?)
     }
     pub async fn visible_servers(
         &self,

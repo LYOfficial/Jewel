@@ -14,8 +14,10 @@ use std::{collections::HashSet, fs};
 use tokio::time::sleep;
 
 mod git;
+mod install;
 mod provider;
 pub(super) use git::askpass;
+pub(super) use install::{recover, MARKER};
 use provider::Forge;
 pub(super) static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type ApiResult = Result<Response, Response>;
@@ -334,6 +336,11 @@ pub(super) async fn scheduler(store: Store) {
     loop {
         if let Ok(Some(id)) = store.next_import().await {
             let _ = run(&store, &id).await;
+            // Outside the job timeout: a cancelled future may have already
+            // renamed a fully checked repo or queued a SQLite COMMIT.
+            if recover(&store).await.is_err() {
+                tracing::warn!(job=%id, "import install recovery unavailable");
+            }
             let _ = store.finish_import(&id, false).await;
         }
         sleep(Duration::from_millis(750)).await;
@@ -360,12 +367,11 @@ async fn run(store: &Store, id: &str) -> Result<()> {
             }
             let plan = store.import_plan(&item.id).await?;
             store.import_progress(&item, "核对来源").await?;
-            let stage = directory().join("imports").join(id).join(&item.id);
             let result = tokio::select! {
-                outcome=migrate(store,&item,&plan,&account,&mut forge,&stage,remaining.min(max_size()))=>outcome,
+                outcome=migrate(store,&item,&plan,&account,&mut forge,remaining.min(max_size()))=>outcome,
                 _=async{loop{sleep(Duration::from_millis(500)).await;if !store.import_job(id).await.is_ok_and(|j|j.state=="running"){break}}}=>Err(anyhow::anyhow!("cancelled")),
             };
-            let _ = fs::remove_dir_all(stage);
+            install::finish(store, &item.id).await?;
             match result {
                 Ok(bytes) => remaining = remaining.saturating_sub(bytes),
                 Err(e) => {
@@ -380,7 +386,6 @@ async fn run(store: &Store, id: &str) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     };
     let result = timeout(Duration::from_secs(seconds as u64), work).await;
-    let _ = fs::remove_dir_all(directory().join("imports").join(id));
     result??;
     Ok(())
 }
@@ -390,27 +395,11 @@ async fn migrate(
     plan: &Plan,
     account: &str,
     forge: &mut Forge,
-    stage: &FsPath,
     limit: u64,
 ) -> Result<u64> {
-    let target = bare_repo_path(&directory(), &plan.owner, &plan.name)?;
+    ensure!(plan.owner == item.target_owner && plan.name == item.target_name);
+    let (stage, nonce) = install::begin(store, item).await?;
     let repo = stage.join("repo");
-    let marker = "jewel-import-id";
-    if stage.exists() {
-        fs::remove_dir_all(stage)?
-    }
-    fs::create_dir_all(stage)?;
-    // Recover only this item's unpublished rename, never a pre-existing repository.
-    if target.exists() {
-        let _guard = INSTALL.lock().await;
-        ensure!(fs::read_to_string(target.join(marker))? == item.id);
-        ensure!(!store
-            .repositories()
-            .await?
-            .iter()
-            .any(|r| r.owner == plan.owner && r.name == plan.name));
-        fs::rename(&target, &repo)?;
-    }
     require_space(0)?;
     let remote = forge.repository(&plan.source, account).await?;
     ensure!(remote.id == plan.remote_id && remote.branch == plan.branch);
@@ -437,16 +426,6 @@ async fn migrate(
         summary,
     };
     store.import_progress(item, "发布私有仓库").await?;
-    let _guard = INSTALL.lock().await;
-    ensure!(!target.exists());
-    require_space(0)?;
-    fs::create_dir_all(target.parent().context("target")?)?;
-    fs::write(repo.join(marker), &item.id)?;
-    store
-        .publish_import(item, publication, || {
-            fs::rename(&repo, &target).map_err(|_| StoreError::Conflict)
-        })
-        .await?;
-    let _ = fs::remove_file(target.join(marker));
+    install::publish(store, item, &nonce, publication).await?;
     Ok(bytes)
 }

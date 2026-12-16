@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """No external network: local TLS, real Smart HTTP, signed Git history and SQLite."""
 import base64
+import os
 from pathlib import Path
 import runpy
 import secrets
@@ -8,7 +9,8 @@ import sqlite3
 import subprocess
 import time
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 oauth = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
 api = oauth['api']
@@ -205,6 +207,78 @@ def check_limits(directory, admin, plan):
     print('Data reserve: HTTP 507, restart refusal, actual batch bytes after restart and private staging cleanup OK')
 
 
+def check_install(directory, admin, plan):
+    def unresolved():
+        with urlopen(api.__globals__['base'] + '/metrics', timeout=5) as response:
+            return int(next(line.split()[1] for line in response.read().decode().splitlines()
+                            if line.startswith('jewel_import_installs_unresolved ')))
+
+    # A deferred foreign key makes SQLite fail at COMMIT, after the real
+    # rename. A subsequent submission must find the destination available.
+    database = directory / 'jewel.db'
+    selection = dict(plan['repositories'][0], name='commit-failure')
+    request = dict(plan, repositories=[selection], history=False)
+    preview = api('import-jobs/preview', request, admin)
+    with sqlite3.connect(database) as db:
+        db.executescript('''
+        CREATE TABLE fail_commit (id TEXT REFERENCES repositories(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER inject_failure AFTER INSERT ON repositories WHEN NEW.name='commit-failure'
+        BEGIN INSERT INTO fail_commit VALUES('missing'); END;
+        ''')
+    db.close()
+    job = api('import-jobs', dict(request, confirmation=preview['confirmation']), admin, 202)
+    report = wait('import-jobs/' + job['id'], admin, lambda j: j['state'] not in ('queued', 'running'))
+    assert report['job']['failed'] == 1 and report['items'][0]['summary'] is None
+    assert not (directory / 'imports' / job['id']).exists()
+    assert api('import-jobs/preview', request, admin) == preview
+    with sqlite3.connect(database) as db:
+        db.executescript('DROP TRIGGER inject_failure; DROP TABLE fail_commit;')
+        assert db.execute('SELECT count(*) FROM import_installs').fetchone()[0] == 0
+        success = db.execute("SELECT id,job_id,target_name FROM import_items WHERE state='succeeded' AND target_owner='admin' LIMIT 1").fetchone()
+    db.close()
+    # Recreate both sides of the crash window in the isolated fixture. A
+    # copied marker with the right contents is not a private hard-link proof.
+    failed = report['items'][0]['item']
+    target = directory / 'repos' / 'admin' / 'commit-failure.git'
+    target.mkdir()
+    git(target, 'init', '--bare')
+    published = directory / 'repos' / 'admin' / (success[2] + '.git')
+    head = git(published, 'rev-parse', 'HEAD')
+    marker = 'jewel-import-id'
+    witness = directory / 'imports' / failed['job_id'] / failed['id'] / marker
+    witness.parent.mkdir(parents=True)
+    nonce = secrets.token_hex(32)
+    witness.write_text(nonce)
+    (target / marker).write_text(nonce)
+    committed = secrets.token_hex(32)
+    (published / marker).write_text(committed)
+    with sqlite3.connect(database) as db:
+        db.executemany('INSERT INTO import_installs(item_id,nonce,prepared) VALUES(?,?,1)',
+                       [(failed['id'], nonce), (success[0], committed)])
+    db.close()
+    Forge.restart()
+    assert git(published, 'rev-parse', 'HEAD') == head and not (published / marker).exists()
+    assert unresolved() == 1
+    assert (target / marker).read_text() == nonce and witness.exists()
+    api('repositories/admin/commit-failure/branches', token=admin, status=404)
+    url = api.__globals__['base'] + '/git/admin/commit-failure.git/info/refs?service=git-upload-pack'
+    try:
+        with urlopen(Request(url, headers={'Authorization': 'Bearer ' + oauth['STATIC']}), timeout=5):
+            raise AssertionError('unpublished repository visible')
+    except HTTPError as exc:
+        assert exc.code == 404
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT item_id FROM import_installs').fetchall() == [(failed['id'],)]
+    db.close()
+    (target / marker).unlink()
+    os.link(witness, target / marker)
+    Forge.restart()
+    assert not target.exists() and not witness.parent.parent.exists()
+    assert unresolved() == 0
+    assert git(published, 'rev-parse', 'HEAD') == head
+    print('Import install: deferred COMMIT failure, copied marker isolation, proven rollback and committed recovery OK')
+
+
 def exercise(directory, admin):
     storage(directory, admin, 32)
     Forge.src = fixture(directory)
@@ -277,9 +351,10 @@ def exercise(directory, admin):
         wait('import-jobs/' + job['id'], admin, lambda j: j['skipped'] == 2)
         print(provider, 'personal + org, real Git refs, signatures, PR/Issue history, rate limits, attribution and idempotence OK')
     assert Forge.attempts[('api.github.com', '/repos/writer/one/issues')] == 1
+    check_install(directory, admin, plan)
     check_limits(directory, admin, plan)
     with sqlite3.connect(directory / 'jewel.db') as db:
-        for table in ['import_queue', 'import_pages', 'tasks', 'runs', 'jobs', 'reviews', 'deployments',
+        for table in ['import_queue', 'import_pages', 'import_installs', 'tasks', 'runs', 'jobs', 'reviews', 'deployments',
                       'notification_items', 'check_subscriptions', 'pending_checks', 'workflow_checks',
                       'merge_check_subscriptions', 'merge_check_jobs', 'workflow_dispatches', 'dispatched_jobs',
                       'workflow_schedules', 'push_grants', 'pending_pushes']:

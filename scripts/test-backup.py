@@ -174,6 +174,11 @@ def exercise(root):
         server.kill()
         server.wait(timeout=10)
     assert (data / 'jewel.db-wal').stat().st_size > 0
+    marker = repo / 'jewel-import-id'
+    marker.write_text('interrupted')
+    cli('backup', '--output', backup, error='pending import marker')
+    assert not backup.exists() and marker.read_text() == 'interrupted'
+    marker.unlink()
     cli('backup', '--output', backup)
     cli('backup', '--output', backup, error='already exists')
     cli('restore', '--input', backup, error='empty data directory')

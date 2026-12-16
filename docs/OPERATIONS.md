@@ -441,6 +441,26 @@ On restart, completed repositories and cached pages are reused; an incomplete
 Git transfer restarts. Cancellation keeps published repositories. For a retry,
 submit a fresh preview with **跳过** to skip existing destinations.
 
+Keep `imports/` and `repos/` on the same filesystem with hard-link support.
+Before fetching, Jewel records the staging intent in `import_installs`.
+Before renaming it links a private, random `jewel-import-id` marker into
+the bare repository. The repository stays hidden from browsing and Git
+transport until publication is confirmed. On startup, or after a cancelled or
+failed transfer, Jewel checks the SQLite outcome under a writer lock. A
+committed repository is kept. An uncommitted rename can be reversed only
+when there is no conflicting repository and the private link still identifies
+the same file. Cleanup can resume even after the job left the queue.
+
+If the log reports `import install needs inspection`, preserve the database,
+`imports/<job>/<item>/` and the destination together. With Jewel stopped,
+check `import_items`, `import_installs` and the exact repository ID and name
+before resolving any discrepancy. A copied marker, an older ID-only marker
+or a backup restored without its private link cannot prove ownership of
+an unpublished repository. Do not delete the destination based on its name.
+The offline backup and restore commands reject bare repositories with this
+marker: the snapshot cannot preserve hard links into private staging. Resolve
+the interruption on the original volume before taking a fresh snapshot.
+
 The report counts commits reachable from the imported default branch by raw
 author email. A unique verified alias or supported GitHub noreply alias maps
 them to the current account. This is not GitHub's contribution calendar.
@@ -1025,6 +1045,9 @@ Except for the gateway histogram, proxy counters and data volume, samples come f
   `jewel_server_ready_ratio` divides `jewel_servers_ready` by `jewel_servers`
   using the last recorded status, not a network probe at scrape time. Both
   report `NaN` without a denominator.
+- `jewel_import_installs_unresolved` counts outstanding installation intents
+  for expired jobs or jobs no longer in the queue. Investigate a persistent
+  nonzero value using the [import recovery procedure](#one-time-repository-imports).
 - `jewel_data_disk_unknown`, `jewel_data_disk_low` and
   `jewel_data_disk_below_reserve` are 0/1 gauges sampled from `data.dir` at
   scrape time. Low means below 2 GiB, 10% or the configured reserve. Alert

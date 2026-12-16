@@ -103,6 +103,11 @@ pub(super) async fn scrape(
         ("pushes_unconfirmed", "gauge", s.unconfirmed_pushes),
         ("pushes_retrying", "gauge", s.retrying_pushes),
         ("pushes_unresolved", "gauge", s.unresolved_pushes),
+        (
+            "import_installs_unresolved",
+            "gauge",
+            s.unresolved_import_installs,
+        ),
         ("deployments_total", "counter", s.deployments),
         ("deployments_finished", "gauge", s.finished),
         ("deployments_succeeded", "gauge", s.succeeded),

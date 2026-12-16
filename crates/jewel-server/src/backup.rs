@@ -93,6 +93,16 @@ fn copy_tree(
         .to_str()
         .context("expected UTF-8 repository path")?
         .replace(std::path::MAIN_SEPARATOR, "/");
+    // Snapshotting repos/ alone would discard the private hard-link proof
+    // under imports/. Recover first, including for pre-journal markers.
+    if relative.components().count() == 4 && relative.starts_with("repos") {
+        ensure!(
+            !key.rsplit('/')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(super::imports::MARKER)),
+            "pending import marker: recover or inspect the import before backup or restore"
+        );
+    }
     if ty.is_dir() {
         fs::create_dir(&target)?;
         files.insert(format!("{key}/"), String::new());

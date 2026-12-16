@@ -156,6 +156,9 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    imports::recover(&store)
+        .await
+        .context("reconcile repository imports")?;
     agents::reconcile(&store, true)
         .await
         .context("reconcile interrupted agent publications")?;
@@ -1052,7 +1055,7 @@ async fn git_info_refs(
         Some("git-receive-pack") => "git-receive-pack",
         _ => return git_error(StatusCode::BAD_REQUEST),
     };
-    let path = match git_http_path(&owner, &repo) {
+    let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
         Err(status) => return git_error(status),
     };
@@ -1152,7 +1155,7 @@ async fn git_dispatch(
     if request_parts.method != axum::http::Method::POST || action == "info/refs" {
         return git_error(StatusCode::METHOD_NOT_ALLOWED);
     }
-    let path = match git_http_path(&owner, &repo) {
+    let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
         Err(status) => return git_error(status),
     };
@@ -1174,19 +1177,6 @@ async fn git_dispatch(
         None
     };
     git_http::rpc(path, command, request_parts.headers, body, hook).await
-}
-
-fn git_http_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode> {
-    let database_path = data_path();
-    let data_dir = database_path
-        .parent()
-        .unwrap_or_else(|| FsPath::new("data"));
-    let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if path.is_dir() {
-        Ok(path)
-    } else {
-        Err(StatusCode::NOT_FOUND)
-    }
 }
 
 fn git_error(status: StatusCode) -> Response {
@@ -1303,7 +1293,9 @@ fn browse_repository_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode
         .parent()
         .unwrap_or_else(|| FsPath::new("data"));
     let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if path.is_dir() {
+    if path.is_dir()
+        && matches!(std::fs::symlink_metadata(path.join(imports::MARKER)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
         Ok(path)
     } else {
         Err(StatusCode::NOT_FOUND)

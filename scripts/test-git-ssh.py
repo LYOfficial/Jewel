@@ -155,6 +155,11 @@ jobs:
         (root / path).write_text('on: push\njobs: {replace: {steps: [{run: echo untrusted}]}}\n', encoding='utf8')
         (root / 'first.py').write_text('pass')
         first = commit(path, 'first.py')
+        # Exercise Git 2.54's pre-lock callback even on older Git runners.
+        # No lockfile exists yet: this phase must not reserve a receipt.
+        prelock = (f'{"0"*40} {first} refs/heads/{branch}\n').encode()
+        subprocess.run([fixture['JEWEL'], '__jewel_receive', 'preparing'], cwd=bare,
+                       input=prelock * 2048, check=True, timeout=10)
         # Keep the successful receipt pending through a hard server restart.
         with closing(sqlite3.connect(data / 'jewel.db')) as db, db:
             db.execute("INSERT INTO scheduler_leases VALUES('pushes','fixture',datetime('now','+5 minutes'))")

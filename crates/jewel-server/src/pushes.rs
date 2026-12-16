@@ -92,6 +92,12 @@ fn remove_proof(path: &FsPath) {
 
 pub(super) async fn receive() -> Result<()> {
     let phase = match env::args().nth(2).as_deref() {
+        // Git >= 2.54 also invokes us before it locks or resolves refs. Drain
+        // the entire pipe, but reserve only at the subsequent locked phase.
+        Some("preparing") => {
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+            return Ok(());
+        }
         Some("prepared") => Phase::Prepared,
         Some("committed") => Phase::Committed,
         Some("aborted") => Phase::Aborted,

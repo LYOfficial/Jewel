@@ -19,7 +19,10 @@ fail() {
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 BASE_URL=${JEWEL_E2E_URL:-http://127.0.0.1:3000}
-run_key=$(python3 -c 'import secrets; print(secrets.token_hex(10))')
+lease=$(python3 scripts/demo_lease.py begin)
+exec 9<"$lease"
+flock -n 9
+run_key=${lease##*-}
 export COMPOSE_PROJECT_NAME="jewel-e2e-$run_key"
 export COMPOSE_FILE="docker-compose.yml:scripts/compose-demo.yml"
 export JEWEL_IMAGE="jewel:e2e-$run_key"
@@ -42,7 +45,7 @@ json_field() {
   python3 -c "import json,sys; value=json.load(sys.stdin); print(value${field})"
 }
 
-demo_dir=$(mktemp -d)
+demo_dir=$lease/work
 builder=
 cleanup() {
   status=$?
@@ -56,11 +59,10 @@ cleanup() {
   fi
   if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
     docker compose --profile demo down --volumes --remove-orphans || failed=1
-    for tag in "$JEWEL_IMAGE" "$JEWEL_DEMO_NODE"; do
-      if docker image inspect "$tag" >/dev/null 2>&1; then
-        docker image rm "$tag" >/dev/null || failed=1
-      fi
-    done
+    python3 scripts/demo_lease.py images "$COMPOSE_PROJECT_NAME" || failed=1
+  fi
+  if [ "$failed" = 0 ]; then
+    rm -f -- "$lease/owner" && rmdir -- "$lease" || failed=1
   fi
   if [ "$failed" != 0 ]; then
     echo "Incomplete cleanup for $COMPOSE_PROJECT_NAME ($JEWEL_IMAGE, $JEWEL_DEMO_NODE)" >&2
@@ -79,8 +81,8 @@ echo "Disposable Compose project: $COMPOSE_PROJECT_NAME"
 # the dedicated builder immediately after loading the two runtime images.
 builder=$COMPOSE_PROJECT_NAME
 docker buildx create --driver docker-container --name "$builder" >/dev/null
-docker buildx build --builder "$builder" --load -t "$JEWEL_IMAGE" .
-docker buildx build --builder "$builder" --load -f scripts/Dockerfile.demo-node -t "$JEWEL_DEMO_NODE" .
+docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -t "$JEWEL_IMAGE" .
+docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -f scripts/Dockerfile.demo-node -t "$JEWEL_DEMO_NODE" .
 docker buildx rm "$builder"
 builder=
 docker compose up -d --no-build --pull missing jewel mock-llm >/dev/null

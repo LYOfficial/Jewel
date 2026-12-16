@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 mod health;
 pub use health::{HealthCheck, HealthProbe};
+mod schedule;
+pub use schedule::Schedule;
 
 pub const DEFAULT_JOB_MINUTES: i64 = 30;
 pub const MAX_WORKFLOW_MINUTES: i64 = 360;

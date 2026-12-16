@@ -998,7 +998,7 @@ def check_post_merge(directory, base, admin_page, admin, user, task):
     print('Post-merge workflow: admin opt-in, target definition, deleted source, advanced main, exact commit and mobile receipt OK')
 
 
-def check_manual_workflow(directory, base, member, admin, user, manager, task, permissions, grant, alice):
+def check_manual_workflow(directory, base, member, admin, user, manager, task, permissions, grant, alice, admin_page):
     work = directory / 'seed'
     repo = directory / 'repos/alice/demo.git'
     path = '.github/workflows/ci.yml'
@@ -1176,6 +1176,91 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         assert not db.execute('SELECT id FROM authorized_jobs WHERE run_id=?', (initial.split('/')[1],)).fetchall()
     print('jewel.run: permission, invalid and oversized graphs, trilingual preview, stale dispatch, atomic graphs and revocation OK')
+
+    # Keep wall-clock timing out of this test; Compose separately waits for a real UTC boundary.
+    cron = '13 04 * * *'
+    text = workflow.replace("'* * * * *'", repr(cron))
+    (work / path).write_text(text, encoding='utf8')
+    git('add', path)
+    revision = advance()
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    schedules = f'runs/{run}/schedules'
+    body = dict(branch='main', revision=revision, path=path)
+    for token in (user, manager, fixture['STATIC']):
+        api(schedules, token=token, status=403)
+        api(schedules, body, token, 403)
+    api(schedules, dict(body, cron='* * * * *'), admin, 422)
+    api(schedules, dict(body, path=extra), admin, 400)
+    api(schedules, dict(body, path='../ci.yml'), admin, 404)
+    assert api(schedules, token=admin) == dict(branch='main', revision=revision, schedules=[], items=[dict(valid, cron=cron)])
+    page = admin_page.context.new_page()
+    page.goto(base + '/#/run/' + run)
+    panel = page.locator('.j-schedules')
+    panel.get_by_role('button', name=m['scheduleWorkflows']).click()
+    expect(panel).to_contain_text(revision)
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(panel.get_by_role('button', name=messages['enableSchedule'].format(3))).to_be_enabled()
+        expect(panel).to_contain_text(cron)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    start = panel.get_by_role('button', name=m['enableSchedule'].format(3))
+    page.once('dialog', lambda d: d.dismiss())
+    start.click()
+    assert not api(schedules, token=admin)['schedules']
+    body['revision'] = advance()
+    page.on('dialog', lambda d: d.accept())
+    start.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['scheduleConflict'])
+    expect(panel).to_contain_text(body['revision'])
+    start.click()
+    remove = panel.get_by_role('button', name=m['remove'])
+    expect(remove).to_be_visible()
+    entry, = api(schedules, token=admin)['schedules']
+    assert entry['due'] % 86400 == 4*3600 + 13*60
+    stop = '/' + entry['id'] + '/stop'
+    api(schedules + stop, {}, user, 403)
+    api(initial + '/schedules' + stop, {}, admin, 404)
+    api(initial + '/schedules', body, admin, 409)
+    latest = advance()
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        def fire(slot, outcome):
+            with db:
+                db.execute('UPDATE workflow_schedules SET due=? WHERE id=?', (slot, entry['id']))
+            deadline = time.monotonic() + 15
+            while True:
+                row = db.execute('SELECT last_at,outcome,due FROM workflow_schedules WHERE id=?', (entry['id'],)).fetchone()
+                if row[0] == slot:
+                    assert row[1] == outcome, row
+                    return row[2]
+                assert time.monotonic() < deadline, row
+                time.sleep(.1)
+        assert fire(60, 'queued') > time.time()
+        assert fire(120, 'busy') > time.time()
+        (work / path).write_text(text + '\n# changed\n', encoding='utf8')
+        git('add', path)
+        advance()
+        assert fire(180, 'changed') is None
+    rows = api(f'runs/{run}/jobs', token=admin)['items']
+    assert len(rows) == 3 and not api(f'runs/{run}/jobs', token=user)['items']
+    for j in rows:
+        assert j['trust_level'] == 'periodic' and j['scheduled_at'] == 60 and j['schedule_oid'] == latest
+        if not json.loads(j['needs']):
+            assert json.loads(j['commands'])[1] == ['git', 'checkout', '--detach', latest]
+        api('jobs/' + j['id'] + '/execute', dict(argv=['true']), admin, 409)
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel).to_contain_text(m['schedulePaused'])
+    remove.click()
+    expect(start).to_be_enabled()
+    api(schedules + stop, {}, admin, 404)
+    page.reload()
+    checks = page.get_by_role('button').filter(has_text=m['scheduledVersion'])
+    expect(checks).to_have_count(3)
+    checks.first.click()
+    expect(page.locator('code').filter(has_text=latest)).to_be_visible()
+    page.close()
+    print('Schedules: admin only, stale preview, UTC, unique path, pinned jobs, busy skip, changed definition and removal OK')
 
 
 def check_notifications(directory, base, member, admin, user, manager, run, extra, job):
@@ -1732,7 +1817,7 @@ def exercise(directory, admin, password, browser):
     check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id, page)
     check_repository_checks(directory, base, member, admin, user, manager, task, permissions, grant, alice)
     check_post_merge(directory, base, page, admin, user, task)
-    check_manual_workflow(directory, base, member, admin, user, manager, task, permissions, grant, alice)
+    check_manual_workflow(directory, base, member, admin, user, manager, task, permissions, grant, alice, page)
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.

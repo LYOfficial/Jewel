@@ -157,6 +157,8 @@ type Job = {
   merge_oid?: string;
   dispatch_oid?: string;
   run_oid?: string;
+  schedule_oid?: string;
+  scheduled_at?: number;
   state_version: number;
   max_attempts: number;
   attempts: number;
@@ -421,6 +423,7 @@ function jobMeta(job: Job, { tr, term }: Translator) {
     if (job.merge_oid) parts.unshift(`${tr("mergeCommit")} ${job.merge_oid.slice(0, 8)}`);
     if (job.dispatch_oid) parts.unshift(`${tr("manualWorkflow")} · ${job.dispatch_oid.slice(0, 8)}`);
     if (job.run_oid) parts.unshift(`${tr("runBaseline")} · ${job.run_oid.slice(0, 8)}`);
+    if (job.schedule_oid) parts.unshift(`${tr("scheduledVersion")} · ${job.schedule_oid.slice(0, 8)}`);
     const values = Object.entries(matrix).map(([key, value]) => key + "=" + value);
     if (values.length) parts.push(values.join(" · "));
     parts.push(term(job.trust_level));
@@ -1156,6 +1159,158 @@ type WorkflowPreview = WorkflowTarget & {
   items: { path: string; jobs?: number; reason?: string }[];
 };
 
+type SchedulePreview = WorkflowTarget & {
+  unavailable?: boolean;
+  items: { path: string; jobs?: number; reason?: string; cron?: string }[];
+  schedules: {
+    id: string;
+    path: string;
+    cron: string;
+    due: number | null;
+    last_at: number | null;
+    outcome: string | null;
+  }[];
+};
+
+function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
+  const { tr, time, diagnostic } = useLanguage();
+  const [open, setOpen] = useState(false);
+  const [version, reload] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useFeedback();
+  const url = `/api/v1/runs/${encodeURIComponent(run)}/schedules`;
+  const { value, error: readError } = useResource<SchedulePreview>(api, open ? url : undefined, version);
+  const date = (n: number) => time(new Date(n * 1000).toISOString());
+  const button = "j-btn j-btn-sm max-[820px]:min-h-11";
+  const next = value?.schedules.reduce((n, s) => Math.min(n, s.due ?? Infinity), Infinity);
+  useEffect(() => {
+    if (!next || !Number.isFinite(next) || busy) return;
+    const id = window.setTimeout(
+      () => reload((v) => v + 1),
+      Math.min(86400000, Math.max(10000, next * 1000 - Date.now() + 3000)),
+    );
+    return () => window.clearTimeout(id);
+  }, [next, busy, version]);
+  async function change(path: string, id?: string) {
+    if (!value || busy || !window.confirm(tr(id ? "confirmStopSchedule" : "confirmSchedule", path))) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
+        method: "POST",
+        body: id ? undefined : JSON.stringify({ branch: value.branch, revision: value.revision, path }),
+        signal: AbortSignal.timeout(30000),
+      });
+    } catch (e) {
+      setError(
+        e instanceof ApiError && e.status === 409
+          ? "scheduleConflict"
+          : e instanceof ApiError && e.status === 403
+            ? "checksForbidden"
+            : "scheduleUnconfirmed",
+      );
+    } finally {
+      setBusy(false);
+      reload((v) => v + 1);
+    }
+  }
+  return (
+    <section className="j-schedules j-divider border-b px-[18px] py-2 text-[13px] [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          className={button}
+          aria-expanded={open}
+          disabled={busy}
+          onClick={() => {
+            setOpen(!open);
+            reload((v) => v + 1);
+            setError(null);
+          }}
+        >
+          <Icon name="clock" size={15} />
+          {tr("scheduleWorkflows")}
+        </button>
+        {open && (
+          <button
+            className={`${button} max-[820px]:min-w-11`}
+            aria-label={tr("refresh")}
+            disabled={busy || (!value && !readError)}
+            onClick={() => {
+              reload((v) => v + 1);
+              setError(null);
+            }}
+          >
+            <Icon name="rotate" size={15} />
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="space-y-2 py-2" aria-busy={busy}>
+          {(error || readError) && (
+            <p role="alert" className="text-[var(--warn)]">
+              {error || readError}
+            </p>
+          )}
+          {!value && !readError && <p role="status">{tr("loadingDetails")}</p>}
+          {value && (
+            <>
+              <p className="j-muted text-xs leading-5">
+                {tr("scheduleHint")}{" "}
+                {value.unavailable ? (
+                  tr("workflowNoBranch")
+                ) : (
+                  <code>
+                    {value.branch} · {value.revision}
+                  </code>
+                )}
+              </p>
+              {value.schedules.map((s) => (
+                <div key={s.id} className="j-divider flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+                  <div className="min-w-0">
+                    <code>
+                      {s.path} · {s.cron} UTC
+                    </code>
+                    <p role="status">{s.due ? tr("scheduleNext", date(s.due)) : tr("schedulePaused")}</p>
+                    {s.last_at && s.due && (
+                      <p className="j-muted text-xs">
+                        {date(s.last_at)} · {s.outcome === "busy" ? tr("scheduleBusy") : tr("scheduleQueued")}
+                      </p>
+                    )}
+                  </div>
+                  <button className={button} disabled={busy} onClick={() => change(s.path, s.id)}>
+                    {tr("remove")}
+                  </button>
+                </div>
+              ))}
+              {!value.unavailable && !value.items.length && !value.schedules.length && <p>{tr("noSchedules")}</p>}
+              {value.items
+                .filter((f) => !value.schedules.some((s) => s.path === f.path))
+                .map((f) => (
+                  <div
+                    key={f.path}
+                    className="j-divider flex flex-wrap items-center justify-between gap-2 border-t pt-2"
+                  >
+                    <code className="min-w-0">
+                      {f.path}
+                      {f.cron && ` · ${f.cron} UTC`}
+                    </code>
+                    {f.reason ? (
+                      <span className="text-[var(--warn)]">{diagnostic(f.reason)}</span>
+                    ) : (
+                      <button className={button} disabled={busy} onClick={() => change(f.path)}>
+                        {tr("enableSchedule", f.jobs!)}
+                      </button>
+                    )}
+                  </div>
+                ))}
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function ManualWorkflows({ api, run, refresh }: { api: Api; run: string; refresh: () => Promise<void> }) {
   const { tr, diagnostic } = useLanguage();
   const [open, setOpen] = useState(false);
@@ -1482,10 +1637,21 @@ function WorkflowJobs({
               )}
               {selected === job.id && (
                 <>
-                  {(job.merge_oid || job.dispatch_oid || job.run_oid) && (
+                  {(job.merge_oid || job.dispatch_oid || job.run_oid || job.schedule_oid) && (
                     <p className="mt-2 text-xs text-[var(--muted)]">
-                      {tr(job.merge_oid ? "mergeCommit" : job.run_oid ? "runBaseline" : "manualWorkflow")}{" "}
-                      <code className="break-all">{job.merge_oid ?? job.dispatch_oid ?? job.run_oid}</code>
+                      {tr(
+                        job.merge_oid
+                          ? "mergeCommit"
+                          : job.run_oid
+                            ? "runBaseline"
+                            : job.schedule_oid
+                              ? "scheduledVersion"
+                              : "manualWorkflow",
+                      )}{" "}
+                      <code className="break-all">
+                        {job.merge_oid ?? job.dispatch_oid ?? job.run_oid ?? job.schedule_oid}
+                      </code>
+                      {job.scheduled_at && ` · ${time(new Date(job.scheduled_at * 1000).toISOString())}`}
                     </p>
                   )}
                   {job.workflow_deadline && job.state !== "skipped" && (
@@ -2650,6 +2816,7 @@ function RunDetailPage({
         refresh={refreshTakeover}
       >
         {(admin || workers.length > 0) && <ManualWorkflows api={api} run={run.id} refresh={refreshTakeover} />}
+        {admin && <WorkflowSchedules api={api} run={run.id} />}
       </WorkflowJobs>
       {editing && (
         <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>

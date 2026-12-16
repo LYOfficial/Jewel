@@ -542,6 +542,37 @@ assert [j["id"] for j in rows]==[j["id"] for j in json.loads(sys.argv[1])["items
 assert len(rows)==3 and all(j["state"]=="succeeded" and j["trust_level"]=="presubmit" for j in rows)' "$jobs"
 echo "workflow_dispatch: default branch, pinned SSH jobs, dependencies and idempotent receipt OK"
 
+schedule_api="$BASE_URL/api/v1/runs/$run_id/schedules"
+schedule=$(curl -fsS -H "Authorization: Bearer $session" "$schedule_api" | python3 -c 'import json,sys
+v=json.load(sys.stdin); f,=v["items"]
+assert v["branch"]=="main" and v["revision"]==sys.argv[1] and not v["schedules"]
+assert f==dict(path=".github/workflows/ci.yml", jobs=3, cron="* * * * *"),f
+print(json.dumps(dict(branch=v["branch"],revision=v["revision"],path=f["path"])))' "$revision")
+timer=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$schedule" "$schedule_api")
+timer_id=$(printf '%s' "$timer" | json_field '["id"]')
+slot=$(printf '%s' "$timer" | json_field '["due"]')
+echo "Waiting for the scheduled UTC minute ($slot)"
+i=0
+while :; do
+  jobs=$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/jobs" | python3 -c 'import json,sys
+rows=[j for j in json.load(sys.stdin)["items"] if j.get("schedule_oid")]
+if rows:
+    assert len(rows)==3 and all(j["trust_level"]=="periodic" and j["schedule_oid"]==sys.argv[1] and j["scheduled_at"]==int(sys.argv[2]) for j in rows)
+    assert sum(bool(json.loads(j["needs"])) for j in rows)==1
+    print(json.dumps(dict(items=sorted(rows,key=lambda j:bool(json.loads(j["needs"]))))))' "$revision" "$slot")
+  [ -z "$jobs" ] || break
+  i=$((i + 1)); [ "$i" -lt 85 ] || fail "${LINENO:-1}"
+  sleep 1
+done
+curl -fsS -X POST -H "Authorization: Bearer $session" "$schedule_api/$timer_id/stop" | grep -q '"stopped":true'
+for index in 0 1 2; do
+  wait_job "$index"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$revision" "$index"
+done
+echo "schedule: one UTC slot, pinned SSH matrix and dependent report after timer removal OK"
+
 postsubmit=$(python3 - "$revision" "$worker_id" <<'PY'
 import json, sys
 workflow = '''name: Postsubmit
@@ -770,7 +801,7 @@ PY
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
-assert values["jewel_jobs_total"]=="15" and values["jewel_deployments_total"]=="2", values
+assert values["jewel_jobs_total"]=="18" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values

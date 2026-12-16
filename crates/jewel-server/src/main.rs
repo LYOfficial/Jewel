@@ -73,6 +73,7 @@ mod proxy;
 mod relay;
 mod releases;
 mod reviewer;
+mod schedules;
 mod server_access;
 mod workflow_checks;
 mod workflow_dispatch;
@@ -312,6 +313,14 @@ async fn serve() -> Result<()> {
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
+        .route(
+            "/api/v1/runs/{id}/schedules",
+            get(schedules::list).post(schedules::start),
+        )
+        .route(
+            "/api/v1/runs/{id}/schedules/{schedule}/stop",
+            post(schedules::stop),
+        )
         .route("/api/v1/runs/{id}/dispatch", post(agents::dispatch))
         .route(
             "/api/v1/runs/{id}/guidance",
@@ -481,6 +490,7 @@ async fn serve() -> Result<()> {
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
     tokio::spawn(workflow_checks::scheduler(store.clone()));
+    tokio::spawn(schedules::scheduler(store.clone()));
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     tokio::spawn(agents::scheduler(store.clone()));
     tokio::spawn(adaptation::cleanup(store.clone()));

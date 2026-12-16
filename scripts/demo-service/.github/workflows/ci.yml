@@ -6,6 +6,8 @@ on:
   workflow_dispatch:
   jewel.run:
   jewel.merged:
+  schedule:
+    - cron: '* * * * *'
 jobs:
   verify:
     strategy:

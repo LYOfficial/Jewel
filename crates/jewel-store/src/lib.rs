@@ -55,10 +55,12 @@ pub use releases::{ManagedRelease, RelayUpdate, ReleaseOutcome};
 mod reviewer;
 mod server_access;
 pub use server_access::ServerGrant;
+mod schedules;
 mod ssh_keys;
 mod task_runs;
 mod workflow_checks;
 pub use reviewer::ReviewClaim;
+pub use schedules::WorkflowSchedule;
 pub use ssh_keys::PersonalKey;
 pub use task_runs::TaskPreview;
 pub use workflow_checks::{
@@ -367,6 +369,10 @@ pub struct JobRecord {
     pub dispatch_oid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<i64>,
     pub workflow_name: String,
     pub job_key: String,
     pub needs: String,
@@ -800,6 +806,7 @@ impl Store {
                 .execute(&pool)
                 .await?;
         }
+        schedules::migrate(&pool, &job_columns).await?;
         // SQLite RETURNING precedes AFTER triggers. Writers returning a job inline
         // increment explicitly; this covers bulk recovery, expiry and revocations.
         sqlx::query(
@@ -7029,6 +7036,112 @@ mod tests {
             2
         );
         reopened.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schedule_slot_is_atomic_across_restart_races_and_revocation() -> Result<(), StoreError>
+    {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        store.create_run("other", "task").await?;
+        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)").execute(store.pool()).await?;
+        let rev = "1".repeat(40);
+        let digest = "a".repeat(64);
+        let start = |run| store.start_schedule(run, "main", &rev, "ci.yml", "*/5 * * * *", &digest);
+        assert!(matches!(start("run").await, Err(StoreError::Forbidden)));
+        let timer = with_request_actor("admin".into(), start("run")).await?;
+        assert_eq!(timer.due.unwrap() % 300, 0);
+        assert!(with_request_actor("admin".into(), start("other"))
+            .await
+            .is_err());
+        sqlx::query("UPDATE workflow_schedules SET due=300")
+            .execute(store.pool())
+            .await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let slot = &store.due_schedules().await?[0];
+        let build = |key| CreateJobInput {
+            run_id: "run",
+            workflow_name: "ci.yml",
+            job_key: key,
+            trust_level: "periodic",
+            commands: r#"[["true"]]"#,
+            needs: "[]",
+            matrix: "{}",
+            env: "{}",
+            step_env: "[]",
+            required_labels: "[]",
+            runner_server_id: None,
+            skipped: false,
+            max_attempts: 1,
+            timeout_minutes: 30,
+            workflow_timeout_minutes: 360,
+        };
+        let left = [("a", build("l:a")), ("b", build("l:b"))];
+        let right = [("c", build("r:a")), ("d", build("r:b"))];
+        let tip = "2".repeat(40);
+        sqlx::query("CREATE TRIGGER interrupt_schedule BEFORE INSERT ON jobs WHEN NEW.id='b' BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+        assert!(store
+            .fire_schedule(slot, Some((&tip, &left)))
+            .await
+            .is_err());
+        assert!(store.jobs_for_run("run").await?.is_empty());
+        assert_eq!(&store.due_schedules().await?[0], slot);
+        sqlx::query("DROP TRIGGER interrupt_schedule")
+            .execute(store.pool())
+            .await?;
+        let (a, b) = tokio::join!(
+            store.fire_schedule(slot, Some((&tip, &left))),
+            store.fire_schedule(slot, Some((&tip, &right)))
+        );
+        a?;
+        b?;
+        assert!(store.due_schedules().await?.is_empty());
+        let rows = store.jobs_for_run("run").await?;
+        assert_eq!(rows.len(), 2);
+        for j in rows {
+            assert_eq!(j.schedule_oid.as_ref(), Some(&tip));
+            assert_eq!(j.scheduled_at, Some(300));
+            assert!(store.is_workflow_check(&j.id).await?);
+        }
+        sqlx::query("UPDATE workflow_schedules SET due=600")
+            .execute(store.pool())
+            .await?;
+        let second = &store.due_schedules().await?[0];
+        store.fire_schedule(second, Some((&tip, &left))).await?;
+        assert_eq!(
+            store.schedules("run").await?[0].outcome.as_deref(),
+            Some("busy")
+        );
+        sqlx::query("UPDATE workflow_schedules SET due=900")
+            .execute(store.pool())
+            .await?;
+        let third = &store.due_schedules().await?[0];
+        with_request_actor("admin".into(), store.stop_schedule("run", &slot.id)).await?;
+        let replacement = with_request_actor(
+            "admin".into(),
+            store.start_schedule("run", "main", &rev, "ci.yml", "*/5 * * * *", &digest),
+        )
+        .await?;
+        store.fire_schedule(third, None).await?;
+        assert_eq!(store.schedules("run").await?, [replacement]);
+        sqlx::raw_sql("UPDATE users SET is_superadmin=0; UPDATE users SET is_superadmin=1;")
+            .execute(store.pool())
+            .await?;
+        let revoked = &store.schedules("run").await?[0];
+        assert_eq!(revoked.outcome.as_deref(), Some("revoked"));
+        assert!(revoked.due.is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE event LIKE '%schedule.tick%'"
+            )
+            .fetch_one(store.pool())
+            .await?,
+            2
+        );
+        store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
     }

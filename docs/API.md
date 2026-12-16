@@ -327,7 +327,7 @@ Discovery rechecks both branch tips and queues matching `pull_request` definitio
 
 `POST` to the same endpoint with `{path,source_oid,target_oid,runner_server_id?}` manually schedules one matching target definition for an open `agent/<run>` PR targeting the repository default branch. The caller must have the corresponding Job permission. The entire graph, check bindings and `workflow.requested` audit commit together. A stale pair or duplicate dispatch returns 409. The response is the same as Job dispatch below. An active checkout must come first and cannot override `ref`: a narrow clone without checkout is followed by a detached checkout of the requested source commit. An unavailable commit fails the job. Retries reuse the plan; `/execute` cannot substitute another command. Only visible jobs for that PR and pair appear in `items` (`path`, `instance`, `job_id`, `run_id`, `state`, `attempts`, `finished_at`). These are advisory and cannot satisfy `Jewel required`.
 
-`pull_request.paths` considers the diff from the unique merge base to the source, including deletions and both sides of a rename. Patterns are anchored at the repository root and case sensitive: `*` stays within one component, `**` as a whole component matches zero or more components. The last matching rule wins separately per file; `!` excludes. At least one file must remain included. Supply 1–64 patterns, at least one positive, each up to 256 bytes after `!`. `push` accepts the same filter syntax but is parsed only. `workflow_dispatch`, `jewel.merged` and `jewel.run` accept no parameters. Unknown options and `schedule` are rejected.
+`pull_request.paths` considers the diff from the unique merge base to the source, including deletions and both sides of a rename. Patterns are anchored at the repository root and case sensitive: `*` stays within one component, `**` as a whole component matches zero or more components. The last matching rule wins separately per file; `!` excludes. At least one file must remain included. Supply 1–64 patterns, at least one positive, each up to 256 bytes after `!`. `push` accepts the same filter syntax but is parsed only. `workflow_dispatch`, `jewel.merged` and `jewel.run` accept no parameters. Unknown options are rejected.
 
 ### Dispatch-time checks
 
@@ -342,6 +342,18 @@ The agent reservation, subscriptions, graphs and one `workflow.requested` audit 
 `POST` to that endpoint with `{branch,revision,path,request_id}`. Use the preview's exact values and a fresh 32-digit hexadecimal ID for each intentional launch. A changed branch tip returns 409; refresh before resubmitting. A missing file returns 404. The server reads the definition from that revision, pins any checkout to it and enqueues a separate `presubmit` graph. No caller-supplied inputs, secrets, runner selection or `/execute` overrides. The Run is the log container; its state and PR checks do not change.
 
 Returns 201 `{workflow,items}`. Jobs carry `dispatch_oid` here and on subsequent job detail and Run job list reads. After a lost response, repeat the same request as the same user. The stored receipt returns the original job IDs in submission order with current states, even after the branch moves. Access is rechecked. Reusing the ID for different fields or another Run returns 409. Job creation, the receipt and `workflow.requested` audit (`trigger: workflow_dispatch`) commit together.
+
+### Scheduled repository workflows
+
+All three operations require a signed-in human superadmin. A repository file or an import alone never starts a timer.
+
+- `GET /api/v1/runs/{id}/schedules` returns `{branch,revision,items,schedules}`. Default-branch candidates have `{path,cron,jobs}` or `{path,reason}`. If discovery fails, `unavailable:true` replaces the branch and revision, and existing timers for this Run remain removable.
+- `POST /api/v1/runs/{id}/schedules` with exactly `{branch,revision,path}` from the preview returns 201 with the timer. A stale preview or existing timer for the same repository and path (including a paused one on another Run) returns 409. The timer records the original actor, branch, revision and SHA-256 `digest` of the workflow file. `due` and `last_at` are UTC slot times in Unix seconds; null `due` means paused.
+- `POST /api/v1/runs/{id}/schedules/{schedule}/stop` removes that exact timer and returns `{stopped:true}`. A missing or mismatched ID returns 404. Previously queued jobs retain their normal lifecycle.
+
+`on.schedule` must be a list of exactly one `{cron: string}`. Specify five UTC fields: minute (`*`, 0–59 or `*/N` for N=1–59), hour (`*` or 0–23), then `* * *`. Steps restart on the hour. No timezone keys, ranges, day selectors, lists or extra fields.
+
+Each due slot rechecks the grant and definition. The scheduler pins any checkout to the sampled default-branch commit and queues secret-free `periodic` jobs with `schedule_oid` and `scheduled_at`; `/execute` overrides are denied. The graph, `schedule.tick` audit and next slot commit together. `outcome` is `queued`, `busy` (previous scheduled work still queued or running), `changed` (definition changed or unavailable) or `revoked` (authority lost). The last two pause the timer. A restart processes at most one overdue slot per timer and advances past the current time. The Run supplies job history even after it ends.
 
 ### Post-merge checks
 

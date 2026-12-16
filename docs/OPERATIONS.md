@@ -490,6 +490,30 @@ unconfirmed submission can be retried in the same panel with its original
 request ID. After leaving the page, inspect the job list before launching
 again: a new submission intentionally creates another batch.
 
+For periodic checks, add a single UTC schedule to the default branch, for example:
+
+```yaml
+on:
+  schedule:
+    - cron: '*/15 4 * * *'
+jobs:
+  check:
+    steps:
+      - uses: actions/checkout@v7
+      - run: git rev-parse HEAD
+```
+
+As a human superadmin, open **Workflow jobs → Scheduled workflows** on the
+Run that should hold the logs. Verify the commit, path and job count before
+enabling. This example runs at 04:00, 04:15, 04:30 and 04:45 UTC every day.
+The next time is shown in local time. Each batch uses the latest sampled
+default-branch commit without secrets. If a previous batch is active the
+slot is skipped. The timer survives restarts and completion of the Run.
+Remove it from the same Run to stop future batches. If access is revoked or
+the definition changes or becomes unreadable, review the cause and remove
+the paused timer before authorizing a new one. See the [API](API.md#scheduled-repository-workflows)
+for the supported cron syntax and audit outcomes.
+
 When multiple job categories are present, use **Pre-submit**, **Post-submit**
 or **Periodic** to filter the list. Expand a job to see logs and controls.
 **Cancel job** leaves dependents waiting. **Retry job** uses the remaining

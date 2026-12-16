@@ -26,15 +26,15 @@ pub(super) struct RunTarget {
     pub revision: String,
 }
 
-struct Target {
-    repo: PathBuf,
-    branch: String,
-    revision: String,
-    files: Vec<String>,
+pub(super) struct Target {
+    pub repo: PathBuf,
+    pub branch: String,
+    pub revision: String,
+    pub files: Vec<String>,
 }
 
 impl Target {
-    async fn load(store: &Store, run: &str) -> Result<Self, Response> {
+    pub(super) async fn load(store: &Store, run: &str) -> Result<Self, Response> {
         let task = store.task_for_run(run).await.map_err(store_error)?;
         let repository = store
             .repository(&task.repository_id)
@@ -58,10 +58,18 @@ impl Target {
         .map_err(git_edit_error)
     }
 
-    fn plan(&self, path: &str, batch: &str, event: &Event) -> Result<Vec<WorkflowRow>, String> {
+    pub(super) fn definition(
+        &self,
+        path: &str,
+    ) -> Result<(jewel_actions::Workflow, String), String> {
         let text =
             read_blob(&self.repo, &self.revision, path, 256 * 1024).map_err(|e| e.to_string())?;
         let workflow = parse_workflow(&text).map_err(|e| e.to_string())?;
+        Ok((workflow, text))
+    }
+
+    fn plan(&self, path: &str, batch: &str, event: &Event) -> Result<Vec<WorkflowRow>, String> {
+        let (workflow, _) = self.definition(path)?;
         if !workflow.triggers.as_ref().is_some_and(|t| {
             t.contains(match event {
                 Event::Manual => "workflow_dispatch",

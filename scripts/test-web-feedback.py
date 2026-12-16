@@ -156,6 +156,8 @@ def check_legacy_job(page, directory, admin):
     check_reconnect(page, directory, admin, run)
     check_job_controls(page, admin, run)
     check_job_history(page, directory, admin, run)
+    check_group_retry(page, admin, run)
+    check_log_retention(page, directory, admin, run)
 
 
 def check_job_controls(page, admin, run):
@@ -189,8 +191,8 @@ def check_job_controls(page, admin, run):
 
     # Another operator cancels and requeues before the guarded request arrives.
     def supersede(route):
-        api(endpoint + '/cancel', {}, admin)
-        api(endpoint + '/retry', {}, admin)
+        stopped = api(endpoint + '/cancel', dict(expected_version=job['state_version']), admin)
+        api(endpoint + '/retry', dict(expected_version=stopped['state_version']), admin)
         route.continue_()
 
     url = root + '/api/v1/' + endpoint
@@ -279,6 +281,98 @@ def check_job_history(page, directory, admin, run):
     page.goto(url + '?job=unknown')
     expect(page.get_by_text(m['inboxExpired'], exact=True)).to_be_visible()
     print('Job history: 1005 rows, page bytes', len(response.body()), 'retry, filters, three locales and old links OK')
+
+
+def check_group_retry(page, admin, run):
+    api = fixture['api']
+    root = api.__globals__['base']
+    axes = [f'case{i:02}' for i in range(30)]
+    workflow = f'''name: group
+jobs:
+  verify:
+    strategy:
+      matrix:
+        variant: [{', '.join(axes)}]
+    steps: [{{run: echo verify}}]
+  summary:
+    needs: verify
+    steps: [{{run: echo summary}}]
+'''
+    rows = api(f'runs/{run}/jobs', dict(workflow=workflow), admin, 201)['items']
+    assert len(rows) == 31
+    def cancel(j):
+        api('jobs/' + j['id'] + '/cancel', dict(expected_version=j['state_version']), admin)
+    cancel(rows[0])
+    cancel(rows[29])
+    job = rows[0]['id']
+    endpoint = root + '/api/v1/jobs/' + job + '/retry-group'
+    page.goto(root + '/#/run/' + run + '?job=' + job)
+    for lang, m in messages.items():
+        page.set_viewport_size(dict(width=360, height=810))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        preview = page.get_by_role('button', name=m['retryGroup'], exact=True)
+        with page.expect_response(endpoint) as response:
+            preview.click()
+        assert 'no-store' in response.value.headers['cache-control']
+        assert len(response.value.json()['expected']) == 31
+        panel = page.get_by_role('region', name=m['retryGroup'])
+        expect(panel.get_by_role('listitem')).to_have_count(2)
+        expect(panel).to_contain_text(m['retryGroupHint'].format(2, 31))
+        for i in (0, 29):
+            expect(panel).to_contain_text(axes[i])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if lang != 'zh-CN':
+            panel.get_by_role('button', name=m['close']).click()
+    cancel(rows[-1])
+    with page.expect_response(endpoint) as stale:
+        panel.get_by_role('button', name=m['confirmRetryGroup'].format(2)).click()
+    assert stale.value.status == 409
+    expect(page.get_by_text(m['jobChanged'], exact=True)).to_be_visible()
+    preview.click()
+    expect(panel.get_by_role('listitem')).to_have_count(3)
+    with page.expect_response(endpoint) as accepted:
+        panel.get_by_role('button', name=m['confirmRetryGroup'].format(3)).click()
+    assert len(accepted.value.json()['queued']) == 3
+    expect(page.get_by_text(m['groupRequeued'].format(3), exact=True)).to_be_visible()
+    expect(page.get_by_role('button', name=m['cancelJob'], exact=True)).to_be_enabled()
+    assert api('jobs/' + rows[1]['id'], token=admin) == rows[1]
+    print('Group retry: trilingual 360px preview across pages, stale sibling, atomic queue and receipt OK')
+
+
+def check_log_retention(page, directory, admin, run):
+    api = fixture['api']
+    root = api.__globals__['base']
+    route = 'jobs/legacy/logs'
+    url = root + '/api/v1/' + route + '/stream'
+    page.goto(root + '/#/run/' + run + '?job=legacy')
+    expect(page.get_by_text('offline-log-2', exact=False)).to_be_visible()
+    previous = api(route, token=admin)['items'][-1]['sequence']
+    # Expire a finished log while a reader is caught up. Restart also exercises
+    # the scheduler lease and Last-Event-ID handoff across server processes.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE jobs SET finished_at=datetime('now','-2 days') WHERE id='legacy'")
+    (directory / 'fixture.toml').write_text('[jobs]\nlog_retention_days = 1\n')
+    with page.expect_request(url, timeout=20000) as resumed:
+        fixture['Provider'].restart()
+    assert resumed.value.headers['last-event-id'] == str(previous)
+    for lang, m in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_text(m['jobLogsExpired'].split('{0}')[0])).to_be_visible(timeout=20000)
+        expect(page.get_by_text('offline-log-2', exact=False)).to_have_count(0)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    marker, = api(route, token=admin)['items']
+    assert marker['sequence'] == previous + 1 and marker['stream'] == 'expired' and marker['content'] == ''
+    assert api(route + '?after=0', token=admin)['items'] == [marker]
+    assert not api(route + '?after=' + str(previous+1), token=admin)['items']
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        assert db.execute("SELECT count(*) FROM job_logs WHERE job_id='legacy'").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM audit_log WHERE event LIKE '%job.logs_expired%'").fetchone() == (1,)
+        db.execute("INSERT INTO job_logs(job_id,sequence,stream,content) VALUES('legacy',?,'stdout','new-fragment')", (previous+2,))
+    expect(page.get_by_text('new-fragment', exact=False)).to_be_visible()
+    page.reload()
+    expect(page.get_by_text(m['jobLogsExpired'].split('{0}')[0])).to_be_visible()
+    expect(page.get_by_text('new-fragment', exact=False)).to_be_visible()
+    print('Job log expiry: trilingual notice, active reader reset, restart, exclusive JSON/SSE cursors and fresh replay OK')
 
 
 def check_reconnect(page, directory, admin, run):

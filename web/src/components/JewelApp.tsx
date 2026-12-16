@@ -3,6 +3,7 @@
 
 import {
   useLanguage,
+  type Message,
   type Translator,
   asError,
   useErrorText,
@@ -55,6 +56,7 @@ const TaskDialog = lazy(() => import("./TaskDialog"));
 const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
 const PersonalKeys = lazy(loadKeys);
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
+const RetryGroup = lazy(() => import("./RetryGroup"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
@@ -155,6 +157,7 @@ type RunTakeover = {
   workspace_attempt?: string;
 };
 type Job = {
+  grouped?: boolean;
   trusted?: boolean;
   id: string;
   merge_oid?: string;
@@ -470,7 +473,7 @@ function phaseIndex(value: string) {
 }
 // Repository check batches have a server-generated namespace. Display the
 // workflow path and matrix instance, while keeping the exact job ID for logs.
-function jobInstance(key: string) {
+export function jobInstance(key: string) {
   return key.replace(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}:/, "");
 }
 function jobMeta(job: Job, { tr, term }: Translator) {
@@ -1396,6 +1399,14 @@ type PushPreview = WorkflowPreview & {
   }[];
 };
 
+const pushOutcomes = new Map<string, Message>([
+  ["queued", "scheduleQueued"],
+  ["filtered", "pushFiltered"],
+  ["unavailable", "pushUnavailable"],
+  ["unconfirmed", "pushNotVerified"],
+  ["limit_exceeded", "pushLimit"],
+]);
+
 function PushWorkflows({ api, run }: { api: Api; run: string }) {
   const { tr, diagnostic } = useLanguage();
   const [open, setOpen] = useState(false);
@@ -1497,21 +1508,15 @@ function PushWorkflows({ api, run }: { api: Api; run: string }) {
                         </p>
                       )}
                       {(s.outcome || !s.pending) && (
-                        <p className={s.outcome === "unconfirmed" ? "text-[var(--warn)]" : undefined}>
+                        <p
+                          className={
+                            s.outcome === "unconfirmed" || s.outcome === "limit_exceeded"
+                              ? "text-[var(--warn)]"
+                              : undefined
+                          }
+                        >
                           {s.last_oid && `${s.last_oid.slice(0, 8)} · `}
-                          {tr(
-                            s.paused
-                              ? "pushPaused"
-                              : s.outcome === "queued"
-                                ? "scheduleQueued"
-                                : s.outcome === "filtered"
-                                  ? "pushFiltered"
-                                  : s.outcome === "unavailable"
-                                    ? "pushUnavailable"
-                                    : s.outcome === "unconfirmed"
-                                      ? "pushNotVerified"
-                                      : "pushWaiting",
-                          )}
+                          {tr(s.paused ? "pushPaused" : (pushOutcomes.get(s.outcome ?? "") ?? "pushWaiting"))}
                         </p>
                       )}
                     </div>
@@ -1763,12 +1768,15 @@ function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () =>
   const { tr } = useLanguage();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
-  const [receipt, setReceipt] = useState<Job>();
+  const [receipt, setReceipt] = useState<Pick<Job, "state_version" | "state"> & { count?: number }>();
+  const [preview, setPreview] = useState<number>();
   const cancel = job.state === "queued" || job.state === "running";
   const retry = job.state === "failed" || job.state === "cancelled";
   const required = job.workflow_name === "Jewel required" && job.job_key === `required-${job.id}`;
   const expired = job.workflow_deadline !== null && job.workflow_deadline * 1000 <= Date.now();
   const pending = receipt && receipt.state_version > job.state_version;
+  const grouped = retry && job.grouped && !required && !expired && job.attempts < job.max_attempts;
+  const reviewing = grouped && preview === job.state_version;
   async function act() {
     if (busy || pending || !Number.isSafeInteger(job.state_version)) return;
     if (cancel && !window.confirm(tr("confirmCancelJob", jobInstance(job.job_key)))) return;
@@ -1809,11 +1817,41 @@ function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () =>
         Number.isSafeInteger(job.state_version) ? (
         <button
           className={`j-btn j-btn-sm max-[820px]:min-h-11 ${cancel ? "j-btn-danger" : ""}`}
-          disabled={busy || pending}
+          disabled={busy || pending || reviewing}
           onClick={() => void act()}
         >
           <Icon name={cancel ? "x" : "rotate"} size={14} />
           {tr(cancel ? "cancelJob" : "retryJob")}
+        </button>
+      ) : null}
+      {reviewing ? (
+        <Suspense fallback={<span>{tr("working")}</span>}>
+          <RetryGroup
+            api={api}
+            id={job.id}
+            version={job.state_version}
+            busy={busy}
+            setBusy={setBusy}
+            close={() => setPreview(undefined)}
+            finish={(result) => {
+              setPreview(undefined);
+              if (typeof result === "string") setError(result);
+              else setReceipt({ ...result, state: "queued" });
+              void refresh();
+            }}
+          />
+        </Suspense>
+      ) : grouped ? (
+        <button
+          className="j-btn j-btn-sm max-[820px]:min-h-11"
+          disabled={busy || pending}
+          onClick={() => {
+            setError(null);
+            setReceipt(undefined);
+            setPreview(job.state_version);
+          }}
+        >
+          {tr("retryGroup")}
         </button>
       ) : null}
       {error && (
@@ -1823,7 +1861,9 @@ function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () =>
       )}
       {receipt && receipt.state_version >= job.state_version && (
         <span role="status" className="j-muted">
-          {tr(receipt.state === "queued" ? "jobRequeued" : "jobCancelled")}
+          {receipt.count
+            ? tr("groupRequeued", receipt.count)
+            : tr(receipt.state === "queued" ? "jobRequeued" : "jobCancelled")}
         </span>
       )}
     </div>
@@ -1887,11 +1927,16 @@ function WorkflowJobs({
         if (!controller.signal.aborted) setArtifacts(items);
       })
       .catch(() => {});
+    const expired = (row: JobLog) => row.job_id === selected && row.stream === "expired" && row.content === "";
     const stop = subscribe<JobLog>(
       `${url}/logs/stream`,
       -1,
-      (rows) => setLogs((current) => current.concat(rows)),
+      (rows) => {
+        const boundary = rows.findLastIndex(expired);
+        setLogs((current) => (boundary < 0 ? current.concat(rows) : rows.slice(boundary)));
+      },
       setStream,
+      expired,
     );
     return () => {
       controller.abort();
@@ -2066,12 +2111,16 @@ function WorkflowJobs({
                       <VirtualLog
                         rows={logs}
                         height="mt-3 max-h-48 rounded-lg"
-                        render={(log) => (
-                          <>
-                            <span className="text-slate-400">{log.stream} </span>
-                            {log.content}
-                          </>
-                        )}
+                        render={(log) =>
+                          log.stream === "expired" ? (
+                            <span className="text-slate-300">{tr("jobLogsExpired", time(log.created_at))}</span>
+                          ) : (
+                            <>
+                              <span className="text-slate-400">{log.stream} </span>
+                              {log.content}
+                            </>
+                          )
+                        }
                       />
                     ) : stream === "live" ? (
                       <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>

@@ -125,6 +125,25 @@ Keep `JEWEL_MASTER_KEY`, `JEWEL_API_TOKEN` and the legacy `JEWEL_SSH_PRIVATE_KEY
 path in the service environment. Do not put secrets in ordinary settings, URLs
 or paths. The Git SSH host key setting is a file path, not the key itself.
 
+### Job log retention
+
+By default Jewel keeps job logs indefinitely (`jobs.log_retention_days = 0`).
+To expire logs 30 days after the job finishes, set `log_retention_days = 30`
+under `[jobs]` or set `JEWEL_JOBS_LOG_RETENTION_DAYS=30` in the Compose
+environment and recreate the service. The stock Compose file supplies this
+variable with a default of `0`; it takes precedence over mounted TOML. The
+nested override is `JEWEL__JOBS__LOG_RETENTION_DAYS`. Allowed range: 0–3650.
+
+The scheduler checks at startup and roughly once a minute when idle. Existing
+completed jobs qualify immediately based on UTC `finished_at`, including on
+upgrade. Take a backup before shortening the window. Queued and running jobs
+are excluded. Each pass hides up to 32 completed logs, writes `job.logs_expired`
+audit events and reclaims up to 16 segments. A backlog is processed on further
+scheduler ticks. Committed purges resume even if the setting returns to zero.
+Job status, attempts, Run events and artifacts have separate lifecycles.
+SQLite can reuse freed pages; file size need not shrink. This is not secure
+erasure: pending rows, WAL and prior backups may still contain earlier output.
+
 ## Linux packages
 
 The **Linux packages** workflow runs for `v*` tags, packaging changes on main

@@ -35,8 +35,8 @@ def exercise(root):
         env = dict(os.environ, GIT_SSH_COMMAND=ssh, GIT_SSH_VARIANT='ssh', GIT_TERMINAL_PROMPT='0',
                    GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraHeader', GIT_CONFIG_VALUE_0='Authorization: Bearer ' + admin)
 
-        def git(*args, fail=False):
-            p = subprocess.run(['git', *args], cwd=root, env=env, timeout=30, capture_output=True)
+        def git(*args, fail=False, stdin=None):
+            p = subprocess.run(['git', *args], cwd=root, env=env, timeout=30, capture_output=True, input=stdin)
             assert fail == bool(p.returncode), (args, p.returncode, p.stderr[:500])
             return p.stdout
 
@@ -297,6 +297,28 @@ jobs:
         remote = f'ssh://git@127.0.0.1:{port}/admin/demo.git'
         known.write_text(f'[127.0.0.1]:{port} ' + host.with_suffix('.pub').read_text())
         print('Push: refused preparation, committed recovery after restart, ordered successor and same-OID replacement rejection OK')
+        # Generate real Git trees without creating thousands of files on disk.
+        # The unchanged entries ensure each comparison only counts the new paths.
+        blob = git('rev-parse', 'HEAD:recover.py').strip()
+        parent = tip
+        limits = [(10001, 12, 'limit_exceeded'), (10000, 12, 'queued'),
+                  (8192, 128, 'limit_exceeded'), (8192, 127, 'queued')]
+        for batch, (count, width, expected) in enumerate(limits):
+            entries = git('ls-tree', parent)
+            prefix = b'100644 blob ' + blob + b'\t'
+            names = b''.join(prefix + f'{batch}-{i}'.ljust(width - 3, 'x').encode() + b'.py\n'
+                             for i in range(count))
+            tree = git('mktree', stdin=entries + names).decode().strip()
+            parent = git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org',
+                         'commit-tree', tree, '-p', parent, '-m', 'limit').decode().strip()
+            git('push', http, parent + ':refs/heads/' + branch)
+            result = outcome(parent, expected)
+            assert not result['paused'] and not result['pending']
+            with closing(sqlite3.connect(data / 'jewel.db')) as db:
+                assert db.execute('SELECT done,failures FROM pending_pushes WHERE new_oid=?', (parent,)).fetchall() == [(1, 0)]
+                assert db.execute('SELECT count(*) FROM jobs WHERE push_oid=?', (parent,)).fetchone() == (int(expected == 'queued'),)
+        print('Push: 10000 paths and 1 MiB accepted, overflow skipped without retry, ordered successors queued OK')
+        git('push', http, ':refs/heads/' + branch)
         git('-C', bare, 'update-ref', 'refs/heads/trunk', rename, sha.decode())
         (root / 'next.py').write_text('pass')
         changed = commit('next.py')

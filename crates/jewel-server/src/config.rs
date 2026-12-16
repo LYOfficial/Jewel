@@ -21,6 +21,7 @@ pub struct Settings {
     pub acme: Acme,
     pub relay: Relay,
     pub probes: Probes,
+    pub jobs: Jobs,
     pub bench: Bench,
     pub import: Import,
 }
@@ -97,6 +98,12 @@ pub struct Acme {
     pub directory: Option<String>,
     pub root: Option<PathBuf>,
     pub agree_tos: bool,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Jobs {
+    pub log_retention_days: u32,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -226,6 +233,10 @@ impl Settings {
         );
         ensure!(self.bench.max_cents <= 100_000, "invalid bench.max_cents");
         ensure!(
+            self.jobs.log_retention_days <= 3650,
+            "invalid jobs.log_retention_days"
+        );
+        ensure!(
             matches!(self.probes.interval_seconds, 0 | 30..=86400),
             "invalid probes.interval_seconds"
         );
@@ -266,6 +277,7 @@ const KEYS: &[&str] = &[
     "acme.agree_tos",
     "relay.bytes_per_second",
     "probes.interval_seconds",
+    "jobs.log_retention_days",
     "bench.max_cents",
     "import.max_mib",
     "import.batch_mib",
@@ -404,6 +416,8 @@ mod tests {
             "api_token = 'private-value'",
             "[relay]\nbytes_per_second = 1024",
             "[probes]\ninterval_seconds = 1",
+            "[jobs]\nlog_retention_days = -1",
+            "[jobs]\nlog_retention_days = 3651",
             "[import]\nmax_mib = 0",
             "[bench]\nmax_cents = 100001",
             "[acme]\ndirectory = 'http://private-value'",

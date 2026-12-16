@@ -28,6 +28,10 @@ pub enum GitError {
     CasRejected,
     #[error("invalid repository path")]
     InvalidPath,
+    #[error("changed path limit exceeded")]
+    ChangedPathLimit,
+    #[error("workflow file limit exceeded")]
+    WorkflowFileLimit,
     #[error("file path is occupied")]
     PathOccupied,
     #[error("object is not a text blob")]
@@ -1117,13 +1121,21 @@ pub fn merge_paths(repo: &Path, base: &str, tree: &str) -> Result<Vec<String>, G
     let status = child
         .wait()
         .map_err(|e| GitError::Operation(e.to_string()))?;
-    if read.is_err() || !status.success() || bytes.len() > 1024 * 1024 {
+    // Closing the pipe at the bound may also make Git exit unsuccessfully.
+    // The bytes already read are sufficient proof of a permanent limit error.
+    if bytes.len() > 1024 * 1024 {
+        return Err(GitError::ChangedPathLimit);
+    }
+    if read.is_err() || !status.success() || (!bytes.is_empty() && !bytes.ends_with(&[0])) {
         return Err(GitError::InvalidPath);
+    }
+    if bytes.iter().filter(|&&b| b == 0).count() > 10_000 {
+        return Err(GitError::ChangedPathLimit);
     }
     let names = std::str::from_utf8(&bytes).map_err(|_| GitError::InvalidPath)?;
     let mut paths = Vec::new();
     for path in names.split_terminator('\0') {
-        if paths.len() >= 10000 || path.is_empty() {
+        if path.is_empty() {
             return Err(GitError::InvalidPath);
         }
         paths.push(path.to_owned());

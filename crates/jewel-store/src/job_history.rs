@@ -77,6 +77,8 @@ pub struct JobSummary {
     check_target_oid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trusted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grouped: Option<bool>,
 }
 
 macro_rules! history {
@@ -167,7 +169,10 @@ impl Store {
                 j.workflow_deadline,j.attempt_deadline,j.created_at,j.started_at,j.finished_at,
                 j.merge_oid,j.dispatch_oid,j.run_oid,j.schedule_oid,j.scheduled_at,j.push_oid,j.push_branch,
                 c.pr_id AS check_pr_id,c.source_oid AS check_source_oid,c.target_oid AS check_target_oid,
-                (SELECT 1 FROM trusted_jobs x WHERE x.job_id=j.id) AS trusted
+                 (SELECT 1 FROM trusted_jobs x WHERE x.job_id=j.id) AS trusted,
+                 CASE WHEN j.state IN ('failed','cancelled') AND EXISTS(
+                    SELECT 1 FROM jobs sibling WHERE sibling.graph_id=j.graph_id AND sibling.id<>j.id
+                 ) THEN 1 END AS grouped
              FROM workflow_job_details j JOIN (
                 SELECT id FROM filtered ", $range, " LIMIT ?4
              ) page ON page.id=j.id LEFT JOIN workflow_checks c ON c.job_id=j.id

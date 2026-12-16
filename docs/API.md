@@ -108,6 +108,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/jobs/{id}/logs` | Read persisted log segments after an optional exclusive `after` cursor |
 | POST | `/api/v1/jobs/{id}/cancel` | Cancel a queued or running Job. The legacy `/state` route accepts cancellation only. |
 | POST | `/api/v1/jobs/{id}/retry` | Requeue a cancelled or failed Job within its attempt limit |
+| GET, POST | `/api/v1/jobs/{id}/retry-group` | Preview and atomically retry failed and cancelled members of the same workflow invocation |
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
 | POST | `/api/v1/jobs/{id}/execute` | Execute an eligible manual Job in its worker sandbox; secrets and custom working directories are denied |
@@ -321,6 +322,8 @@ After Agent approval, the pool selects one candidate per repository and target. 
 
 ### Repository checks on a pull request
 
+Preview and manual submission return 413 `workflow file limit exceeded` above 32 workflow files, or 413 `changed path limit exceeded` above 10,000 paths or 1 MiB of NUL-delimited path names. Automatic discovery records `limit_exceeded` immediately without queuing a partial plan or retrying. `?results_only=true` can still read existing results without scanning definitions or paths.
+
 `GET /api/v1/pull-requests/{id}/checks` returns `{source_oid,target_oid,items,workflows,dispatch,discovery_pending}`. For an open PR, `workflow_changed` flags changes under `.jewel/workflows`, `.gitea/workflows` or `.github/workflows`. Discovery lists up to 32 regular `.yml` or `.yaml` files directly under those directories **at the target commit**, with `{path,matches,reason}` for each. `matches` requires a matching `pull_request` trigger and a valid expanded plan, including pinned checkout and size constraints. `reason` is `event_mismatch`, `paths_mismatch`, a definition diagnostic, or null on success. An omitted `on` is valid for direct Job submissions; explicit `on: null` is invalid.
 
 When the dispatching user opts into `auto_checks`, publishing the initial agent PR or a rework records the publication attempt and the actual source and target commits with the review transaction. Recovery uses the same record. Later publications supersede pending discovery for that Run. No existing Runs or imports are subscribed. While `discovery_pending` is true, keep polling even if `items` is empty. Both values come from the same database snapshot and are filtered by the current grant.
@@ -348,7 +351,7 @@ Only signed-in human superadmins can manage these subscriptions. They are disabl
 
 Only pushes by the enabling account via Git SSH or session-authenticated Smart HTTP qualify. Each receive snapshots grant IDs before accepting the pack. Git's `reference-transaction` hook reserves receipt order while refs are locked. Only confirmed branch creates and updates count. No tags, deletions, unchanged refs, static tokens, imports, internal publications or online edits. `push.paths` compares the old and new trees (empty tree for creation) with rename detection disabled. A filtered diff must fit 10,000 UTF-8 paths and 1 MiB. Checks use the approved default-branch definition, never YAML from the pushed branch.
 
-`last_oid` and `outcome` report the most recently processed receipt: `queued`, `filtered`, `unavailable` (cannot read the target, definition or diff after five retries), `unconfirmed` (the proposed OID could not be verified as published), `changed` or `revoked`. The latter two pause the grant until removed and reauthorized. Retries use persistent delays of 1, 2, 4, 8 and 16 seconds. Only the oldest outstanding receipt for each grant can advance; unrelated grants remain eligible. Secret-free `presubmit` jobs carry `push_branch` and `push_oid` and reject `/execute` overrides. Checkout detaches the pushed commit; if it has become unreachable, checkout can fail. Receipt consumption, jobs and `push.processed` audit commit together. Duplicate confirmations cannot enqueue twice. See [interrupted push checks](OPERATIONS.md#interrupted-push-checks) for recovery and retention.
+`last_oid` and `outcome` report the most recently processed receipt: `queued`, `filtered`, `limit_exceeded` (too many workflow files or changed paths, or path names too large), `unavailable` (cannot read the target, definition or diff after five retries), `unconfirmed` (the proposed OID could not be verified as published), `changed` or `revoked`. The latter two pause the grant until removed and reauthorized. Limits skip only this receipt without retry. Read failures use persistent delays of 1, 2, 4, 8 and 16 seconds. Only the oldest outstanding receipt for each grant can advance; unrelated grants remain eligible. Secret-free `presubmit` jobs carry `push_branch` and `push_oid` and reject `/execute` overrides. Checkout detaches the pushed commit; if it has become unreachable, checkout can fail. Receipt consumption, jobs and `push.processed` audit commit together. Duplicate confirmations cannot enqueue twice. See [interrupted push checks](OPERATIONS.md#interrupted-push-checks) for recovery and retention.
 
 ### Dispatch-time checks
 
@@ -426,9 +429,13 @@ The defaults are 360 minutes per graph and 30 minutes per attempt. Each command 
 
 ### Cancelling and retrying jobs
 
-Job records carry an integer `state_version`. Send `{"expected_version": 0}` (using the version actually displayed) to `POST /api/v1/jobs/{id}/cancel` or `/retry`. The legacy `/state` endpoint accepts the same guard with `state:"cancelled"`. An intervening state change returns 409, even if the job was cancelled and queued again before its first attempt. Re-read the job before deciding whether to act again. Omitting the guard retains the legacy behavior of acting on the current state. Heartbeats do not invalidate the version.
+Job records carry an integer `state_version`. Send `{"expected_version": 0}` (using the version actually displayed) to `POST /api/v1/jobs/{id}/cancel` or `/retry`. The legacy `/state` endpoint requires the same guard with `state:"cancelled"`. A missing or null version in a JSON object, or an empty cancellation request, returns 428 `job_version_required`. An intervening state change returns 409, even if the job was cancelled and queued again before its first attempt. Re-read the job before deciding whether to act again. Heartbeats do not invalidate the version.
 
 Cancellation applies to queued or running jobs. A retry requeues the saved plan without resetting the attempt count or extending the workflow deadline. `force:true` only labels the audit event; it does not override these limits or the `/retest` requirement for platform checks. A successful response contains the updated job, including any pinned dispatch or merge revision. The state change, checkout revocation and operator audit commit together.
+
+For a failed or cancelled job with `grouped:true` in paged history, GET `/api/v1/jobs/{id}/retry-group`. `expected` is the ordered list of `{id,state_version}` for **every** job in that invocation (2–256), even outside the current page. `targets` lists only failed and cancelled jobs, with `job_key`, `state`, `attempts`, `max_attempts`, `trusted` and the same identity fields. The response is private and not cached. Historical jobs without an invocation ID, singletons and platform checks have no group preview.
+
+POST `{"expected":[...]}` to the same URL with the exact vector from the preview. A missing entry, reordered vector, changed sibling, expired workflow or exhausted target returns 409 with no changes. Every member must still be authorized (403); a group containing trusted jobs requires a signed-in human superadmin and live bindings. Success returns `{"queued":[{"id":"…","state_version":3},...]}` for the retried jobs only. Individual `job.retry` and collective `workflow.retry` audit entries commit with the updates. Plans, pinned commits, logs, dependency gates, remaining attempts and deadlines are preserved. Successful, skipped, queued and running siblings are left alone. A new invocation of the same workflow has a separate graph.
 
 ### Review and conflict handling
 
@@ -441,6 +448,8 @@ For a PR from `agent/<run_id>` into the same repository's default branch, a `req
 ### Event replay
 
 Run events and Job logs use their persisted `sequence` as the SSE `id`, starting at `0`. Use `?after=N` for an exclusive cursor. On reconnect a nonempty `Last-Event-ID` header takes precedence over `after` and must be a nonnegative integer. The server drains historical pages before waiting for new records. SSE responses send `X-Accel-Buffering: no` and `Cache-Control: private, no-store, no-transform`. Disable response buffering for these routes if your proxy ignores the upstream hint; otherwise the last frame may not arrive until a heartbeat.
+
+Job logs only: when retention expires earlier segments, JSON and SSE return a persisted boundary `{job_id, sequence, stream:"expired", content:"", created_at}` at the next unused sequence. `created_at` is the cleanup time. For the selected job, discard earlier displayed segments and advance to this boundary even across a gap. A cursor equal to the boundary skips it. Later attempts continue with increasing IDs. Treat other gaps as incomplete delivery and resume from the last complete frame. Workers cannot append this reserved stream.
 
 The web client advances only after delivering complete, contiguous records. It ignores repeated records, reconnects from the last delivered sequence on gaps, truncation or 45 seconds without data or keep-alives, and retries after 1–30 seconds or immediately when connectivity returns. HTTP 400/401/403/404 stop the subscription. Import progress uses snapshots numbered from 1, not a persisted history of intermediate states.
 

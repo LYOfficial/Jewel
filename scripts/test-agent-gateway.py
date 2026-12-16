@@ -386,8 +386,15 @@ def exercise(directory, provider, node, base):
     for item in (normal, report):
         assert item['state'] == 'skipped' and item['finished_at'] and not item['started_at'] and not item['attempts']
         assert item['commands'] == '[]'
-        expect_error(409, f"jobs/{item['id']}/retry", {})
+        expect_error(409, f"jobs/{item['id']}/retry", dict(expected_version=item['state_version']))
         expect_error(409, f"jobs/{item['id']}/execute", dict(argv=['true']))
+    active = 'jobs/' + isolated['id']
+    api(active + '/cancel', dict(expected_version=isolated['state_version']))
+    group = active + '/retry-group'
+    preview = api(group)
+    assert len(preview['expected']) == 3 and [j['id'] for j in preview['targets']] == [isolated['id']]
+    assert len(api(group, dict(expected=preview['expected']))['queued']) == 1
+    assert all(api('jobs/' + item['id']) == item for item in (normal, report))
     print('Matrix labels, conditional steps, skipped dependencies and replay refusal OK')
     test_pr_checks(api, expect_error, directory, task, workflow)
     # Simulate schema unavailability only in this disposable database.
@@ -480,20 +487,47 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     job = 'jobs/' + rows[0]['id']
     expect_error(409, job + '/execute', dict(argv=['true']))
     expect_error(400, job + '/cancel', dict(expected_version='0'))
-    cancelled = api(job + '/cancel', {})
+    expect_error(428, job + '/cancel', method='POST')
+    for missing in [{}, dict(expected_version=None)]:
+        expect_error(428, job + '/cancel', missing)
+        expect_error(428, job + '/state', dict(missing, state='cancelled'))
+    assert api(job)['state_version'] == rows[0]['state_version']
+    cancelled = api(job + '/cancel', dict(expected_version=rows[0]['state_version']))
     assert api(checks)['items'][0]['state'] == 'cancelled'
+    expect_error(428, job + '/retry', {})
+    expect_error(428, job + '/retry', dict(expected_version=None, force=True))
     expect_error(409, job + '/retry', dict(expected_version=rows[0]['state_version'], force=True))
     queued = api(job + '/retry', dict(expected_version=cancelled['state_version']))
     assert queued['attempts'] == 0 and queued['state_version'] > cancelled['state_version']
     expect_error(409, job + '/cancel', dict(expected_version=rows[0]['state_version']))
     expect_error(409, job + '/state', dict(state='cancelled', expected_version=rows[0]['state_version']))
     assert api(checks)['items'][0]['state'] == 'queued'
+    expect_error(428, job + '/cancel', {})
+    stopped = api(job + '/state', dict(state='cancelled', expected_version=queued['state_version']))
+    assert stopped['state'] == 'cancelled' and stopped['state_version'] > queued['state_version']
     git('commit', '--allow-empty', '-qm', 'new PR revision')
     git('push', '-q', str(bare), branch)
     assert not api(checks)['items']
     expect_error(409, checks, request)
     rows2 = api(checks, dict(request, source_oid=git('rev-parse', 'HEAD')))['items']
     assert rows2[0]['job_key'] != rows[0]['job_key'] and len(api(checks)['items']) == 3
+    group = job + '/retry-group'
+    sibling = 'jobs/' + rows[1]['id']
+    api(sibling + '/cancel', dict(expected_version=rows[1]['state_version']))
+    preview = api(group)
+    assert {t['id'] for t in preview['targets']} == {r['id'] for r in rows[:2]}
+    assert all(not t['trusted'] and not {'commands', 'env', 'step_env'}.intersection(t) for t in preview['targets'])
+    versions = preview['expected']
+    assert {v['id'] for v in versions} == {r['id'] for r in rows}
+    for wrong in ([], versions[:-1], versions[::-1], [versions[0]]*3, [*versions[:-1], dict(versions[-1], id=rows2[0]['id'])]):
+        expect_error(409, group, dict(expected=wrong))
+    expect_error(422, group, dict(expected=versions, force=True))
+    queued = api(group, dict(expected=versions))['queued']
+    assert {q['id'] for q in queued} == {r['id'] for r in rows[:2]}
+    expect_error(409, group, dict(expected=versions))
+    assert api(job)['commands'] == rows[0]['commands'] and api(job)['workflow_deadline'] == rows[0]['workflow_deadline']
+    assert all(api('jobs/' + row['id']) == row for row in rows2)
+    print('PR group retry: exact graph, version vector, duplicate refusal and pinned checkout OK')
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         events = db.execute("SELECT event FROM audit_log WHERE event LIKE '%workflow.requested%'").fetchall()
         assert [json.loads(e)['actor'] for e, in events] == ['api-token'] * 2

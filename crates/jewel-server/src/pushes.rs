@@ -367,8 +367,11 @@ fn prepare(target: Target, event: &Pending) -> Result<Vec<WorkflowRow>, Outcome<
         } else {
             &event.old_oid
         };
-        let paths = jewel_git::merge_paths(&target.repo, base, &event.new_oid)
-            .map_err(|_| Outcome::Unavailable)?;
+        let paths =
+            jewel_git::merge_paths(&target.repo, base, &event.new_oid).map_err(|e| match e {
+                GitError::ChangedPathLimit => Outcome::LimitExceeded,
+                _ => Outcome::Unavailable,
+            })?;
         if !triggers.matches("push", &paths) {
             return Err(Outcome::Filtered);
         }
@@ -377,8 +380,12 @@ fn prepare(target: Target, event: &Pending) -> Result<Vec<WorkflowRow>, Outcome<
 }
 
 async fn tick(store: &Store, event: Pending) -> Result<()> {
-    let Ok(target) = Target::load(store, &event.run_id).await else {
-        return Ok(store.finish_push(&event, Outcome::Unavailable).await?);
+    let target = match Target::load(store, &event.run_id).await {
+        Ok(target) => target,
+        Err(response) if response.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return Ok(store.finish_push(&event, Outcome::LimitExceeded).await?);
+        }
+        Err(_) => return Ok(store.finish_push(&event, Outcome::Unavailable).await?),
     };
     let (graph, event) =
         tokio::task::spawn_blocking(move || (prepare(target, &event), event)).await?;

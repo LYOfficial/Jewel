@@ -419,6 +419,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/jobs/{id}/cancel", post(cancel_job))
         .route("/api/v1/jobs/{id}/retry", post(retry_job))
         .route(
+            "/api/v1/jobs/{id}/retry-group",
+            get(preview_group_retry).post(retry_group),
+        )
+        .route(
             "/api/v1/jobs/{id}/artifacts",
             get(list_job_artifacts).post(upload_job_artifact),
         )
@@ -1541,6 +1545,7 @@ fn git_edit_error(error: GitError) -> Response {
         GitError::CasRejected | GitError::PathOccupied => StatusCode::CONFLICT,
         GitError::NotFound => StatusCode::NOT_FOUND,
         GitError::InvalidPath | GitError::InvalidRef => StatusCode::BAD_REQUEST,
+        GitError::ChangedPathLimit | GitError::WorkflowFileLimit => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::UNPROCESSABLE_ENTITY,
     };
     (status, Json(json!({"error": error.to_string()}))).into_response()
@@ -3240,6 +3245,7 @@ async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl Int
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobStateRequest {
     state: String,
     expected_version: Option<i64>,
@@ -3568,6 +3574,42 @@ async fn update_job_state(
     .await
 }
 
+async fn preview_group_retry(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+) -> Response {
+    match store.preview_group_retry(&id, auth.as_deref()).await {
+        Ok(preview) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(preview),
+        )
+            .into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryGroupRequest {
+    expected: Vec<jewel_store::JobVersion>,
+}
+
+async fn retry_group(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    Json(request): Json<RetryGroupRequest>,
+) -> Response {
+    match store
+        .retry_group(&id, &request.expected, auth.as_deref())
+        .await
+    {
+        Ok(queued) => Json(json!({"queued":queued})).into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
 async fn retry_job(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -3592,7 +3634,7 @@ async fn cancel_job(
     auth: server_access::Session,
     body: axum::body::Bytes,
 ) -> Response {
-    // Older clients POST without a body. Never silently drop an invalid guard.
+    // Treat legacy empty requests as missing a precondition, not as wildcards.
     let request = if body.is_empty() {
         CancelJobRequest::default()
     } else if let Ok(request) = serde_json::from_slice(&body) {
@@ -3617,6 +3659,13 @@ async fn control_job(
     action: JobAction,
     version: Option<i64>,
 ) -> Response {
+    let Some(version) = version else {
+        return (
+            StatusCode::PRECONDITION_REQUIRED,
+            Json(json!({"error":"job_version_required"})),
+        )
+            .into_response();
+    };
     match store
         .control_job(id, action, version, auth.as_deref())
         .await
@@ -3690,6 +3739,7 @@ async fn execute_job(
 async fn job_scheduler(store: Store) {
     let holder = format!("{}-{}", std::process::id(), uuid::Uuid::now_v7());
     let mut artifact_cleanup_ticks = 0_u8;
+    let mut log_cleanup_ticks = 0_u8;
     loop {
         if !store
             .acquire_scheduler_lease("jobs", &holder, 10)
@@ -3703,6 +3753,21 @@ async fn job_scheduler(store: Store) {
             tracing::warn!(%error, "cannot expire workflow jobs");
         }
         let _ = store.recover_orphaned_jobs(120).await;
+        if log_cleanup_ticks == 0 {
+            log_cleanup_ticks = match store
+                .maintain_job_logs(config::get().jobs.log_retention_days)
+                .await
+            {
+                Ok(true) => 0,
+                Ok(false) => 29,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot expire job logs");
+                    29
+                }
+            };
+        } else {
+            log_cleanup_ticks -= 1;
+        }
         artifact_cleanup_ticks = artifact_cleanup_ticks.saturating_add(1);
         if artifact_cleanup_ticks >= 30 {
             artifact_cleanup_ticks = 0;

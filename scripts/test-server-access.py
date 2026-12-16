@@ -754,7 +754,8 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     expect(links.first.get_by_text('variant=normal', exact=True)).to_be_visible()
     expect(start).to_have_count(0)
     api(path, body, user, 409)
-    api(f'jobs/{job}/cancel', {}, user)
+    assert api(f'jobs/{job}/cancel', {}, user, 428)['error'] == 'job_version_required'
+    api(f'jobs/{job}/cancel', dict(expected_version=rows[0]['state_version']), user)
     expect(links.first).to_contain_text(m['terms']['cancelled'], timeout=8000)
     for lang, width in [('en', 360), ('zh-TW', 390), ('zh-CN', 1440)]:
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
@@ -986,6 +987,19 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
         discover('unavailable', 'unavailable')
         assert not db.execute('SELECT 1 FROM pending_checks WHERE run_id=?', (auto,)).fetchall()
         git('push', '-q', repo, body['source_oid'] + ':refs/heads/' + branch)
+        # 4 existing workflows plus 29 new ones. The same immutable snapshot
+        # cannot become valid on retry; no graph may be partially dispatched.
+        for i in range(29):
+            (work / f'.github/workflows/extra-{i}.yml').write_text(workflow, encoding='utf8')
+        git('add', '.github/workflows')
+        git('commit', '-qm', 'too many definitions')
+        git('push', '-q', repo, 'HEAD:refs/heads/main')
+        target = git('rev-parse', 'HEAD')
+        publish('too-many-files', body['source_oid'], target)
+        discover('too-many-files', 'limit_exceeded')
+        for request in [None, dict(body, target_oid=target)]:
+            assert api(checks, request, user, 413)['error'] == 'workflow file limit exceeded'
+        assert not api(checks + '?results_only=true', token=user)['items']
         api(permissions, grant(alice), admin)
     print('Opt-in dispatch, stale publication, revoked grant, automatic matrix and discovery polling OK')
     print('Aggregate instance and byte budgets, invalid definitions and bounded Git retries OK')
@@ -1262,8 +1276,16 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     assert cancelled['state'] == 'cancelled' and cancelled['dispatch_oid'] == revision
     retry = dict(expected_version=cancelled['state_version'])
     api(job + '/retry', retry, manager, 403)
+    group = job + '/retry-group'
+    snapshot = dict(expected=api(group, token=user)['expected'])
+    api(group, token=manager, status=403)
+    api(group, snapshot, manager, 403)
     api(permissions, grant(alice), admin)
     api(job + '/retry', retry, user, 403)
+    for actor in (user, admin, fixture['STATIC']):
+        api(group, token=actor, status=403)
+        api(group, snapshot, actor, 403)
+    assert api(job, token=admin)['state'] == 'cancelled'
     api(endpoint, request, user, 403)
     assert not api('runs/' + run + '/jobs', token=user)['items']
     assert len(api('runs/' + run + '/jobs', token=admin)['items']) == 3

@@ -29,7 +29,7 @@ import {
 import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
 import { subscribe, type ReplayState } from "./replay";
-import { saveSession, sessionToken } from "./session";
+import { finishOAuth, saveSession, sessionToken } from "./session";
 import { requestId } from "./requestId";
 import type { RunTab } from "./RunPanels";
 import "./run-panels.css";
@@ -41,7 +41,6 @@ import type { Anchor, DiffFile, Review } from "./ReviewDiff";
 import { InstallApp, useInstallApp } from "./InstallApp";
 import { InboxDialog, InboxLink, useInbox, type Inbox } from "./Inbox";
 import type { Grant } from "./ServerAccess";
-import { finishOAuth, OAuthAdmin, OAuthButtons } from "./OAuthPanel";
 import { type Origin, attribution } from "./attribution";
 
 // Preserve the generic row type across React.lazy's component boundary.
@@ -56,6 +55,8 @@ const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
 const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
 const PersonalKeys = lazy(loadKeys);
+const OAuthAdmin = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthAdmin })));
+const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthButtons })));
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
 const RetryGroup = lazy(() => import("./RetryGroup"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
@@ -875,13 +876,14 @@ function Empty({ title, detail, action }: { title: string; detail?: string; acti
 
 // An already-open tab may request a retired chunk after a server upgrade.
 // Keep navigation usable and let the user decide when to reload the page.
-class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+class PageBoundary extends Component<{ children: ReactNode; inline?: boolean }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() {
     return { failed: true };
   }
   render() {
-    return this.state.failed ? <PageFailure /> : <Suspense fallback={<PageSkeleton />}>{this.props.children}</Suspense>;
+    if (this.state.failed) return <PageFailure />;
+    return <Suspense fallback={this.props.inline ? null : <PageSkeleton />}>{this.props.children}</Suspense>;
   }
 }
 
@@ -892,7 +894,7 @@ function PageFailure() {
       <Empty
         title={tr("pageLoadFailed")}
         action={
-          <button className="j-btn" onClick={() => window.location.reload()}>
+          <button type="button" className="j-btn" onClick={() => window.location.reload()}>
             {tr("refresh")}
           </button>
         }
@@ -5804,7 +5806,11 @@ function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh:
           </div>
         </div>
       </div>
-      {data.identity?.is_superadmin && <OAuthAdmin api={api} />}
+      {data.identity?.is_superadmin && (
+        <PageBoundary inline>
+          <OAuthAdmin api={api} />
+        </PageBoundary>
+      )}
     </>
   );
 }
@@ -6038,7 +6044,11 @@ function SettingsPage({
               </button>
             </div>
           </div>
-          {api && !mustChangePassword && <OAuthButtons api={api} link />}
+          {api && !mustChangePassword && (
+            <PageBoundary inline>
+              <OAuthButtons api={api} link />
+            </PageBoundary>
+          )}
           {api && !mustChangePassword && <PersonalKeys api={api} />}
           {api && !mustChangePassword && <GitKeys api={api} enabled={sshEnabled} />}
           <InstallApp {...installation} />
@@ -6105,7 +6115,9 @@ function LoginPage({
       <button className="j-btn j-btn-primary mt-5 w-full" type="submit">
         {tr("signIn")}
       </button>
-      <OAuthButtons api={api} />
+      <PageBoundary inline>
+        <OAuthButtons api={api} />
+      </PageBoundary>
       <button className="j-btn mt-2 w-full" type="button" onClick={onToken}>
         {tr("useADeploymentToken")}
       </button>

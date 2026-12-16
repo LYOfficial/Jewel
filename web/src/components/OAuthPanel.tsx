@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { asError, MessageError, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
-import { saveSession, sessionToken } from "./session";
+import { oauthBrowserKey } from "./session";
 
 type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Provider = "github" | "gitee";
@@ -9,7 +9,6 @@ type Link = { provider: Provider; login: string; aliases: number };
 type Client = { provider: Provider; callback: string | null; client_id: string | null };
 const labels = { github: "GitHub", gitee: "Gitee" };
 const path = "/api/v1/oauth";
-const browserKey = "jewel_oauth_browser";
 
 async function begin(api: Api, provider: Provider, intent: "link" | "login") {
   const { url, browser } = await api<{ url: string; browser: string }>(`${path}/start`, {
@@ -19,32 +18,8 @@ async function begin(api: Api, provider: Provider, intent: "link" | "login") {
   const callback = new URL(url).searchParams.get("redirect_uri");
   if (!callback || new URL(callback).origin !== location.origin)
     throw new MessageError("startAuthorizationFromTheJewelAddressConfigured");
-  sessionStorage.setItem(browserKey, browser);
+  sessionStorage.setItem(oauthBrowserKey, browser);
   location.assign(url);
-}
-
-// Authorization codes are removed before rendering any user interface. The tab
-// secret and the original session are both required to complete a link.
-export function finishOAuth(api: Api) {
-  const provider = location.pathname.match(/^\/oauth\/(github|gitee)\/callback$/)?.[1];
-  if (!provider) return null;
-  const params = new URLSearchParams(location.search);
-  const code = params.get("code"),
-    state = params.get("state"),
-    browser = sessionStorage.getItem(browserKey);
-  const destination = sessionToken() ? "/#/settings" : "/#/login";
-  history.replaceState(null, "", destination);
-  sessionStorage.removeItem(browserKey);
-  if (!browser || !code || !state)
-    return Promise.reject(new MessageError("authorizationWasCancelledOrExpiredTryAgain"));
-  return api<{ token: string | null }>(`${path}/finish`, {
-    method: "POST",
-    body: JSON.stringify({ provider, code, state, browser }),
-  }).then(({ token }) => {
-    if (token) saveSession(token);
-    history.replaceState(null, "", token ? "/#/" : "/#/settings");
-    location.reload();
-  });
 }
 
 export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }) {

@@ -1897,8 +1897,12 @@ async fn server_docker(
         .await
         .is_ok_and(|r| {
             r.error.is_none()
-                && r.result
-                    .is_some_and(|v| v["docker_rpc"] == 2 && v["docker"] == true)
+                && r.result.is_some_and(|v| {
+                    v["docker_rpc"] == 2
+                        && v["docker"] == true
+                        && (!matches!(method, "docker.images.ls" | "docker.images.prune")
+                            || v["image_retention"] == 1)
+                })
         });
     if !capable {
         let _ = session.close().await;

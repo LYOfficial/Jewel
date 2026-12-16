@@ -436,6 +436,8 @@ pub struct NodeInfo {
     #[serde(default)]
     pub docker_rpc: u8,
     #[serde(default)]
+    pub image_retention: u8,
+    #[serde(default)]
     pub compose_preflight: u8,
     #[serde(default)]
     pub deployment_policy: u8,
@@ -896,6 +898,7 @@ pub async fn node_info() -> NodeInfo {
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
+        image_retention: 1,
         compose_preflight: 1,
         deployment_policy: 1,
         podman,
@@ -2821,6 +2824,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((node.docker_rpc, node.compose_preflight), (0, 0));
+        assert_eq!(node.image_retention, 0);
         assert_eq!(node.deployment_policy, 0);
         assert_eq!(node.agent_runtime, None);
         assert_eq!(node.agent_sandbox, 0);

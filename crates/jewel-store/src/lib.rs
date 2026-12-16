@@ -2571,19 +2571,41 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    /// Protect current/previous successful releases independently of image build time.
+    /// A redeploy of the same commit must not consume another retention slot.
+    /// Manual deployments count for image history, but only managed releases
+    /// can be selected by claim_deployment as the next automatic rollback.
     pub async fn protected_revisions(
         &self,
         server: &str,
         keep: u16,
     ) -> Result<Vec<String>, StoreError> {
-        Ok(sqlx::query_scalar("WITH recent AS (SELECT d.revision,d.rollback_revision,
-            row_number() OVER(PARTITION BY t.repository_id ORDER BY d.rowid DESC) AS pos
-            FROM deployments d JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
-            WHERE d.server_id=? AND d.state='succeeded')
-            SELECT revision FROM recent WHERE pos<=? UNION SELECT rollback_revision FROM recent WHERE pos=1 AND rollback_revision IS NOT NULL
-            UNION SELECT revision FROM deployments WHERE server_id=? AND state IN ('awaiting_approval','queued','deploying','verifying')")
-            .bind(server).bind(i64::from(keep.max(2))).bind(server).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_scalar(
+            "WITH successes AS (
+                SELECT d.rowid AS seq,t.repository_id,d.revision,d.rollback_revision,
+                    b.deployment_id IS NOT NULL AS managed
+                FROM deployments d JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
+                LEFT JOIN run_releases b ON b.deployment_id=d.id
+                WHERE d.server_id=?1 AND d.state='succeeded'
+            ), recent AS (
+                SELECT revision,row_number() OVER(PARTITION BY repository_id ORDER BY max(seq) DESC) AS pos
+                FROM successes GROUP BY repository_id,revision
+            ), heads AS (
+                SELECT max(seq) AS seq FROM successes GROUP BY repository_id
+                UNION SELECT max(seq) FROM successes WHERE managed GROUP BY repository_id
+            ), protected AS (
+                SELECT revision,rollback_revision FROM successes JOIN heads USING(seq)
+                UNION ALL SELECT d.revision,d.rollback_revision FROM deployments d
+                WHERE d.server_id=?1 AND (d.state IN ('awaiting_approval','queued','deploying','verifying')
+                    OR EXISTS (SELECT 1 FROM proxy_hosts p WHERE p.deployment_id=d.id))
+            )
+            SELECT revision FROM recent WHERE pos<=?2
+            UNION SELECT revision FROM protected
+            UNION SELECT rollback_revision FROM protected WHERE rollback_revision IS NOT NULL",
+        )
+        .bind(server)
+        .bind(i64::from(keep.max(2)))
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn deployments(&self) -> Result<Vec<DeploymentRecord>, StoreError> {

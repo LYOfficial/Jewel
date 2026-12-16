@@ -1009,6 +1009,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_retention_counts_distinct_revisions_and_keeps_rollback_targets(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-pins-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        sqlx::raw_sql(
+            "UPDATE deployments SET state='succeeded',rollback_revision='previous' WHERE id='d1';
+             UPDATE run_releases SET phase='finished' WHERE deployment_id='d1';
+             UPDATE deployments SET rollback_revision='staged' WHERE id='d2';
+             INSERT INTO deployments(id,run_id,server_id,revision,state,health,rollback_revision) VALUES
+                ('expired','one','s','expired','succeeded','healthy',NULL),
+                ('domain','one','s','routed','succeeded','healthy','fallback'),
+                ('manual','one','s','manual','succeeded','healthy',NULL),
+                ('repeat','one','s','latest','succeeded','healthy',NULL),
+                ('again','one','s','latest','succeeded','healthy','previous-manual');
+             INSERT INTO proxy_hosts(hostname,deployment_id,port,source,enabled,generation)
+                VALUES('app.test','domain',8080,'none',0,'generation');",
+        )
+        .execute(store.pool())
+        .await?;
+        for state in ["queued", "awaiting_approval", "deploying", "verifying"] {
+            sqlx::query("UPDATE deployments SET state=? WHERE id='d2'")
+                .bind(state)
+                .execute(store.pool())
+                .await?;
+            let mut pins = store.protected_revisions("s", 1).await?;
+            pins.sort();
+            assert_eq!(
+                pins,
+                [
+                    "a",
+                    "b",
+                    "fallback",
+                    "latest",
+                    "manual",
+                    "previous",
+                    "previous-manual",
+                    "routed",
+                    "staged"
+                ]
+            );
+        }
+        sqlx::raw_sql(
+            "DELETE FROM proxy_hosts; UPDATE deployments SET state='rolled_back' WHERE id='d2';",
+        )
+        .execute(store.pool())
+        .await?;
+        let mut pins = store.protected_revisions("s", 3).await?;
+        pins.sort();
+        assert_eq!(
+            pins,
+            [
+                "a",
+                "latest",
+                "manual",
+                "previous",
+                "previous-manual",
+                "routed"
+            ]
+        );
+        assert!(store.protected_revisions("other", 100).await?.is_empty());
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn legacy_bindings_stay_on_relay_and_git_bases_are_scoped() -> Result<(), StoreError> {
         let path =
             std::env::temp_dir().join(format!("jewel-release-scope-{}.db", uuid::Uuid::now_v7()));

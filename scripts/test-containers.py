@@ -42,17 +42,19 @@ def main(base, deploy, worker, revision):
     compose('exec', '-T', 'demo-engine', 'docker', 'cp', '-', 'external:/', data=archive)
     labels = ['managed=true', 'repo=acme/e2e-api', 'env=demo']
 
-    def image(sha, pin=False):
+    def image(sha, pin=False, repo='demo'):
         flags = []
         for label in labels + ['deployment=' + sha[:10], 'revision=' + sha, 'pinned=' + str(pin).lower()]:
             flags.extend(['--change', 'LABEL io.jewel.' + label])
-        return docker('commit', *flags, 'external', 'demo:' + sha)
+        return docker('commit', *flags, 'external', repo + ':' + sha)
 
     protected = image(revision)
     pinned = image('1' * 40, True)
+    time.sleep(1.1)  # Keep old newer than the pinned fixtures, even at second resolution.
     old = image('2' * 40)
     time.sleep(1.1)  # Docker image creation timestamps have second resolution.
     live = image('3' * 40)
+    rebuilt = image('3' * 40, repo='rebuilt')
     app = docker('run', '-d', '--name', 'health', '--network=none', '-e', 'DEMO_KEY=private-value', live,
                  'python', '-u', '-c', 'print("service started\\ndemo-secret\\npassword=hidden"); import runpy; runpy.run_path("/health.py",run_name="__main__")')
     hidden = docker('create', '--network=none', '--label', 'io.jewel.sandbox=true', source)
@@ -74,6 +76,8 @@ def main(base, deploy, worker, revision):
     assert before['started_at'] != after['started_at'] and after['state'] == 'running'
     assert 'ok' in docker('exec', app, 'python', '-c', 'from urllib.request import urlopen;print(urlopen("http://127.0.0.1:8080/healthz").read())')
     assert not any(i['reclaimable'] for i in api('images.ls')['items'])
+    # Two builds of the latest revision must not evict the preceding one.
+    assert not any(i['reclaimable'] for i in api('images.prune', keep=2)['items'])
     plan = api('images.prune', keep=1)
     assert {i['id'] for i in plan['items'] if i['reclaimable']} == {old}, plan
     assert {i['id'] for i in plan['items'] if i['pinned']} == {protected, pinned}
@@ -82,7 +86,7 @@ def main(base, deploy, worker, revision):
     result = api('images.prune', keep=1, confirmation=plan['preview'])
     assert result['removed'] == [old]
     ids = {i['id'] for i in api('images.ls')['items']}
-    assert old not in ids and {live, pinned, protected} <= ids
+    assert old not in ids and {live, rebuilt, pinned, protected} <= ids
     assert docker('inspect', '--format', '{{.Id}}', original) == original
     print('Engine: masked logs, CPU/memory, restart, unmanaged rejection, stale preview and rollback pins OK', stats)
 

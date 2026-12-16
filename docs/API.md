@@ -212,7 +212,7 @@ Only a superadmin may appoint or edit managers. Managers cannot change their own
 
 Use `resource` with the full 64-character lowercase container ID for `inspect`, `stats` or `logs` (`tail` defaults to 100, max 500; `since` is Unix seconds). Inspect returns environment names only. For `start`, `stop`, `restart`, `kill` and `rm`, also provide `confirmation` equal to the current container name without a leading slash. Only resources with complete Jewel management labels can be changed. Removal never forces deletion or removes volumes.
 
-`{"method":"images.prune","keep":5}` returns a dry run with `items`, `reclaimable` flags and `preview`. Repeat with the same `keep` (1–100) and the returned digest as `confirmation`. A stale preview returns 409. Success returns `removed` image IDs. Refresh after any interruption: partial progress is possible. See [ADR 0008](adr/0008-container-and-proxy-boundaries.md) for retention rules.
+`images.ls` and `images.prune` require `image_retention: 1` (otherwise 409). `{"method":"images.prune","keep":5}` returns a dry run with `items`, `reclaimable` flags and `preview`. `keep` counts distinct eligible Git revisions per repository and environment. Repeat with the same `keep` (1–100) and the returned digest as `confirmation`. A stale preview returns 409. Success returns `removed` image IDs. Refresh after any interruption: partial progress is possible. See [ADR 0008](adr/0008-container-and-proxy-boundaries.md) for retention rules.
 
 ### Repository model selection
 

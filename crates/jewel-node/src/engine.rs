@@ -323,20 +323,10 @@ fn inventory(images: &[Value], containers: &[Value], p: &Params) -> Result<Value
         let revision = &labels["io.jewel.revision"];
         let pinned =
             labels["io.jewel.pinned"] == "true" || p.pins.iter().any(|pin| revision == pin);
-        let rank = ranks
-            .entry((
-                labels["io.jewel.repo"].as_str(),
-                labels["io.jewel.env"].as_str(),
-            ))
-            .or_insert(0u32);
-        if !owner.is_null() {
-            *rank += 1;
-        }
         let used = users.get(id);
-        let reclaimable = !owner.is_null()
-            && *rank > u32::from(keep)
-            && !pinned
-            && used.is_none()
+        // Untagged layers, aliases and repeated builds cannot evict a usable
+        // version from the retention window. Only rank eligible SHA tags.
+        let eligible = !owner.is_null()
             && revision.as_str().is_some_and(|s| {
                 matches!(s.len(), 40 | 64)
                     && s.bytes()
@@ -349,6 +339,19 @@ fn inventory(images: &[Value], containers: &[Value], p: &Params) -> Result<Value
                         .as_str()
                         .is_some_and(|s| s.rsplit_once(':').is_some_and(|(_, tag)| revision == tag))
             });
+        let reclaimable = eligible && {
+            let retained = ranks
+                .entry((
+                    labels["io.jewel.repo"].as_str(),
+                    labels["io.jewel.env"].as_str(),
+                ))
+                .or_insert_with(BTreeSet::new);
+            let sha = revision.as_str().unwrap();
+            if retained.len() < usize::from(keep) {
+                retained.insert(sha);
+            }
+            !retained.contains(sha) && !pinned && used.is_none()
+        };
         items.push(json!({"id":id,"tags":i["RepoTags"],"size":i["Size"],"owner":owner,"pinned":pinned,"used_by":used,"reclaimable":reclaimable}));
     }
     let preview = hex::encode(Sha256::digest(
@@ -499,6 +502,44 @@ mod tests {
         }
         server.await.unwrap();
     }
+    #[test]
+    fn retention_counts_distinct_usable_versions_in_each_environment() {
+        let image = |n: u64, revision: u64, env: &str| {
+            let mut l = labels();
+            let sha = format!("{revision:040x}");
+            l["io.jewel.revision"] = json!(sha);
+            l["io.jewel.env"] = json!(env);
+            json!({"Labels":l,"Id":format!("sha256:{n:064x}"),"RepoTags":[format!("app{n}:{sha}")],"Created":n})
+        };
+        let mut images = vec![
+            image(1, 1, "stage"),
+            image(2, 2, "stage"),
+            image(3, 3, "stage"),
+            image(4, 3, "stage"),
+            image(5, 4, "prod"),
+            image(6, 5, "stage"),
+            image(7, 6, "stage"),
+        ];
+        images[5]["RepoTags"] = Value::Null;
+        images[6]["RepoTags"] = json!(["app:latest", "app:next"]);
+        let plan = inventory(
+            &images,
+            &[],
+            &Params {
+                keep: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let candidates: Vec<_> = array(&plan["items"])
+            .unwrap()
+            .iter()
+            .filter(|i| i["reclaimable"] == true)
+            .map(|i| &i["id"])
+            .collect();
+        assert_eq!(candidates, [&images[0]["Id"]]);
+    }
+
     #[tokio::test]
     async fn preview_recomputed_before_non_forced_image_removal() {
         let images:Vec<_>=(1..=5).map(|n|{

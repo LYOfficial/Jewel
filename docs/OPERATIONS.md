@@ -430,6 +430,14 @@ include `docker`, `docker_rootless` and `docker_rpc`. Never share this socket
 with Jewel, build workers or Agents. The operator and anyone able to label
 resources on that engine must be trusted.
 
+Upgrade the deployment node to `image_retention: 1` before listing or pruning
+images. The node counts distinct full Git revisions per repository and
+environment. Rebuilds do not displace older revisions. The controller also
+protects at least two distinct successful revisions per repository on that
+target, the latest managed success, pending deployments, domain bindings
+(even disabled ones), and their rollback targets. Review the fresh preview
+before confirming. A retained version can correspond to several image IDs.
+
 The E2E overlay uses a privileged, networkless, disposable Docker-in-Docker
 service. Its named socket volume is shared only with the simulated deployment
 node. Run the demo on a Linux Docker host supporting nested cgroups. Production

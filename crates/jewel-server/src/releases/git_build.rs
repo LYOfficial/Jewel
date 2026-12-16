@@ -63,7 +63,7 @@ async fn build(repo: &FsPath, revision: &str, base: Option<&str>) -> Result<Vec<
     let mut ids = objects(repo, revision).await?;
     let lines = |ids: &BTreeSet<String>| {
         ids.iter()
-            .flat_map(|id| id.bytes().chain([b'\n']))
+            .flat_map(|id| id.bytes().chain(std::iter::once(b'\n')))
             .collect::<Vec<_>>()
     };
     // Include export-ignored objects in the bound. A tiny tar alone is not
@@ -230,7 +230,6 @@ async fn send(
         remaining_ms -= estimate_ms;
         offset = end;
     }
-    session.stop_forwarding().await;
     Ok(())
 }
 
@@ -297,7 +296,9 @@ pub(super) async fn deliver(
         )
         .await?;
     if !ack.complete {
-        send(store, session, id, &data, &hash, received, rate).await?;
+        let result = send(store, session, id, &data, &hash, received, rate).await;
+        session.stop_forwarding().await;
+        result?;
     }
     let request = RpcRequest {
         id: 4,

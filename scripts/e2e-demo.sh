@@ -19,10 +19,11 @@ fail() {
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 BASE_URL=${JEWEL_E2E_URL:-http://127.0.0.1:3000}
-export COMPOSE_PROJECT_NAME="jewel-e2e-$$"
+run_key=$(python3 -c 'import secrets; print(secrets.token_hex(10))')
+export COMPOSE_PROJECT_NAME="jewel-e2e-$run_key"
 export COMPOSE_FILE="docker-compose.yml:scripts/compose-demo.yml"
-demo_dir=$(mktemp -d)
-export JEWEL_IMAGE="${JEWEL_E2E_IMAGE:-jewel:e2e}"
+export JEWEL_IMAGE="jewel:e2e-$run_key"
+export JEWEL_DEMO_NODE="jewel:node-$run_key"
 export JEWEL_RELAY_BYTES_PER_SECOND=131072
 export JEWEL_DEMO_DOMAIN_RPS=2000
 export JEWEL_MASTER_KEY="$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
@@ -41,16 +42,48 @@ json_field() {
   python3 -c "import json,sys; value=json.load(sys.stdin); print(value${field})"
 }
 
+demo_dir=$(mktemp -d)
+builder=
 cleanup() {
-  rm -rf -- "$demo_dir"
-  if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
-    docker compose --profile demo down --volumes --remove-orphans >/dev/null 2>&1 || true
+  status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  failed=0
+  rm -rf -- "$demo_dir" || failed=1
+  if [ -n "$builder" ]; then
+    docker buildx rm "$builder" || failed=1
   fi
+  if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
+    docker compose --profile demo down --volumes --remove-orphans || failed=1
+    for tag in "$JEWEL_IMAGE" "$JEWEL_DEMO_NODE"; do
+      if docker image inspect "$tag" >/dev/null 2>&1; then
+        docker image rm "$tag" >/dev/null || failed=1
+      fi
+    done
+  fi
+  if [ "$failed" != 0 ]; then
+    echo "Incomplete cleanup for $COMPOSE_PROJECT_NAME ($JEWEL_IMAGE, $JEWEL_DEMO_NODE)" >&2
+    if [ "$status" = 0 ]; then status=1; fi
+  fi
+  exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "[1/16] start Jewel and wait for readiness"
-docker compose up -d --build jewel mock-llm >/dev/null
+echo "Disposable Compose project: $COMPOSE_PROJECT_NAME"
+# Keep all layers and cache mounts out of the host's shared builder. Remove
+# the dedicated builder immediately after loading the two runtime images.
+builder=$COMPOSE_PROJECT_NAME
+docker buildx create --driver docker-container --name "$builder" >/dev/null
+docker buildx build --builder "$builder" --load -t "$JEWEL_IMAGE" .
+docker buildx build --builder "$builder" --load -f scripts/Dockerfile.demo-node -t "$JEWEL_DEMO_NODE" .
+docker buildx rm "$builder"
+builder=
+docker compose up -d --no-build --pull missing jewel mock-llm >/dev/null
 i=0
 until api_curl --fail --silent "$BASE_URL/healthz" >/dev/null; do
   i=$((i + 1))
@@ -112,7 +145,7 @@ cat >> "$demo_dir/.github/workflows/ci.yml" <<'YAML'
           echo both-checks-passed
 YAML
 # Exercise bandwidth pacing on incompressible bytes and compression on the tail.
-python3 -c 'import pathlib,sys,hashlib; pathlib.Path(sys.argv[1]).write_bytes(hashlib.shake_256(b"relay").digest(256*1024) + b"relay fixture\n" * 30000)' "$demo_dir/relay.txt"
+python3 -c 'import pathlib,sys,hashlib; pathlib.Path(sys.argv[1]).write_bytes(hashlib.shake_256(b"relay").digest(544*1024) + b"relay fixture\n" * 30000)' "$demo_dir/relay.txt"
 git -C "$demo_dir" init -q -b main
 git -C "$demo_dir" add -- Dockerfile health.py AGENTS.md .jewel/jewel.yml .github/workflows/ci.yml relay.txt
 git -C "$demo_dir" -c user.name=Demo -c user.email=demo@localhost commit -qm 'Initial health service'
@@ -127,7 +160,6 @@ test "$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)" = "$(git -C "$
 echo "[3/16] pin the worker, trusted worker and deployment host and verify node RPC"
 DEMO_AUTHORIZED_KEY=$(docker compose exec -T jewel cat /data/demo_ed25519.pub)
 export DEMO_AUTHORIZED_KEY
-docker compose build sshd-worker >/dev/null
 docker compose up -d --no-build --pull never --wait sshd-worker sshd-trusted sshd-deploy >/dev/null
 export DEMO_WORKER_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 export DEMO_KEY_PHRASE="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
@@ -142,6 +174,7 @@ register_node() {
   fi
   test "$(printf '%s' "$probe" | json_field '["server"]["status"]')" = ready
   test "$(printf '%s' "$probe" | json_field '["node"]["git"]')" = True
+  test "$(printf '%s' "$probe" | json_field '["node"]["git_build"]')" = 1 || fail "${LINENO:-1}"
   if [ "$1" != deploy ]; then
     test "$(printf '%s' "$probe" | json_field '["node"]["job_sandbox"]')" = 1 || fail "${LINENO:-1}"
     test "$(printf '%s' "$probe" | json_field '["node"]["job_deadline"]')" = 1 || fail "${LINENO:-1}"
@@ -153,6 +186,7 @@ register_node() {
 worker_id=$(register_node worker worker-a)
 docker compose exec -T --user jewel -e HOME=/home/jewel sshd-worker python3 -I - < scripts/test-job-sandbox.py
 deploy_id=$(register_node deploy deploy-b)
+docker compose exec -T --user jewel -e HOME=/home/jewel sshd-deploy python3 -I - < scripts/test-git-build.py
 trusted_id=$(register_node trusted trusted-c)
 test "$worker_id" != "$deploy_id"
 test "$trusted_id" != "$worker_id" && test "$trusted_id" != "$deploy_id"
@@ -186,15 +220,23 @@ run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
 run_id=$(printf '%s' "$run" | json_field '["id"]')
 test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/models" | json_field '["items"][0]["model_id"]')" = "$model_id"
 bind_release() {
+  if [ "${3:-relay}" = git-build ]; then
+    curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+      -d '{"server_id":"'"$deploy_id"'","transport":"auto"}' "$BASE_URL/api/v1/runs/$1/release/preview" | python3 -c 'import json,sys
+p=json.load(sys.stdin); e=p["estimate"]; choices=e["comparison"]
+method="git-build" if choices["git-build"]["estimate_ms"]<choices["relay"]["estimate_ms"] else "relay"
+assert p["transport"]==p["expected"].get("transport","relay")==method and choices[method]["wire_bytes"]==e["wire_bytes"]
+print("Automatic preview:", method, choices)' || fail "${LINENO:-1}"
+  fi
   preview=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
-    -d '{"server_id":"'"$deploy_id"'"}' "$BASE_URL/api/v1/runs/$1/release/preview")
+    -d '{"server_id":"'"$deploy_id"'","transport":"'"${3:-relay}"'"}' "$BASE_URL/api/v1/runs/$1/release/preview")
   expected=$(printf '%s' "$preview" | python3 -c 'import json,sys
 p=json.load(sys.stdin); e=p["estimate"]; speed=e["link"]["bytes_per_second"]
-assert p["transport"]=="relay" and p["strategy"]=="script" and p["archive_bytes"]>524288
+assert p["transport"]==p["expected"].get("transport","relay")==sys.argv[1] and p["strategy"]=="script" and p["archive_bytes"]>524288
 assert 0 < speed <= 131072 and 0 < e["wire_bytes"] < p["archive_bytes"]
 assert e["estimate_ms"]*speed >= e["wire_bytes"]*1000 and e["probed_at"]
-print("SSH preview:",p["archive_bytes"],"bytes,",e["wire_bytes"],"framed,",e["estimate_ms"],"ms",file=sys.stderr)
-print(json.dumps(p["expected"]))') || fail "${LINENO:-1}"
+print("SSH preview:",p["transport"],p["archive_bytes"],"bytes,",e["wire_bytes"],"wire,",e["estimate_ms"],"ms",file=sys.stderr)
+print(json.dumps(p["expected"]))' "${3:-relay}") || fail "${LINENO:-1}"
   curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
     -d '{"server_id":"'"$deploy_id"'","require_approval":'"${2:-false}"',"expected":'"$expected"'}' "$BASE_URL/api/v1/runs/$1/release" | grep -q '"phase":"bound"'
 }
@@ -433,7 +475,7 @@ echo 'Repository CI: automatic rework checks, duplicate refusal, pinned revision
 docs_task=$(api_curl -fsS -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Document health","description":"Document the health endpoint","merge_policy":"auto"}' "$BASE_URL/api/v1/tasks" | json_field '["id"]')
 docs_run=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$docs_task/runs" | json_field '["id"]')
-bind_release "$docs_run"
+bind_release "$docs_run" false git-build
 confirm_pool "$docs_run"
 dispatch "$docs_run" checks
 docs_change=$(wait_review 1)
@@ -455,7 +497,7 @@ netem() {
   target=$(docker compose ps -q sshd-deploy)
   test -n "$target"
   docker run --rm --network "container:$target" --cap-drop ALL --cap-add NET_ADMIN \
-    --entrypoint /usr/sbin/tc jewel:demo-node "$@"
+    --entrypoint /usr/sbin/tc "$JEWEL_DEMO_NODE" "$@"
 }
 if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
   netem qdisc add dev eth0 root netem delay 200ms loss 2% rate 2mbit
@@ -523,7 +565,6 @@ docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel && test -f drop
 release=$(wait_release "$run_id" Succeeded)
 docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel && test "$(grep -xc deploy.plan release-calls)" = 1 && test "$(grep -xc deploy.reconcile release-calls)" -ge 2'
 echo 'Lost deployment receipt reconciled without repeating the switch OK'
-docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel/bin && mv jewel-node.real jewel-node && rm fault.py'
 api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/events" | python3 -c 'import json,re,sys
 messages = [e["message"] for e in json.load(sys.stdin)["items"]]
 events = [m for m in messages if m.startswith("SSH archive ")]
@@ -791,7 +832,7 @@ failure_task_id=$(printf '%s' "$failure_task" | json_field '["id"]')
 failure_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{}' "$BASE_URL/api/v1/tasks/$failure_task_id/runs")
 failure_run_id=$(printf '%s' "$failure_run" | json_field '["id"]')
-bind_release "$failure_run_id" true
+bind_release "$failure_run_id" true git-build
 dispatch "$failure_run_id"
 broken=$(wait_review 1)
 base=$revision
@@ -822,26 +863,27 @@ fi
 test "$(approve_release "$held_head")" = 409
 echo 'Deployment held after merge, exact approval required, stale and duplicate decisions refused OK'
 failure=$(wait_release "$failure_run_id" RolledBack)
+docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel/bin && test -f ../dropped-git && mv jewel-node.real jewel-node && rm fault.py'
 failed_deployment=$(printf '%s' "$failure" | json_field '["deployment_id"]')
 rollback_detail=$(api_curl -fsS "$BASE_URL/api/v1/deployments/$failed_deployment")
 printf '%s' "$rollback_detail" | python3 -c 'import json,sys
 d=json.load(sys.stdin); p=d["transfer"]
 assert d["release_phase"]=="finished" and d["state"]=="rolled_back", d
-assert p["confirmed"]==p["total"] and p["manifests"]==1 and p["resumed_at"]==0, p
+assert d["transport"]=="git-build" and p["confirmed"]==p["total"] and p["manifests"]==2 and p["resumed_at"]==524288, p
 assert p["elapsed_ms"]>=0 and p["estimate_ms"]>=0 and p["rtt_us"]>0, p
-assert p["remaining_ms"]==0 and p["pass_estimate_ms"]>p["estimate_ms"] and p["pass_elapsed_ms"]>p["elapsed_ms"],p
+assert p["remaining_ms"]==0 and p["pass_estimate_ms"]==p["estimate_ms"] and p["pass_elapsed_ms"]==p["elapsed_ms"],p
 print("Transfer completed before rollback:",p)'
-api_curl -fsS "$BASE_URL/api/v1/runs/$failure_run_id/events" | python3 -c 'import json,re,sys
+api_curl -fsS "$BASE_URL/api/v1/runs/$failure_run_id/events" | python3 -c 'import json,sys
 messages=[e["message"] for e in json.load(sys.stdin)["items"]]
-sent=[json.loads(m) for m in messages if "\"relay.sending\"" in m]
-elapsed=[int(match[1]) for m in messages if (match:=re.search(r"zstd, .*?, (\d+) ms",m))]
-assert len(elapsed)==len(sent)==2 and sent[0]["wire_bytes"]>300000, messages
+sent=[json.loads(m) for m in messages if "\"git-build.sending\"" in m]
+elapsed=[json.loads(m)["elapsed_ms"] for m in messages if "\"git-build.confirmed\"" in m]
+assert [s["offset"] for s in sent]==[0,524288] and len(elapsed)==1, messages
+assert all(s["link"]["bytes_per_second"]<=131072 for s in sent),sent
 p=json.loads(sys.argv[1])["transfer"]
-assert p["pass_estimate_ms"]==sent[0]["remaining_ms"]==sum(s["estimate_ms"] for s in sent),p
-assert p["pass_elapsed_ms"]==sum(elapsed) and sent[1]["remaining_ms"]==sent[1]["estimate_ms"],p
-for chunk,ms in zip(sent,elapsed):
-    assert ms+1 >= chunk["wire_bytes"]*1000/131072 and ms<chunk["deadline_ms"], (chunk,ms)
-    print("relay bytes, estimated ms, observed ms:",chunk["wire_bytes"], chunk["estimate_ms"],ms)' "$rollback_detail"
+chunk=sent[1]; ms=elapsed[0]
+assert p["pass_estimate_ms"]==chunk["remaining_ms"]==chunk["estimate_ms"] and ms==p["elapsed_ms"],p
+assert ms+1 >= chunk["wire_bytes"]*1000/131072 and ms<chunk["deadline_ms"], (chunk,ms)
+print("Git bundle resumed at 524288; bytes, estimated ms, observed ms:",chunk["wire_bytes"],chunk["estimate_ms"],ms)' "$rollback_detail"
 if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
   netem -s qdisc show dev eth0
   netem qdisc del dev eth0 root
@@ -1149,7 +1191,10 @@ wait_release "$docs_run" NeedsHuman | grep -q '"follow_up_task_id":"'
 api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_interrupted 0'
 api_curl -fsS "$BASE_URL/api/v1/runs/$docs_run/events" | python3 -c 'import json,sys
 events=[json.loads(e["message"]) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
-assert [e["kind"] for e in events if e.get("kind", "").startswith("release_")]==["release_interrupted","release_inspected"]'
+assert [e["kind"] for e in events if e.get("kind", "").startswith("release_")]==["release_interrupted","release_inspected"]
+manifest,=[e for e in events if e.get("event")=="git-build.manifest"]
+assert manifest["base"]==sys.argv[1] and manifest["revision"]==sys.argv[2] and manifest["total"]<16384,manifest
+print("Incremental Git deployment:",manifest)' "$broken_revision" "$docs_head"
 check_service
 echo 'Managed executor interruption, restart, notification, inspection and stale receipt rejection OK'
 echo "[14/16] inspect and restart a managed container; preview and reclaim only old images"
@@ -1160,9 +1205,12 @@ python3 scripts/test-deploy-recovery.py compose "$revision"
 echo "[15/16] import signed personal and organization repositories via offline GitHub/Gitee"
 # The fixture kills and restarts its Jewel process. Use the same built binary
 # in a separate networkless container, leaving the live deployment intact.
-docker build -q -f scripts/Dockerfile.demo-import --build-arg JEWEL_IMAGE="$JEWEL_IMAGE" -t "$COMPOSE_PROJECT_NAME-import" . >/dev/null
-docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=256m "$COMPOSE_PROJECT_NAME-import"
-docker image rm "$COMPOSE_PROJECT_NAME-import" >/dev/null
+docker compose cp jewel:/usr/local/bin/jewel "$demo_dir/jewel"
+chmod 755 "$demo_dir/jewel"
+tar -cf - -C "$demo_dir" jewel -C "$ROOT/scripts" test-import.py test-oauth.py |
+  docker run --rm -i --init --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=256m \
+    --user jewel -e HOME=/tmp -e JEWEL_TEST_BINARY=/tmp/jewel -w /tmp --entrypoint sh "$JEWEL_DEMO_NODE" \
+    -ec 'tar -xf - && exec python3 -I test-import.py'
 echo "[16/16] issue HTTPS via Pebble and proxy the loopback-only release over SSH"
 docker compose up -d pebble >/dev/null
 docker compose cp pebble:/test/certs/pebble.minica.pem "$demo_dir/pebble.pem"
@@ -1171,3 +1219,10 @@ printf '%s\n' "$session" | python3 scripts/test-proxy.py "$BASE_URL" "$deploymen
 docker compose exec -T jewel jewel doctor
 printf '%s\n' "$session" | python3 scripts/test-demo-secrets.py "$BASE_URL"
 echo "E2E demo passed (16/16)"
+if [ -n "${JEWEL_E2E_IMAGE:-}" ]; then
+  if docker image inspect "$JEWEL_E2E_IMAGE" >/dev/null 2>&1; then
+    echo 'Refusing to replace an existing output image' >&2
+    exit 1
+  fi
+  docker image tag "$JEWEL_IMAGE" "$JEWEL_E2E_IMAGE"
+fi

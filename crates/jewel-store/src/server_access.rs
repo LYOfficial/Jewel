@@ -249,11 +249,12 @@ impl Store {
                 .await?
         }
         .ok_or(StoreError::NotFound)?;
-        let release_phase =
-            sqlx::query_scalar("SELECT phase FROM run_releases WHERE deployment_id=?")
+        let (release_phase, transport): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT phase,transport FROM run_releases WHERE deployment_id=?")
                 .bind(id)
                 .fetch_optional(&mut *tx)
-                .await?;
+                .await?
+                .unwrap_or_default();
         let transfer = sqlx::query_as("SELECT * FROM release_transfers WHERE deployment_id=?")
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -266,6 +267,7 @@ impl Store {
         Ok(super::releases::DeploymentDetail {
             record,
             release_phase,
+            transport,
             transfer,
             retry,
         })

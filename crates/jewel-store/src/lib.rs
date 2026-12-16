@@ -58,7 +58,7 @@ pub mod pushes;
 pub use models::ModelSelection;
 pub use proxy::ProxyRoute;
 mod releases;
-pub use releases::{ManagedRelease, RelayUpdate, ReleaseOutcome};
+pub use releases::{ManagedRelease, RelayUpdate, ReleaseOutcome, ReleasePolicy};
 mod reviewer;
 mod server_access;
 pub use server_access::ServerGrant;
@@ -2633,7 +2633,7 @@ impl Store {
                 &mut transaction,
                 &current.run_id,
                 jewel_core::RunState::Deploying,
-                "SSH transfer: Git archive, SHA-256 verified chunks",
+                "SSH transfer: SHA-256 verified chunks",
             )
             .await?;
         } else {

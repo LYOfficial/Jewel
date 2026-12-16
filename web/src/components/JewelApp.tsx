@@ -107,6 +107,7 @@ type Probe = {
     agent_runtime?: boolean | null;
     agent_sandbox?: number;
     git: boolean;
+    git_build?: number;
     docker: boolean;
     podman: boolean;
     bubblewrap: boolean;
@@ -3238,6 +3239,7 @@ function RunDetailPage({
             <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
               <ReleaseTarget
                 key={`${run.id}:${bindable}`}
+                admin={admin}
                 api={api}
                 run={run.id}
                 targets={targets}

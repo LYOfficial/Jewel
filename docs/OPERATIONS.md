@@ -43,11 +43,27 @@ timestamps cannot mask changes to embedded Web assets or Python sources.
 The runtime image contains the installed binaries, not the build caches.
 
 For the isolated 16-scenario acceptance suite use a disposable Linux Docker
-host with Compose, `sch_netem`, Git, curl and Python 3. Run
+host with Compose, Buildx, `sch_netem`, Git, curl and Python 3. Run
 `JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
-This builds images, runs a privileged nested demo Engine, checks the temporary
-project for fixture key leakage, then removes its volumes. The Compose acceptance
-workflow runs this suite for code pushes to main and on manual dispatch.
+The suite uses a random project name and a private `docker-container` builder.
+It removes the builder and its cache after loading the two temporary images.
+It runs a privileged nested demo Engine and checks for fixture key leakage.
+On exit, including errors and HUP/INT/TERM, it takes down the entire project
+with the demo profile, removes its volumes and drops the temporary image tags.
+Cleanup errors fail the run. `KEEP_JEWEL_E2E=1` retains the project and tags
+for debugging. `JEWEL_E2E_IMAGE` requests an extra output tag only after
+all 16 scenarios pass; use a new tag and remove it when finished. Shared base
+images are not pruned. A host crash or SIGKILL can bypass shell traps: use the
+printed project name to identify the exact builder, tags and Compose resources.
+
+For a shared deployment host, build on the GitHub **Compose acceptance**
+runner. Successful main runs retain `jewel-linux-amd64-<full commit SHA>` for
+one day after checking a fresh install, a separate restore volume and cleanup.
+Verify the artifact digest against the successful run for the intended commit,
+then load `image.tar.gz` with `docker load` and compare the full image ID of
+`jewel:verified-<full commit SHA>` with `image.id`. Use `--no-build --pull never`
+when starting that image. Retain the active and previous known-good releases;
+remove older release tags explicitly after checking what still references them.
 
 To include the browser handoff check in scenario 11, install Playwright in
 the same Python environment as the suite and use a loopback URL:
@@ -871,6 +887,31 @@ build, switch and verification time. Run a fresh server probe if the sample is
 missing or old. A missing estimate does not prevent binding. The preview sends
 nothing to the host. Delivery measures the actual link and checks the merged
 archive and remote cache again, so the transfer can be smaller or larger.
+
+For a small source tree, a human superadmin may select **Git** before binding.
+Upgrade and probe the Linux deployment node first (`node.git_build=1`), install
+Git in `/usr/bin` or `/bin` and allow SSH remote forwarding on loopback only.
+Use a trusted deployment account: Git sends the complete commit snapshot,
+**including files marked `export-ignore`**. Keep SSH relay for tar-only hosts.
+The snapshot limit is 10 MiB of uncompressed objects and 32,768 objects; the
+resulting tar must still fit 64 MiB. Both transports supply the same verified
+tar to the configured commands. The commands are responsible for local builds.
+
+**Auto** lets a human superadmin compare both encodings before binding. The
+preview selects Git only if its cold-cache transfer estimate is strictly lower.
+Without a usable sample, node support or a small enough Git snapshot it uses
+relay. Check the selected method and its file scope before binding. Refresh to
+compare again after a new probe. The choice stays fixed through merge and retry.
+
+The node keeps one shallow bundle and checksum per repository under
+`~/.jewel/git-build/cache`. Don't remove these or `git-build/incoming` during
+transfers. A damaged cache is ignored on the next new deployment. If a pinned
+base goes missing during an incremental transfer, or Git versions/attributes
+produce different tar bytes, the plan stops before execution. Check node Git
+and use a fresh Run to select relay. `git-build.manifest` records the actual
+base (null on a cold start), revision and byte counts. `git-build.sending` and
+`git-build.confirmed` report raw bundle bytes, four estimated round trips per
+chunk and actual elapsed time. SSH and control overhead are excluded.
 
 Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
 branch to require approval for managed releases. Check the spelling of all

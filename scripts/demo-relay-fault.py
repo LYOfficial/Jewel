@@ -26,8 +26,8 @@ def main():
             if method == 'deploy.plan' and (json.loads(reply).get('result') or {}).get('state') == 'succeeded':
                 (home / 'dropped-plan').touch()
                 break
-            if method == 'artifact.put_chunk' and 'result' in json.loads(reply):
-                stage = 'complete' if request['params']['complete'] else 'prefix'
+            if method in ('artifact.put_chunk', 'git.pull') and 'received' in (json.loads(reply).get('result') or {}):
+                stage = 'git' if method == 'git.pull' else ('complete' if request['params']['complete'] else 'prefix')
                 marker = home / ('dropped-' + stage)
                 try:
                     marker.touch(exist_ok=False)

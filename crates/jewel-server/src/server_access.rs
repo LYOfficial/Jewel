@@ -243,7 +243,7 @@ pub(super) async fn authorize(
                 .git_access(&user.user.id, namespace, name, false)
                 .await?
         }
-        ["repositories", namespace, name, "tree" | "blob" | "commits" | "branches" | "commit" | "new-file"] => {
+        ["repositories", namespace, name, "tree" | "blob" | "commits" | "branches" | "tags" | "commit" | "new-file"] => {
             store
                 .git_access(&user.user.id, namespace, name, write)
                 .await?

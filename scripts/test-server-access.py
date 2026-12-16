@@ -274,6 +274,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
     clone = member.get_by_role('dialog', name=m['cloneRepository'])
     expect(clone.get_by_text(m['readOnly'], exact=True)).to_be_visible()
     clone.get_by_role('button', name=m['done']).click()
+    check_tag_browser(member, base, path, bare, git, user, head)
     for tab in ['issues', 'pulls', 'settings', 'runs']:
         member.goto(base + '/#/r/shared~code/' + tab)
         expect(view.get_by_text(m['accessDenied'], exact=True)).to_be_visible()
@@ -307,6 +308,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         assert all(e['actor'] == manager and e['user_id'] == alice and e['organization_id'] == org for e in changes)
     print('Organization roles: three locales, superadmin session, cancelled changes, stale revision and audit OK')
     api(path+'branches', token=user, status=403)
+    api(path+'tags', token=user, status=403)
     api(path+'commit', dict(edit, branch='late'), user, 403)
     member.goto(base + '/#/r/shared~code')
     member.reload()
@@ -559,6 +561,7 @@ def check_code_refs(bare, git, path, user, head):
     run('update-ref', hidden, private)
     run('symbolic-ref', 'refs/heads/alias', hidden)
     run('symbolic-ref', 'refs/tags/alias', hidden)
+    assert api(path+'tags', token=user) == dict(items=[], more=False)
     run('update-ref', 'refs/replace/' + head, private)
     assert [b['name'] for b in api(path+'branches', token=user)['items']] == ['main']
     for ref in ('main', 'refs/heads/main', head):
@@ -574,6 +577,71 @@ def check_code_refs(bare, git, path, user, head):
     run('symbolic-ref', '--delete', 'refs/tags/alias')
     run('symbolic-ref', '--delete', 'refs/heads/alias')
     print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
+
+
+def check_tag_browser(page, base, path, bare, git, user, head):
+    def run(*args):
+        return git('-C', bare, *args)
+
+    panel = page.locator('#repo-refs')
+    page.goto(base + '/#/r/shared~code/branches')
+    expect(panel.get_by_text(m['defaultBranchLabel'], exact=True)).to_be_visible()
+    expect(panel.get_by_text(m['editProtected'], exact=True)).to_be_visible()
+    expect(panel).to_contain_text('Demo')
+    panel.get_by_role('searchbox').fill('missing')
+    expect(panel).to_contain_text(m['noMatches'])
+    panel.get_by_role('button', name=m['tags'], exact=True).click()
+    expect(panel).to_contain_text(m['noTags'])
+    release = run('commit-tree', head + '^{tree}', '-m', 'tagged release')
+    run('tag', '-a', 'main', release, '-m', 'release note')
+    run('tag', 'v1', head)
+    run('tag', 'file', head+':shared.txt')
+    run('tag', '-a', 'directory', head+'^{tree}', '-m', 'snapshot')
+    for i in range(23):
+        run('tag', f'z-{i:02}', head)
+    branch, = api(path+'branches', token=user)['items']
+    assert branch['name'] == 'main' and branch['author'] == 'Demo' and branch['committed_at']
+    first = api(path+'tags', token=user)
+    last = api(path+'tags?offset=25&limit=2', token=user)
+    assert first['more'] and len(first['items']) == 25 and not last['more'] and len(last['items']) == 2
+    tags = {t['name']: t for t in first['items'] + last['items']}
+    assert len(tags) == 27 and tags['main']['annotated'] and tags['main']['commit_id'] == release
+    assert tags['main']['object_id'] == run('rev-parse', 'refs/tags/main') != release
+    assert tags['v1']['commit_id'] == tags['v1']['object_id'] == head and not tags['v1']['annotated']
+    assert tags['file']['created_at'] is None and tags['directory']['created_at']
+    for name in ('file', 'directory'):
+        assert tags[name]['commit_id'] is None
+        api(path+'commits?ref_name=refs/tags/'+name, token=user, status=400)
+    for ref, expected in [('main', head), ('refs/tags/main', release), (release, release)]:
+        assert api(path+'commits?ref_name='+ref, token=user)['items'][0]['id'] == expected
+    endpoint = base + '/api/v1/' + path + 'tags?offset=0&limit=25'
+    page.route(endpoint, lambda r: r.fulfill(status=503, json={}), times=1)
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(panel.get_by_role('alert')).to_be_visible()
+    with page.expect_response(endpoint) as retry:
+        panel.get_by_role('button', name=m['retry'], exact=True).click()
+    assert retry.value.status == 200 and 'no-store' in retry.value.headers['cache-control']
+    main = panel.locator('li').filter(has=page.get_by_text('main', exact=True))
+    main.get_by_role('button', name=m['commitsLabel'], exact=True).click()
+    expect(main).to_contain_text('tagged release')
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(main).to_contain_text(labels['annotatedTag'])
+        expect(panel).to_contain_text(labels['lightweightTag'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    panel.get_by_role('button', name=m['inboxNext'], exact=True).click()
+    expect(panel.locator('li')).to_have_count(2)
+    expect(panel).to_contain_text(m['nonCommitTag'])
+    panel.get_by_role('button', name=m['inboxPrevious'], exact=True).click()
+    expect(panel.locator('li')).to_have_count(25)
+    page.goto(base + '/#/r/shared~code/commits')
+    expect(panel).to_contain_text('shared seed')
+    expect(panel).not_to_contain_text('tagged release')
+    run('tag', '-d', *tags)
+    api(path+'commits?ref_name='+release, token=user, status=400)
+    print('Tags: read-only member, same-name branch, annotated and lightweight objects, pagination, retry and locales OK')
 
 
 def check_account_change(member, base, password):

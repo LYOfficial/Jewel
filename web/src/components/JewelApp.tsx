@@ -60,6 +60,7 @@ const GitTokens = lazy(() => import("./GitTokens"));
 const OrganizationMembers = lazy(() => import("./OrganizationMembers"));
 const RepositoryMembers = lazy(() => import("./RepositoryMembers"));
 const RepoSettings = lazy(() => import("./RepoSettings"));
+const RepoRefs = lazy(() => import("./RepoRefs"));
 const OAuthAdmin = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthAdmin })));
 const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthButtons })));
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
@@ -131,7 +132,13 @@ type Probe = {
   };
   link: { rtt_us: number; bytes_per_second: number } | null;
 };
-type CommitSummary = { id: string; author_name: string; author_email: string; authored_at: string; subject: string };
+export type CommitSummary = {
+  id: string;
+  author_name: string;
+  author_email: string;
+  authored_at: string;
+  subject: string;
+};
 type BranchSummary = { name: string; object_id: string; subject: string };
 type Task = {
   id: string;
@@ -2568,10 +2575,10 @@ function RepositoryPage({
         </div>
       ) : tab === "issues" ? (
         <IssuesPage api={api} owner={owner} name={name} />
-      ) : tab === "commits" ? (
-        <RepositoryCommits api={api} owner={owner} name={name} defaultBranch={repo.default_branch} />
-      ) : tab === "branches" ? (
-        <RepositoryBranches api={api} owner={owner} name={name} />
+      ) : tab === "commits" || tab === "branches" ? (
+        <PageBoundary key={`${repo.id}:${tab}`} inline>
+          <RepoRefs api={api} repo={repo} pulls={data.pullRequests} history={tab === "commits"} />
+        </PageBoundary>
       ) : (
         <RepoCode
           repo={repo}
@@ -3032,125 +3039,6 @@ function RepoCode({
             </div>
           )}
         </div>
-      )}
-    </div>
-  );
-}
-
-function RepositoryCommits({
-  api,
-  owner,
-  name,
-  defaultBranch,
-}: {
-  defaultBranch: string;
-  api: <T>(path: string, init?: RequestInit) => Promise<T>;
-  owner: string;
-  name: string;
-}) {
-  const { tr, time } = useLanguage();
-  const [refName, setRefName] = useState(defaultBranch);
-  const [branches, setBranches] = useState<BranchSummary[]>([]);
-  const [items, setItems] = useState<CommitSummary[]>([]);
-  const [error, setError] = useFeedback();
-  const base = `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
-  useEffect(() => {
-    void api<{ items: BranchSummary[] }>(`${base}/branches`)
-      .then((result) => {
-        setBranches(result.items);
-        if (result.items[0] && !result.items.some((b) => b.name === defaultBranch)) setRefName(result.items[0].name);
-      })
-      .catch((reason) => setError(asError(reason)));
-  }, [api, base, defaultBranch]);
-  useEffect(() => {
-    if (!branches.length) return;
-    const controller = new AbortController();
-    setError(null);
-    setItems([]);
-    void api<{ items: CommitSummary[] }>(`${base}/commits?ref_name=${encodeURIComponent(refName)}`, {
-      signal: controller.signal,
-    })
-      .then((result) => {
-        if (!controller.signal.aborted) setItems(result.items);
-      })
-      .catch((reason) => {
-        if (controller.signal.aborted) return;
-        setItems([]);
-        setError(asError(reason));
-      });
-    return () => controller.abort();
-  }, [api, base, refName, branches]);
-  return (
-    <>
-      <div className="mb-3 flex items-center gap-3">
-        <select className="j-input max-w-[220px]" value={refName} onChange={(event) => setRefName(event.target.value)}>
-          {branches.length ? (
-            branches.map((branch) => <option key={branch.name}>{branch.name}</option>)
-          ) : (
-            <option>{defaultBranch}</option>
-          )}
-        </select>
-        <span className="text-xs text-[var(--muted)]">{tr("viewCommitHistoryByBranch")}</span>
-      </div>
-      <div className="j-card">
-        {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
-        {items.length ? (
-          items.map((item) => (
-            <div
-              className="border-b px-[18px] py-3 last:border-0"
-              style={{ borderColor: "var(--line2)" }}
-              key={item.id}
-            >
-              <b className="block text-sm">{item.subject}</b>
-              <small className="font-mono text-xs text-[var(--muted)]">
-                {item.id.slice(0, 12)} · {item.author_name} &lt;
-                {item.author_email}&gt; · {time(item.authored_at)}
-              </small>
-            </div>
-          ))
-        ) : (
-          <Empty title={tr("noCommits")} detail={tr("historyWillAppearAfterYouPushCommits")} />
-        )}
-      </div>
-    </>
-  );
-}
-function RepositoryBranches({
-  api,
-  owner,
-  name,
-}: {
-  api: <T>(path: string, init?: RequestInit) => Promise<T>;
-  owner: string;
-  name: string;
-}) {
-  const { tr } = useLanguage();
-  const [items, setItems] = useState<BranchSummary[]>([]);
-  const [error, setError] = useFeedback();
-  useEffect(() => {
-    void api<{ items: BranchSummary[] }>(
-      `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/branches`,
-    )
-      .then((result) => setItems(result.items))
-      .catch((reason) => setError(asError(reason)));
-  }, [api, owner, name]);
-  if (error) return <Empty title={tr("cannotLoadBranches")} detail={error} />;
-  return (
-    <div className="j-card">
-      {items.length ? (
-        items.map((item) => (
-          <div
-            className="flex items-center gap-3 border-b px-[18px] py-3 last:border-0"
-            style={{ borderColor: "var(--line2)" }}
-            key={item.name}
-          >
-            <Icon name="branch" size={16} />
-            <b className="min-w-0 flex-1 break-all">{item.name}</b>
-            <span className="font-mono text-xs text-[var(--muted)]">{item.object_id.slice(0, 12)}</span>
-          </div>
-        ))
-      ) : (
-        <Empty title={tr("noBranches")} detail={tr("branchesWillAppearAfterYouPushCommits")} />
       )}
     </div>
   );

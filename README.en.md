@@ -18,6 +18,8 @@ Superadmins can issue [external agent Git tokens](docs/OPERATIONS.md#external-ag
 
 Signed-in members can browse their own repositories, authorized organization repositories, and public and internal code. The web editor and personal Git token options follow Git read and push permissions.
 
+The [Branches page](docs/OPERATIONS.md#branches-and-tags) lets readers filter branches, browse lightweight and annotated tags, copy object IDs and expand the history of a selected commit.
+
 Superadmins can create organizations and [manage organization-wide Git roles](docs/OPERATIONS.md#organization-membership) in the administration page. Organization owners can also import repositories.
 
 Personal owners and superadmins can [grant access to one repository](docs/OPERATIONS.md#repository-members) by username. Repository admins can manage read and write access. The roster shows what access would remain after removing each direct grant.

@@ -31,6 +31,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 - **自托管、轻量**:Rust 单二进制,Docker Compose 一键部署
 - **Git 托管**：支持 Smart HTTP 和[可选的 Git SSH](docs/OPERATIONS.md#git-over-ssh)，在个人设置管理[单仓库 Git 令牌](docs/OPERATIONS.md#personal-git-tokens)和 Ed25519 公钥
 - **仓库访问**：登录后可浏览本人及获授权的组织仓库，搜索公开和内部仓库的代码。网页按 Git 权限提供只读视图或分支编辑
+- **分支与标签**：可按名称筛选分支，[浏览轻量和附注标签](docs/OPERATIONS.md#branches-and-tags)，复制对象编号并查看对应提交历史
 - **组织成员**：超级管理员可在管理页创建组织，按组织授予、调整或移除代码权限。组织所有者还可迁入仓库
 - **仓库成员**：在[仓库设置](docs/OPERATIONS.md#repository-members)中按用户名授予单仓库只读、读写或管理员权限，移除时可查看仍会保留的权限
 - **仓库可见性**：个人所有者和超级管理员可[切换私有、内部或公开](docs/OPERATIONS.md#repository-visibility)。内部和公开均允许本站所有登录成员读取和克隆代码

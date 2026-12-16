@@ -338,6 +338,16 @@ In **Administration → Organizations**, a signed-in human superadmin can create
 
 Select **Remove** to end membership. Signed-in users keep baseline read access to public and internal repositories. Existing Git tokens stay scoped to their repository and are checked against current permissions; restoring access can make an unexpired token usable again. Revoke the token separately if needed. After a conflict or a lost response, refresh the roster and check the current role before retrying.
 
+## Branches and tags
+
+Open **Repository → Branches** to filter branches by name or switch to **Tags**.
+The short object ID copies the full ID. On an annotated tag this is the tag
+object itself. **Commits** expands the history of the target commit shown when
+the list was loaded. Tree and file tags have no commit history. A lightweight
+tag has no creation timestamp; the date shown is its target's commit date.
+Refresh after a branch or tag is moved or deleted. History is available only
+while a direct branch or tag still reaches that commit.
+
 ## Repository members
 
 Open **Repository → Settings → Repository members**. Enter an existing member's exact username, select a role and confirm the repository and account. Personal owners and instance superadmins may grant administrator access. A repository administrator can manage other members' read and write access, but cannot change administrators, grant instance privileges, or access project models and deployments through this role.

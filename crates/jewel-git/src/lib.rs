@@ -65,7 +65,18 @@ pub struct CommitSummary {
 pub struct BranchSummary {
     pub name: String,
     pub object_id: String,
+    pub author: String,
+    pub committed_at: String,
     pub subject: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TagSummary {
+    pub name: String,
+    pub object_id: String,
+    pub annotated: bool,
+    pub commit_id: Option<String>,
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1439,8 +1450,10 @@ pub fn commit_history(
 }
 
 pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
-    let format =
-        "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2) %(objectname) %(subject)%(end)";
+    let format = concat!(
+        "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2)%00%(objectname)%00",
+        "%(authorname)%00%(committerdate:iso8601-strict)%00%(subject)%(end)"
+    );
     let output = git_output(repo, "for-each-ref", &[format, "refs/heads/"])?;
     if !output.status.success() {
         return Err(GitError::Operation(
@@ -1448,16 +1461,68 @@ pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
         ));
     }
     parse_lines(&output.stdout, |line| {
-        let fields: Vec<_> = line.splitn(3, ' ').collect();
-        if fields.len() != 3 {
+        let fields: Vec<_> = line.splitn(5, '\0').collect();
+        if fields.len() != 5 {
             return Err(GitError::Operation("invalid git branch output".into()));
         }
         Ok(BranchSummary {
             name: fields[0].into(),
             object_id: fields[1].into(),
-            subject: fields[2].into(),
+            author: fields[2].into(),
+            committed_at: fields[3].into(),
+            subject: fields[4].into(),
         })
     })
+}
+
+/// Keep the ref object distinct from the peeled commit. Tags of blobs and
+/// trees are legitimate, but have no history to browse. A lightweight tag
+/// carries no timestamp of its own, so report its target's date if available.
+pub fn tags(repo: &Path, offset: usize, limit: usize) -> Result<(Vec<TagSummary>, bool), GitError> {
+    let limit = limit.clamp(1, 100);
+    let format = concat!(
+        "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2)%00%(objectname)%00",
+        "%(objecttype)%00%(*objecttype)%00%(*objectname)%00%(creatordate:iso8601-strict)%(end)"
+    );
+    let output = git_output(
+        repo,
+        "for-each-ref",
+        &[
+            "--sort=refname",
+            "--sort=-creatordate",
+            format,
+            "refs/tags/",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(GitError::Operation("cannot read tags".into()));
+    }
+    let mut lines = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .skip(offset);
+    let mut items = Vec::with_capacity(limit);
+    for line in lines.by_ref().take(limit) {
+        let line = std::str::from_utf8(line).map_err(|_| GitError::InvalidRef)?;
+        let fields: Vec<_> = line.split('\0').collect();
+        let [name, oid, kind, target, peeled, date] = fields[..] else {
+            return Err(GitError::InvalidRef);
+        };
+        let commit_id = match (kind, target) {
+            ("commit", _) => Some(oid.into()),
+            ("tag", "commit") => Some(peeled.into()),
+            _ => None,
+        };
+        items.push(TagSummary {
+            name: name.into(),
+            object_id: oid.into(),
+            annotated: kind == "tag",
+            commit_id,
+            created_at: (!date.is_empty()).then(|| date.into()),
+        });
+    }
+    Ok((items, lines.next().is_some()))
 }
 
 pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {

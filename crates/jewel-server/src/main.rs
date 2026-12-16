@@ -322,6 +322,10 @@ async fn serve() -> Result<()> {
             get(repository_branches).post(repository_branch),
         )
         .route(
+            "/api/v1/repositories/{owner}/{repo}/tags",
+            get(repository_tags),
+        )
+        .route(
             "/api/v1/repositories/{owner}/{repo}/commit",
             post(repository_commit),
         )
@@ -1459,6 +1463,24 @@ async fn repository_commits(
 
 async fn repository_branches(Path(repo): Path<(String, String)>) -> Response {
     browse_code(repo, |path| Ok(json!({"items": branches(path)?}))).await
+}
+
+#[derive(Deserialize)]
+struct TagQuery {
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
+async fn repository_tags(
+    Path(repo): Path<(String, String)>,
+    Query(query): Query<TagQuery>,
+) -> Response {
+    browse_code(repo, move |path| {
+        let (items, more) = jewel_git::tags(path, query.offset, query.limit.unwrap_or(25))?;
+        Ok(json!({"items": items, "more": more}))
+    })
+    .await
 }
 
 // Body extraction may have taken arbitrarily long since middleware authorization.

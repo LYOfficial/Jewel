@@ -110,7 +110,8 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | POST | `/api/v1/repositories/{owner}/{repo}/new-file` | Write permission. `{branch,expected_head,path}` (8 KiB body) → 204 if the path can be created. Read-only preflight; reserves nothing. Branch movement returns 409 with `current_head`. |
 | POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,message,changes:[{path,content,previous_path?,create_only?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. `create_only` defaults to false. |
 | GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
-| GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
+| GET | `/api/v1/repositories/{owner}/{repo}/branches` | Direct branch heads: `{items:[{name,object_id,subject,author,committed_at}]}`. The author and timestamp are from the tip commit. |
+| GET | `/api/v1/repositories/{owner}/{repo}/tags?offset=0&limit=25` | Read permission. Direct tags: `{items:[{name,object_id,annotated,commit_id,created_at}],more}`. Limit clamped to 1–100, sorted by descending Git creator date then ref name. `object_id` is the actual ref value, `commit_id` the peeled commit or null. The date is the tagger date for annotated tags and the commit date or null for lightweight tags. The list can change between pages. |
 | POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch}` creates a new branch from an existing branch. |
 | GET/PUT | `/api/v1/repositories/{owner}/{repo}/models` | Read or replace Agent role bindings. PUT requires a superadmin session after password rotation. |
 | GET | `/api/v1/tasks` | List Tasks |

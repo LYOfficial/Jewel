@@ -58,6 +58,7 @@ cleanup() {
     docker buildx rm "$builder" || failed=1
   fi
   if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
+    python3 scripts/demo_lease.py helpers "$COMPOSE_PROJECT_NAME" || failed=1
     docker compose --profile demo down --volumes --remove-orphans || failed=1
     python3 scripts/demo_lease.py images "$COMPOSE_PROJECT_NAME" || failed=1
   fi
@@ -504,7 +505,7 @@ parallel_change=$(wait_review 1)
 netem() {
   target=$(docker compose ps -q sshd-deploy)
   test -n "$target"
-  docker run --rm --network "container:$target" --cap-drop ALL --cap-add NET_ADMIN \
+  python3 scripts/demo_lease.py run --network "container:$target" --cap-drop ALL --cap-add NET_ADMIN \
     --entrypoint /usr/sbin/tc "$JEWEL_DEMO_NODE" "$@"
 }
 if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
@@ -1272,7 +1273,7 @@ echo "[15/16] import signed personal and organization repositories via offline G
 docker compose cp jewel:/usr/local/bin/jewel "$demo_dir/jewel"
 chmod 755 "$demo_dir/jewel"
 tar -cf - -C "$demo_dir" jewel -C "$ROOT/scripts" test-import.py test-oauth.py |
-  docker run --rm -i --init --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=256m \
+  python3 scripts/demo_lease.py run -i --init --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=256m \
     --user jewel -e HOME=/tmp -e JEWEL_TEST_BINARY=/tmp/jewel -w /tmp --entrypoint sh "$JEWEL_DEMO_NODE" \
     -ec 'tar -xf - && exec python3 -I test-import.py'
 echo "[16/16] issue HTTPS via Pebble and proxy the loopback-only release over SSH"

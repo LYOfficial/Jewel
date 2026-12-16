@@ -6,6 +6,8 @@ import re
 import subprocess
 import sys
 
+from demo_lease import helper
+
 
 def main(live, failed, verify=False):
     project = os.environ['COMPOSE_PROJECT_NAME']
@@ -15,7 +17,7 @@ def main(live, failed, verify=False):
     labels = json.loads(subprocess.check_output(['docker', 'volume', 'inspect', volume], timeout=10))[0]['Labels']
     assert labels['com.docker.compose.project'] == project and labels['com.docker.compose.volume'] == 'jewel-data'
     rows = json.loads(subprocess.check_output([
-        'docker', 'run', '--rm', '--network', 'none', '--pull', 'never', '--read-only',
+        *helper(project), '--network', 'none', '--pull', 'never', '--read-only',
         '--user', '10001:10001', '--mount', f'type=volume,src={volume},dst=/data',
         'python:3.11-slim', 'python3', '-I', '-c', '''
 import json, sqlite3, sys
@@ -58,7 +60,7 @@ for name, receipt in zip(sys.argv[1::2], sys.argv[2::2]):
         print('Expired Git tar collected; live relay tar, rollback target and Git history retained OK')
     else:
         # Only expose the two receipts to the collector after checking both inodes.
-        subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--pull', 'never', '--read-only',
+        subprocess.run([*helper(project), '--network', 'none', '--pull', 'never', '--read-only',
                         '--user', '10001:10001', '--mount', f'type=volume,src={volume},dst=/data',
                         'python:3.11-slim', 'python3', '-I', '-c', '''
 import sqlite3, sys

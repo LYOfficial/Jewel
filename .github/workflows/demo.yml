@@ -55,6 +55,8 @@ jobs:
         if: always()
         run: |
           docker ps -a --format '{{.Names}}' > "$RUNNER_TEMP/containers"
+          docker ps -aq --filter label=io.jewel.acceptance.helper > "$RUNNER_TEMP/helpers"
+          test ! -s "$RUNNER_TEMP/helpers"
           docker network ls --format '{{.Name}}' > "$RUNNER_TEMP/networks"
           docker volume ls -q > "$RUNNER_TEMP/volumes"
           docker image ls --format '{{.Repository}}:{{.Tag}}' > "$RUNNER_TEMP/images"

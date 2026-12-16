@@ -11,6 +11,8 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from demo_lease import helper
+
 
 def exercise(job, verify=False):
     project = os.environ['COMPOSE_PROJECT_NAME']
@@ -113,7 +115,7 @@ shim.replace(node)
     volume = project + '_jewel-data'
     labels = json.loads(subprocess.check_output(['docker', 'volume', 'inspect', volume], timeout=10))[0]['Labels']
     assert labels['com.docker.compose.project'] == project and labels['com.docker.compose.volume'] == 'jewel-data'
-    subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--pull', 'never', '--read-only',
+    subprocess.run([*helper(project), '--network', 'none', '--pull', 'never', '--read-only',
                     '--user', '10001:10001', '--mount', f'type=volume,src={volume},dst=/data',
                     'python:3.11-slim', 'python3', '-I', '-c', '''
 import sqlite3, sys

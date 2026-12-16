@@ -62,7 +62,11 @@ original user with the same Docker context and daemon. Only marked directories
 at least an hour old with a matching device and inode and an available lock
 qualify. Recovery checks the builder driver and endpoint, filters by exact
 Compose project labels, limits named volumes and networks to known names,
-and verifies the owner label on each temporary image. A failed cleanup retains
+and verifies the owner label on each temporary image. Standalone helpers
+must match both the `io.jewel.acceptance.helper` project label and the
+project-specific random name. They are removed by full container ID before
+releasing shared volumes or network namespaces. The nested demo Engine uses
+a project volume for `/var/lib/docker`. A failed cleanup retains
 the marker for retry. Explicitly retained debug runs, old unmarked resources
 and exported release tags require separate management. This is an on-demand
 sweep; there is no background service on the host.

@@ -11,11 +11,20 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 Repository commits compare `expected_head` against `branch` or, when creating
 a topic branch, against `create_from`. Source verification and topic creation
 share one Git ref transaction. A moved base returns 409 `branch changed while
-editing` with `current_head` and `items:[{path,mode,content}]` at that exact head
+editing` with `current_head` and `items:[{path,mode,content,missing?}]` at that exact head
 (`private, no-store`, 4 MiB combined content). `mode` is `100644` or `100755`.
 Both mode and content are null for missing, non-regular, non-text or oversized
 files. Keep the draft and recheck before submitting. A name collision
 alone does not return a new source snapshot.
+
+Use `create_only:true` on each new file to require an unused path. It accepts
+text (including an empty string), no NUL, no `previous_path` and no overlapping
+source or destination in the same batch. New paths are repository-relative,
+at most 1024 UTF-8 bytes and 16 components of up to 255 bytes each. A file,
+symlink or submodule cannot become an ancestor. Invalid paths return 400;
+occupied paths return 409 `file path is occupied`. A moved-base snapshot sets
+`missing:true` only for a requested addition still possible at `current_head`.
+Never infer this from null content. Keep `create_only` when resubmitting.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -56,7 +65,8 @@ alone does not return a new source snapshot.
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |
-| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,message,author,author_email,changes:[{path,content,previous_path?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. |
+| POST | `/api/v1/repositories/{owner}/{repo}/new-file` | Write permission. `{branch,expected_head,path}` (8 KiB body) → 204 if the path can be created. Read-only preflight; reserves nothing. Branch movement returns 409 with `current_head`. |
+| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,message,author,author_email,changes:[{path,content,previous_path?,create_only?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. `create_only` defaults to false. |
 | GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
 | GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
 | POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch}` creates a new branch from an existing branch. |

@@ -269,6 +269,10 @@ async fn serve() -> Result<()> {
             "/api/v1/repositories/{owner}/{repo}/commit",
             post(repository_commit),
         )
+        .route(
+            "/api/v1/repositories/{owner}/{repo}/new-file",
+            post(repository_new_file).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/task-runs", post(create_task_run))
         .route(
@@ -1193,7 +1197,17 @@ struct RepositoryFileChange {
     path: String,
     content: Option<String>,
     #[serde(default)]
+    create_only: bool,
+    #[serde(default)]
     previous_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewFileRequest {
+    branch: String,
+    expected_head: String,
+    path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1336,17 +1350,52 @@ async fn repository_branch(
     }
 }
 
+async fn repository_new_file(
+    Path((owner, repo)): Path<(String, String)>,
+    Json(request): Json<NewFileRequest>,
+) -> Response {
+    let Ok(repo) = browse_repository_path(&owner, &repo) else {
+        return git_edit_error(GitError::NotFound);
+    };
+    match tokio::task::spawn_blocking(move || {
+        let head = branch_head(&repo, &request.branch)?;
+        if head != request.expected_head {
+            return Ok(Some(head));
+        }
+        jewel_git::check_new_file(&repo, &head, &request.path)?;
+        Ok(None)
+    })
+    .await
+    {
+        Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(Some(head))) => (
+            StatusCode::CONFLICT,
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"error":"branch changed while editing", "current_head":head})),
+        )
+            .into_response(),
+        Ok(Err(error)) => git_edit_error(error),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn repository_commit(
     Path((owner, repo)): Path<(String, String)>,
     Json(request): Json<RepositoryCommitRequest>,
-) -> impl IntoResponse {
+) -> Response {
     let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
         Err(status) => {
             return (status, Json(json!({"error":"repository not found"}))).into_response()
         }
     };
-    if git_ssh::default_ref(&path)
+    tokio::task::spawn_blocking(move || commit_response(&path, request))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn commit_response(path: &FsPath, request: RepositoryCommitRequest) -> Response {
+    if git_ssh::default_ref(path)
         .ok()
         .is_none_or(|head| head == format!("refs/heads/{}", request.branch))
     {
@@ -1359,11 +1408,6 @@ async fn repository_commit(
         )
             .into_response();
     }
-    let target = EditTarget {
-        branch: &request.branch,
-        create_from: request.create_from.as_deref(),
-    };
-    let base = target.create_from.unwrap_or(target.branch);
     if request.changes.len() > 100 {
         return (
             StatusCode::BAD_REQUEST,
@@ -1371,6 +1415,18 @@ async fn repository_commit(
         )
             .into_response();
     }
+    let create_only: Vec<_> = request
+        .changes
+        .iter()
+        .filter(|c| c.create_only)
+        .map(|c| c.path.clone())
+        .collect();
+    let target = EditTarget {
+        branch: &request.branch,
+        create_from: request.create_from.as_deref(),
+        create_only: &create_only,
+    };
+    let base = target.create_from.unwrap_or(target.branch);
     let changes: Vec<FileChange> = request
         .changes
         .into_iter()
@@ -1381,7 +1437,7 @@ async fn repository_commit(
         })
         .collect();
     match commit_edit_cas(
-        &path,
+        path,
         target,
         &request.expected_head,
         &request.message,
@@ -1391,7 +1447,7 @@ async fn repository_commit(
     ) {
         Ok(result) => (StatusCode::CREATED, Json(result)).into_response(),
         Err(GitError::CasRejected) => {
-            let current_head = match branch_head(&path, base) {
+            let current_head = match branch_head(path, base) {
                 Ok(head) if head == request.expected_head => {
                     return git_edit_error(GitError::CasRejected)
                 }
@@ -1402,8 +1458,11 @@ async fn repository_commit(
             let items = changes
                 .iter()
                 .map(|change| {
+                    if create_only.contains(&change.path) && jewel_git::check_new_file(path, &current_head, &change.path).is_ok() {
+                        return json!({"path":change.path,"content":null,"mode":null,"missing":true});
+                    }
                     let (mode, content) =
-                        read_edit_snapshot(&path, &current_head, &change.path, remaining)
+                        read_edit_snapshot(path, &current_head, &change.path, remaining)
                             .ok()
                             .unzip();
                     remaining -= content.as_ref().map_or(0, String::len);
@@ -1428,7 +1487,7 @@ async fn repository_commit(
 fn git_edit_error(error: GitError) -> Response {
     let status = match error {
         GitError::ProtectedBranch | GitError::AgentBranch => StatusCode::FORBIDDEN,
-        GitError::CasRejected => StatusCode::CONFLICT,
+        GitError::CasRejected | GitError::PathOccupied => StatusCode::CONFLICT,
         GitError::NotFound => StatusCode::NOT_FOUND,
         GitError::InvalidPath | GitError::InvalidRef => StatusCode::BAD_REQUEST,
         _ => StatusCode::UNPROCESSABLE_ENTITY,

@@ -61,6 +61,7 @@ const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default
 const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
 const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
 const RepoFile = lazy(() => import("./RepoFile"));
+const NewFile = lazy(() => import("./NewFile"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
@@ -2604,13 +2605,8 @@ function RepoCode({
   const [currentPath, setCurrentPath] = useState("");
   const [entries, setEntries] = useState<TreeEntry[]>([]);
   const [branchItems, setBranchItems] = useState<BranchSummary[]>([]);
-  const [file, setFile] = useState<{
-    path: string;
-    content: string;
-    oid: string;
-    mode: string;
-    location?: import("./CodeSearch").Location;
-  } | null>(null);
+  const [file, setFile] = useState<import("./RepoFile").SourceFile | null>(null);
+  const [adding, setAdding] = useState(false);
   const [searching, setSearching] = useState(false);
   const [editing, setEditing] = useState(false);
   const [head, setHead] = useState("");
@@ -2730,6 +2726,39 @@ function RepoCode({
                   {tr("codeSearch")}
                 </button>
               )}
+              {head && (
+                <button
+                  className="j-btn j-btn-sm max-[820px]:min-h-11"
+                  aria-haspopup="dialog"
+                  onClick={() => {
+                    pendingFile.current?.abort();
+                    setAdding(true);
+                  }}
+                >
+                  <Icon name="plus" size={15} />
+                  {tr("newFile")}
+                </button>
+              )}
+              {adding && head && (
+                <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
+                  <NewFile
+                    key={head}
+                    api={api}
+                    url={repositoryUrl}
+                    branch={refName}
+                    head={head}
+                    directory={currentPath}
+                    close={() => setAdding(false)}
+                    open={(path) => {
+                      setAdding(false);
+                      setCommitted("");
+                      setError("");
+                      setFile({ path, oid: head, content: "", mode: "100644", added: true });
+                      setEditing(true);
+                    }}
+                  />
+                </Suspense>
+              )}
               {searching && head && (
                 <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
                   <CodeSearch
@@ -2776,7 +2805,7 @@ function RepoCode({
               {parts.map((part, index) => {
                 const path = parts.slice(0, index + 1).join("/");
                 return (
-                  <span key={path}>
+                  <span key={path} className="min-w-0 break-all">
                     {" "}
                     /{" "}
                     <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath(path)}>
@@ -2828,7 +2857,10 @@ function RepoCode({
               loading={loading}
               committed={committed}
               propose={propose}
-              toggle={() => setEditing(!editing)}
+              toggle={() => {
+                if (file.added) setFile(null);
+                setEditing(!editing);
+              }}
               saved={(branch, updated, created) => {
                 setRefName(branch);
                 setFile(updated);

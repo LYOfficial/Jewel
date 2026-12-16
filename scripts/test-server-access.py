@@ -1192,6 +1192,7 @@ def exercise(directory, admin, password, browser):
     search = dict(branch='main', expected_head='0' * 40, query='demo')
     api('repositories/bob/demo/search', search, user, 403)
     api('repositories/alice/demo/search', search, user, 409)
+    api('repositories/bob/demo/new-file', dict(branch='main', expected_head='0' * 40, path='a.txt'), user, 403)
     model = api('models', dict(name='local', model='demo', base_url='https://fixture.invalid/v1',
                                api_key=secrets.token_hex(16)), admin, 201)['id']
     api('models/' + model + '/usage', token=user, status=403)

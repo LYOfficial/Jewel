@@ -28,6 +28,8 @@ pub enum GitError {
     CasRejected,
     #[error("invalid repository path")]
     InvalidPath,
+    #[error("file path is occupied")]
+    PathOccupied,
     #[error("object is not a text blob")]
     NotText,
     #[error("invalid checkpoint input: {0}")]
@@ -357,6 +359,7 @@ pub fn commit_files_cas(
         EditTarget {
             branch,
             create_from: None,
+            create_only: &[],
         },
         expected_head,
         message,
@@ -369,6 +372,60 @@ pub fn commit_files_cas(
 pub struct EditTarget<'a> {
     pub branch: &'a str,
     pub create_from: Option<&'a str>,
+    pub create_only: &'a [String],
+}
+
+/// Check an immutable tree, including every ancestor. A missing leaf alone is
+/// not sufficient: Git must never replace a file, symlink or submodule by a directory.
+pub fn check_new_file(repo: &Path, head: &str, path: &str) -> Result<(), GitError> {
+    check_oid(head)?;
+    validate_relative_path(path)?;
+    if path.is_empty()
+        || path.len() > 1024
+        || path.split('/').count() > 16
+        || path.chars().any(char::is_control)
+        || path.contains([':', '<', '>', '"', '|', '?', '*'])
+        || path.split('/').any(|part| {
+            part.len() > 255
+                || part.trim() != part
+                || part.ends_with('.')
+                || part.eq_ignore_ascii_case(".git")
+                || part.eq_ignore_ascii_case("git~1")
+        })
+    {
+        return Err(GitError::InvalidPath);
+    }
+    // -t reports exactly the existing ancestor trees, but omits a blocking
+    // non-directory parent. Check the first unresolved component explicitly.
+    let entries = run_git(
+        repo,
+        &["--literal-pathspecs", "ls-tree", "-tz", head, "--", path],
+        None,
+    )?;
+    let mut prefixes = path
+        .match_indices('/')
+        .map(|(i, _)| &path[..i])
+        .chain([path]);
+    for entry in entries.split_terminator('\0') {
+        let Some((meta, name)) = entry.split_once('\t') else {
+            return Err(GitError::InvalidPath);
+        };
+        if !meta.starts_with("040000 tree ") || prefixes.next() != Some(name) {
+            return Err(GitError::PathOccupied);
+        }
+    }
+    let missing = prefixes.next().ok_or(GitError::PathOccupied)?;
+    if missing != path
+        && !run_git(
+            repo,
+            &["--literal-pathspecs", "ls-tree", "-z", head, "--", missing],
+            None,
+        )?
+        .is_empty()
+    {
+        return Err(GitError::PathOccupied);
+    }
+    Ok(())
 }
 
 /// For a protected source, create only the finished topic branch, in the
@@ -385,6 +442,7 @@ pub fn commit_edit_cas(
     let EditTarget {
         branch,
         create_from,
+        create_only,
     } = target;
     check_oid(expected_head)?;
     if message.trim().is_empty()
@@ -398,6 +456,28 @@ pub fn commit_edit_cas(
     let current_head = branch_head(repo, create_from.unwrap_or(branch))?;
     if current_head != expected_head {
         return Err(GitError::CasRejected);
+    }
+    for path in create_only {
+        let overlaps = |other: &str| {
+            other == path
+                || other.strip_prefix(path).is_some_and(|s| s.starts_with('/'))
+                || path.strip_prefix(other).is_some_and(|s| s.starts_with('/'))
+        };
+        let mut matching = changes.iter().filter(|change| {
+            overlaps(&change.path) || change.previous_path.as_deref().is_some_and(overlaps)
+        });
+        if !matching.next().is_some_and(|change| {
+            change.path == *path
+                && change.previous_path.is_none()
+                && change
+                    .content
+                    .as_ref()
+                    .is_some_and(|text| !text.contains('\0'))
+        }) || matching.next().is_some()
+        {
+            return Err(GitError::InvalidPath);
+        }
+        check_new_file(repo, expected_head, path)?;
     }
     let commit_id = prepare_commit(
         repo,
@@ -2056,6 +2136,7 @@ mod tests {
                 EditTarget {
                     branch,
                     create_from: Some("main"),
+                    create_only: &[],
                 },
                 base,
                 "edit",
@@ -2073,6 +2154,73 @@ mod tests {
             Err(GitError::ProtectedBranch)
         ));
         assert!(matches!(edit("topic", "link"), Err(GitError::NotText)));
+        for path in ["run", "link", "run/file", "link/file"] {
+            assert!(matches!(
+                check_new_file(&repo, base, path),
+                Err(GitError::PathOccupied)
+            ));
+        }
+        for path in [
+            "",
+            "/file",
+            "../file",
+            "a//b",
+            "a/.GiT/config",
+            "git~1/a",
+            "x\\y",
+            "a\nb",
+            "file.",
+            "C:/file",
+        ] {
+            assert!(matches!(
+                check_new_file(&repo, base, path),
+                Err(GitError::InvalidPath)
+            ));
+        }
+        let new_path = "docs/[v1]/新 文件.md";
+        let new_file = |path: &str| FileChange {
+            path: path.to_owned(),
+            content: Some(String::new()),
+            previous_path: None,
+        };
+        let add = |changes: &[FileChange]| {
+            commit_edit_cas(
+                &repo,
+                EditTarget {
+                    branch: "new-files",
+                    create_from: Some("main"),
+                    create_only: &[changes[0].path.clone()],
+                },
+                base,
+                "add",
+                "User",
+                "user@localhost",
+                changes,
+            )
+        };
+        assert!(matches!(
+            add(&[new_file("run")]),
+            Err(GitError::PathOccupied)
+        ));
+        for bad in [new_path, "docs", "docs/[v1]/新 文件.md/child"] {
+            assert!(matches!(
+                add(&[new_file(new_path), new_file(bad)]),
+                Err(GitError::InvalidPath)
+            ));
+        }
+        assert!(branch_head(&repo, "new-files").is_err());
+        let added = add(&[new_file(new_path)]).unwrap().commit_id;
+        assert_eq!(
+            read_edit_snapshot(&repo, &added, new_path, 0).unwrap(),
+            ("100644", String::new())
+        );
+        for path in [new_path, "docs", "docs/[v1]", "docs/[v1]/新 文件.md/child"] {
+            assert!(matches!(
+                check_new_file(&repo, &added, path),
+                Err(GitError::PathOccupied)
+            ));
+        }
+        check_new_file(&repo, &added, "docs/[v1]/another.md").unwrap();
         assert!(branch_head(&repo, "topic").is_err());
         let first = edit("topic", "run").unwrap();
         assert_eq!(branch_head(&repo, "main").unwrap(), base);

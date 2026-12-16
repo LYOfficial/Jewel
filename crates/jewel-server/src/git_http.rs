@@ -116,6 +116,7 @@ pub(super) async fn rpc(
     headers: HeaderMap,
     body: Body,
     hook: Option<pushes::Hook>,
+    token: Option<(&Store, &jewel_store::GitTokenGrant)>,
 ) -> Response {
     let (limit, slots) = if command == "receive-pack" {
         if data_disk::push_budget(&path).is_none() {
@@ -133,6 +134,17 @@ pub(super) async fn rpc(
         Ok(Err(status)) => return git_error(status),
         Err(_) => return git_error(StatusCode::REQUEST_TIMEOUT),
     };
+    // A slow client can hold an authenticated request for minutes. Recheck
+    // after staging, before Git sees a single byte of its negotiation or pack.
+    if let Some((store, grant)) = token {
+        if !grant
+            .check(store, command == "receive-pack")
+            .await
+            .unwrap_or(false)
+        {
+            return git_error(StatusCode::FORBIDDEN);
+        }
+    }
     let receive = if command == "receive-pack" {
         let Input::File(_, bytes) = &input else {
             unreachable!()
@@ -147,6 +159,12 @@ pub(super) async fn rpc(
     let Ok((mut process, guard)) = git_ssh::pack(&path, command, receive).await else {
         return git_error(StatusCode::INTERNAL_SERVER_ERROR);
     };
+    if let Some((_, grant)) = token.filter(|_| command == "receive-pack") {
+        let Ok(pin) = serde_json::to_string(grant) else {
+            return git_error(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        process.env("JEWEL_RECEIVE_TOKEN_PIN", pin);
+    }
     if let Some(protocol) = headers
         .get("git-protocol")
         .and_then(|value| value.to_str().ok())

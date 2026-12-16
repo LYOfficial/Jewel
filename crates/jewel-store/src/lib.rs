@@ -29,6 +29,8 @@ pub use artifact_copies::ArtifactCleanup;
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
 mod git_access;
+mod git_tokens;
+pub use git_tokens::{GitToken, GitTokenGrant};
 mod guidance;
 mod handoff;
 pub use guidance::Guidance;
@@ -947,6 +949,7 @@ impl Store {
         }
         tx.commit().await?;
         git_access::migrate(&pool).await?;
+        git_tokens::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS deployments_by_time ON deployments(created_at,id)")
@@ -1420,6 +1423,7 @@ impl Store {
             .bind(session.map(hash_token))
             .execute(&mut *transaction)
             .await?;
+        git_tokens::password_changed(&mut transaction, user_id).await?;
         sqlx::query("UPDATE users SET username = ?, display_name = ? WHERE id = ?")
             .bind(username)
             .bind(username)

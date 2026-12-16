@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A personal Git credential never authenticates an API session. Its scope is
+//! intersected with live membership, including inside the receive hook.
+use super::*;
+use sqlx::{Connection, SqliteConnection};
+
+pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS git_tokens(
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_accounts(user_id) ON DELETE CASCADE,
+        repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+        title TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, writable INTEGER NOT NULL CHECK(writable IN (0,1)),
+        expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(user_id,title));").execute(pool).await?;
+    Ok(())
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct GitToken {
+    id: String,
+    title: String,
+    owner: String,
+    name: String,
+    writable: bool,
+    expires_at: String,
+}
+
+// Non-secret pin carried from HTTP authentication to the Git subprocess.
+#[derive(Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct GitTokenGrant {
+    id: String,
+    pub user_id: String,
+    pub owner: String,
+    pub name: String,
+}
+
+impl GitTokenGrant {
+    async fn valid(&self, db: &mut SqliteConnection, write: bool) -> Result<bool, StoreError> {
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM git_tokens t
+            JOIN auth_accounts a ON a.user_id=t.user_id JOIN repositories r ON r.id=t.repository_id
+            WHERE t.id=? AND t.user_id=? AND r.owner=? AND r.name=? AND NOT a.must_change_password
+            AND expires_at>CURRENT_TIMESTAMP AND (NOT ? OR t.writable))",
+        )
+        .bind(&self.id)
+        .bind(&self.user_id)
+        .bind(&self.owner)
+        .bind(&self.name)
+        .bind(write)
+        .fetch_one(&mut *db)
+        .await?;
+        Ok(current
+            && Store::git_access_in(db, &self.user_id, &self.owner, &self.name, write).await?)
+    }
+
+    pub async fn check(&self, store: &Store, write: bool) -> Result<bool, StoreError> {
+        let mut tx = store.pool.begin().await?;
+        self.valid(&mut tx, write).await
+    }
+
+    pub async fn check_receive(&self, path: &Path) -> Result<bool, StoreError> {
+        let options = SqliteConnectOptions::new().filename(path).read_only(true);
+        let mut db = SqliteConnection::connect_with(&options).await?;
+        let mut tx = db.begin().await?;
+        self.valid(&mut tx, true).await
+    }
+}
+
+pub(super) async fn password_changed(
+    db: &mut SqliteConnection,
+    user: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("INSERT INTO audit_log(event) SELECT json_object('event','git.token.reset','actor',user_id,'token_id',id)
+        FROM git_tokens WHERE user_id=?").bind(user).execute(&mut *db).await?;
+    sqlx::query("DELETE FROM git_tokens WHERE user_id=?")
+        .bind(user)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+impl Store {
+    pub async fn git_tokens(&self, user: &str) -> Result<Vec<GitToken>, StoreError> {
+        Ok(sqlx::query_as("SELECT t.id,t.title,r.owner,r.name,t.writable,t.expires_at FROM git_tokens t
+            JOIN repositories r ON r.id=t.repository_id WHERE t.user_id=? AND t.expires_at>CURRENT_TIMESTAMP
+            ORDER BY t.rowid DESC").bind(user).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn issue_git_token(
+        &self,
+        session: &str,
+        repo: &str,
+        title: &str,
+        writable: bool,
+        days: u16,
+    ) -> Result<(GitToken, String), StoreError> {
+        let title = title.trim();
+        if title.is_empty()
+            || title.chars().count() > 80
+            || title.chars().any(char::is_control)
+            || !(1..=365).contains(&days)
+        {
+            return Err(StoreError::InvalidValue("git token".into()));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (user, owner, name): (String, String, String) = sqlx::query_as(
+            "SELECT s.user_id,r.owner,r.name
+            FROM auth_sessions s JOIN auth_accounts a ON a.user_id=s.user_id JOIN repositories r ON r.id=?
+            WHERE s.token_hash=? AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password",
+        )
+        .bind(repo)
+        .bind(hash_token(session))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::Forbidden)?;
+        if !Self::git_access_in(&mut tx, &user, &owner, &name, writable).await? {
+            return Err(StoreError::Forbidden);
+        }
+        sqlx::query("DELETE FROM git_tokens WHERE user_id=? AND expires_at<=CURRENT_TIMESTAMP")
+            .bind(&user)
+            .execute(&mut *tx)
+            .await?;
+        let secret = format!("jewel_git_{}", random_token(32));
+        let token: GitToken = sqlx::query_as("INSERT OR IGNORE INTO git_tokens(id,user_id,repository_id,title,token_hash,writable,expires_at)
+            SELECT ?,?,?,?,?,?,datetime('now',?) WHERE (SELECT count(*) FROM git_tokens WHERE user_id=?)<32
+            RETURNING id,title,? AS owner,? AS name,writable,expires_at")
+            .bind(uuid::Uuid::now_v7().to_string()).bind(&user).bind(repo).bind(title).bind(hash_token(&secret))
+            .bind(writable).bind(format!("+{days} days")).bind(&user).bind(owner).bind(name)
+            .fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES(json_object('event','git.token.issue','actor',?,'token_id',?,'repository_id',?,'writable',?,'expires_at',?))")
+            .bind(user).bind(&token.id).bind(repo).bind(writable).bind(&token.expires_at).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok((token, secret))
+    }
+
+    pub async fn revoke_git_token(&self, user: &str, id: &str) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if sqlx::query("DELETE FROM git_tokens WHERE id=? AND user_id=?")
+            .bind(id)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            != 1
+        {
+            return Err(StoreError::NotFound);
+        }
+        sqlx::query("INSERT INTO audit_log(event) VALUES(json_object('event','git.token.revoke','actor',?,'token_id',?))")
+            .bind(user).bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn authenticate_git_token(
+        &self,
+        secret: &str,
+        username: Option<&str>,
+    ) -> Result<Option<GitTokenGrant>, StoreError> {
+        Ok(sqlx::query_as("SELECT t.id,t.user_id,r.owner,r.name FROM git_tokens t JOIN users u ON u.id=t.user_id
+            JOIN repositories r ON r.id=t.repository_id WHERE t.token_hash=? AND t.expires_at>CURRENT_TIMESTAMP
+            AND (? IS NULL OR u.username=?) AND u.kind='human'")
+            .bind(hash_token(secret)).bind(username).bind(username).fetch_optional(&self.pool).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn git_token_rechecks_membership_and_rejects_stale_receive_pins() -> Result<(), StoreError>
+    {
+        let path = std::env::temp_dir().join(format!("tokens-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        sqlx::raw_sql("INSERT INTO users(id,username,display_name) VALUES('u','alice','Alice');
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('u','unused',0);
+            INSERT INTO organizations(id,slug,name) VALUES('o','team','Team');
+            INSERT INTO organization_memberships VALUES('o','u','developer');
+            INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES('r','team','demo','main','private');")
+            .execute(store.pool()).await?;
+        let session = store.issue_password_session("u", "unused").await?;
+        let issue = || store.issue_git_token(&session, "r", "work", true, 1);
+        let (item, secret) = issue().await?;
+        let grant = store
+            .authenticate_git_token(&secret, Some("alice"))
+            .await?
+            .unwrap();
+        assert!(grant.check_receive(&path).await?);
+        sqlx::query("UPDATE organization_memberships SET role='reporter'")
+            .execute(store.pool())
+            .await?;
+        assert!(grant.check(&store, false).await?);
+        assert!(!grant.check_receive(&path).await?);
+        assert!(matches!(issue().await, Err(StoreError::Forbidden)));
+        sqlx::query("DELETE FROM organization_memberships")
+            .execute(store.pool())
+            .await?;
+        assert!(!grant.check(&store, false).await?);
+        sqlx::query("INSERT INTO organization_memberships VALUES('o','u','maintainer')")
+            .execute(store.pool())
+            .await?;
+        sqlx::query("UPDATE auth_accounts SET must_change_password=1")
+            .execute(store.pool())
+            .await?;
+        assert!(!grant.check_receive(&path).await?);
+        sqlx::query("UPDATE auth_accounts SET must_change_password=0")
+            .execute(store.pool())
+            .await?;
+        store.revoke_git_token("u", &item.id).await?;
+        let (_, replacement) = issue().await?;
+        assert!(!grant.check_receive(&path).await?);
+        assert!(
+            store
+                .authenticate_git_token(&replacement, None)
+                .await?
+                .unwrap()
+                .check_receive(&path)
+                .await?
+        );
+        store.revoke_session(&session).await?;
+        assert!(matches!(issue().await, Err(StoreError::Forbidden)));
+        store.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+        Ok(())
+    }
+}

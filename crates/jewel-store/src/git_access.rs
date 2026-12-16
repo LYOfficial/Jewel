@@ -84,6 +84,17 @@ impl Store {
         name: &str,
         write: bool,
     ) -> Result<bool, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::git_access_in(&mut conn, user, owner, name, write).await
+    }
+
+    pub(super) async fn git_access_in(
+        conn: &mut sqlx::SqliteConnection,
+        user: &str,
+        owner: &str,
+        name: &str,
+        write: bool,
+    ) -> Result<bool, StoreError> {
         let role: Option<String> = sqlx::query_scalar(
             "SELECT CASE
             WHEN u.is_superadmin OR (o.id IS NULL AND u.username=r.owner) THEN 'owner'
@@ -96,7 +107,7 @@ impl Store {
         .bind(user)
         .bind(owner)
         .bind(name)
-        .fetch_optional(&self.pool)
+        .fetch_optional(conn)
         .await?;
         let role = match role.as_deref() {
             Some("owner" | "admin") => Role::Owner,

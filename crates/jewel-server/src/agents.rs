@@ -259,7 +259,15 @@ async fn fetch_repo(State(endpoint): State<Endpoint>, request: Request<Body>) ->
     {
         advertise_git(endpoint.repo, "git-upload-pack", parts.headers).await
     } else if parts.method == axum::http::Method::POST {
-        git_http::rpc(endpoint.repo, "upload-pack", parts.headers, body, None).await
+        git_http::rpc(
+            endpoint.repo,
+            "upload-pack",
+            parts.headers,
+            body,
+            None,
+            None,
+        )
+        .await
     } else {
         StatusCode::BAD_REQUEST.into_response()
     }

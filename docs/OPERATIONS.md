@@ -326,6 +326,33 @@ comes online. The worker stores no repository data, API responses or
 application bundles in Cache Storage. It does not queue edits or handle
 OAuth callbacks, query URLs, or server-generated error responses.
 
+## Personal Git tokens
+
+Sign in to **Personal settings → Personal Git tokens** over HTTPS or on
+localhost. Choose a unique name, one repository, read-only or read and push,
+and 1–365 days (default 30). Each user can have 32 active tokens. Store the
+token when it appears; Jewel only saves its SHA-256 hash. If the response is
+lost, refresh the list, revoke the entry and create a new token.
+
+Copy the HTTPS URL from **Clone**. Supply your Jewel username and enter the
+token at Git's password prompt. Keep tokens out of URLs and command history.
+For multiple repositories on one host, configure Git to distinguish paths:
+
+```sh
+git -c credential.useHttpPath=true clone https://forge.example/git/alice/demo.git
+git -C demo config credential.useHttpPath true
+```
+
+The token also works as a Bearer credential on the repository's Git Smart
+HTTP endpoints only. It grants no browser or REST API access. Pushes retain
+branch protections and use the owner's existing push workflow grants. Jewel
+checks current access at the request, after staging its body and again in
+`pre-receive` before accepting a push. Revocation does not interrupt an
+already streaming fetch or undo a push past the final check. Removing access
+blocks use while the permission is absent; revoke the token to retire it
+permanently. Signing out ends the browser session; changing the account
+password revokes all its personal Git tokens.
+
 ## Git over SSH
 
 Git SSH is off by default. Use a dedicated persistent OpenSSH host key,

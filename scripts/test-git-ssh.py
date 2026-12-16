@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Use stock Git and OpenSSH with ephemeral, pinned keys and an isolated Jewel."""
+import base64
 import gzip
 import hashlib
 import json
@@ -8,16 +9,146 @@ from contextlib import closing
 from pathlib import Path
 import runpy
 import secrets
+import socket
 import sqlite3
 import subprocess
 import tempfile
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
 fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
 api = fixture['api']
+
+
+def personal_tokens(data, admin, repository, root, http, sha, git):
+    request = dict(title='laptop', repository_id=repository, writable=False, days=30)
+    api('git-tokens', request, fixture['STATIC'], 403)
+    api('git-tokens', token=fixture['STATIC'], status=403)
+    for extra in (dict(days=0), dict(days=366), dict(title='   '), dict(title='line\nbreak')):
+        api('git-tokens', dict(request, **extra), admin, 400)
+    issued = api('git-tokens', request, admin, 201)
+    read = issued['token']
+    api('git-tokens', request, admin, 409)
+    api('bootstrap', token=read, status=401)
+    api('git-tokens', request, read, 401)
+    api('git-tokens', token=read, status=401)
+    assert api('git-tokens', token=admin)['items'] == [issued['item']]
+    assert set(issued['item']) == {'id', 'title', 'owner', 'name', 'writable', 'expires_at'}
+    other = api('repositories', dict(owner='admin', name='other-private'), admin, 201)['repository']
+    assert other['id'] != repository
+
+    def basic(user, token):
+        return 'Basic ' + base64.b64encode((user + ':' + token).encode()).decode()
+
+    def call(auth, status, path='/info/refs?service=git-upload-pack', body=None, url=http):
+        req = Request(url + path, body, {'Authorization': auth})
+        try:
+            response = urlopen(req, timeout=15)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            assert response.status == status, (response.status, status)
+            if status == 401:
+                assert response.headers['WWW-Authenticate'].startswith('Basic ')
+            assert 'no-store' in response.headers['Cache-Control']
+
+    call(basic('admin', admin), 401)
+    call(basic('other', read), 401)
+    call('Bearer ' + read, 200)
+    call('Bearer ' + read, 403, url=http.replace('demo.git', 'other-private.git'))
+    call('Bearer ' + read, 403, '/info/refs?service=git-upload-pack&service=git-receive-pack')
+    call('Bearer ' + read, 403, '/git-receive-pack', b'0000')
+    write = api('git-tokens', dict(request, title='writer', writable=True), admin, 201)
+
+    # Stock Git first receives a 401 challenge. Supply the secret only through
+    # the disposable helper's environment and disable all host credential stores.
+    def client(token, *args, fail=False):
+        helper = '!f() { if test "$1" = get; then echo username=admin; echo "password=$JEWEL_TEST_TOKEN"; fi; }; f'
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='0', JEWEL_TEST_TOKEN=token)
+        proc = subprocess.run(['git', '-c', 'credential.helper=', '-c', 'credential.helper=' + helper, *args],
+                              cwd=root, env=env, capture_output=True, timeout=30)
+        assert fail == bool(proc.returncode), (args, proc.returncode)
+        return proc.stdout
+
+    client(read, 'clone', '-q', http, 'via-token')
+    assert git('-C', 'via-token', 'rev-parse', 'HEAD').strip() == sha
+    assert b'refs/jewel/' not in client(read, 'ls-remote', http)
+    client(read, 'push', http, 'HEAD:refs/heads/token-test', fail=True)
+    client(write['token'], 'push', http, 'HEAD:refs/heads/token-test')
+    client(write['token'], 'push', http, ':refs/heads/trunk', fail=True)
+    client(write['token'], 'push', http, ':refs/heads/token-test')
+    revoke = 'git-tokens/' + write['item']['id'] + '/revoke'
+    # Hyper sends 100 Continue only once the handler starts reading the body.
+    # Revoke between authentication and the end of the client's upload.
+    url = urlsplit(http)
+    with socket.create_connection((url.hostname, url.port), timeout=15) as sock, sock.makefile('rb') as stream:
+        sock.sendall((f'POST {url.path}/git-receive-pack HTTP/1.1\r\nHost: {url.netloc}\r\n'
+                      f'Authorization: Bearer {write["token"]}\r\nContent-Length: 4\r\n'
+                      'Expect: 100-continue\r\nConnection: close\r\n\r\n').encode())
+        assert stream.readline().startswith(b'HTTP/1.1 100 ')
+        while stream.readline().strip():
+            pass
+        api(revoke, {}, admin, 204)
+        sock.sendall(b'0000')
+        assert stream.readline().startswith(b'HTTP/1.1 403 ')
+    api(revoke, {}, admin, 404)
+    call(basic('admin', write['token']), 401)
+    # A later race: pause the private fixture's hook after Git unpacked the
+    # objects. A same-name replacement must not revive the old receive pin.
+    pending = api('git-tokens', dict(request, title='writer', writable=True), admin, 201)
+    hook = max(data.glob('.receive-*'), key=lambda p: p.stat().st_mtime_ns) / 'capacity-only/pre-receive'
+    bare = data / 'repos/admin/demo.git'
+    original = hook.read_bytes()
+    marker = bare / 'token-test-waiting'
+    target = 'refs/heads/token-revoked'
+    before = git('rev-parse', 'HEAD').strip()
+    git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '--allow-empty', '-qm', 'revoked')
+    candidate = git('rev-parse', 'HEAD').strip()
+    try:
+        hook.write_bytes(original.replace(b'exec ', b'touch token-test-waiting\nwhile test -f token-test-waiting; do sleep .1; done\nexec '))
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraHeader',
+                   GIT_CONFIG_VALUE_0='Authorization: Bearer ' + pending['token'])
+        with subprocess.Popen(['git', 'push', http, 'HEAD:' + target], cwd=root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                deadline = time.monotonic() + 15
+                while not marker.exists():
+                    assert proc.poll() is None and time.monotonic() < deadline
+                    time.sleep(.05)
+                api('git-tokens/' + pending['item']['id'] + '/revoke', {}, admin, 204)
+                newer = api('git-tokens', dict(request, title='writer', writable=True), admin, 201)
+                marker.unlink()
+                _, stderr = proc.communicate(timeout=20)
+                assert proc.returncode and b'pre-receive hook declined' in stderr
+            finally:
+                marker.unlink(missing_ok=True)
+                if proc.poll() is None:
+                    proc.kill()
+        git('-C', bare, 'show-ref', '--verify', '--quiet', target, fail=True)
+        git('-C', bare, 'cat-file', '-e', candidate.decode(), fail=True)
+        assert not list((bare / 'objects').glob('incoming-*'))
+        api('git-tokens/' + newer['item']['id'] + '/revoke', {}, admin, 204)
+    finally:
+        hook.write_bytes(original)
+        git('update-ref', 'HEAD', before.decode(), candidate.decode())
+    print('Personal Git tokens: mid-upload revocation and post-unpack replacement rejected, quarantine cleaned OK')
+    with closing(sqlite3.connect(data / 'jewel.db')) as db, db:
+        assert db.execute('SELECT token_hash FROM git_tokens').fetchone()[0] == hashlib.sha256(read.encode()).hexdigest()
+        db.execute('UPDATE git_tokens SET expires_at=CURRENT_TIMESTAMP')
+    call(basic('admin', read), 401)
+    assert not api('git-tokens', token=admin)['items']
+    replacement = api('git-tokens', request, admin, 201)
+    api('git-tokens/' + issued['item']['id'] + '/revoke', {}, admin, 404)
+    call('Bearer ' + replacement['token'], 200)
+    api('auth/change-password', dict(username='admin', password=secrets.token_hex(20)), admin)
+    call('Bearer ' + replacement['token'], 401)
+    for path in [data / 'server.log', *data.glob('jewel.db*'), root / 'via-token/.git/config']:
+        raw = path.read_bytes()
+        assert not any(t.encode() in raw for t in (read, write['token'], pending['token'], newer['token'], replacement['token']))
+    print('Personal Git tokens: Basic clone, Bearer, single repository, scope, protected refs, revoke, expiry and reset OK')
 
 
 def exercise(root):
@@ -42,7 +173,7 @@ def exercise(root):
 
         remote = f'ssh://git@127.0.0.1:{port}/admin/demo.git'
         http = api.__globals__['base'] + '/git/admin/demo.git'
-        api('repositories', dict(owner='admin', name='demo', default_branch='trunk'), admin, 201)
+        repository = api('repositories', dict(owner='admin', name='demo', default_branch='trunk'), admin, 201)['repository']
         git('ls-remote', remote, fail=True)
         body = dict(title='demo', public_key=key.with_suffix('.pub').read_text())
         api('git-keys', body, fixture['STATIC'], 403)
@@ -81,6 +212,7 @@ jobs:
         sha = git('rev-parse', 'HEAD').strip()
         bare = data / 'repos/admin/demo.git'
         git('-C', bare, 'update-ref', 'refs/jewel/runs/hidden', sha.decode())
+        personal_tokens(data, admin, repository['id'], root, http, sha, git)
         git('clone', '-q', remote, 'via-ssh')
         git('clone', '-q', http, 'via-http')
         for clone in ('via-ssh', 'via-http'):
@@ -225,6 +357,7 @@ jobs:
         api(pushes, dict(body, revision='0'*40), admin, 409)
         api(pushes, dict(body, commands=['true']), admin, 422)
         grant = api(pushes, body, admin, 201)
+        git_token = api('git-tokens', dict(title='workflow', repository_id=repository['id'], writable=True, days=1), admin, 201)
         api(pushes, body, admin, 409)
 
         def commit(*files):
@@ -284,8 +417,14 @@ jobs:
         outcome(excluded, 'filtered')
         git('mv', 'first.py', 'first.txt')
         rename = commit('first.txt')
-        git('push', http, spec)
+        env['GIT_CONFIG_VALUE_0'] = 'Authorization: Bearer ' + git_token['token']
+        try:
+            git('push', http, spec)
+        finally:
+            env['GIT_CONFIG_VALUE_0'] = 'Authorization: Bearer ' + admin
         outcome(rename, 'queued')
+        api('git-tokens/' + git_token['item']['id'] + '/revoke', {}, admin, 204)
+        print('Personal Git tokens: persisted across restart and dispatched the owner’s authorized push workflow OK')
         git('push', http, ':refs/heads/' + branch)
         git('push', remote, 'HEAD:refs/replace/' + sha.decode(), fail=True)
         jobs = api(f'runs/{run}/jobs', token=admin)['items']

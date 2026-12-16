@@ -2113,6 +2113,48 @@ def check_workflow_values(directory, page, admin, user, repo):
     print('Workflow vault: three scopes, three locales, write-only values, stale edits, revocation and audit OK')
 
 
+def check_git_tokens(member, base, repository, user, manager):
+    endpoint = base + '/api/v1/git-tokens'
+    api('git-tokens', dict(title='wrong', repository_id=repository, writable=False, days=30), manager, 403)
+    member.goto(base + '/#/settings')
+    member.reload()
+    card = member.locator('section').filter(has=member.get_by_text(m['gitTokens'], exact=True))
+    card.get_by_role('button', name=m['gitTokenAdd']).click()
+    expect(card.locator('[name=access]')).to_have_value('read')
+    expect(card.locator('[name=days]')).to_have_value('30')
+    card.locator('[name=title]').fill('移动终端')
+    card.locator('[name=repository]').select_option(repository)
+    card.locator('[name=days]').fill('7')
+    with member.expect_response(endpoint) as response:
+        card.get_by_role('button', name=m['gitTokenCreate']).click()
+    assert response.value.status == 201 and 'no-store' in response.value.headers['cache-control']
+    issued = response.value.json()
+    assert issued['token'].startswith('jewel_git_') and not issued['item']['writable']
+    assert card.locator('code').inner_text() == issued['token']
+    assert issued['token'] not in member.evaluate('JSON.stringify([localStorage,sessionStorage,location.href])')
+    assert not api('git-tokens', token=manager)['items']
+    api('git-tokens/' + issued['item']['id'] + '/revoke', {}, manager, 404)
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        member.locator('select:has(option[value="zh-TW"])').select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        expect(member.get_by_text(messages['gitTokenOnce'].format('alice'))).to_be_visible()
+        assert member.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    card.get_by_role('button', name=m['done'], exact=True).click()
+    expect(card.locator('code')).to_have_count(0)
+    member.reload()
+    expect(card.get_by_text('移动终端', exact=True)).to_be_visible()
+    expect(card.locator('code')).to_have_count(0)
+    remove = card.get_by_role('button', name=m['gitTokenRevoke'])
+    member.once('dialog', lambda d: d.dismiss())
+    remove.click()
+    assert api('git-tokens', token=user)['items'] == [issued['item']]
+    member.once('dialog', lambda d: d.accept())
+    remove.click()
+    expect(remove).to_have_count(0)
+    assert not api('git-tokens', token=user)['items']
+    print('Personal Git tokens: mobile, three locales, one-time display, owner isolation, cancel and revoke OK')
+
+
 def exercise(directory, admin, password, browser):
     base = api.__globals__['base']
     static = fixture['STATIC']
@@ -2189,6 +2231,7 @@ def exercise(directory, admin, password, browser):
     snapshot = api('bootstrap', token=user)
     assert all(snapshot[k] == [] for k in ('models', 'users', 'organizations', 'servers'))
     assert [r['owner'] for r in snapshot['repositories']] == ['alice']
+    check_git_tokens(member, base, snapshot['repositories'][0]['id'], user, manager)
     check_workflow_values(directory, page, admin, user, snapshot['repositories'][0]['id'])
     with urlopen(Request(base + '/api/v1/repositories/alice/demo/models', json.dumps(dict(coder=model)).encode(),
                          {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + admin}, method='PUT')) as r:

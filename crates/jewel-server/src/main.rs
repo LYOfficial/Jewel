@@ -61,6 +61,7 @@ mod doctor;
 mod enrollment;
 mod git_http;
 mod git_ssh;
+mod git_tokens;
 mod imports;
 mod logging;
 mod login;
@@ -221,6 +222,11 @@ async fn serve() -> Result<()> {
         .route("/api/v1/auth/me", get(auth_me))
         .route("/api/v1/git-keys", get(git_ssh::list).post(git_ssh::add))
         .route("/api/v1/git-keys/{id}/remove", post(git_ssh::remove))
+        .route(
+            "/api/v1/git-tokens",
+            get(git_tokens::list).post(git_tokens::issue),
+        )
+        .route("/api/v1/git-tokens/{id}/revoke", post(git_tokens::revoke))
         .route(
             "/api/v1/ssh-keys",
             get(enrollment::list_keys).post(enrollment::save_key),
@@ -616,6 +622,14 @@ async fn require_api_token(
                 None
             };
             let session_token_valid = session_auth.is_some();
+            let git = request.uri().path().starts_with("/git/");
+            if git && !static_token_valid && !session_token_valid {
+                if let Some(grant) = git_tokens::authenticate(&store, request.headers()).await {
+                    let actor = grant.user_id.clone();
+                    request.extensions_mut().insert(grant);
+                    return jewel_store::with_request_actor(actor, next.run(request)).await;
+                }
+            }
             let git_token_valid = if request.uri().path().starts_with("/git/")
                 && ((request.method() == axum::http::Method::POST
                     && request.uri().path().ends_with("/git-upload-pack"))
@@ -674,7 +688,14 @@ async fn require_api_token(
             {
                 return (
                     StatusCode::UNAUTHORIZED,
-                    [(header::WWW_AUTHENTICATE, "Bearer")],
+                    [(
+                        header::WWW_AUTHENTICATE,
+                        if git {
+                            "Basic realm=\"Jewel Git\""
+                        } else {
+                            "Bearer"
+                        },
+                    )],
                     Json(json!({ "error": "authentication required" })),
                 )
                     .into_response();
@@ -1131,13 +1152,21 @@ async fn git_dispatch(
         _ => return git_error(StatusCode::NOT_FOUND),
     };
     let (request_parts, body) = request.into_parts();
+    let write = action == "git-receive-pack"
+        || (action == "info/refs" && request_parts.uri.query() != Some("service=git-upload-pack"));
+    let grant = request_parts.extensions.get::<jewel_store::GitTokenGrant>();
+    if let Some(token) = grant {
+        if token.owner != owner
+            || token.name != repo
+            || !token.check(&store, write).await.unwrap_or(false)
+        {
+            return git_error(StatusCode::FORBIDDEN);
+        }
+    }
     if let Some(auth) = request_parts
         .extensions
         .get::<jewel_store::AuthUserRecord>()
     {
-        let write = action == "git-receive-pack"
-            || (action == "info/refs"
-                && request_parts.uri.query() != Some("service=git-upload-pack"));
         if !store
             .git_access(&auth.user.id, &owner, &repo, write)
             .await
@@ -1175,19 +1204,29 @@ async fn git_dispatch(
     } else {
         "upload-pack"
     };
-    let hook = if let Some(user) = request_parts
+    let hook = if let Some(actor) = request_parts
         .extensions
         .get::<jewel_store::AuthUserRecord>()
+        .map(|auth| &auth.user.id)
+        .or_else(|| grant.map(|token| &token.user_id))
         .filter(|_| command == "receive-pack")
     {
-        match pushes::Hook::load(&store, &owner, &repo, &user.user.id, "http").await {
+        match pushes::Hook::load(&store, &owner, &repo, actor, "http").await {
             Ok(hook) => hook,
             Err(_) => return git_error(StatusCode::INTERNAL_SERVER_ERROR),
         }
     } else {
         None
     };
-    git_http::rpc(path, command, request_parts.headers, body, hook).await
+    git_http::rpc(
+        path,
+        command,
+        request_parts.headers,
+        body,
+        hook,
+        grant.map(|g| (&store, g)),
+    )
+    .await
 }
 
 fn git_error(status: StatusCode) -> Response {

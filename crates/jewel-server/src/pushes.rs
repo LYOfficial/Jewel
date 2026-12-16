@@ -124,6 +124,7 @@ impl Hook {
                 "JEWEL_RECEIVE_RESERVE",
                 (config::get().data.reserve_mib << 20).to_string(),
             )
+            .env_remove("JEWEL_RECEIVE_TOKEN_PIN")
             .env_remove("JEWEL_RECEIVE_GRANTS");
         if let Some(grant) = grant {
             git.env("JEWEL_RECEIVE_GRANTS", grant.ids.join(","))
@@ -160,6 +161,14 @@ pub(super) async fn receive() -> Result<()> {
         Some("capacity") => {
             std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
             let db = PathBuf::from(env::var_os("JEWEL_RECEIVE_DB").context("missing database")?);
+            if let Some(pin) = env::var_os("JEWEL_RECEIVE_TOKEN_PIN") {
+                let token: jewel_store::GitTokenGrant =
+                    serde_json::from_str(pin.to_str().context("invalid token pin")?)?;
+                anyhow::ensure!(
+                    token.check_receive(&db).await?,
+                    "Git token no longer authorized"
+                );
+            }
             let reserve = env::var("JEWEL_RECEIVE_RESERVE")?.parse()?;
             let root = db.parent().context("missing data root")?;
             if data_disk::push_space(root, &env::current_dir()?, reserve).is_none() {

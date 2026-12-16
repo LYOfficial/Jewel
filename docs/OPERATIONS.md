@@ -897,6 +897,12 @@ The snapshot limit is 10 MiB of uncompressed objects and 32,768 objects; the
 resulting tar must still fit 64 MiB. Both transports supply the same verified
 tar to the configured commands. The commands are responsible for local builds.
 
+**Auto** lets a human superadmin compare both encodings before binding. The
+preview selects Git only if its cold-cache transfer estimate is strictly lower.
+Without a usable sample, node support or a small enough Git snapshot it uses
+relay. Check the selected method and its file scope before binding. Refresh to
+compare again after a new probe. The choice stays fixed through merge and retry.
+
 The node keeps one shallow bundle and checksum per repository under
 `~/.jewel/git-build/cache`. Don't remove these or `git-build/incoming` during
 transfers. A damaged cache is ignored on the next new deployment. If a pinned

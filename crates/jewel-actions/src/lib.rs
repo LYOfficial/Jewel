@@ -795,24 +795,26 @@ fn validate_commands(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
 pub enum TransportStrategy {
-    Registry,
     GitBuild,
+    #[default]
     Relay,
 }
 
-pub fn choose_transport(
-    bytes: u64,
-    round_trip_ms: u32,
-    throughput_bytes_per_second: u64,
-) -> TransportStrategy {
-    if bytes >= 50 * 1024 * 1024 && throughput_bytes_per_second > 0 {
-        TransportStrategy::Registry
-    } else if bytes <= 10 * 1024 * 1024 && round_trip_ms <= 250 {
-        TransportStrategy::GitBuild
-    } else {
-        TransportStrategy::Relay
+impl TransportStrategy {
+    pub fn is_relay(&self) -> bool {
+        *self == Self::Relay
+    }
+}
+
+/// Compare cold-cache estimates from the actual transport encoders. A tie
+/// favors the archive, which does not expose export-ignored Git objects.
+pub fn choose_transport(relay_ms: u64, git_ms: Option<u64>) -> TransportStrategy {
+    match git_ms {
+        Some(ms) if ms < relay_ms => TransportStrategy::GitBuild,
+        _ => TransportStrategy::Relay,
     }
 }
 
@@ -871,11 +873,6 @@ mod tests {
             &["src/*.rs".into()],
             &["src/lib.rs".into()]
         ));
-        assert_eq!(choose_transport(100, 30, 1000), TransportStrategy::GitBuild);
-        assert_eq!(
-            choose_transport(100 * 1024 * 1024, 300, 1000),
-            TransportStrategy::Registry
-        );
     }
 
     #[test]

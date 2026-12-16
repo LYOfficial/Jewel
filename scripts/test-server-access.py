@@ -2258,10 +2258,13 @@ def exercise(directory, admin, password, browser):
     api(preview_path, dict(server_id=worker), admin, 409)
     api(preview_path, dict(server_id=target, revision='main'), user, 422)
     git_request = dict(server_id=target, transport='git-build')
+    auto = dict(server_id=target, transport='auto')
+    api(preview_path, auto, user, 403)
     api(preview_path, git_request, user, 403)
     api(preview_path, git_request, admin, 409)
     api(preview_path, dict(server_id=target, transport='other'), admin, 422)
     plan = api(preview_path, dict(server_id=target), user)
+    assert api(preview_path, auto, admin) == plan
     pin = plan['expected']
     assert pin == dict(branch='main', server_id=target,
                        revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip(),
@@ -2273,7 +2276,7 @@ def exercise(directory, admin, password, browser):
     for key in pin:
         stale = dict(pin, **{key: 'other'})
         assert api(path + '/release', dict(server_id=target, expected=stale), user, 409)['error'] == 'release_preview_changed'
-    for malformed in [None, {}, dict(pin, strategy='script')]:
+    for malformed in [None, {}, dict(pin, strategy='script'), dict(pin, transport='auto')]:
         api(path + '/release', dict(server_id=target, expected=malformed), user, 422)
     api(path + '/release', token=admin, status=404)
     # A real binding, with the previous job assignment in the disposable fixture.
@@ -2290,6 +2293,11 @@ def exercise(directory, admin, password, browser):
     assert git_preview['expected'] == dict(pin, transport='git-build') and git_preview['archive_bytes'] == plan['archive_bytes']
     git_estimate = git_preview['estimate']
     assert git_estimate['estimate_ms'] == 800 + (git_estimate['wire_bytes']+9)//10
+    picked = api(preview_path, auto, admin)
+    assert picked['expected'] == pin and picked['transport'] == 'relay'
+    costs = picked['estimate']['comparison']
+    assert costs['relay']['estimate_ms'] == picked['estimate']['estimate_ms'] < costs['git-build']['estimate_ms']
+    assert costs['git-build']['estimate_ms'] == git_estimate['estimate_ms']
     api(path + '/release', dict(server_id=target, expected=git_preview['expected']), user, 403)
     expect(placement.get_by_label(m['releaseTransport'])).to_have_count(0)
     git_page = page.context.new_page()
@@ -2297,6 +2305,8 @@ def exercise(directory, admin, password, browser):
     git_page.goto(base + '/#/run/' + run)
     git_page.get_by_label(m['selectDeployTarget']).select_option(target)
     selector = git_page.locator('select:has(option[value="git-build"])')
+    selector.select_option('auto')
+    expect(git_page.get_by_role('region', name=m['releasePreview'])).to_contain_text(m['relayTransport'])
     selector.select_option('git-build')
     for lang in ('en', 'zh-TW', 'zh-CN'):
         labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
@@ -2314,6 +2324,7 @@ def exercise(directory, admin, password, browser):
     estimate = refreshed.value.json()['estimate']
     assert 0 < estimate['wire_bytes'] < plan['archive_bytes']
     assert estimate['estimate_ms'] == 200 + (estimate['wire_bytes']+9)//10
+    assert costs['relay']['wire_bytes'] == estimate['wire_bytes']
     for lang in ('en', 'zh-TW', 'zh-CN'):
         labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         placement.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
@@ -2322,10 +2333,18 @@ def exercise(directory, admin, password, browser):
         expect(summary).to_contain_text(pin['revision'][:12])
         expect(summary).to_contain_text(labels['releaseEstimate'].split('{0}')[0])
         assert placement.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    # Even an unrelated new commit must invalidate what was displayed.
-    for args in [('-c', 'user.name=Demo', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-qm', 'move'),
+    # Incompressible content changes the winner on the same link. The old
+    # preview must still be rejected even though the release config is identical.
+    (source / 'payload.bin').write_bytes(secrets.token_bytes(32768))
+    for args in [('add', 'payload.bin'), ('-c', 'user.name=Demo', '-c', 'user.email=test@example.org', 'commit', '-qm', 'move'),
                  ('push', '-q', directory / 'repos/alice/demo.git', 'main')]:
         subprocess.run(['git', *args], cwd=source, check=True)
+    picked = api(preview_path, auto, admin)
+    assert picked['expected']['transport'] == picked['transport'] == 'git-build'
+    costs = picked['estimate']['comparison']
+    assert costs['git-build']['estimate_ms'] == picked['estimate']['estimate_ms'] < costs['relay']['estimate_ms']
+    api(path + '/release', dict(server_id=target, expected=picked['expected']), user, 403)
+    print('Automatic SSH/Git selection: missing probe, real wire costs, opposite winners, concrete pins and authority OK')
     submit = placement.get_by_role('button', name=m['bindDeployTarget'])
     with placement.expect_response(base + '/api/v1/' + path + '/release') as rejected:
         submit.click()

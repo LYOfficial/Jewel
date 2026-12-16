@@ -1,24 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Deliver reviewed commits to a pinned deployment target and reconcile its journal.
 use super::*;
+use jewel_actions::{choose_transport, TransportStrategy as Transport};
 use jewel_node::{ArtifactPutChunkResponse, DeploymentJournal, RELAY_CHUNK};
 use jewel_store::{DeploymentRecord, ManagedRelease, RelayUpdate, ReleaseOutcome};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 mod git_build;
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+// Auto is only a preview request. A binding always authorizes one concrete transport.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
-enum Transport {
+enum Preference {
     #[default]
     Relay,
     GitBuild,
-}
-
-impl Transport {
-    fn legacy(&self) -> bool {
-        *self == Self::Relay
-    }
+    Auto,
 }
 
 const CONFIG: &str = ".jewel/jewel.yml";
@@ -37,7 +34,7 @@ pub(super) struct BindRelease {
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct ReleasePin {
-    #[serde(default, skip_serializing_if = "Transport::legacy")]
+    #[serde(default, skip_serializing_if = "Transport::is_relay")]
     transport: Transport,
     server_id: String,
     branch: String,
@@ -55,7 +52,7 @@ fn expected_pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Release
 pub(super) struct Preview {
     server_id: String,
     #[serde(default)]
-    transport: Transport,
+    transport: Preference,
 }
 
 #[derive(Deserialize)]
@@ -223,6 +220,77 @@ async fn source(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
 }
 
+#[derive(Clone, Copy, Serialize)]
+struct WireCost {
+    wire_bytes: usize,
+    estimate_ms: u64,
+}
+
+async fn preview_costs(
+    source: &Source,
+    preference: Preference,
+    git_capable: bool,
+    link: Option<relay::Link>,
+    probed_at: Option<String>,
+    slot: tokio::sync::SemaphorePermit<'static>,
+) -> Result<(usize, Transport, Option<serde_json::Value>)> {
+    let revision = &source.pin.revision;
+    let mut archive = archive(source.repo.clone(), revision).await?;
+    let size = archive.len();
+    let forced = preference == Preference::GitBuild;
+    let compare = preference == Preference::Auto && git_capable && link.is_some();
+    let git = if forced || compare {
+        match git_build::bundle(&source.repo, revision, None).await {
+            Ok(bundle) => link.as_ref().map(|link| WireCost {
+                wire_bytes: bundle.len(),
+                estimate_ms: git_build::estimate_ms(link, &bundle),
+            }),
+            Err(err) if compare && err.is::<ArchiveTooLarge>() => None,
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+    let Some(link) = link else {
+        return Ok((size, source.pin.transport, None));
+    };
+    // Retain the permit through compression even if the HTTP client disconnects.
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let (transport, cost, comparison) = if forced {
+            (
+                Transport::GitBuild,
+                git.context("missing Git estimate")?,
+                None,
+            )
+        } else {
+            let hash = digest(&archive);
+            let chunks = relay::prepare_chunks(&mut archive, &hash, 0, &link)?;
+            let relay = WireCost {
+                wire_bytes: chunks.iter().map(|chunk| chunk.wire_bytes).sum(),
+                estimate_ms: chunks.iter().map(|chunk| chunk.estimate_ms).sum(),
+            };
+            let transport = choose_transport(relay.estimate_ms, git.map(|g| g.estimate_ms));
+            let cost = match transport {
+                Transport::Relay => relay,
+                Transport::GitBuild => git.context("missing Git estimate")?,
+            };
+            (
+                transport,
+                cost,
+                git.map(|git| json!({"relay":relay,"git-build":git})),
+            )
+        };
+        let mut estimate = json!({"link":link, "probed_at":probed_at,
+            "wire_bytes":cost.wire_bytes, "estimate_ms":cost.estimate_ms});
+        if let Some(costs) = comparison {
+            estimate["comparison"] = costs;
+        }
+        Ok((size, transport, Some(estimate)))
+    })
+    .await?
+}
+
 pub(super) async fn preview(
     State(store): State<Store>,
     Path(run): Path<String>,
@@ -238,19 +306,19 @@ pub(super) async fn preview(
         .server(&request.server_id)
         .await
         .map_err(store_error)?;
-    if request.transport == Transport::GitBuild {
-        if !actor.is_superadmin || actor.user.kind != "human" {
-            return Err(store_error(StoreError::Forbidden));
-        }
-        if !target
-            .last_probe
-            .as_ref()
-            .is_some_and(|p| p["node"]["git_build"] == 1)
-        {
-            return Err(store_error(StoreError::InvalidTransition(
-                "git_build_unavailable".into(),
-            )));
-        }
+    if request.transport != Preference::Relay
+        && (!actor.is_superadmin || actor.user.kind != "human")
+    {
+        return Err(store_error(StoreError::Forbidden));
+    }
+    let git_capable = target
+        .last_probe
+        .as_ref()
+        .is_some_and(|p| p["node"]["git_build"] == 1);
+    if request.transport == Preference::GitBuild && !git_capable {
+        return Err(store_error(StoreError::InvalidTransition(
+            "git_build_unavailable".into(),
+        )));
     }
     if target.status != "ready" || target.role != "deploy" || target.host_key_confirmed != 1 {
         return Err(store_error(StoreError::InvalidTransition(
@@ -260,19 +328,27 @@ pub(super) async fn preview(
     let slot = SLOTS
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS.into_response())?;
-    let Source { repo, pin, plan } =
-        source(&store, &run, request.server_id, None, request.transport).await?;
-    let (archive_bytes, data) = timeout(Duration::from_secs(30), async {
-        let data = archive(repo.clone(), &pin.revision).await?;
-        let size = data.len();
-        let wire = if request.transport == Transport::GitBuild {
-            drop(data);
-            git_build::bundle(&repo, &pin.revision, None).await?
-        } else {
-            data
-        };
-        Ok::<_, anyhow::Error>((size, wire))
-    })
+    let initial = if request.transport == Preference::GitBuild {
+        Transport::GitBuild
+    } else {
+        Transport::Relay
+    };
+    let source = source(&store, &run, request.server_id, None, initial).await?;
+    let link = target
+        .last_probe
+        .as_ref()
+        .and_then(|p| relay::Link::from_probe(&p["link"], config::get().relay.bytes_per_second));
+    let (archive_bytes, transport, estimate) = timeout(
+        Duration::from_secs(30),
+        preview_costs(
+            &source,
+            request.transport,
+            git_capable,
+            link,
+            target.probed_at,
+            slot,
+        ),
+    )
     .await
     .map_err(|_| StatusCode::GATEWAY_TIMEOUT.into_response())?
     .map_err(|err| {
@@ -282,40 +358,15 @@ pub(super) async fn preview(
             StatusCode::BAD_GATEWAY.into_response()
         }
     })?;
-    let link = target
-        .last_probe
-        .as_ref()
-        .and_then(|p| relay::Link::from_probe(&p["link"], config::get().relay.bytes_per_second));
-    let estimate = if let Some(link) = link {
-        // Use the actual wire encoder, assuming a cold target. No credentials,
-        // SSH connection, artifact or deployment is created by a preview.
-        Some(
-            tokio::task::spawn_blocking(move || {
-                let _slot = slot;
-                if request.transport==Transport::GitBuild {
-                    return Ok(json!({"link":link,"probed_at":target.probed_at,"wire_bytes":data.len(),"estimate_ms":git_build::estimate_ms(&link,&data)}));
-                }
-                let mut data = data;
-                let hash = digest(&data);
-                let chunks = relay::prepare_chunks(&mut data, &hash, 0, &link)?;
-                Ok::<_, anyhow::Error>(json!({"link":link, "probed_at":target.probed_at,
-                "wire_bytes":chunks.iter().map(|chunk| chunk.wire_bytes).sum::<usize>(),
-                "estimate_ms":chunks.iter().map(|chunk| chunk.estimate_ms).sum::<u64>()}))
-            })
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?,
-        )
-    } else {
-        None
-    };
+    let Source { mut pin, plan, .. } = source;
+    pin.transport = transport;
     authorize(&store, &run, &pin.server_id, &actor)
         .await
         .map_err(store_error)?;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(json!({
         "expected":pin, "strategy":plan.strategy, "require_approval":plan.require_approval,
         "timeout_seconds":plan.timeout_seconds, "steps":plan.steps.len(), "rollback_steps":plan.rollback_steps.len(),
-        "transport":request.transport, "archive_bytes":archive_bytes, "estimate":estimate
+        "transport":transport, "archive_bytes":archive_bytes, "estimate":estimate
     }))).into_response())
 }
 

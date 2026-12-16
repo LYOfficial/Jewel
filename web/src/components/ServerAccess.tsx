@@ -224,6 +224,7 @@ type Target = {
   last_probe?: { node?: { git_build?: number } } | null;
 };
 type Transport = "relay" | "git-build";
+type Preference = Transport | "auto";
 type Binding = { server_id: string; deployment_id?: string | null; require_approval: boolean; transport: Transport };
 type ReleasePreview = {
   expected: { server_id: string; branch: string; revision: string; config_digest: string; transport?: Transport };
@@ -239,10 +240,11 @@ type ReleasePreview = {
     probed_at: string;
     wire_bytes: number;
     estimate_ms: number;
+    comparison?: Record<Transport, { wire_bytes: number; estimate_ms: number }>;
   };
 };
 
-function ReleaseSummary({ plan }: { plan: ReleasePreview }) {
+function ReleaseSummary({ plan, auto }: { plan: ReleasePreview; auto: boolean }) {
   const { tr, time, locale } = useLanguage();
   const { expected, estimate } = plan;
   const format = (n: number) => n.toLocaleString(locale, { maximumFractionDigits: 2 });
@@ -262,6 +264,18 @@ function ReleaseSummary({ plan }: { plan: ReleasePreview }) {
         </code>
       </div>
       <p>{tr("releasePlanCounts", plan.steps, plan.rollback_steps, format(plan.timeout_seconds))}</p>
+      {auto && (
+        <p role="status" className="font-semibold text-[var(--text)]">
+          {estimate?.comparison
+            ? tr(
+                "transportComparison",
+                tr(plan.transport === "git-build" ? "gitTransport" : "relayTransport"),
+                format(estimate.comparison.relay.estimate_ms),
+                format(estimate.comparison["git-build"].estimate_ms),
+              )
+            : tr("transportFallback")}
+        </p>
+      )}
       <p>{tr(plan.transport === "git-build" ? "gitArchive" : "releaseArchive", format(plan.archive_bytes))}</p>
       {estimate ? (
         <>
@@ -303,7 +317,7 @@ export function ReleaseTarget({
   const url = `/api/v1/runs/${encodeURIComponent(run)}/release`;
   const [bound, setBound] = useState<Binding | null>();
   const [target, setTarget] = useState("");
-  const [transport, setTransport] = useState<Transport>("relay");
+  const [transport, setTransport] = useState<Preference>("relay");
   const [approval, setApproval] = useState(false);
   const [preview, setPreview] = useState<ReleasePreview>();
   const [refresh, setRefresh] = useState(0);
@@ -343,8 +357,10 @@ export function ReleaseTarget({
           data.expected?.server_id !== target ||
           !data.expected.revision ||
           !data.expected.config_digest ||
-          data.transport !== transport ||
-          (data.expected.transport ?? "relay") !== transport
+          (transport !== "auto" && data.transport !== transport) ||
+          (data.transport !== "relay" && data.transport !== "git-build") ||
+          (transport === "auto" && data.transport === "git-build" && !data.estimate?.comparison) ||
+          (data.expected.transport ?? "relay") !== data.transport
         ) {
           setError("releaseEstimateFailed");
           return;
@@ -367,9 +383,10 @@ export function ReleaseTarget({
     setTarget(next);
     setRefresh((n) => n + 1);
   }
+  const canBind =
+    ready && preview?.expected.server_id === target && !busy && (preview.transport !== "git-build" || canGit);
   async function bind() {
-    if (!ready || !preview || preview.expected.server_id !== target || busy || (transport === "git-build" && !canGit))
-      return;
+    if (!preview || !canBind) return;
     setBusy(true);
     setError("");
     try {
@@ -438,18 +455,23 @@ export function ReleaseTarget({
                   value={transport}
                   disabled={busy}
                   onChange={(e) => {
-                    setTransport(e.target.value as Transport);
+                    setTransport(e.target.value as Preference);
                     reset(target);
                   }}
                 >
                   <option value="relay">{tr("relayTransport")}</option>
+                  <option value="auto">{tr("autoTransport")}</option>
                   <option value="git-build" disabled={!canGit}>
                     {tr("gitTransport")}
                   </option>
                 </select>
               )}
               {ready &&
-                (preview ? <ReleaseSummary plan={preview} /> : !error && <p role="status">{tr("loadingDetails")}</p>)}
+                (preview ? (
+                  <ReleaseSummary plan={preview} auto={transport === "auto"} />
+                ) : (
+                  !error && <p role="status">{tr("loadingDetails")}</p>
+                ))}
               <label className="flex min-h-11 items-center gap-2">
                 <input
                   type="checkbox"
@@ -460,11 +482,7 @@ export function ReleaseTarget({
                 />
                 {tr("requireDeploymentApproval")}
               </label>
-              <button
-                className="j-btn j-btn-sm"
-                disabled={!ready || !preview || busy || (transport === "git-build" && !canGit)}
-                onClick={() => void bind()}
-              >
+              <button className="j-btn j-btn-sm" disabled={!canBind} onClick={() => void bind()}>
                 {tr("bindDeployTarget")}
               </button>
               {ready && (preview || error) && (

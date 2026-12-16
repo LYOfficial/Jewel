@@ -220,6 +220,14 @@ run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
 run_id=$(printf '%s' "$run" | json_field '["id"]')
 test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/models" | json_field '["items"][0]["model_id"]')" = "$model_id"
 bind_release() {
+  if [ "${3:-relay}" = git-build ]; then
+    curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+      -d '{"server_id":"'"$deploy_id"'","transport":"auto"}' "$BASE_URL/api/v1/runs/$1/release/preview" | python3 -c 'import json,sys
+p=json.load(sys.stdin); e=p["estimate"]; choices=e["comparison"]
+method="git-build" if choices["git-build"]["estimate_ms"]<choices["relay"]["estimate_ms"] else "relay"
+assert p["transport"]==p["expected"].get("transport","relay")==method and choices[method]["wire_bytes"]==e["wire_bytes"]
+print("Automatic preview:", method, choices)' || fail "${LINENO:-1}"
+  fi
   preview=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
     -d '{"server_id":"'"$deploy_id"'","transport":"'"${3:-relay}"'"}' "$BASE_URL/api/v1/runs/$1/release/preview")
   expected=$(printf '%s' "$preview" | python3 -c 'import json,sys

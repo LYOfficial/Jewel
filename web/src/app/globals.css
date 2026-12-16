@@ -95,6 +95,16 @@ h1, h2, h3, h4, p { margin: 0; }
 .j-relay-progress::-webkit-progress-value { background: linear-gradient(90deg, var(--brand), var(--brand2)); }
 .j-relay-progress::-moz-progress-bar { background: linear-gradient(90deg, var(--brand), var(--brand2)); }
 
+.j-review-actions .j-btn {
+  min-width: 0;
+  min-height: 44px;
+  height: auto;
+  padding: 4px 6px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+}
+
 @media (width < 820px) {
   #view:has(.j-deployment-detail) + .j-new-task { display: none; }
   .j-review-actions {
@@ -106,7 +116,7 @@ h1, h2, h3, h4, p { margin: 0; }
     backdrop-filter: blur(10px);
     border-top: 1px solid var(--line);
   }
-  .j-review-actions .j-btn { height: 46px; padding: 0 6px; white-space: normal; }
+  .j-review-actions .j-btn { min-height: 46px; }
   #view:has(.j-review-actions) { padding-bottom: 196px; }
   #view:has(.j-review-actions) + .j-new-task { display: none; }
 }

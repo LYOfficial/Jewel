@@ -39,12 +39,10 @@ jobs:
       - run: cargo run --locked -p jewel-core --example run-state-machine -- --check
       - run: python scripts/test-agent-gateway.py
       - run: python scripts/test-oauth.py
-      - name: Test UI, offline navigation and stream recovery in Chrome
-        run: |
-          python -m pip install playwright==1.65.2
-          python scripts/test-web-feedback.py
-          python scripts/test-server-access.py
-          python scripts/test-web-network.py
+      - run: python -m pip install playwright==1.65.2
+      - run: python scripts/test-web-feedback.py
+      - run: python scripts/test-server-access.py
+      - run: python scripts/test-web-network.py
       - run: python scripts/test-import.py
       - run: python scripts/test-backup.py
       - run: python scripts/test-git-ssh.py

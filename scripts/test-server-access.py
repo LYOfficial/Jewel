@@ -824,13 +824,21 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     assert 'runs' not in api(route + '?results_only=true', token=user)
     page.goto(base + '/#/pr/' + ordinary)
     expect(start).to_be_disabled()
-    for lang, width in [('zh-TW', 360), ('en', 960), ('zh-CN', 375)]:
+    for lang, width in [('zh-TW', 360), ('en', 820), ('en', 960), ('zh-CN', 375)]:
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         page.set_viewport_size(dict(width=width, height=820))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         expect(panel.get_by_text(messages['checkRunHint'])).to_be_visible()
         chooser = panel.get_by_role('combobox', name=messages['checkRunLabel'])
         expect(chooser).to_have_value('')
+        assert page.locator('.j-review-actions').evaluate('''bar => {
+            const bounds = bar.getBoundingClientRect();
+            return [...bar.querySelectorAll('button')].every(button => {
+                const box = button.getBoundingClientRect();
+                return box.left >= bounds.left && box.right <= bounds.right && box.height >= 44 &&
+                       button.scrollHeight <= button.clientHeight && button.scrollWidth <= button.clientWidth;
+            });
+        }'''), (lang, width)
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     chooser.select_option(record)
     with page.expect_response(lambda r: r.url == base + '/api/v1/' + route and r.request.method == 'POST') as accepted:

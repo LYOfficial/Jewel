@@ -1,4 +1,9 @@
 {
+  "visibilityConfirm": "Change {0} from {1} to {2}?",
+  "visibilityPrivate": "Only owners, superadmins and authorized members retain access. Downloaded copies cannot be recalled.",
+  "visibilityShared": "All signed-in members can read and clone the entire code history of internal and public repositories. Anonymous access is disabled.",
+  "visibilityRefresh": "Visibility could not be confirmed. Refresh and check before trying again.",
+  "visibilitySaved": "Visibility changed to {0}.",
   "repoMembers": "Repository members",
   "repoGrantInfo": "These grants apply only to code in this repository. Repository admins can also grant and revoke read and write access. Organization roles and repository visibility still apply after removal.",
   "repoInherited": "After removal: {0}",

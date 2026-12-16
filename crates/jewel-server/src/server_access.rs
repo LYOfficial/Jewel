@@ -57,6 +57,27 @@ fn member_session<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a str,
         .ok_or_else(|| store_error(StoreError::Forbidden))
 }
 
+pub(super) async fn set_repository_visibility(
+    State(store): State<Store>,
+    Path(repo): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::VisibilityChange>,
+) -> Result<Json<jewel_store::RepositoryRoster>, Response> {
+    store
+        .change_repository_visibility(member_session(&auth, &headers)?, &repo, &change)
+        .await
+        .map(Json)
+        .map_err(|e| match e {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"repository_visibility_changed"})),
+            )
+                .into_response(),
+            other => store_error(other),
+        })
+}
+
 pub(super) async fn repository_members(
     State(store): State<Store>,
     Path(repo): Path<String>,
@@ -206,8 +227,8 @@ pub(super) async fn authorize(
     }
     let actor = &user.user.id;
     let authorized = match parts.as_slice() {
-        // The store checks the exact session and repository in the roster transaction.
-        ["repositories", _, "members"] => true,
+        // The store checks the exact session and repository in the access transaction.
+        ["repositories", _, "members" | "visibility"] => true,
         ["jobs", id, ..] => return store.check_job_owner(id, &user.user.id).await,
         ["repositories", namespace, name, "models"] => {
             !write && store.project_access(actor, namespace, name).await?

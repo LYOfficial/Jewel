@@ -259,9 +259,15 @@ If an older database contains a user and an organization with the same name, the
 
 ### Repository members
 
-`GET /api/v1/repositories/{id}/members` uses the repository ID and returns `{revision,can_assign_admin,items:[{username,role,inherited}]}`. Only direct assignments appear. `inherited` is the code access remaining without the grant (`none`, `read` or `write`). Both methods require a human session after password setup and return `Cache-Control: no-store`.
+`GET /api/v1/repositories/{id}/members` uses the repository ID and returns `{revision,visibility,can_assign_admin,items:[{username,role,inherited}]}`. Only direct assignments appear. `inherited` is the code access remaining without the grant (`none`, `read` or `write`). Both methods require a human session after password setup and return `Cache-Control: no-store`.
 
 POST `{username,role,expected_revision}` to the same endpoint. Use the exact login name. `read` permits browsing and cloning, `write` also permits pushes and web editing subject to branch protection. `admin` adds management of other users' read/write grants. Only personal owners and instance superadmins can assign, change or remove administrators. `none` removes a direct assignment. The result is the updated roster; mutation and `repository.role` audit commit together. Unknown roles return 400, unauthorized managers 403, ineligible or missing targets 404, stale or unchanged assignments 409 (`repository_members_changed`). Reload after conflicts or lost responses. Changes to organization membership also invalidate the revision.
+
+### Repository visibility
+
+Personal owners and instance superadmins can POST `{visibility,expected_revision}` to `/api/v1/repositories/{id}/visibility` using a human session. Use the revision from `GET /api/v1/repositories/{id}/members`. Success returns the updated roster with recalculated inherited access. The change and `repository.visibility` audit commit together. Invalid visibility returns 400, insufficient access 403, unchanged or stale settings 409 (`repository_visibility_changed`). Read the roster again before retrying. Visibility and membership share a revision, including changes reverted to their original values.
+
+`private` removes the baseline read grant. Both `internal` and `public` allow all signed-in human members to browse and clone code, including history. Neither allows anonymous access. Direct grants and organization roles continue to apply.
 
 ### Server permissions
 

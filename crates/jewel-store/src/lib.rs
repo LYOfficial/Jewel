@@ -70,7 +70,7 @@ pub use release_archives::ReleaseArchive;
 mod releases;
 pub use releases::{ManagedRelease, PortReport, RelayUpdate, ReleaseOutcome, ReleasePolicy};
 mod repository_members;
-pub use repository_members::{RepositoryRoleChange, RepositoryRoster};
+pub use repository_members::{RepositoryRoleChange, RepositoryRoster, VisibilityChange};
 mod reviewer;
 mod server_access;
 mod server_revocation;
@@ -1697,9 +1697,7 @@ impl Store {
         if default_branch.is_empty() || default_branch.contains(' ') {
             return Err(StoreError::InvalidValue("default branch".into()));
         }
-        if !matches!(visibility, "private" | "internal" | "public") {
-            return Err(StoreError::InvalidValue("visibility".into()));
-        }
+        repository_members::validate_visibility(visibility)?;
         let result = sqlx::query("INSERT INTO repositories (id, owner, name, default_branch, visibility) SELECT ?1, ?2, ?3, ?4, ?5
             WHERE NOT EXISTS(SELECT 1 FROM users WHERE username=?2 COLLATE NOCASE AND kind='agent')")
             .bind(id).bind(owner).bind(name).bind(default_branch).bind(visibility)

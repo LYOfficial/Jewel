@@ -178,6 +178,21 @@ def organization_push(data, admin, root, env, http, remote, git):
     locked_web_write(bare, 'repositories/engineering/demo/branches', dict(name='from-ui', from_branch='trunk'),
                      session, lambda: direct('none'))
     git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/from-ui', fail=True)
+    visibility = f"repositories/{repo['id']}/visibility"
+    for value in ('internal', 'public', 'private'):
+        expected = api(collaborators, token=admin)['revision']
+        state = api(visibility, dict(visibility=value, expected_revision=expected), admin)
+        assert state['visibility'] == value and state['items'] == []
+        for transport, address in [(connection, url), (ssh, ssh_url)]:
+            refs = subprocess.run(['git', 'ls-remote', address], cwd=root, env=transport, capture_output=True, timeout=20)
+            if value == 'private':
+                assert refs.returncode != 0 and not refs.stdout
+            else:
+                assert refs.returncode == 0 and b'refs/heads/trunk' in refs.stdout
+                assert subprocess.run(['git', 'push', address, 'HEAD:refs/heads/read-only'], cwd=root, env=transport,
+                                      capture_output=True, timeout=20).returncode != 0
+    git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/read-only', fail=True)
+    print('Repository visibility: internal/public read-only and private withdrawal via HTTP token and SSH OK')
     api('git-tokens/' + grant['item']['id'] + '/revoke', {}, session, 204)
     registered, = api('git-keys', token=session)['items']
     api(f"git-keys/{registered['id']}/remove", {}, session, 204)

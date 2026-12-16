@@ -1,4 +1,9 @@
 {
+  "visibilityConfirm": "將 {0} 從「{1}」改為「{2}」？",
+  "visibilityPrivate": "僅保留擁有者、超級管理員和已獲授權成員的存取權限。已下載的程式碼無法收回。",
+  "visibilityShared": "內部和公開儲存庫均允許本站所有已登入成員讀取及複製全部程式碼與歷程，匿名使用者無法存取。",
+  "visibilityRefresh": "無法確認目前的可見性，請重新整理並確認後再操作。",
+  "visibilitySaved": "可見性已更新為「{0}」。",
   "repoMembers": "儲存庫成員",
   "repoGrantInfo": "僅管理此儲存庫的程式碼權限。儲存庫管理員還可授予及移除讀寫權限。移除直接授權後，組織角色和儲存庫可見性仍然生效。",
   "repoInherited": "移除後：{0}",

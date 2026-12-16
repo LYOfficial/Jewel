@@ -1,4 +1,9 @@
 {
+  "visibilityConfirm": "将 {0} 从“{1}”改为“{2}”？",
+  "visibilityPrivate": "仅保留所有者、超级管理员和已获授权成员的访问权限。已下载的代码无法收回。",
+  "visibilityShared": "内部和公开仓库均允许本站所有已登录成员读取和克隆全部代码及历史，匿名用户无法访问。",
+  "visibilityRefresh": "无法确认当前可见性，请刷新核对后再操作。",
+  "visibilitySaved": "可见性已更新为“{0}”。",
   "repoMembers": "仓库成员",
   "repoGrantInfo": "仅管理此仓库的代码权限。仓库管理员还可授予和移除读写权限。移除直接授权后，组织角色和仓库可见性仍然生效。",
   "repoInherited": "移除后：{0}",

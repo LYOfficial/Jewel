@@ -69,6 +69,10 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   roles, direct repository grants and repository visibility. Repository admins
   can delegate read and write access but cannot appoint other admins. Their
   grants do not confer access to project automation, secrets or deployment.
+  Only personal owners and instance superadmins may change visibility. Both
+  public and internal repositories expose code history to all signed-in human
+  members. Returning to private affects subsequent authorization checks; it
+  cannot recall transferred data or interrupt an already authorized download.
   The deployment credential remains instance-wide.
   Both transports hide `refs/jewel/` and block direct changes to an initialized
   default branch and `main`. Hidden refs are not an object confidentiality boundary.

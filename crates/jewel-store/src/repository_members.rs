@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Repository-scoped code grants. Inherited access is never edited here.
+//! Repository-scoped code grants and visibility share one revision.
 use super::*;
 use jewel_core::policy::RepositoryAccess as Access;
 use sqlx::{Sqlite, Transaction};
@@ -14,6 +14,11 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         CREATE TABLE IF NOT EXISTS repository_roster_versions(
         repository_id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
         revision TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS repository_visibility_changed
+        AFTER UPDATE OF visibility ON repositories WHEN NEW.visibility <> OLD.visibility BEGIN
+            INSERT INTO repository_roster_versions VALUES(NEW.id,hex(randomblob(16)))
+            ON CONFLICT(repository_id) DO UPDATE SET revision=excluded.revision;
+        END;
         CREATE VIEW IF NOT EXISTS repository_code_access AS
         SELECT r.*,g.role AS direct_role FROM repository_git_access r
         LEFT JOIN repository_grants g ON g.repository_id=r.id AND g.user_id=r.user_id;",
@@ -36,6 +41,7 @@ struct Collaborator {
 #[derive(Serialize)]
 pub struct RepositoryRoster {
     revision: String,
+    visibility: String,
     can_assign_admin: bool,
     items: Vec<Collaborator>,
 }
@@ -48,9 +54,24 @@ pub struct RepositoryRoleChange {
     pub role: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisibilityChange {
+    pub visibility: String,
+    pub expected_revision: String,
+}
+
+pub(super) fn validate_visibility(visibility: &str) -> Result<(), StoreError> {
+    match visibility {
+        "private" | "internal" | "public" => Ok(()),
+        _ => Err(StoreError::InvalidValue("visibility".into())),
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Manager {
     actor: String,
+    visibility: String,
     project_access: bool,
     direct_role: Option<String>,
     revision: String,
@@ -64,7 +85,7 @@ async fn manager(
     // Include organization changes (even remove/re-add) and visibility in the
     // precondition, since either can change the result of removing a grant.
     let manager = sqlx::query_as::<_, Manager>(
-        "SELECT r.user_id AS actor,r.project_access,r.direct_role,
+        "SELECT r.user_id AS actor,r.visibility,r.project_access,r.direct_role,
          json_array(r.id,r.owner,r.name,r.visibility,o.id,v.revision,d.revision) AS revision
          FROM repository_code_access r JOIN auth_sessions s ON s.user_id=r.user_id
          JOIN auth_accounts a ON a.user_id=r.user_id
@@ -101,12 +122,46 @@ async fn roster(
     }
     Ok(RepositoryRoster {
         revision: hash_token(&manager.revision),
+        visibility: manager.visibility,
         can_assign_admin: manager.project_access,
         items,
     })
 }
 
 impl Store {
+    pub async fn change_repository_visibility(
+        &self,
+        session: &str,
+        repo: &str,
+        change: &VisibilityChange,
+    ) -> Result<RepositoryRoster, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = manager(&mut tx, session, repo).await?;
+        // Delegating ordinary grants does not authorize disclosure to the whole instance.
+        if !current.project_access {
+            return Err(StoreError::Forbidden);
+        }
+        validate_visibility(&change.visibility)?;
+        if change.expected_revision != hash_token(&current.revision)
+            || change.visibility == current.visibility
+        {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query("UPDATE repositories SET visibility=? WHERE id=?")
+            .bind(&change.visibility)
+            .bind(repo)
+            .execute(&mut *tx)
+            .await?;
+        let result = roster(&mut tx, session, repo).await?;
+        if result.revision == change.expected_revision || result.visibility != change.visibility {
+            return Err(StoreError::Conflict);
+        }
+        schedules::audit(&mut tx, serde_json::json!({"event":"repository.visibility", "actor":current.actor,
+            "repository_id":repo,"previous":current.visibility,"visibility":result.visibility,"revision":result.revision})).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
     pub async fn repository_members(
         &self,
         session: &str,

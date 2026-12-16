@@ -414,6 +414,8 @@ def check_collaborators(directory, base, page, member, admin, user, repo, org, a
         api('repositories/shared/code/' + route, token=user, status=403)
     current = api(path, token=user)
     assert not current['can_assign_admin'] and len(current['items']) == 1
+    expect(member.locator('#repo-access')).to_have_count(0)
+    api(f'repositories/{repo}/visibility', dict(visibility='public', expected_revision=current['revision']), user, 403)
     change = dict(username='bob', role='write', expected_revision=current['revision'])
     api(path, dict(change, username='alice'), user, 403)
     api(path, dict(change, role='admin'), user, 403)
@@ -458,6 +460,92 @@ def check_collaborators(directory, base, page, member, admin, user, repo, org, a
     api(public_path, dict(request, role='none', expected_revision=state['revision']), admin)
     assert public in api('repositories', token=user)['items']
     print('Repository grants: trilingual mobile, direct and inherited access, delegation, stale revisions and audit OK')
+    check_visibility_changes(directory, base, page, admin, user, repo, owned['id'], alice)
+
+
+def check_visibility_changes(directory, base, page, admin, user, repo, personal, alice):
+    members = f'repositories/{repo}/members'
+    path = f'repositories/{repo}/visibility'
+    endpoint = base + '/api/v1/' + path
+    before = api(members, token=admin)
+    assert before['visibility'] == 'private' and not before['items']
+    request = dict(expected_revision=before['revision'], visibility='public')
+    for token, status in [(None, 401), (user, 403), (fixture['STATIC'], 403)]:
+        api(path, request, token, status)
+    api(path, dict(request, visibility='unlisted'), admin, 400)
+    api(path, dict(request, visibility='private'), admin, 409)
+    api(path, dict(request, owner='alice'), admin, 422)
+    yours = f'repositories/{personal}'
+    own = api(yours + '/members', token=user)
+    api(yours + '/visibility', request, user, 409)
+    for value in ('internal', 'private'):
+        own = api(yours + '/visibility', dict(visibility=value, expected_revision=own['revision']), user)
+        assert own['visibility'] == value
+
+    chunks = ROOT / 'web/dist/_next/static/chunks'
+    script, = [p.name for p in chunks.glob('*.js') if b'repo-policy' in p.read_bytes()]
+    assert script not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    chunk_url = base + '/_next/static/chunks/' + script + '*'
+    page.route(chunk_url, lambda r: r.fulfill(status=404, body=''))
+    page.reload()
+    alert = page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])
+    expect(alert).to_be_visible(timeout=10000)
+    page.unroute(chunk_url)
+    panel = page.locator('#repo-access')
+    expect(panel).to_be_visible()
+    page.route(base + '/api/v1/repositories/shared/code/models', lambda r: r.fulfill(status=503, json={}), times=1)
+    alert.get_by_role('button').click()
+    models = page.locator('#repo-models')
+    models.get_by_role('button', name=m['retry'], exact=True).click()
+    expect(models.locator('select').first).to_be_enabled()
+    nav = page.get_by_role('navigation', name=m['repositorySettings'])
+    nav.get_by_role('button', name=m['visibility'], exact=True).click()
+    expect(panel).to_be_focused()
+    assert panel.bounding_box()['y'] >= 55
+
+    # Returning to private must not revive stale visibility or member confirmations.
+    shared = api(path, request, admin)
+    hidden = api(path, dict(visibility='private', expected_revision=shared['revision']), admin)
+    assert hidden['revision'] != before['revision']
+    api(members, dict(username='alice', role='read', expected_revision=before['revision']), admin, 409)
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(endpoint) as stale:
+        panel.get_by_role('button', name=m['terms']['internal']).click()
+    assert stale.value.status == 409 and stale.value.json()['error'] == 'repository_visibility_changed'
+    card = page.locator('#repo-members')
+    expect(card.get_by_role('alert')).to_have_text(m['visibilityRefresh'])
+    expect(panel).to_have_count(0)
+    card.get_by_role('button', name=m['refresh'], exact=True).click()
+    for lang, value, width in [('en', 'internal', 360), ('zh-TW', 'public', 960), ('zh-CN', 'private', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        catalog = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        label = catalog['terms'][value]
+        switch = panel.get_by_role('button', name=label, exact=True)
+        dialogs = []
+        page.once('dialog', lambda d, log=dialogs: (log.append(d.message), d.dismiss()))
+        switch.click()
+        warning = catalog['visibilityPrivate' if value == 'private' else 'visibilityShared']
+        assert warning in dialogs[0] and 'shared/code' in dialogs[0]
+        expect(switch).to_have_attribute('aria-pressed', 'false')
+        page.once('dialog', lambda d: d.accept())
+        with page.expect_response(endpoint) as changed:
+            switch.click()
+        assert changed.value.status == 200 and changed.value.json() == api(members, token=admin)
+        expect(switch).to_have_attribute('aria-pressed', 'true')
+        expect(panel.get_by_role('status')).to_have_text(catalog['visibilitySaved'].format(label))
+        expect(page.locator('#view h1 + .j-chip')).to_have_text(label)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        api('repositories/shared/code/branches', token=user, status=403 if value == 'private' else 200)
+        api('repositories/shared/code/branches', status=401)
+        api('repositories/shared/code/issues', token=user, status=403)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        events = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE json_valid(event) AND json_extract(event,'$.event')='repository.visibility' ORDER BY id")]
+        assert [e['visibility'] for e in events] == ['internal', 'private', 'public', 'private', 'internal', 'public', 'private']
+        assert all(e['repository_id'] == personal and e['actor'] == alice for e in events[:2])
+        assert all(e['repository_id'] == repo for e in events[2:])
+        assert events[-1]['revision'] == changed.value.json()['revision']
+    print('Visibility: owner vs delegate, shared revision, audit, mobile locales, deferred settings and retry OK')
 
 
 def check_account_change(member, base, password):

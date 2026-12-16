@@ -344,6 +344,10 @@ Open **Repository → Settings → Repository members**. Enter an existing membe
 
 Select a member to edit or remove their direct grant. The list shows the access that would remain after removal. For example, a developer in the parent organization keeps write access even with a direct read-only grant. To stop access, check **both** sources and repository visibility. Removing an administrator leaves their previous grants to others in place. Refresh after a conflict or a lost response. Revoke personal tokens separately if they should stay disabled after regranting access.
 
+## Repository visibility
+
+Under **Repository → Settings → Visibility**, personal owners and instance superadmins can switch between private, internal and public. Check the repository name and audience before confirming. Internal and public both give all signed-in members read access to the full code history. Anonymous access is disabled. After switching to private, review remaining direct and organization grants. Previously downloaded copies cannot be recalled. If confirmation fails, refresh the member list to check both visibility and grants before retrying.
+
 ## Personal Git tokens
 
 Sign in to **Personal settings → Personal Git tokens** over HTTPS or on

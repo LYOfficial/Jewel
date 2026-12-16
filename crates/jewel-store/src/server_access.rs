@@ -163,7 +163,7 @@ impl Store {
         member: Option<&AuthUserRecord>,
     ) -> Result<(Vec<super::JobRecord>, Option<String>), StoreError> {
         if let Some(user) = member {
-            let jobs = sqlx::query_as("SELECT * FROM authorized_jobs WHERE run_id=? AND delegated_by=? ORDER BY created_at,job_key").bind(run).bind(&user.user.id).fetch_all(&self.pool).await?;
+            let jobs = sqlx::query_as("SELECT j.* FROM authorized_jobs a JOIN workflow_job_details j ON j.id=a.id WHERE a.run_id=? AND a.delegated_by=? ORDER BY j.created_at,j.job_key").bind(run).bind(&user.user.id).fetch_all(&self.pool).await?;
             return Ok((jobs, None));
         }
         // Read the receipt first: a finished discovery must never accompany

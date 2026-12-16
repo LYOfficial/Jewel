@@ -504,6 +504,28 @@ done
 check_matrix_results
 echo "jewel.merged: verified independent SSH matrix and dependent report on $revision"
 
+manual_api="$BASE_URL/api/v1/runs/$run_id/workflows"
+manual=$(curl -fsS -H "Authorization: Bearer $session" "$manual_api" | python3 -c 'import json,secrets,sys
+v=json.load(sys.stdin); f,=v["items"]
+assert v["branch"]=="main" and v["revision"]==sys.argv[1] and f==dict(path=".github/workflows/ci.yml", jobs=3),v
+print(json.dumps(dict(branch=v["branch"],revision=v["revision"],path=f["path"],request_id=secrets.token_hex(16))))' "$revision")
+run_manual() {
+  curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$manual" "$manual_api"
+}
+jobs=$(run_manual)
+for index in 0 1 2; do
+  wait_job "$index"
+  test "$(printf '%s' "$job" | json_field '["dispatch_oid"]')" = "$revision"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$revision" "$index"
+done
+run_manual | python3 -c 'import json,sys
+rows=json.load(sys.stdin)["items"]
+assert [j["id"] for j in rows]==[j["id"] for j in json.loads(sys.argv[1])["items"]]
+assert len(rows)==3 and all(j["state"]=="succeeded" and j["trust_level"]=="presubmit" for j in rows)' "$jobs"
+echo "workflow_dispatch: default branch, pinned SSH jobs, dependencies and idempotent receipt OK"
+
 postsubmit=$(python3 - "$revision" "$worker_id" <<'PY'
 import json, sys
 workflow = '''name: Postsubmit
@@ -732,7 +754,7 @@ PY
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
-assert values["jewel_jobs_total"]=="9" and values["jewel_deployments_total"]=="2", values
+assert values["jewel_jobs_total"]=="12" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values

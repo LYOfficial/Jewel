@@ -28,6 +28,7 @@ import {
 import { Icon, type IconName } from "./Icon";
 import { subscribe, type ReplayState } from "./replay";
 import { saveSession, sessionToken } from "./session";
+import { requestId } from "./requestId";
 import type { RunTab } from "./RunPanels";
 import "./run-panels.css";
 import { collectTools } from "./toolHistory";
@@ -154,6 +155,7 @@ type RunTakeover = {
 type Job = {
   id: string;
   merge_oid?: string;
+  dispatch_oid?: string;
   attempts: number;
   timeout_minutes: number;
   attempt_deadline: number | null;
@@ -414,6 +416,7 @@ function jobMeta(job: Job, { tr, term }: Translator) {
     ];
     if (jobInstance(job.job_key) !== job.job_key) parts.unshift(job.workflow_name);
     if (job.merge_oid) parts.unshift(`${tr("mergeCommit")} ${job.merge_oid.slice(0, 8)}`);
+    if (job.dispatch_oid) parts.unshift(`${tr("manualWorkflow")} · ${job.dispatch_oid.slice(0, 8)}`);
     const values = Object.entries(matrix).map(([key, value]) => key + "=" + value);
     if (values.length) parts.push(values.join(" · "));
     parts.push(term(job.trust_level));
@@ -1141,16 +1144,151 @@ function StreamNotice({ state }: { state?: ReplayState }) {
   );
 }
 
+type WorkflowPreview = {
+  branch: string;
+  revision: string;
+  items: { path: string; jobs?: number; reason?: string }[];
+};
+
+function ManualWorkflows({ api, run, refresh }: { api: Api; run: string; refresh: () => Promise<void> }) {
+  const { tr, diagnostic } = useLanguage();
+  const [open, setOpen] = useState(false);
+  const [version, reload] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState<{ path: string; body: string }>();
+  const [error, setError] = useFeedback();
+  const [receipt, setReceipt] = useState<{ path: string; count: number }>();
+  const url = `/api/v1/runs/${encodeURIComponent(run)}/workflows`;
+  const { value, error: readError, status } = useResource<WorkflowPreview>(api, open ? url : undefined, version);
+  async function launch(path: string) {
+    if (!value || busy || (retry && retry.path !== path)) return;
+    const body =
+      retry?.body ?? JSON.stringify({ branch: value.branch, revision: value.revision, path, request_id: requestId() });
+    setBusy(true);
+    setError(null);
+    setReceipt(undefined);
+    try {
+      const result = await api<JobList>(url, { method: "POST", body, signal: AbortSignal.timeout(30000) });
+      if (
+        !result.items?.length ||
+        !result.items.every((j) => j.dispatch_oid === value.revision && j.workflow_name === path)
+      )
+        throw new Error();
+      setReceipt({ path, count: result.items.length });
+      setRetry(undefined);
+      void refresh();
+    } catch (e) {
+      if (!retry && e instanceof ApiError && [400, 403, 404, 409, 422].includes(e.status)) {
+        if (e.status === 409 || e.status === 404) {
+          setError("workflowChanged");
+          reload((v) => v + 1);
+        } else setError(e.status === 403 ? "checksForbidden" : e);
+      } else {
+        setRetry({ path, body });
+        setError("workflowUncertain");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="j-manual-workflow j-divider border-b px-[18px] py-2 text-[13px] [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          className="j-btn j-btn-sm max-[820px]:min-h-11"
+          aria-expanded={open}
+          disabled={busy || !!retry}
+          onClick={() => {
+            setOpen(!open);
+            reload((v) => v + 1);
+            setReceipt(undefined);
+            setError(null);
+          }}
+        >
+          <Icon name="play" size={15} />
+          {tr("manualWorkflow")}
+        </button>
+        {open && (
+          <button
+            aria-label={tr("refresh")}
+            className="j-btn j-btn-sm max-[820px]:min-h-11 max-[820px]:min-w-11"
+            disabled={busy || !!retry || (!value && !readError)}
+            onClick={() => {
+              reload((v) => v + 1);
+              setError(null);
+              setReceipt(undefined);
+            }}
+          >
+            <Icon name="rotate" size={15} />
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="space-y-2 py-2" aria-busy={busy}>
+          {error && (
+            <p role="alert" className="text-[var(--warn)]">
+              {error}
+            </p>
+          )}
+          {receipt && (
+            <p role="status" className="text-[var(--good)]">
+              {tr("workflowAccepted", receipt.path, receipt.count)}
+            </p>
+          )}
+          {readError ? (
+            <p role="alert">
+              {status === 403 ? tr("checksForbidden") : status === 404 ? tr("workflowNoBranch") : readError}
+            </p>
+          ) : !value ? (
+            <p role="status">{tr("loadingDetails")}</p>
+          ) : (
+            <>
+              <p className="j-muted text-xs leading-5">
+                {tr("manualWorkflowHint")}{" "}
+                <code>
+                  {value.branch} · {value.revision}
+                </code>
+              </p>
+              {!value.items.length && <p>{tr("noManualWorkflows")}</p>}
+              {value.items.map((f) => (
+                <div key={f.path} className="j-divider flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+                  <code className="min-w-0 text-xs">{f.path}</code>
+                  {f.reason ? (
+                    <details className="min-w-0">
+                      <summary className="cursor-pointer text-[var(--warn)]">{tr("checksInvalid")}</summary>
+                      {diagnostic(f.reason)}
+                    </details>
+                  ) : (
+                    <button
+                      className="j-btn j-btn-sm max-[820px]:min-h-11"
+                      disabled={busy || (!!retry && retry.path !== f.path)}
+                      onClick={() => void launch(f.path)}
+                    >
+                      {retry?.path === f.path ? tr("retry") : tr("runWorkflowJobs", f.jobs ?? 0)}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function WorkflowJobs({
   jobs,
   api,
   initial,
   discovery,
+  children,
 }: {
   jobs: Job[];
   api: Api;
   initial: string;
   discovery?: string;
+  children?: ReactNode;
 }) {
   const { tr, term, time, diagnostic } = useLanguage();
   const [selected, setSelected] = useState<string | null>(() =>
@@ -1186,6 +1324,7 @@ function WorkflowJobs({
   return (
     <div className="j-card mb-4">
       <CardHead icon="play" title={tr("workflowJobs")} link={jobs.length ? String(jobs.length) : undefined} />
+      {children}
       {discovery && discovery !== "matched" && (
         <p role="status" className="px-[18px] py-3 text-[13px] text-[var(--muted)]">
           {discovery === "pending"
@@ -1236,9 +1375,10 @@ function WorkflowJobs({
               )}
               {selected === job.id && (
                 <>
-                  {job.merge_oid && (
+                  {(job.merge_oid || job.dispatch_oid) && (
                     <p className="mt-2 text-xs text-[var(--muted)]">
-                      {tr("mergeCommit")} <code className="break-all">{job.merge_oid}</code>
+                      {tr(job.merge_oid ? "mergeCommit" : "manualWorkflow")}{" "}
+                      <code className="break-all">{job.merge_oid ?? job.dispatch_oid}</code>
                     </p>
                   )}
                   {job.workflow_deadline && job.state !== "skipped" && (
@@ -2296,7 +2436,9 @@ function RunDetailPage({
             {tr("waitingForSandbox")}
           </p>
         )}
-      <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} discovery={detail.postMergeDiscovery} />
+      <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} discovery={detail.postMergeDiscovery}>
+        {(admin || workers.length > 0) && <ManualWorkflows api={api} run={run.id} refresh={refreshTakeover} />}
+      </WorkflowJobs>
       {editing && (
         <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
           <WorkspaceEditor

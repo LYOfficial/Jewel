@@ -475,6 +475,13 @@ and expand an entry to verify the full merge ID and logs. The PR can use
 `pull_request` checks independently. Deployment may start before these
 jobs finish; require manual deployment approval to review results first.
 
+For a one-off check, add `on: workflow_dispatch` to a default-branch
+workflow. In an existing Run, open **Workflow jobs → Run workflow manually**.
+Verify the branch, commit and job count, then run the selected file. An
+unconfirmed submission can be retried in the same panel with its original
+request ID. After leaving the page, inspect the job list before launching
+again: a new submission intentionally creates another batch.
+
 Server details show the last **successful** measurement and its timestamp,
 even when the server is currently offline. CPU parallelism is the estimate
 available to the node process. Linux memory is `/proc/meminfo` `MemTotal`,

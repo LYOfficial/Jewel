@@ -59,7 +59,9 @@ mod workflow_checks;
 pub use reviewer::ReviewClaim;
 pub use ssh_keys::PersonalKey;
 pub use task_runs::TaskPreview;
-pub use workflow_checks::{CheckSource, MergeCheck, PendingCheck, WorkflowCheck};
+pub use workflow_checks::{
+    CheckSource, ManualWorkflow, MergeCheck, PendingCheck, WorkflowCheck, WorkflowSource,
+};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -358,6 +360,9 @@ pub struct JobRecord {
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_oid: Option<String>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_oid: Option<String>,
     pub workflow_name: String,
     pub job_key: String,
     pub needs: String,
@@ -2576,6 +2581,16 @@ impl Store {
         delegated_by: Option<&str>,
         source: Option<&CheckSource>,
     ) -> Result<Vec<JobRecord>, StoreError> {
+        self.enqueue_workflow(jobs, delegated_by, source.map(WorkflowSource::Check))
+            .await
+    }
+
+    pub async fn enqueue_workflow(
+        &self,
+        jobs: &[(&str, CreateJobInput<'_>)],
+        delegated_by: Option<&str>,
+        source: Option<WorkflowSource<'_>>,
+    ) -> Result<Vec<JobRecord>, StoreError> {
         let Some((_, first)) = jobs.first() else {
             return Err(StoreError::InvalidValue("empty workflow".into()));
         };
@@ -2623,7 +2638,15 @@ impl Store {
                 .map_err(|_| StoreError::InvalidValue("job step environment".into()))?;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(user) = delegated_by {
+        if let Some(WorkflowSource::Manual(request, batch)) = source {
+            if let Some(items) = request
+                .receipt_in(&mut tx, first.run_id, delegated_by)
+                .await?
+            {
+                return Ok(items);
+            }
+            request.record(&mut tx, first, batch).await?;
+        } else if let Some(user) = delegated_by {
             server_access::check_run_server(
                 &mut tx,
                 first.run_id,
@@ -2633,7 +2656,7 @@ impl Store {
             )
             .await?;
         }
-        if let Some(check) = source {
+        if let Some(WorkflowSource::Check(check)) = source {
             check.validate(&mut tx, first, delegated_by).await?;
         }
         if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM servers WHERE id=?))")
@@ -2646,7 +2669,7 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
         for (id, input) in jobs {
-            let job = sqlx::query_as("INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, required_labels, trust_level, runner_server_id, max_attempts, auto_assign, delegated_by, state, finished_at, timeout_minutes, workflow_deadline)
+            let mut job:JobRecord = sqlx::query_as("INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, required_labels, trust_level, runner_server_id, max_attempts, auto_assign, delegated_by, state, finished_at, timeout_minutes, workflow_deadline)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, ?, ?) ON CONFLICT DO NOTHING RETURNING *")
                 .bind(*id).bind(input.run_id).bind(input.workflow_name).bind(input.job_key)
                 .bind(input.needs).bind(input.matrix).bind(input.commands).bind(input.env)
@@ -2655,8 +2678,20 @@ impl Store {
                 .bind(delegated_by).bind(if input.skipped {"skipped"} else {"queued"}).bind(input.skipped)
                 .bind(input.timeout_minutes).bind(deadline)
                 .fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
-            if let Some(check) = source {
-                check.attach(&mut tx, id, input.job_key).await?;
+            match source {
+                Some(WorkflowSource::Check(check)) => {
+                    check.attach(&mut tx, id, input.job_key).await?;
+                    job.merge_oid = check.merge.as_ref().map(|m| m.oid.clone());
+                }
+                Some(WorkflowSource::Manual(request, batch)) => {
+                    sqlx::query("INSERT INTO dispatched_jobs(job_id,batch) VALUES(?,?)")
+                        .bind(*id)
+                        .bind(batch)
+                        .execute(&mut *tx)
+                        .await?;
+                    job.dispatch_oid = Some(request.revision.clone());
+                }
+                None => (),
             }
             created.push(job);
         }
@@ -2665,20 +2700,20 @@ impl Store {
     }
 
     pub async fn job(&self, id: &str) -> Result<JobRecord, StoreError> {
-        sqlx::query_as(
-            "SELECT j.*,m.merge_oid FROM jobs j LEFT JOIN merge_check_jobs c ON c.job_id=j.id
-            LEFT JOIN merge_revisions m ON m.pr_id=c.pr_id WHERE j.id=?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(StoreError::NotFound)
+        sqlx::query_as("SELECT * FROM workflow_job_details WHERE id=?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)
     }
 
     pub async fn jobs_for_run(&self, run_id: &str) -> Result<Vec<JobRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT j.*,m.merge_oid FROM jobs j LEFT JOIN merge_check_jobs c ON c.job_id=j.id
-            LEFT JOIN merge_revisions m ON m.pr_id=c.pr_id WHERE j.run_id=? ORDER BY j.created_at,j.job_key")
-            .bind(run_id).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as(
+            "SELECT * FROM workflow_job_details WHERE run_id=? ORDER BY created_at,job_key",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     // Filter before LIMIT: an unavailable label or blocked dependency must not stall other jobs.
@@ -6844,6 +6879,63 @@ mod tests {
             5
         );
         store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_workflow_receipt_survives_races_and_restart() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)")
+            .execute(store.pool()).await?;
+        let request = ManualWorkflow {
+            request_id: "a".repeat(32),
+            branch: "main".into(),
+            revision: "1".repeat(40),
+            path: "ci.yml".into(),
+        };
+        let build = |key| CreateJobInput {
+            run_id: "run",
+            workflow_name: "ci.yml",
+            job_key: key,
+            trust_level: "presubmit",
+            commands: r#"[["true"]]"#,
+            needs: "[]",
+            matrix: "{}",
+            env: "{}",
+            step_env: "[]",
+            required_labels: "[]",
+            runner_server_id: None,
+            skipped: false,
+            max_attempts: 1,
+            timeout_minutes: 30,
+            workflow_timeout_minutes: 360,
+        };
+        let left = [("a", build("l:a")), ("b", build("l:b"))];
+        let right = [("c", build("r:a")), ("d", build("r:b"))];
+        with_request_actor("admin".into(), async {
+            let first = Some(WorkflowSource::Manual(&request,"l"));
+            let second = Some(WorkflowSource::Manual(&request,"r"));
+            sqlx::query("CREATE TRIGGER interrupt_graph BEFORE INSERT ON dispatched_jobs WHEN NEW.job_id='b' BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+            assert!(store.enqueue_workflow(&left,None,first).await.is_err());
+            assert!(store.jobs_for_run("run").await?.is_empty());
+            assert!(request.receipt(&store,"run",None).await?.is_none());
+            sqlx::query("DROP TRIGGER interrupt_graph").execute(store.pool()).await?;
+            let (a,b)=tokio::try_join!(store.enqueue_workflow(&left,None,first),store.enqueue_workflow(&right,None,second))?;
+            assert_eq!(a.len(),2);
+            assert_eq!(serde_json::to_value(a).unwrap(),serde_json::to_value(b).unwrap());
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE event LIKE '%workflow_dispatch%'").fetch_one(store.pool()).await?,1);
+            store.pool.close().await;
+            let reopened=Store::connect(&path).await?;
+            let items=request.receipt(&reopened,"run",None).await?.unwrap();
+            assert_eq!(items.len(),2);
+            assert!(items.iter().all(|j|j.dispatch_oid.as_ref()==Some(&request.revision)));
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'").execute(reopened.pool()).await?;
+            assert!(matches!(request.receipt(&reopened,"run",None).await,Err(StoreError::Forbidden)));
+            reopened.pool.close().await;
+            Ok::<_,StoreError>(())
+        }).await?;
         let _ = std::fs::remove_file(path);
         Ok(())
     }

@@ -82,6 +82,10 @@ secrets. The offline OAuth and import fixtures check their own credentials.
   attempt and all three commits. Plans come from the target before merge;
   the checked-out tree can still execute code from the PR. These jobs use
   the same offline sandbox without secrets. They do not gate deployment.
+* Manual workflow launches use only the default branch and require a human
+  session with worker access. They are always unprivileged `presubmit` jobs.
+  Retrying an actor-scoped request ID checks current permissions before
+  returning any original job, including after a worker has been assigned.
 * Grants are per host and human account, denied by default. Grant changes and
   audit entries commit together. Delegated execution requires a personal repository
   and is checked again at dispatch and before starting a release. Grants control

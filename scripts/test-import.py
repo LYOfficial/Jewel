@@ -217,7 +217,7 @@ def exercise(directory, admin):
     with sqlite3.connect(directory / 'jewel.db') as db:
         for table in ['import_queue', 'import_pages', 'tasks', 'runs', 'jobs', 'reviews', 'deployments',
                       'notification_items', 'check_subscriptions', 'pending_checks', 'workflow_checks',
-                      'merge_check_subscriptions', 'merge_check_jobs']:
+                      'merge_check_subscriptions', 'merge_check_jobs', 'workflow_dispatches', 'dispatched_jobs']:
             assert db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0, table
         assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 4
     db.close()

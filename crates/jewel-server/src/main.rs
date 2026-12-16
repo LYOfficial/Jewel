@@ -75,6 +75,7 @@ mod releases;
 mod reviewer;
 mod server_access;
 mod workflow_checks;
+mod workflow_dispatch;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -364,6 +365,10 @@ async fn serve() -> Result<()> {
             post(release_run_takeover),
         )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
+        .route(
+            "/api/v1/runs/{id}/workflows",
+            get(workflow_dispatch::list).post(workflow_dispatch::start),
+        )
         .route(
             "/api/v1/runs/{id}/jobs",
             get(list_run_jobs).post(create_run_jobs),
@@ -2997,11 +3002,11 @@ fn workflow_rows(
     workflow: &jewel_actions::Workflow,
     workflow_name: &str,
     extra_labels: &[String],
-    pin: Option<(&jewel_store::CheckSource, &str)>,
+    pin: Option<(&str, &str, &str)>,
 ) -> Result<Vec<WorkflowRow>, String> {
     let mut plan = build_job_plan(workflow).map_err(|e| e.to_string())?;
-    if let Some((check, branch)) = pin {
-        workflow_checks::pin_plan(&mut plan, check, branch).map_err(|e| e.to_string())?;
+    if let Some((batch, branch, revision)) = pin {
+        workflow_checks::pin_plan(&mut plan, batch, branch, revision).map_err(|e| e.to_string())?;
     }
     if plan.is_empty() {
         return Err("empty workflow".into());
@@ -3047,7 +3052,7 @@ struct WorkflowBatch<'a> {
     rows: Vec<WorkflowRow>,
     trust: &'a str,
     runner: Option<&'a str>,
-    source: Option<&'a jewel_store::CheckSource>,
+    source: Option<jewel_store::WorkflowSource<'a>>,
 }
 
 impl WorkflowBatch<'_> {
@@ -3083,7 +3088,9 @@ impl WorkflowBatch<'_> {
                 )
             })
             .collect::<Vec<_>>();
-        store.enqueue_jobs(&jobs, delegated_by, self.source).await
+        store
+            .enqueue_workflow(&jobs, delegated_by, self.source)
+            .await
     }
 
     async fn enqueue(self, store: &Store, run_id: &str, delegated_by: Option<&str>) -> Response {

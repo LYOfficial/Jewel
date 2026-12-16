@@ -998,6 +998,103 @@ def check_post_merge(directory, base, admin_page, admin, user, task):
     print('Post-merge workflow: admin opt-in, target definition, deleted source, advanced main, exact commit and mobile receipt OK')
 
 
+def check_manual_workflow(directory, base, member, admin, user, manager, task, permissions, grant, alice):
+    work = directory / 'seed'
+    repo = directory / 'repos/alice/demo.git'
+    path = '.github/workflows/ci.yml'
+    run = api(f'tasks/{task}/runs', {}, user, 201)['id']
+    endpoint = 'runs/' + run + '/workflows'
+    url = base + '/api/v1/' + endpoint
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', work, '-c', 'user.name=Demo',
+                                        '-c', 'user.email=test@example.org', *args], text=True).strip()
+
+    def advance():
+        git('commit', '--allow-empty', '-qm', 'advance main')
+        git('push', '-q', repo, 'HEAD:refs/heads/main')
+        return git('rev-parse', 'HEAD')
+
+    assert api(endpoint, token=admin)['items'] == []  # jewel.merged only
+    (work / path).parent.mkdir(parents=True, exist_ok=True)
+    workflow = (ROOT / 'scripts/demo-service' / path).read_text(encoding='utf8')
+    (work / path).write_text(workflow, encoding='utf8')
+    invalid = '.github/workflows/override.yml'
+    (work / invalid).write_text(workflow.replace('checkout@v7', 'checkout@v7\n        with: {ref: other}'), encoding='utf8')
+    git('add', path, invalid)
+    original = advance()
+    body = dict(branch='main', revision=original, path=path, request_id=secrets.token_hex(16))
+    for token in (manager, fixture['STATIC'], user):
+        api(endpoint, token=token, status=403)
+        api(endpoint, body, token, 403)
+    api(permissions, grant(alice, can_use=True), admin)
+    preview = api(endpoint, token=user)
+    valid, broken = preview['items']
+    assert valid == dict(path=path, jobs=3) and 'override ref' in broken['reason'], preview
+    api(endpoint, dict(body, path=invalid), user, 400)
+    api(endpoint, dict(body, path='.jewel/workflows/after.yml'), user, 400)
+    api(endpoint, dict(body, path='../ci.yml'), user, 404)
+    api(endpoint, dict(body, request_id=''), user, 400)
+    api(endpoint, dict(body, trust_level='postsubmit'), user, 422)
+    page = member.context.new_page()
+    page.goto(base + '/#/run/' + run)
+    panel = page.locator('.j-manual-workflow')
+    panel.get_by_role('button', name=m['manualWorkflow']).click()
+    expect(panel).to_contain_text(original)
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(panel.get_by_role('button', name=messages['runWorkflowJobs'].replace('{0}', '3'))).to_be_enabled()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    start = panel.get_by_role('button', name=m['runWorkflowJobs'].replace('{0}', '3'))
+    revision = advance()
+    start.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['workflowChanged'])
+    expect(panel).to_contain_text(revision)
+    assert api('runs/' + run + '/jobs', token=admin)['items'] == []
+    receipts = []
+
+    def lose_receipt(route):
+        response = route.fetch()
+        receipts.append((route.request.post_data_json, response.json()))
+        route.abort()
+
+    page.route(url, lose_receipt, times=1)
+    start.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['workflowUncertain'])
+    expect(panel.get_by_role('button', name=m['refresh'])).to_be_disabled()
+    request, result = receipts[0]
+    rows = result['items']
+    assert len(rows) == 3 and all(j['dispatch_oid'] == revision and j['trust_level'] == 'presubmit' for j in rows)
+    assert all(json.loads(j['commands'])[1] == ['git', 'checkout', '--detach', revision] for j in rows[:2])
+    dependency, = json.loads(rows[2]['needs'])
+    assert dependency.endswith(':verify') and all(j['job_key'].startswith(dependency + '[') for j in rows[:2])
+    latest = advance()
+    retry = panel.get_by_role('button', name=m['retry'])
+    page.route(url, lambda route: route.fulfill(status=403, json={}), times=1)
+    retry.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['workflowUncertain'])
+    with page.expect_response(url) as received:
+        retry.click()
+    assert received.value.request.post_data_json == request
+    assert [j['id'] for j in received.value.json()['items']] == [j['id'] for j in rows]
+    expect(panel.get_by_role('status')).to_contain_text(path)
+    expect(page.get_by_role('button').filter(has_text=revision[:8])).to_have_count(3)
+    page.close()
+    api(endpoint, dict(request, revision=latest), user, 409)
+    api(endpoint, dict(request, request_id=secrets.token_hex(16)), user, 409)
+    api('jobs/' + rows[0]['id'] + '/execute', dict(argv=['true']), user, 409)
+    api(permissions, grant(alice), admin)
+    api(endpoint, request, user, 403)
+    assert not api('runs/' + run + '/jobs', token=user)['items']
+    assert len(api('runs/' + run + '/jobs', token=admin)['items']) == 3
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        events = db.execute("SELECT event FROM audit_log WHERE json_valid(event) AND json_extract(event,'$.trigger')='workflow_dispatch' AND json_extract(event,'$.run_id')=?", (run,)).fetchall()
+        assert len(events) == 1 and json.loads(events[0][0])['request'] == request
+    print('Manual workflow: access, stale branch, trilingual mobile, lost receipt, exact replay after advance and revocation OK')
+
+
 def check_notifications(directory, base, member, admin, user, manager, run, extra, job):
     api('notifications', token=fixture['STATIC'], status=403)
     api('notifications/read', dict(ids=['0'*32]), fixture['STATIC'], 403)
@@ -1552,6 +1649,7 @@ def exercise(directory, admin, password, browser):
     check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id, page)
     check_repository_checks(directory, base, member, admin, user, manager, task, permissions, grant, alice)
     check_post_merge(directory, base, page, admin, user, task)
+    check_manual_workflow(directory, base, member, admin, user, manager, task, permissions, grant, alice)
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.

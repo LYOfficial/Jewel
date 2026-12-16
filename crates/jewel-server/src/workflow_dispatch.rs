@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Explicit, secret-free workflow_dispatch on the Run repository's default branch.
+use super::*;
+use jewel_store::{ManualWorkflow, WorkflowSource};
+
+struct Target {
+    repo: PathBuf,
+    branch: String,
+    revision: String,
+    files: Vec<String>,
+}
+
+impl Target {
+    async fn load(store: &Store, run: &str) -> Result<Self, Response> {
+        let task = store.task_for_run(run).await.map_err(store_error)?;
+        let repository = store
+            .repository(&task.repository_id)
+            .await
+            .map_err(store_error)?;
+        let repo = browse_repository_path(&repository.owner, &repository.name)
+            .map_err(IntoResponse::into_response)?;
+        let branch = repository.default_branch;
+        tokio::task::spawn_blocking(move || -> Result<_, GitError> {
+            let revision = branch_head(&repo, &branch)?;
+            let files = workflow_checks::workflow_files(&repo, &revision)?;
+            Ok(Self {
+                repo,
+                branch,
+                revision,
+                files,
+            })
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .map_err(git_edit_error)
+    }
+
+    fn plan(&self, path: &str, batch: &str) -> Result<Vec<WorkflowRow>, String> {
+        let text =
+            read_blob(&self.repo, &self.revision, path, 256 * 1024).map_err(|e| e.to_string())?;
+        let workflow = parse_workflow(&text).map_err(|e| e.to_string())?;
+        if !workflow
+            .triggers
+            .as_ref()
+            .is_some_and(|t| t.contains("workflow_dispatch"))
+        {
+            return Err("event_mismatch".into());
+        }
+        workflow_rows(
+            &workflow,
+            path,
+            &[],
+            Some((batch, &self.branch, &self.revision)),
+        )
+    }
+}
+
+async fn access<'a>(
+    store: &Store,
+    run: &str,
+    auth: &'a server_access::Session,
+) -> Result<Option<&'a str>, Response> {
+    let user = auth
+        .as_ref()
+        .filter(|a| a.user.kind == "human")
+        .ok_or_else(|| store_error(StoreError::Forbidden))?;
+    if user.is_superadmin {
+        return Ok(None);
+    }
+    store
+        .check_run_server(run, &user.user.id, None, false)
+        .await
+        .map_err(store_error)?;
+    Ok(Some(&user.user.id))
+}
+
+pub(super) async fn list(
+    State(store): State<Store>,
+    Path(run): Path<String>,
+    auth: server_access::Session,
+) -> Result<Json<serde_json::Value>, Response> {
+    access(&store, &run, &auth).await?;
+    let target = Target::load(&store, &run).await?;
+    tokio::task::spawn_blocking(move || {
+        let mut items = Vec::new();
+        for path in &target.files {
+            let batch = uuid::Uuid::now_v7().to_string();
+            match target.plan(path, &batch) {
+                Ok(rows) => items.push(json!({"path":path,"jobs":rows.len()})),
+                Err(e) if e == "event_mismatch" => (),
+                Err(reason) => items.push(json!({"path":path,"reason":reason})),
+            }
+        }
+        Json(json!({"branch":target.branch,"revision":target.revision,"items":items}))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(super) async fn start(
+    State(store): State<Store>,
+    Path(run): Path<String>,
+    auth: server_access::Session,
+    Json(request): Json<ManualWorkflow>,
+) -> Result<Response, Response> {
+    let member = access(&store, &run, &auth).await?;
+    if let Some(items) = request
+        .receipt(&store, &run, member)
+        .await
+        .map_err(|e| match e {
+            StoreError::Conflict => StatusCode::CONFLICT.into_response(),
+            other => store_error(other),
+        })?
+    {
+        return Ok((
+            StatusCode::CREATED,
+            Json(json!({"workflow":request.path,"items":items})),
+        )
+            .into_response());
+    }
+    let target = Target::load(&store, &run).await?;
+    if request.branch != target.branch || request.revision != target.revision {
+        return Err(git_edit_error(GitError::CasRejected));
+    }
+    if !target.files.contains(&request.path) {
+        return Err(git_edit_error(GitError::NotFound));
+    }
+    let (request, batch, rows) = tokio::task::spawn_blocking(move || {
+        let batch = uuid::Uuid::now_v7().to_string();
+        let rows = target
+            .plan(&request.path, &batch)
+            .map_err(|e| store_error(StoreError::InvalidValue(e)))?;
+        if branch_head(&target.repo, &target.branch).map_err(git_edit_error)? != target.revision {
+            return Err(git_edit_error(GitError::CasRejected));
+        }
+        Ok((request, batch, rows))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())??;
+    Ok(WorkflowBatch {
+        name: &request.path,
+        rows,
+        trust: "presubmit",
+        runner: None,
+        source: Some(WorkflowSource::Manual(&request, &batch)),
+    }
+    .enqueue(&store, &run, member)
+    .await)
+}

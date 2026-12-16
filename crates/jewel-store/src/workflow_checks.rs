@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Advisory PR checks and independently subscribed post-merge workflow runs.
-use super::{audit_actor, CreateJobInput, Store, StoreError};
+use super::{audit_actor, CreateJobInput, JobRecord, Store, StoreError};
 use serde::Serialize;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
@@ -33,7 +33,131 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         job_id TEXT PRIMARY KEY REFERENCES jobs(id), pr_id TEXT NOT NULL REFERENCES merge_check_subscriptions(pr_id),
         path TEXT NOT NULL, instance TEXT NOT NULL, UNIQUE(pr_id,path,instance));")
         .execute(pool).await?;
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS workflow_dispatches (
+        actor TEXT NOT NULL REFERENCES users(id), request_id TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES runs(id), branch TEXT NOT NULL, revision TEXT NOT NULL,
+        path TEXT NOT NULL, batch TEXT PRIMARY KEY, UNIQUE(actor,request_id));
+        CREATE TABLE IF NOT EXISTS dispatched_jobs (
+        job_id TEXT PRIMARY KEY REFERENCES jobs(id), batch TEXT NOT NULL REFERENCES workflow_dispatches(batch));
+        CREATE INDEX IF NOT EXISTS dispatched_batch ON dispatched_jobs(batch);
+        CREATE VIEW IF NOT EXISTS workflow_job_details AS
+        SELECT j.*,m.merge_oid,d.revision AS dispatch_oid FROM jobs j
+        LEFT JOIN merge_check_jobs c ON c.job_id=j.id LEFT JOIN merge_revisions m ON m.pr_id=c.pr_id
+        LEFT JOIN dispatched_jobs a ON a.job_id=j.id LEFT JOIN workflow_dispatches d ON d.batch=a.batch;")
+        .execute(pool).await?;
     Ok(())
+}
+
+#[derive(Debug, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualWorkflow {
+    pub request_id: String,
+    pub branch: String,
+    pub revision: String,
+    pub path: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum WorkflowSource<'a> {
+    Check(&'a CheckSource),
+    Manual(&'a ManualWorkflow, &'a str),
+}
+
+impl ManualWorkflow {
+    // A lost response can be retried even if the branch has since advanced.
+    // Recheck the caller's authority before returning any previously stored jobs.
+    pub(super) async fn receipt_in(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        run: &str,
+        delegated_by: Option<&str>,
+    ) -> Result<Option<Vec<JobRecord>>, StoreError> {
+        if self.request_id.len() != 32 || !self.request_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::InvalidValue("workflow request_id".into()));
+        }
+        let actor = audit_actor();
+        if let Some(user) = delegated_by {
+            if user != actor {
+                return Err(StoreError::Forbidden);
+            }
+            super::server_access::check_run_server(tx, run, user, None, false).await?;
+        } else if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND is_superadmin AND kind='human')",
+        )
+        .bind(&actor)
+        .fetch_one(&mut **tx)
+        .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
+        let previous: Option<(String,bool)> = sqlx::query_as("SELECT batch,run_id=? AND branch=? AND revision=? AND path=? FROM workflow_dispatches WHERE actor=? AND request_id=?")
+            .bind(run).bind(&self.branch).bind(&self.revision).bind(&self.path).bind(&actor).bind(&self.request_id).fetch_optional(&mut **tx).await?;
+        let Some((batch, same)) = previous else {
+            return Ok(None);
+        };
+        if !same {
+            return Err(StoreError::Conflict);
+        }
+        let items:Vec<JobRecord> = sqlx::query_as("SELECT j.* FROM dispatched_jobs a JOIN workflow_job_details j ON j.id=a.job_id
+            WHERE a.batch=? AND (? IS NULL OR j.delegated_by=? AND EXISTS(SELECT 1 FROM authorized_jobs v WHERE v.id=j.id)) ORDER BY a.rowid")
+            .bind(&batch).bind(delegated_by).bind(delegated_by).fetch_all(&mut **tx).await?;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM dispatched_jobs WHERE batch=?")
+            .bind(batch)
+            .fetch_one(&mut **tx)
+            .await?;
+        if items.is_empty() || items.len() as i64 != count {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(Some(items))
+    }
+
+    pub async fn receipt(
+        &self,
+        store: &Store,
+        run: &str,
+        member: Option<&str>,
+    ) -> Result<Option<Vec<JobRecord>>, StoreError> {
+        let mut tx = store.pool.begin().await?;
+        self.receipt_in(&mut tx, run, member).await
+    }
+
+    pub(super) async fn record(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        first: &CreateJobInput<'_>,
+        batch: &str,
+    ) -> Result<(), StoreError> {
+        if first.workflow_name != self.path
+            || first.trust_level != "presubmit"
+            || first.runner_server_id.is_some()
+        {
+            return Err(StoreError::Forbidden);
+        }
+        let actor = audit_actor();
+        let inserted = sqlx::query(
+            "INSERT INTO workflow_dispatches(actor,request_id,run_id,branch,revision,path,batch)
+            SELECT ?,?,r.id,p.default_branch,?,?,? FROM runs r JOIN tasks t ON t.id=r.task_id
+            JOIN repositories p ON p.id=t.repository_id WHERE r.id=? AND p.default_branch=?",
+        )
+        .bind(&actor)
+        .bind(&self.request_id)
+        .bind(&self.revision)
+        .bind(&self.path)
+        .bind(batch)
+        .bind(first.run_id)
+        .bind(&self.branch)
+        .execute(&mut **tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        let event = serde_json::json!({"event":"workflow.requested","trigger":"workflow_dispatch","actor":actor,"run_id":first.run_id,"batch":batch,"request":self});
+        sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
+            .bind(event.to_string())
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -335,8 +459,7 @@ impl Store {
 
     pub async fn is_workflow_check(&self, job: &str) -> Result<bool, StoreError> {
         Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE job_id=? UNION ALL SELECT 1 FROM merge_check_jobs WHERE job_id=?)")
-                .bind(job)
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE job_id=?1 UNION ALL SELECT 1 FROM merge_check_jobs WHERE job_id=?1 UNION ALL SELECT 1 FROM dispatched_jobs WHERE job_id=?1)")
                 .bind(job)
                 .fetch_one(&self.pool)
                 .await?,

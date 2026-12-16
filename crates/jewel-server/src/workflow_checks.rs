@@ -2,7 +2,7 @@
 //! Use pre-merge target definitions for both PR and post-merge workflows.
 use super::*;
 use jewel_actions::{workflow_paths, WorkflowJobPlan};
-use jewel_store::{CheckSource, MergeCheck, PendingCheck, PullRequestRecord};
+use jewel_store::{CheckSource, MergeCheck, PendingCheck, PullRequestRecord, WorkflowSource};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,26 +59,32 @@ impl Snapshot {
     }
 
     fn files(&self) -> Result<Vec<String>, GitError> {
-        let mut files = Vec::new();
-        for dir in workflow_paths() {
-            let entries = match list_tree(&self.repo, &self.target, dir) {
-                Err(GitError::NotFound) => continue,
-                result => result?,
-            };
-            for entry in entries {
-                if matches!(entry.mode.as_str(), "100644" | "100755")
-                    && (entry.name.ends_with(".yml") || entry.name.ends_with(".yaml"))
-                {
-                    if files.len() >= 32 {
-                        return Err(GitError::Operation("more than 32 workflow files".into()));
-                    }
-                    files.push(format!("{dir}/{}", entry.name));
+        workflow_files(&self.repo, &self.target)
+    }
+}
+
+pub(super) fn workflow_files(repo: &FsPath, revision: &str) -> Result<Vec<String>, GitError> {
+    let mut files = Vec::new();
+    for dir in workflow_paths() {
+        let entries = match list_tree(repo, revision, dir) {
+            Err(GitError::NotFound) => continue,
+            result => result?,
+        };
+        for entry in entries {
+            if matches!(entry.mode.as_str(), "100644" | "100755")
+                && (entry.name.ends_with(".yml") || entry.name.ends_with(".yaml"))
+            {
+                if files.len() >= 32 {
+                    return Err(GitError::Operation("more than 32 workflow files".into()));
                 }
+                files.push(format!("{dir}/{}", entry.name));
             }
         }
-        Ok(files)
     }
+    Ok(files)
+}
 
+impl Snapshot {
     fn plan(
         &self,
         path: &str,
@@ -113,7 +119,8 @@ impl Snapshot {
                 oid: oid.clone(),
             }),
         };
-        let rows = workflow_rows(&workflow, path, &[], Some((&check, branch)))?;
+        let revision = self.merged.as_ref().unwrap_or(&self.source);
+        let rows = workflow_rows(&workflow, path, &[], Some((&check.batch, branch, revision)))?;
         Ok((check, rows))
     }
 }
@@ -196,7 +203,7 @@ async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
             rows,
             trust: if merged { "postsubmit" } else { "presubmit" },
             runner: None,
-            source: Some(&check),
+            source: Some(WorkflowSource::Check(&check)),
         };
         match jewel_store::with_request_actor(
             event.actor.clone(),
@@ -335,7 +342,7 @@ pub(super) async fn dispatch(
         rows,
         trust: "presubmit",
         runner: input.runner_server_id.as_deref(),
-        source: Some(&check),
+        source: Some(WorkflowSource::Check(&check)),
     }
     .enqueue(&store, &run, member)
     .await)
@@ -343,14 +350,15 @@ pub(super) async fn dispatch(
 
 pub(super) fn pin_plan(
     plan: &mut [WorkflowJobPlan],
-    check: &CheckSource,
+    batch: &str,
     branch: &str,
+    revision: &str,
 ) -> Result<(), StoreError> {
     for job in plan {
         // Isolate needs from past revisions and direct YAML submissions in the same Run.
-        job.instance.key = format!("{}:{}", check.batch, job.instance.key);
+        job.instance.key = format!("{batch}:{}", job.instance.key);
         for need in &mut job.needs {
-            *need = format!("{}:{need}", check.batch);
+            *need = format!("{batch}:{need}");
         }
         if let Some(i) = job
             .commands
@@ -359,7 +367,8 @@ pub(super) fn pin_plan(
         {
             if i != 0 || !job.commands[0][1].is_empty() {
                 return Err(StoreError::InvalidValue(
-                    "PR checkout must be the first active step and cannot override ref".into(),
+                    "Repository checkout must be the first active step and cannot override ref"
+                        .into(),
                 ));
             }
             job.commands[0][1] = branch.to_owned();
@@ -370,11 +379,7 @@ pub(super) fn pin_plan(
                     "git".into(),
                     "checkout".into(),
                     "--detach".into(),
-                    check
-                        .merge
-                        .as_ref()
-                        .map_or(&check.source_oid, |m| &m.oid)
-                        .clone(),
+                    revision.to_owned(),
                 ],
             );
             job.command_env.insert(1, Default::default());

@@ -429,6 +429,8 @@ pub struct NodeInfo {
     pub workspace_budget: u8,
     #[serde(default)]
     pub job_artifacts: u8,
+    #[serde(default)]
+    pub artifact_recovery: u8,
     pub docker: bool,
     pub docker_rootless: Option<bool>,
     #[serde(default)]
@@ -890,6 +892,7 @@ pub async fn node_info() -> NodeInfo {
         workspace_gc: u8::from(cfg!(target_os = "linux")),
         workspace_budget: u8::from(cfg!(target_os = "linux")),
         job_artifacts: 1,
+        artifact_recovery: 1,
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
@@ -1376,9 +1379,11 @@ pub async fn dispatch_request(
         "git.base" | "git.prepare" | "git.pull" | "git.archive" => {
             git_build::dispatch(&request.method, request.params).await
         }
-        "job_artifact.put_chunk" | "job_artifact.get_chunk" | "job_artifact.remove" => {
-            job_artifacts::dispatch(&request.method, request.params)
-        }
+        "job_artifact.put_chunk"
+        | "job_artifact.upload"
+        | "job_artifact.get_chunk"
+        | "job_artifact.remove"
+        | "job_artifact.abandon" => job_artifacts::dispatch(&request.method, request.params),
         "artifact.prepare" => {
             let params = match serde_json::from_value(request.params) {
                 Ok(params) => params,
@@ -2823,6 +2828,7 @@ mod tests {
         assert_eq!(node.workspace_gc, 0);
         assert_eq!(node.workspace_budget, 0);
         assert_eq!(node.job_artifacts, 0);
+        assert_eq!(node.artifact_recovery, 0);
         assert_eq!(node.disk_total_bytes, None);
         assert_eq!(node.git_build, 0);
         assert_eq!(

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 
 def digest(data):
@@ -44,6 +45,8 @@ def job_copies(node, state):
     rpc('artifact.prepare', **other)
     assert not part.exists() and not marker.exists() and archive.read_bytes() == data
     assert rpc('job_artifact.put_chunk', receipt=b, **full)['transfer']['complete']
+    assert not rpc('job_artifact.abandon', digest=sha, receipt=a)['removed']
+    assert job.read_bytes() == data and marker.read_bytes().endswith(b.encode())
     assert rpc('job_artifact.put_chunk', receipt=c, **start)['receipt'] == c
     for path in (marker, part, job):
         os.utime(path, (1, 1))
@@ -59,6 +62,27 @@ def job_copies(node, state):
     assert job.read_bytes() == archive.read_bytes() == data
     assert rpc('job_artifact.remove', digest=sha, receipt=c)['removed']
     assert not rpc('job_artifact.remove', digest=sha, receipt=c)['removed']
+    # Drop the successful final reply. An earlier cleanup cannot remove it,
+    # and replaying the matching cleanup after losing its reply is harmless.
+    now = int(time.time()) * 1000
+    a = f'{now:012x}70008' + 'a' * 15
+    rpc('job_artifact.upload', reject=True, receipt=f'{now - 86400000:012x}' + a[12:], **full)
+    assert not any(job.parent.glob(job.name + '*'))
+    bad = dict(full, data=base64.b64encode(b'x' * len(data)).decode())
+    rpc('job_artifact.upload', reject=True, receipt=a, **bad)
+    assert not job.exists() and part.is_file() and marker.read_bytes().endswith(a.encode())
+    assert rpc('job_artifact.abandon', digest=sha, receipt=a)['removed']
+    assert not any(job.parent.glob(job.name + '*'))
+    rpc('job_artifact.upload', receipt=a, **full)
+    rpc('job_artifact.upload', reject=True, receipt=a[:-1] + '9', **start)
+    assert not part.exists() and marker.read_bytes().endswith(a.encode())
+    assert not rpc('job_artifact.abandon', digest=sha, receipt=c)['removed']
+    marker.write_bytes(b'torn')
+    rpc('job_artifact.abandon', reject=True, digest=sha, receipt=a)
+    assert job.read_bytes() == data
+    marker.write_bytes(b'jewel-job-v1:' + a.encode())
+    assert rpc('job_artifact.abandon', digest=sha, receipt=a)['removed']
+    assert not rpc('job_artifact.abandon', digest=sha, receipt=a)['removed']
     assert not any(job.parent.glob(job.name + '*')) and archive.read_bytes() == data
     print('Job copies: partial expiry, published receipt, stale remove, replay and deployment isolation OK')
 

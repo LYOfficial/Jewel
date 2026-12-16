@@ -110,6 +110,7 @@ def main(base, role, name, fingerprint):
     assert info['workspace_gc'] == 1
     assert info['workspace_budget'] == 1
     assert info['job_artifacts'] == 1
+    assert info['artifact_recovery'] == 1
     if role == 'deploy':
         assert 'workspace_cleanup' not in info
     else:

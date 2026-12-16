@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Drop two chunk replies and the successful switch receipt on the demo target."""
+"""Drop successful upload, transfer and switch replies on disposable SSH nodes."""
 import json
 from pathlib import Path
 import subprocess
@@ -22,6 +22,9 @@ def main():
             node.stdin.flush()
             reply = node.stdout.readline()
             if not reply:
+                break
+            if method == 'job_artifact.upload' and 'receipt' in (json.loads(reply).get('result') or {}):
+                (home / 'dropped-upload').touch()
                 break
             if method == 'deploy.plan' and (json.loads(reply).get('result') or {}).get('state') == 'succeeded':
                 (home / 'dropped-plan').touch()

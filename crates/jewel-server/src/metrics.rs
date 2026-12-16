@@ -75,6 +75,22 @@ pub(super) async fn scrape(
         ("jobs_total", "counter", s.jobs),
         ("jobs_queued", "gauge", s.queued_jobs),
         ("jobs_running", "gauge", s.running_jobs),
+        ("artifact_copies", "gauge", s.artifact_copies),
+        (
+            "artifact_copies_expired",
+            "gauge",
+            s.expired_artifact_copies,
+        ),
+        (
+            "artifact_uploads_pending",
+            "gauge",
+            s.pending_artifact_uploads,
+        ),
+        (
+            "artifact_uploads_overdue",
+            "gauge",
+            s.overdue_artifact_uploads,
+        ),
         ("pushes_pending", "gauge", s.pending_pushes),
         ("pushes_unconfirmed", "gauge", s.unconfirmed_pushes),
         ("pushes_retrying", "gauge", s.retrying_pushes),

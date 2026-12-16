@@ -180,7 +180,9 @@ rejected an upload for lack of capacity. Check its `~/.jewel/artifacts` usage
 and free space, then retry the rejected chunk. A rejected request does not
 extend retention.
 
-Upgrade ordinary workers to `job_artifacts:1` before accepting new uploads.
+Upgrade ordinary workers to `job_artifacts:1` and `artifact_recovery:1`
+before accepting new uploads. Keep worker and controller clocks synchronized:
+the worker rejects upload requests more than five minutes from its clock.
 HTTP 409 `artifact_node_update_required` means the selected node needs an
 update. Job copies use `~/.jewel/artifacts/job-<sha256>`; deployment archives
 retain their bare digest names. The two copies count separately toward the
@@ -193,8 +195,14 @@ copies on ready, confirmed workers with a 45-second SSH budget per pass. It
 skips busy digests and rechecks expiry, worker and upload receipt. The node
 also checks the published bytes before removal. Do not remove `.lock` files:
 they carry the receipt that prevents a delayed request deleting a new copy.
-Offline workers defer collection. Retry an upload after a lost response; if
-the last receipt was never recorded, the collector cannot prove ownership.
+Offline workers defer collection. The controller records the intended receipt
+before sending each chunk, then rechecks job version, assignment and access
+when accepting the reply. Retry an upload after a lost response: recovery
+never publishes an unacknowledged file. After 24 hours the same collector
+can reclaim an unacknowledged copy if no active retention covers the digest.
+It leaves a different valid receipt alone and retries on a damaged marker.
+The age check uses the controller's clock. No expiry is inferred from a
+worker file's modification time for a completed upload.
 Legacy uploads keep the original download path and require manual review
 before removal. Never delete a bare digest on the basis of job expiry alone.
 
@@ -935,6 +943,12 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   records, not attempts. `jewel_runs_queued`, `jewel_jobs_queued` and
   `jewel_jobs_running` count records currently in each state, including
   queued jobs waiting for dependencies or workers.
+- `jewel_artifact_copies` counts acknowledged worker/digest pairs including
+  partial uploads. `jewel_artifact_copies_expired` counts those past retention.
+  `jewel_artifact_uploads_pending` includes in-flight chunks and uncertain
+  outcomes. `jewel_artifact_uploads_overdue` counts intents aged 24 hours,
+  including those deferred by shared retention. If the backlog grows, check
+  worker reachability, node version, clock skew and cleanup errors.
 - `jewel_pushes_pending` counts outstanding push workflow receipts, including
   `jewel_pushes_unconfirmed` awaiting publication evidence and
   `jewel_pushes_retrying` after read failures. `jewel_pushes_unresolved`

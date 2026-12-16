@@ -3413,7 +3413,9 @@ async fn upload_job_artifact(
     }
     let result = relay_artifact_chunk(
         &store,
-        server_id,
+        &job,
+        auth.as_deref(),
+        &input,
         ArtifactPutChunkRequest {
             digest: request.digest.clone(),
             offset: request.offset,
@@ -3513,26 +3515,46 @@ async fn trusted_job_session(store: &Store, server_id: &str) -> Result<NodeSessi
 
 async fn relay_artifact_chunk(
     store: &Store,
-    server_id: &str,
+    job: &jewel_store::JobRecord,
+    actor: Option<&jewel_store::AuthUserRecord>,
+    input: &CreateArtifactInput<'_>,
     request: ArtifactPutChunkRequest,
 ) -> Result<(jewel_node::ArtifactPutChunkResponse, String), (StatusCode, &'static str)> {
     let failed = (StatusCode::BAD_GATEWAY, "artifact relay failed");
+    let server_id = job.runner_server_id.as_deref().ok_or(failed)?;
     let mut session = node_session_for_server(store, server_id)
         .await
         .map_err(|_| failed)?;
-    let receipt = uuid::Uuid::now_v7().simple().to_string();
     let mut params = serde_json::to_value(&request).map_err(|_| failed)?;
+    let receipt = store
+        .begin_artifact_upload(input, job, actor)
+        .await
+        .map_err(|error| match error {
+            StoreError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            StoreError::Conflict => (StatusCode::CONFLICT, "artifact_job_changed"),
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, "artifact intent failed"),
+        })?;
     params["receipt"] = json!(receipt);
     let response = session
         .request(RpcRequest {
             id: 1,
-            method: "job_artifact.put_chunk".into(),
+            method: "job_artifact.upload".into(),
             params,
         })
         .await
         .map_err(|_| failed)?;
     let _ = session.close().await;
     if let Some(error) = response.error {
+        // Only these errors prove the node never started writing. A generic
+        // failure may have happened after rename (e.g. directory fsync).
+        if matches!(error.code, jewel_node::STORAGE_FULL | -32601) {
+            if let Err(e) = store
+                .dismiss_artifact_upload(input.digest, server_id, &receipt)
+                .await
+            {
+                tracing::warn!(error=%e, "could not retire rejected artifact upload");
+            }
+        }
         return Err(if error.code == jewel_node::STORAGE_FULL {
             (StatusCode::INSUFFICIENT_STORAGE, "artifact_storage_full")
         } else if error.code == -32601 {
@@ -3588,16 +3610,19 @@ async fn relay_artifact_get_chunk(
 
 async fn relay_artifact_remove(
     store: &Store,
-    server_id: &str,
-    digest: &str,
-    receipt: &str,
+    item: &jewel_store::ArtifactCleanup,
 ) -> Result<(), String> {
-    let mut session = node_session_for_server(store, server_id).await?;
+    let mut session = node_session_for_server(store, &item.server_id).await?;
+    let method = if item.pending {
+        "job_artifact.abandon"
+    } else {
+        "job_artifact.remove"
+    };
     let response = session
         .request(RpcRequest {
             id: 1,
-            method: "job_artifact.remove".into(),
-            params: json!({"digest":digest,"receipt":receipt}),
+            method: method.into(),
+            params: json!({"digest":item.digest,"receipt":item.receipt}),
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -3606,7 +3631,10 @@ async fn relay_artifact_remove(
         return Err(error.message);
     }
     let ack = response.result.ok_or("missing removal receipt")?;
-    if ack["digest"] != digest || ack["receipt"] != receipt || !ack["removed"].is_boolean() {
+    if ack["digest"] != item.digest
+        || ack["receipt"] != item.receipt
+        || !ack["removed"].is_boolean()
+    {
         return Err("invalid removal receipt".into());
     }
     Ok(())
@@ -3898,14 +3926,20 @@ async fn cleanup_expired_artifacts(store: &Store) {
         }
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    for (digest, worker, receipt) in expired {
+    for item in expired {
+        let (digest, worker, receipt) = (&item.digest, &item.server_id, &item.receipt);
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        let Ok(_gate) = artifact_gate(&digest).try_lock() else {
+        let Ok(_gate) = artifact_gate(digest).try_lock() else {
             continue;
         };
-        match store.check_expired_copy(&digest, &worker, &receipt).await {
+        let due = if item.pending {
+            store.check_abandoned_upload(&item).await
+        } else {
+            store.check_expired_copy(digest, worker, receipt).await
+        };
+        match due {
             Ok(true) => (),
             Ok(false) => continue,
             Err(error) => {
@@ -3913,13 +3947,13 @@ async fn cleanup_expired_artifacts(store: &Store) {
                 continue;
             }
         }
-        match tokio::time::timeout_at(
-            deadline,
-            relay_artifact_remove(store, &worker, &digest, &receipt),
-        )
-        .await
-        {
-            Ok(Ok(())) => match store.forget_expired_copy(&digest, &worker, &receipt).await {
+        match tokio::time::timeout_at(deadline, relay_artifact_remove(store, &item)).await {
+            Ok(Ok(())) if item.pending => {
+                if let Err(error) = store.dismiss_artifact_upload(digest, worker, receipt).await {
+                    tracing::warn!(%digest,%worker,%error,"artifact intent could not be retired");
+                }
+            }
+            Ok(Ok(())) => match store.forget_expired_copy(digest, worker, receipt).await {
                 Ok(true) => tracing::info!(%digest,%worker,"expired job artifact copy collected"),
                 Ok(false) => (),
                 Err(error) => {

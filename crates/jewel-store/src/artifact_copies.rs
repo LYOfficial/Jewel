@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A retry can move a job to a different worker. Only a successful upload
 //! receipt identifies a copy; neither the current runner nor the pool does.
-use super::{ArtifactRecord, CreateArtifactInput, Store, StoreError};
+use super::{ArtifactRecord, AuthUserRecord, CreateArtifactInput, JobRecord, Store, StoreError};
 use sqlx::SqlitePool;
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
@@ -14,6 +14,11 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL, server_id TEXT NOT NULL,
         PRIMARY KEY(job_id,digest), FOREIGN KEY(digest,server_id)
         REFERENCES artifact_copies(digest,server_id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS artifact_uploads (
+        receipt TEXT PRIMARY KEY, digest TEXT NOT NULL, server_id TEXT NOT NULL REFERENCES servers(id),
+        job_id TEXT NOT NULL, job_version INTEGER NOT NULL, actor TEXT, admin INTEGER NOT NULL,
+        due INTEGER NOT NULL DEFAULT (unixepoch()+86400), touched INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS artifact_upload_due ON artifact_uploads(due);
         CREATE INDEX IF NOT EXISTS artifact_expiry ON artifacts(retention_until,digest);
         CREATE INDEX IF NOT EXISTS artifact_by_digest ON job_artifacts(digest);",
     )
@@ -22,7 +27,84 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct ArtifactCleanup {
+    pub digest: String,
+    pub server_id: String,
+    pub receipt: String,
+    pub pending: bool,
+}
+
+// The same predicate gates the send and the receipt. Never hold a SQLite
+// transaction across SSH, or use a cached grant after waiting for the node.
+async fn authorize_upload(
+    tx: &mut sqlx::SqliteConnection,
+    receipt: &str,
+) -> Result<(), StoreError> {
+    let permitted: bool = sqlx::query_scalar(
+        "SELECT u.actor IS NULL OR (u.admin AND EXISTS(SELECT 1 FROM users WHERE id=u.actor AND is_superadmin))
+           OR (NOT u.admin AND j.delegated_by IS u.actor AND EXISTS(SELECT 1 FROM authorized_jobs a WHERE a.id=j.id))
+         FROM artifact_uploads u JOIN jobs j ON j.id=u.job_id
+         WHERE u.receipt=? AND j.runner_server_id=u.server_id AND j.state_version=u.job_version",
+    ).bind(receipt).fetch_optional(tx).await?.ok_or(StoreError::Conflict)?;
+    if !permitted {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(())
+}
+
 impl Store {
+    /// Commit before sending any bytes. A lost response conveys no download
+    /// rights, no metadata and no extension of another job's retention.
+    pub async fn begin_artifact_upload(
+        &self,
+        input: &CreateArtifactInput<'_>,
+        job: &JobRecord,
+        actor: Option<&AuthUserRecord>,
+    ) -> Result<String, StoreError> {
+        input.validate()?;
+        let worker = job
+            .runner_server_id
+            .as_deref()
+            .ok_or(StoreError::Conflict)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let receipt = uuid::Uuid::now_v7().simple().to_string();
+        let written = sqlx::query(
+            "INSERT INTO artifact_uploads(receipt,digest,job_id,job_version,actor,admin,server_id)
+             SELECT ?,?,?,?,?,?,id FROM servers WHERE id=? AND role='worker' AND host_key_confirmed=1 AND status='ready'",
+        )
+        .bind(&receipt)
+        .bind(input.digest.to_ascii_lowercase())
+        .bind(&job.id)
+        .bind(job.state_version)
+        .bind(actor.map(|a| &a.user.id))
+        .bind(actor.is_some_and(|a| a.is_superadmin))
+        .bind(worker)
+        .execute(&mut *tx)
+        .await?;
+        if written.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        authorize_upload(&mut tx, &receipt).await?;
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    pub async fn dismiss_artifact_upload(
+        &self,
+        digest: &str,
+        worker: &str,
+        receipt: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM artifact_uploads WHERE digest=? AND server_id=? AND receipt=?")
+            .bind(digest.to_ascii_lowercase())
+            .bind(worker)
+            .bind(receipt)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// A partial receipt records where to clean up, but cannot publish a download.
     pub async fn record_artifact_copy(
         &self,
@@ -46,6 +128,19 @@ impl Store {
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let digest = input.digest.to_ascii_lowercase();
+        authorize_upload(&mut tx, receipt).await?;
+        if sqlx::query("DELETE FROM artifact_uploads WHERE digest=? AND server_id=? AND receipt=? AND job_id=? AND due>unixepoch()")
+            .bind(&digest)
+            .bind(worker)
+            .bind(receipt)
+            .bind(job)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            != 1
+        {
+            return Err(StoreError::Conflict);
+        }
         let record = sqlx::query_as(
             "INSERT INTO artifacts (digest, size, media_type, retention_until)
              VALUES (?, ?, ?, datetime('now', ?)) ON CONFLICT(digest) DO UPDATE SET
@@ -111,12 +206,34 @@ impl Store {
     }
 
     /// Rotate failed hosts behind other work and recheck expiry under the digest gate.
-    pub async fn expired_copies(&self) -> Result<Vec<(String, String, String)>, StoreError> {
-        Ok(sqlx::query_as("SELECT c.digest,c.server_id,c.receipt FROM artifact_copies c JOIN artifacts a USING(digest)
-            JOIN servers s ON s.id=c.server_id WHERE a.retention_until<=CURRENT_TIMESTAMP
-            AND s.role='worker' AND s.host_key_confirmed=1 AND s.status='ready'
-            ORDER BY c.touched,a.retention_until,c.digest,c.server_id LIMIT 32")
+    pub async fn expired_copies(&self) -> Result<Vec<ArtifactCleanup>, StoreError> {
+        Ok(sqlx::query_as("SELECT c.digest,c.server_id,c.receipt,c.pending FROM (
+            SELECT c.digest,c.server_id,c.receipt,0 pending,c.touched,unixepoch(a.retention_until) due
+            FROM artifact_copies c JOIN artifacts a USING(digest) WHERE a.retention_until<=CURRENT_TIMESTAMP
+            UNION ALL
+            SELECT u.digest,u.server_id,u.receipt,1,u.touched,u.due FROM artifact_uploads u
+            WHERE u.due<=unixepoch() AND NOT EXISTS(SELECT 1 FROM artifacts a
+                WHERE a.digest=u.digest AND a.retention_until>CURRENT_TIMESTAMP)
+            ) c JOIN servers s ON s.id=c.server_id
+            WHERE s.role='worker' AND s.host_key_confirmed=1 AND s.status='ready'
+            ORDER BY c.touched,c.due,c.digest,c.server_id,c.receipt LIMIT 32")
             .fetch_all(&self.pool).await?)
+    }
+
+    pub async fn check_abandoned_upload(&self, item: &ArtifactCleanup) -> Result<bool, StoreError> {
+        Ok(sqlx::query(
+            "UPDATE artifact_uploads SET touched=unixepoch()
+            WHERE digest=? AND server_id=? AND receipt=? AND due<=unixepoch()
+            AND NOT EXISTS(SELECT 1 FROM artifacts a WHERE a.digest=artifact_uploads.digest
+                AND a.retention_until>CURRENT_TIMESTAMP)",
+        )
+        .bind(&item.digest)
+        .bind(&item.server_id)
+        .bind(&item.receipt)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1)
     }
 
     pub async fn check_expired_copy(

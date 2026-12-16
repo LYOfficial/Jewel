@@ -8,7 +8,11 @@ use super::{
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{fs, io::Read, path::PathBuf};
+use std::{
+    fs,
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
 
 #[derive(Deserialize)]
 struct Transfer {
@@ -34,14 +38,46 @@ fn path(digest: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+// The quota lock serializes this check with writers and collection in other
+// SSH processes. Fence a new .part even if its first chunk fails verification.
+// An existing published copy keeps its owner until write_chunk succeeds.
+fn fence_upload(path: &Path, next: &str) -> Result<()> {
+    let mut lock = state_file_lock(path).map_err(anyhow::Error::msg)?;
+    let mut bytes = [0; storage::JOB.len()];
+    lock.read_exact(&mut bytes)?;
+    let current = receipt(&bytes).ok_or_else(|| anyhow::anyhow!("invalid receipt"))?;
+    if bytes == storage::JOB {
+        ensure!(!path.try_exists()?);
+        lock.seek(SeekFrom::End(-32))?;
+        lock.write_all(next.as_bytes())?;
+        lock.sync_data()?;
+    } else {
+        // Controller UUIDv7 receipts are ordered, even within a millisecond.
+        ensure!(current.as_bytes()[12] == b'7' && current < next);
+    }
+    Ok(())
+}
+
 fn run(method: &str, params: Value) -> Result<Value> {
     match method {
-        "job_artifact.put_chunk" => {
+        "job_artifact.put_chunk" | "job_artifact.upload" => {
             let Transfer { receipt, chunk } = serde_json::from_value(params)?;
             ensure!(git_build::valid(&receipt, 32) && receipt != "0".repeat(32));
             let data = decode_chunk(&chunk).map_err(anyhow::Error::msg)?;
             let path = path(&chunk.digest)?;
-            let _quota = storage::artifact(&path, chunk.total_size, false)?;
+            // An SSH request can outlive its caller. Check the controller's
+            // UUIDv7 timestamp *under* the same lock as abandon, before even
+            // creating the marker. Old controllers use put_chunk without it.
+            let _quota = storage::artifact_lock(&path)?;
+            if method == "job_artifact.upload" {
+                ensure!(receipt.as_bytes()[12] == b'7');
+                let issued = u64::from_str_radix(&receipt[..12], 16)? / 1000;
+                ensure!(super::now_epoch_seconds().abs_diff(issued) <= 300);
+            }
+            storage::admit_job(&path, chunk.total_size)?;
+            if method == "job_artifact.upload" {
+                fence_upload(&path, &receipt)?;
+            }
             let ack = write_chunk(
                 path,
                 &chunk.digest,
@@ -60,9 +96,10 @@ fn run(method: &str, params: Value) -> Result<Value> {
                 read_chunk(path(&req.digest)?, req).map_err(anyhow::Error::msg)?
             ))
         }
-        "job_artifact.remove" => {
+        "job_artifact.remove" | "job_artifact.abandon" => {
             let req: Remove = serde_json::from_value(params)?;
             ensure!(git_build::valid(&req.receipt, 32) && req.receipt != "0".repeat(32));
+            ensure!(git_build::valid(&req.digest, 64));
             let file = path(&req.digest)?;
             let _quota = storage::artifact_lock(&file)?;
             let part = file.with_extension("part");
@@ -72,7 +109,13 @@ fn run(method: &str, params: Value) -> Result<Value> {
                 let mut lock = state_file_lock(&file).map_err(anyhow::Error::msg)?;
                 let mut bytes = Vec::new();
                 (&mut lock).take(128).read_to_end(&mut bytes)?;
-                ensure!(receipt(&bytes) == Some(req.receipt.as_str()));
+                let current = receipt(&bytes).ok_or_else(|| anyhow::anyhow!("invalid receipt"))?;
+                if method == "job_artifact.abandon" && current != req.receipt {
+                    // Only an unacknowledged intent may be retired on mismatch.
+                    // The current owner and any bound download remain untouched.
+                    return Ok(json!({"digest":req.digest,"receipt":req.receipt,"removed":false}));
+                }
+                ensure!(current == req.receipt);
                 if file.try_exists()? {
                     ensure!(
                         file.metadata()?.len() <= 4 << 30

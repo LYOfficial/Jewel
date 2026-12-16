@@ -200,22 +200,20 @@ pub(super) fn artifact_lock(file: &Path) -> Result<File> {
 pub(super) fn artifact(file: &Path, total: u64, prepare: bool) -> Result<File, NodeRequestError> {
     let guard = artifact_lock(file)
         .map_err(|_| NodeRequestError::Deployment("invalid artifact storage".into()))?;
-    let area = if file
-        .file_name()
-        .is_some_and(|n| n.as_encoded_bytes().starts_with(b"job-"))
-    {
-        Area::Jobs
-    } else {
-        Area::Artifacts
-    };
-    admit(file, total, prepare, area).map_err(|error| {
-        if error.is::<Full>() {
-            NodeRequestError::StorageFull
-        } else {
-            NodeRequestError::Deployment("artifact storage unavailable".into())
-        }
-    })?;
+    admit(file, total, prepare, Area::Artifacts).map_err(admission_error)?;
     Ok(guard)
+}
+
+pub(super) fn admit_job(file: &Path, total: u64) -> Result<(), NodeRequestError> {
+    admit(file, total, false, Area::Jobs).map_err(admission_error)
+}
+
+fn admission_error(error: anyhow::Error) -> NodeRequestError {
+    if error.is::<Full>() {
+        NodeRequestError::StorageFull
+    } else {
+        NodeRequestError::Deployment("artifact storage unavailable".into())
+    }
 }
 
 pub(super) fn publish(file: &Path, size: u64) -> Result<File> {

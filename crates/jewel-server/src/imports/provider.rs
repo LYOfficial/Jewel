@@ -134,6 +134,7 @@ impl Forge {
             ensure!(!raw.contains(&self.token));
             let value = serde_json::from_str(raw)?;
             if let Some((store, item)) = cache {
+                require_space(bytes.len() as u64)?;
                 store.save_import_page(&item.id, path, raw).await?
             }
             return Ok(value);

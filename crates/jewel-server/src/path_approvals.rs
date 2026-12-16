@@ -67,6 +67,10 @@ pub(super) async fn preview(
     repo: PathBuf,
     diff: &jewel_git::DiffSummary,
 ) -> Result<serde_json::Value, StoreError> {
+    // merge-tree --write-tree creates objects even for a read-only diff request.
+    if data_disk::publish(&repo).is_err() {
+        return Ok(json!({"invalid":true,"error":"git_storage_full"}));
+    }
     let source = diff.source_branch.clone();
     let target = diff.target_branch.clone();
     let source_oid = diff.source_oid.clone();
@@ -101,6 +105,7 @@ pub(super) async fn merge(
     // Compute once outside SQLite's write lock. Publish this same tree under
     // dual-ref CAS; conflicts must still enter the existing Run conflict flow.
     let (pr, repo, source, target, tree, paths) = tokio::task::spawn_blocking(move || {
+        data_disk::journal(&repo)?;
         let tree = jewel_git::merge_tree(
             &repo,
             &pr.source_branch,

@@ -347,6 +347,35 @@ initialize the default branch. Push subsequent work to a topic branch and open
 a PR. An SSH transfer is limited to ten minutes and a 1 GiB input pack. Run
 `python scripts/test-git-ssh.py` after a debug build to exercise both protocols.
 
+## Git push storage and hooks
+
+Smart HTTP and SSH pushes require space above `data.reserve_mib` on the
+data, bare repository and objects volumes. The smallest headroom, capped
+at 1 GiB, limits the incoming pack. HTTP also needs room to stage the
+decoded request. Jewel samples while forwarding input (250 ms intervals)
+and checks again in `pre-receive` while new objects are quarantined. Under
+pressure Git can reject the push before updating refs. This does not impose
+a hard quota on expansion or concurrent writes. Normal clones still work
+below the reserve; HTTP fetch negotiations over 64 KiB need scratch space.
+
+Internal Git writes require an additional 1 MiB above the reserve for metadata,
+plus the supplied file content for edits, checkpoints and workspace returns.
+Creation checks the nearest existing parent before `git init`. The editor,
+checkpoint, agent and merge paths check again before publishing refs. A late
+refusal can leave unreachable objects for normal Git maintenance. These checks
+do not bound the size of a merge tree. Under pressure, automatic merge
+candidates wait; opening a PR still returns the diff but skips `merge-tree`
+and disables approval in the UI. Recovery of existing publication receipts
+remains enabled. Restore space on all affected mounts, refresh, and recheck
+the branch before retrying an operation that returned `git_storage_full`.
+
+All pushes require executable Jewel hooks on the data volume, including
+when no workflow is enabled. An existing receive hook in the repository's
+effective hooks directory blocks pushes to avoid silently bypassing it.
+Check the mount options and `git rev-parse --path-format=absolute --git-path hooks`
+in the bare repository if reads work but pushes fail. Do not remove a local
+policy hook without first accounting for its requirements.
+
 ## Interrupted push checks
 
 Opt-in push workflows require Git's files ref backend, executable service hooks
@@ -401,14 +430,56 @@ Inspect the private destination names and size estimate before confirming.
 Read-only sources require separate confirmation; `JEWEL_IMPORT_READONLY=0`
 disables copying them. Progress and reports reopen from `#/imports`.
 
+An import rechecks the provider account ID, repository ID, default branch,
+size and permission before copying and again after Git verification. A change
+from write to read requires a fresh preview and explicit confirmation, even
+if the client sent `allow_readonly` while it still had write access. Older
+queued plans without recorded consent must be resubmitted for read-only
+sources. Membership is checked again at enqueue, before transfer and inside
+the publication transaction. Revoking an organization role blocks unpublished
+items. Remote checks cannot be atomic with the local SQLite transaction.
+
 The single server processes one job at a time, up to 20 repositories per job.
 `JEWEL_IMPORT_MAX_MIB` (1024) limits the declared and staged Git size;
-`JEWEL_IMPORT_BATCH_MIB` (4096) limits the batch estimate. `JEWEL_IMPORT_TIMEOUT`
-(3600 seconds) includes queue time. Reserve additional disk for pack expansion
-and SQLite. History pages are capped at 4 MiB each and 32 MiB per repository.
+`JEWEL_IMPORT_BATCH_MIB` (4096) limits both the batch estimate and the sum
+of staged Git file lengths. Published items are charged at their recorded
+import size even after a restart. Skipped items do not count. `JEWEL_IMPORT_TIMEOUT`
+(3600 seconds) includes queue time. History pages are capped at 4 MiB each and 32 MiB per repository.
+
+Set `data.reserve_mib` (`JEWEL_DATA_RESERVE_MIB`, default 1024, range
+1–4294967295) to leave room on the data volume for SQLite and logs. The
+admin page shows the available space and reserve. An import requires room
+for the estimated batch above this floor. Unknown or insufficient space
+returns HTTP 507 before the credential is queued. Jewel checks again for
+each repository, before caching history, during remote Git operations
+(250 ms sampling), at Git completion and before publication. A failed item
+does not roll back earlier imports. These are admission checks, not a hard
+filesystem quota: allow headroom for bursts, concurrent writes and SQLite
+growth. Monitor any separate mounts independently.
+
 On restart, completed repositories and cached pages are reused; an incomplete
 Git transfer restarts. Cancellation keeps published repositories. For a retry,
 submit a fresh preview with **跳过** to skip existing destinations.
+
+Keep `imports/` and `repos/` on the same filesystem with hard-link support.
+Before fetching, Jewel records the staging intent in `import_installs`.
+Before renaming it links a private, random `jewel-import-id` marker into
+the bare repository. The repository stays hidden from browsing and Git
+transport until publication is confirmed. On startup, or after a cancelled or
+failed transfer, Jewel checks the SQLite outcome under a writer lock. A
+committed repository is kept. An uncommitted rename can be reversed only
+when there is no conflicting repository and the private link still identifies
+the same file. Cleanup can resume even after the job left the queue.
+
+If the log reports `import install needs inspection`, preserve the database,
+`imports/<job>/<item>/` and the destination together. With Jewel stopped,
+check `import_items`, `import_installs` and the exact repository ID and name
+before resolving any discrepancy. A copied marker, an older ID-only marker
+or a backup restored without its private link cannot prove ownership of
+an unpublished repository. Do not delete the destination based on its name.
+The offline backup and restore commands reject bare repositories with this
+marker: the snapshot cannot preserve hard links into private staging. Resolve
+the interruption on the original volume before taking a fresh snapshot.
 
 The report counts commits reachable from the imported default branch by raw
 author email. A unique verified alias or supported GitHub noreply alias maps
@@ -968,7 +1039,7 @@ after restore, check the original key and snapshot together. Do not generate
 a replacement key to recover previously encrypted data.
 
 `/metrics` exposes instance-wide Prometheus aggregates without resource IDs.
-Except for the gateway histogram and proxy counters, samples come from a single SQLite read snapshot.
+Except for the gateway histogram, proxy counters and data volume, samples come from a single SQLite read snapshot.
 
 - `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total` count
   records, not attempts. `jewel_runs_queued`, `jewel_jobs_queued` and
@@ -994,6 +1065,14 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   `jewel_server_ready_ratio` divides `jewel_servers_ready` by `jewel_servers`
   using the last recorded status, not a network probe at scrape time. Both
   report `NaN` without a denominator.
+- `jewel_import_installs_unresolved` counts outstanding installation intents
+  for expired jobs or jobs no longer in the queue. Investigate a persistent
+  nonzero value using the [import recovery procedure](#one-time-repository-imports).
+- `jewel_data_disk_unknown`, `jewel_data_disk_low` and
+  `jewel_data_disk_below_reserve` are 0/1 gauges sampled from `data.dir` at
+  scrape time. Low means below 2 GiB, 10% or the configured reserve. Alert
+  immediately on unknown or below reserve. Only a human superadmin can view
+  exact byte counts in Jewel. Readiness is independent of this threshold.
 - `jewel_servers_disk_low` counts ready nodes with less than 2 GiB or less
   than 10% free on the node state filesystem. It includes all nodes counted
   by `jewel_servers_disk_critical` (less than 1 GiB). Alert immediately on

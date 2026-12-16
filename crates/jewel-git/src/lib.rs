@@ -10,6 +10,8 @@ pub use handoff::{handoff_base, handoff_checkout, prepare_handoff, HandoffCommit
 pub use review_diff::{child_diff, DiffFile};
 #[derive(Debug, Error)]
 pub enum GitError {
+    #[error("git_storage_full")]
+    StorageFull,
     #[error("repository path escapes the data directory")]
     PathEscape,
     #[error("git operation failed: {0}")]
@@ -237,6 +239,27 @@ pub fn append_checkpoint(
     message: &str,
     expected_old: Option<&str>,
 ) -> Result<CheckpointResult, GitError> {
+    append_checkpoint_checked(
+        repo,
+        run_id,
+        business_commit,
+        files,
+        message,
+        expected_old,
+        |_| Ok(()),
+    )
+}
+
+/// Recheck controller policy after object creation but before moving either ref.
+pub fn append_checkpoint_checked(
+    repo: &Path,
+    run_id: &str,
+    business_commit: &str,
+    files: &[FileChange],
+    message: &str,
+    expected_old: Option<&str>,
+    before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
+) -> Result<CheckpointResult, GitError> {
     validate_checkpoint_run_id(run_id)?;
     if files.is_empty() || message.trim().is_empty() || !full_oid(business_commit) {
         return Err(GitError::InvalidValue("invalid checkpoint input".into()));
@@ -253,6 +276,7 @@ pub fn append_checkpoint(
         return Err(GitError::CasRejected);
     }
     let result = prepare_checkpoint(repo, ref_name, current, files, message)?;
+    before_publish(repo)?;
     result.publish(
         repo,
         &format!("verify refs/heads/agent/{run_id} {business_commit}"),
@@ -364,6 +388,7 @@ pub fn commit_files_cas(
             branch,
             create_from: None,
             create_only: &[],
+            before_publish: |_| Ok(()),
         },
         expected_head,
         message,
@@ -377,6 +402,7 @@ pub struct EditTarget<'a> {
     pub branch: &'a str,
     pub create_from: Option<&'a str>,
     pub create_only: &'a [String],
+    pub before_publish: fn(&Path) -> Result<(), GitError>,
 }
 
 /// Check an immutable tree, including every ancestor. A missing leaf alone is
@@ -447,6 +473,7 @@ pub fn commit_edit_cas(
         branch,
         create_from,
         create_only,
+        before_publish,
     } = target;
     check_oid(expected_head)?;
     if message.trim().is_empty()
@@ -491,6 +518,7 @@ pub fn commit_edit_cas(
         author_email,
         changes,
     )?;
+    before_publish(repo)?;
     if let Some(source) = create_from {
         let commands = format!(
             "verify refs/heads/{source} {expected_head}\ncreate refs/heads/{branch} {commit_id}\n"
@@ -1665,6 +1693,27 @@ mod tests {
         .unwrap();
         let business = business.trim();
         create_branch_cas(&repo, "agent/run-1", business).unwrap();
+        assert!(matches!(
+            append_checkpoint_checked(
+                &repo,
+                "run-1",
+                business,
+                &[FileChange {
+                    path: "plan.md".into(),
+                    content: Some("unpublished".into()),
+                    previous_path: None,
+                }],
+                "interrupted checkpoint",
+                None,
+                |_| Err(GitError::StorageFull),
+            ),
+            Err(GitError::StorageFull)
+        ));
+        assert!(matches!(
+            checkpoint_head(&repo, "run-1"),
+            Err(GitError::NotFound)
+        ));
+        assert_eq!(branch_head(&repo, "agent/run-1").unwrap(), business);
         let first = append_checkpoint(
             &repo,
             "run-1",
@@ -2149,6 +2198,11 @@ mod tests {
                     branch,
                     create_from: Some("main"),
                     create_only: &[],
+                    before_publish: if branch == "blocked" {
+                        |_| Err(GitError::StorageFull)
+                    } else {
+                        |_| Ok(())
+                    },
                 },
                 base,
                 "edit",
@@ -2166,6 +2220,9 @@ mod tests {
             Err(GitError::ProtectedBranch)
         ));
         assert!(matches!(edit("topic", "link"), Err(GitError::NotText)));
+        assert!(matches!(edit("blocked", "run"), Err(GitError::StorageFull)));
+        assert!(branch_head(&repo, "blocked").is_err());
+        assert_eq!(branch_head(&repo, "main").unwrap(), base);
         for path in ["run", "link", "run/file", "link/file"] {
             assert!(matches!(
                 check_new_file(&repo, base, path),
@@ -2202,6 +2259,7 @@ mod tests {
                     branch: "new-files",
                     create_from: Some("main"),
                     create_only: &[changes[0].path.clone()],
+                    before_publish: |_| Ok(()),
                 },
                 base,
                 "add",

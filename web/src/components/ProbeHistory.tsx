@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { asError, useFeedback, useLanguage } from "../i18n";
+import { useRefresh } from "./Inbox";
 import { Chip, type Api, type Server } from "./JewelApp";
 import { NodeDisk, type DiskSample } from "./NodeDisk";
 
@@ -34,16 +35,12 @@ export function ServerStorage({
   const [error, setError] = useFeedback();
   const [checkError, setCheckError] = useFeedback();
   const [revision, setRevision] = useState(0);
+  const refresh = useCallback(() => setRevision((n) => n + 1), []);
+  useRefresh(refresh, !busy);
   useEffect(() => {
     if (busy) return;
     // Inbox updates can arrive long after bootstrap, even for a newly granted host.
     const controller = new AbortController();
-    const refresh = () => {
-      if (!document.hidden) setRevision((n) => n + 1);
-    };
-    const timer = window.setInterval(refresh, 30000);
-    document.addEventListener("visibilitychange", refresh);
-    window.addEventListener("online", refresh);
     api<{ items: Server[] }>("/api/v1/servers", {
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
     })
@@ -60,12 +57,7 @@ export function ServerStorage({
           setError(asError(reason));
         }
       });
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-      window.removeEventListener("online", refresh);
-    };
+    return () => controller.abort();
   }, [api, id, admin, busy, revision, setError, updateServers]);
 
   async function check() {
@@ -87,7 +79,7 @@ export function ServerStorage({
         </a>
         <span>/</span>
         <h1 className="text-xl font-bold">{tr("nodeDisk")}</h1>
-        <button className="j-btn j-btn-sm ml-auto" disabled={busy} onClick={() => setRevision((n) => n + 1)}>
+        <button className="j-btn j-btn-sm ml-auto" disabled={busy} onClick={refresh}>
           {tr("refresh")}
         </button>
       </div>

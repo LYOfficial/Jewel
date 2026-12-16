@@ -14,14 +14,28 @@ use std::{collections::HashSet, fs};
 use tokio::time::sleep;
 
 mod git;
+mod install;
 mod provider;
 pub(super) use git::askpass;
+pub(super) use install::{recover, MARKER};
 use provider::Forge;
 pub(super) static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type ApiResult = Result<Response, Response>;
 
 fn max_size() -> u64 {
     config::get().import.max_mib * 1024 * 1024
+}
+const STORAGE_ERROR: &str = "import_storage_full";
+const SIZE_ERROR: &str = "import_size_limit";
+const READ_ONLY: &str = "只读仓库需确认复制权限，且实例策略必须允许";
+const CHANGED: &str = "清单已变化，请重新预览并确认";
+
+fn require_space(bytes: u64) -> Result<()> {
+    ensure!(
+        data_disk::sample().allows(bytes),
+        provider::Diagnostic(STORAGE_ERROR)
+    );
+    Ok(())
 }
 fn directory() -> PathBuf {
     data_path().parent().unwrap().to_path_buf()
@@ -134,7 +148,7 @@ async fn prepare(
             .await
             .map_err(provider::failure)?;
         if repo.permission == "read" && (!s.allow_readonly || !config::get().import.readonly) {
-            return Err(error("只读仓库需确认复制权限，且实例策略必须允许"));
+            return Err(error(READ_ONLY));
         }
         let mut name = s.name.clone();
         let mut skip = false;
@@ -174,6 +188,7 @@ async fn prepare(
             remote_id: repo.id,
             branch: repo.branch,
             size_kib: repo.size_kib,
+            allow_readonly: repo.permission == "read" && s.allow_readonly,
             history: request.history,
             skip,
         });
@@ -204,9 +219,13 @@ pub(super) async fn submit(
     let user = actor(&store, &headers).await?;
     let (account, plans, digest) = prepare(&store, &user, &input).await?;
     if input.confirmation.as_ref() != Some(&digest) {
+        return Err((StatusCode::CONFLICT, Json(json!({"error":CHANGED}))).into_response());
+    }
+    let estimated_kib: u64 = plans.iter().filter(|p| !p.skip).map(|p| p.size_kib).sum();
+    if require_space(estimated_kib * 1024).is_err() {
         return Err((
-            StatusCode::CONFLICT,
-            Json(json!({"error":"清单已变化，请重新预览并确认"})),
+            StatusCode::INSUFFICIENT_STORAGE,
+            Json(json!({"error": STORAGE_ERROR})),
         )
             .into_response());
     }
@@ -316,6 +335,11 @@ pub(super) async fn scheduler(store: Store) {
     loop {
         if let Ok(Some(id)) = store.next_import().await {
             let _ = run(&store, &id).await;
+            // Outside the job timeout: a cancelled future may have already
+            // renamed a fully checked repo or queued a SQLite COMMIT.
+            if recover(&store).await.is_err() {
+                tracing::warn!(job=%id, "import install recovery unavailable");
+            }
             let _ = store.finish_import(&id, false).await;
         }
         sleep(Duration::from_millis(750)).await;
@@ -326,63 +350,101 @@ async fn run(store: &Store, id: &str) -> Result<()> {
     let (pat, account, seconds) = store.import_access(id, &configured_master_key()?).await?;
     ensure!(seconds > 0);
     let provider = serde_json::from_value(json!(job.provider))?;
-    let mut forge = Forge::new(provider, &pat)?;
+    let forge = Forge::new(provider, &pat)?;
     let work = async {
-        for item in store.import_items(id).await? {
+        let items = store.import_items(id).await?;
+        // Only charge successfully published Git trees, including those from
+        // before a restart. Never trust the provider's estimate as actual usage.
+        let mut remaining = config::get().import.batch_mib << 20;
+        for item in items.iter().filter(|i| i.state == "succeeded") {
+            let bytes = store.import_git_bytes(&item.id).await?;
+            remaining = remaining.saturating_sub(bytes);
+        }
+        for item in items {
             if !matches!(item.state.as_str(), "queued" | "running") {
                 continue;
             }
             let plan = store.import_plan(&item.id).await?;
             store.import_progress(&item, "核对来源").await?;
-            let stage = directory().join("imports").join(id).join(&item.id);
             let result = tokio::select! {
-                outcome=migrate(store,&item,&plan,&account,&mut forge,&stage)=>outcome,
-                _=async{loop{sleep(Duration::from_millis(500)).await;if !store.import_job(id).await.is_ok_and(|j|j.state=="running"){break}}}=>Err(anyhow::anyhow!("cancelled")),
+                outcome = migrate(store, &item, &plan, &job.user_id, &account, &forge, remaining.min(max_size())) => outcome,
+                _ = async {
+                    loop {
+                        sleep(Duration::from_millis(500)).await;
+                        if !store.import_job(id).await.is_ok_and(|j| j.state == "running") {
+                            break;
+                        }
+                    }
+                } => Err(anyhow::anyhow!("cancelled")),
             };
-            let _ = fs::remove_dir_all(stage);
-            if let Err(e) = result {
-                let message = e.downcast_ref::<provider::Diagnostic>().map_or(
-                    "迁入失败，请检查 Git 读取权限、来源版本、历史完整性与体积限额",
-                    |d| d.0,
-                );
-                store.fail_import_item(&item.id, message).await?;
+            match result {
+                Ok(bytes) => remaining = remaining.saturating_sub(bytes),
+                Err(e) => {
+                    let message = if let Some(d) = e.downcast_ref::<provider::Diagnostic>() {
+                        d.0
+                    } else if matches!(e.downcast_ref::<StoreError>(), Some(StoreError::Forbidden))
+                    {
+                        "server_access_denied"
+                    } else {
+                        "迁入失败，请检查 Git 读取权限、来源版本、历史完整性与体积限额"
+                    };
+                    // Preserve the actual refusal even if cleanup encounters a
+                    // transient file lock. A committed item cannot be failed.
+                    store.fail_import_item(&item.id, message).await?;
+                }
             }
+            install::finish(store, &item.id).await?;
         }
         Ok::<(), anyhow::Error>(())
     };
     let result = timeout(Duration::from_secs(seconds as u64), work).await;
-    let _ = fs::remove_dir_all(directory().join("imports").join(id));
     result??;
     Ok(())
 }
+async fn verify_source(forge: &Forge, plan: &Plan, account: &str, limit: u64) -> Result<u64> {
+    ensure!(
+        forge.account().await? == account,
+        provider::Diagnostic(CHANGED)
+    );
+    let remote = forge.repository(&plan.source, account).await?;
+    ensure!(
+        remote.id == plan.remote_id && remote.branch == plan.branch,
+        provider::Diagnostic(CHANGED)
+    );
+    ensure!(
+        remote.permission != "read" || (plan.allow_readonly && config::get().import.readonly),
+        provider::Diagnostic(READ_ONLY)
+    );
+    ensure!(
+        remote.size_kib <= limit / 1024,
+        provider::Diagnostic(SIZE_ERROR)
+    );
+    Ok(remote.size_kib * 1024)
+}
+
 async fn migrate(
     store: &Store,
     item: &ImportItemRecord,
     plan: &Plan,
+    actor: &str,
     account: &str,
-    forge: &mut Forge,
-    stage: &FsPath,
-) -> Result<()> {
-    let target = bare_repo_path(&directory(), &plan.owner, &plan.name)?;
+    forge: &Forge,
+    limit: u64,
+) -> Result<u64> {
+    ensure!(
+        plan.owner == item.target_owner
+            && plan.name == item.target_name
+            && plan.source == item.source_url
+    );
+    ensure!(
+        store.import_owners(actor).await?.contains(&plan.owner),
+        StoreError::Forbidden
+    );
+    let (stage, nonce) = install::begin(store, item).await?;
     let repo = stage.join("repo");
-    let marker = "jewel-import-id";
-    if stage.exists() {
-        fs::remove_dir_all(stage)?
-    }
-    fs::create_dir_all(stage)?;
-    // Recover only this item's unpublished rename, never a pre-existing repository.
-    if target.exists() {
-        let _guard = INSTALL.lock().await;
-        ensure!(fs::read_to_string(target.join(marker))? == item.id);
-        ensure!(!store
-            .repositories()
-            .await?
-            .iter()
-            .any(|r| r.owner == plan.owner && r.name == plan.name));
-        fs::rename(&target, &repo)?;
-    }
-    let remote = forge.repository(&plan.source, account).await?;
-    ensure!(remote.id == plan.remote_id && remote.branch == plan.branch);
+    require_space(0)?;
+    let estimate = verify_source(forge, plan, account, limit).await?;
+    require_space(estimate)?;
     let history = if plan.history {
         forge.discussions(store, item, plan).await?
     } else {
@@ -391,23 +453,19 @@ async fn migrate(
     store
         .import_progress(item, "抓取分支、标签与校验对象")
         .await?;
-    let (summary, authors) = git::transfer(forge, plan, &history, &repo).await?;
+    require_space(estimate)?;
+    let (summary, authors) = git::transfer(forge, plan, &history, &repo, limit).await?;
+    let bytes = summary["bytes"].as_u64().context("import size")?;
     let publication = Publication {
         branch: plan.branch.clone(),
         discussions: history,
         authors,
         summary,
     };
+    // History pagination and Git transfer can run for minutes. Recheck the
+    // live provider without the history cache before taking the writer lock.
+    verify_source(forge, plan, account, limit).await?;
     store.import_progress(item, "发布私有仓库").await?;
-    let _guard = INSTALL.lock().await;
-    ensure!(!target.exists());
-    fs::create_dir_all(target.parent().context("target")?)?;
-    fs::write(repo.join(marker), &item.id)?;
-    store
-        .publish_import(item, publication, || {
-            fs::rename(&repo, &target).map_err(|_| StoreError::Conflict)
-        })
-        .await?;
-    let _ = fs::remove_file(target.join(marker));
-    Ok(())
+    install::publish(store, item, &nonce, publication).await?;
+    Ok(bytes)
 }

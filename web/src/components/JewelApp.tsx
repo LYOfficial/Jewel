@@ -27,7 +27,7 @@ import {
   useState,
 } from "react";
 import { Icon, type IconName } from "./Icon";
-import { NodeDisk, type DiskSample } from "./NodeDisk";
+import type { DiskSample } from "./NodeDisk";
 import { subscribe, type ReplayState } from "./replay";
 import { saveSession, sessionToken } from "./session";
 import { requestId } from "./requestId";
@@ -59,9 +59,11 @@ const PersonalKeys = lazy(loadKeys);
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
 const RetryGroup = lazy(() => import("./RetryGroup"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
+const NodeDisk = lazy(() => import("./NodeDisk").then((m) => ({ default: m.NodeDisk })));
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const ServerStorage = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ServerStorage })));
 const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
+const DataDisk = lazy(() => import("./ServerAccess").then((m) => ({ default: m.DataDisk })));
 const WorkflowValues = lazy(() => import("./WorkflowValues"));
 const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ReleaseTarget })));
 const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
@@ -320,6 +322,7 @@ type IssueComment = Origin & { id: string; issue_id: string; author: string; bod
 type DiffSummary = {
   path_approvals?: {
     invalid?: boolean;
+    error?: string;
     conflict?: boolean;
     items?: { pattern: string; username: string; platform: boolean; approved: boolean }[];
   };
@@ -4734,7 +4737,7 @@ function PullRequestPage({
   onMerge: (id: string) => Promise<void>;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
 }) {
-  const { tr, term } = useLanguage();
+  const { tr, term, diagnostic } = useLanguage();
   const [diff, setDiff] = useState<DiffSummary | null>(null);
   const errorText = useErrorText();
   const [diffError, setDiffError] = useFeedback();
@@ -4932,7 +4935,7 @@ function PullRequestPage({
               )}
               {gate?.invalid && (
                 <p role="alert" className="my-2 text-[var(--bad)]">
-                  {tr("pathPolicyUnavailable")}
+                  {gate.error ? diagnostic(gate.error) : tr("pathPolicyUnavailable")}
                 </p>
               )}
               {gate?.conflict && <p className="my-2 text-[var(--warn)]">{term("MergeConflict")}</p>}
@@ -5754,6 +5757,7 @@ function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh:
         />
         <Metric icon="shield" value="GPL" label={tr("license")} delta="v3-or-later" />
       </div>
+      {data.identity?.is_superadmin && <DataDisk api={api} />}
       {data.identity?.is_superadmin && <MemberForm api={api} refresh={refresh} />}
       {data.identity?.is_superadmin && (
         <WorkflowValues api={api} repositories={data.repositories} organizations={data.organizations} />

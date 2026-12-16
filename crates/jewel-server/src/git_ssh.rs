@@ -11,7 +11,42 @@ use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
 };
-use tokio::sync::Semaphore;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::ChildStdin,
+    sync::Semaphore,
+};
+
+// Stop feeding Git on pressure. Never kill it in response to a late sample:
+// the client needs Git's own result if a ref update has already committed.
+pub(super) async fn feed_push(
+    mut reader: impl AsyncRead + Unpin,
+    mut stdin: ChildStdin,
+    repo: &FsPath,
+) -> std::io::Result<()> {
+    let mut buf = vec![0; 65536];
+    let mut next_check = tokio::time::Instant::now();
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= next_check {
+            if data_disk::push_budget(repo).is_none() {
+                break;
+            }
+            next_check = now + Duration::from_millis(250);
+        }
+        if let Err(error) = stdin.write_all(&buf[..n]).await {
+            if error.kind() == std::io::ErrorKind::BrokenPipe {
+                break;
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
 
 fn fingerprint(key: &PublicKey) -> String {
     key.fingerprint(HashAlg::Sha256).to_string()
@@ -125,7 +160,7 @@ impl Drop for Seed {
 pub async fn pack(
     repo: &FsPath,
     command: &str,
-    hook: Option<pushes::Hook>,
+    receive: Option<(u64, Option<pushes::Hook>)>,
 ) -> Result<(TokioCommand, Option<Seed>)> {
     let mut guard = None;
     let mut git = TokioCommand::new("git");
@@ -136,12 +171,12 @@ pub async fn pack(
         "transfer.hideRefs=refs/replace/",
         "-c",
         "receive.fsckObjects=true",
-        "-c",
-        "receive.maxInputSize=1g",
     ]);
     if command == "receive-pack" {
-        if let Some(hook) = hook {
-            hook.attach(&mut git)?;
+        if let Some((budget, grant)) = receive {
+            ensure!(budget != 0);
+            git.arg("-c").arg(format!("receive.maxInputSize={budget}"));
+            pushes::Hook::attach(&mut git, repo, grant).await?;
         }
         let head = default_ref(repo)?;
         if head != "refs/heads/main" {
@@ -348,11 +383,14 @@ impl server::Handler for Client {
         let Ok(repo) = browse_repository_path(owner, name) else {
             return session.channel_failure(id);
         };
-        let hook = if cmd == "receive-pack" {
+        let receive = if cmd == "receive-pack" {
+            let Some(budget) = data_disk::push_budget(&repo) else {
+                return session.channel_failure(id);
+            };
             let Ok(hook) = pushes::Hook::load(&self.store, owner, name, user, "ssh").await else {
                 return session.channel_failure(id);
             };
-            hook
+            Some((budget, hook))
         } else {
             None
         };
@@ -364,21 +402,29 @@ impl server::Handler for Client {
         self.task = Some(AbortOnDrop(tokio::spawn(async move {
             let (mut rx, tx) = channel.split();
             let work = async {
-                let (mut process, _guard) = pack(&repo, cmd, hook).await?;
+                let (mut process, _guard) = pack(&repo, cmd, receive).await?;
                 if v2 {
                     process.env("GIT_PROTOCOL", "version=2");
                 }
-                let mut child = process
+                process
                     .arg("--")
-                    .arg(repo)
+                    .arg(&repo)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()?;
+                    .stderr(Stdio::null());
+                let (mut child, _group) = jewel_node::CommandGroup::spawn(&mut process)?;
                 let mut stdin = child.stdin.take().unwrap();
                 let mut stdout = child.stdout.take().unwrap();
                 let mut writer = tx.make_writer();
-                let send = async move { tokio::io::copy(&mut rx.make_reader(), &mut stdin).await };
+                let send = async move {
+                    let mut reader = rx.make_reader();
+                    if cmd == "upload-pack" {
+                        tokio::io::copy(&mut reader, &mut stdin).await?;
+                    } else {
+                        feed_push(reader, stdin, &repo).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
                 let receive = async {
                     tokio::io::copy(&mut stdout, &mut writer).await?;
                     writer.flush().await?;

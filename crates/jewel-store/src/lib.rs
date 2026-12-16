@@ -81,6 +81,8 @@ pub use workflow_checks::{
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("git_storage_full")]
+    GitStorageFull,
     #[error("password_service_busy")]
     PasswordBusy,
     #[error("server_access_denied")]
@@ -329,6 +331,7 @@ pub struct ActivityCounts {
     pub pending_artifact_uploads: i64,
     pub overdue_artifact_uploads: i64,
     pub release_archive_receipts: i64,
+    pub unresolved_import_installs: i64,
     pub pending_pushes: i64,
     pub unconfirmed_pushes: i64,
     pub retrying_pushes: i64,
@@ -1070,6 +1073,9 @@ impl Store {
              CROSS JOIN (SELECT count(*) pending_artifact_uploads,
                          count(*) FILTER (WHERE due<=unixepoch()) overdue_artifact_uploads FROM artifact_uploads)
              CROSS JOIN (SELECT count(receipt) release_archive_receipts FROM release_archives)
+             CROSS JOIN (SELECT count(*) unresolved_import_installs FROM import_installs p
+                         JOIN import_items i ON p.item_id=i.id LEFT JOIN import_queue q ON i.job_id=q.job_id
+                         WHERE q.job_id IS NULL OR q.deadline<=unixepoch())
              CROSS JOIN (SELECT count(*) pending_pushes, count(*) FILTER (WHERE confirmed=0) unconfirmed_pushes,
                          count(*) FILTER (WHERE failures>0) retrying_pushes FROM pending_pushes WHERE done=0)
              CROSS JOIN (SELECT count(*) unresolved_pushes FROM pending_pushes WHERE done=1 AND confirmed=0 AND unresolved=1)

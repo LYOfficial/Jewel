@@ -15,7 +15,9 @@ pub(super) fn install() -> Result<tempfile::TempDir> {
     let dir = tempfile::Builder::new()
         .prefix(".receive-")
         .tempdir_in(data_path().parent().unwrap())?;
+    fs::create_dir(dir.path().join("capacity-only"))?;
     for (name, phase) in [
+        ("pre-receive", "capacity"),
         ("reference-transaction", "$1"),
         ("post-receive", "committed"),
     ] {
@@ -30,6 +32,10 @@ pub(super) fn install() -> Result<tempfile::TempDir> {
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
         }
     }
+    fs::copy(
+        dir.path().join("pre-receive"),
+        dir.path().join("capacity-only/pre-receive"),
+    )?;
     HOOKS
         .set(std::path::absolute(dir.path())?)
         .map_err(|_| anyhow::anyhow!("duplicate receive hook"))?;
@@ -53,8 +59,57 @@ impl Hook {
         Ok((!ids.is_empty()).then_some(Self { ids, transport }))
     }
 
-    pub(super) fn attach(self, git: &mut TokioCommand) -> Result<()> {
-        let path = HOOKS.get().context("missing receive hook")?;
+    pub(super) async fn attach(
+        git: &mut TokioCommand,
+        repo: &FsPath,
+        grant: Option<Self>,
+    ) -> Result<()> {
+        // Never silently bypass an administrator's policy by overriding the
+        // repository's hooksPath. Jewel manages the receive hooks exclusively.
+        let hooks = TokioCommand::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--path-format=absolute", "--git-path", "hooks"])
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(hooks.status.success());
+        let original =
+            FsPath::new(std::str::from_utf8(&hooks.stdout)?.trim_end_matches(['\r', '\n']));
+        for hook in [
+            "pre-receive",
+            "update",
+            "proc-receive",
+            "reference-transaction",
+            "post-receive",
+            "post-update",
+            "push-to-checkout",
+        ] {
+            anyhow::ensure!(
+                !original.join(hook).try_exists()?,
+                "conflicting receive hook"
+            );
+        }
+        let mut path = HOOKS.get().context("missing receive hook")?.clone();
+        if grant.is_none() {
+            path.push("capacity-only");
+        }
+        // Git silently ignores a hook without execute access, including on
+        // a noexec mount. Reject the push before Git accepts any objects.
+        let required = if grant.is_some() {
+            &["pre-receive", "reference-transaction", "post-receive"][..]
+        } else {
+            &["pre-receive"][..]
+        };
+        for name in required {
+            let hook = path.join(name);
+            anyhow::ensure!(
+                fs::symlink_metadata(&hook)?.is_file(),
+                "missing receive hook"
+            );
+            #[cfg(unix)]
+            rustix::fs::access(&hook, rustix::fs::Access::EXEC_OK)?;
+        }
         let exe = env::current_exe()?;
         #[cfg(windows)]
         let exe = exe.to_string_lossy().replace('\\', "/");
@@ -65,9 +120,16 @@ impl Hook {
             ))
             .env("JEWEL_RECEIVER", exe)
             .env("JEWEL_RECEIVE_DB", std::path::absolute(data_path())?)
-            .env("JEWEL_RECEIVE_GRANTS", self.ids.join(","))
-            .env("JEWEL_RECEIVE_TRANSPORT", self.transport)
-            .env("JEWEL_RECEIPT", uuid::Uuid::now_v7().to_string());
+            .env(
+                "JEWEL_RECEIVE_RESERVE",
+                (config::get().data.reserve_mib << 20).to_string(),
+            )
+            .env_remove("JEWEL_RECEIVE_GRANTS");
+        if let Some(grant) = grant {
+            git.env("JEWEL_RECEIVE_GRANTS", grant.ids.join(","))
+                .env("JEWEL_RECEIVE_TRANSPORT", grant.transport)
+                .env("JEWEL_RECEIPT", uuid::Uuid::now_v7().to_string());
+        }
         Ok(())
     }
 }
@@ -92,6 +154,20 @@ fn remove_proof(path: &FsPath) {
 
 pub(super) async fn receive() -> Result<()> {
     let phase = match env::args().nth(2).as_deref() {
+        // At this point Git has finished unpacking into quarantine and has
+        // not published any objects or changed any refs. Let Git unwind a
+        // rejection itself, including cleanup of the quarantine directory.
+        Some("capacity") => {
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+            let db = PathBuf::from(env::var_os("JEWEL_RECEIVE_DB").context("missing database")?);
+            let reserve = env::var("JEWEL_RECEIVE_RESERVE")?.parse()?;
+            let root = db.parent().context("missing data root")?;
+            if data_disk::push_space(root, &env::current_dir()?, reserve).is_none() {
+                eprintln!("Jewel: insufficient storage for push");
+                anyhow::bail!("insufficient storage");
+            }
+            return Ok(());
+        }
         // Git >= 2.54 also invokes us before it locks or resolves refs. Drain
         // the entire pipe, but reserve only at the subsequent locked phase.
         Some("preparing") => {

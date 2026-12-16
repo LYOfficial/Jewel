@@ -1502,8 +1502,24 @@ def check_review(page, directory, admin):
     expect(viewer.locator('.j-diff-line')).to_have_count(100)
     expect(viewer.locator('.j-gutter button')).to_have_count(0)
     page.goto(base + '/#/pr/' + pr)
-    page.reload()
     picker = page.locator('select:has(option[value="zh-TW"])').first
+    config = directory / 'fixture.toml'
+    original = config.read_text()
+    try:
+        config.write_text(original + '\n[data]\nreserve_mib=4294967295\n')
+        fixture['Provider'].restart()
+        page.reload()
+        for lang, m in messages.items():
+            picker.select_option(lang)
+            expect(page.get_by_text(m['errors']['git_storage_full'], exact=True)).to_be_visible()
+            expect(page.get_by_role('button', name=m['approveAndMerge'])).to_be_disabled()
+            expect(viewer.locator('.j-inline')).to_contain_text('/hold')
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    finally:
+        config.write_text(original)
+        fixture['Provider'].restart()
+    page.reload()
+    print('PR low space: readable diff, disabled approval, three localized notices and restored service OK')
     for lang, m in messages.items():
         picker.select_option(lang)
         expect(page.get_by_role('link', name=m['checkpointLabel'] + ' ' + first[:8])).to_be_visible()

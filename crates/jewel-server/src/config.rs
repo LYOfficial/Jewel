@@ -30,11 +30,15 @@ pub struct Settings {
 #[serde(default, deny_unknown_fields)]
 pub struct Data {
     pub dir: PathBuf,
+    pub reserve_mib: u64,
 }
 
 impl Default for Data {
     fn default() -> Self {
-        Self { dir: "data".into() }
+        Self {
+            dir: "data".into(),
+            reserve_mib: 1024,
+        }
     }
 }
 
@@ -172,6 +176,10 @@ impl Settings {
     fn validate(&self) -> Result<()> {
         ensure!(!self.data.dir.as_os_str().is_empty(), "empty data.dir");
         ensure!(
+            (1..=u32::MAX as u64).contains(&self.data.reserve_mib),
+            "invalid data.reserve_mib"
+        );
+        ensure!(
             !self.http.host.trim().is_empty() && self.http.port != 0,
             "invalid HTTP listener"
         );
@@ -272,6 +280,7 @@ impl Settings {
 // deployments. Only explicitly supported keys may enter the backup snapshot.
 const KEYS: &[&str] = &[
     "data.dir",
+    "data.reserve_mib",
     "http.host",
     "http.port",
     "http.public_base_url",
@@ -428,6 +437,8 @@ mod tests {
             "[proxy]\ndomain_rps = 4294967296",
             "[http]\npublic_base_url = 'https://private-value@host'",
             "[data]\nmaster_key = 'private-value'",
+            "[data]\nreserve_mib = 0",
+            "[data]\nreserve_mib = 4294967296",
             "api_token = 'private-value'",
             "[relay]\nbytes_per_second = 1024",
             "[relay]\narchive_retention_days = 3651",

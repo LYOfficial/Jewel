@@ -15,6 +15,9 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         PRIMARY KEY(item_id,path));
         CREATE TABLE IF NOT EXISTS import_results (
         item_id TEXT PRIMARY KEY REFERENCES import_items(id), plan TEXT NOT NULL, summary TEXT);
+        CREATE TABLE IF NOT EXISTS import_installs (
+        item_id TEXT PRIMARY KEY REFERENCES import_items(id), nonce TEXT NOT NULL UNIQUE,
+        prepared INTEGER NOT NULL DEFAULT 0 CHECK(prepared IN (0,1)));
         CREATE TABLE IF NOT EXISTS import_origins (
         local_id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id),
         kind TEXT NOT NULL, source_id TEXT NOT NULL, source_provider TEXT NOT NULL,
@@ -58,6 +61,9 @@ pub struct Plan {
     pub remote_id: String,
     pub branch: String,
     pub size_kib: u64,
+    // A pre-upgrade queued plan has no proof of read-only consent.
+    #[serde(default)]
+    pub allow_readonly: bool,
     pub history: bool,
     pub skip: bool,
 }
@@ -93,6 +99,13 @@ pub struct Discussion {
     pub notes: Vec<Record>,
 }
 
+#[derive(PartialEq, Eq)]
+pub enum InstallState {
+    Staging,
+    Unpublished,
+    Published,
+}
+
 pub struct Publication {
     pub branch: String,
     pub discussions: Vec<Discussion>,
@@ -124,13 +137,25 @@ async fn remember(
     Ok(id)
 }
 
+// Use the same grants for discovery, queueing, execution and publication.
+// A changed password requirement or account kind invalidates queued grants too.
+async fn owners(conn: &mut SqliteConnection, actor: &str) -> Result<Vec<String>, StoreError> {
+    Ok(sqlx::query_scalar(
+        "WITH actor AS (SELECT u.id,u.username,u.is_superadmin FROM users u
+            JOIN auth_accounts a ON a.user_id=u.id WHERE u.id=? AND u.kind='human' AND a.must_change_password=0)
+         SELECT username FROM actor UNION SELECT o.slug FROM organizations o JOIN actor u
+         WHERE u.is_superadmin OR EXISTS(SELECT 1 FROM organization_memberships m
+            WHERE m.organization_id=o.id AND m.user_id=u.id AND m.role IN ('admin','owner'))",
+    ).bind(actor).fetch_all(conn).await?)
+}
+
 impl Store {
     pub async fn user_imports(&self, actor: &str) -> Result<Vec<ImportJobRecord>, StoreError> {
         Ok(sqlx::query_as("SELECT j.* FROM import_jobs j WHERE user_id=? AND EXISTS(SELECT 1 FROM import_items i JOIN import_results r ON i.id=r.item_id WHERE i.job_id=j.id) ORDER BY j.rowid DESC").bind(actor).fetch_all(&self.pool).await?)
     }
 
     pub async fn import_owners(&self, actor: &str) -> Result<Vec<String>, StoreError> {
-        Ok(sqlx::query_scalar("SELECT username FROM users WHERE id=? UNION SELECT slug FROM organizations o WHERE EXISTS(SELECT 1 FROM users WHERE id=? AND is_superadmin=1) OR EXISTS(SELECT 1 FROM organization_memberships m WHERE m.organization_id=o.id AND user_id=? AND role IN ('admin','owner'))").bind(actor).bind(actor).bind(actor).fetch_all(&self.pool).await?)
+        owners(&mut *self.pool.acquire().await?, actor).await
     }
 
     pub async fn imported_sources(&self, actor: &str) -> Result<Vec<String>, StoreError> {
@@ -162,6 +187,10 @@ impl Store {
     }
     pub async fn enqueue_import(&self, job: Job, key: &MasterKey) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let allowed = owners(&mut tx, &job.user).await?;
+        if job.plans.iter().any(|plan| !allowed.contains(&plan.owner)) {
+            return Err(StoreError::Forbidden);
+        }
         let secret = key.seal(job.secret.as_bytes(), job.id.as_bytes())?;
         sqlx::query("INSERT INTO import_jobs(id,user_id,provider,state) VALUES(?,?,?,'queued')")
             .bind(&job.id)
@@ -273,17 +302,120 @@ impl Store {
         Ok(())
     }
 
+    // This intent survives rollback of the larger transaction which publishes
+    // Git and the historical records. Cancellation must not remove it.
+    pub async fn begin_import_install(&self, item: &str, nonce: &str) -> Result<(), StoreError> {
+        let inserted = sqlx::query(
+            "INSERT INTO import_installs(item_id,nonce)
+            SELECT i.id,? FROM import_items i JOIN import_queue q ON q.job_id=i.job_id
+            WHERE i.id=? AND i.state='running' AND q.deadline>unixepoch()",
+        )
+        .bind(nonce)
+        .bind(item)
+        .execute(&self.pool)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    pub async fn prepare_import_install(&self, item: &str, nonce: &str) -> Result<(), StoreError> {
+        let updated = sqlx::query(
+            "UPDATE import_installs SET prepared=1 WHERE item_id=? AND nonce=? AND prepared=0",
+        )
+        .bind(item)
+        .bind(nonce)
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    pub async fn pending_import_installs(&self) -> Result<Vec<String>, StoreError> {
+        Ok(sqlx::query_scalar("SELECT item_id FROM import_installs")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn resolve_import_install(
+        &self,
+        id: &str,
+        resolve: impl FnOnce(&ImportItemRecord, &str, InstallState) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        // Also a barrier for a cancelled SQLx COMMIT: the writer must have
+        // finished before we decide whether a rename may be reversed.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some((nonce, prepared)): Option<(String, bool)> =
+            sqlx::query_as("SELECT nonce,prepared FROM import_installs WHERE item_id=?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(());
+        };
+        let item: ImportItemRecord = sqlx::query_as("SELECT * FROM import_items WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let repos: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id,owner,name FROM repositories
+            WHERE id=? OR (owner=? COLLATE NOCASE AND name=? COLLATE NOCASE)",
+        )
+        .bind(id)
+        .bind(&item.target_owner)
+        .bind(&item.target_name)
+        .fetch_all(&mut *tx)
+        .await?;
+        let state = match repos.as_slice() {
+            _ if !prepared && item.state != "succeeded" => InstallState::Staging,
+            [] if item.state != "succeeded" => InstallState::Unpublished,
+            [(key, owner, name)]
+                if item.state == "succeeded"
+                    && key == id
+                    && owner == &item.target_owner
+                    && name == &item.target_name =>
+            {
+                InstallState::Published
+            }
+            _ => return Err(StoreError::Conflict),
+        };
+        resolve(&item, &nonce, state)?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn finish_import_install(&self, id: &str, nonce: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM import_installs WHERE item_id=? AND nonce=?")
+            .bind(id)
+            .bind(nonce)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     // Git is fully checked in a private staging directory. No network calls
     // or checkout are allowed inside this transaction, only the final rename.
     pub async fn publish_import(
         &self,
         item: &ImportItemRecord,
+        nonce: &str,
         publication: Publication,
         install: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let provider:String=sqlx::query_scalar("SELECT j.provider FROM import_jobs j JOIN import_queue q ON j.id=q.job_id JOIN import_items i ON j.id=i.job_id WHERE i.id=? AND j.state='running' AND i.state='running' AND q.deadline>unixepoch()")
-            .bind(&item.id).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+        let (provider, actor): (String, String) = sqlx::query_as(
+            "SELECT j.provider,j.user_id FROM import_jobs j JOIN import_queue q ON j.id=q.job_id
+             JOIN import_items i ON j.id=i.job_id JOIN import_installs p ON p.item_id=i.id
+             WHERE i.id=? AND p.nonce=? AND p.prepared=1 AND i.target_owner=? AND i.target_name=?
+             AND i.source_url=? AND j.id=? AND j.state='running' AND i.state='running' AND q.deadline>unixepoch()",
+        ).bind(&item.id).bind(nonce).bind(&item.target_owner).bind(&item.target_name)
+            .bind(&item.source_url).bind(&item.job_id).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+        if !owners(&mut tx, &actor).await?.contains(&item.target_owner) {
+            return Err(StoreError::Forbidden);
+        }
         let repo = &item.id;
         sqlx::query("INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES(?,?,?,?,'private')")
             .bind(repo).bind(&item.target_owner).bind(&item.target_name).bind(&publication.branch).execute(&mut *tx).await?;
@@ -330,9 +462,27 @@ impl Store {
             .bind(repo)
             .execute(&mut *tx)
             .await?;
+        // Inserting historical discussions can itself exhaust the deadline.
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT deadline>unixepoch() FROM import_queue WHERE job_id=?",
+        )
+        .bind(&item.job_id)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::Conflict);
+        }
         install()?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub async fn import_git_bytes(&self, item: &str) -> Result<u64, StoreError> {
+        let bytes: i64 = sqlx::query_scalar("SELECT json_extract(summary,'$.bytes') FROM import_results WHERE item_id=? AND json_type(summary,'$.bytes')='integer'")
+            .bind(item).fetch_one(&self.pool).await?;
+        bytes
+            .try_into()
+            .map_err(|_| StoreError::InvalidValue("import size".into()))
     }
 
     pub async fn import_summary(&self, item: &str) -> Result<Value, StoreError> {

@@ -2043,6 +2043,13 @@ def check_workflow_values(directory, page, admin, user, repo):
         messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
         page.set_viewport_size(dict(width=width, height=812))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        volume = page.get_by_role('region', name=messages['dataDisk'])
+        expect(volume.get_by_role('meter', name=messages['dataDisk'])).to_be_visible()
+        with page.expect_response(api.__globals__['base'] + '/api/v1/admin/storage') as refreshed:
+            volume.get_by_role('button', name=messages['refresh'], exact=True).click()
+        assert refreshed.value.headers['cache-control'] == 'no-store'
+        assert refreshed.value.json()['reserve_bytes'] == 2**30
+        expect(volume).to_contain_text('MiB')
         panel = page.get_by_role('region', name=messages['workflowValues'])
         panel.get_by_label(messages['scope'], exact=True).select_option(scope)
         expect(panel).to_contain_text(messages['workflowValuesEmpty'])
@@ -2130,6 +2137,7 @@ def exercise(directory, admin, password, browser):
     user = api('auth/login', dict(username='alice', password=secret))['token']
     for actor in (user, static):
         api('admin/members', dict(username='other'), actor, 403)
+        api('admin/storage', token=actor, status=403)
         api(permissions, token=actor, status=403)
         api(history, token=actor, status=403)
     api('admin/members', dict(username='ALICE'), admin, 409)

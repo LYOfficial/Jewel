@@ -18,21 +18,33 @@ pub(crate) fn askpass(value: String) -> Result<()> {
     Ok(())
 }
 
-fn size(path: &FsPath) -> Result<u64> {
+fn size(path: &FsPath, live: bool) -> Result<u64> {
     let mut bytes = 0u64;
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        ensure!(!ty.is_symlink());
-        bytes = bytes.saturating_add(if ty.is_dir() {
-            size(&entry.path())?
-        } else {
-            entry.metadata()?.len()
-        });
+    let mut pending = vec![path.to_owned()];
+    while let Some(dir) = pending.pop() {
+        // Git renames loose objects, packs and lockfiles while fetching. Only
+        // tolerate disappearing entries during sampling, never at completion.
+        let entries = match fs::read_dir(dir) {
+            Err(e) if live && e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let meta = match entry.metadata() {
+                Err(e) if live && e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else {
+                ensure!(meta.is_file());
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
     }
     Ok(bytes)
 }
-async fn git(path: &FsPath, access: Option<&Forge>, args: &[&str]) -> Result<String> {
+async fn git(path: &FsPath, access: Option<(&Forge, u64)>, args: &[&str]) -> Result<String> {
     let mut cmd = TokioCommand::new("git");
     cmd.current_dir(path).env_clear();
     for key in [
@@ -75,7 +87,7 @@ async fn git(path: &FsPath, access: Option<&Forge>, args: &[&str]) -> Result<Str
             "-c",
             "gc.auto=0",
         ]);
-    if let Some(forge) = access {
+    if let Some((forge, _)) = access {
         let exe = std::env::current_exe()?
             .to_string_lossy()
             .replace('\\', "/");
@@ -89,13 +101,15 @@ async fn git(path: &FsPath, access: Option<&Forge>, args: &[&str]) -> Result<Str
             cmd.args(["-c", "http.sslBackend=openssl"]);
         }
     }
-    let mut child = cmd
-        .args(args)
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    if access.is_some() {
+        require_space(0)?;
+    }
+    let (mut child, _group) = jewel_node::CommandGroup::spawn(&mut cmd)?;
     let mut out = child
         .stdout
         .take()
@@ -108,13 +122,26 @@ async fn git(path: &FsPath, access: Option<&Forge>, args: &[&str]) -> Result<Str
         ensure!(child.wait().await?.success());
         Ok::<String, anyhow::Error>(String::from_utf8(bytes)?)
     };
+    let Some((_, limit)) = access else {
+        return read.await;
+    };
     let mut read = std::pin::pin!(read);
     loop {
         tokio::select! {
-            done=&mut read=>return done,
-            _=sleep(Duration::from_millis(250)),if access.is_some()=>{ensure!(size(path)?<=max_size())}
+            done = &mut read => {
+                check_size(path, limit, false).await?;
+                return done;
+            }
+            _ = sleep(Duration::from_millis(250)) => { check_size(path, limit, true).await?; }
         }
     }
+}
+async fn check_size(path: &FsPath, limit: u64, live: bool) -> Result<u64> {
+    require_space(0)?;
+    let path = path.to_owned();
+    let bytes = tokio::task::spawn_blocking(move || size(&path, live)).await??;
+    ensure!(bytes <= limit, provider::Diagnostic(SIZE_ERROR));
+    Ok(bytes)
 }
 fn refs(lines: &str) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
@@ -132,10 +159,11 @@ pub(super) async fn transfer(
     plan: &Plan,
     history: &[Discussion],
     repo: &FsPath,
+    limit: u64,
 ) -> Result<(Value, BTreeMap<String, u64>)> {
     validate_import_source(forge.provider, &plan.source)?;
     let url = format!("{}.git", plan.source);
-    let access = Some(forge);
+    let access = Some((forge, limit));
     fs::create_dir_all(repo)?;
     git(repo, None, &["init", "--bare", "--template="]).await?;
     let remote = refs(
@@ -228,8 +256,7 @@ pub(super) async fn transfer(
         }
     }
     git(repo, None, &["fsck", "--connectivity-only"]).await?;
-    let bytes = size(repo)?;
-    ensure!(bytes <= max_size());
+    let bytes = check_size(repo, limit, false).await?;
     let lfs = git(repo, None, &["ls-tree", "-r", "--name-only", "HEAD"])
         .await?
         .lines()

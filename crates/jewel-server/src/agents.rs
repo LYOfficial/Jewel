@@ -70,6 +70,10 @@ pub(super) async fn dispatch(
                 .map(|(path, rows)| WorkflowBatch::inputs(&id, path, rows, "presubmit", None))
                 .collect(),
         });
+    let task = store.task_for_run(&id).await.map_err(store_error)?;
+    let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
+        .map_err(IntoResponse::into_response)?;
+    data_disk::publish(&repo).map_err(git_edit_error)?;
     store
         .dispatch_agent(
             &id,
@@ -201,13 +205,15 @@ pub(super) async fn scheduler(store: Store) {
             tokio::spawn(async move {
                 if let Err(error) = execute(&store, &claim).await {
                     tracing::warn!(run=%claim.run_id,%error,"agent stopped");
-                    if let Err(error) = store
-                        .fail_agent(
-                            &claim,
-                            "agent stopped; inspect last event, branch and checkpoint",
-                        )
-                        .await
-                    {
+                    let reason = if matches!(
+                        error.downcast_ref::<GitError>(),
+                        Some(GitError::StorageFull)
+                    ) {
+                        "git_storage_full"
+                    } else {
+                        "agent stopped; inspect last event, branch and checkpoint"
+                    };
+                    if let Err(error) = store.fail_agent(&claim, reason).await {
                         tracing::warn!(%error,"agent cleanup deferred to lease expiry");
                     }
                 }
@@ -758,6 +764,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     let target = store.repository(&task.repository_id).await?.default_branch;
     let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
         .map_err(|_| anyhow::anyhow!("missing repository"))?;
+    data_disk::publish(&repo)?;
     let mut prompt = format!("{}\n{}", task.title, task.description);
     if let Some(takeover) = store
         .run_takeover(run)
@@ -906,7 +913,9 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     let harness = model.harness.clone();
     let run_id = run.clone();
     let checkout = base.clone();
+    let destination = repo.clone();
     let (publication, redactions, target_oid) = tokio::task::spawn_blocking(move || {
+        data_disk::changes(&repo, &changes)?;
         let mut redactions = 0;
         let publication = jewel_git::prepare_agent_publication(
             &repo,
@@ -930,14 +939,16 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
                     manifest["tester_harness"] = json!(tester);
                 }
                 bundle.insert("manifest.json".into(), manifest.to_string());
-                Ok(bundle
+                let checkpoint = bundle
                     .into_iter()
                     .map(|(path, content)| FileChange {
                         path,
                         content: Some(content),
                         previous_path: None,
                     })
-                    .collect())
+                    .collect::<Vec<_>>();
+                data_disk::changes(&repo, &checkpoint)?;
+                Ok(checkpoint)
             },
         )?;
         let publication = match pending {
@@ -951,6 +962,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     })
     .await??;
     let snapshot = publication.checkpoint();
+    data_disk::publish(&destination)?;
     store
         .reserve_publication(
             claim,
@@ -974,6 +986,9 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
                 || intent.previous != snapshot.previous_commit
             {
                 return Err(StoreError::Conflict);
+            }
+            if data_disk::publish(&destination).is_err() {
+                return Ok(false);
             }
             match publication.publish(attempt) {
                 Ok(()) => Ok(true),

@@ -120,10 +120,11 @@ struct ExecSession {
 
 // Dropping a command future (timeout, cancellation, expired deployment lease)
 // must stop shell descendants as well as the immediate process before rollback.
-struct CommandGroup(Option<u32>);
+#[must_use = "keep the process group alive until the command finishes"]
+pub struct CommandGroup(Option<u32>);
 
 impl CommandGroup {
-    fn spawn(
+    pub fn spawn(
         command: &mut tokio::process::Command,
     ) -> Result<(tokio::process::Child, Self), CommandExecutionError> {
         #[cfg(unix)]

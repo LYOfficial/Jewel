@@ -168,6 +168,10 @@ async fn advance(store: &Store, c: &Candidate) -> Result<()> {
         store.refresh_candidate(c, &target).await?;
         return Ok(());
     }
+    // Capacity pressure is transient. Keep the candidate eligible for a later pass.
+    if data_disk::publish(&dir).is_err() {
+        return Ok(());
+    }
     let (pr, dir, result) = tokio::task::spawn_blocking(move || {
         let result = checked_tree(&dir, &pr, &source, &target);
         (pr, dir, result)
@@ -230,6 +234,7 @@ pub(super) fn prepare(
     target: &str,
     tree: &str,
 ) -> Result<jewel_store::PreparedMerge, StoreError> {
+    data_disk::journal(dir)?;
     Ok(jewel_store::PreparedMerge {
         tree_oid: tree.into(),
         merge_oid: jewel_git::prepare_merge(dir, source, target, tree, title).map_err(git_error)?,
@@ -250,10 +255,16 @@ fn inspect(dir: &FsPath, m: &jewel_store::MergeIntent) -> Result<bool, StoreErro
 }
 
 pub(super) async fn publish(store: &Store, attempt: &str) -> Result<(), StoreError> {
+    let mut full = false;
     let published = store
         .resolve_merge(attempt, false, |m| {
             let dir = browse_repository_path(&m.owner, &m.repository)
                 .map_err(|_| StoreError::NotFound)?;
+            if data_disk::publish(&dir).is_err() {
+                // Resolve the intent as aborted before writing any Git evidence.
+                full = true;
+                return Ok(false);
+            }
             jewel_git::arm_merge(&dir, attempt, &m.target_oid).map_err(git_error)?;
             match jewel_git::publish_merge(
                 &dir,
@@ -269,6 +280,9 @@ pub(super) async fn publish(store: &Store, attempt: &str) -> Result<(), StoreErr
             }
         })
         .await?;
+    if full {
+        return Err(StoreError::GitStorageFull);
+    }
     if !published {
         return Err(git_error(GitError::CasRejected));
     }

@@ -68,8 +68,16 @@ pub(super) async fn scrape(
     };
     let mut out = String::new();
     let traffic = proxy::totals(&control);
+    let disk = data_disk::sample();
     for (name, kind, value) in [
         ("up", "gauge", 1),
+        ("data_disk_unknown", "gauge", i64::from(disk.unknown())),
+        ("data_disk_low", "gauge", i64::from(disk.low())),
+        (
+            "data_disk_below_reserve",
+            "gauge",
+            i64::from(!disk.unknown() && !disk.allows(0)),
+        ),
         ("runs_total", "counter", s.runs),
         ("runs_queued", "gauge", s.queued_runs),
         ("jobs_total", "counter", s.jobs),
@@ -95,6 +103,11 @@ pub(super) async fn scrape(
         ("pushes_unconfirmed", "gauge", s.unconfirmed_pushes),
         ("pushes_retrying", "gauge", s.retrying_pushes),
         ("pushes_unresolved", "gauge", s.unresolved_pushes),
+        (
+            "import_installs_unresolved",
+            "gauge",
+            s.unresolved_import_installs,
+        ),
         ("deployments_total", "counter", s.deployments),
         ("deployments_finished", "gauge", s.finished),
         ("deployments_succeeded", "gauge", s.succeeded),

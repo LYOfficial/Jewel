@@ -1,14 +1,70 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
+import { useRefresh } from "./Inbox";
+import { NodeDisk, type DiskSample } from "./NodeDisk";
 
 type Api = <T>(url: string, init?: RequestInit) => Promise<T>;
 type User = { id: string; username: string };
 export type Grant = { user_id: string; manage: boolean; operate: boolean; can_use: boolean; deploy: boolean };
 type Permissions = { items: Grant[]; users: User[] };
 const empty = { user_id: "", manage: false, operate: false, can_use: false, deploy: false };
+
+type DataVolume = DiskSample & { reserve_bytes: number };
+export function DataDisk({ api }: { api: Api }) {
+  const { tr, locale } = useLanguage();
+  const [sample, setSample] = useState<DataVolume>();
+  const [error, setError] = useFeedback();
+  const [revision, setRevision] = useState(0);
+  const refresh = useCallback(() => setRevision((n) => n + 1), []);
+  useRefresh(refresh, true);
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+    void api<DataVolume>("/api/v1/admin/storage", { signal })
+      .then((next) => {
+        if (controller.signal.aborted) return;
+        setError("");
+        setSample(next);
+      })
+      .catch((e) => {
+        if (controller.signal.aborted) return;
+        setSample(undefined);
+        setError(asError(e));
+      });
+    return () => controller.abort();
+  }, [api, revision, setError]);
+  return (
+    <section className="j-card mb-4 space-y-2 p-4 text-sm" aria-label={tr("dataDisk")}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-bold">{tr("dataDisk")}</h2>
+        <button className="j-btn j-btn-sm" onClick={refresh}>
+          {tr("refresh")}
+        </button>
+      </div>
+      {sample ? (
+        <>
+          {sample.disk_available_bytes == null ? (
+            <p className="text-[var(--warn)]">{tr("dataDiskUnknown")}</p>
+          ) : (
+            <NodeDisk sample={sample} />
+          )}
+          <p className="text-xs text-[var(--muted)]">
+            {tr("dataReserve", (sample.reserve_bytes / 2 ** 20).toLocaleString(locale))}
+          </p>
+        </>
+      ) : error ? (
+        <p role="alert" className="text-[var(--bad)]">
+          {error}
+        </p>
+      ) : (
+        <p>{tr("loadingMetrics")}</p>
+      )}
+    </section>
+  );
+}
 
 export function MemberForm({ api, refresh }: { api: Api; refresh: () => Promise<void> }) {
   const { tr } = useLanguage();

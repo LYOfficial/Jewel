@@ -16,9 +16,10 @@ use clap::{Parser, Subcommand};
 use jewel_actions::{build_job_plan, parse_deployment_config, parse_workflow, DeployCommandConfig};
 use jewel_core::{ExternalProvider, RunState};
 use jewel_git::{
-    append_checkpoint, bare_repo_path, branch_head, branches, checkpoint_head, checkpoint_history,
-    commit_edit_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
-    list_tree, read_blob, read_edit_snapshot, EditTarget, FileChange, GitError,
+    append_checkpoint_checked, bare_repo_path, branch_head, branches, checkpoint_head,
+    checkpoint_history, commit_edit_cas, commit_history, create_branch_cas, diff_branches,
+    init_bare_with_branch, list_tree, read_blob, read_edit_snapshot, EditTarget, FileChange,
+    GitError,
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, DeployIdRequest, DeployPlanRequest,
@@ -55,6 +56,7 @@ mod backup;
 mod checkpoints;
 mod code_search;
 mod config;
+mod data_disk;
 mod doctor;
 mod enrollment;
 mod git_http;
@@ -118,7 +120,7 @@ enum Command {
 async fn main() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__jewel_receive")) {
         if pushes::receive().await.is_err() {
-            anyhow::bail!("cannot persist Jewel push receipt");
+            anyhow::bail!("Jewel receive check failed");
         }
         return Ok(());
     }
@@ -155,6 +157,9 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    imports::recover(&store)
+        .await
+        .context("reconcile repository imports")?;
     agents::reconcile(&store, true)
         .await
         .context("reconcile interrupted agent publications")?;
@@ -228,6 +233,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/audit", post(audit))
         .route("/api/v1/users", get(list_users).post(create_user))
         .route("/api/v1/admin/members", post(server_access::invite))
+        .route("/api/v1/admin/storage", get(data_disk::report))
         .route(
             "/api/v1/admin/workflow-values/{scope}",
             get(workflow_values::list).post(workflow_values::write),
@@ -1050,7 +1056,7 @@ async fn git_info_refs(
         Some("git-receive-pack") => "git-receive-pack",
         _ => return git_error(StatusCode::BAD_REQUEST),
     };
-    let path = match git_http_path(&owner, &repo) {
+    let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
         Err(status) => return git_error(status),
     };
@@ -1150,7 +1156,7 @@ async fn git_dispatch(
     if request_parts.method != axum::http::Method::POST || action == "info/refs" {
         return git_error(StatusCode::METHOD_NOT_ALLOWED);
     }
-    let path = match git_http_path(&owner, &repo) {
+    let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
         Err(status) => return git_error(status),
     };
@@ -1172,19 +1178,6 @@ async fn git_dispatch(
         None
     };
     git_http::rpc(path, command, request_parts.headers, body, hook).await
-}
-
-fn git_http_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode> {
-    let database_path = data_path();
-    let data_dir = database_path
-        .parent()
-        .unwrap_or_else(|| FsPath::new("data"));
-    let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if path.is_dir() {
-        Ok(path)
-    } else {
-        Err(StatusCode::NOT_FOUND)
-    }
 }
 
 fn git_error(status: StatusCode) -> Response {
@@ -1301,7 +1294,9 @@ fn browse_repository_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode
         .parent()
         .unwrap_or_else(|| FsPath::new("data"));
     let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if path.is_dir() {
+    if path.is_dir()
+        && matches!(std::fs::symlink_metadata(path.join(imports::MARKER)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
         Ok(path)
     } else {
         Err(StatusCode::NOT_FOUND)
@@ -1414,6 +1409,9 @@ async fn repository_branch(
     {
         return git_edit_error(GitError::ProtectedBranch);
     }
+    if let Err(error) = data_disk::publish(&path) {
+        return git_edit_error(error);
+    }
     match create_branch_cas(
         &path,
         &request.name,
@@ -1499,6 +1497,7 @@ fn commit_response(path: &FsPath, request: RepositoryCommitRequest) -> Response 
         branch: &request.branch,
         create_from: request.create_from.as_deref(),
         create_only: &create_only,
+        before_publish: data_disk::publish,
     };
     let base = target.create_from.unwrap_or(target.branch);
     let changes: Vec<FileChange> = request
@@ -1510,6 +1509,9 @@ fn commit_response(path: &FsPath, request: RepositoryCommitRequest) -> Response 
             previous_path: change.previous_path,
         })
         .collect();
+    if let Err(error) = data_disk::changes(path, &changes) {
+        return git_edit_error(error);
+    }
     match commit_edit_cas(
         path,
         target,
@@ -1560,6 +1562,7 @@ fn commit_response(path: &FsPath, request: RepositoryCommitRequest) -> Response 
 
 fn git_edit_error(error: GitError) -> Response {
     let status = match error {
+        GitError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
         GitError::ProtectedBranch | GitError::AgentBranch => StatusCode::FORBIDDEN,
         GitError::CasRejected | GitError::PathOccupied => StatusCode::CONFLICT,
         GitError::NotFound => StatusCode::NOT_FOUND,
@@ -1599,8 +1602,15 @@ async fn create_repository(
     let data_dir = database_path
         .parent()
         .unwrap_or_else(|| FsPath::new("data"));
-    if bare_repo_path(data_dir, &request.owner, &request.name).is_ok_and(|path| path.exists()) {
+    let Ok(target) = bare_repo_path(data_dir, &request.owner, &request.name) else {
+        return git_edit_error(GitError::InvalidPath);
+    };
+    if !matches!(std::fs::symlink_metadata(&target), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
         return store_error(StoreError::Conflict);
+    }
+    if let Err(error) = data_disk::new_repository(&target) {
+        return git_edit_error(error);
     }
     let repository_path = match init_bare_with_branch(
         data_dir,
@@ -1617,6 +1627,10 @@ async fn create_repository(
                 .into_response();
         }
     };
+    if let Err(error) = data_disk::publish(&repository_path) {
+        let _ = std::fs::remove_dir_all(repository_path);
+        return git_edit_error(error);
+    }
     match store
         .create_repository(
             &id,
@@ -2671,23 +2685,12 @@ async fn pull_request_diff(
         Ok(item) => item,
         Err(error) => return store_error(error),
     };
-    let database_path = data_path();
-    let data_dir = database_path
-        .parent()
-        .unwrap_or_else(|| FsPath::new("data"));
-    let repository_path = match bare_repo_path(
-        data_dir,
+    let repository_path = match browse_repository_path(
         &pull_request.repository_owner,
         &pull_request.repository_name,
     ) {
         Ok(path) => path,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
-        }
+        Err(status) => return status.into_response(),
     };
     let revisions = if pull_request.state == "merged" {
         match store.merged_revisions(&id).await {
@@ -5029,13 +5032,9 @@ async fn list_run_checkpoints(
         Ok(task) => task,
         Err(error) => return store_error(error),
     };
-    let repository = match bare_repo_path(
-        data_path().parent().unwrap_or_else(|| FsPath::new("data")),
-        &task.repository_owner,
-        &task.repository_name,
-    ) {
+    let repository = match browse_repository_path(&task.repository_owner, &task.repository_name) {
         Ok(path) => path,
-        Err(error) => return git_edit_error(error),
+        Err(status) => return status.into_response(),
     };
     let head = match checkpoint_head(&repository, &id) {
         Ok(head) => head,
@@ -5340,6 +5339,7 @@ async fn run_workflow(
 
 fn store_error(error: StoreError) -> Response {
     let status = match &error {
+        StoreError::GitStorageFull => StatusCode::INSUFFICIENT_STORAGE,
         StoreError::PasswordBusy => {
             return login::limited(Duration::from_secs(1), "password_service_busy")
         }

@@ -606,6 +606,21 @@ pub struct CreateArtifactInput<'a> {
     pub retention_days: i64,
 }
 
+impl CreateArtifactInput<'_> {
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.digest.len() != 64
+            || !self.digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || !(1..=4_294_967_296).contains(&self.size)
+            || self.media_type.trim().is_empty()
+            || self.media_type.len() > 255
+            || !(1..=3650).contains(&self.retention_days)
+        {
+            return Err(StoreError::InvalidValue("artifact metadata".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateExternalIdentityInput<'a> {
     pub user_id: &'a str,
@@ -3339,25 +3354,23 @@ impl Store {
         &self,
         input: &CreateArtifactInput<'_>,
     ) -> Result<ArtifactRecord, StoreError> {
-        if input.digest.len() != 64
-            || !input.digest.chars().all(|value| value.is_ascii_hexdigit())
-            || input.size < 0
-            || input.size > 4_294_967_296
-            || input.media_type.trim().is_empty()
-            || input.media_type.len() > 255
-            || input.retention_days <= 0
-            || input.retention_days > 3_650
-        {
-            return Err(StoreError::InvalidValue("artifact metadata".into()));
-        }
-        sqlx::query("INSERT INTO artifacts (digest, size, media_type, retention_until) VALUES (?, ?, ?, datetime('now', ?)) ON CONFLICT(digest) DO UPDATE SET size = excluded.size, media_type = excluded.media_type, retention_until = excluded.retention_until")
-            .bind(input.digest.to_ascii_lowercase())
-            .bind(input.size)
-            .bind(input.media_type)
-            .bind(format!("+{} days", input.retention_days))
-            .execute(&self.pool)
-            .await?;
-        self.artifact(input.digest).await
+        input.validate()?;
+        // Digests can be shared across jobs. Never let another upload shorten
+        // retention, relabel the original bytes or change the declared size.
+        sqlx::query_as(
+            "INSERT INTO artifacts (digest, size, media_type, retention_until)
+             VALUES (?, ?, ?, datetime('now', ?)) ON CONFLICT(digest) DO UPDATE SET
+             retention_until = MAX(artifacts.retention_until, excluded.retention_until)
+             WHERE artifacts.size = excluded.size
+             RETURNING digest, size, media_type, retention_until, created_at",
+        )
+        .bind(input.digest.to_ascii_lowercase())
+        .bind(input.size)
+        .bind(input.media_type)
+        .bind(format!("+{} days", input.retention_days))
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::InvalidValue("artifact size mismatch".into()))
     }
 
     pub async fn artifact(&self, digest: &str) -> Result<ArtifactRecord, StoreError> {
@@ -3368,6 +3381,13 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
+    pub fn validate_artifact_name(name: &str) -> Result<(), StoreError> {
+        if name.trim().is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) {
+            return Err(StoreError::InvalidValue("artifact name".into()));
+        }
+        Ok(())
+    }
+
     pub async fn bind_job_artifact(
         &self,
         job_id: &str,
@@ -3376,9 +3396,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.job(job_id).await?;
         self.artifact(digest).await?;
-        if name.trim().is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) {
-            return Err(StoreError::InvalidValue("artifact name".into()));
-        }
+        Self::validate_artifact_name(name)?;
         sqlx::query("INSERT INTO job_artifacts (job_id, digest, name) VALUES (?, ?, ?) ON CONFLICT(job_id, digest, name) DO NOTHING")
             .bind(job_id)
             .bind(digest.to_ascii_lowercase())
@@ -9093,15 +9111,27 @@ mod tests {
             .await
             .unwrap();
         let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        store
-            .create_artifact(&CreateArtifactInput {
-                digest,
-                size: 12,
-                media_type: "application/zip",
-                retention_days: 30,
-            })
-            .await
-            .unwrap();
+        let mut input = CreateArtifactInput {
+            digest,
+            size: 12,
+            media_type: "application/zip",
+            retention_days: 30,
+        };
+        let original = store.create_artifact(&input).await.unwrap();
+        input.retention_days = 1;
+        input.media_type = "text/plain";
+        assert_eq!(store.create_artifact(&input).await.unwrap(), original);
+        input.size = 13;
+        input.retention_days = 60;
+        assert!(matches!(
+            store.create_artifact(&input).await,
+            Err(StoreError::InvalidValue(_))
+        ));
+        assert_eq!(store.artifact(digest).await.unwrap(), original);
+        input.size = 12;
+        let extended = store.create_artifact(&input).await.unwrap();
+        assert!(extended.retention_until > original.retention_until);
+        assert_eq!(extended.media_type, original.media_type);
         store
             .bind_job_artifact(&job.id, digest, "bundle.zip")
             .await

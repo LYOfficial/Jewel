@@ -107,6 +107,8 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/jobs/{id}/logs/stream` | Stream persisted Job log segments as Server-Sent Events |
 | GET/POST | `/api/v1/runs/{id}/jobs` | List jobs or enqueue a workflow; request `labels` supplement `runs-on` |
 | GET | `/api/v1/jobs/{id}/logs` | Read persisted log segments after an optional exclusive `after` cursor |
+| GET, POST | `/api/v1/jobs/{id}/artifacts` | List bound artifacts or upload `{digest,name,total_size,data,offset?,complete?,encoding?,media_type?,retention_days?}` to the assigned worker. `data` is base64, digest is SHA-256. Only the final verified receipt binds to the job. HTTP 507 `artifact_storage_full` means the worker refused the write. |
+| GET | `/api/v1/jobs/{id}/artifacts/{digest}` | Read a bound artifact by byte `offset` and `length` (up to 4 MiB). Returns base64 `data`, `total_size` and `complete`. |
 | POST | `/api/v1/jobs/{id}/cancel` | Cancel a queued or running Job. The legacy `/state` route accepts cancellation only. |
 | POST | `/api/v1/jobs/{id}/retry` | Requeue a cancelled or failed Job within its attempt limit |
 | GET, POST | `/api/v1/jobs/{id}/retry-group` | Preview and atomically retry failed and cancelled members of the same workflow invocation |

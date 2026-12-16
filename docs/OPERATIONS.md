@@ -160,6 +160,16 @@ Job status, attempts, Run events and artifacts have separate lifecycles.
 SQLite can reuse freed pages; file size need not shrink. This is not secure
 erasure: pending rows, WAL and prior backups may still contain earlier output.
 
+### Job artifact retention
+
+Successful upload receipts extend retention by the requested 1–3650 days
+(default 30). Jobs sharing a digest share the longest expiry; the first size
+and media type are preserved. HTTP 507 `artifact_storage_full` means a worker
+rejected an upload for lack of capacity. Check its `~/.jewel/artifacts` usage
+and free space, then retry the rejected chunk. A rejected request does not
+extend retention. Collection skips uploads in progress and rechecks the
+expiry record before contacting workers. Offline workers can delay cleanup.
+
 ## Linux packages
 
 The **Linux packages** workflow runs for `v*` tags, packaging changes on main

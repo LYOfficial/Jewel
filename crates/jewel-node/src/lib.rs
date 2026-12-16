@@ -1998,14 +1998,17 @@ fn artifact_get_chunk(
 fn artifact_remove(request: ArtifactRemoveRequest) -> Result<ArtifactRemoveResponse, String> {
     let path = artifact_path(&request.digest)?;
     let _budget = storage::artifact_lock(&path).map_err(|_| "invalid artifact storage")?;
-    let _lock = state_file_lock(&path)?;
     let part_path = path.with_extension("part");
     let removed = path.exists() || part_path.exists();
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|error| error.to_string())?;
-    }
-    if part_path.exists() {
-        std::fs::remove_file(part_path).map_err(|error| error.to_string())?;
+    // Collection visits all workers. Avoid leaving one empty lock per digest
+    // on workers that never received this artifact.
+    if removed {
+        let _lock = state_file_lock(&path)?;
+        for file in [&path, &part_path] {
+            if file.exists() {
+                std::fs::remove_file(file).map_err(|error| error.to_string())?;
+            }
+        }
     }
     Ok(ArtifactRemoveResponse {
         digest: request.digest.to_ascii_lowercase(),
@@ -3424,6 +3427,16 @@ mod tests {
         let have_after_remove: ArtifactHaveResponse =
             serde_json::from_value(have_after_remove.result.unwrap()).unwrap();
         assert!(have_after_remove.digests.is_empty());
+        let missing = "e".repeat(64);
+        let absent = artifact_remove(ArtifactRemoveRequest {
+            digest: missing.clone(),
+        })
+        .unwrap();
+        assert!(!absent.removed);
+        assert!(!artifact_path(&missing)
+            .unwrap()
+            .with_extension("lock")
+            .exists());
         let _ = std::fs::remove_dir_all(state_dir);
         std::env::remove_var("JEWEL_NODE_STATE_DIR");
     }

@@ -20,6 +20,7 @@ const RESERVE: u64 = 1 << 30;
 const EXPIRE: Duration = Duration::from_secs(24 * 3600);
 const MARKER: &[u8] = b"jewel-git-incoming-v1\n";
 const PARTIAL: &[u8] = b"jewel-artifact-part-v1\n";
+pub(super) const JOB: &[u8] = b"jewel-job-v1:00000000000000000000000000000000";
 
 #[derive(Debug, thiserror::Error)]
 #[error("storage quota or disk reserve exceeded")]
@@ -87,6 +88,7 @@ fn marked(lock: &Path, marker: &[u8]) -> Result<bool> {
 enum Area {
     Incoming,
     Artifacts,
+    Jobs,
 }
 
 impl Area {
@@ -94,6 +96,7 @@ impl Area {
         match self {
             Self::Incoming => MARKER,
             Self::Artifacts => PARTIAL,
+            Self::Jobs => JOB,
         }
     }
 }
@@ -101,18 +104,27 @@ impl Area {
 // Only a newly created transfer lock carries our marker. Legacy and unknown
 // files count against the quota but never qualify for automatic deletion.
 fn expire(dir: &Path, current: &Path, area: Area) -> Result<()> {
-    let expected = area.marker();
     let mut removed = 0;
     for entry in fs::read_dir(dir)? {
         let lock = entry?.path();
-        if lock.extension().is_none_or(|x| x != "lock")
-            || !lock
-                .file_stem()
-                .and_then(|x| x.to_str())
-                .is_some_and(|s| crate::git_build::valid(s, 64))
-        {
+        if lock.extension().is_none_or(|x| x != "lock") {
             continue;
         }
+        let stem = lock
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or_default();
+        let job = !matches!(area, Area::Incoming) && stem.starts_with("job-");
+        if !crate::git_build::valid(if job { &stem[4..] } else { stem }, 64) {
+            continue;
+        }
+        let expected = if job {
+            JOB
+        } else if matches!(area, Area::Incoming) {
+            MARKER
+        } else {
+            PARTIAL
+        };
         let file = lock.with_extension("");
         let Some(meta) = regular(&lock)? else {
             continue;
@@ -127,14 +139,25 @@ fn expire(dir: &Path, current: &Path, area: Area) -> Result<()> {
         let mut marker = vec![0; expected.len()];
         if handle.try_lock().is_err()
             || handle.read_exact(&mut marker).is_err()
-            || marker != expected
+            || (if job {
+                super::job_artifacts::receipt(&marker).is_none()
+            } else {
+                marker != expected
+            })
         {
             continue;
         }
         let part = file.with_extension("part");
         let paths: &[&Path] = match area {
             Area::Incoming => &[&file, &part, &lock],
-            Area::Artifacts => &[&part, &lock],
+            Area::Artifacts | Area::Jobs if job && regular(&file)?.is_some() => {
+                // The receipt also fences deletion of the published copy.
+                if !part.exists() {
+                    continue;
+                }
+                &[&part]
+            }
+            Area::Artifacts | Area::Jobs => &[&part, &lock],
         };
         let mut stale = true;
         for path in paths {
@@ -177,7 +200,15 @@ pub(super) fn artifact_lock(file: &Path) -> Result<File> {
 pub(super) fn artifact(file: &Path, total: u64, prepare: bool) -> Result<File, NodeRequestError> {
     let guard = artifact_lock(file)
         .map_err(|_| NodeRequestError::Deployment("invalid artifact storage".into()))?;
-    admit(file, total, prepare, Area::Artifacts).map_err(|error| {
+    let area = if file
+        .file_name()
+        .is_some_and(|n| n.as_encoded_bytes().starts_with(b"job-"))
+    {
+        Area::Jobs
+    } else {
+        Area::Artifacts
+    };
+    admit(file, total, prepare, area).map_err(|error| {
         if error.is::<Full>() {
             NodeRequestError::StorageFull
         } else {
@@ -206,7 +237,7 @@ fn admit(file: &Path, total: u64, prepare: bool, area: Area) -> Result<()> {
     let marker = area.marker();
     let limit = match area {
         Area::Incoming => INCOMING,
-        Area::Artifacts => ARTIFACTS,
+        Area::Artifacts | Area::Jobs => ARTIFACTS,
     };
     let dir = file.parent().unwrap();
     let part = file.with_extension("part");
@@ -216,6 +247,12 @@ fn admit(file: &Path, total: u64, prepare: bool, area: Area) -> Result<()> {
     let fresh = regular(&lock)?.is_none()
         && partial.is_none()
         && (published.is_none() || matches!(area, Area::Artifacts));
+    if matches!(area, Area::Jobs) && !fresh {
+        ensure!(
+            regular(&lock)?.is_some_and(|m| m.len() == JOB.len() as u64)
+                && super::job_artifacts::receipt(&fs::read(&lock)?).is_some()
+        );
+    }
     if prepare || fresh {
         expire(dir, file, area)?;
     }

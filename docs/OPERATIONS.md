@@ -178,8 +178,25 @@ Successful upload receipts extend retention by the requested 1–3650 days
 and media type are preserved. HTTP 507 `artifact_storage_full` means a worker
 rejected an upload for lack of capacity. Check its `~/.jewel/artifacts` usage
 and free space, then retry the rejected chunk. A rejected request does not
-extend retention. Collection skips uploads in progress and rechecks the
-expiry record before contacting workers. Offline workers can delay cleanup.
+extend retention.
+
+Upgrade ordinary workers to `job_artifacts:1` before accepting new uploads.
+HTTP 409 `artifact_node_update_required` means the selected node needs an
+update. Job copies use `~/.jewel/artifacts/job-<sha256>`; deployment archives
+retain their bare digest names. The two copies count separately toward the
+same disk budget. The controller records each acknowledged worker, and only
+a verified final chunk publishes a download. After job reassignment a member
+still needs permission on the original source worker to download its copy.
+
+After a 60-second delay between passes, the collector considers up to 32
+copies on ready, confirmed workers with a 45-second SSH budget per pass. It
+skips busy digests and rechecks expiry, worker and upload receipt. The node
+also checks the published bytes before removal. Do not remove `.lock` files:
+they carry the receipt that prevents a delayed request deleting a new copy.
+Offline workers defer collection. Retry an upload after a lost response; if
+the last receipt was never recorded, the collector cannot prove ownership.
+Legacy uploads keep the original download path and require manual review
+before removal. Never delete a bare digest on the basis of job expiry alone.
 
 ## Linux packages
 

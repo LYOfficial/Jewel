@@ -109,6 +109,7 @@ def main(base, role, name, fingerprint):
     assert info['agent_runtime'] is True
     assert info['workspace_gc'] == 1
     assert info['workspace_budget'] == 1
+    assert info['job_artifacts'] == 1
     if role == 'deploy':
         assert 'workspace_cleanup' not in info
     else:

@@ -24,6 +24,7 @@ use thiserror::Error;
 
 mod adaptation;
 mod agents;
+mod artifact_copies;
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
 mod git_access;
@@ -778,6 +779,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS job_logs (job_id TEXT NOT NULL REFERENCES jobs(id), sequence INTEGER NOT NULL, stream TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS artifacts (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL, retention_until TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_artifacts (job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL REFERENCES artifacts(digest), name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, digest, name))").execute(&pool).await?;
+        artifact_copies::migrate(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS scheduler_leases (name TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, expires_at TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS gateway_tokens (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, model_id TEXT NOT NULL REFERENCES model_profiles(id), run_id TEXT NOT NULL REFERENCES runs(id), expires_at TEXT NOT NULL, input_budget INTEGER NOT NULL, output_budget INTEGER NOT NULL, used_input INTEGER NOT NULL DEFAULT 0, used_output INTEGER NOT NULL DEFAULT 0, requests_per_minute INTEGER NOT NULL DEFAULT 60, request_count INTEGER NOT NULL DEFAULT 0, window_started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
@@ -3352,29 +3354,6 @@ impl Store {
         .await?)
     }
 
-    pub async fn create_artifact(
-        &self,
-        input: &CreateArtifactInput<'_>,
-    ) -> Result<ArtifactRecord, StoreError> {
-        input.validate()?;
-        // Digests can be shared across jobs. Never let another upload shorten
-        // retention, relabel the original bytes or change the declared size.
-        sqlx::query_as(
-            "INSERT INTO artifacts (digest, size, media_type, retention_until)
-             VALUES (?, ?, ?, datetime('now', ?)) ON CONFLICT(digest) DO UPDATE SET
-             retention_until = MAX(artifacts.retention_until, excluded.retention_until)
-             WHERE artifacts.size = excluded.size
-             RETURNING digest, size, media_type, retention_until, created_at",
-        )
-        .bind(input.digest.to_ascii_lowercase())
-        .bind(input.size)
-        .bind(input.media_type)
-        .bind(format!("+{} days", input.retention_days))
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| StoreError::InvalidValue("artifact size mismatch".into()))
-    }
-
     pub async fn artifact(&self, digest: &str) -> Result<ArtifactRecord, StoreError> {
         sqlx::query_as("SELECT digest, size, media_type, retention_until, created_at FROM artifacts WHERE digest = ?")
             .bind(digest.to_ascii_lowercase())
@@ -3390,64 +3369,12 @@ impl Store {
         Ok(())
     }
 
-    pub async fn bind_job_artifact(
-        &self,
-        job_id: &str,
-        digest: &str,
-        name: &str,
-    ) -> Result<(), StoreError> {
-        self.job(job_id).await?;
-        self.artifact(digest).await?;
-        Self::validate_artifact_name(name)?;
-        sqlx::query("INSERT INTO job_artifacts (job_id, digest, name) VALUES (?, ?, ?) ON CONFLICT(job_id, digest, name) DO NOTHING")
-            .bind(job_id)
-            .bind(digest.to_ascii_lowercase())
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     pub async fn artifacts_for_job(&self, job_id: &str) -> Result<Vec<ArtifactRecord>, StoreError> {
         self.job(job_id).await?;
         Ok(sqlx::query_as("SELECT a.digest, a.size, a.media_type, a.retention_until, a.created_at FROM artifacts a JOIN job_artifacts ja ON ja.digest = a.digest WHERE ja.job_id = ? ORDER BY ja.created_at")
             .bind(job_id)
             .fetch_all(&self.pool)
             .await?)
-    }
-
-    pub async fn expired_artifacts(&self) -> Result<Vec<ArtifactRecord>, StoreError> {
-        Ok(sqlx::query_as(
-            "SELECT digest, size, media_type, retention_until, created_at FROM artifacts WHERE retention_until <= CURRENT_TIMESTAMP ORDER BY retention_until LIMIT 256",
-        )
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
-    pub async fn remove_expired_artifact(&self, digest: &str) -> Result<bool, StoreError> {
-        let mut transaction = self.pool.begin().await?;
-        let expired = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM artifacts WHERE digest = ? AND retention_until <= CURRENT_TIMESTAMP",
-        )
-        .bind(digest.to_ascii_lowercase())
-        .fetch_one(&mut *transaction)
-        .await?;
-        if expired == 0 {
-            transaction.commit().await?;
-            return Ok(false);
-        }
-        sqlx::query("DELETE FROM job_artifacts WHERE digest = ?")
-            .bind(digest.to_ascii_lowercase())
-            .execute(&mut *transaction)
-            .await?;
-        let result = sqlx::query(
-            "DELETE FROM artifacts WHERE digest = ? AND retention_until <= CURRENT_TIMESTAMP",
-        )
-        .bind(digest.to_ascii_lowercase())
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(result.rows_affected() > 0)
     }
 
     pub async fn acquire_scheduler_lease(
@@ -9148,26 +9075,84 @@ mod tests {
             media_type: "application/zip",
             retention_days: 30,
         };
-        let original = store.create_artifact(&input).await.unwrap();
+        for worker in ["one", "two", "unrelated"] {
+            ready_worker(&store, worker, 1).await;
+        }
+        let first = &"1".repeat(32);
+        let second = &"2".repeat(32);
+        let last = &"3".repeat(32);
+        assert!(store
+            .record_artifact_copy(&input, &job.id, "absent", first, None)
+            .await
+            .is_err());
+        assert!(matches!(
+            store.artifact(digest).await,
+            Err(StoreError::NotFound)
+        ));
+        let original = store
+            .record_artifact_copy(&input, &job.id, "one", first, None)
+            .await
+            .unwrap();
+        assert!(store.artifacts_for_job(&job.id).await.unwrap().is_empty());
         input.retention_days = 1;
         input.media_type = "text/plain";
-        assert_eq!(store.create_artifact(&input).await.unwrap(), original);
+        assert_eq!(
+            store
+                .record_artifact_copy(&input, &job.id, "one", second, Some("bundle.zip"))
+                .await
+                .unwrap(),
+            original
+        );
         input.size = 13;
         input.retention_days = 60;
         assert!(matches!(
-            store.create_artifact(&input).await,
+            store
+                .record_artifact_copy(&input, &job.id, "one", first, None)
+                .await,
             Err(StoreError::InvalidValue(_))
         ));
         assert_eq!(store.artifact(digest).await.unwrap(), original);
         input.size = 12;
-        let extended = store.create_artifact(&input).await.unwrap();
-        assert!(extended.retention_until > original.retention_until);
-        assert_eq!(extended.media_type, original.media_type);
-        store
-            .bind_job_artifact(&job.id, digest, "bundle.zip")
+        sqlx::query("UPDATE jobs SET runner_server_id='two'")
+            .execute(store.pool())
             .await
             .unwrap();
+        let extended = store
+            .record_artifact_copy(&input, &job.id, "two", first, None)
+            .await
+            .unwrap();
+        assert!(extended.retention_until > original.retention_until);
+        assert_eq!(extended.media_type, original.media_type);
+        assert_eq!(
+            store.artifact_source(&job.id, digest, None).await.unwrap(),
+            ("one".into(), true)
+        );
+        sqlx::raw_sql(
+            "INSERT INTO users(id,username,display_name) VALUES('owner','acme','Owner');
+            UPDATE jobs SET delegated_by='owner';
+            INSERT INTO server_grants VALUES('two','owner',0,0,1,0);",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        store.check_job_owner(&job.id, "owner").await.unwrap();
+        assert!(matches!(
+            store.artifact_source(&job.id, digest, Some("owner")).await,
+            Err(StoreError::NotFound)
+        ));
+        sqlx::query("INSERT INTO server_grants VALUES('one','owner',0,0,1,0)")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .artifact_source(&job.id, digest, Some("owner"))
+                .await
+                .unwrap(),
+            ("one".into(), true)
+        );
         assert_eq!(store.artifacts_for_job(&job.id).await.unwrap().len(), 1);
+        store.update_server_status("two", "offline").await.unwrap();
         sqlx::query(
             "UPDATE artifacts SET retention_until = datetime('now', '-1 day') WHERE digest = ?",
         )
@@ -9175,8 +9160,54 @@ mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
-        assert_eq!(store.expired_artifacts().await.unwrap().len(), 1);
-        assert!(store.remove_expired_artifact(digest).await.unwrap());
+        assert_eq!(
+            store.expired_copies().await.unwrap(),
+            [(digest.into(), "one".into(), second.clone())]
+        );
+        assert!(store
+            .check_expired_copy(digest, "one", second)
+            .await
+            .unwrap());
+        store
+            .record_artifact_copy(&input, &job.id, "one", last, Some("bundle.zip"))
+            .await
+            .unwrap();
+        assert!(!store
+            .check_expired_copy(digest, "one", second)
+            .await
+            .unwrap());
+        assert!(!store
+            .forget_expired_copy(digest, "one", last)
+            .await
+            .unwrap());
+        sqlx::query("UPDATE artifacts SET retention_until=CURRENT_TIMESTAMP")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(!store
+            .forget_expired_copy(digest, "one", second)
+            .await
+            .unwrap());
+        assert_eq!(
+            store.artifact_source(&job.id, digest, None).await.unwrap(),
+            ("one".into(), true)
+        );
+        assert!(store
+            .forget_expired_copy(digest, "one", last)
+            .await
+            .unwrap());
+        assert!(store.artifacts_for_job(&job.id).await.unwrap().is_empty());
+        assert!(store.artifact(digest).await.is_ok());
+        assert!(store.expired_copies().await.unwrap().is_empty());
+        store.update_server_status("two", "ready").await.unwrap();
+        assert_eq!(
+            store.expired_copies().await.unwrap(),
+            [(digest.into(), "two".into(), first.clone())]
+        );
+        assert!(store
+            .forget_expired_copy(digest, "two", first)
+            .await
+            .unwrap());
         assert!(matches!(
             store.artifact(digest).await,
             Err(StoreError::NotFound)

@@ -21,8 +21,8 @@ use jewel_git::{
     list_tree, read_blob, read_edit_snapshot, EditTarget, FileChange, GitError,
 };
 use jewel_node::{
-    ArtifactGetChunkRequest, ArtifactPutChunkRequest, ArtifactRemoveRequest, DeployIdRequest,
-    DeployPlanRequest, DeployRenewRequest, DeployStep, DeploymentPlan, DockerRpcParams, RpcRequest,
+    ArtifactGetChunkRequest, ArtifactPutChunkRequest, DeployIdRequest, DeployPlanRequest,
+    DeployRenewRequest, DeployStep, DeploymentPlan, DockerRpcParams, RpcRequest,
 };
 use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
@@ -532,6 +532,7 @@ async fn serve() -> Result<()> {
         .with_state(store.clone());
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
+    tokio::spawn(artifact_collector(store.clone()));
     tokio::spawn(workflow_checks::scheduler(store.clone()));
     tokio::spawn(workflow_checks::watch::scheduler(store.clone()));
     tokio::spawn(schedules::scheduler(store.clone()));
@@ -3345,12 +3346,9 @@ fn artifact_gate(digest: &str) -> &'static tokio::sync::Mutex<()> {
 async fn upload_job_artifact(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Json(request): Json<UploadJobArtifactRequest>,
 ) -> impl IntoResponse {
-    let job = match store.job(&id).await {
-        Ok(job) => job,
-        Err(error) => return store_error(error),
-    };
     match base64::engine::general_purpose::STANDARD.decode(request.data.as_bytes()) {
         Ok(_) => {}
         Err(error) => {
@@ -3383,6 +3381,11 @@ async fn upload_job_artifact(
     if let Err(error) = Store::validate_artifact_name(&request.name) {
         return store_error(error);
     }
+    let _gate = artifact_gate(&request.digest).lock().await;
+    let job = match store.job(&id).await {
+        Ok(job) => job,
+        Err(error) => return store_error(error),
+    };
     let server_id = match job.runner_server_id.as_deref() {
         Some(server_id) => server_id,
         None => {
@@ -3393,7 +3396,14 @@ async fn upload_job_artifact(
                 .into_response()
         }
     };
-    let _gate = artifact_gate(&request.digest).lock().await;
+    if let Some(user) = server_access::member(&auth) {
+        if let Err(error) = store
+            .check_run_server(&job.run_id, &user.user.id, Some(server_id), false)
+            .await
+        {
+            return store_error(error);
+        }
+    }
     match store.artifact(&request.digest).await {
         Ok(record) if record.size != total_size => {
             return store_error(StoreError::InvalidValue("artifact size mismatch".into()));
@@ -3415,19 +3425,20 @@ async fn upload_job_artifact(
     )
     .await;
     match result {
-        Ok(value) => {
-            let artifact = match store.create_artifact(&input).await {
+        Ok((value, receipt)) => {
+            let artifact = match store
+                .record_artifact_copy(
+                    &input,
+                    &id,
+                    server_id,
+                    &receipt,
+                    request.complete.then_some(request.name.as_str()),
+                )
+                .await
+            {
                 Ok(artifact) => artifact,
                 Err(error) => return store_error(error),
             };
-            if request.complete {
-                if let Err(error) = store
-                    .bind_job_artifact(&id, &request.digest, &request.name)
-                    .await
-                {
-                    return store_error(error);
-                }
-            }
             (
                 StatusCode::OK,
                 Json(json!({"artifact": artifact, "transfer": value})),
@@ -3441,34 +3452,21 @@ async fn upload_job_artifact(
 async fn download_job_artifact(
     State(store): State<Store>,
     Path((id, digest)): Path<(String, String)>,
+    auth: server_access::Session,
     Query(query): Query<DownloadJobArtifactQuery>,
 ) -> impl IntoResponse {
-    let artifacts = match store.artifacts_for_job(&id).await {
-        Ok(items) => items,
+    let digest = digest.to_ascii_lowercase();
+    let member = server_access::member(&auth).map(|user| user.user.id.as_str());
+    let (server_id, tracked) = match store.artifact_source(&id, &digest, member).await {
+        Ok(source) => source,
         Err(error) => return store_error(error),
-    };
-    let Some(artifact) = artifacts
-        .into_iter()
-        .find(|item| item.digest == digest.to_ascii_lowercase())
-    else {
-        return store_error(StoreError::NotFound);
-    };
-    let job = match store.job(&id).await {
-        Ok(job) => job,
-        Err(error) => return store_error(error),
-    };
-    let Some(server_id) = job.runner_server_id.as_deref() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "job has no runner server"})),
-        )
-            .into_response();
     };
     match relay_artifact_get_chunk(
         &store,
-        server_id,
+        &server_id,
+        tracked,
         ArtifactGetChunkRequest {
-            digest: artifact.digest,
+            digest,
             offset: query.offset,
             length: query.length,
         },
@@ -3517,16 +3515,19 @@ async fn relay_artifact_chunk(
     store: &Store,
     server_id: &str,
     request: ArtifactPutChunkRequest,
-) -> Result<jewel_node::ArtifactPutChunkResponse, (StatusCode, &'static str)> {
+) -> Result<(jewel_node::ArtifactPutChunkResponse, String), (StatusCode, &'static str)> {
     let failed = (StatusCode::BAD_GATEWAY, "artifact relay failed");
     let mut session = node_session_for_server(store, server_id)
         .await
         .map_err(|_| failed)?;
+    let receipt = uuid::Uuid::now_v7().simple().to_string();
+    let mut params = serde_json::to_value(&request).map_err(|_| failed)?;
+    params["receipt"] = json!(receipt);
     let response = session
         .request(RpcRequest {
             id: 1,
-            method: "artifact.put_chunk".into(),
-            params: serde_json::to_value(&request).map_err(|_| failed)?,
+            method: "job_artifact.put_chunk".into(),
+            params,
         })
         .await
         .map_err(|_| failed)?;
@@ -3534,12 +3535,18 @@ async fn relay_artifact_chunk(
     if let Some(error) = response.error {
         return Err(if error.code == jewel_node::STORAGE_FULL {
             (StatusCode::INSUFFICIENT_STORAGE, "artifact_storage_full")
+        } else if error.code == -32601 {
+            (StatusCode::CONFLICT, "artifact_node_update_required")
         } else {
             failed
         });
     }
+    let mut result = response.result.ok_or(failed)?;
+    if result["receipt"] != receipt {
+        return Err(failed);
+    }
     let ack: jewel_node::ArtifactPutChunkResponse =
-        serde_json::from_value(response.result.ok_or(failed)?).map_err(|_| failed)?;
+        serde_json::from_value(result["transfer"].take()).map_err(|_| failed)?;
     if !ack.digest.eq_ignore_ascii_case(&request.digest)
         || ack.complete != request.complete
         || ack.received <= request.offset
@@ -3548,19 +3555,25 @@ async fn relay_artifact_chunk(
     {
         return Err(failed);
     }
-    Ok(ack)
+    Ok((ack, receipt))
 }
 
 async fn relay_artifact_get_chunk(
     store: &Store,
     server_id: &str,
+    tracked: bool,
     request: ArtifactGetChunkRequest,
 ) -> Result<serde_json::Value, String> {
     let mut session = node_session_for_server(store, server_id).await?;
     let response = session
         .request(RpcRequest {
             id: 1,
-            method: "artifact.get_chunk".into(),
+            method: if tracked {
+                "job_artifact.get_chunk"
+            } else {
+                "artifact.get_chunk"
+            }
+            .into(),
             params: serde_json::to_value(request).map_err(|error| error.to_string())?,
         })
         .await
@@ -3573,22 +3586,28 @@ async fn relay_artifact_get_chunk(
     })
 }
 
-async fn relay_artifact_remove(store: &Store, server_id: &str, digest: &str) -> Result<(), String> {
+async fn relay_artifact_remove(
+    store: &Store,
+    server_id: &str,
+    digest: &str,
+    receipt: &str,
+) -> Result<(), String> {
     let mut session = node_session_for_server(store, server_id).await?;
     let response = session
         .request(RpcRequest {
             id: 1,
-            method: "artifact.remove".into(),
-            params: serde_json::to_value(ArtifactRemoveRequest {
-                digest: digest.to_owned(),
-            })
-            .map_err(|error| error.to_string())?,
+            method: "job_artifact.remove".into(),
+            params: json!({"digest":digest,"receipt":receipt}),
         })
         .await
         .map_err(|error| error.to_string())?;
     let _ = session.close().await;
     if let Some(error) = response.error {
         return Err(error.message);
+    }
+    let ack = response.result.ok_or("missing removal receipt")?;
+    if ack["digest"] != digest || ack["receipt"] != receipt || !ack["removed"].is_boolean() {
+        return Err("invalid removal receipt".into());
     }
     Ok(())
 }
@@ -3792,7 +3811,6 @@ async fn execute_job(
 /// Claim and dispatch only runnable jobs, recovering expired attempts after restart.
 async fn job_scheduler(store: Store) {
     let holder = format!("{}-{}", std::process::id(), uuid::Uuid::now_v7());
-    let mut artifact_cleanup_ticks = 0_u8;
     let mut log_cleanup_ticks = 0_u8;
     loop {
         if !store
@@ -3821,11 +3839,6 @@ async fn job_scheduler(store: Store) {
             };
         } else {
             log_cleanup_ticks -= 1;
-        }
-        artifact_cleanup_ticks = artifact_cleanup_ticks.saturating_add(1);
-        if artifact_cleanup_ticks >= 30 {
-            artifact_cleanup_ticks = 0;
-            cleanup_expired_artifacts(&store).await;
         }
         if let Ok(jobs) = store.queued_jobs(16).await {
             for job in jobs {
@@ -3867,62 +3880,54 @@ async fn job_scheduler(store: Store) {
     }
 }
 
+// serve() holds the data directory lock. Keep SSH latency outside the job
+// scheduler's ten-second lease and allow only one collection pass at a time.
+async fn artifact_collector(store: Store) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        cleanup_expired_artifacts(&store).await;
+    }
+}
+
 async fn cleanup_expired_artifacts(store: &Store) {
-    let expired = match store.expired_artifacts().await {
+    let expired = match store.expired_copies().await {
         Ok(items) => items,
         Err(error) => {
             tracing::warn!(error = %error, "could not list expired artifacts");
             return;
         }
     };
-    if expired.is_empty() {
-        return;
-    }
-    let servers = match store.servers().await {
-        Ok(items) => items
-            .into_iter()
-            .filter(|server| server.role == "worker" && server.host_key_confirmed != 0)
-            .collect::<Vec<_>>(),
-        Err(error) => {
-            tracing::warn!(error = %error, "could not list artifact workers");
-            return;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    for (digest, worker, receipt) in expired {
+        if tokio::time::Instant::now() >= deadline {
+            break;
         }
-    };
-    if servers.is_empty() {
-        tracing::warn!("cannot collect expired artifacts without a confirmed worker");
-        return;
-    }
-    for artifact in expired {
-        let Ok(_gate) = artifact_gate(&artifact.digest).try_lock() else {
+        let Ok(_gate) = artifact_gate(&digest).try_lock() else {
             continue;
         };
-        // The listing may predate a successful renewal. Recheck before the
-        // first remote deletion, not only before removing the database row.
-        if !matches!(store.artifact(&artifact.digest).await, Ok(current) if current == artifact) {
-            continue;
-        }
-        let mut removed_everywhere = true;
-        for server in &servers {
-            if let Err(error) = relay_artifact_remove(store, &server.id, &artifact.digest).await {
-                removed_everywhere = false;
-                tracing::warn!(
-                    digest = %artifact.digest,
-                    server = %server.id,
-                    error = %error,
-                    "could not remove expired artifact from worker"
-                );
+        match store.check_expired_copy(&digest, &worker, &receipt).await {
+            Ok(true) => (),
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::warn!(%error,"could not verify artifact expiry");
+                continue;
             }
         }
-        if removed_everywhere {
-            match store.remove_expired_artifact(&artifact.digest).await {
-                Ok(true) => tracing::info!(digest = %artifact.digest, "expired artifact collected"),
-                Ok(false) => {}
-                Err(error) => tracing::warn!(
-                    digest = %artifact.digest,
-                    error = %error,
-                    "could not remove expired artifact metadata"
-                ),
-            }
+        match tokio::time::timeout_at(
+            deadline,
+            relay_artifact_remove(store, &worker, &digest, &receipt),
+        )
+        .await
+        {
+            Ok(Ok(())) => match store.forget_expired_copy(&digest, &worker, &receipt).await {
+                Ok(true) => tracing::info!(%digest,%worker,"expired job artifact copy collected"),
+                Ok(false) => (),
+                Err(error) => {
+                    tracing::warn!(%digest,%worker,%error,"artifact receipt could not be retired")
+                }
+            },
+            Ok(Err(error)) => tracing::warn!(%digest,%worker,%error,"artifact cleanup deferred"),
+            Err(_) => break,
         }
     }
 }

@@ -429,7 +429,8 @@ wait_job() {
 }
 wait_job
 api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
-python3 scripts/test-job-artifacts.py "$job_api"
+artifact_job=$job_api
+python3 scripts/test-job-artifacts.py "$artifact_job"
 jobs=$(api_curl -fsS "$run_api/jobs" | python3 -c 'import json,sys
 rows=[j for j in json.load(sys.stdin)["items"] if j.get("run_oid")]
 assert len(rows)==3 and all(j["run_oid"]==sys.argv[1] and j["trust_level"]=="presubmit" for j in rows),rows
@@ -1144,6 +1145,7 @@ j=json.load(sys.stdin); assert j["error"]=="workspace limit" and j["attempts"]==
 api_curl -fsS "$limit_api/logs" | python3 -c 'import json,sys
 out="".join(row["content"] for row in json.load(sys.stdin)["items"]); assert "written" in out and "unexpected" not in out,out'
 echo 'Workspace limit: stopped after the second step, preserved logs and suppressed automatic retries OK'
+python3 scripts/test-job-artifacts.py "$artifact_job" --verify-cleanup
 echo "[13/16] exercise command failure, SSH disconnect, lease expiry and journal replay"
 broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
 test "$broken_revision" != "$revision"

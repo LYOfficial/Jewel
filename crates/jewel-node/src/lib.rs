@@ -20,6 +20,7 @@ use tokio::sync::{oneshot, watch, Mutex};
 mod compose;
 mod engine;
 mod git_build;
+mod job_artifacts;
 mod runtime;
 mod sandbox;
 mod storage;
@@ -426,6 +427,8 @@ pub struct NodeInfo {
     pub workspace_gc: u8,
     #[serde(default)]
     pub workspace_budget: u8,
+    #[serde(default)]
+    pub job_artifacts: u8,
     pub docker: bool,
     pub docker_rootless: Option<bool>,
     #[serde(default)]
@@ -886,6 +889,7 @@ pub async fn node_info() -> NodeInfo {
         job_env_pipe: u8::from(sandbox),
         workspace_gc: u8::from(cfg!(target_os = "linux")),
         workspace_budget: u8::from(cfg!(target_os = "linux")),
+        job_artifacts: 1,
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
@@ -1372,6 +1376,9 @@ pub async fn dispatch_request(
         "git.base" | "git.prepare" | "git.pull" | "git.archive" => {
             git_build::dispatch(&request.method, request.params).await
         }
+        "job_artifact.put_chunk" | "job_artifact.get_chunk" | "job_artifact.remove" => {
+            job_artifacts::dispatch(&request.method, request.params)
+        }
         "artifact.prepare" => {
             let params = match serde_json::from_value(request.params) {
                 Ok(params) => params,
@@ -1797,6 +1804,10 @@ fn node_state_root() -> PathBuf {
 }
 
 fn artifact_path(digest: &str) -> Result<PathBuf, String> {
+    artifact_file(digest, "")
+}
+
+fn artifact_file(digest: &str, prefix: &str) -> Result<PathBuf, String> {
     if digest.len() != 64
         || !digest
             .chars()
@@ -1805,7 +1816,7 @@ fn artifact_path(digest: &str) -> Result<PathBuf, String> {
         return Err("artifact digest must be a 64-character hexadecimal SHA-256".into());
     }
     let dir = node_state_root().join("artifacts");
-    let path = dir.join(digest.to_ascii_lowercase());
+    let path = dir.join(format!("{prefix}{}", digest.to_ascii_lowercase()));
     if dir.is_symlink() || storage::validate(&path, &[""]).is_err() {
         return Err("invalid artifact storage".into());
     }
@@ -1936,6 +1947,7 @@ fn artifact_put_chunk(
         request.total_size,
         request.complete,
         &data,
+        None,
     )
     .map_err(NodeRequestError::Deployment)
 }
@@ -1976,8 +1988,9 @@ fn write_chunk(
     total: u64,
     complete: bool,
     data: &[u8],
+    job_receipt: Option<&str>,
 ) -> Result<ArtifactPutChunkResponse, String> {
-    let _lock = state_file_lock(&final_path)?;
+    let mut lock = state_file_lock(&final_path)?;
     let part_path = final_path.with_extension("part");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -2003,7 +2016,23 @@ fn write_chunk(
         if actual != digest.to_ascii_lowercase() {
             return Err("artifact digest does not match content".into());
         }
+    }
+    // A crash after publishing must never leave the previous receipt valid.
+    // Keep both locks through verification, fencing and the final rename.
+    if let Some(receipt) = job_receipt {
+        lock.seek(SeekFrom::End(-32))
+            .and_then(|_| lock.write_all(receipt.as_bytes()))
+            .and_then(|_| lock.sync_data())
+            .map_err(|error| error.to_string())?;
+    }
+    if complete {
         std::fs::rename(&part_path, &final_path).map_err(|error| error.to_string())?;
+    }
+    #[cfg(unix)]
+    if job_receipt.is_some() {
+        std::fs::File::open(final_path.parent().unwrap())
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| error.to_string())?;
     }
     Ok(ArtifactPutChunkResponse {
         digest: digest.to_ascii_lowercase(),
@@ -2016,6 +2045,13 @@ fn artifact_get_chunk(
     request: ArtifactGetChunkRequest,
 ) -> Result<ArtifactGetChunkResponse, String> {
     let path = artifact_path(&request.digest)?;
+    read_chunk(path, request)
+}
+
+fn read_chunk(
+    path: PathBuf,
+    request: ArtifactGetChunkRequest,
+) -> Result<ArtifactGetChunkResponse, String> {
     if request.length == 0 || request.length > 4 * 1024 * 1024 {
         return Err("artifact chunk length must be between 1 and 4194304".into());
     }
@@ -2045,8 +2081,7 @@ fn artifact_remove(request: ArtifactRemoveRequest) -> Result<ArtifactRemoveRespo
     let _budget = storage::artifact_lock(&path).map_err(|_| "invalid artifact storage")?;
     let part_path = path.with_extension("part");
     let removed = path.exists() || part_path.exists();
-    // Collection visits all workers. Avoid leaving one empty lock per digest
-    // on workers that never received this artifact.
+    // An idempotent remove should not create a digest lock on a miss.
     if removed {
         let _lock = state_file_lock(&path)?;
         for file in [&path, &part_path] {
@@ -2787,6 +2822,7 @@ mod tests {
         assert_eq!(node.job_env_pipe, 0);
         assert_eq!(node.workspace_gc, 0);
         assert_eq!(node.workspace_budget, 0);
+        assert_eq!(node.job_artifacts, 0);
         assert_eq!(node.disk_total_bytes, None);
         assert_eq!(node.git_build, 0);
         assert_eq!(
@@ -3395,6 +3431,52 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), content);
         std::env::remove_var("JEWEL_NODE_STATE_DIR");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn job_artifact_cleanup_is_fenced_by_receipt_and_archive_namespace() {
+        use serde_json::json;
+        let _guard = DEPLOYMENT_TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("JEWEL_NODE_STATE_DIR", tmp.path());
+        let data = b"identical deployment archive";
+        let digest = hex::encode(Sha256::digest(data));
+        let archive = artifact_path(&digest).unwrap();
+        let job = archive.with_file_name(format!("job-{digest}"));
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, data).unwrap();
+        let put = |receipt: &str| {
+            job_artifacts::dispatch(
+                "job_artifact.put_chunk",
+                json!({
+                    "digest":digest,"offset":0,"total_size":data.len(),"data":BASE64.encode(data),
+                    "complete":true,"receipt":receipt.repeat(32)
+                }),
+            )
+        };
+        let remove = |receipt: &str| {
+            job_artifacts::dispatch(
+                "job_artifact.remove",
+                json!({"digest":digest,"receipt":receipt.repeat(32)}),
+            )
+        };
+        assert!(put("g").is_err());
+        assert_eq!(put("a").unwrap()["transfer"]["complete"], true);
+        assert_eq!(put("b").unwrap()["receipt"], "b".repeat(32));
+        assert!(remove("a").is_err());
+        assert_eq!(std::fs::read(&job).unwrap(), data);
+        std::fs::write(&job, b"replaced").unwrap();
+        assert!(remove("b").is_err());
+        assert_eq!(std::fs::read(&job).unwrap(), b"replaced");
+        std::fs::write(&job, data).unwrap();
+        assert_eq!(remove("b").unwrap()["removed"], true);
+        assert_eq!(remove("b").unwrap()["removed"], false);
+        assert!(!job.exists() && !job.with_extension("lock").exists());
+        assert_eq!(std::fs::read(&archive).unwrap(), data);
+        std::fs::write(&job, b"unmarked").unwrap();
+        assert!(remove("b").is_err() && put("c").is_err());
+        assert_eq!(std::fs::read(&job).unwrap(), b"unmarked");
+        std::env::remove_var("JEWEL_NODE_STATE_DIR");
     }
 
     #[allow(clippy::await_holding_lock)]

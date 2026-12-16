@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def sha(data):
@@ -22,6 +23,9 @@ read -r request
 printf '%s\\n' '{"id":1,"result":{"pid":1,"status":"ok"}}'
 '''
     backup = folder / ('jewel-node.backup-' + sha(old))
+    slot = folder / '.jewel-node.stage-v1'
+    stage = slot / 'candidate'
+    pin = folder / '.jewel-upload-v1'
 
     def install(data, code, previous=old, *, admitted=True):
         expected = sha(previous) if previous else ''
@@ -31,7 +35,8 @@ printf '%s\\n' '{"id":1,"result":{"pid":1,"status":"ok"}}'
             assert p.stdout.readline() == (b'ready\n' if admitted else b'')
             assert p.communicate(data if admitted else None, timeout=40)[0] == b''
             assert p.returncode == code, (p.returncode, code)
-        assert not list(folder.glob('.jewel-node.*'))
+        if admitted or code == 76:
+            assert not slot.exists() and not pin.exists()
 
     # Inject filesystem readings without filling or mounting a volume.
     stat = home / 'stat'
@@ -44,7 +49,7 @@ if test -e "$HOME/drop"; then
         if test -s "$candidate"; then echo '262143 4096'; exit; fi
     done
 fi
-echo '262145 4096'
+echo '262161 4096'
 ''')
     stat.chmod(0o700)
     for condition in ('unknown', 'low', 'drop'):
@@ -55,6 +60,49 @@ echo '262145 4096'
         flag.unlink()
     install(old, 0, None)
     original = binary.stat().st_ino
+    # Kill the installer during a real upload. Its writer inherits the lock
+    # until the SSH input closes, even after the shell has been killed.
+    data = old + b'#' * 65536
+    with subprocess.Popen(['sh', '-c', script], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          start_new_session=True) as p:
+        try:
+            p.stdin.write(f'{sha(data)}\n{sha(old)}\n{len(data)}\n'.encode())
+            p.stdin.flush()
+            assert p.stdout.readline() == b'ready\n'
+            p.stdin.write(data[:32768])
+            p.stdin.flush()
+            deadline = time.monotonic() + 5
+            while stage.stat().st_size == 0:
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            install(data, 75, admitted=False)
+            assert pin.samefile(stage)
+        finally:
+            p.kill()
+            p.wait(timeout=5)
+            p.stdin.close()
+    subprocess.run(['flock', '-w', '5', str(folder), 'true'], check=True)
+    assert stage.samefile(pin) and 0 < stage.stat().st_size < len(data)
+    # Do not clean a replaced name, a symlink, or an unmarked legacy directory.
+    legacy = folder / '.jewel-node.12345678'
+    legacy.mkdir()
+    other = legacy / 'candidate'
+    other.write_bytes(b'unrelated')
+    stage.unlink()
+    stage.symlink_to(other)
+    install(data, 78, admitted=False)
+    assert stage.is_symlink() and other.read_bytes() == b'unrelated'
+    stage.unlink()
+    stage.write_bytes(pin.read_bytes())
+    install(data, 78, admitted=False)
+    assert not stage.samefile(pin)
+    stage.unlink()
+    os.link(pin, stage)
+    (home / 'low').touch()
+    install(data, 76, admitted=False)
+    (home / 'low').unlink()
+    assert other.read_bytes() == b'unrelated' and binary.stat().st_ino == original
+    print('Node install: SIGKILL cleanup before admission, live upload, symlink, inode and legacy protection OK')
     lock = os.open(folder, os.O_RDONLY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)

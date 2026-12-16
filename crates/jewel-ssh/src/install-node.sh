@@ -39,12 +39,42 @@ healthy() {
 
 exec 9<.
 flock -n 9 || exit 75
-reserve "$size" || exit 76
-dir=$(mktemp -d ./.jewel-node.XXXXXXXX)
+# One upload slot per locked bin directory. Pin the candidate outside the
+# slot before accepting any bytes. A later installer can reclaim it even
+# after SIGKILL, without guessing ownership from a name or timestamp.
+dir=./.jewel-node.stage-v1
 stage=$dir/candidate
-trap 'rm -f "$stage" "$stage.old" "$stage.new"; rmdir "$dir"' EXIT
+pin=./.jewel-upload-v1
+owned() {
+    test ! -L "$dir" && test -d "$dir" && test "$(stat -c '%u:%a' "$dir")" = "$(id -u):700" &&
+        test ! -L "$pin" && test -f "$pin" && test ! -L "$stage" && test "$stage" -ef "$pin"
+}
+cleanup() {
+    owned && test ! -L "$stage.old" && test ! -L "$stage.new" || return 1
+    if test -e "$stage.new"; then test "$stage.new" -ef "$pin" || return 1; fi
+    if test -e "$stage.old" && ! test "$stage.old" -ef jewel-node; then
+        # Never discard the last copy of the old executable.
+        test -f "$stage.old" && test "$(stat -c %s "$stage.old")" -le 67108864 || return 1
+        hash=$(sha256sum "$stage.old") || return 1
+        hash=${hash%% *}
+        matches "jewel-node.backup-$hash" "$hash" || return 1
+    fi
+    owned && rm -f "$stage.old" "$stage.new" && rm "$stage" "$pin" && rmdir "$dir"
+}
+if test -e "$dir" || test -L "$dir" || test -e "$pin" || test -L "$pin"; then
+    cleanup || exit 78
+fi
+reserve "$size" || exit 76
+mkdir -m 700 "$dir"
+set -C
+exec 7>"$stage"
+set +C
+ln -T "$stage" "$pin" || exit 78
+trap 'cleanup || exit 78' EXIT
 printf 'ready\n'
-timeout -k 2 130 head -c "$((size + 1))" >"$stage"
+timeout -k 2 130 head -c "$((size + 1))" >&7
+exec 7>&-
+owned || exit 78
 test "$(stat -c %s "$stage")" = "$size" || exit 74
 chmod 700 "$stage"
 matches "$stage" "$digest" && healthy "$stage" && matches "$stage" "$digest" || exit 74
@@ -52,7 +82,7 @@ reserve 0 || exit 76
 if test -z "$expected"; then
     ln -T "$stage" jewel-node || exit 73
 else
-    ln -T jewel-node "$stage.old" || exit 75
+    test ! -L jewel-node && test -f jewel-node && ln -T jewel-node "$stage.old" || exit 75
     matches "$stage.old" "$expected" || exit 75
     backup="jewel-node.backup-$expected"
     if ! ln -T "$stage.old" "$backup" 2>/dev/null; then

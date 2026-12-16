@@ -322,8 +322,23 @@ def check_run_panels(page, directory, admin):
     end = seed([('Queued', 'queue'), ('Planning', 'plan')] + [('Working', f'log {i}') for i in range(5000)] +
                [('Working', msg) for msg in changes])
     page.set_viewport_size(dict(width=1440, height=900))
+    # The current document predates this Task. A deep link must not need a full reload.
+    task_url = base + '/api/v1/tasks/' + task
+    reads = []
+    page.on('request', lambda r: reads.append(r.url) if r.url in (task_url, base + '/api/v1/bootstrap') else None)
+    page.route(task_url, lambda route: route.abort(), times=1)
     page.goto(base + '/#/run/' + run)
+    alert = page.get_by_role('alert').filter(has=page.get_by_role('button', name=messages['zh-CN']['retry']))
+    expect(page.locator('.j-run-panels')).to_be_visible()
+    alert.get_by_role('button').click()
+    heading = page.get_by_role('heading', name='回放文件修改与测试结果', exact=True)
+    expect(heading).to_be_visible()
+    expect(page.get_by_text('检查服务状态及对应的单元测试。', exact=True)).to_be_visible()
+    assert reads == [task_url, task_url], reads
     page.reload()
+    expect(heading).to_be_visible()
+    assert reads == [task_url, task_url, base + '/api/v1/bootstrap'], reads
+    print('Deep link after external task creation: panels during failure, targeted retry, no redundant reads OK')
     panels = page.locator('.j-run-panels')
     grips = panels.get_by_role('separator')
     code = panels.locator('.j-run-code')

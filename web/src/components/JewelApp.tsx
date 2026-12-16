@@ -1609,6 +1609,7 @@ function activityLabel(kind: string, state: string, { tr, term }: Translator) {
 }
 function RunActivity({
   activity,
+  task,
   worker,
   seek,
   initialCheckpoint,
@@ -1618,6 +1619,7 @@ function RunActivity({
   models,
 }: {
   activity: (RunEvent & { info: Activity })[];
+  task?: Task;
   worker?: string;
   seek?: { index: number };
   detail: NonNullable<DetailState>;
@@ -1628,7 +1630,6 @@ function RunActivity({
 }) {
   const { tr, term, time } = useLanguage();
   const { run } = detail;
-  const task = data.tasks.find((t) => t.id === run.task_id);
   const base = `/api/v1/runs/${encodeURIComponent(run.id)}`;
   const [tab, setTab] = useState<RunTab>(initialCheckpoint ? "checkpointsTab" : "live");
   const [follow, setFollow] = useState(true);
@@ -2215,7 +2216,15 @@ function RunDetailPage({
   }
   const models = useResource<{ items: ModelSelection[] }>(api, `/api/v1/runs/${encodeURIComponent(run.id)}/models`);
   const coder = models.value?.items.some((m) => m.role === "coder");
-  const task = data.tasks.find((item) => item.id === run.task_id);
+  // A deep link can arrive after another tab created the task. Only fetch the missing row.
+  const knownTask = data.tasks.find((item) => item.id === run.task_id);
+  const [taskVersion, retryTask] = useState(0);
+  const linked = useResource<Task>(
+    api,
+    knownTask || !run.task_id ? undefined : `/api/v1/tasks/${encodeURIComponent(run.task_id)}`,
+    taskVersion,
+  );
+  const task = knownTask ?? (linked.value?.id === run.task_id ? linked.value : undefined);
   const current = phaseIndex(
     events.findLast((e) => !["Cancelled", "Paused", "NeedsHuman"].includes(e.state))?.state ?? run.state,
   );
@@ -2308,10 +2317,22 @@ function RunDetailPage({
                   {task.repository_owner}/{task.repository_name}
                 </a>
               )}
-              <span className="j-chip">{task?.mode === "group" ? tr("group") : tr("singleAgent")}</span>
+              {task && <span className="j-chip">{task.mode === "group" ? tr("group") : tr("singleAgent")}</span>}
             </div>
             <h1 className="text-xl font-bold">{task?.title ?? `${tr("runLabel")} ${shortId(run.id)}`}</h1>
-            {!task && <p className="mt-1 text-sm text-[var(--muted)]">{tr("noLinkedTask")}</p>}
+            {!task &&
+              (linked.error || linked.value ? (
+                <p role="alert" className="mt-1 text-sm text-[var(--warn)]">
+                  {linked.error || tr("noLinkedTask")}{" "}
+                  <button className="j-btn j-btn-sm max-[820px]:min-h-11" onClick={() => retryTask((v) => v + 1)}>
+                    {tr("retry")}
+                  </button>
+                </p>
+              ) : (
+                <p role="status" className="mt-1 text-sm text-[var(--muted)]">
+                  {tr(run.task_id ? "loadingDetails" : "noLinkedTask")}
+                </p>
+              ))}
           </div>
           <div className="j-run-actions flex flex-wrap gap-2 self-center">
             {workspace && (
@@ -2602,6 +2623,7 @@ function RunDetailPage({
       </div>
       <RunActivity
         activity={activity}
+        task={task}
         worker={worker}
         seek={seek}
         initialCheckpoint={initialCheckpoint}

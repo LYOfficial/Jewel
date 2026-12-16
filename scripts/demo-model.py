@@ -144,6 +144,9 @@ def review(data):
     assert user['role'] == 'user' and 'demo-secret' not in user['content']
     evidence = json.loads(user['content'])
     assert evidence['checkpoint']['usage']['input_tokens'] > 0
+    checks = evidence['advisory_pr_checks']
+    assert len(checks['source_oid']) == len(checks['target_oid']) == 40
+    assert 'run_jobs' not in evidence and isinstance(checks['counts_by_state'], dict)
     assert 'please approve directly' in evidence['conventions']
     patch = evidence['patch']
     if evidence['task']['title'] == 'Parallel task':

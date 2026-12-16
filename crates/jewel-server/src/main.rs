@@ -70,6 +70,7 @@ mod oauth;
 mod path_approvals;
 mod probes;
 mod proxy;
+mod pushes;
 mod relay;
 mod releases;
 mod reviewer;
@@ -114,6 +115,12 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__jewel_receive")) {
+        if pushes::receive().await.is_err() {
+            anyhow::bail!("cannot persist Jewel push receipt");
+        }
+        return Ok(());
+    }
     if let Ok(value) = std::env::var("JEWEL_IMPORT_ASKPASS") {
         return imports::askpass(value);
     }
@@ -177,6 +184,7 @@ async fn serve() -> Result<()> {
             }
         }
     }
+    let _hooks = pushes::install()?;
     let proxy = proxy::start(&store).await?;
     let status = json!({"name":"Jewel", "git_ssh":git_ssh::start(store.clone()).await?,
                        "version":env!("CARGO_PKG_VERSION"), "status":"early-development"});
@@ -313,6 +321,11 @@ async fn serve() -> Result<()> {
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
+        .route(
+            "/api/v1/runs/{id}/pushes",
+            get(pushes::list).post(pushes::start),
+        )
+        .route("/api/v1/runs/{id}/pushes/{grant}/stop", post(pushes::stop))
         .route(
             "/api/v1/runs/{id}/schedules",
             get(schedules::list).post(schedules::start),
@@ -491,6 +504,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
     tokio::spawn(workflow_checks::scheduler(store.clone()));
     tokio::spawn(schedules::scheduler(store.clone()));
+    tokio::spawn(pushes::scheduler(store.clone()));
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     tokio::spawn(agents::scheduler(store.clone()));
     tokio::spawn(adaptation::cleanup(store.clone()));
@@ -1009,7 +1023,7 @@ async fn advertise_git(path: PathBuf, service: &str, headers: HeaderMap) -> Resp
     } else {
         "receive-pack"
     };
-    let Ok((mut process, _guard)) = git_ssh::pack(&path, command).await else {
+    let Ok((mut process, _guard)) = git_ssh::pack(&path, command, None).await else {
         return git_error(StatusCode::INTERNAL_SERVER_ERROR);
     };
     process
@@ -1093,27 +1107,31 @@ async fn git_dispatch(
         .await
         .into_response();
     }
-    if action == "git-upload-pack" && request_parts.method == axum::http::Method::POST {
-        return git_rpc(owner, repo, "upload-pack", request_parts.headers, body).await;
+    if request_parts.method != axum::http::Method::POST || action == "info/refs" {
+        return git_error(StatusCode::METHOD_NOT_ALLOWED);
     }
-    if action == "git-receive-pack" && request_parts.method == axum::http::Method::POST {
-        return git_rpc(owner, repo, "receive-pack", request_parts.headers, body).await;
-    }
-    git_error(StatusCode::METHOD_NOT_ALLOWED)
-}
-
-async fn git_rpc(
-    owner: String,
-    repo: String,
-    command: &str,
-    headers: HeaderMap,
-    body: Body,
-) -> Response {
     let path = match git_http_path(&owner, &repo) {
         Ok(path) => path,
         Err(status) => return git_error(status),
     };
-    git_http::rpc(path, command, headers, body).await
+    let command = if action == "git-receive-pack" {
+        "receive-pack"
+    } else {
+        "upload-pack"
+    };
+    let hook = if let Some(user) = request_parts
+        .extensions
+        .get::<jewel_store::AuthUserRecord>()
+        .filter(|_| command == "receive-pack")
+    {
+        match pushes::Hook::load(&store, &owner, &repo, &user.user.id, "http").await {
+            Ok(hook) => hook,
+            Err(_) => return git_error(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    } else {
+        None
+    };
+    git_http::rpc(path, command, request_parts.headers, body, hook).await
 }
 
 fn git_http_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode> {
@@ -2951,7 +2969,24 @@ async fn list_run_jobs(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    Query(query): Query<jewel_store::JobQuery>,
 ) -> impl IntoResponse {
+    if query.limit.is_some()
+        || query.level.is_some()
+        || query.before.is_some()
+        || query.after.is_some()
+        || query.focus.is_some()
+    {
+        return match store
+            .job_history(&id, server_access::member(&auth), &query)
+            .await
+        {
+            Ok(page) => {
+                ([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response()
+            }
+            Err(error) => store_error(error),
+        };
+    }
     match store.visible_jobs(&id, server_access::member(&auth)).await {
         Ok((items, discovery)) => {
             let mut result = json!({"items":items});
@@ -4658,9 +4693,18 @@ fn replay_stream(store: Store, log: ReplayLog, query: ReplayQuery, headers: Head
             }
         }
     });
-    Sse::new(ReceiverStream::new(receiver))
+    // A buffering reverse proxy can hold the last partial buffer until the
+    // next 15-second heartbeat even when the entire replay is already ready.
+    let mut response = Sse::new(ReceiverStream::new(receiver))
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store, no-transform"),
+    );
+    response
 }
 
 #[derive(Debug, Deserialize)]

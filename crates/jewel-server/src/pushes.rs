@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Explicit, writer-scoped push workflows. Only receive-pack receives this
+//! hook; imports, internal refs and ordinary Git commands never install it.
+use super::*;
+use jewel_store::pushes::{self as receipts, Outcome, Pending, Phase, Reservation};
+use sha2::{Digest, Sha256};
+use std::{env, fs, io::BufRead, sync::OnceLock};
+use workflow_dispatch::Target;
+
+static HOOKS: OnceLock<PathBuf> = OnceLock::new();
+
+pub(super) fn install() -> Result<tempfile::TempDir> {
+    // /tmp may be noexec. The directory is private, outside every repository,
+    // and the script contains no repository, user or configuration strings.
+    let dir = tempfile::Builder::new()
+        .prefix(".receive-")
+        .tempdir_in(data_path().parent().unwrap())?;
+    for (name, phase) in [
+        ("reference-transaction", "$1"),
+        ("post-receive", "committed"),
+    ] {
+        let script = dir.path().join(name);
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nexec \"$JEWEL_RECEIVER\" __jewel_receive \"{phase}\"\n"),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    HOOKS
+        .set(std::path::absolute(dir.path())?)
+        .map_err(|_| anyhow::anyhow!("duplicate receive hook"))?;
+    Ok(dir)
+}
+
+pub(super) struct Hook {
+    ids: Vec<String>,
+    transport: &'static str,
+}
+
+impl Hook {
+    pub(super) async fn load(
+        store: &Store,
+        owner: &str,
+        name: &str,
+        actor: &str,
+        transport: &'static str,
+    ) -> Result<Option<Self>> {
+        let ids = store.push_ids(owner, name, actor).await?;
+        Ok((!ids.is_empty()).then_some(Self { ids, transport }))
+    }
+
+    pub(super) fn attach(self, git: &mut TokioCommand) -> Result<()> {
+        let path = HOOKS.get().context("missing receive hook")?;
+        let exe = env::current_exe()?;
+        #[cfg(windows)]
+        let exe = exe.to_string_lossy().replace('\\', "/");
+        git.arg("-c")
+            .arg(format!(
+                "core.hooksPath={}",
+                path.to_str().context("invalid hook directory")?
+            ))
+            .env("JEWEL_RECEIVER", exe)
+            .env("JEWEL_RECEIVE_DB", std::path::absolute(data_path())?)
+            .env("JEWEL_RECEIVE_GRANTS", self.ids.join(","))
+            .env("JEWEL_RECEIVE_TRANSPORT", self.transport)
+            .env("JEWEL_RECEIPT", uuid::Uuid::now_v7().to_string());
+        Ok(())
+    }
+}
+
+// A reflog entry can precede the actual ref rename. Instead pin the *file*
+// Git prepared. Even another writer pushing the same OID cannot reproduce its
+// identity. Keep this outside refs/ so it is never advertised by Git.
+fn proof(repo: &FsPath, receipt: uuid::Uuid, branch: &str) -> PathBuf {
+    repo.join("jewel-push-proofs")
+        .join(format!("{receipt}-{}", hex::encode(Sha256::digest(branch))))
+}
+
+fn remove_proof(path: &FsPath) {
+    for file in [path.to_owned(), path.with_extension("ok")] {
+        if let Err(error) = fs::remove_file(file) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error,"cannot remove push proof");
+            }
+        }
+    }
+}
+
+pub(super) async fn receive() -> Result<()> {
+    let phase = match env::args().nth(2).as_deref() {
+        // Git >= 2.54 also invokes us before it locks or resolves refs. Drain
+        // the entire pipe, but reserve only at the subsequent locked phase.
+        Some("preparing") => {
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+            return Ok(());
+        }
+        Some("prepared") => Phase::Prepared,
+        Some("committed") => Phase::Committed,
+        Some("aborted") => Phase::Aborted,
+        _ => anyhow::bail!("unknown reference transaction phase"),
+    };
+    let db = PathBuf::from(env::var_os("JEWEL_RECEIVE_DB").context("missing receipt database")?);
+    let ids = env::var("JEWEL_RECEIVE_GRANTS")?
+        .split(',')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let transport = env::var("JEWEL_RECEIVE_TRANSPORT")?;
+    let receipt = uuid::Uuid::parse_str(&env::var("JEWEL_RECEIPT")?)?;
+    let repo = env::current_dir()?;
+    let mut updates = HashMap::new();
+    // Git supplies these lines, not the transport client.
+    for line in std::io::stdin().lock().split(b'\n') {
+        let line = line?;
+        let Ok(line) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        let mut fields = line.split(' ');
+        let (Some(old), Some(new), Some(branch)) = (
+            fields.next(),
+            fields.next(),
+            fields.next().and_then(|r| r.strip_prefix("refs/heads/")),
+        ) else {
+            continue;
+        };
+        if fields.next().is_some()
+            || old == new
+            || new == "0".repeat(40)
+            || branch.len() > 255
+            || ![old, new]
+                .iter()
+                .all(|oid| oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        updates.insert(branch.to_owned(), (old.to_owned(), new.to_owned()));
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    if phase == Phase::Committed {
+        // Preserve Git's positive acknowledgement if SQLite is temporarily
+        // unavailable and the next receive replaces the ref before recovery.
+        for watch in updates.keys() {
+            let path = proof(&repo, receipt, watch);
+            let _ = fs::rename(&path, path.with_extension("ok"));
+        }
+    }
+    let watches =
+        receipts::record(&db, &ids, &receipt.to_string(), &transport, &updates, phase).await?;
+    if phase == Phase::Prepared {
+        for watch in watches {
+            jewel_git::validate_branch(&watch)?;
+            let lock = repo.join(format!("refs/heads/{watch}.lock"));
+            let marker = proof(&repo, receipt, &watch);
+            fs::create_dir_all(marker.parent().unwrap())?;
+            anyhow::ensure!(fs::read(&lock)? == format!("{}\n", updates[&watch].1).as_bytes());
+            fs::hard_link(lock, marker)?;
+        }
+    } else {
+        for watch in updates.keys() {
+            remove_proof(&proof(&repo, receipt, watch));
+        }
+    }
+    Ok(())
+}
+
+fn proven(repo: &FsPath, path: &FsPath, event: &Reservation) -> bool {
+    if jewel_git::validate_branch(&event.watch).is_err() {
+        return false;
+    }
+    let expected = format!("{}\n", event.new_oid);
+    let matches = |file: &FsPath| fs::read(file).is_ok_and(|bytes| bytes == expected.as_bytes());
+    let head = repo.join("refs/heads").join(&event.watch);
+    matches(&path.with_extension("ok"))
+        || (matches(path) && same_file::is_same_file(path, head).unwrap_or(false))
+}
+
+async fn reconcile(store: &Store, event: Reservation) -> Result<()> {
+    let repo = browse_repository_path(&event.owner, &event.name).ok();
+    let marker = repo.as_ref().and_then(|repo| {
+        Some((
+            repo,
+            proof(
+                repo,
+                uuid::Uuid::parse_str(&event.receipt).ok()?,
+                &event.watch,
+            ),
+        ))
+    });
+    let success = marker
+        .as_ref()
+        .is_some_and(|(repo, path)| proven(repo, path, &event));
+    if store.reconcile_push(&event, success).await? {
+        if success {
+            tracing::info!(receipt=%event.receipt,"recovered interrupted push receipt");
+        } else {
+            tracing::warn!(receipt=%event.receipt,"push could not be confirmed; skipped workflow");
+        }
+        if let Some((_, path)) = marker {
+            if !store
+                .push_proof_needed(&event.receipt, &event.watch)
+                .await?
+            {
+                remove_proof(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RequestBody {
+    branch: String,
+    revision: String,
+    path: String,
+    watch: String,
+}
+
+fn definition(
+    target: &Target,
+    path: &str,
+) -> Result<Option<(jewel_actions::Workflow, String)>, String> {
+    let (workflow, text) = target.definition(path)?;
+    if !workflow
+        .triggers
+        .as_ref()
+        .is_some_and(|t| t.contains("push"))
+    {
+        return Ok(None);
+    }
+    Ok(Some((workflow, hex::encode(Sha256::digest(text)))))
+}
+
+fn plan(
+    workflow: &jewel_actions::Workflow,
+    path: &str,
+    branch: &str,
+    oid: &str,
+) -> Result<Vec<WorkflowRow>, String> {
+    let batch = uuid::Uuid::now_v7().to_string();
+    workflow_rows(workflow, path, &[], Some((&batch, branch, oid)))
+}
+
+pub(super) async fn list(
+    State(store): State<Store>,
+    Path(run): Path<String>,
+    auth: server_access::Session,
+) -> Result<Json<serde_json::Value>, Response> {
+    if !schedules::authorized(&auth) {
+        return Err(store_error(StoreError::Forbidden));
+    }
+    store.run(&run).await.map_err(store_error)?;
+    let grants = store.push_grants(&run).await.map_err(store_error)?;
+    let Ok(target) = Target::load(&store, &run).await else {
+        return Ok(Json(json!({"items":[],"grants":grants,"unavailable":true})));
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut items = Vec::new();
+        for path in &target.files {
+            let preview = definition(&target, path).and_then(|def| {
+                def.map(|(w, _)| plan(&w, path, &target.branch, &target.revision)).transpose()
+            });
+            match preview {
+                Ok(Some(rows)) => items.push(json!({"path":path,"jobs":rows.len()})),
+                Ok(None) => (),
+                Err(reason) => items.push(json!({"path":path,"reason":reason})),
+            }
+        }
+        Json(json!({"branch":target.branch,"revision":target.revision,"items":items,"grants":grants}))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(super) async fn start(
+    State(store): State<Store>,
+    Path(run): Path<String>,
+    auth: server_access::Session,
+    Json(body): Json<RequestBody>,
+) -> Result<impl IntoResponse, Response> {
+    if !schedules::authorized(&auth) {
+        return Err(store_error(StoreError::Forbidden));
+    }
+    let target = Target::load(&store, &run).await?;
+    if target.branch != body.branch || target.revision != body.revision {
+        return Err(git_edit_error(GitError::CasRejected));
+    }
+    if !target.files.contains(&body.path) {
+        return Err(store_error(StoreError::NotFound));
+    }
+    let watch = &body.watch;
+    if watch.len() > 255
+        || watch.starts_with('-')
+        || watch == "main"
+        || watch == &target.branch
+        || jewel_git::validate_branch(watch).is_err()
+    {
+        return Err(store_error(StoreError::InvalidValue(
+            "invalid push branch".into(),
+        )));
+    }
+    let (body, digest) = tokio::task::spawn_blocking(move || {
+        let invalid = |e| store_error(StoreError::InvalidValue(e));
+        let (workflow, digest) = definition(&target, &body.path)
+            .map_err(invalid)?
+            .ok_or_else(|| invalid("event_mismatch".into()))?;
+        plan(&workflow, &body.path, &body.watch, &target.revision).map_err(invalid)?;
+        if branch_head(&target.repo, &target.branch).map_err(git_edit_error)? != target.revision {
+            return Err(git_edit_error(GitError::CasRejected));
+        }
+        Ok((body, digest))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())??;
+    let grant = store
+        .enable_push(
+            &run,
+            &body.branch,
+            &body.revision,
+            &body.path,
+            &digest,
+            &body.watch,
+        )
+        .await
+        .map_err(store_error)?;
+    Ok((StatusCode::CREATED, Json(grant)))
+}
+
+pub(super) async fn stop(
+    State(store): State<Store>,
+    Path((run, id)): Path<(String, String)>,
+    auth: server_access::Session,
+) -> Result<Json<serde_json::Value>, Response> {
+    if !schedules::authorized(&auth) {
+        return Err(store_error(StoreError::Forbidden));
+    }
+    store.stop_push(&run, &id).await.map_err(store_error)?;
+    Ok(Json(json!({"stopped":true})))
+}
+
+fn prepare(target: Target, event: &Pending) -> Result<Vec<WorkflowRow>, Outcome<'static>> {
+    if event.branch != target.branch || !target.files.contains(&event.path) {
+        return Err(Outcome::Changed);
+    }
+    // A failed read is not evidence of a changed definition. Only pause
+    // permanently after comparing the trusted bytes or validating the plan.
+    let text = read_blob(&target.repo, &target.revision, &event.path, 256 * 1024)
+        .map_err(|_| Outcome::Unavailable)?;
+    if hex::encode(Sha256::digest(&text)) != event.digest {
+        return Err(Outcome::Changed);
+    }
+    let workflow = parse_workflow(&text).map_err(|_| Outcome::Changed)?;
+    let triggers = workflow
+        .triggers
+        .as_ref()
+        .filter(|t| t.contains("push"))
+        .ok_or(Outcome::Changed)?;
+    if !triggers.matches("push", &[]) {
+        // A new branch has no before commit: compare against the empty Git tree.
+        let base = if event.old_oid == "0".repeat(40) {
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        } else {
+            &event.old_oid
+        };
+        let paths = jewel_git::merge_paths(&target.repo, base, &event.new_oid)
+            .map_err(|_| Outcome::Unavailable)?;
+        if !triggers.matches("push", &paths) {
+            return Err(Outcome::Filtered);
+        }
+    }
+    plan(&workflow, &event.path, &event.watch, &event.new_oid).map_err(|_| Outcome::Changed)
+}
+
+async fn tick(store: &Store, event: Pending) -> Result<()> {
+    let Ok(target) = Target::load(store, &event.run_id).await else {
+        return Ok(store.finish_push(&event, Outcome::Unavailable).await?);
+    };
+    let (graph, event) =
+        tokio::task::spawn_blocking(move || (prepare(target, &event), event)).await?;
+    match graph {
+        Ok(rows) => {
+            let jobs = WorkflowBatch::inputs(&event.run_id, &event.path, &rows, "presubmit", None);
+            store.finish_push(&event, Outcome::Queue(&jobs)).await?;
+        }
+        Err(reason) => store.finish_push(&event, reason).await?,
+    }
+    Ok(())
+}
+
+pub(super) async fn scheduler(store: Store) {
+    let holder = uuid::Uuid::now_v7().to_string();
+    let mut prune = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if prune.elapsed() >= Duration::from_secs(60) {
+            if let Err(error) = store.prune_push_receipts().await {
+                tracing::warn!(%error,"cannot prune push receipts");
+            }
+            prune = std::time::Instant::now();
+        }
+        let reservations = match store.push_reservations().await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error,"cannot read push reservations");
+                Vec::new()
+            }
+        };
+        let events = match store.pending_pushes().await {
+            Ok(events) if !events.is_empty() || !reservations.is_empty() => events,
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(%error,"cannot read push receipts");
+                continue;
+            }
+        };
+        if !store
+            .acquire_scheduler_lease("pushes", &holder, 30)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        for event in reservations {
+            if let Err(error) = reconcile(&store, event).await {
+                tracing::warn!(%error,"cannot reconcile push receipt");
+            }
+        }
+        for event in events {
+            if let Err(error) = tick(&store, event).await {
+                tracing::warn!(%error,"cannot commit push workflow")
+            }
+        }
+    }
+}

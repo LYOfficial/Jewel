@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Use stock Git and OpenSSH with ephemeral, pinned keys and an isolated Jewel."""
 import gzip
+import hashlib
+import json
 import os
 from contextlib import closing
 from pathlib import Path
@@ -9,6 +11,7 @@ import secrets
 import sqlite3
 import subprocess
 import tempfile
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -54,6 +57,18 @@ def exercise(root):
         known.write_text(f'[127.0.0.1]:{port} ' + host.with_suffix('.pub').read_text())
         git('init', '-qb', 'trunk')
         payload = secrets.token_bytes(3 * 1024 * 1024)
+        path = '.jewel/workflows/push.yml'
+        (root / path).parent.mkdir(parents=True)
+        (root / path).write_text('''on:
+  push:
+    paths: ['**/*.py', '!skip/**']
+jobs:
+  test:
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo trusted
+''', encoding='utf8')
+        git('add', path)
         (root / 'payload.bin').write_bytes(payload)
         git('add', 'payload.bin')
         git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '-qm', 'seed')
@@ -108,6 +123,188 @@ def exercise(root):
             assert b'refs/jewel' not in refs and sha + b'\trefs/heads/trunk' in refs
         api('repositories/admin/demo/commit', dict(branch='trunk', expected_head=sha.decode(), message='change',
             author_email='demo@example.org', changes=[dict(path='demo.txt', content='hello')]), admin, 403)
+        task = api('tasks', dict(owner='admin', repository='demo', title='Push'), admin, 201)['id']
+        run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+        pushes = f'runs/{run}/pushes'
+        branch = 'feature/check'
+        spec = 'HEAD:refs/heads/' + branch
+        body = dict(branch='trunk', revision=sha.decode(), path=path, watch=branch)
+        assert api(pushes, token=admin)['items'] == [dict(path=path, jobs=1)]
+        for invalid in ('main', 'trunk', '-bad', 'invalid..name', '*', 'a'*256):
+            api(pushes, dict(body, watch=invalid), admin, 400)
+        api(pushes, dict(body, revision='0'*40), admin, 409)
+        api(pushes, dict(body, commands=['true']), admin, 422)
+        grant = api(pushes, body, admin, 201)
+        api(pushes, body, admin, 409)
+
+        def commit(*files):
+            git('add', *files)
+            git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '-qm', 'push')
+            return git('rev-parse', 'HEAD').decode().strip()
+
+        def outcome(oid, expected):
+            deadline = time.monotonic() + 12
+            while True:
+                current, = api(pushes, token=admin)['grants']
+                if current['last_oid'] == oid:
+                    assert current['outcome'] == expected, current
+                    return current
+                assert time.monotonic() < deadline, current
+                time.sleep(.2)
+
+        (root / path).write_text('on: push\njobs: {replace: {steps: [{run: echo untrusted}]}}\n', encoding='utf8')
+        (root / 'first.py').write_text('pass')
+        first = commit(path, 'first.py')
+        # Exercise Git 2.54's pre-lock callback even on older Git runners.
+        # No lockfile exists yet: this phase must not reserve a receipt.
+        prelock = (f'{"0"*40} {first} refs/heads/{branch}\n').encode()
+        subprocess.run([fixture['JEWEL'], '__jewel_receive', 'preparing'], cwd=bare,
+                       input=prelock * 2048, check=True, timeout=10)
+        # Keep the successful receipt pending through a hard server restart.
+        with closing(sqlite3.connect(data / 'jewel.db')) as db, db:
+            db.execute("INSERT INTO scheduler_leases VALUES('pushes','fixture',datetime('now','+5 minutes'))")
+        # One successful and one rejected ref in the same receive-pack.
+        git('push', remote, spec, 'HEAD:refs/heads/main', fail=True)
+        with closing(sqlite3.connect(data / 'jewel.db')) as db:
+            assert db.execute('SELECT new_oid,done FROM pending_pushes').fetchall() == [(first, 0)]
+        fixture['Provider'].restart()
+        port = api('status', token=admin)['git_ssh']['port']
+        remote = f'ssh://git@127.0.0.1:{port}/admin/demo.git'
+        known.write_text(f'[127.0.0.1]:{port} ' + host.with_suffix('.pub').read_text())
+        # An unavailable Git tree must retry without pausing the grant or
+        # creating jobs from the untrusted pushed definition.
+        hidden = bare.with_suffix('.away')
+        bare.rename(hidden)
+        try:
+            with closing(sqlite3.connect(data / 'jewel.db')) as db:
+                with db:
+                    db.execute("DELETE FROM scheduler_leases WHERE name='pushes'")
+                deadline = time.monotonic() + 12
+                while not db.execute('SELECT failures FROM pending_pushes').fetchone()[0]:
+                    assert time.monotonic() < deadline
+                    time.sleep(.1)
+                assert db.execute('SELECT done FROM pending_pushes').fetchone() == (0,)
+                assert not api(f'runs/{run}/jobs', token=admin)['items']
+        finally:
+            hidden.rename(bare)
+        outcome(first, 'queued')
+        print('Push: recovered persisted receipt after restart and temporary Git unavailability OK')
+        git('push', remote, spec)
+        (root / 'skip').mkdir()
+        (root / 'skip/no.py').write_text('pass')
+        excluded = commit('skip/no.py')
+        git('push', http, spec)
+        outcome(excluded, 'filtered')
+        git('mv', 'first.py', 'first.txt')
+        rename = commit('first.txt')
+        git('push', http, spec)
+        outcome(rename, 'queued')
+        git('push', http, ':refs/heads/' + branch)
+        git('push', remote, 'HEAD:refs/replace/' + sha.decode(), fail=True)
+        jobs = api(f'runs/{run}/jobs', token=admin)['items']
+        assert len(jobs) == 2 and {j['push_oid'] for j in jobs} == {first, rename}, jobs
+        for job in jobs:
+            assert job['push_branch'] == branch and job['trust_level'] == 'presubmit'
+            assert json.loads(job['commands'])[:2] == [['__jewel_checkout__', branch, '', 'pinned'],
+                                                      ['git', 'checkout', '--detach', job['push_oid']]]
+            assert 'echo trusted' in job['commands'] and 'untrusted' not in job['commands']
+            api('jobs/' + job['id'] + '/execute', dict(argv=['true']), admin, 409)
+        with closing(sqlite3.connect(data / 'jewel.db')) as db:
+            assert db.execute('SELECT transport,done FROM pending_pushes ORDER BY id').fetchall() == [('ssh', 1), ('http', 1), ('http', 1)]
+        proofs = bare / 'jewel-push-proofs'
+        assert not list(proofs.iterdir())
+
+        def metrics():
+            with urlopen(api.__globals__['base'] + '/metrics', timeout=5) as response:
+                text = response.read().decode()
+                assert branch not in text and grant['id'] not in text
+                return {k: int(v) for k, v in (line.split() for line in text.splitlines()
+                        if line.startswith('jewel_pushes_'))}
+
+        # Simulate disk errors separately before Git updates and after commit.
+        with closing(sqlite3.connect(data / 'jewel.db')) as db:
+            db.execute("""CREATE TRIGGER refuse_prepare BEFORE INSERT ON pending_pushes
+                          BEGIN SELECT RAISE(ABORT,'prepare interrupted'); END""")
+            git('push', http, spec, fail=True)
+            git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/' + branch, fail=True)
+            assert metrics()['jewel_pushes_pending'] == 0
+            db.execute('DROP TRIGGER refuse_prepare')
+            with db:
+                db.execute("UPDATE scheduler_leases SET holder='fixture',expires_at=datetime('now','+5 minutes') WHERE name='pushes'")
+            db.execute("""CREATE TRIGGER refuse_commit BEFORE UPDATE OF confirmed ON pending_pushes
+                          WHEN NEW.confirmed=1 BEGIN SELECT RAISE(ABORT,'commit interrupted'); END""")
+            (root / 'recover.py').write_text('pass')
+            recovered = commit('recover.py')
+            git('push', remote, spec)
+            receipt, = db.execute('SELECT receipt FROM pending_pushes WHERE confirmed=0').fetchone()
+            marker = proofs / (receipt + '-' + hashlib.sha256(branch.encode()).hexdigest())
+            assert marker.with_suffix('.ok').samefile(bare / 'refs/heads' / branch)
+            assert metrics()['jewel_pushes_unconfirmed'] == 1
+            db.execute('DROP TRIGGER refuse_commit')
+            (root / 'recover.py').write_text('pass\n')
+            later = commit('recover.py')
+            git('push', http, spec)
+            assert metrics()['jewel_pushes_pending'] == 2
+            assert db.execute('SELECT new_oid,confirmed FROM pending_pushes WHERE done=0 ORDER BY id').fetchall() == [
+                (recovered, 0), (later, 1)]
+            fixture['Provider'].restart()
+            with db:
+                db.execute("DELETE FROM scheduler_leases WHERE name='pushes'")
+                db.execute('UPDATE pending_pushes SET confirm_after=0 WHERE confirmed=0')
+            outcome(later, 'queued')
+            assert not list(proofs.iterdir())
+            history = [json.loads(v) for v, in db.execute("SELECT event FROM audit_log WHERE event LIKE '%push.%' ORDER BY id")]
+            assert [v['new'] for v in history if v['event'] == 'push.recovered'] == [recovered]
+            assert [v['new'] for v in history if v['event'] == 'push.processed'][-2:] == [recovered, later]
+            assert metrics()['jewel_pushes_pending'] == 0
+
+            # Suppress both success callbacks on this private fixture. An actual
+            # rename and a byte-identical subsequent writer must be distinguished.
+            hooks = max(data.glob('.receive-*'), key=lambda p: p.stat().st_mtime_ns)
+            transaction = hooks / 'reference-transaction'
+            post = hooks / 'post-receive'
+            original = transaction.read_bytes(), post.read_bytes()
+            try:
+                transaction.write_bytes(original[0].replace(b'exec ', b'[ "$1" = committed ] && exit 0\nexec '))
+                post.write_bytes(b'#!/bin/sh\nexit 0\n')
+                for replaced in [False, True]:
+                    with db:
+                        db.execute("UPDATE scheduler_leases SET holder='fixture',expires_at=datetime('now','+5 minutes') WHERE name='pushes'")
+                    (root / 'recover.py').write_text('pass\n' * (3 + replaced))
+                    tip = commit('recover.py')
+                    git('push', http, spec)
+                    head = bare / 'refs/heads' / branch
+                    pinned, = proofs.iterdir()
+                    assert pinned.samefile(head) and pinned.read_text().strip() == tip
+                    if replaced:
+                        git('-C', bare, 'update-ref', 'refs/heads/' + branch, later, tip)
+                        git('-C', bare, 'update-ref', 'refs/heads/' + branch, tip, later)
+                        assert not pinned.samefile(head) and pinned.read_bytes() == head.read_bytes()
+                    with db:
+                        db.execute('UPDATE pending_pushes SET confirm_after=0,prepared_at=0 WHERE confirmed=0')
+                        db.execute("DELETE FROM scheduler_leases WHERE name='pushes'")
+                    outcome(tip, 'unconfirmed' if replaced else 'queued')
+                    assert not list(proofs.iterdir())
+                    all_tips = [j['push_oid'] for j in api(f'runs/{run}/jobs', token=admin)['items']]
+                    assert all_tips.count(tip) == int(not replaced)
+                    assert all_tips.count(recovered) == all_tips.count(later) == 1
+            finally:
+                transaction.write_bytes(original[0])
+                post.write_bytes(original[1])
+            assert metrics()['jewel_pushes_unresolved'] == 1
+            assert db.execute('SELECT count(*) FROM pending_pushes WHERE done=0').fetchone() == (0,)
+        port = api('status', token=admin)['git_ssh']['port']
+        remote = f'ssh://git@127.0.0.1:{port}/admin/demo.git'
+        known.write_text(f'[127.0.0.1]:{port} ' + host.with_suffix('.pub').read_text())
+        print('Push: refused preparation, committed recovery after restart, ordered successor and same-OID replacement rejection OK')
+        git('-C', bare, 'update-ref', 'refs/heads/trunk', rename, sha.decode())
+        (root / 'next.py').write_text('pass')
+        changed = commit('next.py')
+        git('push', http, spec)
+        assert outcome(changed, 'changed')['paused']
+        api(pushes + '/' + grant['id'] + '/stop', {}, admin)
+        assert not api(pushes, token=admin)['grants']
+        print('Push: partial SSH success, HTTP rename and exclusion, no-op, deletion, trusted definition, pin and pause OK')
         api(f"git-keys/{item['id']}/remove", {}, admin, 204)
         git('ls-remote', remote, fail=True)
         assert not api('git-keys', token=admin)['items']

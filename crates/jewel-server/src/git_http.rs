@@ -89,7 +89,13 @@ async fn request_file(
     }
 }
 
-pub(super) async fn rpc(path: PathBuf, command: &str, headers: HeaderMap, body: Body) -> Response {
+pub(super) async fn rpc(
+    path: PathBuf,
+    command: &str,
+    headers: HeaderMap,
+    body: Body,
+    hook: Option<pushes::Hook>,
+) -> Response {
     let (limit, slots) = if command == "receive-pack" {
         (PUSH_LIMIT, &PUSH_SLOTS)
     } else {
@@ -103,7 +109,7 @@ pub(super) async fn rpc(path: PathBuf, command: &str, headers: HeaderMap, body: 
         Ok(Err(status)) => return git_error(status),
         Err(_) => return git_error(StatusCode::REQUEST_TIMEOUT),
     };
-    let Ok((mut process, guard)) = git_ssh::pack(&path, command).await else {
+    let Ok((mut process, guard)) = git_ssh::pack(&path, command, hook).await else {
         return git_error(StatusCode::INTERNAL_SERVER_ERROR);
     };
     if let Some(protocol) = headers

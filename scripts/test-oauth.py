@@ -10,9 +10,11 @@ import socket
 import sqlite3
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import traceback
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
@@ -24,6 +26,21 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')) / 'debug'
 JEWEL = os.environ.get('JEWEL_TEST_BINARY', BIN / ('jewel-server.exe' if os.name == 'nt' else 'jewel-server'))
 SECRET, STATIC, ACCESS = (secrets.token_hex(24) for _ in range(3))
+
+
+def report_failure(kind, error, trace):
+    # Shared by the browser and Git integration scripts. Keep response bodies,
+    # browser arguments and fixture credentials out of public CI annotations.
+    frames = [f for f in traceback.extract_tb(trace) if Path(f.filename).resolve().parent == ROOT / 'scripts']
+    if frames:
+        frame = frames[-1]
+        print(f'::error file=scripts/{Path(frame.filename).name},line={frame.lineno}::'
+              f'{kind.__name__} in {frame.name} (lines {", ".join(str(f.lineno) for f in frames)})', file=sys.stderr)
+    sys.__excepthook__(kind, error, trace)
+
+
+if os.getenv('GITHUB_ACTIONS') == 'true':
+    sys.excepthook = report_failure
 
 
 def authorize(url, account=31, login='writer'):

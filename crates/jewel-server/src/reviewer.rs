@@ -148,14 +148,11 @@ async fn review(store: &Store, c: &ReviewClaim) -> Result<()> {
         Ok((diff, plan, usage, conventions))
     })
     .await??;
-    let jobs: Vec<_> = store
-        .jobs_for_run(&c.run_id)
-        .await?
-        .into_iter()
-        .map(|j| json!({"name":j.job_key,"state":j.state}))
-        .collect();
+    let checks = store.review_check_counts(c, &diff.target_oid).await?;
     let evidence=json!({"task":{"title":task.title,"description":task.description},"conventions":conventions,
-        "patch":diff.patch,"checkpoint":{"plan":plan,"usage":usage},"run_jobs":jobs}).to_string();
+        "patch":diff.patch,"checkpoint":{"plan":plan,"usage":usage},
+        "advisory_pr_checks":{"source_oid":diff.source_oid,"target_oid":diff.target_oid,
+            "counts_by_state":checks}}).to_string();
     let mut secrets = Vec::new();
     for pinned in store.run_models(&c.run_id).await? {
         secrets.push(model_key(store, &pinned.model_id).await?);

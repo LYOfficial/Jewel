@@ -11,7 +11,8 @@ type Check = { path: string; instance: string; state: string; attempts: number; 
 type Preview = {
   source_oid: string;
   target_oid: string;
-  dispatch: "closed" | "unlinked" | "forbidden" | "available";
+  dispatch: "closed" | "unlinked" | "forbidden" | "available" | "select_run";
+  runs?: { id: string; title: string; state: string }[];
   workflow_changed?: boolean;
   discovery_pending: boolean;
   workflows: Workflow[];
@@ -41,13 +42,16 @@ function Instance({ name }: { name: string }) {
 // The parent remounts this card for every new revision pair. Refresh checks
 // independently so a long-running job cannot discard a review draft.
 export default function RepositoryChecks({ api, id, source, target, locked, refreshDiff }: Props) {
-  const { tr } = useLanguage();
+  const { tr, term } = useLanguage();
   const url = `/api/v1/pull-requests/${encodeURIComponent(id)}/checks`;
   const [preview, setPreview] = useState<Preview>();
   const [error, setError] = useFeedback();
   const [notice, setNotice] = useFeedback();
   const [revision, refresh] = useState(0);
   const [pending, setPending] = useState("");
+  const [selected, select] = useState("");
+  const manual = preview?.dispatch === "select_run";
+  const run = manual ? preview.runs?.find((r) => r.id === selected) : undefined;
   const [loading, setLoading] = useState(true);
   const reading = useRef<AbortController | null>(null);
   const stale = preview && (preview.source_oid !== source || preview.target_oid !== target);
@@ -74,6 +78,10 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
                 discovery_pending: result.discovery_pending,
               }
             : result;
+        if (current.dispatch !== "select_run") {
+          delete current.runs;
+          select("");
+        }
         setPreview(current);
         setError(null);
         if (same && (current.discovery_pending || current.items.some(active)))
@@ -94,14 +102,23 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
   }, [api, url, revision, pending, source, target]);
 
   async function start(path: string) {
-    if (pending || loading || locked || stale || preview?.dispatch !== "available" || preview.discovery_pending) return;
+    if (
+      pending ||
+      loading ||
+      locked ||
+      stale ||
+      !preview ||
+      (preview.dispatch !== "available" && !run) ||
+      preview.discovery_pending
+    )
+      return;
     reading.current?.abort();
     setPending(path);
     setNotice(null);
     try {
       await api(url, {
         method: "POST",
-        body: JSON.stringify({ path, source_oid: source, target_oid: target }),
+        body: JSON.stringify({ path, source_oid: source, target_oid: target, run_id: run?.id }),
         signal: AbortSignal.timeout(30000),
       });
     } catch (e) {
@@ -175,6 +192,27 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
             )}
             {preview.dispatch === "unlinked" && <p className="j-muted">{tr("checksUnlinked")}</p>}
             {preview.dispatch === "forbidden" && <p className="j-muted">{tr("checksForbidden")}</p>}
+            {manual && preview.workflows.some((f) => f.matches && !jobs.has(f.path)) && (
+              <div className="space-y-1">
+                <label className="block font-semibold">
+                  {tr("checkRunLabel")}
+                  <select
+                    className="j-input mt-1 w-full min-w-0 truncate font-normal max-[820px]:min-h-11"
+                    value={run?.id ?? ""}
+                    disabled={!!pending || locked || loading}
+                    onChange={(e) => select(e.target.value)}
+                  >
+                    <option value="">{tr("chooseCheckRun")}</option>
+                    {preview.runs?.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.id.slice(-8)} · {r.title} · {term(r.state)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="j-muted text-xs leading-5">{tr("checkRunHint")}</p>
+              </div>
+            )}
             {preview.discovery_pending && (
               <p role="status" className="flex items-center gap-2 text-xs text-[var(--brand)]">
                 <Icon name="rotate" size={14} />
@@ -215,11 +253,11 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
                       ))}
                     </ul>
                   ) : file?.matches ? (
-                    preview.dispatch === "available" &&
+                    (preview.dispatch === "available" || manual) &&
                     !preview.discovery_pending && (
                       <button
                         className="j-btn j-btn-sm mt-2 text-[var(--brand)] max-[820px]:min-h-11"
-                        disabled={!!pending || locked || loading}
+                        disabled={!!pending || locked || loading || (manual && !run)}
                         onClick={() => void start(path)}
                       >
                         <Icon name="play" size={15} />

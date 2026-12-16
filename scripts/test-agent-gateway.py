@@ -96,6 +96,8 @@ def assert_replay(base, path, expected):
         start = (cursor if cursor is not None else after if after is not None else -1) + 1
         with urlopen(Request(url, headers=headers), timeout=4) as response:
             assert response.headers.get_content_type() == "text/event-stream"
+            assert response.headers['X-Accel-Buffering'] == 'no'
+            assert {'private', 'no-store', 'no-transform'} <= set(response.headers['Cache-Control'].split(', '))
             for item in expected[start:]:
                 fields = {}
                 while True:
@@ -428,7 +430,7 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     invalid = '.jewel/workflows/ref.yml'
     missing = '.jewel/workflows/axis.yml'
     for path, text in [(ci, workflow), (docs, workflow.replace('**/*.py', 'docs/**')),
-                       (other, workflow.replace('pull_request:', 'push:')),
+                       (other, workflow.replace("  pull_request:\n    paths: ['**/*.py']\n", '')),
                        (invalid, workflow.replace('checkout@v7', 'checkout@v7\n        with: {ref: main}')),
                        (missing, workflow.replace('matrix.variant', 'matrix.missing')),
                        (bad, workflow.replace('paths:', 'typo:'))]:

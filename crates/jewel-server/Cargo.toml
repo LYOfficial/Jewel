@@ -27,6 +27,7 @@ rust-embed.workspace = true
 reqwest.workspace = true
 rand.workspace = true
 russh.workspace = true
+same-file = "1.0"
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true

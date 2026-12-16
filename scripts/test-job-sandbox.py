@@ -140,12 +140,20 @@ def crash_cleanup():
             item = marker.parent / name
             item.write_bytes(b'torn')
             os.utime(item, (1, 1))
+            if index == 255:
+                key = 'user.jewel.lease_scan_v1'
+                for cookie in (b'torn', b'x' * 32, (2**63 - 1).to_bytes(8, 'little'), None):
+                    if cookie is not None:
+                        os.setxattr(marker.parent, key, cookie)
+                    result = collect({})['result']
+                    assert result['removed'] == 0 and result['errors'] == 256, result
+                    assert key not in os.listxattr(marker.parent)
         for expected in (256, 14, 256):
             result = collect({})['result']
             assert result['removed'] == 0 and result['errors'] == expected, result
         assert len(list(path.parent.iterdir())) == len(list(marker.parent.iterdir())) == 270
     print('Workspace GC: live cross-process lock, SIGKILL, symlink isolation and repeat sweep OK')
-    print('Workspace GC: bounded 256-entry scan, cross-process resume and wraparound OK')
+    print('Workspace GC: exact 256-entry page, damaged cursor, cross-process resume and wraparound OK')
 
 
 def agent_channel(cancel):

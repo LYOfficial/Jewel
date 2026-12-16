@@ -232,11 +232,11 @@ fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
 }
 
 // The directory cookie is only a scheduling hint, never evidence of ownership.
-// Store it on the lease directory itself, so replacement resets the position
-// and a sweep never has to open or overwrite an unrelated cursor file.
+// Keep it on the lease directory itself, so replacement resets the position.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
     use rustix::fs::{fgetxattr, fremovexattr, fsetxattr, Dir, XattrFlags};
+    use rustix::io::Errno;
     use std::os::unix::fs::OpenOptionsExt;
     const CURSOR: &str = "user.jewel.lease_scan_v1";
     let guard = File::options()
@@ -250,20 +250,26 @@ fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
     }
     let mut entries = Dir::read_from(&guard)?;
     let mut buf = [0u8; 8];
-    let resumed = match fgetxattr(&guard, CURSOR, &mut buf) {
-        Ok(8) => {
-            if entries.seek(i64::from_le_bytes(buf)).is_err() {
-                entries.rewind();
-            }
-            true
-        }
-        Ok(_) | Err(rustix::io::Errno::RANGE) => true,
-        Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => false,
+    let cursor = match fgetxattr(&guard, CURSOR, &mut buf) {
+        Ok(8) => Some(i64::from_le_bytes(buf)),
+        Ok(_) | Err(Errno::RANGE) => Some(0),
+        Err(Errno::NODATA | Errno::NOTSUP) => None,
         Err(e) => return Err(e.into()),
     };
+    // A stale cookie can fail on seek, fail on the first read, or land at
+    // EOF. Restart once, before charging any entries to this pass.
+    let first = cursor.filter(|&offset| offset != 0).and_then(|offset| {
+        if entries.seek(offset).is_ok() {
+            if let Some(Ok(entry)) = entries.next() {
+                return Some(Ok(entry));
+            }
+        }
+        entries.rewind();
+        None
+    });
+    let mut entries = first.into_iter().chain(entries);
     let mut scanned = 0;
-    for entry in entries {
-        let entry = entry?;
+    while let Some(entry) = entries.next().transpose()? {
         let name = entry.file_name().to_bytes();
         if matches!(name, b"." | b"..") {
             continue;
@@ -271,20 +277,26 @@ fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
         scanned += 1;
         let more = std::str::from_utf8(name).map_or(true, &mut inspect);
         if scanned == SCAN || !more {
-            // A full deletion batch already made progress. On small directories
-            // avoid requiring xattr support just to resume after those deletions.
-            if scanned == SCAN || resumed {
-                fsetxattr(
-                    &guard,
-                    CURSOR,
-                    &entry.offset().to_le_bytes(),
-                    XattrFlags::empty(),
-                )?;
+            // Look ahead without inspecting another lease. An exact last page
+            // needs neither an xattr nor an empty sweep on the next probe.
+            if entries.next().transpose()?.is_none() {
+                break;
             }
-            return Ok(());
+            // Advance even after an early stop: a stream of new expired leases
+            // at the front must not starve older entries at the back.
+            return match fsetxattr(
+                &guard,
+                CURSOR,
+                &entry.offset().to_le_bytes(),
+                XattrFlags::empty(),
+            ) {
+                Ok(()) => Ok(()),
+                Err(Errno::NOTSUP) if !more => Ok(()),
+                Err(e) => Err(e.into()),
+            };
         }
     }
-    if resumed {
+    if cursor.is_some() {
         fremovexattr(&guard, CURSOR)?;
     }
     Ok(())
@@ -410,6 +422,59 @@ mod tests {
             true
         })?;
         assert_eq!(wrapped, SCAN);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn exact_page_and_stale_cookies_do_not_waste_a_sweep() -> io::Result<()> {
+        use rustix::fs::{fsetxattr, XattrFlags};
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let guard = File::open(dir)?;
+        for i in 0..SCAN {
+            File::create_new(dir.join(i.to_string()))?;
+        }
+        let key = "user.jewel.lease_scan_v1";
+        for damaged in [
+            &b"torn"[..],
+            &[0; 32],
+            &i64::MAX.to_le_bytes(),
+            &(-1i64).to_le_bytes(),
+        ] {
+            fsetxattr(&guard, key, damaged, XattrFlags::empty())?;
+            for _ in 0..2 {
+                let mut count = 0;
+                visit(dir, |_| {
+                    count += 1;
+                    true
+                })?;
+                assert_eq!(count, SCAN);
+                assert_eq!(
+                    rustix::fs::fgetxattr(&guard, key, &mut [0; 8]),
+                    Err(rustix::io::Errno::NODATA)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn early_batches_advance_even_without_deleting_the_first_page() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for i in 0..BATCH * 3 {
+            File::create_new(tmp.path().join(i.to_string()))?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let before = seen.len();
+            visit(tmp.path(), |name| {
+                assert!(seen.insert(name.to_owned()));
+                seen.len() - before < BATCH
+            })?;
+        }
+        assert_eq!(seen.len(), BATCH * 3);
         Ok(())
     }
 

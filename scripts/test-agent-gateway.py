@@ -183,6 +183,10 @@ def exercise(directory, provider, node, base):
     steps: [{run: echo should-not-start}]
 '''
     expect_error(409, jobs, dict(workflow=conflict))
+    expect_error(400, jobs, dict(workflow='jobs: {bad: {steps: [{run: echo setup}, {uses: actions/checkout}]}}'))
+    manual = f"jobs/{job['id']}/execute"
+    expect_error(403, manual, dict(argv=['true'], allow_secrets=True))
+    expect_error(400, manual, dict(argv=['true'], cwd='/tmp'))
     too_many = conflict.replace('[alpha, beta]', str(list(range(256)))).replace('  build:', '  package:')
     expect_error(400, jobs, dict(workflow=too_many))
     assert api(jobs)['items'] == [job]
@@ -357,11 +361,18 @@ def exercise(directory, provider, node, base):
     workflow = (ROOT / 'scripts/demo-service/.github/workflows/ci.yml').read_text(encoding='utf8')
     expect_error(400, jobs, dict(workflow=workflow.replace('matrix.variant', 'matrix.missing')))
     expect_error(400, jobs, dict(workflow=workflow.replace('if: false', 'if: always()')))
-    skipped = workflow.replace('    strategy:', "    if: matrix.variant != 'normal'\n    strategy:")
+    expect_error(400, jobs, dict(workflow='timeout-minutes: 0\n' + workflow))
+    expect_error(400, jobs, dict(workflow=workflow.replace('    strategy:', '    timeout-minutes: 361\n    strategy:')))
+    skipped = 'timeout-minutes: 5\n' + workflow.replace('    strategy:',
+        "    timeout-minutes: 2\n    if: matrix.variant != 'normal'\n    strategy:")
+    before = int(time.time())
     normal, isolated, report = api(jobs, dict(workflow=skipped))['items']
+    assert normal['timeout_minutes'] == isolated['timeout_minutes'] == 2 and report['timeout_minutes'] == 30
+    assert before + 300 <= normal['workflow_deadline'] == isolated['workflow_deadline'] == report['workflow_deadline'] <= time.time() + 300
+    assert all(j['attempt_deadline'] is None for j in (normal, isolated, report))
     assert isolated['state'] == 'queued' and json.loads(isolated['required_labels']) == ['linux']
     assert json.loads(isolated['step_env'])[-1] == {'FLAG': '-I', 'MODE': 'isolated'}
-    assert 'first-check-passed' not in isolated['commands'] and 'exit 1' not in isolated['commands']
+    assert 'first-check-passed' not in isolated['commands'] and 'unexpected-disabled-step' not in isolated['commands']
     assert 'second-check-passed' in isolated['commands']
     for item in (normal, report):
         assert item['state'] == 'skipped' and item['finished_at'] and not item['started_at'] and not item['attempts']
@@ -435,7 +446,7 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     checks = f"pull-requests/{pr['id']}/checks"
     preview = api(checks)
     assert preview['workflow_changed'] and not preview['items']
-    assert preview['dispatch'] == 'available'
+    assert preview['dispatch'] == 'available' and not preview['discovery_pending']
     reasons = {f['path']: f['reason'] for f in preview['workflows']}
     assert [f['path'] for f in preview['workflows'] if f['matches']] == [ci], preview
     assert reasons[docs] == 'paths_mismatch' and reasons[other] == 'event_mismatch'
@@ -450,6 +461,7 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     rows = api(checks, request)['items']
     assert len(rows) == 3 and 'unreviewed' not in str(rows)
     compact = api(checks + '?results_only=true')
+    assert not compact['discovery_pending']
     assert compact['items'] == api(checks)['items'] and not compact['workflows'] and 'workflow_changed' not in compact
     assert all(row['trust_level'] == 'presubmit' for row in rows)
     assert json.loads(rows[0]['commands'])[:2] == [['__jewel_checkout__', branch, '', 'pinned'], ['git', 'checkout', '--detach', head]]

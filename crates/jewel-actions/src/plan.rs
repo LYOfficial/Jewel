@@ -12,6 +12,7 @@ type Fields = BTreeMap<String, String>;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WorkflowJobPlan {
     pub job_name: String,
+    pub timeout_minutes: i64,
     pub instance: JobInstance,
     pub needs: Vec<String>,
     pub required_labels: Vec<String>,
@@ -196,6 +197,9 @@ pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, Workf
                 let argv = if let Some(script) = &step.run {
                     vec!["sh".into(), "-c".into(), ctx.expand(script, true)?]
                 } else {
+                    if run_step && !commands.is_empty() {
+                        return Err(ctx.invalid("checkout must be the first active step"));
+                    }
                     let mut input = |key: &str| {
                         let raw = step
                             .with
@@ -226,6 +230,7 @@ pub fn build_job_plan(workflow: &Workflow) -> Result<Vec<WorkflowJobPlan>, Workf
             }
             result.push(WorkflowJobPlan {
                 job_name: name.clone(),
+                timeout_minutes: job.timeout_minutes,
                 instance,
                 needs: needs.clone(),
                 required_labels,
@@ -246,6 +251,27 @@ mod tests {
 
     fn plan(yaml: &str) -> Result<Vec<WorkflowJobPlan>, WorkflowError> {
         build_job_plan(&parse_workflow(yaml)?)
+    }
+
+    #[test]
+    fn job_and_workflow_timeouts_are_bounded_before_expansion() {
+        let yaml = "timeout-minutes: 60\njobs:\n  build: {timeout-minutes: 2, matrix: {n: [1, 2]}, steps: [{run: echo ok}]}\n  report: {needs: build, steps: [{run: echo done}]}";
+        let workflow = parse_workflow(yaml).unwrap();
+        assert_eq!(workflow.timeout_minutes, 60);
+        let jobs = build_job_plan(&workflow).unwrap();
+        assert_eq!(
+            jobs.iter().map(|j| j.timeout_minutes).collect::<Vec<_>>(),
+            [2, 2, 30]
+        );
+        for bad in ["0", "-1", "361", "1.5", "true", "null", "'5'"] {
+            for value in ["60", "2"] {
+                assert!(parse_workflow(&yaml.replace(
+                    &format!("timeout-minutes: {value}"),
+                    &format!("timeout-minutes: {bad}")
+                ))
+                .is_err());
+            }
+        }
     }
 
     #[test]
@@ -310,6 +336,16 @@ jobs:
             .iter()
             .filter(|j| j.skipped)
             .all(|j| j.commands.is_empty() && j.command_env.is_empty()));
+    }
+
+    #[test]
+    fn checkout_never_runs_after_a_script_in_any_active_row() {
+        let yaml = "jobs:\n  a:\n    matrix: {n: [1, 2]}\n    steps:\n      - if: matrix.n == 2\n        run: echo setup\n      - uses: actions/checkout\n";
+        assert!(plan(yaml)
+            .unwrap_err()
+            .to_string()
+            .contains("first active step"));
+        assert!(plan(&yaml.replace("== 2", "== 3")).is_ok());
     }
 
     #[test]

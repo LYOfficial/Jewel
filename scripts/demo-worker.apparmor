@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Ubuntu 24.04 requires an explicit userns grant even for an otherwise
+# unconfined process. Attach only to the disposable Compose SSH worker.
+abi <abi/4.0>,
+profile jewel-demo-worker flags=(unconfined) {
+  userns,
+}

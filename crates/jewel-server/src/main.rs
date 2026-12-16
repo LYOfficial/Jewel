@@ -470,6 +470,7 @@ async fn serve() -> Result<()> {
         .with_state(store.clone());
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
+    tokio::spawn(workflow_checks::scheduler(store.clone()));
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     tokio::spawn(agents::scheduler(store.clone()));
     tokio::spawn(adaptation::cleanup(store.clone()));
@@ -2953,19 +2954,10 @@ fn workflow_rows(
         let step_env = json!(job.command_env).to_string();
         let instance = job.instance;
         let matrix = json!(instance.matrix).to_string();
-        expanded_bytes += workflow_name.len()
-            + instance.key.len()
-            + labels.len()
-            + needs.len()
-            + commands.len()
-            + env.len()
-            + step_env.len()
-            + matrix.len();
-        if rows.len() >= 256 || expanded_bytes > 8 * 1024 * 1024 {
-            return Err("expanded workflow exceeds 256 jobs or 8 MiB".into());
-        }
-        rows.push(WorkflowRow {
+        let row = WorkflowRow {
             id: uuid::Uuid::now_v7().to_string(),
+            workflow_timeout_minutes: workflow.timeout_minutes,
+            timeout_minutes: job.timeout_minutes,
             key: instance.key,
             matrix,
             labels,
@@ -2974,7 +2966,12 @@ fn workflow_rows(
             env,
             step_env,
             skipped: job.skipped,
-        });
+        };
+        expanded_bytes += row.size(workflow_name);
+        if rows.len() >= 256 || expanded_bytes > 8 * 1024 * 1024 {
+            return Err("expanded workflow exceeds 256 jobs or 8 MiB".into());
+        }
+        rows.push(row);
     }
     Ok(rows)
 }
@@ -2988,7 +2985,12 @@ struct WorkflowBatch<'a> {
 }
 
 impl WorkflowBatch<'_> {
-    async fn enqueue(self, store: &Store, run_id: &str, delegated_by: Option<&str>) -> Response {
+    async fn persist(
+        &self,
+        store: &Store,
+        run_id: &str,
+        delegated_by: Option<&str>,
+    ) -> Result<Vec<jewel_store::JobRecord>, StoreError> {
         let jobs = self
             .rows
             .iter()
@@ -2997,6 +2999,8 @@ impl WorkflowBatch<'_> {
                     row.id.as_str(),
                     CreateJobInput {
                         run_id,
+                        workflow_timeout_minutes: row.workflow_timeout_minutes,
+                        timeout_minutes: row.timeout_minutes,
                         workflow_name: self.name,
                         job_key: &row.key,
                         skipped: row.skipped,
@@ -3013,7 +3017,11 @@ impl WorkflowBatch<'_> {
                 )
             })
             .collect::<Vec<_>>();
-        match store.enqueue_jobs(&jobs, delegated_by, self.source).await {
+        store.enqueue_jobs(&jobs, delegated_by, self.source).await
+    }
+
+    async fn enqueue(self, store: &Store, run_id: &str, delegated_by: Option<&str>) -> Response {
+        match self.persist(store, run_id, delegated_by).await {
             Ok(created) => (
                 StatusCode::CREATED,
                 Json(json!({"workflow": self.name, "items": created})),
@@ -3030,6 +3038,8 @@ impl WorkflowBatch<'_> {
 }
 
 struct WorkflowRow {
+    workflow_timeout_minutes: i64,
+    timeout_minutes: i64,
     skipped: bool,
     id: String,
     key: String,
@@ -3039,6 +3049,19 @@ struct WorkflowRow {
     commands: String,
     env: String,
     step_env: String,
+}
+
+impl WorkflowRow {
+    fn size(&self, name: &str) -> usize {
+        name.len()
+            + self.key.len()
+            + self.labels.len()
+            + self.needs.len()
+            + self.commands.len()
+            + self.env.len()
+            + self.step_env.len()
+            + self.matrix.len()
+    }
 }
 
 async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
@@ -3396,14 +3419,10 @@ async fn execute_job(
         Err(error) => return store_error(error),
         Ok(false) => (),
     }
-    let job = match store.job(&id).await {
-        Ok(job) => job,
-        Err(error) => return store_error(error),
-    };
-    if job.trust_level != "postsubmit" && request.allow_secrets {
+    if request.allow_secrets {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({"error": "presubmit and periodic jobs cannot request secrets"})),
+            Json(json!({"error": "manual jobs cannot request secrets"})),
         )
             .into_response();
     }
@@ -3414,10 +3433,15 @@ async fn execute_job(
         )
             .into_response();
     }
-    request.step_env.clear();
-    if !request.allow_secrets {
-        request.env.clear();
+    if request.cwd.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"manual jobs use the attempt workspace"})),
+        )
+            .into_response();
     }
+    request.step_env.clear();
+    request.env.clear();
     let job = match store.claim_job(&id).await {
         Ok(job) => job,
         Err(StoreError::Conflict) => {
@@ -3451,6 +3475,9 @@ async fn job_scheduler(store: Store) {
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
+        if let Err(error) = store.expire_jobs().await {
+            tracing::warn!(%error, "cannot expire workflow jobs");
+        }
         let _ = store.recover_orphaned_jobs(120).await;
         artifact_cleanup_ticks = artifact_cleanup_ticks.saturating_add(1);
         if artifact_cleanup_ticks >= 30 {
@@ -3477,7 +3504,7 @@ async fn job_scheduler(store: Store) {
                     continue;
                 };
                 let execution = JobExecutionRequest {
-                    allow_secrets: job.trust_level == "postsubmit",
+                    allow_secrets: false,
                     argv: Vec::new(),
                     cwd: None,
                     env,
@@ -3601,6 +3628,11 @@ async fn execute_job_claimed(
     capture: bool,
 ) -> Result<(jewel_store::JobRecord, jewel_node::ExecSpawnResponse), String> {
     let attempt = job.attempts;
+    let now = tokio::time::Instant::now();
+    let remaining = job.attempt_deadline.ok_or("missing job deadline")? * 1000
+        - jiff::Timestamp::now().as_millisecond();
+    let deadline =
+        now + Duration::from_millis(remaining.clamp(0, job.timeout_minutes * 60_000) as u64);
     let heartbeat_store = store.clone();
     let heartbeat_id = job.id.clone();
     let heartbeat_task = tokio::spawn(async move {
@@ -3619,10 +3651,27 @@ async fn execute_job_claimed(
     let _heartbeat_guard = AbortOnDrop(heartbeat_task);
     let result = async {
         let server = job.runner_server_id.as_deref().ok_or("missing worker")?;
-        let mut session = node_session_for_server(&store, server).await?;
-        let result = run_job_steps(&store, &job, commands, request, &mut session, capture).await;
-        let _ = session.close().await;
-        result
+        let mut session =
+            tokio::time::timeout_at(deadline, node_session_for_server(&store, server))
+                .await
+                .map_err(|_| "job timeout")??;
+        let result = tokio::time::timeout_at(
+            deadline,
+            run_job_steps(
+                &store,
+                &job,
+                commands,
+                request,
+                &mut session,
+                capture,
+                deadline,
+            ),
+        )
+        .await;
+        // Close even if an RPC was cancelled mid-frame. EOF makes the node
+        // stop the active command; never reuse a timed-out channel.
+        let _ = timeout(Duration::from_secs(3), session.close()).await;
+        result.map_err(|_| "job timeout")?
     }
     .await;
     let error = match &result {
@@ -3634,6 +3683,9 @@ async fn execute_job_claimed(
         .finish_job_attempt(&job.id, attempt, error.is_none(), error.as_deref())
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(reason @ ("job timeout" | "workflow timeout")) = updated.error.as_deref() {
+        return Err(reason.into());
+    }
     Ok((updated, result?))
 }
 
@@ -3644,6 +3696,7 @@ async fn run_job_steps(
     request: JobExecutionRequest,
     session: &mut NodeSession,
     capture: bool,
+    deadline: tokio::time::Instant,
 ) -> Result<jewel_node::ExecSpawnResponse, String> {
     let id = job.id.as_str();
     let attempt = job.attempts;
@@ -3669,89 +3722,56 @@ async fn run_job_steps(
     let checkout_root = session
         .request(RpcRequest {
             id: 0,
-            method: "workspace.open".into(),
-            params: json!({"job_id":id,"attempt":attempt}),
+            method: "sandbox.open".into(),
+            params: json!({"job_id":id,"attempt":attempt,"budget_ms":deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64}),
         })
         .await
         .map_err(|e| e.to_string())?
         .result
+        .filter(|v| v["job_deadline"] == 1)
         .and_then(|v| v["path"].as_str().map(str::to_owned))
-        .ok_or("worker workspace unavailable")?;
-    let mut working_cwd = Some(request.cwd.clone().unwrap_or_else(|| checkout_root.clone()));
+        .ok_or("job sandbox unavailable")?;
+    let mut working_cwd = checkout_root.clone();
     let mut planned = Vec::new();
     for (index, argv) in commands.into_iter().enumerate() {
         if argv.first().map(String::as_str) == Some("__jewel_checkout__") {
+            // Older persisted plans may predate the first-active-step rule.
+            if index != 0 {
+                return Err("checkout must be the first active step".into());
+            }
             let reference = argv.get(1).cloned().unwrap_or_default();
             let relative_path = argv.get(2).cloned().unwrap_or_default();
             let checkout_path = if relative_path.is_empty() {
                 "repo".to_owned()
             } else {
-                let path = FsPath::new(&relative_path);
-                if path.is_absolute()
-                    || path
-                        .components()
-                        .any(|component| matches!(component, std::path::Component::ParentDir))
-                {
-                    let message =
-                        "actions/checkout path must be relative and stay inside the job workspace";
-                    return Err(message.to_owned());
-                }
                 relative_path
             };
-            let repo_dir = format!("{checkout_root}/{checkout_path}");
-            let parent = FsPath::new(&repo_dir)
-                .parent()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| checkout_root.clone());
-            planned.push((
-                index,
-                vec!["mkdir".into(), "-p".into(), parent],
-                None,
-                false,
-                HashMap::new(),
-            ));
-            let mut clone = vec!["git".into(), "clone".into()];
-            // A merge check also needs the new target tip, even when it is not
-            // an ancestor of the Agent branch. Ordinary checkouts stay narrow.
-            if argv.get(3).map(String::as_str) != Some("merge") {
-                clone.push("--single-branch".into());
+            working_cwd = format!("{checkout_root}/{checkout_path}");
+            let mode = argv.get(3).map(String::as_str);
+            planned.push((index, "sandbox.checkout", json!({
+                "url":clone_url, "reference":reference, "path":checkout_path, "merge":mode==Some("merge")
+            })));
+            // Pinned and merge plans already include their exact checkout.
+            if !matches!(mode, Some("pinned" | "merge")) {
+                planned.push((index, "sandbox.start", json!({
+                    "argv":["git","reset","--hard","HEAD"], "cwd":working_cwd,"timeout_ms":600_000
+                })));
             }
-            // The branch may have advanced since dispatch. Only materialize the
-            // requested commit, after the temporary clone grant has been revoked.
-            if argv.get(3).is_some_and(|mode| mode == "pinned") {
-                clone.push("--no-checkout".into());
-            }
-            if !reference.is_empty() {
-                clone.extend(["--branch".into(), reference]);
-            }
-            clone.extend(["--".into(), clone_url.clone(), repo_dir.clone()]);
-            planned.push((
-                index,
-                clone,
-                Some(checkout_root.clone()),
-                true,
-                HashMap::new(),
-            ));
-            working_cwd = Some(repo_dir);
         } else {
+            if argv.is_empty() {
+                return Err(format!("job command {index} is empty"));
+            }
             planned.push((
                 index,
-                argv,
-                working_cwd.clone(),
-                false,
-                request
-                    .step_env
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| request.env.clone()),
+                "sandbox.start",
+                json!({
+                    "argv":argv, "cwd":working_cwd, "timeout_ms":600_000,
+                    "env":request.step_env.get(index).unwrap_or(&request.env)
+                }),
             ));
         }
     }
-    for (index, argv, command_cwd, checkout, planned_env) in planned {
-        if argv.is_empty() {
-            let message = format!("job command {index} is empty");
-            return Err(message);
-        }
+    for (index, method, mut params) in planned {
         if !store
             .job_attempt_active(id, attempt)
             .await
@@ -3759,22 +3779,12 @@ async fn run_job_steps(
         {
             return Err("job attempt no longer active".into());
         }
-        let mut command_env = planned_env;
-        let checkout_token = if checkout {
+        let checkout_token = if method == "sandbox.checkout" {
             let token = store
                 .issue_job_git_token(id, attempt, 600)
                 .await
                 .map_err(|error| error.to_string())?;
-            command_env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
-            command_env.insert("GIT_CONFIG_COUNT".into(), "1".into());
-            command_env.insert(
-                "GIT_CONFIG_KEY_0".into(),
-                format!("http.{clone_url}.extraHeader"),
-            );
-            command_env.insert(
-                "GIT_CONFIG_VALUE_0".into(),
-                format!("Authorization: Bearer {token}"),
-            );
+            params["token"] = json!(token);
             Some(token)
         } else {
             None
@@ -3793,13 +3803,8 @@ async fn run_job_steps(
         let result = session
             .request(RpcRequest {
                 id: index as u64 + 1,
-                method: "exec.start".into(),
-                params: json!({
-                    "argv": argv,
-                    "cwd": command_cwd,
-                    "env": command_env,
-                    "timeout_ms": 600_000_u64,
-                }),
+                method: method.into(),
+                params,
             })
             .await;
         let session_id = match result {

@@ -82,6 +82,10 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     )
     .execute(pool)
     .await?;
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info('publication_intents') WHERE name='check_target')")
+        .fetch_one(pool).await? {
+        sqlx::query("ALTER TABLE publication_intents ADD COLUMN check_target TEXT").execute(pool).await?;
+    }
     sqlx::query(
         "CREATE VIEW IF NOT EXISTS agent_slots AS
         SELECT a.worker, a.run_id, CASE t.mode WHEN 'group' THEN 2 ELSE 1 END AS slots
@@ -127,6 +131,17 @@ pub struct PublicationIntent {
     pr_id: String,
     redactions: i64,
     active: bool,
+    revoked: bool,
+    check_target: Option<String>,
+}
+
+pub struct PublicationSnapshot<'a> {
+    pub base: &'a str,
+    pub previous: Option<&'a str>,
+    pub revision: &'a str,
+    pub checkpoint: &'a str,
+    pub redactions: usize,
+    pub target_oid: Option<&'a str>,
 }
 
 impl Store {
@@ -182,10 +197,20 @@ impl Store {
         actor: &str,
         delegated: bool,
     ) -> Result<(), StoreError> {
-        if delegated {
-            self.check_run_server(run, actor, None, false).await?;
-        }
+        self.dispatch_agent(run, actor, delegated, false).await
+    }
+
+    pub async fn dispatch_agent(
+        &self,
+        run: &str,
+        actor: &str,
+        delegated: bool,
+        auto_checks: bool,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if delegated {
+            super::server_access::check_run_server(&mut tx, run, actor, None, false).await?;
+        }
         let queued = sqlx::query(
             "INSERT OR IGNORE INTO agent_dispatch(run_id,phase,delegated_by)
             SELECT r.id,'queued',? FROM runs r JOIN tasks t ON t.id=r.task_id
@@ -203,11 +228,26 @@ impl Store {
                 "expected a new Run with pinned models and required confirmations".into(),
             ));
         }
+        if auto_checks
+            && sqlx::query(
+                "INSERT INTO check_subscriptions(run_id,actor)
+            SELECT ?,id FROM users WHERE id=? AND (? OR is_superadmin)",
+            )
+            .bind(run)
+            .bind(actor)
+            .bind(delegated)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                != 1
+        {
+            return Err(StoreError::Forbidden);
+        }
         Self::transition_in(
             &mut tx,
             run,
             RunState::Queued,
-            &json!({"kind":"agent.queued","actor":actor}).to_string(),
+            &json!({"kind":"agent.queued","actor":actor,"auto_checks":auto_checks}).to_string(),
         )
         .await?;
         tx.commit().await?;
@@ -375,7 +415,7 @@ impl Store {
         Ok(())
     }
 
-    /// Reserve the exact commit pair and PR before Git can change either ref.
+    #[cfg(test)]
     pub async fn prepare_publication(
         &self,
         claim: &AgentClaim,
@@ -385,6 +425,34 @@ impl Store {
         checkpoint: &str,
         redactions: usize,
     ) -> Result<(), StoreError> {
+        self.reserve_publication(
+            claim,
+            PublicationSnapshot {
+                base,
+                previous,
+                revision,
+                checkpoint,
+                redactions,
+                target_oid: None,
+            },
+        )
+        .await
+    }
+
+    /// Reserve the exact commit pair and PR before Git can change either ref.
+    pub async fn reserve_publication(
+        &self,
+        claim: &AgentClaim,
+        snapshot: PublicationSnapshot<'_>,
+    ) -> Result<(), StoreError> {
+        let PublicationSnapshot {
+            base,
+            previous,
+            revision,
+            checkpoint,
+            redactions,
+            target_oid,
+        } = snapshot;
         if previous.is_some() != claim.pr_id.is_some() {
             return Err(StoreError::Conflict);
         }
@@ -425,9 +493,9 @@ impl Store {
         {
             return Err(StoreError::Conflict);
         }
-        let inserted = sqlx::query("INSERT INTO publication_intents(attempt,run_id,pr_id,target,base,previous,revision,checkpoint,redactions)
-            SELECT ?,r.id,?,repo.default_branch,?,?,?,?,? FROM runs r JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id WHERE r.id=?")
-            .bind(&claim.attempt).bind(&pr).bind(base).bind(previous).bind(revision).bind(checkpoint).bind(redactions as i64).bind(run).execute(&mut *tx).await?;
+        let inserted = sqlx::query("INSERT INTO publication_intents(attempt,run_id,pr_id,target,base,previous,revision,checkpoint,redactions,check_target)
+            SELECT ?,r.id,?,repo.default_branch,?,?,?,?,?,? FROM runs r JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id WHERE r.id=?")
+            .bind(&claim.attempt).bind(&pr).bind(base).bind(previous).bind(revision).bind(checkpoint).bind(redactions as i64).bind(target_oid).bind(run).execute(&mut *tx).await?;
         if inserted.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
@@ -483,6 +551,8 @@ impl Store {
             checkpoint,
             redactions,
             previous,
+            check_target,
+            revoked,
             ..
         } = intent;
         let run = &run_id;
@@ -519,6 +589,24 @@ impl Store {
                 .bind(run)
                 .execute(&mut *tx)
                 .await?;
+        }
+        sqlx::query("DELETE FROM pending_checks WHERE run_id=?")
+            .bind(run)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(target) = check_target.filter(|_| !revoked) {
+            sqlx::query(
+                "INSERT INTO pending_checks(attempt,run_id,pr_id,source_oid,target_oid)
+                SELECT ?,s.run_id,p.id,?,? FROM check_subscriptions s JOIN forge_pulls p ON p.id=?
+                WHERE s.run_id=? AND p.state='open' AND p.imported_at IS NULL",
+            )
+            .bind(attempt)
+            .bind(&revision)
+            .bind(target)
+            .bind(&pr)
+            .bind(run)
+            .execute(&mut *tx)
+            .await?;
         }
         sqlx::query(
             "UPDATE run_children SET state='Succeeded' WHERE run_id=? AND state='Completed'",

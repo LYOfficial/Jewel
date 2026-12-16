@@ -132,15 +132,27 @@ def check_legacy_job(page, directory, admin):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,state,created_at) "
                    "VALUES('legacy',?,'CI','check','presubmit','running',datetime('now','-2 hours'))", (run,))
+        db.execute("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,state,attempts,commands,heartbeat_at,"
+                   "attempt_deadline,workflow_deadline) VALUES('late',?,'CI','timer','presubmit','running',1,"
+                   "'[[\"true\"]]',CURRENT_TIMESTAMP,unixepoch(),unixepoch()+600)", (run,))
+        db.execute("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,commands,workflow_deadline) "
+                   "VALUES('waiting',?,'CI','waiting','presubmit','[[\"true\"]]',unixepoch())", (run,))
     page.set_viewport_size(dict(width=375, height=812))
     page.goto(api.__globals__['base'] + '/#/run/' + run)
     page.reload()
+    timer = page.get_by_role('button').filter(has_text='timer')
+    timer.click()
     for lang, m in messages.items():
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         expect(page.get_by_text(m['errors']['job has no commands'], exact=True)).to_be_visible(timeout=12000)
+        for reason in ('job timeout', 'workflow timeout'):
+            expect(page.get_by_text(m['errors'][reason], exact=True)).to_be_visible(timeout=12000)
+        expect(page.get_by_text(m['jobBudget'].replace('{0}', '1').replace('{1}', '30'), exact=True)).to_be_visible()
+        for label in ('attemptEnd', 'workflowEnd'):
+            expect(page.get_by_text(m[label].split('{0}')[0].strip())).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     assert api('jobs/legacy', token=admin)['state'] == 'failed'
-    print('Scheduler retired legacy job; mobile recovery diagnostics in all three languages OK')
+    print('Legacy recovery, job and workflow timeouts, mobile budgets in all three languages OK')
     check_reconnect(page, directory, admin, run)
 
 

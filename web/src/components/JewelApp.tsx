@@ -28,7 +28,8 @@ import {
 import { Icon, type IconName } from "./Icon";
 import { subscribe, type ReplayState } from "./replay";
 import { saveSession, sessionToken } from "./session";
-import { RunPanels, type RunTab } from "./RunPanels";
+import type { RunTab } from "./RunPanels";
+import "./run-panels.css";
 import { collectTools } from "./toolHistory";
 import type { GroupEventData } from "./GroupHistory";
 import type { TakeoverAction, TakeoverPreview } from "./TakeoverDialog";
@@ -44,6 +45,8 @@ import { type Origin, attribution } from "./attribution";
 const VirtualLog = lazy(() =>
   import("./VirtualLog").then((m) => ({ default: m.VirtualLog })),
 ) as typeof import("./VirtualLog").VirtualLog;
+const loadPanels = () => import("./RunPanels").then((m) => ({ default: m.RunPanels }));
+const RunPanels = lazy(loadPanels);
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
 const RunGuidance = lazy(() => import("./RunGuidance"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
@@ -101,6 +104,8 @@ type Probe = {
     docker: boolean;
     podman: boolean;
     bubblewrap: boolean;
+    job_sandbox?: number;
+    job_deadline?: number;
   };
   link: { rtt_us: number; bytes_per_second: number } | null;
 };
@@ -146,6 +151,10 @@ type RunTakeover = {
 };
 type Job = {
   id: string;
+  attempts: number;
+  timeout_minutes: number;
+  attempt_deadline: number | null;
+  workflow_deadline: number | null;
   run_id: string;
   workflow_name: string;
   job_key: string;
@@ -1200,6 +1209,15 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
               )}
               {selected === job.id && (
                 <>
+                  {job.workflow_deadline && job.state !== "skipped" && (
+                    <p className="j-muted mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                      <span>{tr("jobBudget", job.attempts, job.timeout_minutes)}</span>
+                      {job.attempt_deadline && (
+                        <span>{tr("attemptEnd", time(new Date(job.attempt_deadline * 1000).toISOString()))}</span>
+                      )}
+                      <span>{tr("workflowEnd", time(new Date(job.workflow_deadline * 1000).toISOString()))}</span>
+                    </p>
+                  )}
                   <StreamNotice state={stream} />
                   {logs.length ? (
                     <VirtualLog
@@ -1886,7 +1904,7 @@ function RunDetailPage({
   detail: NonNullable<DetailState>;
   data: DataState;
   api: <T>(endpoint: string, options?: RequestInit) => Promise<T>;
-  onTransition: (id: string, state: string) => Promise<void>;
+  onTransition: (id: string, state: string, autoChecks?: boolean) => Promise<void>;
   refreshTakeover: () => Promise<void>;
   initialJob: string;
   initialCheckpoint: string;
@@ -1940,6 +1958,7 @@ function RunDetailPage({
     configVersion,
   );
   const canDispatch = eligible && (!isAuto || !!config.value?.configuration);
+  const [autoChecks, setAutoChecks] = useState(false);
   const canControl = run.can_control && !terminal && run.state !== "Merged";
   const canCancel = canControl && !takeoverActive;
   const canPause =
@@ -2001,13 +2020,25 @@ function RunDetailPage({
               </button>
             )}
             {canDispatch && (
-              <button
-                className="j-btn j-btn-sm j-btn-primary"
-                disabled={busy}
-                onClick={() => act(() => onTransition(run.id, "dispatch"))}
-              >
-                {tr("dispatchAgent")}
-              </button>
+              <>
+                <label className="flex cursor-pointer items-center gap-2 text-[13px] max-[820px]:min-h-11 max-[820px]:w-full">
+                  <input
+                    type="checkbox"
+                    className="size-4 accent-[var(--brand)]"
+                    checked={autoChecks}
+                    disabled={busy}
+                    onChange={(e) => setAutoChecks(e.target.checked)}
+                  />
+                  {tr("autoChecks")}
+                </label>
+                <button
+                  className="j-btn j-btn-sm j-btn-primary"
+                  disabled={busy}
+                  onClick={() => act(() => onTransition(run.id, "dispatch", autoChecks))}
+                >
+                  {tr("dispatchAgent")}
+                </button>
+              </>
             )}
             {canPause && (
               <button
@@ -2210,6 +2241,15 @@ function RunDetailPage({
         api={api}
         models={models}
       />
+      {jobs.some((job) => job.state === "queued") &&
+        !workers.some(
+          (s) => s.status === "ready" && s.last_probe?.node.job_sandbox === 1 && s.last_probe.node.job_deadline === 1,
+        ) && (
+          <p role="status" className="flex items-start gap-2 text-sm text-[var(--muted)]">
+            <Icon name="alert" size={16} />
+            {tr("waitingForSandbox")}
+          </p>
+        )}
       <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} />
       {editing && (
         <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
@@ -4061,6 +4101,8 @@ function ServerCard({
                     ["Docker", result.node.docker],
                     ["Podman", result.node.podman],
                     ["Bubblewrap", result.node.bubblewrap],
+                    [tr("nodeSandbox"), result.node.job_sandbox === 1],
+                    [tr("nodeDeadline"), result.node.job_deadline === 1],
                     [tr("nodeUserNamespace"), result.node.user_namespace],
                     [tr("nodeSystemdUser"), result.node.systemd_user],
                   ] as const
@@ -5605,6 +5647,7 @@ function Application() {
   }, [api, path, token, !!data.status, data.servers]);
   useEffect(() => {
     if (token && data.status && path.startsWith("/run/")) {
+      void loadPanels().catch(() => {});
       const id = decodeURIComponent(path.slice(5));
       setDetail(null);
       setDetailError("");
@@ -5798,10 +5841,14 @@ function Application() {
       setSaving(false);
     }
   };
-  const transition = async (id: string, state: string) => {
+  const transition = async (id: string, state: string, autoChecks = false) => {
     try {
       if (state === "Cancelled" && !window.confirm(tr("cancelThisRunThisCannotBeUndone"))) return;
-      if (state === "dispatch") await api(`/api/v1/runs/${encodeURIComponent(id)}/dispatch`, { method: "POST" });
+      if (state === "dispatch")
+        await api(`/api/v1/runs/${encodeURIComponent(id)}/dispatch`, {
+          method: "POST",
+          body: JSON.stringify({ auto_checks: autoChecks }),
+        });
       else
         await api(`/api/v1/runs/${encodeURIComponent(id)}/transition`, {
           method: "POST",

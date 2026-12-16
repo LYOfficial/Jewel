@@ -13,6 +13,7 @@ type Preview = {
   target_oid: string;
   dispatch: "closed" | "unlinked" | "forbidden" | "available";
   workflow_changed?: boolean;
+  discovery_pending: boolean;
   workflows: Workflow[];
   items: Check[];
 };
@@ -66,11 +67,17 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
         const same = result.source_oid === source && result.target_oid === target;
         current =
           current && same && result.dispatch !== "closed"
-            ? { ...current, items: result.items, dispatch: result.dispatch }
+            ? {
+                ...current,
+                items: result.items,
+                dispatch: result.dispatch,
+                discovery_pending: result.discovery_pending,
+              }
             : result;
         setPreview(current);
         setError(null);
-        if (same && current.items.some(active)) timer = window.setTimeout(read, document.hidden ? 15000 : 3000);
+        if (same && (current.discovery_pending || current.items.some(active)))
+          timer = window.setTimeout(read, document.hidden ? 15000 : 3000);
       } catch (e) {
         if (controller.signal.aborted) return;
         setPreview(undefined);
@@ -87,7 +94,7 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
   }, [api, url, revision, pending, source, target]);
 
   async function start(path: string) {
-    if (pending || loading || locked || stale || preview?.dispatch !== "available") return;
+    if (pending || loading || locked || stale || preview?.dispatch !== "available" || preview.discovery_pending) return;
     reading.current?.abort();
     setPending(path);
     setNotice(null);
@@ -168,7 +175,13 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
             )}
             {preview.dispatch === "unlinked" && <p className="j-muted">{tr("checksUnlinked")}</p>}
             {preview.dispatch === "forbidden" && <p className="j-muted">{tr("checksForbidden")}</p>}
-            {!paths.size && (
+            {preview.discovery_pending && (
+              <p role="status" className="flex items-center gap-2 text-xs text-[var(--brand)]">
+                <Icon name="rotate" size={14} />
+                {tr("discoveringChecks")}
+              </p>
+            )}
+            {!paths.size && !preview.discovery_pending && (
               <p className="j-muted">{tr(preview.dispatch === "closed" ? "checksNoResults" : "checksEmpty")}</p>
             )}
             {Array.from(paths, ([path, file]) => {
@@ -202,7 +215,8 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
                       ))}
                     </ul>
                   ) : file?.matches ? (
-                    preview.dispatch === "available" && (
+                    preview.dispatch === "available" &&
+                    !preview.discovery_pending && (
                       <button
                         className="j-btn j-btn-sm mt-2 text-[var(--brand)] max-[820px]:min-h-11"
                         disabled={!!pending || locked || loading}

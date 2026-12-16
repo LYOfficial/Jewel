@@ -45,6 +45,8 @@ while time.monotonic() < deadline:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT attempt,pr_id,revision,checkpoint,previous FROM publication_intents WHERE run_id=?', (run,)).fetchone()
         if row and bool(row[4]) == bool(number):
+            assert db.execute('SELECT count(*) FROM pending_checks WHERE attempt=?', (row[0],)).fetchone() == (0,)
+            assert db.execute('SELECT count(*) FROM workflow_checks WHERE source_oid=?', (row[2],)).fetchone() == (0,)
             assert db.execute('SELECT count(*) FROM agent_reviews WHERE run_id=?', (run,)).fetchone() == (number,)
             assert db.execute('SELECT count(*) FROM pull_requests WHERE id=?', (row[1],)).fetchone() == (number,)
             assert db.execute('SELECT state FROM runs WHERE id=?', (run,)).fetchone() == ('Working',)
@@ -110,9 +112,23 @@ resolved = [e for e in records if e.get('kind') == 'agent.publication_resolved' 
 assert len(resolved) == 2 and all(e['published'] and e['recovered'] for e in resolved)
 reviews = db.execute('SELECT pr_id,source_oid,checkpoint FROM agent_reviews WHERE run_id=? ORDER BY rowid', (run,)).fetchall()
 assert reviews == [(e['pr_id'], e['revision'], e['checkpoint']) for e in resolved]
+deadline = time.monotonic() + 45
+while time.monotonic() < deadline:
+    records = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE event LIKE '%workflow.%'")]
+    receipts = [e for e in records if e.get('event') == 'workflow.discovery' and e['publication'] == resolved[1]['attempt']]
+    if receipts:
+        break
+    time.sleep(.2)
+receipt, = receipts
+assert receipt['outcome'] == 'matched' and receipt['source_oid'] == reviews[1][1], receipt
+actor, = db.execute('SELECT actor FROM check_subscriptions WHERE run_id=?', (run,)).fetchone()
+request, = [e for e in records if e.get('event') == 'workflow.requested' and e['run_id'] == run]
+assert actor == receipt['actor'] == request['actor'] and request['check']['publication'] == receipt['publication']
+assert request['check']['target_oid'] == receipt['target_oid'] != reviews[0][1]
+assert db.execute('SELECT count(*) FROM workflow_checks WHERE pr_id=? AND source_oid=?', reviews[1][:2]).fetchone() == (3,)
 ''')
     print('Agent publication: two SQLite aborts after Git CAS, backup restore, bad receipt refusal, '
-          'startup and scheduled recovery, one PR and two reviews OK')
+          'startup and scheduled recovery, one PR, two reviews and one automatic workflow OK')
 
 
 if __name__ == '__main__':

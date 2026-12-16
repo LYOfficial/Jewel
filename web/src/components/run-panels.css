@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 .j-run-panels {
   display: grid;
+  grid-template-columns: var(--run-columns);
   align-items: start;
   scroll-margin-top: 76px;
   scroll-margin-bottom: 72px;
@@ -469,8 +470,12 @@ body:has(.j-run-drawer[open]) {
     min-height: 44px;
   }
   .j-run-panels {
+    /* Override desktop widths immediately, before ResizeObserver updates the panel state. */
     grid-template-columns: minmax(0, 1fr);
     gap: 12px;
+  }
+  .j-run-grip {
+    display: none;
   }
   .j-run-center {
     display: contents;

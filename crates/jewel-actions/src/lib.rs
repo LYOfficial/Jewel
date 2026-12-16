@@ -21,6 +21,8 @@ pub enum JobKind {
 #[serde(deny_unknown_fields)]
 pub struct Workflow {
     pub name: Option<String>,
+    #[serde(rename = "timeout-minutes", default = "workflow_timeout")]
+    pub timeout_minutes: i64,
     #[serde(rename = "on", default, deserialize_with = "triggers::present")]
     pub triggers: Option<Triggers>,
     pub jobs: BTreeMap<String, Job>,
@@ -41,6 +43,8 @@ pub struct JobStrategy {
 #[serde(deny_unknown_fields)]
 pub struct Job {
     pub name: Option<String>,
+    #[serde(rename = "timeout-minutes", default = "job_timeout")]
+    pub timeout_minutes: i64,
     pub needs: Option<Needs>,
     #[serde(rename = "runs-on", alias = "runs_on")]
     pub runs_on: Option<String>,
@@ -116,6 +120,14 @@ pub struct JobInstance {
     pub matrix: BTreeMap<String, String>,
 }
 
+fn workflow_timeout() -> i64 {
+    jewel_core::MAX_WORKFLOW_MINUTES
+}
+
+fn job_timeout() -> i64 {
+    jewel_core::DEFAULT_JOB_MINUTES
+}
+
 pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
     if source.len() > 256 * 1024 {
         return Err(WorkflowError::PlanTooLarge);
@@ -128,6 +140,12 @@ pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
     if workflow.jobs.len() > 256 {
         return Err(WorkflowError::TooManyJobs);
     }
+    let minutes = 1..=jewel_core::MAX_WORKFLOW_MINUTES;
+    if !minutes.contains(&workflow.timeout_minutes) {
+        return Err(WorkflowError::InvalidYaml(format!(
+            "timeout-minutes must be in {minutes:?}"
+        )));
+    }
     if let Some(triggers) = &workflow.triggers {
         triggers.validate()?;
     }
@@ -137,6 +155,12 @@ pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
         ));
     }
     for (job_name, job) in &workflow.jobs {
+        if !minutes.contains(&job.timeout_minutes) {
+            return Err(WorkflowError::Unsupported {
+                job: job_name.clone(),
+                reason: format!("timeout-minutes must be in {minutes:?}"),
+            });
+        }
         if !identifier(job_name) || job_name.len() > 128 {
             return Err(WorkflowError::InvalidYaml("invalid job identifier".into()));
         }

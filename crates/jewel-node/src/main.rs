@@ -8,20 +8,25 @@ async fn main() -> anyhow::Result<()> {
     let mut lines = BufReader::new(stdin).lines();
     let mut stdout = tokio::io::stdout();
     let mut connection = NodeConnection::default();
-    while let Some(line) = lines.next_line().await? {
-        let response = match decode_line::<RpcRequest<serde_json::Value>>(&line) {
-            Ok(request) => connection.dispatch(request).await,
-            Err(error) => jewel_node::RpcResponse {
-                id: 0,
-                result: None,
-                error: Some(jewel_node::RpcError {
-                    code: -32700,
-                    message: error.to_string(),
-                }),
-            },
-        };
-        stdout.write_all(encode_line(&response)?.as_bytes()).await?;
-        stdout.flush().await?;
+    let result: anyhow::Result<()> = async {
+        while let Some(line) = lines.next_line().await? {
+            let response = match decode_line::<RpcRequest<serde_json::Value>>(&line) {
+                Ok(request) => connection.dispatch(request).await,
+                Err(error) => jewel_node::RpcResponse {
+                    id: 0,
+                    result: None,
+                    error: Some(jewel_node::RpcError {
+                        code: -32700,
+                        message: error.to_string(),
+                    }),
+                },
+            };
+            stdout.write_all(encode_line(&response)?.as_bytes()).await?;
+            stdout.flush().await?;
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    connection.shutdown().await;
+    result
 }

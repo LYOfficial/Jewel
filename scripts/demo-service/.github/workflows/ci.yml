@@ -16,6 +16,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: test -z "${GIT_CONFIG_VALUE_0:-}${JEWEL_API_TOKEN:-}" && git rev-parse HEAD
+      - run: |
+          set -eu
+          test "$PWD" = /work/repo
+          test "$HOME" = /tmp
+          test ! -e /home
+          test ! -e /run
+          test ! -e /proc
+          test "$(id -u)" = 65534
+          test -z "$(git config --get-regexp 'extraheader|credential' || :)"
+          python3 -I -c 'import socket,resource; assert [n for _,n in socket.if_nameindex()] == ["lo"]; assert resource.getrlimit(resource.RLIMIT_NPROC) == (256,256)'
+          echo sandbox-verified
       - if: matrix.variant == 'normal'
         run: test "$MODE" = normal && python3 -c 'import health; assert health.health()["status"] == "ok"' && echo first-check-passed
       - if: ${{ matrix.variant == 'isolated' }}
@@ -23,7 +34,7 @@ jobs:
           FLAG: -I
         run: test "$MODE" = isolated && python3 "$FLAG" -c 'import sys; assert sys.flags.isolated' && echo second-check-passed
       - if: false
-        run: exit 1
+        run: echo unexpected-disabled-step && exit 1
   report:
     needs: verify
     runs-on: linux

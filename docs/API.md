@@ -30,7 +30,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 |---|---|---|
 | GET | `/healthz` | Process health JSON |
 | GET | `/readyz` | Reads the Run table via the SQLite pool. Returns `{"status":"ready"}` or HTTP 503 `{"status":"unavailable"}` on error or a two-second timeout. |
-| GET | `/metrics` | Public Prometheus text: [activity, queues, readiness, deployment outcomes and gateway latency and usage](OPERATIONS.md#diagnostics). Returns 503 if the SQLite snapshot fails. |
+| GET | `/metrics` | Public Prometheus text: [activity, queues, readiness, disk pressure, workspace cleanup errors, deployment outcomes and gateway latency and usage](OPERATIONS.md#diagnostics). Returns 503 if the SQLite snapshot fails. |
 | GET | `/api/v1/status` | Build status and `git_ssh`: `null` or `{port,fingerprint}` |
 | GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity, resource lists, the four newest visible `deployments` with full `deploymentCounts`, and `inbox` (first five items with counts, or `null` for automation). |
 | GET | `/api/v1/notifications?page=1&limit=12&unread=false` | Human session. Returns `{total,unread,items}` newest first. One-based page, limit 1–50. Counts cover all currently visible items before pagination and filtering. |
@@ -173,6 +173,13 @@ During `inspection` the deployment stays `deploying` and the Run stays `Deployin
 
 Each manifest starts a new transfer pass. `pass_estimate_ms` sums the estimated durations of all missing chunks at the start of that pass. `remaining_ms` includes the entire in-flight chunk until acknowledged and reaches zero on the last receipt. `pass_elapsed_ms` totals only acknowledged RPC times and is null before the first receipt. These three fields are null on legacy rows, before the first send or when `resumed_at == total` (full reuse). Times exclude archive creation, link probing, retry waits and deployment commands.
 
+Archive retention leaves deployment and transfer responses intact. A completed
+transfer is historical evidence, not a promise that the tar is still on disk.
+`GET /metrics` reports `jewel_release_archive_receipts` for both transports.
+On upgraded deployment nodes the controller negotiates `archive_retention:1`;
+cleanup uses the final tar SHA-256 and a deployment-specific receipt. For
+`git-build` this SHA-256 is distinct from the transferred bundle identity.
+
 ### Smart HTTP limits
 
 Git RPC accepts identity or gzip request bodies (including chunked HTTP).
@@ -202,17 +209,21 @@ For subsequent changes POST `{"generation":"…","action":"disable"}` using the 
 
 After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns personal repositories, tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
 
-Notifications are a current view, not an audit history. Items contain `id,kind,resource,state,title,context,run_id,created_at,unread`. `resource` identifies a Run (`run`), PR (`review`, `signature`), Job (`job`) or deployment (`deployment`). An open local PR is not an assignment: only `signature` names a missing human approval from a checked automatic merge. Imported discussions and pending automated reviews are excluded. A host operator without repository access receives no Run link (`run_id: null`). Failed managed deliveries and rollbacks replace their corresponding Run alerts when the deployment is visible. Reads are personal and do not approve, retry or otherwise change the resource. Replacement occurrences have new IDs; the client must submit the IDs it displayed.
+Notifications are a current view, not an audit history. Items contain `id,kind,resource,state,title,context,run_id,created_at,unread`. `resource` identifies a Run (`run`), PR (`review`, `signature`), Job (`job`), deployment (`deployment`) or server (`server`). An open local PR is not an assignment: only `signature` names a missing human approval from a checked automatic merge. Imported discussions and pending automated reviews are excluded. A host operator without repository access receives no Run link (`run_id: null`). Failed managed deliveries and rollbacks replace their corresponding Run alerts when the deployment is visible. Reads are personal and do not approve, retry or otherwise change the resource. Replacement occurrences have new IDs; the client must submit the IDs it displayed.
+
+Server notifications use `title` for the server name, `context` for the role and `run_id: null`. The current disk level (`disk_low` or `disk_critical`) and `cleanup_error` have independent receipts. Only human superadmins or members with `manage` or `operate` on this server see them. Trusted hosts are superadmin-only. Repeated samples at the same level keep their IDs. An unsuccessful probe hides the alerts until the next successful probe. A change in disk level, including recurrence after recovery, creates a fresh occurrence. See [server checks](OPERATIONS.md#enroll-an-ssh-server) for thresholds.
 
 Only a superadmin may appoint or edit managers. Managers cannot change their own rights. `manage` allows permissions and node installation, `operate` permits Docker operations, either allows probes. `can_use` selects workers; `deploy` permits managed release binding to a deployment host. No right implies another. Members cannot delegate execution for organization repositories. Enrollment and manual deployment plans require a superadmin session. Automation tokens cannot administer hosts or receive grants.
 
 ### Container operations
 
-`POST /api/v1/servers/{id}/docker` accepts `{"method":"ps"}` on a ready, pinned `deploy` host. `info`, `ps`, `images.ls`, `volumes.ls` and `networks.ls` read the deployment Engine. Specifying a caller-controlled `managed` flag or `pins` is invalid.
+`POST /api/v1/servers/{id}/docker` accepts `{"method":"ps"}` on a ready, pinned `deploy` host. `info`, `df`, `ps`, `images.ls`, `volumes.ls` and `networks.ls` read the deployment Engine. Specifying a caller-controlled `managed` flag or `pins` is invalid.
+
+`{"method":"df"}` requires `docker_df: 1` (otherwise 409). It returns Engine-wide `image_bytes` (layer total), `unreferenced_images` (count), `writable_bytes` (container writable layers), `volume_bytes` (reported local volumes) and `build_cache: {bytes, idle_bytes}` (non-shared records only). A missing measurement is `null`. This read does not produce a deletion preview or grant permission to prune anything.
 
 Use `resource` with the full 64-character lowercase container ID for `inspect`, `stats` or `logs` (`tail` defaults to 100, max 500; `since` is Unix seconds). Inspect returns environment names only. For `start`, `stop`, `restart`, `kill` and `rm`, also provide `confirmation` equal to the current container name without a leading slash. Only resources with complete Jewel management labels can be changed. Removal never forces deletion or removes volumes.
 
-`{"method":"images.prune","keep":5}` returns a dry run with `items`, `reclaimable` flags and `preview`. Repeat with the same `keep` (1–100) and the returned digest as `confirmation`. A stale preview returns 409. Success returns `removed` image IDs. Refresh after any interruption: partial progress is possible. See [ADR 0008](adr/0008-container-and-proxy-boundaries.md) for retention rules.
+`images.ls` and `images.prune` require `image_retention: 1` (otherwise 409). `{"method":"images.prune","keep":5}` returns a dry run with `items`, `reclaimable` flags and `preview`. `keep` counts distinct eligible Git revisions per repository and environment. Repeat with the same `keep` (1–100) and the returned digest as `confirmation`. A stale preview returns 409. Success returns `removed` image IDs. Refresh after any interruption: partial progress is possible. See [ADR 0008](adr/0008-container-and-proxy-boundaries.md) for retention rules.
 
 ### Repository model selection
 

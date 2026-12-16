@@ -14,6 +14,9 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
             .execute(&mut *tx)
             .await?;
     }
+    sqlx::raw_sql(include_str!("storage_alerts.sql"))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -78,6 +81,12 @@ visible AS (
     JOIN servers s ON s.id=d.server_id JOIN viewer u
     LEFT JOIN authorized_deployments a ON a.user_id=u.id AND a.deployment_id=d.id
     WHERE u.is_superadmin OR a.user_id IS NOT NULL
+    UNION ALL
+    SELECT n.seq,n.id,'server',n.resource,n.created_at,n.kind,s.name,s.role,NULL
+    FROM notification_items n JOIN servers s ON s.id=n.resource JOIN viewer u
+    WHERE n.kind IN ('disk_low','disk_critical','cleanup_error') AND s.status='ready'
+      AND (u.is_superadmin OR (s.role!='trusted' AND EXISTS (SELECT 1 FROM server_grants g
+          WHERE g.server_id=s.id AND g.user_id=u.id AND (g.manage OR g.operate))))
 ), inbox AS (SELECT v.*,b.item IS NULL AS unread FROM visible v
     LEFT JOIN notification_reads b ON b.item=v.id AND b.user_id=?1) ", $statement)
     };

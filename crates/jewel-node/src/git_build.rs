@@ -23,6 +23,7 @@ struct Pull {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Archive {
+    archive_receipt: Option<String>,
     repository: String,
     revision: String,
     base: Option<String>,
@@ -110,7 +111,7 @@ async fn pull(root: &Path, p: Pull) -> Result<Value> {
         p.total_size,
         p.offset + size == p.total_size,
         &data,
-        None,
+        Publication::Bundle,
     )
     .map_err(anyhow::Error::msg)?;
     Ok(json!(ack))
@@ -186,9 +187,14 @@ async fn archive(root: &Path, a: Archive) -> Result<Value> {
         return Ok(json!({"retry":true}));
     };
     let output = root.join("artifacts").join(&a.digest);
-    if archive_present(root, &a.digest, a.size) {
-        storage::finish(&bundle)?;
-        return Ok(json!(a.digest));
+    {
+        let _budget = storage::artifact_lock(&output)?;
+        if archive_present(root, &a.digest, a.size) {
+            let _artifact = state_file_lock(&output).map_err(anyhow::Error::msg)?;
+            release_archives::stamp(&output, a.archive_receipt.as_deref(), false)?;
+            storage::finish(&bundle)?;
+            return Ok(json!(a.digest));
+        }
     }
     ensure!(
         bundle.metadata()?.len() <= MAX && file_digest(&bundle).ok().as_ref() == Some(&a.bundle)
@@ -244,7 +250,13 @@ async fn archive(root: &Path, a: Archive) -> Result<Value> {
     let _budget = storage::publish(&output, a.size)?;
     let _artifact = state_file_lock(&output).map_err(anyhow::Error::msg)?;
     let keep = storage::cache_fits(&cache, next.metadata()?.len())?;
-    out.persist(output)?;
+    if archive_present(root, &a.digest, a.size) {
+        release_archives::stamp(&output, a.archive_receipt.as_deref(), false)?;
+    } else {
+        release_archives::stamp(out.path(), a.archive_receipt.as_deref(), true)?;
+        out.persist(&output)?;
+        fs::File::open(output.parent().unwrap())?.sync_all()?;
+    }
     if keep {
         fs::rename(next, &cache)?;
         fs::rename(checksum, cache.with_extension("sha256"))?;
@@ -297,10 +309,13 @@ async fn run(method: &str, params: Value) -> Result<Value> {
             let _quota = storage::lock(&root)?;
             storage::sweep_scratch(&root)?;
             storage::incoming(&file, p.total_size, true)?;
-            Ok(json!(prepare_at(file, p).map_err(anyhow::Error::msg)?))
+            Ok(json!(
+                prepare_at(file, p, Publication::Bundle).map_err(anyhow::Error::msg)?
+            ))
         }
         "git.pull" => pull(&root, serde_json::from_value(params)?).await,
         "git.archive" => {
+            release_archives::transfer_receipt(&params).map_err(anyhow::Error::msg)?;
             tokio::time::timeout(
                 Duration::from_secs(60),
                 archive(&root, serde_json::from_value(params)?),

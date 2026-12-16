@@ -99,6 +99,7 @@ impl Engine {
                     json!({"rootless":rootless,"version":info["ServerVersion"],"containers":info["Containers"],"images":info["Images"]}),
                 )
             }
+            Op::DiskUsage if p == Params::default() => disk_usage(&self.get("/system/df").await?),
             Op::Ps => {
                 let containers = self.get("/containers/json?all=1").await?;
                 let items=array(&containers)?.iter().filter(|c| !sandbox(&c["Labels"]))
@@ -292,6 +293,58 @@ fn stats(data: &Value) -> Value {
         "rx":net("rx_bytes"),"tx":net("tx_bytes"),"read":io("read"),"write":io("write")})
 }
 
+// Keep Engine-wide aggregates only. /system/df includes container commands,
+// cache descriptions, mount paths and credentials in driver options.
+fn disk_usage(data: &Value) -> Result<Value> {
+    // Some Engines encode unavailable lists as null. Preserve independent
+    // measurements, but never report an unavailable list as empty.
+    if !data.is_object() || data.get("LayersSize").is_none() {
+        return Err(Error::Engine);
+    }
+    let images = data["Images"].as_array();
+    let containers = data["Containers"].as_array();
+    let volumes = data["Volumes"].as_array();
+    let cache = data["BuildCache"].as_array();
+    let unused = images.and_then(|rows| {
+        rows.iter().try_fold(0usize, |n, image| {
+            Some(n + usize::from(image["Containers"].as_u64()? == 0))
+        })
+    });
+    let writable = containers.and_then(|rows| {
+        rows.iter().try_fold(0u64, |n, c| {
+            // Docker omits a zero SizeRw in API 1.44.
+            n.checked_add(match c.get("SizeRw") {
+                None if c.is_object() => 0,
+                size => size?.as_u64()?,
+            })
+        })
+    });
+    let volume_bytes = volumes.and_then(|rows| {
+        rows.iter()
+            .try_fold(0u64, |n, v| n.checked_add(v["UsageData"]["Size"].as_u64()?))
+    });
+    // Shared records may already be accounted for in image layers. Idle
+    // means not currently used by the builder, not approved for deletion.
+    let build = cache.and_then(|rows| {
+        let mut total = 0u64;
+        let mut idle = 0u64;
+        for row in rows {
+            if !row["Shared"].as_bool()? {
+                let size = row["Size"].as_u64()?;
+                total = total.checked_add(size)?;
+                if !row["InUse"].as_bool()? {
+                    idle = idle.checked_add(size)?;
+                }
+            }
+        }
+        Some(json!({"bytes":total,"idle_bytes":idle}))
+    });
+    Ok(
+        json!({"image_bytes":data["LayersSize"].as_u64(),"unreferenced_images":unused,
+        "writable_bytes":writable,"volume_bytes":volume_bytes,"build_cache":build}),
+    )
+}
+
 fn inventory(images: &[Value], containers: &[Value], p: &Params) -> Result<Value> {
     let keep = p.keep.unwrap_or(5);
     if !(1..=100).contains(&keep) {
@@ -323,20 +376,10 @@ fn inventory(images: &[Value], containers: &[Value], p: &Params) -> Result<Value
         let revision = &labels["io.jewel.revision"];
         let pinned =
             labels["io.jewel.pinned"] == "true" || p.pins.iter().any(|pin| revision == pin);
-        let rank = ranks
-            .entry((
-                labels["io.jewel.repo"].as_str(),
-                labels["io.jewel.env"].as_str(),
-            ))
-            .or_insert(0u32);
-        if !owner.is_null() {
-            *rank += 1;
-        }
         let used = users.get(id);
-        let reclaimable = !owner.is_null()
-            && *rank > u32::from(keep)
-            && !pinned
-            && used.is_none()
+        // Untagged layers, aliases and repeated builds cannot evict a usable
+        // version from the retention window. Only rank eligible SHA tags.
+        let eligible = !owner.is_null()
             && revision.as_str().is_some_and(|s| {
                 matches!(s.len(), 40 | 64)
                     && s.bytes()
@@ -349,6 +392,19 @@ fn inventory(images: &[Value], containers: &[Value], p: &Params) -> Result<Value
                         .as_str()
                         .is_some_and(|s| s.rsplit_once(':').is_some_and(|(_, tag)| revision == tag))
             });
+        let reclaimable = eligible && {
+            let retained = ranks
+                .entry((
+                    labels["io.jewel.repo"].as_str(),
+                    labels["io.jewel.env"].as_str(),
+                ))
+                .or_insert_with(BTreeSet::new);
+            let sha = revision.as_str().unwrap();
+            if retained.len() < usize::from(keep) {
+                retained.insert(sha);
+            }
+            !retained.contains(sha) && !pinned && used.is_none()
+        };
         items.push(json!({"id":id,"tags":i["RepoTags"],"size":i["Size"],"owner":owner,"pinned":pinned,"used_by":used,"reclaimable":reclaimable}));
     }
     let preview = hex::encode(Sha256::digest(
@@ -445,6 +501,43 @@ mod tests {
         server.await.unwrap();
     }
     #[tokio::test]
+    async fn disk_usage_omits_sensitive_fields_and_distinguishes_unknown_from_zero() {
+        let mut data = json!({"LayersSize":120,"Images":[{"Size":100,"Containers":1},{"Size":100,"Containers":0}],
+            "Containers":[{"Command":"private"},{"SizeRw":13}],
+            "Volumes":[{"Options":{"password":"private"},"UsageData":{"Size":20}}],
+            "BuildCache":[{"Shared":true,"Size":80,"InUse":false},
+                {"Shared":false,"Size":2,"InUse":true},
+                {"Shared":false,"Size":5,"InUse":false,"Description":"private"}]});
+        let (engine, server) = fixture(vec![row("GET /v1.44/system/df", data.clone())]).await;
+        assert_eq!(
+            engine.run(Op::DiskUsage, Params::default()).await.unwrap(),
+            json!({
+            "image_bytes":120,"unreferenced_images":1,"writable_bytes":13,"volume_bytes":20,
+            "build_cache":{"bytes":7,"idle_bytes":5}})
+        );
+        server.await.unwrap();
+        data["Volumes"][0]["UsageData"]["Size"] = json!(-1);
+        data["Images"][0]["Containers"] = json!(-1);
+        data["BuildCache"] = json!([]);
+        let report = disk_usage(&data).unwrap();
+        assert!(report["volume_bytes"].is_null() && report["unreferenced_images"].is_null());
+        assert_eq!(report["build_cache"]["bytes"], 0);
+        data["BuildCache"] = Value::Null;
+        assert!(disk_usage(&data).unwrap()["build_cache"].is_null());
+        data["Containers"] = Value::Null;
+        let report = disk_usage(&data).unwrap();
+        assert!(report["writable_bytes"].is_null());
+        assert_eq!(report["image_bytes"], 120);
+        let empty =
+            disk_usage(&json!({"LayersSize":0,"Images":[],"Containers":[],"Volumes":[]})).unwrap();
+        assert_eq!(empty["unreferenced_images"], 0);
+        assert_eq!(empty["volume_bytes"], 0);
+        assert_eq!(empty["writable_bytes"], 0);
+        assert!(empty["build_cache"].is_null());
+        assert!(disk_usage(&json!({"message":"bad response"})).is_err());
+    }
+
+    #[tokio::test]
     async fn container_writes_require_live_labels_and_exact_name() {
         let id = "a".repeat(64);
         let inspect = format!("GET /v1.44/containers/{id}/json");
@@ -499,6 +592,44 @@ mod tests {
         }
         server.await.unwrap();
     }
+    #[test]
+    fn retention_counts_distinct_usable_versions_in_each_environment() {
+        let image = |n: u64, revision: u64, env: &str| {
+            let mut l = labels();
+            let sha = format!("{revision:040x}");
+            l["io.jewel.revision"] = json!(sha);
+            l["io.jewel.env"] = json!(env);
+            json!({"Labels":l,"Id":format!("sha256:{n:064x}"),"RepoTags":[format!("app{n}:{sha}")],"Created":n})
+        };
+        let mut images = vec![
+            image(1, 1, "stage"),
+            image(2, 2, "stage"),
+            image(3, 3, "stage"),
+            image(4, 3, "stage"),
+            image(5, 4, "prod"),
+            image(6, 5, "stage"),
+            image(7, 6, "stage"),
+        ];
+        images[5]["RepoTags"] = Value::Null;
+        images[6]["RepoTags"] = json!(["app:latest", "app:next"]);
+        let plan = inventory(
+            &images,
+            &[],
+            &Params {
+                keep: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let candidates: Vec<_> = array(&plan["items"])
+            .unwrap()
+            .iter()
+            .filter(|i| i["reclaimable"] == true)
+            .map(|i| &i["id"])
+            .collect();
+        assert_eq!(candidates, [&images[0]["Id"]]);
+    }
+
     #[tokio::test]
     async fn preview_recomputed_before_non_forced_image_removal() {
         let images:Vec<_>=(1..=5).map(|n|{

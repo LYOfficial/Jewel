@@ -60,6 +60,7 @@ const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
 const RetryGroup = lazy(() => import("./RetryGroup"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
+const ServerStorage = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ServerStorage })));
 const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
 const WorkflowValues = lazy(() => import("./WorkflowValues"));
 const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ReleaseTarget })));
@@ -248,7 +249,7 @@ function useJobHistory(api: Api, run: Run, initial: string) {
 }
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
 type JobArtifact = { digest: string; size: number; media_type: string; retention_until: string; created_at: string };
-type Server = {
+export type Server = {
   permissions?: Grant;
   id: string;
   name: string;
@@ -669,7 +670,9 @@ function Layout({
           ? "/repos"
           : path.startsWith("/deploys/")
             ? "/deploys"
-            : path;
+            : path.startsWith("/servers/")
+              ? "/servers"
+              : path;
   return (
     <div className="grid min-h-screen grid-cols-[88px_minmax(0,1fr)] bg-[var(--bg)] max-[820px]:block">
       <aside
@@ -6821,6 +6824,9 @@ function Application() {
     }
   }, [api]);
 
+  const updateServers = useCallback((servers: Server[]) => {
+    setData((current) => ({ ...current, servers }));
+  }, []);
   const loadRun = useCallback(
     async (id: string, signal?: AbortSignal) => {
       const version = ++runVersion.current;
@@ -7328,6 +7334,16 @@ function Application() {
       );
   else if (path === "/servers")
     content = <ServersPage api={api} data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
+  else if (/^\/servers\/[^/]+\/storage$/.test(path))
+    content = (
+      <ServerStorage
+        api={api}
+        id={path.split("/")[2]}
+        admin={!!data.identity?.is_superadmin}
+        probe={probeServer}
+        updateServers={updateServers}
+      />
+    );
   else if (path === "/servers/proxy")
     content = data.identity?.is_superadmin ? (
       <ProxyPanel api={api} servers={data.servers} />

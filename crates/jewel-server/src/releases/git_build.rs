@@ -239,7 +239,7 @@ pub(super) async fn deliver(
     deployment: &DeploymentRecord,
     repo: &FsPath,
     repository: &str,
-    archive: &[u8],
+    (archive, identity): (&[u8], &ArchiveIdentity),
     rate: relay::Rate,
 ) -> Result<()> {
     let id = &deployment.id;
@@ -266,7 +266,7 @@ pub(super) async fn deliver(
             }
         })?;
     let hash = digest(&data);
-    let expected = digest(archive);
+    let expected = identity.digest.as_str();
     let total = data.len() as u64;
     let chunks: Vec<_> = data.chunks(RELAY_CHUNK).map(digest).collect();
     let response = session
@@ -300,11 +300,14 @@ pub(super) async fn deliver(
         session.stop_forwarding().await;
         result?;
     }
-    let request = RpcRequest {
+    let mut request = RpcRequest {
         id: 4,
         method: "git.archive".into(),
         params: json!({"repository":repository,"bundle":hash,"revision":revision,"base":base,"size":archive.len(),"digest":expected}),
     };
+    if let Some(receipt) = &identity.receipt {
+        request.params["archive_receipt"] = json!(receipt);
+    }
     let response = session
         .request_paced(request, Duration::from_secs(75), None)
         .await?;
@@ -313,7 +316,7 @@ pub(super) async fn deliver(
         return Err(jewel_ssh::SshClientError::ChannelClosed.into());
     }
     ensure!(result == expected, "target Git archive mismatch");
-    store.confirm_git_archive(id, &hash, &expected).await?;
+    store.confirm_git_archive(id, &hash, expected).await?;
     Ok(())
 }
 

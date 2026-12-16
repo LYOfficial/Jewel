@@ -410,7 +410,7 @@ export function ReleaseTarget({
   }
   if (!error && (bound ? !selected : !bindable || bound === undefined)) return null;
   return (
-    <section className="mt-4 space-y-2 text-sm [overflow-wrap:anywhere]">
+    <section className="mt-2 space-y-2 text-sm [overflow-wrap:anywhere]">
       {bound
         ? selected &&
           (bound.deployment_id ? (
@@ -432,7 +432,7 @@ export function ReleaseTarget({
           bindable && (
             <div className="flex flex-wrap items-center gap-2">
               <select
-                className="j-input min-w-0 max-w-full"
+                className="j-input min-w-0 max-w-full sm:max-w-md"
                 aria-label={tr("selectDeployTarget")}
                 value={target}
                 disabled={busy}
@@ -472,19 +472,23 @@ export function ReleaseTarget({
                 ) : (
                   !error && <p role="status">{tr("loadingDetails")}</p>
                 ))}
-              <label className="flex min-h-11 items-center gap-2">
-                <input
-                  type="checkbox"
-                  className="size-4 shrink-0"
-                  checked={approval || !!preview?.require_approval}
-                  disabled={busy || preview?.require_approval}
-                  onChange={(e) => setApproval(e.target.checked)}
-                />
-                {tr("requireDeploymentApproval")}
-              </label>
-              <button className="j-btn j-btn-sm" disabled={!canBind} onClick={() => void bind()}>
-                {tr("bindDeployTarget")}
-              </button>
+              {ready && (
+                <>
+                  <label className="flex min-h-11 items-center gap-2">
+                    <input
+                      type="checkbox"
+                      className="size-4 shrink-0"
+                      checked={approval || !!preview?.require_approval}
+                      disabled={busy || preview?.require_approval}
+                      onChange={(e) => setApproval(e.target.checked)}
+                    />
+                    {tr("requireDeploymentApproval")}
+                  </label>
+                  <button className="j-btn j-btn-sm" disabled={!canBind} onClick={() => void bind()}>
+                    {tr("bindDeployTarget")}
+                  </button>
+                </>
+              )}
               {ready && (preview || error) && (
                 <button className="j-btn j-btn-sm" disabled={busy} onClick={() => reset(target)}>
                   {tr("refreshReleasePreview")}

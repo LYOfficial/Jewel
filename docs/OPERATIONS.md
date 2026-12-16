@@ -430,6 +430,24 @@ include `docker`, `docker_rootless` and `docker_rpc`. Never share this socket
 with Jewel, build workers or Agents. The operator and anyone able to label
 resources on that engine must be trusted.
 
+On the deployment host overview, **Docker storage usage** is an on-demand
+snapshot from the local Engine (`docker_df: 1`). Compare its layer, writable
+layer, volume and exclusive cache figures with `docker system df` on the same
+socket. The Engine reports its own builder, not every external Buildx builder.
+An em dash means unavailable. The overview can still show Engine information
+if the storage read times out or the node needs an upgrade. Idle cache and
+unreferenced images are diagnostic counts, not a cleanup plan. The mobile
+image view supports a dry run; review and confirm on desktop. Shared layers
+mean the bytes freed may be less than the sum of the listed image sizes.
+
+Upgrade the deployment node to `image_retention: 1` before listing or pruning
+images. The node counts distinct full Git revisions per repository and
+environment. Rebuilds do not displace older revisions. The controller also
+protects at least two distinct successful revisions per repository on that
+target, the latest managed success, pending deployments, domain bindings
+(even disabled ones), and their rollback targets. Review the fresh preview
+before confirming. A retained version can correspond to several image IDs.
+
 The E2E overlay uses a privileged, networkless, disposable Docker-in-Docker
 service. Its named socket volume is shared only with the simulated deployment
 node. Run the demo on a Linux Docker host supporting nested cgroups. Production
@@ -523,6 +541,16 @@ or the jobs directory is on another mount, monitor that mount separately.
 Each new history entry also records the workspace cleanup report when
 available, including pressure on the jobs filesystem and failed requests.
 
+Open a disk or cleanup alert in **Notifications** to see that server's last
+successful reading, recent checks and a manual check button. The page refreshes
+every 30 seconds while visible. Reading an alert only marks it read for you.
+Managers, operators and superadmins receive at most one current disk alert
+and one cleanup alert per ready server. Only superadmins see trusted workers.
+Repeated failures keep the same receipt. An offline or degraded server is
+hidden from these alerts; check readiness separately. A new successful probe
+updates both alerts, retiring any condition it no longer reports. Missing disk
+measurements appear in `jewel_servers_disk_unknown`, not as low space.
+
 On Linux workers and trusted workers, a probe also asks updated nodes to
 reclaim abandoned Job, agent and evaluation workspaces. Each new attempt
 locks its directory in `~/.jewel/jobs/` and a corresponding record in
@@ -531,14 +559,17 @@ After a crash, a sweep removes at most 16 directories whose records are at
 least one hour old, unlocked and still match the original device and inode.
 It leaves unmarked legacy directories alone. Each pass inspects at most 256
 lease entries, including malformed records. On 64-bit Linux, concurrent
-sweeps skip a busy lease directory. A full page saves a directory position
-in `user.jewel.lease_scan_v1` on that directory; the next pass resumes there
-and the scan restarts after reaching the end. This hint never authorizes a
-deletion. Concurrent changes can delay a record until the next traversal.
+sweeps skip a busy lease directory. If another entry follows a full page or
+deletion batch, the node saves a directory position in `user.jewel.lease_scan_v1`
+on that directory. An exact final page clears the cursor. An unusable cursor
+or a resume at end of directory restarts the scan in the same pass. This hint
+never authorizes a deletion. Concurrent changes can delay a record until the
+next traversal.
 The same limits apply separately to Git scratch leases. Keep the node state
 directory private to the SSH account and use a filesystem with reliable file
-locks and user extended attributes. A full page that cannot save its position
-reports a cleanup failure.
+locks and user extended attributes. Without xattr support, a batch that has
+already removed 16 directories can progress by restarting; an incomplete scan
+of 256 entries without a full deletion batch reports a cleanup failure.
 
 Below 2 GiB free on the jobs filesystem, the minimum record age drops to
 one minute and opening a new attempt also triggers a sweep. If less than
@@ -949,6 +980,10 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   outcomes. `jewel_artifact_uploads_overdue` counts intents aged 24 hours,
   including those deferred by shared retention. If the backlog grows, check
   worker reachability, node version, clock skew and cleanup errors.
+- `jewel_release_archive_receipts` counts non-retired deployment archive
+  receipts, including in-flight transfers, protected versions and lost replies.
+  Several deployments may share one tar. This is neither a file count nor a
+  count of files eligible for deletion.
 - `jewel_pushes_pending` counts outstanding push workflow receipts, including
   `jewel_pushes_unconfirmed` awaiting publication evidence and
   `jewel_pushes_retrying` after read failures. `jewel_pushes_unresolved`
@@ -959,6 +994,15 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   `jewel_server_ready_ratio` divides `jewel_servers_ready` by `jewel_servers`
   using the last recorded status, not a network probe at scrape time. Both
   report `NaN` without a denominator.
+- `jewel_servers_disk_low` counts ready nodes with less than 2 GiB or less
+  than 10% free on the node state filesystem. It includes all nodes counted
+  by `jewel_servers_disk_critical` (less than 1 GiB). Alert immediately on
+  `jewel_servers_disk_critical > 0`. `jewel_servers_disk_unknown` counts ready
+  nodes without a free-space measurement; missing total size only disables
+  the percentage check. `jewel_servers_workspace_cleanup_errors` counts nodes
+  reporting a failed cleanup request or one or more lease errors. These four
+  gauges use only the latest probe record for each ready node. Check readiness
+  separately and inspect probe times in the server pool if polling is disabled.
 - `jewel_releases_retrying` counts managed deployments awaiting recovery.
   `jewel_releases_stalled` counts those with an active five-minute alert,
   including alerts read by an operator. Both are gauges persisted across restarts.
@@ -1040,6 +1084,33 @@ can still be reused when the budget is full. Check `du -ah --apparent-size
 ~/.jewel/artifacts` and reconcile active, interrupted and rollback revisions
 before archiving old deployment data. Job retention operates separately.
 Build commands and package managers need their own output and cache limits.
+
+### Deployment archive retention
+
+`relay.archive_retention_days` (`JEWEL_RELAY_ARCHIVE_RETENTION_DAYS`) applies
+to the final tar for both relay and Git delivery. The default is 30 days from
+deployment completion. Set 1–3650 days or 0 to pause collection. Receipts
+continue to be recorded while paused. Reducing the interval applies to
+existing receipts on the next pass after restart.
+
+The controller records the final SHA-256 before transfer to a node advertising
+`archive_retention:1`. A pass starts after a 60-second delay, checks up to 16
+receipts and has a 45-second SSH budget. Only ready, confirmed deployment
+targets qualify. All references on that target to the same tar must expire.
+The last two distinct successful managed revisions per repository, the latest
+success and latest managed success with their rollback targets, pending or
+active deployments, inspection holds, unresolved execution failures and
+approved proxy targets (including disabled routes) are protected. Retention
+does not remove deployment history, Git bases, extracted releases or images.
+
+On 64-bit Linux, new tar files use `user.jewel.archive_v1` to bind the receipt
+to the device and inode. A matching digest alone is insufficient. A copied
+marker, corrupt tar or invalid marker defers collection; check node logs and
+the original deployment before manual intervention. Files without user xattr
+support and unmarked legacy archives need manual review. Do not share a node
+state directory across controllers. Audit event `release.archive_retired`
+reports `removed`, `absent`, `superseded` (another receipt owns the file) or
+`unowned` (no marker). Only `removed` records an actual unlink by this pass.
 
 Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
 branch to require approval for managed releases. Check the spelling of all

@@ -919,6 +919,8 @@ follow_up=$(printf '%s' "$failure" | json_field '["follow_up_task_id"]')
 api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys; d=json.loads(json.load(sys.stdin)["description"]); assert d["rollback_revision"]==sys.argv[1] and "503" in d["reason"] and d["result"]=="RolledBack", d' "$revision"
 check_service
 echo "HTTP 503 triggered rollback to $revision; follow-up task $follow_up"
+api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_release_archive_receipts 2'
+python3 scripts/test-release-archives.py "$deployment_id" "$failed_deployment"
 
 echo "[11/16] plan two parallel worktrees and verify the combined commit"
 group_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
@@ -1026,6 +1028,8 @@ assert values["jewel_jobs_total"]=="27" and values["jewel_deployments_total"]=="
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="3" and values["jewel_server_ready_ratio"]=="1", values
+assert values["jewel_servers_disk_unknown"]==values["jewel_servers_workspace_cleanup_errors"]=="0", values
+assert 0 <= int(values["jewel_servers_disk_critical"]) <= int(values["jewel_servers_disk_low"]) <= 3, values
 assert int(values["jewel_gateway_requests_total"])>0 and int(values["jewel_gateway_input_tokens"])>0, values
 print("Persisted activity totals:",values)'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
@@ -1169,6 +1173,13 @@ api_curl -fsS "$limit_api/logs" | python3 -c 'import json,sys
 out="".join(row["content"] for row in json.load(sys.stdin)["items"]); assert "written" in out and "unexpected" not in out,out'
 echo 'Workspace limit: stopped after the second step, preserved logs and suppressed automatic retries OK'
 python3 scripts/test-job-artifacts.py "$artifact_job" --verify-cleanup
+i=0
+until api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_release_archive_receipts 1'; do
+  i=$((i+1))
+  [ "$i" -lt 45 ] || fail "${LINENO:-1}"
+  sleep 2
+done
+python3 scripts/test-release-archives.py "$deployment_id" "$failed_deployment" --verify
 echo "[13/16] exercise command failure, SSH disconnect, lease expiry and journal replay"
 broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
 test "$broken_revision" != "$revision"

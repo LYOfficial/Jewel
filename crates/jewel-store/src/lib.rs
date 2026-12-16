@@ -59,6 +59,8 @@ mod proxy;
 pub mod pushes;
 pub use models::ModelSelection;
 pub use proxy::ProxyRoute;
+mod release_archives;
+pub use release_archives::ReleaseArchive;
 mod releases;
 pub use releases::{ManagedRelease, RelayUpdate, ReleaseOutcome, ReleasePolicy};
 mod reviewer;
@@ -326,6 +328,7 @@ pub struct ActivityCounts {
     pub expired_artifact_copies: i64,
     pub pending_artifact_uploads: i64,
     pub overdue_artifact_uploads: i64,
+    pub release_archive_receipts: i64,
     pub pending_pushes: i64,
     pub unconfirmed_pushes: i64,
     pub retrying_pushes: i64,
@@ -338,6 +341,10 @@ pub struct ActivityCounts {
     pub succeeded: i64,
     pub servers: i64,
     pub ready: i64,
+    pub disk_unknown: i64,
+    pub disk_low: i64,
+    pub disk_critical: i64,
+    pub cleanup_errors: i64,
     pub requests: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -899,6 +906,7 @@ impl Store {
         merge_journal::migrate(&pool).await?;
         path_approvals::migrate(&pool).await?;
         proxy::migrate(&pool).await?;
+        release_archives::migrate(&pool).await?;
         oauth::migrate(&pool).await?;
         imports::migrate(&pool).await?;
         // A merged PR must keep showing the reviewed pair after either ref moves.
@@ -1061,6 +1069,7 @@ impl Store {
                          FROM artifact_copies JOIN artifacts a USING(digest))
              CROSS JOIN (SELECT count(*) pending_artifact_uploads,
                          count(*) FILTER (WHERE due<=unixepoch()) overdue_artifact_uploads FROM artifact_uploads)
+             CROSS JOIN (SELECT count(receipt) release_archive_receipts FROM release_archives)
              CROSS JOIN (SELECT count(*) pending_pushes, count(*) FILTER (WHERE confirmed=0) unconfirmed_pushes,
                          count(*) FILTER (WHERE failures>0) retrying_pushes FROM pending_pushes WHERE done=0)
              CROSS JOIN (SELECT count(*) unresolved_pushes FROM pending_pushes WHERE done=1 AND confirmed=0 AND unresolved=1)
@@ -1068,7 +1077,12 @@ impl Store {
                          count(*) FILTER (WHERE state IN ('succeeded','failed','rolled_back')) finished FROM deployments)
              CROSS JOIN (SELECT count(*) retrying_releases, count(*) FILTER (WHERE alerted) stalled_releases FROM release_retries)
              CROSS JOIN (SELECT count(*) interrupted_releases FROM run_releases WHERE phase='inspection')
-             CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE status='ready') ready FROM servers)
+             CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE status='ready') ready,
+                         count(*) FILTER (WHERE status='ready' AND disk='unknown') disk_unknown,
+                         count(*) FILTER (WHERE status='ready' AND disk IN ('disk_low','disk_critical')) disk_low,
+                         count(*) FILTER (WHERE status='ready' AND disk='disk_critical') disk_critical,
+                         count(*) FILTER (WHERE status='ready' AND cleanup_error) cleanup_errors
+                         FROM server_storage_v1)
              CROSS JOIN (SELECT coalesce(sum(request_count),0) requests,
                          coalesce(sum(used_input),0) input_tokens, coalesce(sum(used_output),0) output_tokens
                          FROM gateway_tokens)",
@@ -2571,19 +2585,41 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    /// Protect current/previous successful releases independently of image build time.
+    /// A redeploy of the same commit must not consume another retention slot.
+    /// Manual deployments count for image history, but only managed releases
+    /// can be selected by claim_deployment as the next automatic rollback.
     pub async fn protected_revisions(
         &self,
         server: &str,
         keep: u16,
     ) -> Result<Vec<String>, StoreError> {
-        Ok(sqlx::query_scalar("WITH recent AS (SELECT d.revision,d.rollback_revision,
-            row_number() OVER(PARTITION BY t.repository_id ORDER BY d.rowid DESC) AS pos
-            FROM deployments d JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
-            WHERE d.server_id=? AND d.state='succeeded')
-            SELECT revision FROM recent WHERE pos<=? UNION SELECT rollback_revision FROM recent WHERE pos=1 AND rollback_revision IS NOT NULL
-            UNION SELECT revision FROM deployments WHERE server_id=? AND state IN ('awaiting_approval','queued','deploying','verifying')")
-            .bind(server).bind(i64::from(keep.max(2))).bind(server).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_scalar(
+            "WITH successes AS (
+                SELECT d.rowid AS seq,t.repository_id,d.revision,d.rollback_revision,
+                    b.deployment_id IS NOT NULL AS managed
+                FROM deployments d JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
+                LEFT JOIN run_releases b ON b.deployment_id=d.id
+                WHERE d.server_id=?1 AND d.state='succeeded'
+            ), recent AS (
+                SELECT revision,row_number() OVER(PARTITION BY repository_id ORDER BY max(seq) DESC) AS pos
+                FROM successes GROUP BY repository_id,revision
+            ), heads AS (
+                SELECT max(seq) AS seq FROM successes GROUP BY repository_id
+                UNION SELECT max(seq) FROM successes WHERE managed GROUP BY repository_id
+            ), protected AS (
+                SELECT revision,rollback_revision FROM successes JOIN heads USING(seq)
+                UNION ALL SELECT d.revision,d.rollback_revision FROM deployments d
+                WHERE d.server_id=?1 AND (d.state IN ('awaiting_approval','queued','deploying','verifying')
+                    OR EXISTS (SELECT 1 FROM proxy_hosts p WHERE p.deployment_id=d.id))
+            )
+            SELECT revision FROM recent WHERE pos<=?2
+            UNION SELECT revision FROM protected
+            UNION SELECT rollback_revision FROM protected WHERE rollback_revision IS NOT NULL",
+        )
+        .bind(server)
+        .bind(i64::from(keep.max(2)))
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn deployments(&self) -> Result<Vec<DeploymentRecord>, StoreError> {
@@ -4911,6 +4947,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disk_alerts_use_only_the_latest_ready_probe() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-disk-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        let gib = 1_i64 << 30;
+        for (id, free, total, cleanup) in [
+            ("critical", 0, None, serde_json::json!({"failed":true})),
+            ("warning", gib, None, serde_json::json!({"errors":3})),
+            (
+                "ratio",
+                2 * gib,
+                Some(20 * gib + 1),
+                serde_json::json!({"errors":0}),
+            ),
+            ("boundary", 2 * gib, Some(20 * gib), serde_json::Value::Null),
+        ] {
+            unprobed_worker(&store, id, 1).await;
+            let node = serde_json::json!({"disk_available_bytes":free,"disk_total_bytes":total,
+                "workspace_cleanup":cleanup});
+            store
+                .record_server_probe(
+                    &store.server(id).await?,
+                    None,
+                    Ok((&node, &serde_json::Value::Null)),
+                )
+                .await?;
+        }
+        unprobed_worker(&store, "missing", 1).await;
+        let s = store.activity_counts().await?;
+        assert_eq!(
+            (
+                s.ready,
+                s.disk_unknown,
+                s.disk_low,
+                s.disk_critical,
+                s.cleanup_errors
+            ),
+            (5, 1, 3, 1, 2)
+        );
+        store
+            .record_server_probe(
+                &store.server("critical").await?,
+                None,
+                Err(ProbeFailure::Timeout),
+            )
+            .await?;
+        isolated_worker(&store, "warning").await;
+        let s = store.activity_counts().await?;
+        assert_eq!(
+            (
+                s.ready,
+                s.disk_unknown,
+                s.disk_low,
+                s.disk_critical,
+                s.cleanup_errors
+            ),
+            (4, 2, 1, 0, 0)
+        );
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_notifications_follow_probe_episodes_and_live_grants() -> Result<(), StoreError>
+    {
+        let path = std::env::temp_dir().join(format!("jewel-alert-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        unprobed_worker(&store, "host", 1).await;
+        sqlx::raw_sql(
+            "INSERT INTO users(id,username,display_name,is_superadmin) VALUES
+            ('admin','admin','Admin',1),('user','user','User',0);
+            INSERT INTO server_grants VALUES('host','user',0,0,1,1);
+            DROP TRIGGER notify_storage_v1;",
+        )
+        .execute(&store.pool)
+        .await?;
+        let warn =
+            serde_json::json!({"disk_available_bytes":3_i64<<30,"disk_total_bytes":40_i64<<30});
+        let link = serde_json::Value::Null;
+        store
+            .record_server_probe(&store.server("host").await?, None, Ok((&warn, &link)))
+            .await?;
+        // Backfill the old probe once, then carry its read receipt over a restart.
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.notifications("user", 1, 10, false).await?.total, 0);
+        sqlx::query("UPDATE server_grants SET operate=1")
+            .execute(&store.pool)
+            .await?;
+        let mut inbox = store.notifications("user", 1, 10, false).await?;
+        assert_eq!(inbox.unread, 1);
+        let item = inbox.items.pop().unwrap();
+        assert_eq!(item.kind, "server");
+        assert_eq!(item.state, "disk_low");
+        assert_eq!(item.resource, "host");
+        assert_eq!(item.context, "worker");
+        assert!(item.run_id.is_none());
+        let receipt = [item.id];
+        assert_eq!(store.read_notifications("user", &receipt).await?, 1);
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let host = store.server("host").await?;
+        let offline = store
+            .record_server_probe(&host, None, Err(ProbeFailure::Timeout))
+            .await?;
+        assert_eq!(store.notifications("admin", 1, 10, false).await?.total, 0);
+        let mut node = warn.clone();
+        node["workspace_cleanup"] = serde_json::json!({"failed":true});
+        store
+            .record_server_probe(&offline, None, Ok((&node, &link)))
+            .await?;
+        let inbox = store.notifications("user", 1, 10, true).await?;
+        assert_eq!((inbox.total, inbox.unread), (2, 1));
+        assert_eq!(inbox.items[0].state, "cleanup_error");
+        let cleanup = [inbox.items[0].id.clone()];
+        assert_eq!(store.notifications("admin", 1, 10, false).await?.unread, 2);
+        sqlx::query("UPDATE server_grants SET operate=0")
+            .execute(&store.pool)
+            .await?;
+        assert_eq!(store.read_notifications("user", &cleanup).await?, 0);
+        sqlx::query("UPDATE server_grants SET manage=1")
+            .execute(&store.pool)
+            .await?;
+        assert_eq!(store.read_notifications("user", &cleanup).await?, 1);
+        node["disk_available_bytes"] = 0.into();
+        node["workspace_cleanup"] = serde_json::json!({"errors":7});
+        for _ in 0..2 {
+            store
+                .record_server_probe(&host, None, Ok((&node, &link)))
+                .await?;
+        }
+        let inbox = store.notifications("user", 1, 10, true).await?;
+        assert_eq!((inbox.total, inbox.unread), (2, 1));
+        assert_eq!(inbox.items[0].state, "disk_critical");
+        assert_eq!(store.read_notifications("admin", &receipt).await?, 0);
+        sqlx::query("UPDATE servers SET role='trusted'")
+            .execute(&store.pool)
+            .await?;
+        assert_eq!(store.notifications("user", 1, 10, false).await?.total, 0);
+        assert_eq!(store.notifications("admin", 1, 10, false).await?.total, 2);
+        node =
+            serde_json::json!({"disk_available_bytes":4_i64<<30,"workspace_cleanup":{"errors":0}});
+        store
+            .record_server_probe(&host, None, Ok((&node, &link)))
+            .await?;
+        assert_eq!(store.notifications("admin", 1, 10, false).await?.total, 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notification_reads")
+                .fetch_one(&store.pool)
+                .await?,
+            0
+        );
+        store
+            .record_server_probe(&host, None, Ok((&warn, &link)))
+            .await?;
+        assert_ne!(
+            store.notifications("admin", 1, 10, false).await?.items[0].id,
+            receipt[0]
+        );
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn scheduled_probes_require_managed_verified_hosts_and_keep_bounded_history(
     ) -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-history-{}.db", uuid::Uuid::now_v7()));
@@ -5015,7 +5216,8 @@ mod tests {
         unprobed_worker(&store, "a", 1).await;
         unprobed_worker(&store, "b", 1).await;
         // Reopen a pre-capacity database with real history and migrate it in place.
-        sqlx::raw_sql("ALTER TABLE probe_history DROP COLUMN disk_total_bytes;
+        sqlx::raw_sql("DROP TRIGGER notify_storage_v1; DROP VIEW storage_alerts_v1; DROP VIEW server_storage_v1;
+            ALTER TABLE probe_history DROP COLUMN disk_total_bytes;
             ALTER TABLE probe_history DROP COLUMN workspace_cleanup;
             INSERT INTO probe_history(server_id,automatic,status,disk_available_bytes) VALUES('a',1,'ready',1024);")
             .execute(store.pool()).await?;

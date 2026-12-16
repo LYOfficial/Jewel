@@ -67,6 +67,7 @@ impl Chunk {
 pub fn prepare_chunks(
     archive: &mut [u8],
     digest: &str,
+    receipt: Option<&str>,
     received: u64,
     link: &Link,
 ) -> Result<Vec<Chunk>> {
@@ -82,11 +83,14 @@ pub fn prepare_chunks(
         } else {
             ("identity", data.len())
         };
-        let request = RpcRequest {
+        let mut request = RpcRequest {
             id: chunks.len() as u64 + 2,
             method: "artifact.put_chunk".into(),
             params: json!({"digest":digest,"data":"","encoding":encoding,"offset":offset,"total_size":total,"complete":end==total}),
         };
+        if let Some(receipt) = receipt.filter(|_| end == total) {
+            request.params["archive_receipt"] = json!(receipt);
+        }
         // The standard base64 alphabet needs no escaping in NDJSON.
         let wire_bytes = jewel_node::encode_line(&request)?.len() + payload_bytes.div_ceil(3) * 4;
         chunks.push(Chunk {
@@ -171,7 +175,9 @@ mod tests {
         let mut data = vec![7; RELAY_CHUNK * 2];
         data.extend_from_slice(b"tail!");
         let original = data.clone();
-        let chunks = prepare_chunks(&mut data, "sha", RELAY_CHUNK as u64, &link).unwrap();
+        let receipt = "a".repeat(32);
+        let chunks =
+            prepare_chunks(&mut data, "sha", Some(&receipt), RELAY_CHUNK as u64, &link).unwrap();
         assert_eq!(chunks.len(), 2);
         assert_eq!(&data[..RELAY_CHUNK], &original[..RELAY_CHUNK]);
         assert_eq!(
@@ -181,6 +187,10 @@ mod tests {
         let mut ms = 0;
         for chunk in chunks {
             let request = chunk.request(&data);
+            assert_eq!(
+                request.params["archive_receipt"].as_str(),
+                (chunk.end == data.len() as u64).then_some(receipt.as_str())
+            );
             assert_eq!(
                 jewel_node::encode_line(&request).unwrap().len(),
                 chunk.wire_bytes

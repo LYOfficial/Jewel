@@ -744,7 +744,7 @@ async fn process(
             .await?;
         return Ok(());
     }
-    let (deployment, _, mut session) = deployment_node_session(store, id)
+    let (deployment, _, mut session, _access) = deployment_node_session(store, id)
         .await
         .map_err(|_| anyhow::anyhow!("SSH target unavailable"))?;
     let mut verification = None;
@@ -812,7 +812,7 @@ async fn process(
         loop {
             tokio::time::sleep(Duration::from_secs(90)).await;
             if store.release_authorized(id).await? {
-                let (_, _, mut other) = deployment_node_session(store, id)
+                let (_, _, mut other, _other_access) = deployment_node_session(store, id)
                     .await
                     .map_err(|_| anyhow::anyhow!("SSH target unavailable"))?;
                 let renewal = other

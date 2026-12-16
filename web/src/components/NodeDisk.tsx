@@ -6,26 +6,39 @@ export type DiskSample = {
   disk_total_bytes?: number | null;
   reserve_bytes?: number;
   artifact_quota?: { used_bytes: number | null; limit_bytes: number | null } | null;
+  build_cache?: { unknown: true } | { bytes: number; idle_bytes: number } | null;
   workspace_cleanup?: { failed: true } | { removed: number; errors: number; pressure: boolean } | null;
 };
 
 const GiB = 2 ** 30;
+
+function formatBytes(n: number, locale: string) {
+  const unit = n >= GiB ? GiB : n >= 2 ** 20 ? 2 ** 20 : 1024;
+  const value = (n / unit).toLocaleString(locale, { maximumFractionDigits: 2 });
+  return `${value} ${unit === GiB ? "GiB" : unit === 1024 ? "KiB" : "MiB"}`;
+}
+
+function BuildCache({ cache }: { cache: NonNullable<DiskSample["build_cache"]> }) {
+  const { tr, locale } = useLanguage();
+  if ("unknown" in cache) return <p className="text-[var(--muted)]">{tr("cacheUnknown")}</p>;
+  return (
+    <div className="flex flex-wrap justify-between gap-x-2 text-[var(--muted)]">
+      <span>{tr("cacheUsage", formatBytes(cache.bytes, locale), formatBytes(cache.idle_bytes, locale))}</span>
+      {cache.idle_bytes >= 8 * GiB && <b className="text-[var(--warn)]">{tr("cacheHigh")}</b>}
+    </div>
+  );
+}
 
 function ArtifactUsage({ quota }: { quota: NonNullable<DiskSample["artifact_quota"]> }) {
   const { tr, locale } = useLanguage();
   const { used_bytes: used, limit_bytes: limit } = quota;
   if (limit == null || limit <= 0) return <p className="text-[var(--bad)]">{tr("quotaInvalid")}</p>;
   if (used == null || used < 0) return <p className="text-[var(--muted)]">{tr("quotaUnknown")}</p>;
-  const format = (n: number) => {
-    const unit = n >= GiB ? GiB : n >= 2 ** 20 ? 2 ** 20 : 1024;
-    const value = (n / unit).toLocaleString(locale, { maximumFractionDigits: 2 });
-    return `${value} ${unit === GiB ? "GiB" : unit === 1024 ? "KiB" : "MiB"}`;
-  };
   const full = used >= limit;
   const low = used * 10 >= limit * 9;
   return (
     <div className="flex flex-wrap justify-between gap-x-2 text-[var(--muted)]">
-      <span>{tr("quotaUsed", format(used), format(limit))}</span>
+      <span>{tr("quotaUsed", formatBytes(used, locale), formatBytes(limit, locale))}</span>
       {low && (
         <b className={full ? "text-[var(--bad)]" : "text-[var(--warn)]"}>{tr(full ? "quotaFull" : "quotaLow")}</b>
       )}
@@ -45,7 +58,7 @@ export function NodeDisk({ sample, history = false }: { sample: DiskSample; hist
   const failed = cleanup && "failed" in cleanup;
   const pressure = cleanup && !failed && cleanup.pressure;
   const format = (n: number) => (n / GiB).toLocaleString(locale, { maximumFractionDigits: 2 });
-  if (!measured && !cleanup && !sample.artifact_quota) return null;
+  if (!measured && !cleanup && !sample.artifact_quota && !sample.build_cache) return null;
   return (
     <div className="space-y-1 text-xs tabular-nums">
       {measured && (
@@ -83,6 +96,7 @@ export function NodeDisk({ sample, history = false }: { sample: DiskSample; hist
         </p>
       )}
       {sample.artifact_quota && <ArtifactUsage quota={sample.artifact_quota} />}
+      {sample.build_cache && <BuildCache cache={sample.build_cache} />}
       {cleanup &&
         (failed ? (
           <p className="text-[var(--bad)]">{tr("cleanupFailed")}</p>

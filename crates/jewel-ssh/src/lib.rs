@@ -200,6 +200,8 @@ pub enum SshClientError {
     Timeout,
     #[error("SSH authentication failed")]
     Authentication,
+    #[error("SSH server rejected the public key")]
+    PublicKeyRejected,
     #[error("cannot decrypt SSH key")]
     Decryption,
     #[error("host-key fingerprint mismatch: expected {expected}, got {actual}")]
@@ -439,8 +441,16 @@ async fn authenticate(
         Err(_) => return Err(SshClientError::Timeout),
     };
     let user = options.server.user;
-    let authentication = match options.credential {
-        Credential::Password(password) => session.authenticate_password(user, password).await?,
+    match options.credential {
+        Credential::Password(password) => {
+            if !session
+                .authenticate_password(user, password)
+                .await?
+                .success()
+            {
+                return Err(SshClientError::Authentication);
+            }
+        }
         other => {
             let key = match other {
                 Credential::File(path) => Arc::new(keys::load_secret_key(path, None)?),
@@ -449,15 +459,28 @@ async fn authenticate(
                 Credential::Password(_) => unreachable!(),
             };
             let hash = session.best_supported_rsa_hash().await?.flatten();
-            session
+            let result = session
                 .authenticate_publickey(user, keys::PrivateKeyWithHashAlg::new(key, hash))
-                .await?
+                .await?;
+            check_public_key(result)?;
         }
-    };
-    if !authentication.success() {
-        return Err(SshClientError::Authentication);
     }
     Ok((session, forward))
+}
+
+fn check_public_key(result: client::AuthResult) -> Result<(), SshClientError> {
+    // russh also reports Failure when the transport closes (empty methods).
+    // Neither that nor acceptance of one factor proves a key was retired.
+    match result {
+        client::AuthResult::Success => Ok(()),
+        client::AuthResult::Failure {
+            partial_success: false,
+            remaining_methods,
+        } if remaining_methods.contains(&russh::MethodKind::PublicKey) => {
+            Err(SshClientError::PublicKeyRejected)
+        }
+        _ => Err(SshClientError::Authentication),
+    }
 }
 
 mod enrollment;
@@ -623,6 +646,29 @@ pub fn select_sandbox(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retirement_requires_an_explicit_key_rejection() {
+        use russh::MethodKind::{Password, PublicKey};
+        let failure =
+            |methods: &[russh::MethodKind], partial_success| client::AuthResult::Failure {
+                remaining_methods: methods.into(),
+                partial_success,
+            };
+        for result in [
+            failure(&[], false),
+            failure(&[Password], false),
+            failure(&[PublicKey], true),
+        ] {
+            assert!(matches!(
+                check_public_key(result),
+                Err(SshClientError::Authentication)
+            ));
+        }
+        assert!(matches!(
+            check_public_key(failure(&[Password, PublicKey], false)),
+            Err(SshClientError::PublicKeyRejected)
+        ));
+    }
     #[test]
     fn fingerprint_must_match() {
         let server = SshServer {

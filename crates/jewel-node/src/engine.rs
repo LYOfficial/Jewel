@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Only the deployment node opens a local Engine socket. Never use a caller's
-//! host, proxy, URL, resource labels or arbitrary Engine request body.
+//! Only the node opens a local Engine socket. Worker probes request just the
+//! build cache summary. Never use a caller's host, proxy, URL or request body.
 use super::{DockerMethod as Op, DockerPolicyError as Error, DockerRpcParams as Params};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -52,6 +52,13 @@ pub(super) async fn probe() -> Option<bool> {
     info["rootless"].as_bool()
 }
 
+// Do not walk container filesystems or volumes on a periodic SSH probe.
+pub(super) async fn cache_probe() -> Option<Value> {
+    tokio::time::timeout(Duration::from_secs(3), local().ok()?.build_cache())
+        .await
+        .ok()?
+}
+
 pub(super) async fn published_ports(required: bool) -> Result<Option<Value>> {
     if !required
         && std::env::var_os("JEWEL_DOCKER_SOCKET").is_none()
@@ -74,6 +81,11 @@ fn local() -> Result<Engine> {
 }
 
 impl Engine {
+    async fn build_cache(&self) -> Option<Value> {
+        let data = self.get("/system/df?type=build-cache").await.ok()?;
+        cache_summary(&data)
+    }
+
     async fn request(&self, method: reqwest::Method, path: &str) -> Result<Vec<u8>> {
         let mut response = self
             .client
@@ -314,7 +326,6 @@ fn disk_usage(data: &Value) -> Result<Value> {
     let images = data["Images"].as_array();
     let containers = data["Containers"].as_array();
     let volumes = data["Volumes"].as_array();
-    let cache = data["BuildCache"].as_array();
     let unused = images.and_then(|rows| {
         rows.iter().try_fold(0usize, |n, image| {
             Some(n + usize::from(image["Containers"].as_u64()? == 0))
@@ -333,26 +344,27 @@ fn disk_usage(data: &Value) -> Result<Value> {
         rows.iter()
             .try_fold(0u64, |n, v| n.checked_add(v["UsageData"]["Size"].as_u64()?))
     });
-    // Shared records may already be accounted for in image layers. Idle
-    // means not currently used by the builder, not approved for deletion.
-    let build = cache.and_then(|rows| {
-        let mut total = 0u64;
-        let mut idle = 0u64;
-        for row in rows {
-            if !row["Shared"].as_bool()? {
-                let size = row["Size"].as_u64()?;
-                total = total.checked_add(size)?;
-                if !row["InUse"].as_bool()? {
-                    idle = idle.checked_add(size)?;
-                }
-            }
-        }
-        Some(json!({"bytes":total,"idle_bytes":idle}))
-    });
     Ok(
         json!({"image_bytes":data["LayersSize"].as_u64(),"unreferenced_images":unused,
-        "writable_bytes":writable,"volume_bytes":volume_bytes,"build_cache":build}),
+        "writable_bytes":writable,"volume_bytes":volume_bytes,"build_cache":cache_summary(data)}),
     )
+}
+
+// Shared records may already be accounted for in image layers. Idle means
+// not currently used by the builder, not approved for deletion.
+fn cache_summary(data: &Value) -> Option<Value> {
+    let mut total = 0u64;
+    let mut idle = 0u64;
+    for row in data["BuildCache"].as_array()? {
+        if !row["Shared"].as_bool()? {
+            let size = row["Size"].as_u64()?;
+            total = total.checked_add(size)?;
+            if !row["InUse"].as_bool()? {
+                idle = idle.checked_add(size)?;
+            }
+        }
+    }
+    Some(json!({"bytes":total,"idle_bytes":idle}))
 }
 
 fn inventory(images: &[Value], containers: &[Value], p: &Params) -> Result<Value> {
@@ -510,6 +522,29 @@ mod tests {
         assert_eq!(engine.run(Op::Stats, p).await.unwrap()["cpu"], 50.0);
         server.await.unwrap();
     }
+    #[tokio::test]
+    async fn periodic_cache_query_only_reads_the_builder_and_never_returns_descriptions() {
+        let path = "GET /v1.44/system/df?type=build-cache";
+        let record = json!({"Shared":false,"Size":9_u64<<30,"InUse":false,"Description":"private"});
+        let (engine, server) = fixture(vec![
+            row(path, json!({"BuildCache":[record,{"Shared":true},{"Shared":false,"InUse":true,"Size":1}]})),
+            row(path, json!({"BuildCache":[record,{"Shared":false,"Size":42}]})),
+            row(path, json!({"BuildCache":[record,{"Shared":false,"Size":u64::MAX,"InUse":true}]})),
+            row(path, json!({"BuildCache":[]})),
+        ]).await;
+        assert_eq!(
+            engine.build_cache().await,
+            Some(json!({"bytes":(9_u64<<30)+1,"idle_bytes":9_u64<<30}))
+        );
+        assert_eq!(engine.build_cache().await, None);
+        assert_eq!(engine.build_cache().await, None);
+        assert_eq!(
+            engine.build_cache().await,
+            Some(json!({"bytes":0,"idle_bytes":0}))
+        );
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn disk_usage_omits_sensitive_fields_and_distinguishes_unknown_from_zero() {
         let mut data = json!({"LayersSize":120,"Images":[{"Size":100,"Containers":1},{"Size":100,"Containers":0}],

@@ -131,7 +131,7 @@ print('ok')
     assert route('plain.app.test')['traffic'] == dict(requests=0, samples=0, p95_us=None, errors_5xx=0)
     assert totals() == (207, 0)
     if os.environ.get('JEWEL_E2E_BENCH_PROXY') == '1':
-        compose('up', '-d', '--no-deps', '--wait', 'bench-nginx')
+        compose('up', '-d', '--no-deps', '--pull', 'never', '--wait', 'bench-nginx')
         print(compose('exec', '-T', 'sshd-deploy', 'python3', '-I', '-', root,
                       data=Path(__file__).with_name('bench-proxy.py').read_bytes()))
         assert route('app.test')['traffic']['samples'] == 256
@@ -187,7 +187,7 @@ assert all(row.split()[3].startswith(('127.', '[::1]:')) or row.split()[3].endsw
     # Recreate the forge with a one-request bucket. Keep the enrolled nodes,
     # database and issued certificate to test policy changes on an active host.
     os.environ['JEWEL_DEMO_DOMAIN_RPS'] = '1'
-    compose('up', '-d', '--no-deps', '--no-build', 'jewel')
+    compose('up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'jewel')
     for _ in range(30):
         try:
             with urlopen(base + '/readyz', timeout=2):

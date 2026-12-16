@@ -1735,18 +1735,23 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute("UPDATE servers SET status='ready' WHERE id=?", (host,))
         db.execute('''INSERT INTO probe_history(server_id,automatic,status,disk_available_bytes,
-                      disk_total_bytes,workspace_cleanup,artifact_quota) VALUES(?,1,'ready',0,?,?,?)''',
-                   (host, sample['disk_total_bytes'], json.dumps(sample['workspace_cleanup']),
-                    json.dumps(sample['artifact_quota'])))
+                      disk_total_bytes,workspace_cleanup,artifact_quota,build_cache) VALUES(?,1,'ready',0,?,?,?,?)''',
+                    (host, sample['disk_total_bytes'], json.dumps(sample['workspace_cleanup']),
+                    json.dumps(sample['artifact_quota']), json.dumps(sample['build_cache'])))
 
     def alerts(token):
         return [n for n in api('notifications?limit=50', token=token)['items'] if n['resource'] == host]
 
     api(path + '/permissions', grant(alice, can_use=True), admin)
     assert not alerts(user)
+    for endpoint, field in [('bootstrap', 'servers'), ('servers', 'items')]:
+        row = next(r for r in api(endpoint, token=user)[field] if r['id'] == host)
+        assert 'build_cache' not in row['last_probe']['node']
+    api(path + '/probe-history', token=user, status=403)
     api(path + '/permissions', grant(alice, operate=True), admin)
+    assert api(path + '/probe-history', token=user)['items'][0]['build_cache'] == sample['build_cache']
     items = alerts(user)
-    assert {n['state'] for n in items} == {'disk_critical', 'cleanup_error', 'artifact_full'}
+    assert {n['state'] for n in items} == {'disk_critical', 'cleanup_error', 'artifact_full', 'cache_high'}
     assert all(n['kind'] == 'server' and n['context'] == 'worker' and n['unread'] and
                n['title'] == 'legacy' and n['run_id'] is None for n in items)
     for locale in ('en', 'zh-TW', 'zh-CN'):
@@ -1756,7 +1761,8 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
         page.get_by_role('button', name=messages['notifications']).click()
         dialog = page.get_by_role('dialog', name=messages['notificationsLabel'])
         links = dialog.locator(f'a[href="{href}"]')
-        expect(links).to_have_count(3)
+        expect(links).to_have_count(4)
+        expect(links.get_by_text(messages['cacheHigh'], exact=True)).to_be_visible()
         expect(links.get_by_text(messages['quotaFull'], exact=True)).to_be_visible()
         expect(links.get_by_text(messages['inboxCleanup'], exact=True)).to_be_visible()
         critical = links.filter(has_text=messages['diskCritical'])
@@ -1771,11 +1777,16 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
     expect(page.get_by_role('meter')).to_have_attribute('aria-valuenow', '0')
     expect(page.get_by_role('heading', name=m['probeHistory'])).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    assert {n['state'] for n in alerts(user) if n['unread']} == {'cleanup_error', 'artifact_full'}
+    assert {n['state'] for n in alerts(user) if n['unread']} == {'cleanup_error', 'artifact_full', 'cache_high'}
     assert all(n['unread'] for n in alerts(admin))
     page.set_viewport_size(dict(width=1440, height=900))
     page.get_by_role('main').get_by_role('link', name=m['serverPool'], exact=True).click()
     expect(page.get_by_role('meter')).to_have_attribute('aria-valuenow', '0')
+    card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='legacy', exact=True))
+    card.get_by_role('button', name=m['details'], exact=True).click()
+    expect(card.get_by_role('heading', name=m['probeHistory'])).to_be_visible()
+    expect(card.get_by_role('button', name=m['checkServerKey'])).to_have_count(0)
+    expect(card.get_by_role('button', name=m['checkNodeUpdate'])).to_have_count(0)
     page.go_back()
     expect(page.get_by_role('heading', name=m['probeHistory'])).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -2210,6 +2221,15 @@ def exercise(directory, admin, password, browser):
     api('servers/' + target + '/probe-history', token=manager, status=403)
     api('servers/' + worker + '/install-node', dict(confirm=True), user, 403)
     update = 'servers/' + worker + '/node-update'
+    rotation = 'servers/' + worker + '/key-rotation'
+    for actor in (user, manager, static):
+        api('servers/' + worker + '/revoke', dict(action='check'), actor, 403)
+        api('servers/' + worker + '/revoke', dict(action='apply', confirm=True, expected={}), actor, 403)
+    for actor in (user, static):
+        api(rotation, dict(action='check'), actor, 403)
+        api(rotation, dict(action='apply', confirm=True, previous='SHA256:test'), actor, 403)
+    assert api(rotation, dict(action='check'), manager, 409)['error'] == 'rotation_unavailable'
+    api('servers/' + target + '/key-rotation', dict(action='check'), manager, 403)
     for actor in (user, static):
         api(update, dict(action='check'), actor, 403)
         api(update, dict(action='apply', confirm=True, installed_sha256='a'*64, bundled_sha256='b'*64), actor, 403)
@@ -2278,6 +2298,7 @@ def exercise(directory, admin, password, browser):
         view.goto(base + '/#/servers')
         machine_card = view.locator('.j-card').filter(has=view.get_by_role('heading', name='worker', exact=True))
         machine_card.get_by_role('button', name=m['details'], exact=True).click()
+        expect(machine_card.get_by_role('button', name=m['offboardCheck'])).to_have_count(0)
         badge = m['nodeDetected' if value == 1 else 'nodeNotDetected']
         expect(machine_card.get_by_text(m['nodeAgentSandbox'] + ' · ' + badge, exact=True)).to_be_visible()
         view.goto(base + '/#/run/' + run)
@@ -2597,21 +2618,129 @@ def exercise(directory, admin, password, browser):
             expect(apply).to_have_count(0)
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     print('Mobile node comparison, cancel, confirmation, stale state, storage, rollback and inspection OK')
+    key_url = base + '/api/v1/servers/' + host + '/key-rotation'
+    check_key = card.get_by_role('button', name=m['checkServerKey'])
+    check_key.click()
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['rotation_unavailable'])
+    fingerprints = dict(previous='SHA256:' + 'A' * 43, next='SHA256:' + 'B' * 43)
+    phase = 'ready'
+    rotations = []
+
+    def key_response(route):
+        rotations.append(route.request.post_data_json)
+        if rotations[-1]['action'] == 'check':
+            route.fulfill(json=dict(phase=phase, previous=fingerprints['previous'],
+                                    next=None if phase == 'ready' else fingerprints['next']))
+        elif phase == 'ready':
+            route.fulfill(status=502, json=dict(error='rotation_pending'))
+        else:
+            route.fulfill(json=dict(phase='completed', **fingerprints))
+
+    page.route(key_url, key_response)
+    check_key.click()
+    rotate = card.get_by_role('button', name=m['rotateKey'])
+    page.once('dialog', lambda dialog: dialog.dismiss())
+    rotate.click()
+    assert rotations == [dict(action='check')]
+    page.once('dialog', lambda dialog: dialog.accept())
+    rotate.click()
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['rotation_pending'])
+    expect(rotate).to_have_count(0)
+    assert rotations[-1] == dict(action='apply', confirm=True, previous=fingerprints['previous'], next=None)
+    for next_phase, message in [('staging', 'rotationStaging'), ('retiring', 'rotationRetiring')]:
+        phase = next_phase
+        check_key.click()
+        for locale in ('en', 'zh-TW', 'zh-CN'):
+            page.locator('select:has(option[value="zh-TW"])').select_option(locale)
+            messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+            expect(card.get_by_text(messages[message], exact=True)).to_be_visible()
+            expect(card.get_by_text(fingerprints['next'], exact=True)).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.once('dialog', lambda dialog: dialog.accept())
+    card.get_by_role('button', name=m['resumeRotation']).click()
+    expect(card.get_by_text(m['rotationDone'])).to_be_visible()
+    expect(card.get_by_role('button', name=m['resumeRotation'])).to_have_count(0)
+    assert rotations[-1] == dict(action='apply', confirm=True, **fingerprints)
+    page.unroute(key_url, key_response)
+    print('Mobile dedicated SSH key: legacy refusal, cancel, pending, trilingual resume and fingerprints OK')
+    # Browser contract only. Real SSH removal and alternate key sources run in Compose.
+    revoke_url = base + '/api/v1/servers/' + host + '/revoke'
+    check = card.get_by_role('button', name=m['offboardCheck'])
+    check.click()
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['revoke_unavailable'])
+    preview = dict(host_key='SHA256:fixture', key='SHA256:' + 'C' * 43, pending=False, archives=2)
+    requests = []
+
+    def removal_response(route):
+        requests.append(route.request.post_data_json)
+        if requests[-1]['action'] == 'check':
+            route.fulfill(json=preview)
+        elif not preview['pending']:
+            route.fulfill(status=409, json=dict(error='revoke_inspect'))
+        else:
+            route.fulfill(json=dict(phase='revoked', key=preview['key']))
+
+    page.route(revoke_url, removal_response)
+    check.click()
+    confirm = card.get_by_role('button', name=m['offboardConfirm'])
+    field = card.get_by_label(m['offboardType'].format('legacy'))
+    field.fill('Legacy')
+    expect(confirm).to_be_disabled()
+    card.get_by_role('button', name=m['cancel'], exact=True).click()
+    assert requests == [dict(action='check')]
+    check.click()
+    expect(field).to_have_value('')
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        expect(card.get_by_text(messages['offboardImpact'].format(2))).to_be_visible()
+        expect(card.get_by_text(preview['key'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    field.fill('legacy')
+    with page.expect_response(base + '/api/v1/bootstrap'):
+        confirm.click()
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['revoke_inspect'])
+    assert requests[-1] == dict(action='apply', confirm=True, expected=preview)
+    snapshot = api('bootstrap', token=admin)
+    machine = next(s for s in snapshot['servers'] if s['id'] == host)
+    machine['status'] = 'revoking'
+    preview['pending'] = True
+
+    def offboarding_snapshot(route):
+        route.fulfill(json=snapshot)
+
+    page.route(base + '/api/v1/bootstrap', offboarding_snapshot)
+    page.reload()
+    expect(card.get_by_text(m['offboardPending'])).to_be_visible()
+    for button in ('checkNodeUpdate', 'checkServerKey', 'checkCapabilities', 'serverPermissions', 'installNode'):
+        expect(card.get_by_role('button', name=m[button])).to_have_count(0)
+    card.get_by_role('button', name=m['offboardResume']).click()
+    field.fill('legacy')
+    snapshot['servers'].remove(machine)
+    confirm.click()
+    expect(page.get_by_text(m['offboardDone'].format('legacy'))).to_be_visible()
+    expect(card).to_have_count(0)
+    assert requests[-1] == dict(action='apply', confirm=True, expected=preview)
+    page.unroute(base + '/api/v1/bootstrap', offboarding_snapshot)
+    page.unroute(revoke_url, removal_response)
+    print('Mobile SSH offboarding: admin restriction, exact name, trilingual impact, interrupted and resumed OK')
     # Keep the last good sample visible through a failed check. Older samples
     # have no total; a missing cleanup response must not read as zero errors.
     gib = 2**30
     sample = dict(os='linux', arch='x86_64', git=True, disk_available_bytes=0, disk_total_bytes=100*gib,
+                  build_cache=dict(bytes=23*gib, idle_bytes=18*gib),
                   artifact_quota=dict(limit_bytes=8*gib, used_bytes=9*gib),
                   workspace_cleanup=dict(removed=3, errors=1, pressure=True))
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute('INSERT INTO server_probes(server_id,last_probe) VALUES(?,?)',
                    (host, json.dumps(dict(node=sample))))
         db.executemany('''INSERT INTO probe_history(server_id,automatic,status,disk_available_bytes,
-                       disk_total_bytes,workspace_cleanup,artifact_quota) VALUES(?,1,'ready',?,?,?,?)''', [
-            (host, 4*gib, None, None, json.dumps(dict(limit_bytes=None, used_bytes=0))),
-            (host, 5*gib, 100*gib, json.dumps(dict(failed=True)), json.dumps(dict(limit_bytes=gib, used_bytes=None))),
+                       disk_total_bytes,workspace_cleanup,artifact_quota,build_cache) VALUES(?,1,'ready',?,?,?,?,?)''', [
+            (host, 4*gib, None, None, json.dumps(dict(limit_bytes=None, used_bytes=0)), None),
+            (host, 5*gib, 100*gib, json.dumps(dict(failed=True)), json.dumps(dict(limit_bytes=gib, used_bytes=None)),
+             json.dumps(dict(unknown=True))),
             (host, 65*gib, 100*gib, json.dumps(dict(removed=0, errors=0, pressure=True)),
-             json.dumps(dict(limit_bytes=10*gib, used_bytes=9*gib))),
+             json.dumps(dict(limit_bytes=10*gib, used_bytes=9*gib)), json.dumps(dict(bytes=0, idle_bytes=0))),
         ])
     assert api('servers/' + host + '/probe', {}, admin, 502)['error'] == 'probe_credentials'
     page.reload()
@@ -2626,6 +2755,10 @@ def exercise(directory, admin, password, browser):
         expect(card.get_by_text(messages['diskCritical'], exact=True)).to_be_visible()
         expect(card.get_by_text(messages['quotaUsed'].format('9 GiB', '8 GiB'), exact=True)).to_be_visible()
         expect(card.get_by_text(messages['quotaFull'], exact=True)).to_be_visible()
+        expect(card.get_by_text(messages['cacheUsage'].format('23 GiB', '18 GiB'), exact=True)).to_be_visible()
+        expect(card.get_by_text(messages['cacheHigh'], exact=True)).to_be_visible()
+        expect(region.get_by_text(messages['cacheUsage'].format('0 KiB', '0 KiB'), exact=True)).to_have_count(1)
+        expect(region.get_by_text(messages['cacheUnknown'], exact=True)).to_have_count(1)
         expect(card.get_by_text(messages['cleanupResult'].format(3, 1))).to_be_visible()
         for key in ('diskLow', 'workspacePressure', 'cleanupFailed', 'quotaLow', 'quotaUnknown', 'quotaInvalid'):
             expect(region.get_by_text(messages[key], exact=True)).to_have_count(1)

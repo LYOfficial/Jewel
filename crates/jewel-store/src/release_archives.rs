@@ -32,6 +32,7 @@ pub struct ReleaseArchive {
 const DUE: &str = "WITH targets AS (
     SELECT DISTINCT d.server_id FROM release_archives a JOIN deployments d ON a.deployment_id=d.id
     WHERE a.receipt IS NOT NULL AND (?2 IS NULL OR d.server_id=?2) AND (?3 IS NULL OR a.receipt=?3)
+        AND EXISTS (SELECT 1 FROM servers WHERE id=d.server_id AND status NOT IN ('revoking','revoked'))
         AND unixepoch(d.updated_at)<=unixepoch()-?1*86400
 ), history AS (
     SELECT d.rowid AS seq,d.id,d.server_id,d.revision,d.rollback_revision,d.state,d.updated_at,

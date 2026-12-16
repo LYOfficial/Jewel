@@ -85,6 +85,8 @@ visible AS (
     SELECT n.seq,n.id,'server',n.resource,n.created_at,n.kind,s.name,s.role,NULL
     FROM notification_items n JOIN servers s ON s.id=n.resource JOIN viewer u
     WHERE s.status='ready' AND (n.kind IN ('disk_low','disk_critical','cleanup_error') OR
+        (n.kind='cache_high' AND EXISTS (
+            SELECT 1 FROM build_cache_pressure_v1 WHERE id=s.id AND level=n.kind)) OR
         (n.kind IN ('artifact_low','artifact_full') AND EXISTS (
             SELECT 1 FROM artifact_pressure_v1 WHERE id=s.id AND level=n.kind)))
       AND (u.is_superadmin OR (s.role!='trusted' AND EXISTS (SELECT 1 FROM server_grants g

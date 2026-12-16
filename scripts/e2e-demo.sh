@@ -78,6 +78,19 @@ trap 'exit 143' TERM
 
 echo "[1/16] start Jewel and wait for readiness"
 echo "Disposable Compose project: $COMPOSE_PROJECT_NAME"
+# Resolve external service images before paying for a release build. Pulling
+# the CLI in Buildx does not populate the host Engine's image store for dind.
+prepare_fixtures() {
+  set -- mock-llm demo-engine pebble
+  if [ "${JEWEL_E2E_BENCH_PROXY:-0}" = 1 ]; then set -- "$@" bench-nginx; fi
+  for delay in 10 30 60; do
+    if docker compose --profile demo pull --policy missing "$@"; then return 0; fi
+    echo "Fixture pull failed; retrying missing images in ${delay}s" >&2
+    sleep "$delay"
+  done
+  docker compose --profile demo pull --policy missing "$@"
+}
+prepare_fixtures
 # Keep all layers and cache mounts out of the host's shared builder. Remove
 # the dedicated builder immediately after loading the two runtime images.
 builder=$COMPOSE_PROJECT_NAME
@@ -86,7 +99,7 @@ docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$bu
 docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -f scripts/Dockerfile.demo-node -t "$JEWEL_DEMO_NODE" .
 docker buildx rm "$builder"
 builder=
-docker compose up -d --no-build --pull missing jewel mock-llm >/dev/null
+docker compose up -d --no-build --pull never jewel mock-llm >/dev/null
 i=0
 until api_curl --fail --silent "$BASE_URL/healthz" >/dev/null; do
   i=$((i + 1))
@@ -1263,7 +1276,7 @@ print("Incremental Git deployment:",manifest)' "$broken_revision" "$docs_head"
 check_service
 echo 'Managed executor interruption, restart, notification, inspection and stale receipt rejection OK'
 echo "[14/16] inspect and restart a managed container; preview and reclaim only old images"
-docker compose up -d --wait demo-engine >/dev/null
+docker compose up -d --pull never --wait demo-engine >/dev/null
 docker save python:3.11-slim | docker compose exec -T demo-engine docker load >/dev/null
 printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"
 python3 scripts/test-deploy-recovery.py compose "$revision"
@@ -1277,7 +1290,7 @@ tar -cf - -C "$demo_dir" jewel -C "$ROOT/scripts" test-import.py test-oauth.py |
     --user jewel -e HOME=/tmp -e JEWEL_TEST_BINARY=/tmp/jewel -w /tmp --entrypoint sh "$JEWEL_DEMO_NODE" \
     -ec 'tar -xf - && exec python3 -I test-import.py'
 echo "[16/16] issue HTTPS via Pebble and proxy the loopback-only release over SSH"
-docker compose up -d pebble >/dev/null
+docker compose up -d --pull never pebble >/dev/null
 docker compose cp pebble:/test/certs/pebble.minica.pem "$demo_dir/pebble.pem"
 docker compose exec -T jewel sh -ec 'cat > /data/pebble.minica.pem' < "$demo_dir/pebble.pem"
 printf '%s\n' "$session" | python3 scripts/test-proxy.py "$BASE_URL" "$deployment_id"

@@ -816,6 +816,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
     } else {
         branch_head(&repo, &branch)?
     };
+    let _access = crate::server_revocation::access(&claim.worker).context("worker unavailable")?;
     let mut worker = Worker {
         session: node_session_for_server(store, &claim.worker)
             .await

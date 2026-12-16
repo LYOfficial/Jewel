@@ -121,6 +121,16 @@ pub(super) async fn scrape(
         ),
         ("servers", "gauge", s.servers),
         ("servers_ready", "gauge", s.ready),
+        (
+            "servers_revocations_pending",
+            "gauge",
+            s.pending_revocations,
+        ),
+        (
+            "servers_key_rotations_pending",
+            "gauge",
+            s.pending_key_rotations,
+        ),
         ("servers_disk_unknown", "gauge", s.disk_unknown),
         ("servers_disk_low", "gauge", s.disk_low),
         ("servers_disk_critical", "gauge", s.disk_critical),
@@ -131,6 +141,8 @@ pub(super) async fn scrape(
         ),
         ("servers_artifact_quota_low", "gauge", s.artifact_low),
         ("servers_artifact_quota_full", "gauge", s.artifact_full),
+        ("servers_build_cache_unknown", "gauge", s.cache_unknown),
+        ("servers_build_cache_high", "gauge", s.cache_high),
         (
             "servers_workspace_cleanup_errors",
             "gauge",

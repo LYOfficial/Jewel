@@ -17,6 +17,212 @@ type Sample = DiskSample & {
 };
 type History = { items: Sample[]; interval_seconds: number };
 
+type Rotation = { phase: "ready" | "staging" | "retiring" | "completed"; previous: string; next: string | null };
+
+export function KeyRotation({
+  api,
+  server,
+  disabled,
+  onBusy,
+}: {
+  api: Api;
+  server: Server;
+  disabled: boolean;
+  onBusy: (active: boolean) => void;
+}) {
+  const { tr } = useLanguage();
+  const [state, setState] = useState<Rotation>();
+  const [action, setAction] = useState<"check" | "apply">();
+  const [error, setError] = useFeedback();
+  async function request(expected?: Rotation) {
+    const host = `${server.user}@${server.host}:${server.port}`;
+    if (expected && !window.confirm(tr("confirmRotation", host, expected.previous))) return;
+    const data = expected
+      ? { action: "apply", confirm: true, previous: expected.previous, next: expected.next }
+      : { action: "check" };
+    onBusy(true);
+    setAction(expected ? "apply" : "check");
+    setError("");
+    setState(undefined);
+    try {
+      setState(
+        await api<Rotation>(`/api/v1/servers/${encodeURIComponent(server.id)}/key-rotation`, {
+          method: "POST",
+          body: JSON.stringify(data),
+        }),
+      );
+    } catch (e) {
+      setError(asError(e));
+    } finally {
+      setAction(undefined);
+      onBusy(false);
+    }
+  }
+  return (
+    <div className="space-y-2 border-t border-[var(--line)] pt-3" aria-busy={!!action}>
+      <button className="j-btn j-btn-sm" disabled={disabled} onClick={() => request()}>
+        {tr(action === "check" ? "checking" : action === "apply" ? "rotatingKey" : "checkServerKey")}
+      </button>
+      {error && (
+        <p role="alert" className="text-[var(--bad)]">
+          {error}
+        </p>
+      )}
+      {state && (
+        <div role="status" className="space-y-2">
+          <p className={state.phase === "completed" ? "text-[var(--ok)]" : "text-[var(--muted)]"}>
+            {tr(
+              (
+                {
+                  ready: "rotationReady",
+                  staging: "rotationStaging",
+                  retiring: "rotationRetiring",
+                  completed: "rotationDone",
+                } as const
+              )[state.phase],
+            )}
+          </p>
+          <p>
+            {tr("rotationPrevious")} <code>{state.previous}</code>
+          </p>
+          {state.next && (
+            <p>
+              {tr("rotationNext")} <code>{state.next}</code>
+            </p>
+          )}
+          {state.phase !== "completed" && (
+            <button className="j-btn j-btn-sm j-btn-primary" disabled={disabled} onClick={() => request(state)}>
+              {tr(state.phase === "ready" ? "rotateKey" : "resumeRotation")}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type OffboardPreview = { host_key: string; key: string; pending: boolean; archives: number };
+
+export function OffboardServer({
+  api,
+  server,
+  disabled,
+  onBusy,
+  onResult,
+}: {
+  api: Api;
+  server: Server;
+  disabled: boolean;
+  onBusy: (active: boolean) => void;
+  onResult: (done: boolean) => void;
+}) {
+  const { tr } = useLanguage();
+  const [preview, setPreview] = useState<OffboardPreview>();
+  const [name, setName] = useState("");
+  const [action, setAction] = useState<"check" | "apply">();
+  const [error, setError] = useFeedback();
+  const pending = server.status === "revoking";
+  function clear() {
+    setPreview(undefined);
+    setName("");
+    setError("");
+  }
+  async function request(expected?: OffboardPreview) {
+    if (disabled || (expected && name !== server.name)) return;
+    onBusy(true);
+    clear();
+    setAction(expected ? "apply" : "check");
+    const path = `/api/v1/servers/${encodeURIComponent(server.id)}/revoke`;
+    try {
+      if (!expected) {
+        const next = await api<OffboardPreview>(path, { method: "POST", body: JSON.stringify({ action: "check" }) });
+        if (next.host_key !== server.host_key_fingerprint || next.pending !== pending) {
+          onResult(false);
+          throw new Error("revoke_changed");
+        }
+        setPreview(next);
+      } else {
+        const result = await api<{ phase: string; key: string }>(path, {
+          method: "POST",
+          body: JSON.stringify({ action: "apply", confirm: true, expected }),
+        });
+        if (result.phase !== "revoked" || result.key !== expected.key) throw new Error("revoke_changed");
+        onResult(true);
+      }
+    } catch (e) {
+      setError(asError(e));
+      if (expected) onResult(false);
+    } finally {
+      setAction(undefined);
+      onBusy(false);
+    }
+  }
+  return (
+    <div className="space-y-2 border-t border-[var(--line)] pt-3" aria-busy={!!action}>
+      {pending && (
+        <p role="status" className="text-[var(--warn)]">
+          {tr("offboardPending")}
+        </p>
+      )}
+      {!preview || preview.pending !== pending ? (
+        <button
+          className="j-btn j-btn-sm text-[var(--bad)] max-sm:min-h-11"
+          disabled={disabled}
+          onClick={() => request()}
+        >
+          {tr(
+            action === "check"
+              ? "checking"
+              : action === "apply"
+                ? "offboardWorking"
+                : pending
+                  ? "offboardResume"
+                  : "offboardCheck",
+          )}
+        </button>
+      ) : (
+        <div className="space-y-2">
+          <p>{tr("offboardImpact", preview.archives)}</p>
+          <p>
+            {tr("hostFingerprint")} <code>{preview.host_key}</code>
+          </p>
+          <p>
+            {tr("rotationPrevious")} <code>{preview.key}</code>
+          </p>
+          <label className="block space-y-1">
+            <span>{tr("offboardType", server.name)}</span>
+            <input
+              className="j-input w-full"
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <button className="j-btn j-btn-sm max-sm:min-h-11" onClick={clear}>
+              {tr("cancel")}
+            </button>
+            <button
+              className="j-btn j-btn-sm j-btn-danger max-sm:min-h-11"
+              disabled={disabled || name !== server.name}
+              onClick={() => request(preview)}
+            >
+              {tr("offboardConfirm")}
+            </button>
+          </div>
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="text-[var(--bad)]">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function ServerStorage({
   api,
   id,
@@ -104,7 +310,11 @@ export function ServerStorage({
             <p className="text-xs text-[var(--muted)]">{tr("lastSuccessfulProbe", time(server.probed_at))}</p>
           )}
           <div className="flex flex-wrap gap-2">
-            <button className="j-btn j-btn-sm" disabled={busy || !server.host_key_confirmed} onClick={check}>
+            <button
+              className="j-btn j-btn-sm"
+              disabled={busy || !server.host_key_confirmed || server.status === "revoking"}
+              onClick={check}
+            >
               {busy ? tr("checking") : tr("checkCapabilities")}
             </button>
             {server.role === "deploy" && server.status === "ready" && (admin || server.permissions?.operate) && (

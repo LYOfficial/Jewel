@@ -192,7 +192,7 @@ impl Manager {
         )?))
     }
 
-    async fn reload(&self) -> Result<()> {
+    pub(super) async fn reload(&self) -> Result<()> {
         let _lock = self.refresh.lock().await;
         let mut sites = Vec::new();
         for r in self.store.proxy_routes().await? {
@@ -201,6 +201,9 @@ impl Manager {
                 continue;
             }
             let Ok(certificate) = self.certificate(&r) else {
+                continue;
+            };
+            let Some(access) = server_revocation::access(&r.server_id) else {
                 continue;
             };
             let s = self.store.server(&r.server_id).await?;
@@ -217,6 +220,7 @@ impl Manager {
                 generation: r.generation,
                 port,
                 ssh,
+                access,
                 certificate,
             });
         }

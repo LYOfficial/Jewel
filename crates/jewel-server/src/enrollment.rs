@@ -422,7 +422,11 @@ pub(super) async fn identity(Json(target): Json<Target>) -> Response {
     }
 }
 
-fn managed(server: SshServer, ciphertext: Vec<u8>, master: MasterKey) -> SshConnectOptions {
+pub(super) fn managed(
+    server: SshServer,
+    ciphertext: Vec<u8>,
+    master: MasterKey,
+) -> SshConnectOptions {
     let context = format!("server-key:{}", server.id);
     let revision = ciphertext.clone();
     SshConnectOptions::managed(
@@ -548,7 +552,7 @@ pub(super) async fn create(
                 "服务器身份已变化，已中止登录，请重新核对。",
             )
         }
-        Err(SshClientError::Authentication) => {
+        Err(SshClientError::Authentication | SshClientError::PublicKeyRejected) => {
             return error(
                 StatusCode::BAD_GATEWAY,
                 "SSH 登录失败，请检查用户名、登录方式和凭据。",

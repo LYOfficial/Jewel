@@ -118,7 +118,23 @@ def main(base, deploy, worker, revision):
     assert usage['image_bytes'] > 0 and usage['unreferenced_images'] >= 3
     assert usage['volume_bytes'] == 0 and usage['writable_bytes'] >= 0
     assert usage['build_cache'] == dict(bytes=0, idle_bytes=0)
-    print('Engine: aggregate disk usage and empty build cache OK')
+    # The nested Engine only starts in step 14. Sample it over the same SSH
+    # capability path used by scheduled probes and compare with the full df.
+    headers = {'Content-Type': 'application/json', 'Authorization': f'Bearer {session}'}
+    endpoint = f'{base}/api/v1/servers/{deploy}/probe'
+    for attempt in range(3):
+        try:
+            with urlopen(Request(endpoint, b'{}', headers), timeout=45) as response:
+                sample = json.load(response)['node']
+            break
+        except HTTPError as exc:
+            if exc.code != 429 or attempt == 2:
+                raise
+            time.sleep(1)
+    assert sample['build_cache'] == usage['build_cache']
+    with urlopen(Request(endpoint + '-history', headers=headers), timeout=10) as response:
+        assert json.load(response)['items'][0]['build_cache'] == usage['build_cache']
+    print('Engine: aggregate disk usage, SSH cache probe and persisted empty cache OK')
     items = {c['id']: c for c in api('ps')['items']}
     assert set(items) == {app, original} and not items[original]['owner']
     assert items[app]['owner']['repo'] == 'acme/e2e-api'

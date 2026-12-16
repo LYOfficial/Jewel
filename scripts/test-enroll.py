@@ -75,7 +75,58 @@ def main(base, role, name, fingerprint):
         post('/ssh-keys', dict(entry, title='duplicate'), 409)
         request['login'] = dict(method='saved_key', key_id=saved['id'])
     assert compose(host, 'cat', path) == before
+    # Remove a separate registration before installing the real demo node.
+    # This exercises re-enrollment without disrupting the subsequent workload.
+    temporary = post('', dict(request, name=name + '-temporary'), 201)
+    prefix = '/' + temporary['id']
+    revoke = prefix + '/revoke'
+    preview = post(revoke, dict(action='check'), 200)
+    assert preview == dict(host_key=fingerprint, key=preview['key'], pending=False, archives=0)
+    assert preview['key'].startswith('SHA256:') and preview['key'] != fingerprint
+    apply = dict(action='apply', confirm=True, expected=preview)
+    post(revoke, apply, 403, os.environ['JEWEL_API_TOKEN'])
+    post(revoke, dict(apply, confirm=False), 409)
+    for stale in (dict(key=fingerprint), dict(host_key=preview['key']), dict(archives=1), dict(pending=True)):
+        assert post(revoke, dict(apply, expected=dict(preview, **stale)), 409)['error'] == 'revoke_changed'
+    original = compose(host, 'cat', path)
+    assert original.startswith(before) and ' jewel-' + temporary['id'] in original
+
+    def revocations():
+        with urlopen(base + '/metrics', timeout=10) as response:
+            values = dict(s.split() for s in response.read().decode().splitlines() if not s.startswith('#'))
+        return int(values['jewel_servers_revocations_pending'])
+
+    if role == 'worker':
+        compose(host, 'ln', path, path + '.extra')
+        try:
+            assert post(revoke, apply, 409)['error'] == 'revoke_inspect'
+            assert revocations() == 1 and compose(host, 'cat', path) == original
+            post(prefix + '/probe', {}, 409)
+            post(prefix + '/key-rotation', dict(action='check'), 409)
+            assert post(revoke, apply, 409)['error'] == 'revoke_changed'
+            apply['expected'] = post(revoke, dict(action='check'), 200)
+            assert apply['expected'] == dict(preview, pending=True)
+        finally:
+            compose(host, 'unlink', path + '.extra')
+        compose(host, 'test', '!', '-e', path + '2')
+        compose(host, 'cp', '-p', path, path + '2')
+        try:
+            assert post(revoke, apply, 409)['error'] == 'revoke_inspect'
+            assert revocations() == 1 and compose(host, 'cat', path) == before
+        finally:
+            compose(host, 'unlink', path + '2')
+    assert post(revoke, apply, 200) == dict(phase='revoked', key=preview['key'])
+    assert revocations() == 0 and compose(host, 'cat', path) == before
+    assert post(revoke, apply, 409)['error'] == 'revoke_unavailable'
+    post(prefix + '/probe', {}, 409)
+    for endpoint, field in [('bootstrap', 'servers'), ('servers', 'items')]:
+        with urlopen(Request(base + '/api/v1/' + endpoint, headers={'Authorization': 'Bearer ' + token}), timeout=10) as r:
+            assert all(s['id'] != temporary['id'] for s in json.load(r)[field])
+    if role == 'trusted':
+        post('', dict(request, role='worker', name='untrusted-alias'), 409)
     result = post('', request, 201)
+    assert result['id'] != temporary['id']
+    print(role, 'SSH offboarding: rejection, bootstrap preservation, replay denial and re-enrollment OK', file=sys.stderr)
     keys = compose(host, 'cat', path)
     assert keys.startswith(before) and keys.count(' jewel-') == 1 and ' jewel-' + result['id'] in keys
     post('', request, 409 if role == 'trusted' else 400)
@@ -89,6 +140,53 @@ def main(base, role, name, fingerprint):
     else:
         post('/ssh-keys/' + saved['id'] + '/remove', {}, 200)
         post('', request, 404)
+    rotate = '/' + result['id'] + '/key-rotation'
+
+    def pending_keys():
+        with urlopen(base + '/metrics', timeout=10) as response:
+            values = dict(s.split() for s in response.read().decode().splitlines() if not s.startswith('#'))
+        return int(values['jewel_servers_key_rotations_pending'])
+
+    post(rotate, dict(action='check'), 403, os.environ['JEWEL_API_TOKEN'])
+    state = post(rotate, dict(action='check'), 200)
+    assert set(state) == {'previous', 'next', 'phase'} and state['phase'] == 'ready' and state['next'] is None
+    assert state['previous'].startswith('SHA256:') and state['previous'] != fingerprint
+    change = dict(action='apply', confirm=True, previous=state['previous'], next=None)
+    post(rotate, dict(change, previous=fingerprint), 409)
+    post(rotate, dict(change, confirm=False), 409)
+    if role == 'worker':
+        # Break only the ownership evidence; sshd still accepts this public key.
+        compose(host, 'ln', path, path + '.extra')
+        try:
+            assert post(rotate, change, 409)['error'] == 'rotation_inspect'
+            assert post('/' + result['id'] + '/revoke', dict(action='check'), 409)['error'] == 'revoke_rotation'
+            pending = post(rotate, dict(action='check'), 200)
+            assert pending_keys() == 1
+            assert pending['previous'] == state['previous'] and pending['phase'] == 'staging'
+            assert pending['next'].startswith('SHA256:') and pending['next'] != state['previous']
+            post(rotate, change, 409)
+            change['next'] = pending['next']
+        finally:
+            compose(host, 'unlink', path + '.extra')
+        # OpenSSH also checks authorized_keys2. The retirement receipt must
+        # remain pending while the old credential is still accepted there.
+        compose(host, 'test', '!', '-e', path + '2')
+        compose(host, 'cp', '-p', path, path + '2')
+        try:
+            assert post(rotate, change, 409)['error'] == 'rotation_inspect'
+            assert post(rotate, dict(action='check'), 200) == dict(pending, phase='retiring')
+            assert pending_keys() == 1 and keys.splitlines()[-1] not in compose(host, 'cat', path)
+        finally:
+            compose(host, 'unlink', path + '2')
+    rotated = post(rotate, change, 200)
+    assert pending_keys() == 0
+    assert rotated['phase'] == 'completed' and rotated['previous'] == state['previous'] != rotated['next']
+    assert change['next'] in (None, rotated['next'])
+    post(rotate, change, 409)
+    assert post(rotate, dict(action='check'), 200) == dict(previous=rotated['next'], next=None, phase='ready')
+    current = compose(host, 'cat', path)
+    assert current.startswith(before) and current.count(' jewel-') == 1 and keys.splitlines()[-1] not in current
+    print(role, 'SSH rotation: new login, old key refused, bootstrap preserved and replay denied OK', file=sys.stderr)
     node = '/home/jewel/.jewel/bin/jewel-node'
     install = '/' + result['id'] + '/install-node'
     post(install, dict(confirm=True), 403, os.environ['JEWEL_API_TOKEN'])
@@ -117,6 +215,9 @@ def main(base, role, name, fingerprint):
     assert info['artifact_quota']['used_bytes'] == 0
     assert info['image_retention'] == 1
     assert info['docker_df'] == 1
+    assert info['cache_probe'] == 1
+    if role != 'deploy':
+        assert not info['docker'] and 'build_cache' not in info
     assert info['port_audit'] == info['proxy_verify'] == 1
     if role == 'deploy':
         assert 'workspace_cleanup' not in info

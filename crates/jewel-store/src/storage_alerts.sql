@@ -64,3 +64,32 @@ END;
 INSERT INTO notification_items(kind,resource,created_at)
     SELECT level,id,checked_at FROM artifact_pressure_v1 WHERE level IN ('artifact_low','artifact_full')
     ON CONFLICT(kind,resource) DO NOTHING;
+
+-- Only a complete exclusive-cache measurement below 8 GiB idle retires an
+-- episode. An absent Engine, older probe or failed request cannot prove GC.
+CREATE VIEW IF NOT EXISTS build_cache_pressure_v1 AS
+SELECT id,checked_at,
+    CASE WHEN typeof(total)!='integer' OR typeof(idle)!='integer' OR idle<0 OR idle>total THEN 'unknown'
+         WHEN idle>=8589934592 THEN 'cache_high' ELSE 'ok' END AS level
+FROM (SELECT s.id,h.checked_at,json_extract(h.build_cache,'$.bytes') AS total,
+             json_extract(h.build_cache,'$.idle_bytes') AS idle
+      FROM servers s JOIN probe_history h ON h.status='ready' AND h.id=(
+          SELECT id FROM probe_history WHERE server_id=s.id ORDER BY id DESC LIMIT 1)
+      WHERE s.status='ready' AND h.build_cache IS NOT NULL);
+
+CREATE TRIGGER IF NOT EXISTS notify_build_cache_v1 AFTER INSERT ON probe_history
+WHEN NEW.status='ready' AND NEW.build_cache IS NOT NULL BEGIN
+    DELETE FROM notification_items WHERE resource=NEW.server_id AND kind='cache_high'
+        AND EXISTS (SELECT 1 FROM build_cache_pressure_v1 WHERE id=NEW.server_id AND level='ok');
+    INSERT INTO notification_items(kind,resource,created_at)
+        SELECT level,id,checked_at FROM build_cache_pressure_v1 WHERE id=NEW.server_id AND level='cache_high'
+        ON CONFLICT(kind,resource) DO NOTHING;
+END;
+
+CREATE TRIGGER IF NOT EXISTS retire_build_cache_v1 AFTER DELETE ON servers BEGIN
+    DELETE FROM notification_items WHERE resource=OLD.id AND kind='cache_high';
+END;
+
+INSERT INTO notification_items(kind,resource,created_at)
+    SELECT level,id,checked_at FROM build_cache_pressure_v1 WHERE level='cache_high'
+    ON CONFLICT(kind,resource) DO NOTHING;

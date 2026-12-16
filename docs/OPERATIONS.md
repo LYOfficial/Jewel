@@ -46,6 +46,9 @@ For the isolated 16-scenario acceptance suite use a disposable Linux Docker
 host with Compose, Buildx, `sch_netem`, `flock`, Git, curl and Python 3. Run
 `JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
 The suite uses a random project name and a private `docker-container` builder.
+Before building, it pulls missing external service images (including nginx only
+for the optional comparison), retrying after 10, 30 and 60 seconds. Compose
+starts the services with `--pull never`; the nested Engine starts in step 14.
 It removes the builder and its cache after loading the two temporary images.
 It runs a privileged nested demo Engine and checks for fixture key leakage.
 On exit, including errors and HUP/INT/TERM, it takes down the entire project
@@ -630,6 +633,63 @@ the separate Git SSH listener is only for cloning and pushing repositories.
 Sign in once. The browser then requests a
 capability check. Only ready nodes run work.
 
+Enrollment and key rotation require `flock`, `awk`, GNU `find`, `sed` and
+coreutils on the SSH host. Jewel locks the `.ssh` directory, checks ownership
+and permissions and atomically replaces `authorized_keys` with a mode 0600
+file. Both must belong to the SSH user and neither may be a symlink or writable
+by group or others. The file must have one link and fit within 4 MiB including
+the new line. Avoid concurrent edits: other writers may ignore the lock.
+
+**Details → View dedicated SSH key** shows the current credential fingerprint,
+distinct from the pinned SSH host identity. A signed-in superadmin or server
+manager can confirm **Rotate dedicated key**. Trusted workers require a
+superadmin. Legacy file credentials, personal vault entries and Git SSH keys
+are outside this operation. Existing SSH sessions can remain open.
+
+If interrupted, open the same view, compare the fingerprints and select
+**Resume rotation**. The encrypted candidate survives restart. During `staging`
+the old credential is active; Jewel checks a separate login before switching.
+During `retiring` the replacement is active. Jewel refreshes deployment proxy
+routes, removes only the exact old line and requires explicit rejection of the
+old credential followed by successful login with the new one. A disconnect or
+partial authentication leaves the operation pending. If `rotation_inspect`
+appears, check ownership, duplicate or modified lines and alternate key sources
+such as `AuthorizedKeysFile` and `AuthorizedKeysCommand` on the host console.
+Keep independent console access. A database restore cannot revert remote key
+changes; reconcile credentials before resuming after a restore.
+
+`POST /api/v1/servers/{id}/key-rotation` with `{"action":"check"}` returns
+`phase`, `previous` and `next` (null before staging). To confirm, send
+`action: "apply"`, `confirm: true` and both values from the check. A stale
+confirmation returns 409. Monitor `jewel_servers_key_rotations_pending` and
+inspect `server.rotate_key` transitions and `server.key_edit` authorizations
+in the audit log. No automatic retry runs after an interruption.
+
+**Details → Check before removing server** is available to a signed-in human
+superadmin for a pinned server with a dedicated key. Finish any key rotation,
+revoke member grants, drain work and artifact uploads/copies, and resolve
+deployment bindings first. A cancelled run with no deployment retains its
+historical binding. Delete all domain bindings, including disabled ones, and
+let active proxy streams close. Check the host and key fingerprints and the
+number of archive receipts, then type the exact server name to confirm.
+
+`POST /api/v1/servers/{id}/revoke` with `{"action":"check"}` returns
+`host_key`, `key`, `pending` and `archives`. Send the complete response as
+`expected` with `action: "apply"` and `confirm: true`. The initial login must
+succeed. Before editing the exact dedicated public key line Jewel durably
+pauses the registration (`revoking`). Only explicit rejection of the key by a
+new SSH connection to the pinned host permits deletion of its encrypted key.
+If interrupted, restore connectivity, check alternate key sources and file
+permissions as for rotation, then **Resume server removal** with a fresh
+preview. Check `jewel_servers_revocations_pending` and `server.revoke` audit
+events. Do not restore an old database to resume scheduling on the host.
+
+Removal preserves the server name, host fingerprint, deployment history and
+archive receipts. Remote programs, services, files and archives remain on the
+host; plan their cleanup separately. Re-enroll under a new name. A formerly
+trusted host cannot become an ordinary worker or deployment host, or vice
+versa, by removing and re-adding its hostname or SSH host key.
+
 After the first successful check, Jewel automatically checks pinned servers
 with a dedicated key every five minutes. Legacy file-key registrations remain
 manual. Set `[probes] interval_seconds` in TOML or
@@ -663,6 +723,21 @@ Repeated failures keep the same receipt. An offline or degraded server is
 hidden from these alerts; check readiness separately. A new successful probe
 updates both alerts, retiring any condition it no longer reports. Missing disk
 measurements appear in `jewel_servers_disk_unknown`, not as low space.
+
+When the node detects a local Docker Engine, manual and scheduled probes also
+sample exclusive build cache via `GET /v1.44/system/df?type=build-cache`.
+The node limits this read to three seconds and 2 MiB. It sends only the total
+and idle bytes for records marked non-shared. The card and recent history
+distinguish an empty cache from an unavailable reading. The sample covers
+that Engine, not independent Buildx builders or other Docker contexts.
+Idle means the builder reports `InUse=false`; it does not identify the owner
+or guarantee reclaimable space. Check active builds and ownership before
+cleanup. Jewel never prunes a shared Engine's build cache during a probe.
+
+At 8 GiB or more idle, the same managers and operators get a separate
+notification. Use-only and deploy-only grants do not expose the totals.
+An unavailable measurement hides the alert but preserves read receipts.
+Only a complete reading below the threshold ends the episode.
 
 On Linux workers and trusted workers, a probe also asks updated nodes to
 reclaim abandoned Job, agent and evaluation workspaces. Each new attempt
@@ -1155,6 +1230,12 @@ Except for the gateway histogram, proxy counters and data volume, samples come f
   `jewel_servers_artifact_quota_unknown` for old nodes, invalid configuration,
   busy transfers or incomplete directory scans. These gauges count nodes;
   they do not expose byte totals or host labels.
+- `jewel_servers_build_cache_high` counts ready nodes reporting at least
+  8 GiB of idle exclusive Docker build cache. `jewel_servers_build_cache_unknown`
+  counts ready nodes that detected Docker but could not measure the cache,
+  including outdated nodes and incomplete, oversized or timed-out responses.
+  Neither includes nodes without detected Docker. Check the latest probe time
+  and the node's socket access if an expected measurement disappears.
 - `jewel_releases_retrying` counts managed deployments awaiting recovery.
   `jewel_releases_stalled` counts those with an active five-minute alert,
   including alerts read by an operator. Both are gauges persisted across restarts.

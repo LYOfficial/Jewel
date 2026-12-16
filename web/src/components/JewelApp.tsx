@@ -62,6 +62,7 @@ const WorkflowJobs = lazy(() => import("./WorkflowJobs"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
 const NodeDisk = lazy(() => import("./NodeDisk").then((m) => ({ default: m.NodeDisk })));
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
+const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
 const ServerStorage = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ServerStorage })));
 const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
 const DataDisk = lazy(() => import("./ServerAccess").then((m) => ({ default: m.DataDisk })));
@@ -4102,7 +4103,7 @@ function ServerCard({
   const result = server.last_probe ?? latest;
   const gib = (value?: number | null) =>
     value == null ? "—" : `${(value / 2 ** 30).toLocaleString(locale, { maximumFractionDigits: 2 })} GiB`;
-  const [busy, setBusy] = useState<"probe" | "install" | "check" | "apply" | null>(null);
+  const [busy, setBusy] = useState<"probe" | "install" | "check" | "apply" | "key" | null>(null);
   const [update, setUpdate] = useState<NodeUpdate>();
   const [error, setError] = useFeedback();
   async function probe(action: ProbeAction | "check" = "probe") {
@@ -4259,7 +4260,20 @@ function ServerCard({
               )}
             </div>
           )}
-          {(manage || operate) && !busy && <ProbeHistory api={api} server={server} />}
+          {manage && !!server.host_key_confirmed && (
+            <PageBoundary inline>
+              <KeyRotation
+                api={api}
+                server={server}
+                disabled={!!busy}
+                onBusy={(active) => {
+                  if (active) setError("");
+                  setBusy(active ? "key" : null);
+                }}
+              />
+            </PageBoundary>
+          )}
+          {(manage || operate) && (!busy || busy === "key") && <ProbeHistory api={api} server={server} />}
           {error && (
             <p role="alert" className="text-[var(--bad)]">
               {error}

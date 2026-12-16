@@ -227,7 +227,39 @@ pub struct Enrollment {
     line: String,
 }
 
+pub struct AuthorizedKeyEdit {
+    session: Enrollment,
+    old_line: String,
+    retire: bool,
+}
+
+impl AuthorizedKeyEdit {
+    pub async fn apply(self) -> Result<(), SshClientError> {
+        self.session
+            .run(if self.retire { "retire" } else { "stage" }, &self.old_line)
+            .await
+    }
+}
+
 impl Enrollment {
+    fn line(id: &str, dedicated: &keys::PrivateKey) -> Result<String, SshClientError> {
+        if id.is_empty()
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || dedicated.algorithm() != keys::Algorithm::Ed25519
+            || !dedicated.comment().is_empty()
+        {
+            return Err(SshError::InvalidServer.into());
+        }
+        let public = dedicated
+            .public_key()
+            .to_openssh()
+            .map_err(|_| SshClientError::Authentication)?;
+        Ok(format!(
+            "no-agent-forwarding,no-X11-forwarding,no-pty {} jewel-{id}",
+            public.trim()
+        ))
+    }
+
     pub async fn connect(
         server: SshServer,
         login: Login,
@@ -237,18 +269,7 @@ impl Enrollment {
             Login::Password(password) => Credential::Password(password),
             Login::PrivateKey(key) => Credential::Key(key),
         };
-        let public = dedicated
-            .public_key()
-            .to_openssh()
-            .map_err(|_| SshClientError::Authentication)?;
-        let line = format!(
-            "no-agent-forwarding,no-X11-forwarding,no-pty {} jewel-{}",
-            public.trim(),
-            server.id
-        );
-        if line.contains(['\n', '\r']) {
-            return Err(SshError::InvalidServer.into());
-        }
+        let line = Self::line(&server.id, dedicated)?;
         let options = SshConnectOptions {
             server,
             credential,
@@ -261,42 +282,41 @@ impl Enrollment {
     }
 
     pub async fn install(&self) -> Result<(), SshClientError> {
-        self.run(
-            br#"set -eu
-umask 077
-cd "$HOME"
-test ! -L .ssh && test ! -L .ssh/authorized_keys || exit 1
-mkdir -p .ssh
-chmod 700 .ssh
-cd .ssh
-IFS= read -r key
-touch authorized_keys
-chmod 600 authorized_keys
-printf '\n%s\n' "$key" >>authorized_keys"#,
-        )
-        .await
+        self.run("install", "").await
     }
 
     pub async fn undo(&self) -> Result<(), SshClientError> {
-        self.run(
-            br#"set -eu
-umask 077
-cd "$HOME/.ssh"
-IFS= read -r key
-file=$(mktemp ./authorized_keys.XXXXXX)
-trap 'rm -f "$file"' EXIT
-awk -v key="$key" '$0 != key' authorized_keys >"$file"
-mv "$file" authorized_keys"#,
-        )
-        .await
+        self.run("undo", "").await
     }
 
-    async fn run(&self, command: &'static [u8]) -> Result<(), SshClientError> {
+    /// Always authenticate anew. Stage via the old credential; retire only
+    /// via the independently authenticated replacement.
+    pub async fn prepare_rotation(
+        server: SshServer,
+        previous: Arc<keys::PrivateKey>,
+        next: Arc<keys::PrivateKey>,
+        retire: bool,
+    ) -> Result<AuthorizedKeyEdit, SshClientError> {
+        let old_line = Self::line(&server.id, &previous)?;
+        let login = Login::PrivateKey(if retire { next.clone() } else { previous });
+        let session = Self::connect(server, login, &next).await?;
+        Ok(AuthorizedKeyEdit {
+            session,
+            old_line,
+            retire,
+        })
+    }
+
+    async fn run(&self, action: &str, previous: &str) -> Result<(), SshClientError> {
+        const COMMAND: &[u8] = include_bytes!("authorized-keys.sh");
         tokio::time::timeout(DEADLINE, async {
             let channel = self.session.channel_open_session().await?;
-            channel.exec(true, command).await?;
+            channel.exec(true, COMMAND).await?;
             channel
-                .data_bytes(Bytes::from(format!("{}\n", self.line)))
+                .data_bytes(Bytes::from(format!(
+                    "{action}\n{}\n{previous}\n",
+                    self.line
+                )))
                 .await?;
             channel.eof().await?;
             exit_status(&mut channel.split().0).await

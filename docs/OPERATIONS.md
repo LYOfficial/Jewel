@@ -630,6 +630,38 @@ the separate Git SSH listener is only for cloning and pushing repositories.
 Sign in once. The browser then requests a
 capability check. Only ready nodes run work.
 
+Enrollment and key rotation require `flock`, `awk`, GNU `find`, `sed` and
+coreutils on the SSH host. Jewel locks the `.ssh` directory, checks ownership
+and permissions and atomically replaces `authorized_keys` with a mode 0600
+file. Both must belong to the SSH user and neither may be a symlink or writable
+by group or others. The file must have one link and fit within 4 MiB including
+the new line. Avoid concurrent edits: other writers may ignore the lock.
+
+**Details → View dedicated SSH key** shows the current credential fingerprint,
+distinct from the pinned SSH host identity. A signed-in superadmin or server
+manager can confirm **Rotate dedicated key**. Trusted workers require a
+superadmin. Legacy file credentials, personal vault entries and Git SSH keys
+are outside this operation. Existing SSH sessions can remain open.
+
+If interrupted, open the same view, compare the fingerprints and select
+**Resume rotation**. The encrypted candidate survives restart. During `staging`
+the old credential is active; Jewel checks a separate login before switching.
+During `retiring` the replacement is active. Jewel refreshes deployment proxy
+routes, removes only the exact old line and requires explicit rejection of the
+old credential followed by successful login with the new one. A disconnect or
+partial authentication leaves the operation pending. If `rotation_inspect`
+appears, check ownership, duplicate or modified lines and alternate key sources
+such as `AuthorizedKeysFile` and `AuthorizedKeysCommand` on the host console.
+Keep independent console access. A database restore cannot revert remote key
+changes; reconcile credentials before resuming after a restore.
+
+`POST /api/v1/servers/{id}/key-rotation` with `{"action":"check"}` returns
+`phase`, `previous` and `next` (null before staging). To confirm, send
+`action: "apply"`, `confirm: true` and both values from the check. A stale
+confirmation returns 409. Monitor `jewel_servers_key_rotations_pending` and
+inspect `server.rotate_key` transitions and `server.key_edit` authorizations
+in the audit log. No automatic retry runs after an interruption.
+
 After the first successful check, Jewel automatically checks pinned servers
 with a dedicated key every five minutes. Legacy file-key registrations remain
 manual. Set `[probes] interval_seconds` in TOML or

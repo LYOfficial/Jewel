@@ -65,7 +65,9 @@ mod releases;
 pub use releases::{ManagedRelease, PortReport, RelayUpdate, ReleaseOutcome, ReleasePolicy};
 mod reviewer;
 mod server_access;
+mod server_rotation;
 pub use server_access::ServerGrant;
+pub use server_rotation::ServerRotation;
 mod schedules;
 mod ssh_keys;
 mod task_runs;
@@ -343,6 +345,7 @@ pub struct ActivityCounts {
     pub finished: i64,
     pub succeeded: i64,
     pub servers: i64,
+    pub pending_key_rotations: i64,
     pub ready: i64,
     pub disk_unknown: i64,
     pub disk_low: i64,
@@ -743,6 +746,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS import_items (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES import_jobs(id), source_url TEXT NOT NULL, target_owner TEXT NOT NULL, target_name TEXT NOT NULL, state TEXT NOT NULL, error TEXT, UNIQUE(job_id, source_url))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0, host_key_fingerprint TEXT NOT NULL DEFAULT '', labels TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 1)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_keys (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, ciphertext BLOB NOT NULL)").execute(&pool).await?;
+        server_rotation::migrate(&pool).await?;
         // Never promote a legacy free-form role string to an enrolled trusted host.
         sqlx::query("CREATE TABLE IF NOT EXISTS trusted_workers (server_id TEXT PRIMARY KEY REFERENCES server_keys(server_id) ON DELETE CASCADE, fingerprint TEXT NOT NULL UNIQUE, enrolled_by TEXT NOT NULL REFERENCES users(id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_probes (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, last_probe TEXT NOT NULL, probed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
@@ -1034,6 +1038,7 @@ impl Store {
         }
         for (table, column, query) in [
             ("server_keys", "ciphertext", "SELECT 'server-key:'||server_id, ciphertext FROM server_keys LIMIT 1"),
+            ("server_rotations", "other_key", "SELECT 'server-key:'||server_id, other_key FROM server_rotations LIMIT 1"),
             ("personal_ssh_keys", "ciphertext", "SELECT 'personal-ssh:'||user_id||':'||id, ciphertext FROM personal_ssh_keys LIMIT 1"),
             ("oauth_clients", "secret", "SELECT 'oauth:'||provider||':'||client_id, secret FROM oauth_clients LIMIT 1"),
             ("import_queue", "secret", "SELECT job_id, secret FROM import_queue LIMIT 1"),
@@ -1086,6 +1091,7 @@ impl Store {
                          count(*) FILTER (WHERE state IN ('succeeded','failed','rolled_back')) finished FROM deployments)
              CROSS JOIN (SELECT count(*) retrying_releases, count(*) FILTER (WHERE alerted) stalled_releases FROM release_retries)
              CROSS JOIN (SELECT count(*) interrupted_releases FROM run_releases WHERE phase='inspection')
+             CROSS JOIN (SELECT count(*) pending_key_rotations FROM server_rotations)
              CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE status='ready') ready,
                          count(*) FILTER (WHERE status='ready' AND disk='unknown') disk_unknown,
                          count(*) FILTER (WHERE status='ready' AND disk IN ('disk_low','disk_critical')) disk_low,

@@ -1776,6 +1776,11 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
     page.set_viewport_size(dict(width=1440, height=900))
     page.get_by_role('main').get_by_role('link', name=m['serverPool'], exact=True).click()
     expect(page.get_by_role('meter')).to_have_attribute('aria-valuenow', '0')
+    card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='legacy', exact=True))
+    card.get_by_role('button', name=m['details'], exact=True).click()
+    expect(card.get_by_role('heading', name=m['probeHistory'])).to_be_visible()
+    expect(card.get_by_role('button', name=m['checkServerKey'])).to_have_count(0)
+    expect(card.get_by_role('button', name=m['checkNodeUpdate'])).to_have_count(0)
     page.go_back()
     expect(page.get_by_role('heading', name=m['probeHistory'])).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -2210,6 +2215,12 @@ def exercise(directory, admin, password, browser):
     api('servers/' + target + '/probe-history', token=manager, status=403)
     api('servers/' + worker + '/install-node', dict(confirm=True), user, 403)
     update = 'servers/' + worker + '/node-update'
+    rotation = 'servers/' + worker + '/key-rotation'
+    for actor in (user, static):
+        api(rotation, dict(action='check'), actor, 403)
+        api(rotation, dict(action='apply', confirm=True, previous='SHA256:test'), actor, 403)
+    assert api(rotation, dict(action='check'), manager, 409)['error'] == 'rotation_unavailable'
+    api('servers/' + target + '/key-rotation', dict(action='check'), manager, 403)
     for actor in (user, static):
         api(update, dict(action='check'), actor, 403)
         api(update, dict(action='apply', confirm=True, installed_sha256='a'*64, bundled_sha256='b'*64), actor, 403)
@@ -2597,6 +2608,51 @@ def exercise(directory, admin, password, browser):
             expect(apply).to_have_count(0)
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     print('Mobile node comparison, cancel, confirmation, stale state, storage, rollback and inspection OK')
+    key_url = base + '/api/v1/servers/' + host + '/key-rotation'
+    check_key = card.get_by_role('button', name=m['checkServerKey'])
+    check_key.click()
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['rotation_unavailable'])
+    fingerprints = dict(previous='SHA256:' + 'A' * 43, next='SHA256:' + 'B' * 43)
+    phase = 'ready'
+    rotations = []
+
+    def key_response(route):
+        rotations.append(route.request.post_data_json)
+        if rotations[-1]['action'] == 'check':
+            route.fulfill(json=dict(phase=phase, previous=fingerprints['previous'],
+                                    next=None if phase == 'ready' else fingerprints['next']))
+        elif phase == 'ready':
+            route.fulfill(status=502, json=dict(error='rotation_pending'))
+        else:
+            route.fulfill(json=dict(phase='completed', **fingerprints))
+
+    page.route(key_url, key_response)
+    check_key.click()
+    rotate = card.get_by_role('button', name=m['rotateKey'])
+    page.once('dialog', lambda dialog: dialog.dismiss())
+    rotate.click()
+    assert rotations == [dict(action='check')]
+    page.once('dialog', lambda dialog: dialog.accept())
+    rotate.click()
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['rotation_pending'])
+    expect(rotate).to_have_count(0)
+    assert rotations[-1] == dict(action='apply', confirm=True, previous=fingerprints['previous'], next=None)
+    for next_phase, message in [('staging', 'rotationStaging'), ('retiring', 'rotationRetiring')]:
+        phase = next_phase
+        check_key.click()
+        for locale in ('en', 'zh-TW', 'zh-CN'):
+            page.locator('select:has(option[value="zh-TW"])').select_option(locale)
+            messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+            expect(card.get_by_text(messages[message], exact=True)).to_be_visible()
+            expect(card.get_by_text(fingerprints['next'], exact=True)).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.once('dialog', lambda dialog: dialog.accept())
+    card.get_by_role('button', name=m['resumeRotation']).click()
+    expect(card.get_by_text(m['rotationDone'])).to_be_visible()
+    expect(card.get_by_role('button', name=m['resumeRotation'])).to_have_count(0)
+    assert rotations[-1] == dict(action='apply', confirm=True, **fingerprints)
+    page.unroute(key_url, key_response)
+    print('Mobile dedicated SSH key: legacy refusal, cancel, pending, trilingual resume and fingerprints OK')
     # Keep the last good sample visible through a failed check. Older samples
     # have no total; a missing cleanup response must not read as zero errors.
     gib = 2**30

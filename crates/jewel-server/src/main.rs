@@ -78,6 +78,7 @@ mod releases;
 mod reviewer;
 mod schedules;
 mod server_access;
+mod server_rotation;
 mod workflow_checks;
 mod workflow_dispatch;
 mod workflow_values;
@@ -449,6 +450,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/identity", post(enrollment::identity))
         .route("/api/v1/servers/{id}/probe", post(probes::manual))
+        .route(
+            "/api/v1/servers/{id}/key-rotation",
+            post(server_rotation::handle),
+        )
         .route("/api/v1/servers/{id}/probe-history", get(probes::history))
         .route(
             "/api/v1/servers/{id}/install-node",

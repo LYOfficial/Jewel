@@ -192,7 +192,7 @@ impl Manager {
         )?))
     }
 
-    async fn reload(&self) -> Result<()> {
+    pub(super) async fn reload(&self) -> Result<()> {
         let _lock = self.refresh.lock().await;
         let mut sites = Vec::new();
         for r in self.store.proxy_routes().await? {

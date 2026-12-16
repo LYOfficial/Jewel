@@ -66,9 +66,10 @@ pub(super) async fn manual(
 async fn measure(options: SshConnectOptions, worker: bool) -> Result<(Value, Value), ProbeFailure> {
     let mut session = NodeSession::connect(options).await.map_err(|e| match e {
         SshClientError::FingerprintMismatch { .. } => ProbeFailure::Identity,
-        SshClientError::Key(_) | SshClientError::Authentication | SshClientError::Decryption => {
-            ProbeFailure::Credentials
-        }
+        SshClientError::Key(_)
+        | SshClientError::Authentication
+        | SshClientError::PublicKeyRejected
+        | SshClientError::Decryption => ProbeFailure::Credentials,
         SshClientError::Timeout => ProbeFailure::Timeout,
         _ => ProbeFailure::Connection,
     })?;

@@ -121,6 +121,11 @@ pub(super) async fn scrape(
         ),
         ("servers", "gauge", s.servers),
         ("servers_ready", "gauge", s.ready),
+        (
+            "servers_key_rotations_pending",
+            "gauge",
+            s.pending_key_rotations,
+        ),
         ("servers_disk_unknown", "gauge", s.disk_unknown),
         ("servers_disk_low", "gauge", s.disk_low),
         ("servers_disk_critical", "gauge", s.disk_critical),

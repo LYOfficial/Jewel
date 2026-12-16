@@ -17,6 +17,90 @@ type Sample = DiskSample & {
 };
 type History = { items: Sample[]; interval_seconds: number };
 
+type Rotation = { phase: "ready" | "staging" | "retiring" | "completed"; previous: string; next: string | null };
+
+export function KeyRotation({
+  api,
+  server,
+  disabled,
+  onBusy,
+}: {
+  api: Api;
+  server: Server;
+  disabled: boolean;
+  onBusy: (active: boolean) => void;
+}) {
+  const { tr } = useLanguage();
+  const [state, setState] = useState<Rotation>();
+  const [action, setAction] = useState<"check" | "apply">();
+  const [error, setError] = useFeedback();
+  async function request(expected?: Rotation) {
+    const host = `${server.user}@${server.host}:${server.port}`;
+    if (expected && !window.confirm(tr("confirmRotation", host, expected.previous))) return;
+    const data = expected
+      ? { action: "apply", confirm: true, previous: expected.previous, next: expected.next }
+      : { action: "check" };
+    onBusy(true);
+    setAction(expected ? "apply" : "check");
+    setError("");
+    setState(undefined);
+    try {
+      setState(
+        await api<Rotation>(`/api/v1/servers/${encodeURIComponent(server.id)}/key-rotation`, {
+          method: "POST",
+          body: JSON.stringify(data),
+        }),
+      );
+    } catch (e) {
+      setError(asError(e));
+    } finally {
+      setAction(undefined);
+      onBusy(false);
+    }
+  }
+  return (
+    <div className="space-y-2 border-t border-[var(--line)] pt-3" aria-busy={!!action}>
+      <button className="j-btn j-btn-sm" disabled={disabled} onClick={() => request()}>
+        {tr(action === "check" ? "checking" : action === "apply" ? "rotatingKey" : "checkServerKey")}
+      </button>
+      {error && (
+        <p role="alert" className="text-[var(--bad)]">
+          {error}
+        </p>
+      )}
+      {state && (
+        <div role="status" className="space-y-2">
+          <p className={state.phase === "completed" ? "text-[var(--ok)]" : "text-[var(--muted)]"}>
+            {tr(
+              (
+                {
+                  ready: "rotationReady",
+                  staging: "rotationStaging",
+                  retiring: "rotationRetiring",
+                  completed: "rotationDone",
+                } as const
+              )[state.phase],
+            )}
+          </p>
+          <p>
+            {tr("rotationPrevious")} <code>{state.previous}</code>
+          </p>
+          {state.next && (
+            <p>
+              {tr("rotationNext")} <code>{state.next}</code>
+            </p>
+          )}
+          {state.phase !== "completed" && (
+            <button className="j-btn j-btn-sm j-btn-primary" disabled={disabled} onClick={() => request(state)}>
+              {tr(state.phase === "ready" ? "rotateKey" : "resumeRotation")}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ServerStorage({
   api,
   id,

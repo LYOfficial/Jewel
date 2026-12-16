@@ -468,6 +468,13 @@ SQLite persists Unix seconds; the dispatcher and worker use monotonic clocks
 for the remaining execution time. Expiry is enforced on writes even before
 the scheduler's next sweep. Check the Run's job details for both limits.
 
+To check the merged result, commit a workflow with `on: jewel.merged` to
+the default branch **before** the change to test. As a superadmin, enable
+post-merge checks when dispatching the agent. Open the Run's workflow jobs
+and expand an entry to verify the full merge ID and logs. The PR can use
+`pull_request` checks independently. Deployment may start before these
+jobs finish; require manual deployment approval to review results first.
+
 Server details show the last **successful** measurement and its timestamp,
 even when the server is currently offline. CPU parallelism is the estimate
 available to the node process. Linux memory is `/proc/meminfo` `MemTotal`,

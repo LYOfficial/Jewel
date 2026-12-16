@@ -187,7 +187,9 @@ bind_release "$run_id"
 base=$(git -C "$demo_dir" rev-parse HEAD)
 dispatch() {
   run_api="$BASE_URL/api/v1/runs/$1"
-  if [ "${2:-}" = checks ]; then
+  if [ "${2:-}" = both ]; then
+    curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d '{"auto_checks":true,"post_merge_checks":true}' "$run_api/dispatch"
+  elif [ "${2:-}" = checks ]; then
     curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d '{"auto_checks":true}' "$run_api/dispatch"
   else
     curl -fsS -H "Authorization: Bearer $session" -X POST "$run_api/dispatch"
@@ -248,7 +250,7 @@ test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: applicatio
 confirm_pool "$run_id"
 echo "[6/16] dispatch the Agent on the worker and verify branch and PR publication"
 python3 scripts/test-publication.py arm "$run_id"
-dispatch "$run_id" checks
+dispatch "$run_id" both
 guide coder
 echo "[7/16] wait for independent reviewer rejection, rework and approval"
 python3 scripts/test-publication.py recover "$run_id"
@@ -484,6 +486,24 @@ check_service() {
 }
 check_service
 
+# The same definition ran before merge. Its second graph must be independent,
+# secret-free and pinned to the actual merge, not the reviewed source.
+jobs=$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/jobs" | python3 -c 'import json,sys
+v=json.load(sys.stdin); assert v.get("post_merge_discovery")=="matched",v
+rows=[j for j in v["items"] if j.get("merge_oid")]
+assert len(rows)==3 and all(j["merge_oid"]==sys.argv[1] and j["trust_level"]=="postsubmit" for j in rows)
+assert sum(bool(json.loads(j["needs"])) for j in rows)==1
+print(json.dumps(dict(items=sorted(rows,key=lambda j:bool(json.loads(j["needs"])) ))))' "$revision")
+for index in 0 1 2; do
+  wait_job "$index"
+  test "$(printf '%s' "$job" | json_field '["merge_oid"]')" = "$revision"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$revision" "$index"
+done
+check_matrix_results
+echo "jewel.merged: verified independent SSH matrix and dependent report on $revision"
+
 postsubmit=$(python3 - "$revision" "$worker_id" <<'PY'
 import json, sys
 workflow = '''name: Postsubmit
@@ -712,7 +732,7 @@ PY
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
-assert values["jewel_jobs_total"]=="6" and values["jewel_deployments_total"]=="2", values
+assert values["jewel_jobs_total"]=="9" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values

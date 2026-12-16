@@ -206,7 +206,8 @@ impl Store {
         actor: &str,
         delegated: bool,
     ) -> Result<(), StoreError> {
-        self.dispatch_agent(run, actor, delegated, false).await
+        self.dispatch_agent(run, actor, delegated, false, false)
+            .await
     }
 
     pub async fn dispatch_agent(
@@ -215,7 +216,11 @@ impl Store {
         actor: &str,
         delegated: bool,
         auto_checks: bool,
+        post_merge_checks: bool,
     ) -> Result<(), StoreError> {
+        if delegated && post_merge_checks {
+            return Err(StoreError::Forbidden);
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if delegated {
             super::server_access::check_run_server(&mut tx, run, actor, None, false).await?;
@@ -252,11 +257,25 @@ impl Store {
         {
             return Err(StoreError::Forbidden);
         }
+        if post_merge_checks
+            && sqlx::query(
+                "INSERT INTO merge_check_subscriptions(run_id,actor)
+            SELECT ?,id FROM users WHERE id=? AND is_superadmin AND kind='human'",
+            )
+            .bind(run)
+            .bind(actor)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                != 1
+        {
+            return Err(StoreError::Forbidden);
+        }
         Self::transition_in(
             &mut tx,
             run,
             RunState::Queued,
-            &json!({"kind":"agent.queued","actor":actor,"auto_checks":auto_checks}).to_string(),
+            &json!({"kind":"agent.queued","actor":actor,"auto_checks":auto_checks,"post_merge_checks":post_merge_checks}).to_string(),
         )
         .await?;
         tx.commit().await?;

@@ -2930,7 +2930,13 @@ async fn list_run_jobs(
     auth: server_access::Session,
 ) -> impl IntoResponse {
     match store.visible_jobs(&id, server_access::member(&auth)).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Ok((items, discovery)) => {
+            let mut result = json!({"items":items});
+            if let Some(outcome) = discovery {
+                result["post_merge_discovery"] = outcome.into();
+            }
+            Json(result).into_response()
+        }
         Err(error) => store_error(error),
     }
 }
@@ -2994,8 +3000,8 @@ fn workflow_rows(
     pin: Option<(&jewel_store::CheckSource, &str)>,
 ) -> Result<Vec<WorkflowRow>, String> {
     let mut plan = build_job_plan(workflow).map_err(|e| e.to_string())?;
-    if let Some((check, run)) = pin {
-        workflow_checks::pin_plan(&mut plan, check, run).map_err(|e| e.to_string())?;
+    if let Some((check, branch)) = pin {
+        workflow_checks::pin_plan(&mut plan, check, branch).map_err(|e| e.to_string())?;
     }
     if plan.is_empty() {
         return Err("empty workflow".into());

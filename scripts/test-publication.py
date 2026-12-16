@@ -115,14 +115,17 @@ assert reviews == [(e['pr_id'], e['revision'], e['checkpoint']) for e in resolve
 deadline = time.monotonic() + 45
 while time.monotonic() < deadline:
     records = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE event LIKE '%workflow.%'")]
-    receipts = [e for e in records if e.get('event') == 'workflow.discovery' and e['publication'] == resolved[1]['attempt']]
+    receipts = [e for e in records if e.get('event') == 'workflow.discovery'
+                and e.get('trigger') == 'pull_request' and e['publication'] == resolved[1]['attempt']]
     if receipts:
         break
     time.sleep(.2)
 receipt, = receipts
 assert receipt['outcome'] == 'matched' and receipt['source_oid'] == reviews[1][1], receipt
 actor, = db.execute('SELECT actor FROM check_subscriptions WHERE run_id=?', (run,)).fetchone()
-request, = [e for e in records if e.get('event') == 'workflow.requested' and e['run_id'] == run]
+request, = [e for e in records if e.get('event') == 'workflow.requested'
+            and e.get('trigger') == 'pull_request' and e['run_id'] == run]
+assert db.execute('SELECT actor,attempt,due FROM merge_check_subscriptions WHERE run_id=?', (run,)).fetchone() == (actor,None,None)
 assert actor == receipt['actor'] == request['actor'] and request['check']['publication'] == receipt['publication']
 assert request['check']['target_oid'] == receipt['target_oid'] != reviews[0][1]
 assert db.execute('SELECT count(*) FROM workflow_checks WHERE pr_id=? AND source_oid=?', reviews[1][:2]).fetchone() == (3,)

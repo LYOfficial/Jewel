@@ -22,6 +22,7 @@ pub(super) mod workspace;
 #[serde(default, deny_unknown_fields)]
 pub(super) struct DispatchOptions {
     auto_checks: bool,
+    post_merge_checks: bool,
 }
 
 pub(super) async fn dispatch(
@@ -45,6 +46,7 @@ pub(super) async fn dispatch(
             &actor.user.id,
             !actor.is_superadmin,
             options.auto_checks,
+            options.post_merge_checks,
         )
         .await
         .map_err(store_error)?;

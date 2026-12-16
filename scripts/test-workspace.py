@@ -199,7 +199,8 @@ finally:
     compose('mock-llm', 'rm', '-f', '/tmp/handoff')
 
 verify_publication(base, returned)
-assert not api(run + '/jobs')['items'] and not events_of('agent.queued')[0]['auto_checks']
+queued = events_of('agent.queued')[0]
+assert not api(run + '/jobs')['items'] and not queued['auto_checks'] and not queued['post_merge_checks']
 print('Human Git parent, private checkout, fresh attempt, combined review and single publication OK')
 
 
@@ -254,6 +255,7 @@ def browser_handoff(browser, account):
     toggle = page.get_by_role('checkbox', name=messages['autoChecks'])
     expect(toggle).not_to_be_checked()
     toggle.check()
+    expect(page.get_by_role('checkbox', name=messages['postMergeChecks'])).not_to_be_checked()
     with page.expect_response(endpoint + '/dispatch') as dispatched:
         button('dispatchAgent').click()
     assert dispatched.value.status == 202 and dispatched.value.request.post_data_json == dict(auto_checks=True)

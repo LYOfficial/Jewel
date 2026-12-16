@@ -786,12 +786,15 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     api(permissions, grant(alice, can_use=True), admin)
     auto = api(f'tasks/{task}/runs', {}, user, 201)['id']
     dispatch = f'runs/{auto}/dispatch'
-    for invalid in [dict(auto_checks='true'), dict(auto_checks=True, actor=alice)]:
+    for invalid in [dict(auto_checks='true'), dict(auto_checks=True, actor=alice), dict(post_merge_checks=1)]:
         api(dispatch, invalid, user, 422)
+    api(dispatch, dict(auto_checks=True, post_merge_checks=True), user, 403)
+    api(dispatch, dict(post_merge_checks=True), fixture['STATIC'], 403)
     page.goto(base + '/#/run/' + auto)
     page.reload()
     toggle = page.get_by_role('checkbox', name=m['autoChecks'])
     expect(toggle).not_to_be_checked()
+    expect(page.get_by_role('checkbox', name=m['postMergeChecks'])).to_have_count(0)
     toggle.check()
     panels = page.locator('.j-run-panels')
     expect(panels).to_be_visible()
@@ -904,6 +907,95 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     print('Opt-in dispatch, stale publication, revoked grant, automatic matrix and discovery polling OK')
     print('Aggregate instance and byte budgets, invalid definitions and bounded Git retries OK')
     print('PR checks: current pair, retained review, trilingual matrix results, exact log link and revoked access OK')
+
+
+def check_post_merge(directory, base, admin_page, admin, user, task):
+    work = directory / 'seed'
+    repo = directory / 'repos/alice/demo.git'
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', work, '-c', 'user.name=Demo',
+                                        '-c', 'user.email=test@example.org', *args], text=True).strip()
+
+    # Replace the previous limit fixtures with one definition and prove a PR
+    # cannot select a different command for its own merge event.
+    git('fetch', '-q', repo, 'main')
+    git('checkout', '-q', '--detach', 'FETCH_HEAD')
+    git('rm', '-qr', '.github/workflows')
+    path = '.jewel/workflows/after.yml'
+    (work / path).parent.mkdir(exist_ok=True)
+    workflow = 'on: jewel.merged\njobs:\n  verify-merged:\n    steps:\n      - uses: actions/checkout@v7\n      - run: echo original\n'
+    (work / path).write_text(workflow, encoding='utf8')
+    git('add', path)
+    git('commit', '-qm', 'Check merges')
+    git('push', '-q', repo, 'HEAD:refs/heads/main')
+    target = git('rev-parse', 'HEAD')
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    endpoint = 'runs/' + run
+    page = admin_page.context.new_page()
+    page.goto(base + '/#/run/' + run)
+    toggle = page.get_by_role('checkbox', name=m['postMergeChecks'])
+    expect(toggle).not_to_be_checked()
+    toggle.check()
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_role('checkbox', name=messages['postMergeChecks'])).to_be_checked()
+        expect(page.get_by_role('checkbox', name=messages['autoChecks'])).not_to_be_checked()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with page.expect_response(base + '/api/v1/' + endpoint + '/dispatch') as accepted:
+        page.get_by_role('button', name=m['dispatchAgent']).click()
+    assert accepted.value.status == 202 and accepted.value.request.post_data_json == dict(auto_checks=False, post_merge_checks=True)
+    branch = 'agent/' + run
+    (work / path).write_text(workflow.replace('original', 'replacement'), encoding='utf8')
+    git('commit', '-qam', 'Update workflow')
+    git('push', '-q', repo, 'HEAD:refs/heads/' + branch)
+    source = git('rev-parse', 'HEAD')
+    pr = secrets.token_hex(16)
+    url = 'pull-requests/' + pr
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        # Only synthesize the absent worker's publication. Review, Git merge,
+        # version recording, discovery and job planning use the real server.
+        with db:
+            db.execute('''INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch)
+                          SELECT ?,repository_id,title,'',?,'main' FROM tasks WHERE id=?''', (pr, branch, task))
+            db.execute("UPDATE runs SET state='Reviewing' WHERE id=?", (run,))
+            db.execute("UPDATE agent_dispatch SET phase='review',pr_id=? WHERE run_id=?", (pr, run))
+            db.execute('''CREATE TRIGGER hold_discovery AFTER UPDATE OF attempt ON merge_check_subscriptions
+                          BEGIN UPDATE merge_check_subscriptions SET due='2099-01-01' WHERE run_id=NEW.run_id; END''')
+        api(url + '/reviews', dict(source_oid=source, target_oid=target, decision='approve'), admin, 201)
+        assert api(endpoint + '/jobs', token=admin) == dict(items=[])
+        api(url + '/merge', {}, admin)
+        assert api(endpoint + '/jobs', token=admin) == dict(items=[], post_merge_discovery='pending')
+        git('fetch', '-q', repo, 'main')
+        git('checkout', '-q', '--detach', 'FETCH_HEAD')
+        merge = git('rev-parse', 'HEAD')
+        assert git('show', '-s', '--format=%P', 'HEAD') == target + ' ' + source
+        git('commit', '--allow-empty', '-qm', 'Later version')
+        git('push', '-q', repo, 'HEAD:refs/heads/main', ':refs/heads/' + branch)
+        page.reload()
+        expect(page.get_by_text(m['discoveringChecks'], exact=True)).to_be_visible()
+        with db:
+            db.execute('DROP TRIGGER hold_discovery')
+            db.execute('UPDATE merge_check_subscriptions SET due=CURRENT_TIMESTAMP WHERE run_id=?', (run,))
+        check = page.get_by_role('button').filter(has_text='verify-merged')
+        expect(check).to_contain_text(merge[:8], timeout=20000)
+        check.click()
+        expect(page.locator('code').filter(has_text=merge)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        page.close()
+        result = api(endpoint + '/jobs', token=admin)
+        assert result['post_merge_discovery'] == 'matched'
+        job, = result['items']
+        assert job['merge_oid'] == merge and job['trust_level'] == 'postsubmit'
+        assert job['workflow_name'] == path and 'original' in job['commands'] and 'replacement' not in job['commands']
+        assert json.loads(job['commands'])[:2] == [['__jewel_checkout__', 'main', '', 'pinned'], ['git', 'checkout', '--detach', merge]]
+        assert api(endpoint + '/jobs', token=user) == dict(items=[])
+        assert not api(url + '/checks', token=admin)['items']
+        api('jobs/' + job['id'] + '/execute', dict(argv=['true']), admin, 409)
+        api('jobs/' + job['id'] + '/logs', token=user, status=403)
+    print('Post-merge workflow: admin opt-in, target definition, deleted source, advanced main, exact commit and mobile receipt OK')
 
 
 def check_notifications(directory, base, member, admin, user, manager, run, extra, job):
@@ -1459,6 +1551,7 @@ def exercise(directory, admin, password, browser):
     api(deploy_permissions, grant(alice, deploy=True), admin)
     check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id, page)
     check_repository_checks(directory, base, member, admin, user, manager, task, permissions, grant, alice)
+    check_post_merge(directory, base, page, admin, user, task)
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.

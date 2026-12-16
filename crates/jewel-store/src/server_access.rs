@@ -161,11 +161,21 @@ impl Store {
         &self,
         run: &str,
         member: Option<&AuthUserRecord>,
-    ) -> Result<Vec<super::JobRecord>, StoreError> {
-        let Some(user) = member else {
-            return self.jobs_for_run(run).await;
-        };
-        Ok(sqlx::query_as("SELECT * FROM authorized_jobs WHERE run_id=? AND delegated_by=? ORDER BY created_at,job_key").bind(run).bind(&user.user.id).fetch_all(&self.pool).await?)
+    ) -> Result<(Vec<super::JobRecord>, Option<String>), StoreError> {
+        if let Some(user) = member {
+            let jobs = sqlx::query_as("SELECT * FROM authorized_jobs WHERE run_id=? AND delegated_by=? ORDER BY created_at,job_key").bind(run).bind(&user.user.id).fetch_all(&self.pool).await?;
+            return Ok((jobs, None));
+        }
+        // Read the receipt first: a finished discovery must never accompany
+        // an empty, pre-discovery snapshot of its committed jobs.
+        let discovery = sqlx::query_scalar(
+            "SELECT coalesce(outcome,'pending') FROM merge_check_subscriptions
+            WHERE run_id=? AND attempt IS NOT NULL",
+        )
+        .bind(run)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok((self.jobs_for_run(run).await?, discovery))
     }
 
     pub async fn visible_models(

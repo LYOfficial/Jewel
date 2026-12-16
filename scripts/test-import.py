@@ -216,7 +216,8 @@ def exercise(directory, admin):
     assert Forge.attempts[('api.github.com', '/repos/writer/one/issues')] == 1
     with sqlite3.connect(directory / 'jewel.db') as db:
         for table in ['import_queue', 'import_pages', 'tasks', 'runs', 'jobs', 'reviews', 'deployments',
-                      'notification_items', 'check_subscriptions', 'pending_checks', 'workflow_checks']:
+                      'notification_items', 'check_subscriptions', 'pending_checks', 'workflow_checks',
+                      'merge_check_subscriptions', 'merge_check_jobs']:
             assert db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0, table
         assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 4
     db.close()

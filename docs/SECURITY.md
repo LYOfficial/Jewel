@@ -77,6 +77,11 @@ secrets. The offline OAuth and import fixtures check their own credentials.
   user, PID, network, IPC and UTS namespaces, a read-only runtime, a private
   temporary filesystem and the attempt directory. Resource limits apply per
   process or user, not as an aggregate memory or disk quota per attempt.
+* Only a signed-in human superadmin can opt into `jewel.merged` on a new
+  agent Run. Enqueue rechecks the subscription, administrator role, merge
+  attempt and all three commits. Plans come from the target before merge;
+  the checked-out tree can still execute code from the PR. These jobs use
+  the same offline sandbox without secrets. They do not gate deployment.
 * Grants are per host and human account, denied by default. Grant changes and
   audit entries commit together. Delegated execution requires a personal repository
   and is checked again at dispatch and before starting a release. Grants control

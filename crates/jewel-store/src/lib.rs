@@ -59,7 +59,7 @@ mod workflow_checks;
 pub use reviewer::ReviewClaim;
 pub use ssh_keys::PersonalKey;
 pub use task_runs::TaskPreview;
-pub use workflow_checks::{CheckSource, PendingCheck, WorkflowCheck};
+pub use workflow_checks::{CheckSource, MergeCheck, PendingCheck, WorkflowCheck};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -355,6 +355,9 @@ pub struct DeploymentRecord<RunId = String> {
 pub struct JobRecord {
     pub id: String,
     pub run_id: String,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_oid: Option<String>,
     pub workflow_name: String,
     pub job_key: String,
     pub needs: String,
@@ -2662,20 +2665,20 @@ impl Store {
     }
 
     pub async fn job(&self, id: &str) -> Result<JobRecord, StoreError> {
-        sqlx::query_as("SELECT * FROM jobs WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(StoreError::NotFound)
+        sqlx::query_as(
+            "SELECT j.*,m.merge_oid FROM jobs j LEFT JOIN merge_check_jobs c ON c.job_id=j.id
+            LEFT JOIN merge_revisions m ON m.pr_id=c.pr_id WHERE j.id=?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)
     }
 
     pub async fn jobs_for_run(&self, run_id: &str) -> Result<Vec<JobRecord>, StoreError> {
-        Ok(
-            sqlx::query_as("SELECT * FROM jobs WHERE run_id = ? ORDER BY created_at, job_key")
-                .bind(run_id)
-                .fetch_all(&self.pool)
-                .await?,
-        )
+        Ok(sqlx::query_as("SELECT j.*,m.merge_oid FROM jobs j LEFT JOIN merge_check_jobs c ON c.job_id=j.id
+            LEFT JOIN merge_revisions m ON m.pr_id=c.pr_id WHERE j.run_id=? ORDER BY j.created_at,j.job_key")
+            .bind(run_id).fetch_all(&self.pool).await?)
     }
 
     // Filter before LIMIT: an unavailable label or blocked dependency must not stall other jobs.
@@ -5488,6 +5491,187 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merged_checks_require_a_committed_merge_and_live_admin_subscription(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store
+            .set_repository_models("acme", "api", "model", None, "admin")
+            .await?;
+        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1),('reader','reader','Reader',0)")
+            .execute(store.pool()).await?;
+        store.create_run("run", "task").await?;
+        for delegated in [true, false] {
+            assert!(matches!(
+                store
+                    .dispatch_agent("run", "reader", delegated, false, true)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert_eq!(store.run("run").await?.state, "Created");
+        }
+        store
+            .dispatch_agent("run", "admin", false, false, true)
+            .await?;
+        let claim = store.claim_agent().await?.unwrap();
+        publish_fixture(&store, &claim, "source", "checkpoint").await?;
+        let pr = store.pull_requests().await?.pop().unwrap().id;
+        store
+            .create_review(
+                "approval",
+                &CreateReviewInput {
+                    pull_request_id: &pr,
+                    reviewer_id: "admin",
+                    decision: "approve",
+                    source_oid: "source",
+                    target_oid: "base",
+                    body: "",
+                },
+            )
+            .await?;
+        let paths = empty_paths();
+        let reserve = || {
+            store.prepare_checked(&pr, "source", "base", None, &paths, || {
+                Ok(PreparedMerge {
+                    tree_oid: "tree".into(),
+                    merge_oid: "merged".into(),
+                })
+            })
+        };
+        let aborted = reserve().await?;
+        assert!(!store.resolve_merge(&aborted, true, |_| Ok(false)).await?);
+        let attempt = reserve().await?;
+        sqlx::query("CREATE TRIGGER interrupt_merge BEFORE UPDATE OF due ON merge_check_subscriptions BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+        assert!(store
+            .resolve_merge(&attempt, false, |_| Ok(true))
+            .await
+            .is_err());
+        assert!(store.pending_checks().await?.is_empty());
+        assert!(store.merged_revisions(&pr).await?.is_none());
+        sqlx::query("DROP TRIGGER interrupt_merge")
+            .execute(store.pool())
+            .await?;
+        assert!(store.resolve_merge(&attempt, true, |_| Ok(true)).await?);
+        assert!(
+            !store
+                .resolve_merge(&attempt, true, |_| panic!("already committed"))
+                .await?
+        );
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let events = store.pending_checks().await?;
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.attempt, attempt);
+        assert_eq!(event.merge_oid.as_deref(), Some("merged"));
+        assert_eq!(event.actor, "admin");
+        let mut check = CheckSource {
+            pr_id: pr.clone(),
+            source_oid: "source".into(),
+            target_oid: "base".into(),
+            path: "ci.yml".into(),
+            batch: "batch".into(),
+            publication: None,
+            merge: Some(MergeCheck {
+                attempt,
+                oid: "other".into(),
+            }),
+        };
+        let jobs = [(
+            "post",
+            CreateJobInput {
+                run_id: "run",
+                workflow_name: "ci.yml",
+                job_key: "batch:test",
+                trust_level: "postsubmit",
+                commands: r#"[["true"]]"#,
+                needs: "[]",
+                matrix: "{}",
+                env: "{}",
+                step_env: "[]",
+                required_labels: "[]",
+                runner_server_id: None,
+                skipped: false,
+                max_attempts: 1,
+                timeout_minutes: 30,
+                workflow_timeout_minutes: 360,
+            },
+        )];
+        assert!(matches!(
+            with_request_actor(
+                "admin".into(),
+                store.enqueue_jobs(&jobs, None, Some(&check))
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
+        check.merge.as_mut().unwrap().oid = "merged".into();
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            with_request_actor(
+                "admin".into(),
+                store.enqueue_jobs(&jobs, None, Some(&check))
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        let enqueue = || {
+            with_request_actor(
+                "admin".into(),
+                store.enqueue_jobs(&jobs, None, Some(&check)),
+            )
+        };
+        enqueue().await?;
+        let replay = [(
+            "second",
+            CreateJobInput {
+                job_key: "batch:renamed",
+                ..jobs[0].1.clone()
+            },
+        )];
+        assert!(matches!(
+            with_request_actor(
+                "admin".into(),
+                store.enqueue_jobs(&replay, None, Some(&check))
+            )
+            .await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(store.is_workflow_check("post").await?);
+        assert_eq!(
+            store.jobs_for_run("run").await?[0].merge_oid.as_deref(),
+            Some("merged")
+        );
+        assert!(store
+            .workflow_checks(&pr, "source", "base", None)
+            .await?
+            .0
+            .is_empty());
+        store.finish_check_event(event, "unavailable").await?;
+        store.finish_check_event(event, "matched").await?;
+        sqlx::query(
+            "UPDATE merge_check_subscriptions SET due=CURRENT_TIMESTAMP WHERE due IS NOT NULL",
+        )
+        .execute(store.pool())
+        .await?;
+        let retry = store.pending_checks().await?.pop().unwrap();
+        assert_eq!(retry.failures, 1);
+        store.finish_check_event(&retry, "matched").await?;
+        store.finish_check_event(&retry, "unavailable").await?;
+        assert!(matches!(enqueue().await, Err(StoreError::Forbidden)));
+        assert!(store.pending_checks().await?.is_empty());
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE event->>'$.trigger'='jewel.merged' AND event->>'$.actor'='admin'").fetch_one(store.pool()).await?,2);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn publication_recovery_fences_late_writes_and_hands_off_once() -> Result<(), StoreError>
     {
         use jewel_core::RunState;
@@ -5500,7 +5684,9 @@ mod tests {
             .execute(store.pool()).await?;
         for id in ["aborted", "interrupted"] {
             store.create_run(id, "task").await?;
-            store.dispatch_agent(id, "admin", false, true).await?;
+            store
+                .dispatch_agent(id, "admin", false, true, false)
+                .await?;
             let claim = store.claim_agent().await?.unwrap();
             store
                 .reserve_publication(
@@ -5645,6 +5831,7 @@ mod tests {
             path: ".jewel/workflows/test.yml".into(),
             batch: "batch".into(),
             publication: Some(original.attempt.clone()),
+            merge: None,
         };
         let jobs = [(
             "one",

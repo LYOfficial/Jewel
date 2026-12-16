@@ -153,6 +153,7 @@ type RunTakeover = {
 };
 type Job = {
   id: string;
+  merge_oid?: string;
   attempts: number;
   timeout_minutes: number;
   attempt_deadline: number | null;
@@ -170,6 +171,7 @@ type Job = {
   started_at?: string | null;
   finished_at?: string | null;
 };
+type JobList = { items: Job[]; post_merge_discovery?: string };
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
 type JobArtifact = { digest: string; size: number; media_type: string; retention_until: string; created_at: string };
 type Server = {
@@ -281,6 +283,7 @@ type DetailState =
       events: RunEvent[];
       stream?: ReplayState;
       jobs: Job[];
+      postMergeDiscovery?: string;
       refreshError?: Error;
     })
   | null;
@@ -410,6 +413,7 @@ function jobMeta(job: Job, { tr, term }: Translator) {
       needs.length ? tr("dependsOn") + needs.map(jobInstance).join(tr("listSeparator")) : tr("noDependencies"),
     ];
     if (jobInstance(job.job_key) !== job.job_key) parts.unshift(job.workflow_name);
+    if (job.merge_oid) parts.unshift(`${tr("mergeCommit")} ${job.merge_oid.slice(0, 8)}`);
     const values = Object.entries(matrix).map(([key, value]) => key + "=" + value);
     if (values.length) parts.push(values.join(" · "));
     parts.push(term(job.trust_level));
@@ -1137,7 +1141,17 @@ function StreamNotice({ state }: { state?: ReplayState }) {
   );
 }
 
-function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: string }) {
+function WorkflowJobs({
+  jobs,
+  api,
+  initial,
+  discovery,
+}: {
+  jobs: Job[];
+  api: Api;
+  initial: string;
+  discovery?: string;
+}) {
   const { tr, term, time, diagnostic } = useLanguage();
   const [selected, setSelected] = useState<string | null>(() =>
     jobs.some((job) => job.id === initial) ? initial : null,
@@ -1172,6 +1186,17 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
   return (
     <div className="j-card mb-4">
       <CardHead icon="play" title={tr("workflowJobs")} link={jobs.length ? String(jobs.length) : undefined} />
+      {discovery && discovery !== "matched" && (
+        <p role="status" className="px-[18px] py-3 text-[13px] text-[var(--muted)]">
+          {discovery === "pending"
+            ? tr("discoveringChecks")
+            : discovery === "no_match"
+              ? tr("noPostMergeChecks")
+              : discovery === "invalid_definition"
+                ? tr("invalidPostMergeChecks")
+                : tr("postMergeChecksFailed")}
+        </p>
+      )}
       {initial && !jobs.some((job) => job.id === initial) && (
         <p role="status" className="p-4 text-sm">
           {tr("inboxExpired")}
@@ -1211,6 +1236,11 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
               )}
               {selected === job.id && (
                 <>
+                  {job.merge_oid && (
+                    <p className="mt-2 text-xs text-[var(--muted)]">
+                      {tr("mergeCommit")} <code className="break-all">{job.merge_oid}</code>
+                    </p>
+                  )}
                   {job.workflow_deadline && job.state !== "skipped" && (
                     <p className="j-muted mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs">
                       <span>{tr("jobBudget", job.attempts, job.timeout_minutes)}</span>
@@ -1257,9 +1287,9 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
               )}
             </div>
           ))
-        ) : (
+        ) : !discovery ? (
           <Empty title={tr("noWorkflowJobsYet")} detail={tr("matrixJobsAndDependencyStatusAppearOnce")} />
-        )}
+        ) : null}
       </div>
     </div>
   );
@@ -1909,7 +1939,7 @@ function RunDetailPage({
   detail: NonNullable<DetailState>;
   data: DataState;
   api: <T>(endpoint: string, options?: RequestInit) => Promise<T>;
-  onTransition: (id: string, state: string, autoChecks?: boolean) => Promise<void>;
+  onTransition: (id: string, state: string, autoChecks?: boolean, postMergeChecks?: boolean) => Promise<void>;
   refreshTakeover: () => Promise<void>;
   initialJob: string;
   initialCheckpoint: string;
@@ -1964,6 +1994,7 @@ function RunDetailPage({
   );
   const canDispatch = eligible && (!isAuto || !!config.value?.configuration);
   const [autoChecks, setAutoChecks] = useState(false);
+  const [postMergeChecks, setPostMergeChecks] = useState(false);
   const canControl = run.can_control && !terminal && run.state !== "Merged";
   const canCancel = canControl && !takeoverActive;
   const canPause =
@@ -2026,20 +2057,34 @@ function RunDetailPage({
             )}
             {canDispatch && (
               <>
-                <label className="flex cursor-pointer items-center gap-2 text-[13px] max-[820px]:min-h-11 max-[820px]:w-full">
-                  <input
-                    type="checkbox"
-                    className="size-4 accent-[var(--brand)]"
-                    checked={autoChecks}
-                    disabled={busy}
-                    onChange={(e) => setAutoChecks(e.target.checked)}
-                  />
-                  {tr("autoChecks")}
-                </label>
+                <div className="grid min-w-0 gap-1 self-center text-[13px] max-[820px]:w-full">
+                  <label className="flex cursor-pointer items-center gap-2 max-[820px]:min-h-11">
+                    <input
+                      type="checkbox"
+                      className="size-4 shrink-0 accent-[var(--brand)]"
+                      checked={autoChecks}
+                      disabled={busy}
+                      onChange={(e) => setAutoChecks(e.target.checked)}
+                    />
+                    {tr("autoChecks")}
+                  </label>
+                  {admin && (
+                    <label className="flex cursor-pointer items-center gap-2 max-[820px]:min-h-11">
+                      <input
+                        type="checkbox"
+                        className="size-4 shrink-0 accent-[var(--brand)]"
+                        checked={postMergeChecks}
+                        disabled={busy}
+                        onChange={(e) => setPostMergeChecks(e.target.checked)}
+                      />
+                      {tr("postMergeChecks")}
+                    </label>
+                  )}
+                </div>
                 <button
                   className="j-btn j-btn-sm j-btn-primary"
                   disabled={busy}
-                  onClick={() => act(() => onTransition(run.id, "dispatch", autoChecks))}
+                  onClick={() => act(() => onTransition(run.id, "dispatch", autoChecks, admin && postMergeChecks))}
                 >
                   {tr("dispatchAgent")}
                 </button>
@@ -2251,7 +2296,7 @@ function RunDetailPage({
             {tr("waitingForSandbox")}
           </p>
         )}
-      <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} />
+      <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} discovery={detail.postMergeDiscovery} />
       {editing && (
         <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
           <WorkspaceEditor
@@ -5573,7 +5618,7 @@ function Application() {
       try {
         const [run, jobs, takeover] = await Promise.all([
           api<Run>(url, { signal }),
-          api<{ items: Job[] }>(`${url}/jobs`, { signal }),
+          api<JobList>(`${url}/jobs`, { signal }),
           api<LeaseState>(`${url}/takeover`, { signal }),
         ]);
         if (!signal?.aborted && runVersion.current === version) {
@@ -5584,6 +5629,7 @@ function Application() {
                   ...current,
                   run,
                   jobs: jobs.items,
+                  postMergeDiscovery: jobs.post_merge_discovery,
                   takeover: takeover.takeover,
                   workspace: takeover.workspace,
                   refreshError: undefined,
@@ -5695,7 +5741,7 @@ function Application() {
           const [{ items }, run, jobs, takeover] = await Promise.all([
             api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }),
             api<Run>(url, { signal: initial }),
-            api<{ items: Job[] }>(`${url}/jobs`, { signal: initial }),
+            api<JobList>(`${url}/jobs`, { signal: initial }),
             api<LeaseState>(`${url}/takeover`, { signal: initial }),
           ]);
           if (signal.aborted) return;
@@ -5712,6 +5758,7 @@ function Application() {
             run,
             events: items,
             jobs: jobs.items,
+            postMergeDiscovery: jobs.post_merge_discovery,
             takeover: takeover.takeover,
             workspace: takeover.workspace,
           });
@@ -5874,13 +5921,13 @@ function Application() {
       setSaving(false);
     }
   };
-  const transition = async (id: string, state: string, autoChecks = false) => {
+  const transition = async (id: string, state: string, autoChecks = false, postMergeChecks = false) => {
     try {
       if (state === "Cancelled" && !window.confirm(tr("cancelThisRunThisCannotBeUndone"))) return;
       if (state === "dispatch")
         await api(`/api/v1/runs/${encodeURIComponent(id)}/dispatch`, {
           method: "POST",
-          body: JSON.stringify({ auto_checks: autoChecks }),
+          body: JSON.stringify({ auto_checks: autoChecks, post_merge_checks: postMergeChecks || undefined }),
         });
       else
         await api(`/api/v1/runs/${encodeURIComponent(id)}/transition`, {

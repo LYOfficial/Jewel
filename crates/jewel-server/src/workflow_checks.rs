@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Manual and publication-triggered presubmits use the target definition and an immutable PR source.
+//! Use pre-merge target definitions for both PR and post-merge workflows.
 use super::*;
 use jewel_actions::{workflow_paths, WorkflowJobPlan};
-use jewel_store::{CheckSource, PendingCheck, PullRequestRecord};
+use jewel_store::{CheckSource, MergeCheck, PendingCheck, PullRequestRecord};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +18,7 @@ struct Snapshot {
     repo: PathBuf,
     source: String,
     target: String,
+    merged: Option<String>,
 }
 
 impl Snapshot {
@@ -30,19 +31,19 @@ impl Snapshot {
         }
         let repo = browse_repository_path(&pr.repository_owner, &pr.repository_name)
             .map_err(IntoResponse::into_response)?;
-        let (source, target) = if pr.state == "merged" {
-            let (source, target, _) = store
+        let (source, target, merged) = if pr.state == "merged" {
+            let (source, target, merged) = store
                 .merged_revisions(id)
                 .await
                 .map_err(store_error)?
                 .ok_or_else(|| store_error(StoreError::NotFound))?;
-            (source, target)
+            (source, target, Some(merged))
         } else {
             let root = repo.clone();
             let from = pr.source_branch.clone();
             let into = pr.target_branch.clone();
             tokio::task::spawn_blocking(move || -> Result<_, GitError> {
-                Ok((branch_head(&root, &from)?, branch_head(&root, &into)?))
+                Ok((branch_head(&root, &from)?, branch_head(&root, &into)?, None))
             })
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
@@ -53,6 +54,7 @@ impl Snapshot {
             repo,
             source,
             target,
+            merged,
         })
     }
 
@@ -88,10 +90,15 @@ impl Snapshot {
         let Some(triggers) = &workflow.triggers else {
             return Err("event_mismatch".into());
         };
-        if !triggers.contains("pull_request") {
+        let (trigger, branch) = if self.merged.is_some() {
+            ("jewel.merged", &self.pr.target_branch)
+        } else {
+            ("pull_request", &self.pr.source_branch)
+        };
+        if !triggers.contains(trigger) {
             return Err("event_mismatch".into());
         }
-        if !triggers.matches("pull_request", changes) {
+        if !triggers.matches(trigger, changes) {
             return Err("paths_mismatch".into());
         }
         let check = CheckSource {
@@ -101,13 +108,12 @@ impl Snapshot {
             path: path.to_owned(),
             batch: uuid::Uuid::now_v7().to_string(),
             publication: None,
+            merge: self.merged.as_ref().map(|oid| MergeCheck {
+                attempt: String::new(),
+                oid: oid.clone(),
+            }),
         };
-        let run = self
-            .pr
-            .source_branch
-            .strip_prefix("agent/")
-            .unwrap_or_default();
-        let rows = workflow_rows(&workflow, path, &[], Some((&check, run)))?;
+        let rows = workflow_rows(&workflow, path, &[], Some((&check, branch)))?;
         Ok((check, rows))
     }
 }
@@ -116,7 +122,9 @@ async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
     let snapshot = Snapshot::load(store, &event.pr_id)
         .await
         .map_err(|_| anyhow::anyhow!("cannot load check snapshot"))?;
-    if snapshot.pr.state != "open"
+    let merged = event.merge_oid.is_some();
+    if snapshot.pr.state != if merged { "merged" } else { "open" }
+        || snapshot.merged != event.merge_oid
         || snapshot.source != event.source_oid
         || snapshot.target != event.target_oid
     {
@@ -128,11 +136,15 @@ async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
             let mut batches = Vec::new();
             let mut outcome = "no_match";
             if !files.is_empty() {
-                let changes = jewel_git::pull_request_paths(
-                    &snapshot.repo,
-                    &snapshot.target,
-                    &snapshot.source,
-                )?;
+                let changes = if merged {
+                    Vec::new()
+                } else {
+                    jewel_git::pull_request_paths(
+                        &snapshot.repo,
+                        &snapshot.target,
+                        &snapshot.source,
+                    )?
+                };
                 let (mut jobs, mut bytes) = (0, 0);
                 for path in files {
                     match snapshot.plan(&path, &changes) {
@@ -159,7 +171,9 @@ async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
             Ok((snapshot, batches, outcome))
         })
         .await??;
-    if !batches.is_empty() {
+    // Post-merge discovery uses the durable pair and the exact merge commit.
+    // It must also work after the source branch is removed or main advances.
+    if !merged && !batches.is_empty() {
         let current = tokio::task::spawn_blocking(move || -> Result<_, GitError> {
             Ok(
                 branch_head(&snapshot.repo, &snapshot.pr.source_branch)? == snapshot.source
@@ -172,11 +186,15 @@ async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
         }
     }
     for (mut check, rows) in batches {
-        check.publication = Some(event.attempt.clone());
+        if let Some(merge) = &mut check.merge {
+            merge.attempt.clone_from(&event.attempt);
+        } else {
+            check.publication = Some(event.attempt.clone());
+        }
         let batch = WorkflowBatch {
             name: &check.path,
             rows,
-            trust: "presubmit",
+            trust: if merged { "postsubmit" } else { "presubmit" },
             runner: None,
             source: Some(&check),
         };
@@ -326,7 +344,7 @@ pub(super) async fn dispatch(
 pub(super) fn pin_plan(
     plan: &mut [WorkflowJobPlan],
     check: &CheckSource,
-    run: &str,
+    branch: &str,
 ) -> Result<(), StoreError> {
     for job in plan {
         // Isolate needs from past revisions and direct YAML submissions in the same Run.
@@ -344,7 +362,7 @@ pub(super) fn pin_plan(
                     "PR checkout must be the first active step and cannot override ref".into(),
                 ));
             }
-            job.commands[0][1] = format!("agent/{run}");
+            job.commands[0][1] = branch.to_owned();
             job.commands[0].push("pinned".into());
             job.commands.insert(
                 1,
@@ -352,7 +370,11 @@ pub(super) fn pin_plan(
                     "git".into(),
                     "checkout".into(),
                     "--detach".into(),
-                    check.source_oid.clone(),
+                    check
+                        .merge
+                        .as_ref()
+                        .map_or(&check.source_oid, |m| &m.oid)
+                        .clone(),
                 ],
             );
             job.command_env.insert(1, Default::default());

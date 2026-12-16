@@ -7,7 +7,7 @@ use server_access::Session;
 pub(super) async fn authenticate(
     store: &Store,
     headers: &HeaderMap,
-) -> Option<jewel_store::GitTokenGrant> {
+) -> Option<jewel_store::GitGrant> {
     let (scheme, value) = headers
         .get(header::AUTHORIZATION)?
         .to_str()

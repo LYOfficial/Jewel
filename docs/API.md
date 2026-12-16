@@ -206,6 +206,11 @@ cleanup uses the final tar SHA-256 and a deployment-specific receipt. For
 
 ### Smart HTTP limits
 
+For HTTP sessions and scoped Git tokens, a failed access check after body
+staging returns 403. Later checks in `pre-receive` and the locked reference
+transaction report failures through Git. These checks also apply to SSH
+pushes and do not depend on a workflow being enabled.
+
 Git RPC accepts identity or gzip request bodies (including chunked HTTP).
 `git-receive-pack` allows 1 GiB per request, `git-upload-pack` 64 MiB for
 negotiation. Both limits apply before and after decoding. An unsupported

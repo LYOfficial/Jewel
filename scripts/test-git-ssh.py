@@ -5,7 +5,7 @@ import gzip
 import hashlib
 import json
 import os
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import runpy
 import secrets
@@ -21,6 +21,48 @@ from urllib.request import Request, urlopen
 
 fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
 api = fixture['api']
+
+
+@contextmanager
+def locked_push(hook, root, bare, env, url, spec):
+    """Pause only the fixture's locked ref transaction, after pre-receive."""
+    original = hook.read_bytes()
+    marker = bare / 'token-test-waiting'
+    assert not marker.exists()
+    try:
+        hook.write_bytes(original.replace(b'exec ', b'if test "$1" = prepared; then\n touch token-test-waiting\n while test -f token-test-waiting; do sleep .1; done\nfi\nexec '))
+        with subprocess.Popen(['git', 'push', url, spec], cwd=root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                deadline = time.monotonic() + 15
+                while not marker.exists():
+                    assert proc.poll() is None and time.monotonic() < deadline
+                    time.sleep(.05)
+                yield
+                marker.unlink()
+                proc.communicate(timeout=20)
+                assert proc.returncode
+            finally:
+                marker.unlink(missing_ok=True)
+                if proc.poll() is None:
+                    proc.kill()
+    finally:
+        hook.write_bytes(original)
+
+
+def revoke_upload(http, token, revoke):
+    # Hyper sends 100 Continue only once the handler starts reading the body.
+    url = urlsplit(http)
+    with socket.create_connection((url.hostname, url.port), timeout=15) as sock, sock.makefile('rb') as stream:
+        sock.sendall((f'POST {url.path}/git-receive-pack HTTP/1.1\r\nHost: {url.netloc}\r\n'
+                      f'Authorization: Bearer {token}\r\nContent-Length: 4\r\n'
+                      'Expect: 100-continue\r\nConnection: close\r\n\r\n').encode())
+        assert stream.readline().startswith(b'HTTP/1.1 100 ')
+        while stream.readline().strip():
+            pass
+        revoke()
+        sock.sendall(b'0000')
+        assert stream.readline().startswith(b'HTTP/1.1 403 ')
 
 
 def personal_tokens(data, admin, repository, root, http, sha, git):
@@ -81,19 +123,7 @@ def personal_tokens(data, admin, repository, root, http, sha, git):
     client(write['token'], 'push', http, ':refs/heads/trunk', fail=True)
     client(write['token'], 'push', http, ':refs/heads/token-test')
     revoke = 'git-tokens/' + write['item']['id'] + '/revoke'
-    # Hyper sends 100 Continue only once the handler starts reading the body.
-    # Revoke between authentication and the end of the client's upload.
-    url = urlsplit(http)
-    with socket.create_connection((url.hostname, url.port), timeout=15) as sock, sock.makefile('rb') as stream:
-        sock.sendall((f'POST {url.path}/git-receive-pack HTTP/1.1\r\nHost: {url.netloc}\r\n'
-                      f'Authorization: Bearer {write["token"]}\r\nContent-Length: 4\r\n'
-                      'Expect: 100-continue\r\nConnection: close\r\n\r\n').encode())
-        assert stream.readline().startswith(b'HTTP/1.1 100 ')
-        while stream.readline().strip():
-            pass
-        api(revoke, {}, admin, 204)
-        sock.sendall(b'0000')
-        assert stream.readline().startswith(b'HTTP/1.1 403 ')
+    revoke_upload(http, write['token'], lambda: api(revoke, {}, admin, 204))
     api(revoke, {}, admin, 404)
     call(basic('admin', write['token']), 401)
     # A later race: pause the private fixture's hook after Git unpacked the
@@ -196,30 +226,12 @@ def personal_tokens(data, admin, repository, root, http, sha, git):
     # Delay the locked transaction, after pre-receive. Reissuing the exact
     # same prefix must not let the previous token finish that update.
     locked = hook.parent.parent / 'agent/reference-transaction'
-    script = locked.read_bytes()
     previous = bot
-    try:
-        locked.write_bytes(script.replace(b'exec ', b'if test "$1" = prepared; then\n touch token-test-waiting\n while test -f token-test-waiting; do sleep .1; done\nfi\nexec '))
-        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraHeader',
-                   GIT_CONFIG_VALUE_0='Authorization: Bearer ' + previous['token'])
-        with subprocess.Popen(['git', 'push', http, 'HEAD:' + branch + 'late'], cwd=root, env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            try:
-                deadline = time.monotonic() + 15
-                while not marker.exists():
-                    assert proc.poll() is None and time.monotonic() < deadline
-                    time.sleep(.05)
-                api(bots + '/' + previous['item']['id'] + '/revoke', {}, admin, 204)
-                bot = api(bots, spec, admin, 201)
-                marker.unlink()
-                proc.communicate(timeout=20)
-                assert proc.returncode
-            finally:
-                marker.unlink(missing_ok=True)
-                if proc.poll() is None:
-                    proc.kill()
-    finally:
-        locked.write_bytes(script)
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraHeader',
+               GIT_CONFIG_VALUE_0='Authorization: Bearer ' + previous['token'])
+    with locked_push(locked, root, bare, env, http, 'HEAD:' + branch + 'late'):
+        api(bots + '/' + previous['item']['id'] + '/revoke', {}, admin, 204)
+        bot = api(bots, spec, admin, 201)
     git('-C', bare, 'show-ref', '--verify', '--quiet', branch + 'late', fail=True)
     call('Bearer ' + previous['token'], 401)
     push('HEAD:' + branch + 'late')
@@ -255,7 +267,7 @@ def exercise(root):
     known = root / 'known_hosts'
     for path in [host, key]:
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', path], check=True)
-    with fixture['instance'](git_host_key=host) as (data, admin, _):
+    with fixture['instance'](git_host_key=host) as (data, admin, password):
         endpoint = api('status', token=admin)['git_ssh']
         port = endpoint['port']
         assert endpoint['fingerprint'] == subprocess.check_output(['ssh-keygen', '-lf', host]).decode().split()[1]
@@ -310,6 +322,20 @@ jobs:
         sha = git('rev-parse', 'HEAD').strip()
         bare = data / 'repos/admin/demo.git'
         git('-C', bare, 'update-ref', 'refs/jewel/runs/hidden', sha.decode())
+        temporary = api('auth/login', dict(username='admin', password=password))['token']
+        revoke_upload(http, temporary, lambda: api('auth/logout', {}, temporary, 204))
+        locked = max(data.glob('.receive-*'), key=lambda p: p.stat().st_mtime_ns) / 'capacity-only/reference-transaction'
+        target = 'refs/heads/key-replaced'
+        with locked_push(locked, root, bare, env, remote, 'HEAD:' + target):
+            api(f"git-keys/{item['id']}/remove", {}, admin, 204)
+            api('git-keys', body, admin, 201)
+            replacement, = api('git-keys', token=admin)['items']
+            assert replacement['id'] != item['id'] and replacement['fingerprint'] == item['fingerprint']
+            item = replacement
+        git('-C', bare, 'show-ref', '--verify', '--quiet', target, fail=True)
+        git('push', remote, 'HEAD:' + target)
+        git('push', remote, ':' + target)
+        print('Live Git access: mid-upload sign-out and same-key re-registration after ref lock rejected OK')
         personal_tokens(data, admin, repository['id'], root, http, sha, git)
         git('clone', '-q', remote, 'via-ssh')
         git('clone', '-q', http, 'via-http')
@@ -486,6 +512,15 @@ jobs:
         (root / path).write_text('on: push\njobs: {replace: {steps: [{run: echo untrusted}]}}\n', encoding='utf8')
         (root / 'first.py').write_text('pass')
         first = commit(path, 'first.py')
+        # A revoked personal credential cannot prepare a workflow receipt.
+        temporary = api('git-tokens', dict(title='late', repository_id=repository['id'], writable=True, days=1), admin, 201)
+        late = dict(env, GIT_CONFIG_VALUE_0='Authorization: Bearer ' + temporary['token'])
+        with locked_push(hooks / 'reference-transaction', root, bare, late, http, spec):
+            api('git-tokens/' + temporary['item']['id'] + '/revoke', {}, admin, 204)
+        git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/' + branch, fail=True)
+        with closing(sqlite3.connect(data / 'jewel.db')) as db:
+            assert not db.execute('SELECT 1 FROM pending_pushes').fetchall()
+        print('Push: revocation while locked rejected before workflow reservation OK')
         # Exercise Git 2.54's pre-lock callback even on older Git runners.
         # No lockfile exists yet: this phase must not reserve a receipt.
         prelock = (f'{"0"*40} {first} refs/heads/{branch}\n').encode()
@@ -665,7 +700,7 @@ jobs:
         git('ls-remote', remote, fail=True)
         assert not api('git-keys', token=admin)['items']
         with closing(sqlite3.connect(data / 'jewel.db')) as db:
-            assert db.execute("SELECT count(*) FROM audit_log WHERE event LIKE '%git.key.%'").fetchone()[0] == 2
+            assert db.execute("SELECT count(*) FROM audit_log WHERE event LIKE '%git.key.%'").fetchone()[0] == 4
         print('Git SSH and HTTP: pinned host, key lifecycle, 3 MiB push, clones, protected branches and hidden refs OK')
 
 

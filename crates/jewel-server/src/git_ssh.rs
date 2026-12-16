@@ -312,8 +312,8 @@ impl server::Handler for Client {
     ) -> Result<Auth, Self::Error> {
         if user == "git" && key.algorithm == &Algorithm::Ed25519 {
             let fp = fingerprint(key.public_key);
-            if let Ok(Some(id)) = self.store.git_key_owner(&fp).await {
-                self.identity = Some((id, fp));
+            if let Ok(Some(identity)) = self.store.git_key_registration(&fp).await {
+                self.identity = Some(identity);
                 return Ok(Auth::Accept);
             }
         }
@@ -368,15 +368,14 @@ impl server::Handler for Client {
         let Some((cmd, owner, name)) = parse(data) else {
             return session.channel_failure(id);
         };
-        let Some((user, fp)) = &self.identity else {
+        let Some((user, registration)) = &self.identity else {
             return session.channel_failure(id);
         };
-        if self.store.git_key_owner(fp).await.ok().flatten().as_ref() != Some(user)
-            || !self
-                .store
-                .git_access(user, owner, name, cmd == "receive-pack")
-                .await
-                .unwrap_or(false)
+        let grant = jewel_store::GitGrant::ssh(registration, user, owner, name);
+        if !grant
+            .check(&self.store, cmd == "receive-pack")
+            .await
+            .unwrap_or(false)
         {
             return session.channel_failure(id);
         }
@@ -390,7 +389,7 @@ impl server::Handler for Client {
             let Ok(hook) = pushes::Hook::load(&self.store, owner, name, user, "ssh").await else {
                 return session.channel_failure(id);
             };
-            Some((budget, hook))
+            Some((budget, Some(hook)))
         } else {
             None
         };
@@ -403,6 +402,9 @@ impl server::Handler for Client {
             let (mut rx, tx) = channel.split();
             let work = async {
                 let (mut process, _guard) = pack(&repo, cmd, receive).await?;
+                if cmd == "receive-pack" {
+                    process.env("JEWEL_RECEIVE_TOKEN_PIN", serde_json::to_string(&grant)?);
+                }
                 if v2 {
                     process.env("GIT_PROTOCOL", "version=2");
                 }

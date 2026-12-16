@@ -32,7 +32,7 @@ mod agent_git;
 mod git_access;
 pub use agent_git::AgentGitToken;
 mod git_tokens;
-pub use git_tokens::{GitToken, GitTokenGrant};
+pub use git_tokens::{GitGrant, GitToken};
 mod guidance;
 mod handoff;
 pub use guidance::Guidance;

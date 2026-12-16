@@ -114,8 +114,11 @@ impl Store {
         Ok(())
     }
 
-    pub async fn git_key_owner(&self, fp: &str) -> Result<Option<String>, StoreError> {
-        Ok(sqlx::query_scalar("SELECT k.user_id FROM git_keys k JOIN auth_accounts a ON a.user_id=k.user_id JOIN users u ON u.id=k.user_id
+    pub async fn git_key_registration(
+        &self,
+        fp: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(sqlx::query_as("SELECT k.user_id,k.id FROM git_keys k JOIN auth_accounts a ON a.user_id=k.user_id JOIN users u ON u.id=k.user_id
             WHERE k.fingerprint=? AND a.must_change_password=0 AND u.kind='human'").bind(fp).fetch_optional(&self.pool).await?)
     }
 

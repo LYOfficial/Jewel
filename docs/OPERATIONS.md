@@ -352,8 +352,8 @@ git -C demo config credential.useHttpPath true
 The token also works as a Bearer credential on the repository's Git Smart
 HTTP endpoints only. It grants no browser or REST API access. Pushes retain
 branch protections and use the owner's existing push workflow grants. Jewel
-checks current access at the request, after staging its body and again in
-`pre-receive` before accepting a push. Revocation does not interrupt an
+checks current access at the request, after staging its body, in `pre-receive`
+and when Git locks the refs for an update. Revocation does not interrupt an
 already streaming fetch or undo a push past the final check. Removing access
 blocks use while the permission is absent; revoke the token to retire it
 permanently. Signing out ends the browser session; changing the account
@@ -430,6 +430,13 @@ a PR. An SSH transfer is limited to ten minutes and a 1 GiB input pack. Run
 `python scripts/test-git-ssh.py` after a debug build to exercise both protocols.
 
 ## Git push storage and hooks
+
+For browser Bearer sessions, personal Git tokens and SSH keys, Jewel rechecks
+the original credential and current repository access both in quarantine and
+at the locked `prepared` phase, even without a workflow. Registering the same
+public key again does not authorize a push started under the old registration.
+A rejection after quarantine can leave unreachable Git objects. Revocation
+does not reverse an update past the last check or stop an active download.
 
 Smart HTTP and SSH pushes require space above `data.reserve_mib` on the
 data, bare repository and objects volumes. The smallest headroom, capped

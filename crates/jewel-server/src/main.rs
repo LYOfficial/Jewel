@@ -1162,23 +1162,23 @@ async fn git_dispatch(
     let (request_parts, body) = request.into_parts();
     let write = action == "git-receive-pack"
         || (action == "info/refs" && request_parts.uri.query() != Some("service=git-upload-pack"));
-    let grant = request_parts.extensions.get::<jewel_store::GitTokenGrant>();
+    let session;
+    let grant = if let Some(auth) = request_parts
+        .extensions
+        .get::<jewel_store::AuthUserRecord>()
+    {
+        let Some(secret) = bearer_token(&request_parts.headers) else {
+            return git_error(StatusCode::FORBIDDEN);
+        };
+        session = jewel_store::GitGrant::session(secret, &auth.user.id, &owner, &repo);
+        Some(&session)
+    } else {
+        request_parts.extensions.get::<jewel_store::GitGrant>()
+    };
     if let Some(token) = grant {
         if token.owner != owner
             || token.name != repo
             || !token.check(&store, write).await.unwrap_or(false)
-        {
-            return git_error(StatusCode::FORBIDDEN);
-        }
-    }
-    if let Some(auth) = request_parts
-        .extensions
-        .get::<jewel_store::AuthUserRecord>()
-    {
-        if !store
-            .git_access(&auth.user.id, &owner, &repo, write)
-            .await
-            .unwrap_or(false)
         {
             return git_error(StatusCode::FORBIDDEN);
         }
@@ -1216,14 +1216,9 @@ async fn git_dispatch(
         None
     } else if grant.is_some_and(|token| token.agent_prefix.is_some()) {
         Some(pushes::Hook::agent())
-    } else if let Some(actor) = request_parts
-        .extensions
-        .get::<jewel_store::AuthUserRecord>()
-        .map(|auth| &auth.user.id)
-        .or_else(|| grant.map(|token| &token.user_id))
-    {
+    } else if let Some(actor) = grant.map(|g| &g.user_id) {
         match pushes::Hook::load(&store, &owner, &repo, actor, "http").await {
-            Ok(hook) => hook,
+            Ok(hook) => Some(hook),
             Err(_) => return git_error(StatusCode::INTERNAL_SERVER_ERROR),
         }
     } else {

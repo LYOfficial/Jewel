@@ -8,7 +8,18 @@ import { Chip, type Api } from "./JewelApp";
 
 type Workflow = { path: string; matches: boolean; reason: string | null };
 type Check = { path: string; instance: string; state: string; attempts: number; job_id: string; run_id: string };
+type Watch = {
+  id: string;
+  run_id: string;
+  path: string;
+  due: number | null;
+  failures: number;
+  outcome: string | null;
+  source_oid: string | null;
+  target_oid: string | null;
+};
 type Preview = {
+  watch?: Watch | null;
   source_oid: string;
   target_oid: string;
   dispatch: "closed" | "unlinked" | "forbidden" | "available" | "select_run";
@@ -50,11 +61,14 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
   const [revision, refresh] = useState(0);
   const [pending, setPending] = useState("");
   const [selected, select] = useState("");
+  const [watchPath, setWatchPath] = useState("");
+  const [fallback, setFallback] = useState<Watch | null>();
   const manual = preview?.dispatch === "select_run";
   const run = manual ? preview.runs?.find((r) => r.id === selected) : undefined;
   const [loading, setLoading] = useState(true);
   const reading = useRef<AbortController | null>(null);
   const stale = preview && (preview.source_oid !== source || preview.target_oid !== target);
+  const watch = preview ? preview.watch : fallback;
 
   useEffect(() => {
     if (pending) return;
@@ -62,8 +76,21 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
     reading.current = controller;
     let timer: number | undefined;
     let current: Preview | undefined;
+    async function readWatch() {
+      const data = await api<{ watch: Watch | null }>(`${url}/watch`, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+      });
+      if (!controller.signal.aborted) {
+        setFallback(data.watch);
+        if (!source) setError(null);
+      }
+    }
     async function read() {
       try {
+        if (!source || !target) {
+          await readWatch();
+          return;
+        }
         const result = await api<Preview>(current ? `${url}?results_only=true` : url, {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
         });
@@ -75,6 +102,7 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
                 ...current,
                 items: result.items,
                 dispatch: result.dispatch,
+                watch: result.watch,
                 discovery_pending: result.discovery_pending,
               }
             : result;
@@ -83,13 +111,28 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
           select("");
         }
         setPreview(current);
+        setFallback(undefined);
         setError(null);
-        if (same && (current.discovery_pending || current.items.some(active)))
-          timer = window.setTimeout(read, document.hidden ? 15000 : 3000);
+        const watching = current.watch?.due != null;
+        const updating =
+          current.discovery_pending ||
+          current.items.some(active) ||
+          (watching &&
+            (!current.watch?.outcome ||
+              current.watch.failures ||
+              (current.watch.outcome === "queued" && !current.items.some((j) => j.path === current?.watch?.path))));
+        if (same && (updating || watching))
+          timer = window.setTimeout(read, document.hidden || !updating ? 15000 : 3000);
       } catch (e) {
         if (controller.signal.aborted) return;
         setPreview(undefined);
+        setFallback(undefined);
         setError(asError(e));
+        if (source && target && e instanceof ApiError && [404, 413, 422].includes(e.status)) {
+          await readWatch().catch(() => {
+            if (!controller.signal.aborted) setFallback(undefined);
+          });
+        }
       } finally {
         if (!controller.signal.aborted) setLoading(false);
       }
@@ -101,7 +144,7 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
     };
   }, [api, url, revision, pending, source, target]);
 
-  async function start(path: string) {
+  async function start(path: string, subscribe = false) {
     if (
       pending ||
       loading ||
@@ -116,7 +159,7 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
     setPending(path);
     setNotice(null);
     try {
-      await api(url, {
+      await api(subscribe ? `${url}/watch` : url, {
         method: "POST",
         body: JSON.stringify({ path, source_oid: source, target_oid: target, run_id: run?.id }),
         signal: AbortSignal.timeout(30000),
@@ -128,6 +171,26 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
     } finally {
       // A lost receipt can still represent a committed batch. Read it back
       // before offering another action; never replay a POST automatically.
+      setLoading(true);
+      setWatchPath("");
+      setPending("");
+    }
+  }
+
+  async function stop(active: Watch) {
+    if (pending || locked || loading) return;
+    reading.current?.abort();
+    setPending(active.id);
+    setNotice(null);
+    try {
+      await api(`${url}/watch/${encodeURIComponent(active.id)}/stop`, {
+        method: "POST",
+        signal: AbortSignal.timeout(15000),
+      });
+      setFallback(undefined);
+    } catch (e) {
+      setNotice(asError(e));
+    } finally {
       setLoading(true);
       setPending("");
     }
@@ -143,6 +206,10 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
       jobs.get(row.path)!.push(row);
     }
   }
+  if (!source && !watch && !notice) return null;
+  const canWatch =
+    manual && !watch && !stale && preview.workflows.some((f) => f.matches || f.reason === "paths_mismatch");
+  const canStart = manual && preview.workflows.some((f) => f.matches && !jobs.has(f.path));
   return (
     <section
       className="j-card j-repo-checks min-w-0 text-[13px] [overflow-wrap:anywhere]"
@@ -154,13 +221,14 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
           {tr("repoChecks")}
         </h2>
         <button
-          className="j-btn j-btn-sm max-[820px]:min-h-11 max-[820px]:min-w-11"
+          className="j-btn j-btn-sm max-[821px]:min-h-11 max-[821px]:min-w-11"
           aria-label={tr("refresh")}
           title={tr("refresh")}
           disabled={loading || !!pending}
           onClick={() => {
             setLoading(true);
             setNotice(null);
+            setWatchPath("");
             refresh((n) => n + 1);
           }}
         >
@@ -168,6 +236,36 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
         </button>
       </div>
       <div className="space-y-2 p-4" aria-busy={loading || !!pending}>
+        {watch && (
+          <div className="space-y-1 rounded-lg bg-[var(--bg2)] p-3 text-xs leading-5">
+            <p className="font-semibold">{tr("prWatchActive", watch.run_id.slice(-8))}</p>
+            <code>{watch.path}</code>
+            {watch.due === null ? (
+              <p className="text-[var(--warn)]">
+                {tr(watch.outcome === "limit_exceeded" ? "prWatchLimit" : "prWatchPaused")}
+              </p>
+            ) : (
+              <p className="j-muted">
+                {tr(
+                  watch.failures
+                    ? "prWatchRetry"
+                    : !watch.outcome
+                      ? "discoveringChecks"
+                      : watch.outcome === "filtered"
+                        ? "checksPaths"
+                        : "prWatchHint",
+                )}
+              </p>
+            )}
+            <button
+              className="j-btn j-btn-sm max-[821px]:min-h-11"
+              disabled={loading || locked || !!pending}
+              onClick={() => void stop(watch)}
+            >
+              {tr("prWatchStop")}
+            </button>
+          </div>
+        )}
         {error && (
           <p role="alert" className="text-[var(--bad)]">
             {error}
@@ -192,12 +290,32 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
             )}
             {preview.dispatch === "unlinked" && <p className="j-muted">{tr("checksUnlinked")}</p>}
             {preview.dispatch === "forbidden" && <p className="j-muted">{tr("checksForbidden")}</p>}
-            {manual && preview.workflows.some((f) => f.matches && !jobs.has(f.path)) && (
+            {canWatch && (
+              <label className="block text-xs font-semibold">
+                {tr("prWatchLabel")}
+                <select
+                  className="j-input mt-1 w-full min-w-0 truncate font-normal max-[821px]:min-h-11"
+                  value={watchPath}
+                  disabled={loading || locked || !!pending}
+                  onChange={(e) => setWatchPath(e.target.value)}
+                >
+                  <option value="">{tr("prWatchOff")}</option>
+                  {preview.workflows
+                    .filter((f) => f.matches || f.reason === "paths_mismatch")
+                    .map((f) => (
+                      <option key={f.path} value={f.path}>
+                        {f.path}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            )}
+            {(canStart || (canWatch && watchPath)) && (
               <div className="space-y-1">
                 <label className="block font-semibold">
                   {tr("checkRunLabel")}
                   <select
-                    className="j-input mt-1 w-full min-w-0 truncate font-normal max-[820px]:min-h-11"
+                    className="j-input mt-1 w-full min-w-0 truncate font-normal max-[821px]:min-h-11"
                     value={run?.id ?? ""}
                     disabled={!!pending || locked || loading}
                     onChange={(e) => select(e.target.value)}
@@ -211,6 +329,18 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
                   </select>
                 </label>
                 <p className="j-muted text-xs leading-5">{tr("checkRunHint")}</p>
+                {canWatch && watchPath && (
+                  <>
+                    <p className="j-muted text-xs leading-5">{tr("prWatchHint")}</p>
+                    <button
+                      className="j-btn j-btn-sm max-[821px]:min-h-11"
+                      disabled={!run || locked || !!pending || loading}
+                      onClick={() => void start(watchPath, true)}
+                    >
+                      {tr("prWatchStart")}
+                    </button>
+                  </>
+                )}
               </div>
             )}
             {preview.discovery_pending && (
@@ -256,7 +386,7 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
                     (preview.dispatch === "available" || manual) &&
                     !preview.discovery_pending && (
                       <button
-                        className="j-btn j-btn-sm mt-2 text-[var(--brand)] max-[820px]:min-h-11"
+                        className="j-btn j-btn-sm mt-2 text-[var(--brand)] max-[821px]:min-h-11"
                         disabled={!!pending || locked || loading || (manual && !run)}
                         onClick={() => void start(path)}
                       >

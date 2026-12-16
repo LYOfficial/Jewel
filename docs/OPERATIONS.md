@@ -533,6 +533,16 @@ together and can start in either order. Expand **Default branch at dispatch**
 jobs to compare their exact checkout with later PR checks. To run without
 these checks, clear the checkbox before dispatching.
 
+On an ordinary PR, open **Repository checks**, select a target workflow in
+**Automatic checks on updates** and choose a Run for its logs. Select **Enable
+automatic checks**. The scheduler checks the latest source and target heads,
+even after a restart. A matching manual batch is reused. Check the PR again
+after refreshing a stale diff; the displayed jobs refer only to that pair.
+If the definition changes, inspect it before stopping and re-enabling the
+watch. For missing branches, use the [watch endpoint](API.md#ordinary-pr-watches)
+to inspect or stop it. Audit events `pr_watch.enabled`, `pr_watch.scan`,
+`pr_watch.stopped` and `pr_watch.removed` record its lifecycle.
+
 To check the merged result, commit a workflow with `on: jewel.merged` to
 the default branch **before** the change to test. As a superadmin, enable
 post-merge checks when dispatching the agent. Open the Run's workflow jobs
@@ -851,6 +861,16 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   headers, excluding subsequent downloads and WebSocket traffic.
 
 ## SSH archive delivery
+
+Select a ready deployment host on the Run to preview the current default branch.
+Review the commit, strategy, forward timeout, rollback step count and approval
+policy before binding. If the branch moves, refresh and review the new preview.
+The estimate uses the last recorded SSH sample, the configured rate ceiling and
+each compressed or raw frame including base64 and one round trip. It excludes
+build, switch and verification time. Run a fresh server probe if the sample is
+missing or old. A missing estimate does not prevent binding. The preview sends
+nothing to the host. Delivery measures the actual link and checks the merged
+archive and remote cache again, so the transfer can be smaller or larger.
 
 Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
 branch to require approval for managed releases. Check the spelling of all

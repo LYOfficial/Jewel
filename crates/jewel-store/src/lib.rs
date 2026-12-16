@@ -24,6 +24,8 @@ use thiserror::Error;
 
 mod adaptation;
 mod agents;
+mod deployment_history;
+pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
 mod git_access;
 mod guidance;
 mod handoff;
@@ -46,6 +48,7 @@ mod notifications;
 pub use notifications::{Inbox, Notification};
 mod oauth;
 mod path_approvals;
+pub mod pr_watches;
 pub use path_approvals::{MergePaths, PathApproval, PathPolicy};
 mod probes;
 pub use oauth::{OAuthClient, ProviderProfile};
@@ -901,7 +904,11 @@ impl Store {
         git_access::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS deployments_by_time ON deployments(created_at,id)")
+            .execute(&pool)
+            .await?;
         workflow_checks::migrate(&pool).await?;
+        pr_watches::migrate(&pool).await?;
         workflow_values::migrate(&pool).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS jobs_by_run_time ON jobs(run_id,created_at,id)")
             .execute(&pool)
@@ -5130,6 +5137,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deployment_pages_keep_totals_and_stable_time_ties() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("r", "task").await?;
+        unprobed_worker(&store, "target", 1).await;
+        sqlx::raw_sql("UPDATE servers SET role='deploy' WHERE id='target';
+            WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<1005)
+            INSERT INTO deployments(id,run_id,server_id,revision,state,health,created_at)
+            SELECT printf('%04d',n),'r','target','head',CASE n WHEN 1 THEN 'succeeded' WHEN 2 THEN 'failed'
+                WHEN 3 THEN 'rolled_back' WHEN 4 THEN 'rejected' ELSE 'queued' END,'pending','2026-01-01' FROM ids;")
+            .execute(store.pool()).await?;
+        let query = DeploymentQuery::default();
+        let first = store.deployment_history(None, &query).await?;
+        assert_eq!(
+            (
+                first.counts.total,
+                first.counts.finished,
+                first.counts.succeeded
+            ),
+            (1005, 3, 1)
+        );
+        assert!(first.older && !first.newer && !first.missing);
+        assert_eq!(first.items.len(), 25);
+        assert_eq!(first.items[24].id, "0981");
+        let next = DeploymentQuery {
+            before: Some("0981".into()),
+            ..Default::default()
+        };
+        let second = store.deployment_history(None, &next).await?;
+        assert!(second.older && second.newer && !second.missing);
+        assert_eq!(second.items[0].id, "0980");
+        sqlx::query("INSERT INTO deployments(id,run_id,server_id,revision,state,health) VALUES('latest','r','target','new','succeeded','healthy')")
+            .execute(store.pool()).await?;
+        let back = DeploymentQuery {
+            after: Some("0980".into()),
+            ..Default::default()
+        };
+        let earlier = store.deployment_history(None, &back).await?;
+        assert_eq!(earlier.items, first.items);
+        assert!(earlier.newer && earlier.older);
+        assert_eq!(earlier.counts.succeeded, 2);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn job_history_cursors_keep_equal_timestamps_stable() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         store.create_run("r", "task").await?;
@@ -7943,6 +7996,134 @@ mod tests {
             .await?,
             2
         );
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pr_watch_commits_once_and_fences_old_scans() -> Result<(), StoreError> {
+        use pr_watches::Scan;
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)")
+            .execute(store.pool()).await?;
+        let pr = store
+            .create_pull_request(
+                "pr",
+                &CreatePullRequestInput {
+                    owner: "acme",
+                    repository: "api",
+                    title: "test",
+                    body: "",
+                    source_branch: "topic",
+                    target_branch: "main",
+                },
+            )
+            .await?;
+        let subscribe = |store: Store, pr: PullRequestRecord| async move {
+            with_request_actor(
+                "admin".into(),
+                store.watch_pr(&pr, "run", "ci.yml", &"a".repeat(64), false),
+            )
+            .await
+        };
+        let initial = subscribe(store.clone(), pr.clone()).await?;
+        let check = CheckSource {
+            pr_id: pr.id.clone(),
+            source_oid: "source".into(),
+            target_oid: "target".into(),
+            path: "ci.yml".into(),
+            batch: "batch".into(),
+            publication: None,
+            merge: None,
+        };
+        let jobs = [(
+            "job",
+            CreateJobInput {
+                run_id: "run",
+                workflow_name: "ci.yml",
+                job_key: "batch:check",
+                trust_level: "presubmit",
+                commands: r#"[["true"]]"#,
+                needs: "[]",
+                matrix: "{}",
+                env: "{}",
+                step_env: "[]",
+                required_labels: "[]",
+                runner_server_id: None,
+                skipped: false,
+                max_attempts: 1,
+                timeout_minutes: 30,
+                workflow_timeout_minutes: 360,
+            },
+        )];
+        sqlx::query("CREATE TRIGGER fail_receipt BEFORE INSERT ON audit_log WHEN NEW.event LIKE '%pr_watch.scan%' BEGIN SELECT RAISE(ABORT,'interrupt'); END")
+            .execute(store.pool()).await?;
+        assert!(store
+            .finish_pr_scan(&initial, Scan::Matched(&check, &jobs))
+            .await
+            .is_err());
+        assert!(store.jobs_for_run("run").await?.is_empty());
+        sqlx::query("DROP TRIGGER fail_receipt")
+            .execute(store.pool())
+            .await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.due_pr_watches().await?, [initial]);
+        let cursor = store.due_pr_watches().await?.pop().unwrap();
+        tokio::try_join!(
+            store.finish_pr_scan(&cursor, Scan::Matched(&check, &jobs)),
+            store.finish_pr_scan(&cursor, Scan::Matched(&check, &jobs))
+        )?;
+        assert_eq!(store.jobs_for_run("run").await?.len(), 1);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE event LIKE '%pr_watch.scan%'"
+            )
+            .fetch_one(store.pool())
+            .await?,
+            1
+        );
+        let current = with_request_actor("admin".into(), store.pr_watch("pr"))
+            .await?
+            .unwrap();
+        assert_eq!(current.source_oid.as_deref(), Some("source"));
+        assert_eq!(current.outcome.as_deref(), Some("queued"));
+        with_request_actor("admin".into(), store.stop_pr_watch("pr", &current.id)).await?;
+        let next = subscribe(store.clone(), pr.clone()).await?;
+        store.finish_pr_scan(&cursor, Scan::Changed).await?;
+        store
+            .finish_pr_scan(&next, Scan::Matched(&check, &jobs))
+            .await?;
+        let existing = with_request_actor("admin".into(), store.pr_watch("pr"))
+            .await?
+            .unwrap();
+        assert_eq!(existing.outcome.as_deref(), Some("existing"));
+        sqlx::raw_sql("UPDATE users SET is_superadmin=0; UPDATE users SET is_superadmin=1;")
+            .execute(store.pool())
+            .await?;
+        let new = subscribe(store.clone(), pr).await?;
+        store.finish_pr_scan(&new, Scan::Superseded).await?;
+        for count in 0..=5 {
+            sqlx::query("UPDATE pr_watches SET due=0")
+                .execute(store.pool())
+                .await?;
+            let due = store.due_pr_watches().await?.pop().unwrap();
+            assert_eq!(due.failures, count);
+            store.finish_pr_scan(&due, Scan::Unavailable).await?;
+        }
+        let paused = with_request_actor("admin".into(), store.pr_watch("pr"))
+            .await?
+            .unwrap();
+        assert_eq!(paused.outcome.as_deref(), Some("unavailable"));
+        assert!(paused.due.is_none());
+        sqlx::query("UPDATE pull_requests SET state='merged'")
+            .execute(store.pool())
+            .await?;
+        assert!(with_request_actor("admin".into(), store.pr_watch("pr"))
+            .await?
+            .is_none());
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

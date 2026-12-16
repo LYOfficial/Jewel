@@ -32,7 +32,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/readyz` | Reads the Run table via the SQLite pool. Returns `{"status":"ready"}` or HTTP 503 `{"status":"unavailable"}` on error or a two-second timeout. |
 | GET | `/metrics` | Public Prometheus text: [activity, queues, readiness, deployment outcomes and gateway latency and usage](OPERATIONS.md#diagnostics). Returns 503 if the SQLite snapshot fails. |
 | GET | `/api/v1/status` | Build status and `git_ssh`: `null` or `{port,fingerprint}` |
-| GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity, resource lists and `inbox` (first five items with counts, or `null` for automation). |
+| GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity, resource lists, the four newest visible `deployments` with full `deploymentCounts`, and `inbox` (first five items with counts, or `null` for automation). |
 | GET | `/api/v1/notifications?page=1&limit=12&unread=false` | Human session. Returns `{total,unread,items}` newest first. One-based page, limit 1–50. Counts cover all currently visible items before pagination and filtering. |
 | POST | `/api/v1/notifications/read` | Human session. `{ids:[...]}` with 1–50 notification IDs (32 hexadecimal characters each). Returns `{changed}`. Already read, retired or inaccessible occurrences are ignored. |
 | GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |
@@ -96,7 +96,8 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
 | GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event, with Run read access. |
-| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true}` to one Run as superadmin or personal repository owner with deployment rights on this target. The returned `require_approval` is the effective policy (request OR repository). |
+| POST | `/api/v1/runs/{id}/release/preview` | Preview `{"server_id":"…"}` as a signed-in superadmin or personal repository owner with deployment rights. No SSH or reservation. |
+| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true,"expected":{…}}` to one Run with the same rights. The returned `require_approval` is the effective policy (request OR repository). |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
@@ -132,7 +133,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/models/{id}/adaptation-reports` | `items` newest first, plus current `health`. `checks` is a JSON string with options, progress, candidate results and usage. Legacy arrays are configuration checks only. |
 | GET | `/api/v1/models/{id}/usage` | Provider usage in `items` and `harness` counters by Run, role and pinned version, including the number of attempts |
 | PUT | `/api/v1/models/{id}/harness` | Superadmin: `{"harness":"minimal@1"}` overrides future Runs and resets adaptation status to `unadapted` |
-| GET/POST | `/api/v1/deployments` | List or create a deployment record. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |
+| GET/POST | `/api/v1/deployments` | List or create a deployment record. Use `?limit=25` for paged reads. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |
 | GET | `/api/v1/deployments/{id}` | Single record with the same access as the list, plus `release_phase`, `transfer` and `retry`. Returns 404 for missing or inaccessible records. |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node`. Generated Compose plans require `compose_preflight=1` (409 on an incompatible node). Inspect `node.state`, `node.failure_phase` and `node.last_error`; a rejected configuration returns a failed journal with phase `preflight`. |
@@ -149,6 +150,12 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | POST | `/git/{owner}/{repo}[.git]/git-upload-pack` | Git Smart HTTP fetch transport |
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
+
+### Deployment history
+
+`GET /api/v1/deployments?limit=25` returns `{items,counts,older,newer,missing}` ordered by `(created_at,id)` descending. Pass the last ID as `before` for older results or the first ID as `after` for newer ones. Cursors are exclusive and mutually exclusive. `limit` defaults to 25 when a cursor is supplied and accepts 1–100. Empty or oversized cursors (over 128 bytes), invalid limits and unknown parameters return 400. Missing and inaccessible IDs both return the latest page with `missing:true`. Without any query parameters the legacy response is still `{items}` containing all visible deployments.
+
+`counts` and bootstrap `deploymentCounts` are `{total,finished,succeeded}` across all visible records, independent of the page. Only `succeeded`, `failed` and `rolled_back` count as finished. The dashboard displays `—` when none have finished. Each page, its cursor lookup and its counts use a single read snapshot. Responses are `private, no-store`.
 
 ### Managed deployment progress
 
@@ -341,6 +348,16 @@ The entire graph, check bindings and `workflow.requested` audit commit together.
 
 `pull_request.paths` considers the diff from the unique merge base to the source, including deletions and both sides of a rename. Patterns are anchored at the repository root and case sensitive: `*` stays within one component, `**` as a whole component matches zero or more components. The last matching rule wins separately per file; `!` excludes. At least one file must remain included. Supply 1–64 patterns, at least one positive, each up to 256 bytes after `!`. `push` accepts the same filter syntax. `workflow_dispatch`, `jewel.merged` and `jewel.run` accept no parameters. Unknown options are rejected.
 
+### Ordinary PR watches
+
+`POST /api/v1/pull-requests/{id}/checks/watch` takes exactly `{run_id,path,source_oid,target_oid}` and returns the new watch (201). Use the same human identity, same-repository history destination and current pair required for manual ordinary checks. The PR must be open, local, from a non-`agent/` branch and target the default branch. Select one valid target `pull_request` definition; an initially filtered path is allowed. No implicit subscriptions. Stale previews, duplicate watches and the 32-watch per actor limit return 409. Only one watch per PR, including paused watches.
+
+`GET` on the same URL returns `{watch}` without reading Git, even if a branch disappears. The watch is visible to its creator and human superadmins, otherwise null within the caller's namespace. `dispatch: select_run` includes this field in both full and results-only check responses. A watch contains `id,pr_id,run_id,path,digest,source_branch,target_branch,source_oid,target_oid,outcome,due,failures`. The digest pins the target definition (SHA-256). The nullable pair describes the last processed revision, not necessarily today's branch tips. On a lost POST response, reread before taking another action.
+
+The first scan is due immediately, subsequent ones about 15 seconds after processing. Only the latest observed pair is checked; intermediate updates can coalesce, including during downtime. `queued`, `existing` (including a manual batch) and `filtered` advance the cursor; the check graph, cursor and scan audit commit atomically. These are secret-free advisory checks. Read `items` for job outcomes. Moving tips during planning prompt a fresh scan; temporary Git failures retry at 1, 2, 4, 8 and 16 seconds. `due` is a Unix timestamp or null for a paused watch (`changed`, `limit_exceeded`, `ineligible` or `unavailable`).
+
+`POST /api/v1/pull-requests/{id}/checks/watch/{watch_id}/stop` by the creator or a human superadmin returns `{stopped:true}`; a stale ID returns 404. Stop and re-enable to approve a new definition. Closing the PR, changing the actor's role or removing their last worker grant removes the subscription. Stopping discards unfinished scans and preserves already queued jobs under their existing access controls.
+
 ### Push checks
 
 Only signed-in human superadmins can manage these subscriptions. They are disabled by default. A Run holds the results even after it ends.
@@ -469,6 +486,10 @@ Set `deploy.require_approval: true` in the default branch's `.jewel/jewel.yml` t
 | `timeout_ms` | 5000 | 1–60000 for TCP or HTTP, 1–600000 for command |
 
 The node stops once the required streak is reached or becomes impossible. HTTP uses one time budget for connection, request and response. Generated plans require `node.info.deployment_policy=1` before archive transfer. A manual `/execute` plan without a deadline and using default retry settings remains compatible with legacy nodes. An unsupported policy returns 409 before claiming a manual deployment. Malformed policy values return 400 after JSON decoding.
+
+Preview the ready `deploy` target with `POST …/release/preview`. The private, non-cacheable response contains `expected:{server_id,branch,revision,config_digest}`, `strategy`, `steps` and `rollback_steps` (counts), `timeout_seconds`, repository `require_approval`, `transport:"relay"`, `archive_bytes` and `estimate`. A usable probe gives `{probed_at,link:{rtt_us,bytes_per_second},wire_bytes,estimate_ms}`; otherwise `estimate` is null. These numbers assume the current default-branch commit and an empty target cache. The server allows two concurrent previews (429 when busy), at most 64 MiB of tar data (413) and 30 seconds for Git archive (504).
+
+Send the complete `expected` object back unchanged on bind. A different target, default branch, commit or config digest returns 409 `release_preview_changed`; refresh and review again. Legacy clients may omit `expected` to bind the current configuration directly; null or an incomplete object returns 422. Neither a preview nor an estimate reserves a target or grants permission.
 
 Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → optional `awaiting_approval` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
 

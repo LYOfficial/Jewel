@@ -221,6 +221,22 @@ pub struct WorkflowCheck {
 }
 
 impl CheckSource {
+    pub(super) async fn already_queued(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE
+            pr_id=? AND source_oid=? AND target_oid=? AND path=?)",
+        )
+        .bind(&self.pr_id)
+        .bind(&self.source_oid)
+        .bind(&self.target_oid)
+        .bind(&self.path)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
     pub(super) async fn validate(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
@@ -327,18 +343,7 @@ impl CheckSource {
         }
         // Deduplicate by definition even when a newer parser expands a matrix
         // to a completely different set of instance names after a restart.
-        if self.merge.is_none()
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE
-            pr_id=? AND source_oid=? AND target_oid=? AND path=?)",
-            )
-            .bind(&self.pr_id)
-            .bind(&self.source_oid)
-            .bind(&self.target_oid)
-            .bind(&self.path)
-            .fetch_one(&mut **tx)
-            .await?
-        {
+        if self.merge.is_none() && self.already_queued(tx).await? {
             return Err(StoreError::Conflict);
         }
         let (trigger, state) = if self.merge.is_some() {

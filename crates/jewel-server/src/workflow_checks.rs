@@ -4,6 +4,8 @@ use super::*;
 use jewel_actions::{workflow_paths, WorkflowJobPlan};
 use jewel_store::{CheckSource, MergeCheck, PendingCheck, PullRequestRecord, WorkflowSource};
 
+pub(super) mod watch;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Dispatch {
@@ -21,6 +23,8 @@ struct Snapshot {
     target: String,
     merged: Option<String>,
 }
+
+type CheckPlan = (CheckSource, Vec<WorkflowRow>);
 
 fn workflow_changed(changes: &[String]) -> bool {
     changes.iter().any(|p| {
@@ -94,14 +98,20 @@ pub(super) fn workflow_files(repo: &FsPath, revision: &str) -> Result<Vec<String
 }
 
 impl Snapshot {
-    fn plan(
+    fn plan(&self, path: &str, changes: &[String]) -> Result<CheckPlan, String> {
+        let text =
+            read_blob(&self.repo, &self.target, path, 256 * 1024).map_err(|e| e.to_string())?;
+        self.plan_definition(path, changes, &text)?
+            .ok_or_else(|| "paths_mismatch".into())
+    }
+
+    fn plan_definition(
         &self,
         path: &str,
         changes: &[String],
-    ) -> Result<(CheckSource, Vec<WorkflowRow>), String> {
-        let text =
-            read_blob(&self.repo, &self.target, path, 256 * 1024).map_err(|e| e.to_string())?;
-        let workflow = parse_workflow(&text).map_err(|e| e.to_string())?;
+        text: &str,
+    ) -> Result<Option<CheckPlan>, String> {
+        let workflow = parse_workflow(text).map_err(|e| e.to_string())?;
         let Some(triggers) = &workflow.triggers else {
             return Err("event_mismatch".into());
         };
@@ -113,8 +123,11 @@ impl Snapshot {
         if !triggers.contains(trigger) {
             return Err("event_mismatch".into());
         }
-        if !triggers.matches(trigger, changes) {
-            return Err("paths_mismatch".into());
+        let matches = triggers.matches(trigger, changes);
+        // A filtered ordinary definition can be subscribed to. Validate the
+        // expansion before offering it, even if no current paths match.
+        if !matches && (self.merged.is_some() || self.pr.source_branch.starts_with("agent/")) {
+            return Ok(None);
         }
         let check = CheckSource {
             pr_id: self.pr.id.clone(),
@@ -131,7 +144,7 @@ impl Snapshot {
         };
         let revision = self.merged.as_ref().unwrap_or(&self.source);
         let rows = workflow_rows(&workflow, path, &[], Some((&check.batch, branch, revision)))?;
-        Ok((check, rows))
+        Ok(matches.then_some((check, rows)))
     }
 }
 
@@ -292,6 +305,9 @@ pub(super) async fn list(
             .await
             .map_err(store_error)?;
         response["dispatch"] = json!(dispatch);
+        if dispatch == "select_run" {
+            response["watch"] = json!(store.pr_watch(&id).await.map_err(store_error)?);
+        }
         if !runs.is_empty() {
             response["runs"] = json!(runs);
         }

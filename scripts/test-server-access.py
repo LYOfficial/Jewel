@@ -808,9 +808,15 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     foreign = api('tasks', dict(owner='bob', repository='demo', title='Private check'), manager, 201)['id']
     other = api(f'tasks/{foreign}/runs', {}, manager, 201)['id']
     request = dict(body, run_id=record)
+    watch = route + '/watch'
     api(route, body, user, 409)
     for token in (manager, user, fixture['STATIC']):
         api(route, request, token, 403)
+        api(watch, request, token, 403)
+    api(watch, token=fixture['STATIC'], status=403)
+    api(watch, dict(request, run_id=other), admin, 403)
+    api(alternate_route + '/watch', request, admin, 403)
+    api(path + '/watch', request, admin, 409)
     api(route, dict(body, run_id=other), admin, 403)
     api(alternate_route, request, admin, 403)
     assert api(alternate_route, token=admin)['dispatch'] == 'unlinked'
@@ -819,6 +825,11 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     api(route, dict(body, run_id=other), user, 403)
     api(route, dict(request, runner_server_id='missing'), user, 403)
     api(route, dict(request, source_oid=source), user, 409)
+    api(watch, dict(request, source_oid=source), user, 409)
+    api(watch, dict(request, target_oid=source), user, 409)
+    api(watch, dict(request, runner_server_id='missing'), user, 422)
+    api(watch, dict(request, actor=alice), user, 422)
+    api(watch, dict(request, path='health.py'), user, 409)
     preview = api(route, token=user)
     assert preview['dispatch'] == 'select_run' and not preview['items']
     assert record in [r['id'] for r in preview['runs']] and other not in str(preview)
@@ -832,6 +843,16 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
         expect(panel.get_by_text(messages['checkRunHint'])).to_be_visible()
         chooser = panel.get_by_role('combobox', name=messages['checkRunLabel'])
         expect(chooser).to_have_value('')
+        subscription = panel.get_by_role('combobox', name=messages['prWatchLabel'])
+        expect(subscription).to_have_value('')
+        subscription.select_option(ci)
+        enable = panel.get_by_role('button', name=messages['prWatchStart'])
+        expect(enable).to_be_disabled()
+        if width <= 820:
+            for control in (enable, subscription, chooser, panel.get_by_role('button', name=messages['startCheck'])):
+                box = control.bounding_box()
+                assert box['height'] >= 44 and box['x'] >= 0 and box['x'] + box['width'] <= width, (lang, width, box)
+        subscription.select_option('')
         assert page.locator('.j-review-actions').evaluate('''bar => {
             const bounds = bar.getBoundingClientRect();
             return [...bar.querySelectorAll('button')].every(button => {
@@ -863,11 +884,96 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     back.click()
     expect(links).to_have_count(3)
+    subscription.select_option(ci)
+    chooser.select_option(record)
+    receipts = []
+
+    def lose_subscription(route):
+        response = route.fetch()
+        receipts.append((route.request.post_data_json, response.status, response.json()))
+        route.abort()
+
+    page.route(base + '/api/v1/' + watch, lose_subscription, times=1)
+    enable.click()
+    stop = panel.get_by_role('button', name=m['prWatchStop'])
+    expect(stop).to_be_enabled(timeout=10000)
+    assert len(receipts) == 1 and receipts[0][:2] == (request, 201), receipts
+    saved = receipts[0][2]
+    assert 'actor' not in saved and 'delegated_by' not in saved
+    assert saved['digest'] == hashlib.sha256(subprocess.check_output(['git', '-C', work, 'show', target + ':' + ci])).hexdigest()
+    assert stop.bounding_box()['height'] >= 44
+    api(watch, request, admin, 409)
+    stop_url = watch + '/' + saved['id'] + '/stop'
+    api(stop_url, {}, fixture['STATIC'], 403)
+    api(stop_url, {}, manager, 403)
+
+    def scanned(outcome, head=None, into=None):
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            db.execute('UPDATE pr_watches SET due=0 WHERE pr_id=? AND due IS NOT NULL', (ordinary,))
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            value = api(watch, token=user)['watch']
+            if value and value['outcome'] == outcome and (not head or value['source_oid'] == head) and (
+                    not into or value['target_oid'] == into):
+                return value
+            time.sleep(.1)
+        raise TimeoutError((outcome, value))
+
+    scanned('existing', request['source_oid'], target)
+    assert len(api(route, token=user)['items']) == 3
+    git('commit', '--allow-empty', '-qm', 'ordinary source update')
+    head = git('rev-parse', 'HEAD')
+    git('push', '-q', repo, 'HEAD:refs/heads/feature/ordinary')
+    scanned('queued', head, target)
+    latest = api(route + '?results_only=true', token=user)
+    assert len(latest['items']) == 3 and latest['watch']['id'] == saved['id']
+    first = api('jobs/' + latest['items'][0]['job_id'], token=user)
+    assert first['trust_level'] == 'presubmit' and first['run_id'] == record
+    assert json.loads(first['commands'])[1] == ['git', 'checkout', '--detach', head]
+    api(route, dict(request, source_oid=head), user, 409)
+    git('checkout', '-q', '--detach', target)
+    git('commit', '--allow-empty', '-qm', 'ordinary target update')
+    into = git('rev-parse', 'HEAD')
+    git('push', '-q', repo, 'HEAD:refs/heads/main')
+    scanned('queued', head, into)
+    assert len(api(route, token=user)['items']) == 3
+    assert api(f'runs/{record}', token=user)['state'] == 'Created'
+    assert api(f'pull-requests/{ordinary}/merge-pool', token=admin)['run_id'] is None
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        assert db.execute('SELECT count(*),count(DISTINCT graph_id) FROM jobs WHERE run_id=? AND delegated_by=?',
+                          (record, alice)).fetchone() == (9, 3)
+    (work / ci).write_text(workflow + '\n# changed\n', encoding='utf8')
+    git('commit', '-qam', 'new definition needs explicit approval')
+    git('push', '-q', repo, 'HEAD:refs/heads/main')
+    assert scanned('changed')['due'] is None
+    assert not api(route, token=user)['items']
+    page.reload()
+    expect(panel.get_by_text(m['prWatchPaused'])).to_be_visible()
+    stop.click()
+    expect(subscription).to_be_enabled()
+    api(stop_url, {}, admin, 404)
+    git('revert', '--no-edit', 'HEAD')
+    git('push', '-q', repo, 'HEAD:refs/heads/main')
+    target = body['target_oid'] = git('rev-parse', 'HEAD')
+    git('checkout', '-q', '--detach', request['source_oid'])
+    filtered = api(watch, dict(request, source_oid=head, target_oid=target, path='.github/workflows/docs.yml'), user, 201)
+    assert filtered['id'] != saved['id']
+    api(stop_url, {}, admin, 404)
+    scanned('filtered', head, target)
+    page.reload()
+    expect(stop).to_be_enabled()
+    expect(links).to_have_count(0)
+    api(route, dict(request, source_oid=head, target_oid=target), user, 201)
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(links).to_have_count(3)
     api(permissions, grant(alice), admin)
+    assert api(watch, token=admin)['watch'] is None
     expect(panel.get_by_text(m['checksForbidden'])).to_be_visible(timeout=8000)
     expect(links).to_have_count(0)
     print('Ordinary PR: explicit same-repository Run, exact pins, no agent binding, trilingual UI and revocation OK')
     api(permissions, grant(alice, can_use=True), admin)
+    assert api(watch, token=user)['watch'] is None
+    print('Ordinary PR watch: lost receipt, deduplication, both heads, digest pause, mobile stop and final grant removal OK')
     auto = api(f'tasks/{task}/runs', {}, user, 201)['id']
     dispatch = f'runs/{auto}/dispatch'
     for invalid in [dict(auto_checks='true'), dict(auto_checks=True, actor=alice), dict(post_merge_checks=1)]:
@@ -1606,12 +1712,27 @@ def check_notifications(directory, base, member, admin, user, manager, run, extr
 def check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob, admin_page):
     permissions = 'servers/' + target + '/permissions'
     api(permissions, grant(bob, operate=True), admin)
+    dashboard = admin_page.context.new_page()
+    dashboard.goto(base)
+    metric = dashboard.locator('.j-card').filter(has_text=m['deploymentSuccessRate'])
+    expect(metric).to_contain_text('—')
+    expect(metric).to_contain_text(m['noData'])
+    success = api('deployments', dict(run_id=run, server_id=target, revision='initial', health='healthy'), admin, 201)['id']
+    api('deployments/' + success + '/state', dict(state='succeeded'), admin)
+    for i in range(16):
+        api('deployments', dict(run_id=run, server_id=target, revision=f'queued-{i}'), admin, 201)
     ids = []
     for index in range(11):
         deployment = api('deployments', dict(run_id=run, server_id=target, revision=f'release-{index}',
                          rollback_revision='previous-release', health='failed'), admin, 201)['id']
         ids.append(deployment)
         api('deployments/' + deployment + '/state', dict(state='failed'), admin)
+        if index == 1:
+            api('deployments/' + deployment + '/state', dict(state='rolled_back'), admin)
+            dashboard.reload()
+            expect(metric).to_contain_text('33%')
+            expect(metric).to_contain_text(m['deploymentCount'].format(3))
+            dashboard.close()
     before = api('notifications', token=user)['items'][0]
     api('deployments/' + ids[-1] + '/state', dict(state='rolled_back'), admin)
     after = api('notifications', token=user)['items'][0]
@@ -1634,28 +1755,26 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     original = api(detail, token=manager)
     assert original['run_id'] is None and original['transfer'] is None and original['release_phase'] is None and original['retry'] is None
     assert api(detail, token=user)['run_id'] == run
-    assert all(d['run_id'] is None for d in api('deployments', token=manager)['items'])
-    assert all(d['run_id'] is None for d in api('bootstrap', token=manager)['deployments'])
+    complete = api('deployments', token=manager)['items']
+    assert len(complete) == 28 and all(d['run_id'] is None for d in complete)
+    summary = api('bootstrap', token=manager)
+    assert summary['deployments'] == complete[:4]
+    counts = dict(total=28, finished=12, succeeded=1)
+    assert summary['deploymentCounts'] == counts
+    for query in ['limit=0', 'limit=101', 'before=', 'after=a&before=b', 'actor=admin']:
+        api('deployments?' + query, token=manager, status=400)
+    first = api('deployments?limit=25', token=manager)
+    assert first == dict(items=complete[:25], counts=counts, missing=False, older=True, newer=False)
+    last = api('deployments?before=' + complete[24]['id'], token=manager)
+    assert last == dict(items=complete[25:], counts=counts, missing=False, older=False, newer=True)
+    assert api('deployments?after=' + complete[25]['id'], token=manager) == first
+    assert api('deployments?after=unknown', token=manager) == dict(first, missing=True)
+    assert api('deployments?limit=1', token=user)['items'][0]['run_id'] == run
+    assert api('deployments?limit=1', token=fixture['STATIC']) == api('deployments?limit=1', token=admin)
     page = member.context.new_page()
     page.set_viewport_size(dict(width=360, height=740))
     page.goto(base)
-    # Only completed attempts contribute to the success rate. Exercise the
-    # real dashboard with a mix of approval and execution states.
-    dashboard = admin_page.context.new_page()
-    data = api('bootstrap', token=admin)
-    states = ['awaiting_approval', 'rejected', 'queued', 'deploying']
-    data['deployments'] = [dict(row, state=state) for row, state in zip(data['deployments'], states, strict=False)]
-    dashboard.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=data))
-    dashboard.goto(base)
-    metric = dashboard.locator('.j-card').filter(has_text=m['deploymentSuccessRate'])
-    expect(metric).to_contain_text('—')
-    expect(metric).to_contain_text(m['noData'])
-    for state in ['succeeded', 'failed', 'rolled_back']:
-        data['deployments'].append(dict(original, id=state, state=state, run_id=run))
-    dashboard.reload()
-    expect(metric).to_contain_text('33%')
-    expect(metric).to_contain_text(m['deploymentCount'].format(3))
-    dashboard.close()
+    expect(page.locator('.j-card').filter(has_text=m['deploymentSuccessRate'])).to_contain_text('8%')
     for lang in ('en', 'zh-TW', 'zh-CN'):
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
@@ -1686,7 +1805,29 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.locator('a[href="#/deploys"]').filter(has_text=m['deploymentHistory']).click()
     cards = page.locator('a[href^="#/deploys/"]:visible')
-    expect(cards).to_have_count(11)
+    expect(cards).to_have_count(25)
+    page.route(base + '/api/v1/deployments?limit=25&before=*', lambda r: r.fulfill(status=503, json={}), times=1)
+    for lang, width in [('en', 360), ('zh-TW', 820), ('zh-CN', 1440)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=800))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        nav = page.get_by_role('navigation', name=messages['deploymentHistory'])
+        forward = nav.get_by_role('button', name=messages['inboxNext'])
+        back = nav.get_by_role('button', name=messages['inboxPrevious'])
+        expect(back).to_be_disabled()
+        assert forward.bounding_box()['height'] >= 44
+        forward.click()
+        if lang == 'en':
+            page.get_by_role('button', name=messages['retry'], exact=True).click()
+        expect(cards).to_have_count(3)
+        expect(cards.last).to_have_attribute('href', '#/deploys/' + success)
+        expect(forward).to_be_disabled()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        back.click()
+        expect(cards).to_have_count(25)
+        expect(cards.first).to_have_attribute('href', '#/deploys/' + ids[-1])
+    page.set_viewport_size(dict(width=360, height=740))
+    print('Deployment history: 4 recent of 28, scoped totals, 25+3 rows, retry and trilingual navigation OK')
     # Browser contract fixture. The SSH resume and rollback counters are checked in e2e-demo.sh.
     transfer = dict(confirmed=524288, total=1048576, resumed_at=0, manifests=2, rtt_us=200000,
                     pass_estimate_ms=3600, pass_elapsed_ms=2200, remaining_ms=1500,
@@ -1793,6 +1934,8 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     page.close()
     for token in (manager, user):
         api(detail, token=token, status=404)
+        assert api('deployments?before=' + ids[-1], token=token) == api('deployments?before=unknown', token=token)
+        assert api('bootstrap', token=token)['deploymentCounts'] == dict(total=0, finished=0, succeeded=0)
         assert api('notifications', token=token)['total'] == 0
         assert not api('notifications/read', dict(ids=[after['id']]), token)['changed']
     print('Deployment inbox: replacement, rollback, operator scope, mobile paging, three locales and revocation OK')
@@ -1949,6 +2092,9 @@ def exercise(directory, admin, password, browser):
         api(resource, token=manager, status=403)
     api(path + '/dispatch', {}, user, 403)
     api(path + '/release', dict(server_id=target), user, 403)
+    preview_path = path + '/release/preview'
+    for token in (user, manager, static):
+        api(preview_path, dict(server_id=target), token, 403)
     api(path + '/workflow', {}, user, 403)
     assert api(path, token=user)['can_control'] is False
     api(path + '/transition', dict(state='Queued', message='queue'), user, 403)
@@ -2108,12 +2254,63 @@ def exercise(directory, admin, password, browser):
     api(deploy_permissions, grant(alice, deploy=True), admin)
     api('servers/' + target + '/docker', dict(method='info'), user, 403)
     api('deployments', {}, user, 403)
+    api(preview_path, dict(server_id=worker), user, 403)
+    api(preview_path, dict(server_id=worker), admin, 409)
+    api(preview_path, dict(server_id=target, revision='main'), user, 422)
+    plan = api(preview_path, dict(server_id=target), user)
+    pin = plan['expected']
+    assert pin == dict(branch='main', server_id=target,
+                       revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip(),
+                       config_digest=hashlib.sha256(subprocess.check_output(['git', 'show', 'HEAD:.jewel/jewel.yml'], cwd=source)).hexdigest())
+    assert plan['estimate'] is None and plan['strategy'] == 'script' and not plan['require_approval']
+    assert plan['steps'] == plan['rollback_steps'] == 1 and plan['timeout_seconds'] == 30
+    assert plan['archive_bytes'] == len(subprocess.check_output(['git', 'archive', '--format=tar', 'HEAD'], cwd=source))
+    assert 'demo-release' not in json.dumps(plan)
+    for key in pin:
+        stale = dict(pin, **{key: 'other'})
+        assert api(path + '/release', dict(server_id=target, expected=stale), user, 409)['error'] == 'release_preview_changed'
+    for malformed in [None, {}, dict(pin, strategy='script')]:
+        api(path + '/release', dict(server_id=target, expected=malformed), user, 422)
+    api(path + '/release', token=admin, status=404)
     # A real binding, with the previous job assignment in the disposable fixture.
     placement = member.context.new_page()
     placement.set_viewport_size(dict(width=360, height=760))
     placement.goto(base + '/#/run/' + run)
     choice = placement.get_by_label(m['selectDeployTarget'])
     choice.select_option(target)
+    expect(placement.get_by_text(m['releaseNoProbe'])).to_be_visible()
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute('INSERT INTO server_probes(server_id,last_probe) VALUES(?,?)',
+                   (target, json.dumps(dict(link=dict(rtt_us=200000, bytes_per_second=10000)))))
+    with placement.expect_response(base + '/api/v1/' + preview_path) as refreshed:
+        placement.get_by_role('button', name=m['refreshReleasePreview']).click()
+    assert 'no-store' in refreshed.value.headers['cache-control']
+    estimate = refreshed.value.json()['estimate']
+    assert 0 < estimate['wire_bytes'] < plan['archive_bytes']
+    assert estimate['estimate_ms'] == 200 + (estimate['wire_bytes']+9)//10
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        placement.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        summary = placement.get_by_role('region', name=labels['releasePreview'])
+        expect(summary).to_contain_text(labels['releaseScript'])
+        expect(summary).to_contain_text(pin['revision'][:12])
+        expect(summary).to_contain_text(labels['releaseEstimate'].split('{0}')[0])
+        assert placement.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    # Even an unrelated new commit must invalidate what was displayed.
+    for args in [('-c', 'user.name=Demo', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-qm', 'move'),
+                 ('push', '-q', directory / 'repos/alice/demo.git', 'main')]:
+        subprocess.run(['git', *args], cwd=source, check=True)
+    submit = placement.get_by_role('button', name=m['bindDeployTarget'])
+    with placement.expect_response(base + '/api/v1/' + path + '/release') as rejected:
+        submit.click()
+    assert rejected.value.status == 409 and rejected.value.request.post_data_json['expected'] == pin
+    expect(placement.get_by_text(m['releasePreviewChanged'])).to_be_visible()
+    expect(submit).to_be_disabled()
+    api(path + '/release', token=admin, status=404)
+    with placement.expect_response(base + '/api/v1/' + preview_path) as current:
+        placement.get_by_role('button', name=m['refreshReleasePreview']).click()
+    current_pin = current.value.json()['expected']
+    assert current_pin['revision'] != pin['revision']
     expect(placement.get_by_text(m['preferWorkerRegion'].format('east'))).to_be_visible()
     expect(placement.locator('.j-new-task')).to_be_hidden()
     menu = placement.get_by_role('button', name=m['moreNavigation'])
@@ -2127,6 +2324,7 @@ def exercise(directory, admin, password, browser):
     with placement.expect_response(base + '/api/v1/' + path + '/release') as bound:
         placement.get_by_role('button', name=m['bindDeployTarget']).click()
     assert bound.value.status == 200 and bound.value.json()['server_id'] == target
+    assert bound.value.request.post_data_json['expected'] == current_pin
     assert bound.value.json()['require_approval'] is True
     assert api(path + '/release', token=user)['phase'] == 'bound'
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
@@ -2154,12 +2352,25 @@ def exercise(directory, admin, password, browser):
     expect(placement.get_by_text(notice)).to_have_count(0)
     api(deploy_permissions, grant(alice), admin)
     api(path + '/release', token=admin, status=404)
+    api(preview_path, dict(server_id=target), user, 403)
+    api(path + '/release', dict(server_id=target, expected=current_pin), user, 403)
     # A new default-branch policy must win even when a client explicitly opts out.
     policy = source / '.jewel/jewel.yml'
     policy.write_bytes(policy.read_bytes().replace(b'deploy:', b'deploy:\n  require_approval: true'))
     for args in [('-c', 'user.name=Demo', '-c', 'user.email=test@example.org', 'commit', '-qam', 'require approval'),
                  ('push', '-q', directory / 'repos/alice/demo.git', 'main')]:
         subprocess.run(['git', *args], cwd=source, check=True)
+    api(deploy_permissions, grant(alice, deploy=True), admin)
+    placement.reload()
+    choice.select_option(target)
+    expect(placement.get_by_text(m['releaseForcedApproval'])).to_be_visible()
+    forced = placement.get_by_role('checkbox', name=m['requireDeploymentApproval'])
+    expect(forced).to_be_checked()
+    expect(forced).to_be_disabled()
+    choice.select_option('')
+    expect(forced).not_to_be_checked()
+    expect(submit).to_be_disabled()
+    print('Mobile release preview: three locales, missing sample, compressed wire estimate, stale HEAD and forced approval OK')
     for body in (dict(server_id=target), dict(server_id=target, require_approval=False)):
         api(deploy_permissions, grant(alice, deploy=True), admin)
         assert api(path + '/release', body, user)['require_approval'] is True

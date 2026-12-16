@@ -29,7 +29,7 @@ import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
 import { subscribe, type ReplayState } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
-import { CardHead, Chip, Empty, IconBox, shortId, statusKind, StreamNotice } from "./RunShared";
+import { CardHead, Chip, Empty, Field, IconBox, shortId, statusKind, StreamNotice } from "./RunShared";
 import { useResource, type Resource } from "./useResource";
 import type { RunTab } from "./RunPanels";
 import "./run-panels.css";
@@ -55,6 +55,7 @@ const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
 const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
 const PersonalKeys = lazy(loadKeys);
+const GitKeys = lazy(() => import("./GitKeys"));
 const GitTokens = lazy(() => import("./GitTokens"));
 const OrganizationMembers = lazy(() => import("./OrganizationMembers"));
 const OAuthAdmin = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthAdmin })));
@@ -4812,132 +4813,6 @@ function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh:
   );
 }
 
-type GitKey = { id: string; title: string; fingerprint: string; created_at: string };
-
-function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
-  const { tr } = useLanguage();
-  const [keys, setKeys] = useState<GitKey[]>([]);
-  const [adding, setAdding] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useFeedback();
-  const endpoint = "/api/v1/git-keys";
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
-      const response = await api<{ items: GitKey[] }>(endpoint, { signal });
-      if (!signal?.aborted) setKeys(response.items);
-    },
-    [api],
-  );
-  useEffect(() => {
-    const controller = new AbortController();
-    load(controller.signal).catch((e) => {
-      if (!controller.signal.aborted) setError(asError(e));
-    });
-    return () => controller.abort();
-  }, [load]);
-  async function change(key?: GitKey, form?: FormData) {
-    if (key && !confirm(tr("removeKeyPrompt", key.title))) return;
-    const public_key = String(form?.get("public_key") ?? "").trim();
-    if (form && !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(public_key)) {
-      setError("pasteOnePublicKeyLineBeginningWith");
-      return;
-    }
-    setBusy(true);
-    setError("");
-    try {
-      await api(key ? `${endpoint}/${key.id}/remove` : endpoint, {
-        method: "POST",
-        body: form ? JSON.stringify({ title: form.get("title"), public_key }) : undefined,
-      });
-      setAdding(false);
-      await load();
-    } catch (e) {
-      setError(asError(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <section className="j-card min-w-0">
-      <CardHead title={tr("sshPublicKeys")} />
-      <div className="space-y-3 p-[18px] text-sm">
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="flex-1 text-[var(--muted)]">
-            {enabled ? tr("cloneAndPushRepositoriesWithEdPublic") : tr("gitSshIsDisabledOnThisInstance")}
-          </span>
-          {!adding && (
-            <button
-              className="j-btn j-btn-sm"
-              disabled={busy}
-              onClick={() => {
-                setError("");
-                setAdding(true);
-              }}
-            >
-              {tr("addPublicKey")}
-            </button>
-          )}
-        </div>
-        {keys.map((key) => (
-          <div className="flex items-center gap-3 border-t border-[var(--line2)] pt-3" key={key.id}>
-            <div className="min-w-0 flex-1 break-all">
-              <b>{key.title}</b>
-              <div className="mt-1 font-mono text-xs text-[var(--muted)]">{key.fingerprint}</div>
-            </div>
-            <button className="j-btn j-btn-sm" disabled={busy} onClick={() => void change(key)}>
-              {tr("remove")}
-            </button>
-          </div>
-        ))}
-        {adding && (
-          <form
-            className="space-y-3"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void change(undefined, new FormData(event.currentTarget));
-            }}
-          >
-            <Field label={tr("keyName")}>
-              <input name="title" className="j-input" required maxLength={80} placeholder={tr("exampleWorkComputer")} />
-            </Field>
-            <Field label={tr("edPublicKey")}>
-              <textarea
-                name="public_key"
-                className="j-input font-mono text-xs"
-                rows={3}
-                required
-                maxLength={4096}
-                placeholder="ssh-ed25519 AAAA…"
-              />
-            </Field>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                className="j-btn j-btn-sm"
-                disabled={busy}
-                onClick={() => {
-                  setAdding(false);
-                  setError("");
-                }}
-              >
-                {tr("cancel")}
-              </button>
-              <button className="j-btn j-btn-sm j-btn-primary" disabled={busy}>
-                {tr("savePublicKey")}
-              </button>
-            </div>
-          </form>
-        )}
-        {error && (
-          <p role="alert" className="text-[var(--bad)]">
-            {error}
-          </p>
-        )}
-      </div>
-    </section>
-  );
-}
-
 function SettingsPage({
   installation,
   repositories,
@@ -5053,8 +4928,16 @@ function SettingsPage({
               <GitTokens api={api} repositories={repositories} identity={{ username: account }} />
             </PageBoundary>
           )}
-          {api && !mustChangePassword && <PersonalKeys api={api} />}
-          {api && !mustChangePassword && <GitKeys api={api} enabled={sshEnabled} />}
+          {api && !mustChangePassword && (
+            <>
+              <PageBoundary inline>
+                <PersonalKeys api={api} />
+              </PageBoundary>
+              <PageBoundary inline>
+                <GitKeys api={api} enabled={sshEnabled} />
+              </PageBoundary>
+            </>
+          )}
           <InstallApp {...installation} />
           <div className="j-card">
             <CardHead title={tr("appearance")} />
@@ -5704,16 +5587,6 @@ function FormModal({
         </div>
       </form>
     </div>
-  );
-}
-function Field({ label, children, full = false }: { label: string; children: ReactNode; full?: boolean }) {
-  return (
-    <label
-      className={`${full ? "col-span-full max-[620px]:col-span-1" : ""} flex flex-col gap-1.5 text-xs font-semibold text-[var(--muted)]`}
-    >
-      {label}
-      {children}
-    </label>
   );
 }
 

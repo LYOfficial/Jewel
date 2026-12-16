@@ -101,6 +101,54 @@ def exercise(page, base, password):
     expect(vault).to_have_count(0)
     assert not errors, errors
     print('Immediate private key selector, generation, selection and personal vault removal OK')
+    check_git_keys(page, base, key)
+
+
+def check_git_keys(page, base, key):
+    chunks = ROOT / 'web/dist/_next/static/chunks'
+    panel, = [file.name for file in chunks.glob('*.js') if b'/api/v1/git-keys' in file.read_bytes()]
+    assert panel not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    m = messages['zh-CN']
+    script = base + '/_next/static/chunks/' + panel + '*'
+    page.route(script, lambda r: r.fulfill(status=404, body=''))
+    page.reload()
+    alert = page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])
+    expect(alert).to_be_visible(timeout=10000)
+    expect(page.get_by_text(m['personalKeyVault'], exact=True)).to_be_visible()
+    expect(page.get_by_role('button', name=m['signOutOfThisBrowser'])).to_be_enabled()
+    page.unroute(script)
+    url = base + '/api/v1/git-keys'
+    page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
+    alert.get_by_role('button', name=m['refresh']).click()
+    card = page.get_by_role('region', name=m['sshPublicKeys'])
+    card.get_by_role('button', name=m['retry']).click()
+    card.get_by_role('button', name=m['addPublicKey']).click()
+    card.locator('[name=title]').fill('test-key')
+    field = card.locator('[name=public_key]')
+    field.fill('invalid')
+    save = card.get_by_role('button', name=m['savePublicKey'])
+    save.click()
+    for lang, catalog in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        localized = page.get_by_role('region', name=catalog['sshPublicKeys'])
+        expect(localized.get_by_role('alert')).to_have_text(catalog['pasteOnePublicKeyLineBeginningWith'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    field.fill(key['public_key'])
+    with page.expect_response(url) as created:
+        save.click()
+    assert created.value.status == 201
+    fingerprint = card.get_by_text(key['fingerprint'], exact=True)
+    expect(fingerprint).to_be_visible()
+    remove = card.get_by_role('button', name=m['remove'], exact=True)
+    page.once('dialog', lambda d: d.dismiss())
+    remove.click()
+    expect(fingerprint).to_be_visible()
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(url) as refreshed:
+        remove.click()
+    assert refreshed.value.json()['items'] == []
+    expect(fingerprint).to_have_count(0)
+    print('Git SSH keys: deferred script failure, isolated refresh, list retry, mobile locales, add and remove OK')
 
 
 def check_engine(page, admin):

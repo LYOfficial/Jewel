@@ -1,5 +1,12 @@
 # Jewel 状态
 
+## 2026-12-17 M6 · 个人设置按需加载 Git 公钥
+
+- **已实现**：进入个人设置再加载 Git SSH 公钥卡。公钥和登录服务器用的个人私钥库独立显示加载失败，公钥列表读取失败可单独重试。
+- **未实现与已知问题**：旧标签页请求失效脚本仍需刷新；移动端验证使用 Chrome 模拟视口。
+- **测试结果**：两套浏览器回归通过，含 375px 下脚本 404 隔离、列表 503 后重试、三语校验、真实公钥添加、取消和确认移除。首屏 9 个脚本 gzip 从 299526 降至 298963 字节。类型检查、生产构建、三语各 1653 条、Worker 语法、Prettier、Rust 构建、Clippy、fmt、SPDX 和 Ruff 通过。
+- **演示命令**：`npm --prefix web run build`、`node web/scripts/check-bundle.mjs`、`cargo build --workspace`、`python scripts/test-web-feedback.py`、`python scripts/test-server-access.py`。
+
 ## 2026-12-17 M1 · 网页写入期间撤权
 
 - **已实现**：在线编辑、建分支和新文件预检在收完请求后复核原会话、用户名和仓库写权。发布前在 Git 引用锁内复核权限、默认分支、符号引用和余量；创建分支与验证来源使用同一事务，返回冲突文件前再次检查授权。

@@ -892,6 +892,29 @@ if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
   netem -s qdisc show dev eth0
   netem qdisc del dev eth0 root
 fi
+# A scheduled check may still be running against the lossy link or the
+# fault adapter. Require a fresh, successful SSH check on the restored host
+# before asserting the three ready nodes in the persisted metrics.
+printf '%s\n' "$session" | python3 -c 'import json,sys,time,urllib.request,urllib.error
+url=sys.argv[1]+"/api/v1/servers/"+sys.argv[2]
+headers={"Authorization":"Bearer "+sys.stdin.readline().strip()}
+with urllib.request.urlopen(urllib.request.Request(url+"/probe-history",headers=headers),timeout=10) as response:
+    previous=json.load(response)["items"][0]
+print("Deployment target before recovery probe:",previous["status"],previous["error"])
+deadline=time.monotonic()+50
+while True:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url+"/probe",headers=headers,method="POST"),timeout=50) as response:
+            probe=json.load(response)
+        break
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code!=429 or json.load(error).get("error")!="probe_busy" or time.monotonic()>=deadline:
+                raise
+        time.sleep(1)
+assert probe["server"]["id"]==sys.argv[2] and probe["server"]["status"]=="ready"
+assert probe["node"]["git_build"]==1 and probe["link"]["bytes_per_second"]>0
+print("Deployment target recovered after fault injection: SSH, node and link OK")' "$BASE_URL" "$deploy_id"
 follow_up=$(printf '%s' "$failure" | json_field '["follow_up_task_id"]')
 api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys; d=json.loads(json.load(sys.stdin)["description"]); assert d["rollback_revision"]==sys.argv[1] and "503" in d["reason"] and d["result"]=="RolledBack", d' "$revision"
 check_service

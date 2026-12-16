@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch, Mutex};
 
 mod compose;
+mod deployment_gate;
 mod engine;
 mod git_build;
 mod job_artifacts;
@@ -455,6 +456,8 @@ pub struct NodeInfo {
     pub compose_preflight: u8,
     #[serde(default)]
     pub deployment_policy: u8,
+    #[serde(default)]
+    pub proxy_verify: u8,
     pub podman: bool,
 }
 
@@ -920,6 +923,7 @@ pub async fn node_info() -> NodeInfo {
         docker_df: 1,
         compose_preflight: 1,
         deployment_policy: 1,
+        proxy_verify: 1,
         podman,
     }
 }
@@ -928,6 +932,7 @@ pub async fn node_info() -> NodeInfo {
 /// absolute path is accepted for cleanup, even on EOF or a write failure.
 #[derive(Default)]
 pub struct NodeConnection {
+    gate: Option<deployment_gate::Waiting>,
     workspace: Option<PathBuf>,
     workspace_lease: Option<workspace_gc::Lease>,
     sandbox: Option<sandbox::Attempt>,
@@ -937,6 +942,9 @@ pub struct NodeConnection {
 
 impl NodeConnection {
     pub async fn shutdown(&mut self) {
+        if let Some(waiting) = self.gate.take() {
+            waiting.finish(false).await.ok();
+        }
         if let Some(attempt) = &mut self.sandbox {
             attempt.stop().await;
         }
@@ -1028,6 +1036,9 @@ impl NodeConnection {
 
     pub async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
         use runtime::{Phase, Purpose};
+        if self.gate.is_some() {
+            return deployment_gate::respond(&mut self.gate, request).await;
+        }
         if let Some(attempt) = &mut self.sandbox {
             return attempt.dispatch(request).await;
         }
@@ -1217,6 +1228,9 @@ impl NodeConnection {
                 result: Some(serde_json::json!(files)),
                 error: None,
             };
+        }
+        if request.method == "deploy.proxy_plan" && self.workspace.is_none() {
+            return deployment_gate::start(&mut self.gate, request).await;
         }
         let mut sandbox_deadline = None;
         let mut agent_port = None;
@@ -1776,6 +1790,7 @@ pub struct DeployRenewRequest {
 pub enum PendingAction {
     Deploy(String),
     Verify,
+    VerifyProxy,
     Rollback(String),
     VerifyRollback,
 }
@@ -1794,6 +1809,9 @@ pub struct DeploymentJournal {
     /// boundary, not evidence that the command started or can safely be retried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_action: Option<PendingAction>,
+    /// Only written together with a successful terminal receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_verified: Option<bool>,
     pub last_error: Option<String>,
     pub lease_expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2418,6 +2436,13 @@ async fn rollback(
 }
 
 async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, String> {
+    execute_plan(request, None).await
+}
+
+async fn execute_plan(
+    request: DeployPlanRequest,
+    gate: Option<deployment_gate::Gate>,
+) -> Result<serde_json::Value, String> {
     validate_deployment_plan(&request)?;
     let path = deployment_path(&request.deployment_id)?;
     let lock = journal_lock(&path)?;
@@ -2445,6 +2470,7 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
         completed_steps: Vec::new(),
         completed_rollback_steps: Vec::new(),
         pending_action: None,
+        proxy_verified: None,
         last_error: None,
         failure_phase: None,
         lease_expires_at: Some(now_epoch_seconds().saturating_add(request.lease_seconds)),
@@ -2497,6 +2523,15 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
             return rollback(&path, &request.plan, &projects, journal, "verify", reason).await;
         }
     }
+    let proxy_verified = gate.is_some();
+    if let Some(gate) = gate {
+        journal.begin_action(&path, PendingAction::VerifyProxy)?;
+        if let Err(reason) =
+            guarded_action(&request.deployment_id, deadline, gate.verify(&journal)).await
+        {
+            return rollback(&path, &request.plan, &projects, journal, "verify", reason).await;
+        }
+    }
     let lock = journal_lock(&path)?;
     journal = read_deployment_journal(&request.deployment_id)?;
     if let Some(reason) = interruption(&journal, deadline) {
@@ -2512,6 +2547,7 @@ async fn deploy_plan(request: DeployPlanRequest) -> Result<serde_json::Value, St
         .await;
     }
     journal.state = "succeeded".into();
+    journal.proxy_verified = proxy_verified.then_some(true);
     journal.pending_action = None;
     journal.lease_expires_at = None;
     write_deployment_journal(&path, &journal)?;
@@ -2551,6 +2587,7 @@ fn reconcile_deployment(identity: DeployIdentity) -> Result<DeploymentJournal, S
         completed_steps: Vec::new(),
         completed_rollback_steps: Vec::new(),
         pending_action: None,
+        proxy_verified: None,
         last_error: Some(
             "deployment journal missing; late execution blocked; verify target manually".into(),
         ),
@@ -2906,6 +2943,7 @@ mod tests {
         assert_eq!(node.image_retention, 0);
         assert_eq!(node.docker_df, 0);
         assert_eq!(node.deployment_policy, 0);
+        assert_eq!(node.proxy_verify, 0);
         assert_eq!(node.agent_runtime, None);
         assert_eq!(node.agent_sandbox, 0);
         assert_eq!(node.job_env_pipe, 0);
@@ -3669,6 +3707,91 @@ mod tests {
 
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    async fn proxy_gate_is_channel_bound_and_recovery_never_replays_a_switch() {
+        use serde_json::json;
+        let _guard = DEPLOYMENT_TEST_LOCK.lock().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        std::env::set_var("JEWEL_NODE_STATE_DIR", state_dir.path());
+        for id in [
+            "pass",
+            "fail",
+            "disconnect",
+            "cancel",
+            "expire",
+            "timeout",
+            "local",
+        ] {
+            let mut channel = NodeConnection::default();
+            let plan = RpcRequest {
+                id: 1,
+                method: "deploy.proxy_plan".into(),
+                params: json!({"deployment_id":id,"plan":{
+                    "plan_id":format!("release-{id}"),"revision":"r1",
+                    "timeout_seconds":if id == "timeout" { 1 } else { 30 },
+                    "steps":[{"id":"switch","command":command_that_exits(0)}],
+                    "rollback_steps":[{"id":"restore","command":command_that_exits(0)}],
+                    "health_check":{"kind":"command","command":command_that_exits(i32::from(id == "local")),"attempts":1},
+                    "rollback_health_check":{"kind":"command","command":command_that_exits(0)}
+                }}),
+            };
+            let started = channel.dispatch(plan.clone()).await.result.unwrap();
+            if id == "local" {
+                assert_eq!(started["state"], "rolled_back");
+                assert!(channel.gate.is_none());
+                continue;
+            }
+            assert_eq!(started["pending_action"]["phase"], "verify_proxy");
+            assert!(started.get("proxy_verified").is_none());
+            let result = RpcRequest {
+                id: 2,
+                method: "deploy.proxy_result".into(),
+                params: json!({"deployment_id":id,"plan_id":format!("release-{id}"),"revision":"r1","passed":id != "fail"}),
+            };
+            let mut other = NodeConnection::default();
+            assert!(other.dispatch(result.clone()).await.error.is_some());
+            let mut wrong = result.clone();
+            wrong.params["revision"] = json!("stale");
+            assert!(channel.dispatch(wrong).await.error.is_some());
+            assert_eq!(deploy_status(id).unwrap().state, "running");
+            match id {
+                "cancel" => {
+                    deploy_cancel(id).unwrap();
+                }
+                "timeout" => tokio::time::sleep(Duration::from_millis(1100)).await,
+                "expire" => {
+                    let path = deployment_path(id).unwrap();
+                    let _lock = journal_lock(&path).unwrap();
+                    let mut journal = read_deployment_journal(id).unwrap();
+                    journal.lease_expires_at = Some(1);
+                    write_deployment_journal(&path, &journal).unwrap();
+                }
+                _ => {}
+            }
+            if id == "disconnect" {
+                channel.shutdown().await;
+            } else {
+                assert!(channel.dispatch(result.clone()).await.error.is_none());
+            }
+            let journal = deploy_status(id).unwrap();
+            assert_eq!(journal.completed_steps, ["switch"]);
+            assert_eq!(journal.proxy_verified, (id == "pass").then_some(true));
+            assert!(journal.pending_action.is_none());
+            if id == "pass" {
+                assert_eq!(journal.state, "succeeded");
+                assert!(journal.completed_rollback_steps.is_empty());
+            } else {
+                assert_eq!(journal.state, "rolled_back");
+                assert_eq!(journal.completed_rollback_steps, ["restore"]);
+                assert_eq!(journal.failure_phase.as_deref(), Some("verify"));
+            }
+            assert!(channel.dispatch(result).await.error.is_some());
+            assert_eq!(other.dispatch(plan).await.result.unwrap(), json!(journal));
+        }
+        std::env::remove_var("JEWEL_NODE_STATE_DIR");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
     async fn deployment_journal_is_idempotent_and_rejects_revision_reuse() {
         let _guard = DEPLOYMENT_TEST_LOCK.lock().unwrap();
         let state_dir = deployment_test_state_dir("idempotent");
@@ -3848,6 +3971,7 @@ mod tests {
             &cancelled_path,
             &DeploymentJournal {
                 deployment_id: "deploy-cancelled".into(),
+                proxy_verified: None,
                 plan_id: "plan-cancelled".into(),
                 failure_phase: None,
                 revision: "revision-cancelled".into(),
@@ -3870,6 +3994,7 @@ mod tests {
             &expired_path,
             &DeploymentJournal {
                 deployment_id: "deploy-expired".into(),
+                proxy_verified: None,
                 plan_id: "plan-expired".into(),
                 failure_phase: None,
                 revision: "revision-expired".into(),
@@ -3895,6 +4020,7 @@ mod tests {
             &renew_path,
             &DeploymentJournal {
                 deployment_id: "deploy-renew".into(),
+                proxy_verified: None,
                 plan_id: "plan-renew".into(),
                 failure_phase: None,
                 revision: "revision-renew".into(),

@@ -34,6 +34,11 @@ pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
         sqlx::query("ALTER TABLE run_releases ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0 CHECK(require_approval IN (0,1))")
             .execute(&mut *tx).await?;
     }
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_releases') WHERE name='proxy_required')")
+        .fetch_one(&mut *tx).await? {
+        sqlx::query("ALTER TABLE run_releases ADD COLUMN proxy_required INTEGER NOT NULL DEFAULT 0 CHECK(proxy_required IN (0,1))")
+            .execute(&mut *tx).await?;
+    }
     if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info('release_transfers') WHERE name='high_water')")
         .fetch_one(&mut *tx).await? {
         sqlx::query("ALTER TABLE release_transfers ADD COLUMN high_water INTEGER NOT NULL DEFAULT 0")
@@ -128,6 +133,8 @@ pub enum RelayUpdate {
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct ManagedRelease {
+    #[serde(skip)]
+    pub proxy_required: bool,
     pub run_id: String,
     pub server_id: String,
     pub config_digest: String,
@@ -703,7 +710,11 @@ impl Store {
         .await?)
     }
 
-    pub async fn start_release_plan(&self, id: &str) -> Result<(), StoreError> {
+    pub async fn start_release_plan(
+        &self,
+        id: &str,
+        generations: &[String],
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !Self::release_allowed(&mut tx, id).await? {
             return Err(StoreError::InvalidTransition("server_access_denied".into()));
@@ -726,8 +737,13 @@ impl Store {
             Some(&binding.config_digest),
         )
         .await?;
-        let updated = sqlx::query("UPDATE run_releases SET phase='executing' WHERE deployment_id=? AND phase='transferring'")
-            .bind(id).execute(&mut *tx).await?;
+        if !Self::proxy_generations_match(&mut tx, id, generations).await? {
+            return Err(StoreError::InvalidTransition(
+                "proxy approvals changed before switching".into(),
+            ));
+        }
+        let updated = sqlx::query("UPDATE run_releases SET phase='executing',proxy_required=? WHERE deployment_id=? AND phase='transferring'")
+            .bind(!generations.is_empty()).bind(id).execute(&mut *tx).await?;
         if updated.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
@@ -751,6 +767,30 @@ impl Store {
     pub async fn release_authorized(&self, id: &str) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
         Self::release_allowed(&mut tx, id).await
+    }
+
+    // Generations are unique, change on every approval mutation, and are
+    // ordered by hostname just like proxy_routes(). Only compare opaque IDs.
+    async fn proxy_generations_match(
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+        expected: &[String],
+    ) -> Result<bool, StoreError> {
+        let current: Vec<String> = sqlx::query_scalar("SELECT p.generation FROM proxy_hosts p JOIN deployments d ON p.deployment_id=d.id
+            WHERE p.enabled AND d.server_id=(SELECT server_id FROM run_releases WHERE deployment_id=?) ORDER BY p.hostname")
+            .bind(id).fetch_all(&mut **tx).await?;
+        Ok(current == expected)
+    }
+
+    pub async fn proxy_verdict_allowed(
+        &self,
+        id: &str,
+        expected: &[String],
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Ok(!expected.is_empty() && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM run_releases WHERE deployment_id=? AND phase='executing' AND proxy_required)")
+            .bind(id).fetch_one(&mut *tx).await? && Self::release_allowed(&mut tx,id).await?
+            && Self::proxy_generations_match(&mut tx,id,expected).await?)
     }
 
     pub async fn finish_release(
@@ -904,7 +944,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("jewel-inspection-{}.db", uuid::Uuid::now_v7()));
         let store = release_queue(&path).await?;
-        store.start_release_plan("d1").await?;
+        store.start_release_plan("d1", &[]).await?;
         store.defer_release("d1").await?;
         sqlx::query("UPDATE release_retries SET since=datetime('now','-6 minutes')")
             .execute(store.pool())
@@ -1040,7 +1080,7 @@ mod tests {
             )
             .await?;
         store.confirm_git_archive("d1", &bundle, &tar).await?;
-        store.start_release_plan("d1").await?;
+        store.start_release_plan("d1", &[]).await?;
         store
             .finish_release("d1", ReleaseOutcome::RolledBack, "test")
             .await?;
@@ -1110,7 +1150,7 @@ mod tests {
             std::env::temp_dir().join(format!("jewel-archive-pins-{}.db", uuid::Uuid::now_v7()));
         let store = release_queue(&path).await?;
         store.begin_release_archive("d1", &"a".repeat(64)).await?;
-        store.start_release_plan("d1").await?;
+        store.start_release_plan("d1", &[]).await?;
         store
             .finish_release("d1", ReleaseOutcome::Failed, "unknown host state")
             .await?;
@@ -1219,13 +1259,15 @@ mod tests {
         let store = release_queue(&path).await?;
         sqlx::raw_sql(
             "DROP TRIGGER revoke_git_delivery; DROP TABLE release_git_grants;
-            DROP TABLE release_git_sources; ALTER TABLE run_releases DROP COLUMN transport;",
+            DROP TABLE release_git_sources; ALTER TABLE run_releases DROP COLUMN transport;
+            ALTER TABLE run_releases DROP COLUMN proxy_required;",
         )
         .execute(store.pool())
         .await?;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
         assert_eq!(store.release("one").await?.transport, "relay");
+        assert!(!store.release("one").await?.proxy_required);
         assert_eq!(store.release("two").await?.transport, "relay");
         sqlx::raw_sql("INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES('other','admin','other','main','private');
             INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework)
@@ -1347,7 +1389,7 @@ mod tests {
             )
             .await?;
         assert!(matches!(
-            store.start_release_plan(&id).await,
+            store.start_release_plan(&id, &[]).await,
             Err(StoreError::InvalidTransition(_))
         ));
         assert!(matches!(
@@ -1365,7 +1407,7 @@ mod tests {
         assert!(!store.release_authorized(&id).await?);
         assert!(matches!(manifest().await, Err(StoreError::Forbidden)));
         assert!(matches!(
-            store.start_release_plan(&id).await,
+            store.start_release_plan(&id, &[]).await,
             Err(StoreError::InvalidTransition(_))
         ));
         store.pool.close().await;
@@ -1492,7 +1534,7 @@ mod tests {
         assert_eq!(store.run("one").await?.state, "NeedsHuman");
         assert!(store.release("one").await?.follow_up_task_id.is_some());
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE event->>'$.event'='release.revoked' AND event->>'$.actor'='admin'").fetch_one(store.pool()).await?,2);
-        assert!(store.start_release_plan("d1").await.is_err());
+        assert!(store.start_release_plan("d1", &[]).await.is_err());
         assert!(store.pending_releases().await?.is_empty());
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
@@ -1713,7 +1755,7 @@ mod tests {
                 );
                 assert_eq!(store.pending_releases().await?[0].run_id, "two");
                 store.claim_deployment("d2").await?;
-                store.start_release_plan("d2").await?;
+                store.start_release_plan("d2", &[]).await?;
             } else {
                 assert_eq!(store.release("two").await?.phase, "executing");
                 assert_eq!(store.activity_counts().await?.stalled_releases, 1);
@@ -1986,7 +2028,38 @@ mod tests {
                 .await
                 .is_err());
             if outcome != ReleaseOutcome::Failed {
-                store.start_release_plan(&id).await?;
+                let pins: Vec<_> = store
+                    .proxy_routes()
+                    .await?
+                    .into_iter()
+                    .map(|r| r.generation)
+                    .collect();
+                if !pins.is_empty() {
+                    assert!(store.start_release_plan(&id, &[]).await.is_err());
+                    assert!(store
+                        .start_release_plan(&id, &["stale".into()])
+                        .await
+                        .is_err());
+                }
+                store.start_release_plan(&id, &pins).await?;
+                assert_eq!(store.release(run).await?.proxy_required, !pins.is_empty());
+                assert_eq!(
+                    store.proxy_verdict_allowed(&id, &pins).await?,
+                    !pins.is_empty()
+                );
+                if run == "next" {
+                    store
+                        .change_proxy("admin", "app.test", &pins[0], "disable")
+                        .await?;
+                    assert!(!store.proxy_verdict_allowed(&id, &pins).await?);
+                    let disabled = store.proxy_routes().await?.remove(0);
+                    assert!(matches!(
+                        store
+                            .change_proxy("admin", "app.test", &disabled.generation, "enable")
+                            .await,
+                        Err(StoreError::Conflict)
+                    ));
+                }
                 assert!(store
                     .record_transfer(
                         &id,
@@ -2052,6 +2125,11 @@ mod tests {
             .approve_proxy("admin", "failed.app.test", &rejected, 8080, "none", None)
             .await
             .is_err());
+        let disabled = store.proxy_routes().await?.remove(0);
+        assert!(!disabled.enabled);
+        store
+            .change_proxy("admin", "app.test", &disabled.generation, "enable")
+            .await?;
         let pending = store.proxy_routes().await?.remove(0);
         assert!(pending.current);
         assert_eq!(pending.deployment_id, targets[0].id);
@@ -2114,7 +2192,7 @@ mod tests {
         )
         .fetch_all(&store.pool)
         .await?;
-        assert_eq!(events.len(), 5);
+        assert_eq!(events.len(), 7);
         assert!(!events.join("").contains("opaque-blob"));
         assert!(store
             .protected_revisions("target", 1)

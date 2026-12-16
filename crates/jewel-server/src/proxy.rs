@@ -11,6 +11,8 @@ use jewel_proxy::{is_allowed_suffix, validate_hostname, Certificate, Engine, Sit
 use jewel_store::ProxyRoute;
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
+mod verify;
+pub(super) use verify::ReleaseCheck;
 
 pub(super) type Control = Option<Arc<Manager>>;
 pub(super) struct Manager {
@@ -21,6 +23,7 @@ pub(super) struct Manager {
     reserved: String,
     ingress: Vec<std::net::IpAddr>,
     ports: Vec<u16>,
+    listeners: [std::net::SocketAddr; 2],
     directory: String,
     root: Option<PathBuf>,
     acme: bool,
@@ -78,6 +81,7 @@ pub(super) async fn start(store: &Store) -> Result<Control> {
         suffixes,
         reserved,
         ingress,
+        listeners: [http.local_addr()?, https.local_addr()?],
         ports: vec![
             http.local_addr()?.port(),
             https.local_addr()?.port(),
@@ -327,6 +331,12 @@ pub(super) fn totals(control: &Control) -> jewel_proxy::Totals {
         .as_ref()
         .map(|manager| manager.engine.totals())
         .unwrap_or_default()
+}
+
+pub(super) fn notify_promotion(control: &Control) {
+    if let Some(manager) = control {
+        manager.wake.notify_one();
+    }
 }
 
 pub(super) async fn list(

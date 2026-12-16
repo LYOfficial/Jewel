@@ -217,6 +217,8 @@ POST `{"hostname":"api.apps.example.org","port":8080,"deployment_id":"…","sour
 
 For subsequent changes POST `{"generation":"…","action":"disable"}` using the current `generation`. Actions: `enable`, `disable`, `delete`. On 409, refresh before deciding whether to retry. Deletion removes the stored certificate for this host. See [operations](OPERATIONS.md#application-domains).
 
+While a deployment owns the target, approval and re-enabling return 409. Disabling and deletion remain available. Managed releases with enabled routes require `node.info.proxy_verify: 1`. After local health succeeds, `POST /api/v1/deployments/{id}/status` can show `node.pending_action: {"phase":"verify_proxy"}`. A successful check is recorded as `node.proxy_verified: true` with the terminal journal. The verdict is internal to the original SSH channel; the HTTP API cannot submit it. A negative verdict produces `failure_phase: "verify"` and starts the original rollback plan. A missing success receipt on a gated deployment requires inspection.
+
 ### Server permissions
 
 After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns personal repositories, tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.

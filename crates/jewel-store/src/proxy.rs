@@ -149,7 +149,11 @@ impl Store {
         let before = snapshot(&mut tx, host).await?;
         let changed=match action {
             "delete" => sqlx::query("DELETE FROM proxy_hosts WHERE hostname=? AND generation=?").bind(host).bind(generation).execute(&mut *tx).await?,
-            "enable" | "disable" => sqlx::query("UPDATE proxy_hosts SET enabled=?,generation=? WHERE hostname=? AND generation=? AND enabled<>?")
+            // Once a deployment claims the target, the set it must verify can
+            // shrink (revocation), but cannot grow behind the executor's back.
+            "enable" | "disable" => sqlx::query("UPDATE proxy_hosts SET enabled=?,generation=? WHERE hostname=? AND generation=? AND enabled<>?
+                AND (enabled OR NOT EXISTS(SELECT 1 FROM deployments d JOIN deployments a ON a.server_id=d.server_id
+                    WHERE d.id=proxy_hosts.deployment_id AND a.state IN ('deploying','verifying')))")
                 .bind(action=="enable").bind(uuid::Uuid::now_v7().to_string()).bind(host).bind(generation).bind(action=="enable").execute(&mut *tx).await?,
             _=>return Err(StoreError::InvalidValue("proxy action".into()))
         };

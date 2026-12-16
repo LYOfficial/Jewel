@@ -512,13 +512,16 @@ if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
   netem qdisc show dev eth0
 fi
 # Drop the first partial and final acknowledgements on the isolated deployment node.
-docker compose exec -T sshd-deploy sh -ec '
-  cd /home/jewel/.jewel/bin
-  mv jewel-node jewel-node.real
-  cat > fault.py
-  printf "%s\n" "#!/bin/sh" "exec python3 -I /home/jewel/.jewel/bin/fault.py" > jewel-node
-  chmod 755 jewel-node
-' < scripts/demo-relay-fault.py
+inject_lost_replies() {
+  docker compose exec -T sshd-deploy sh -ec '
+    cd /home/jewel/.jewel/bin
+    mv jewel-node jewel-node.real
+    cat > fault.py
+    printf "%s\n" "#!/bin/sh" "exec python3 -I /home/jewel/.jewel/bin/fault.py" > jewel-node
+    chmod 755 jewel-node
+  ' < scripts/demo-relay-fault.py
+}
+inject_lost_replies
 wait_auto_merge() {
   i=0
   until api_curl -fsS "$pr_api" | grep -q '"state":"merged"'; do
@@ -1276,6 +1279,62 @@ docker compose up -d pebble >/dev/null
 docker compose cp pebble:/test/certs/pebble.minica.pem "$demo_dir/pebble.pem"
 docker compose exec -T jewel sh -ec 'cat > /data/pebble.minica.pem' < "$demo_dir/pebble.pem"
 printf '%s\n' "$session" | python3 scripts/test-proxy.py "$BASE_URL" "$deployment_id"
+proxy_release() {
+  task=$(api_curl -fsS -H 'content-type: application/json' \
+    -d '{"owner":"acme","repository":"e2e-api","title":"Proxy '"$1"'","description":"Verify forwarded health"}' \
+    "$BASE_URL/api/v1/tasks" | json_field '["id"]')
+  candidate=$(api_curl -fsS -H 'content-type: application/json' -d '{}' "$BASE_URL/api/v1/tasks/$task/runs" | json_field '["id"]')
+  bind_release "$candidate" false git-build
+  dispatch "$candidate"
+  change=$(wait_review 1)
+  base=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
+  source=$(printf '%s' "$change" | json_field '["source_oid"]')
+  pr_api="$BASE_URL/api/v1/pull-requests/$(printf '%s' "$change" | json_field '["pull_request_id"]')"
+  review approve 'verify the domain on the disposable target'
+  api_curl -fsS -X POST "$pr_api/merge" >/dev/null
+  receipt=$(wait_release "$candidate" "$2")
+  delivery=$(printf '%s' "$receipt" | json_field '["deployment_id"]')
+  if [ "$1" = failure ]; then
+    follow_up=$(printf '%s' "$receipt" | json_field '["follow_up_task_id"]')
+    api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys
+d=json.loads(json.load(sys.stdin)["description"])
+assert d["deployment_id"]==sys.argv[1] and d["result"]=="RolledBack" and d["reason"]=="proxy health check failed",d' "$delivery"
+  fi
+  curl -fsS -H "Authorization: Bearer $session" -X POST "$BASE_URL/api/v1/deployments/$delivery/status" | python3 -c 'import sys,json
+d=json.load(sys.stdin); n=d["node"]; assert n["completed_steps"]==["publish"] and "pending_action" not in n,n
+assert d["deployment"]["rollback_revision"]==sys.argv[2] and n["revision"]!=sys.argv[2],d
+if sys.argv[1]=="failure":
+    assert n["state"]=="rolled_back" and n["failure_phase"]=="verify" and n["last_error"]=="proxy health check failed",n
+    assert n["completed_rollback_steps"]==["restore"] and "proxy_verified" not in n,n
+else:
+    assert n["state"]=="succeeded" and n["proxy_verified"] is True and not n.get("completed_rollback_steps"),n' "$1" "$revision"
+}
+proxy_route() {
+  curl -fsS -H "Authorization: Bearer $session" "$BASE_URL/api/v1/proxy" | python3 -c 'import json,sys
+item,=json.load(sys.stdin)["items"]; assert item["hostname"]=="app.test" and item["active"],item
+print(item["deployment_id"],item["generation"],item["traffic"]["errors_5xx"])'
+}
+before=$(proxy_route)
+test "${before##* }" = 0
+proxy_release failure RolledBack
+test "$(proxy_route)" = "${before% *} 1"
+check_service
+inject_lost_replies
+proxy_release recovery Succeeded
+docker compose exec -T sshd-deploy sh -ec '
+  cd /home/jewel/.jewel/bin
+  test -f ../dropped-verdict
+  test "$(grep -xc deploy.proxy_plan ../release-calls)" = 1
+  test "$(grep -xc deploy.proxy_result ../release-calls)" = 1
+  test "$(tail -n1 ../release-calls)" = deploy.reconcile
+  mv jewel-node.real jewel-node && rm fault.py'
+revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
+check_service
+after=$(proxy_route)
+test "${after%% *}" = "$delivery" && test "${after#* }" != "${before#* }" || fail "${LINENO:-1}"
+docker compose exec -T jewel curl -fsS --retry 3 --retry-delay 1 --cacert /data/demo-root.pem \
+  --connect-to app.test:443:127.0.0.1:8443 https://app.test/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
+echo 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
 docker compose exec -T jewel jewel doctor
 printf '%s\n' "$session" | python3 scripts/test-demo-secrets.py "$BASE_URL"
 echo "E2E demo passed (16/16)"

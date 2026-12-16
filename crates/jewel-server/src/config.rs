@@ -79,6 +79,7 @@ pub struct Proxy {
     pub global_rps: u32,
     pub domain_rps: u32,
     pub hsts_seconds: Option<u32>,
+    pub health_root: Option<PathBuf>,
 }
 
 impl Default for Proxy {
@@ -92,6 +93,7 @@ impl Default for Proxy {
             global_rps: 0,
             domain_rps: 0,
             hsts_seconds: None,
+            health_root: None,
         }
     }
 }
@@ -295,6 +297,7 @@ const KEYS: &[&str] = &[
     "proxy.global_rps",
     "proxy.domain_rps",
     "proxy.hsts_seconds",
+    "proxy.health_root",
     "acme.directory",
     "acme.root",
     "acme.agree_tos",

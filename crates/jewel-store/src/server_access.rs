@@ -198,7 +198,8 @@ impl Store {
         if user.is_superadmin {
             return self.servers().await;
         }
-        Ok(sqlx::query_as("SELECT s.*,p.last_probe,p.probed_at,json_object('user_id',g.user_id,'manage',json(iif(g.manage,'true','false')),'operate',json(iif(g.operate,'true','false')),'can_use',json(iif(g.can_use,'true','false')),'deploy',json(iif(g.deploy,'true','false'))) AS permissions
+        Ok(sqlx::query_as("SELECT s.*,CASE WHEN g.manage OR g.operate THEN p.last_probe ELSE json_remove(p.last_probe,'$.node.build_cache') END AS last_probe,
+            p.probed_at,json_object('user_id',g.user_id,'manage',json(iif(g.manage,'true','false')),'operate',json(iif(g.operate,'true','false')),'can_use',json(iif(g.can_use,'true','false')),'deploy',json(iif(g.deploy,'true','false'))) AS permissions
             FROM server_grants g JOIN servers s ON s.id=g.server_id LEFT JOIN server_probes p ON p.server_id=s.id
             WHERE g.user_id=? AND s.role<>'trusted' ORDER BY s.name").bind(&user.user.id).fetch_all(&self.pool).await?)
     }

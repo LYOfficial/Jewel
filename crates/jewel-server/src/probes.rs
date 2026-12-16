@@ -41,7 +41,11 @@ pub(super) async fn history(State(store): State<Store>, Path(id): Path<String>) 
         0
     };
     match store.probe_history(&id).await {
-        Ok(items) => Json(json!({"items":items,"interval_seconds":interval})).into_response(),
+        Ok(items) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"items":items,"interval_seconds":interval})),
+        )
+            .into_response(),
         Err(e) => store_error(e),
     }
 }
@@ -78,6 +82,16 @@ async fn measure(options: SshConnectOptions, worker: bool) -> Result<(Value, Val
     result
 }
 
+// Admit only consistent integer totals. A timeout or incomplete response must
+// never look like a successful cleanup or expose arbitrary fields from a node.
+fn cache_sample(report: &Value) -> Option<Value> {
+    let bytes = report["bytes"].as_i64()?;
+    let idle = report["idle_bytes"].as_i64()?;
+    (0..=bytes)
+        .contains(&idle)
+        .then(|| json!({"bytes":bytes,"idle_bytes":idle}))
+}
+
 async fn capabilities(
     session: &mut NodeSession,
     worker: bool,
@@ -108,6 +122,9 @@ async fn capabilities(
         })
         .ok_or(ProbeFailure::Invalid)?;
     let mut snapshot = json!(node);
+    if node.docker {
+        snapshot["build_cache"] = json!({"unknown":true});
+    }
     if worker && node.workspace_gc == 1 {
         let request = session.request(RpcRequest {
             id: 2,
@@ -139,7 +156,43 @@ async fn capabilities(
         .await
         .ok()
         .and_then(Result::ok);
+    // This is the last request: a timed-out channel cannot be reused. Never
+    // issue a full docker.df on a worker or make the optional read a ready gate.
+    if node.docker && node.cache_probe == 1 && link.is_some() {
+        let request = session.request(RpcRequest {
+            id: 5002,
+            method: "node.build_cache".into(),
+            params: json!({}),
+        });
+        if let Some(report) = timeout(Duration::from_secs(5), request)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|r| r.error.is_none())
+            .and_then(|r| r.result)
+            .and_then(|v| cache_sample(&v))
+        {
+            snapshot["build_cache"] = report;
+        }
+    }
     Ok((snapshot, json!(link)))
+}
+
+#[test]
+fn cache_probe_filters_untrusted_fields_and_invalid_sizes() {
+    let expected = json!({"bytes":8,"idle_bytes":0});
+    assert_eq!(
+        cache_sample(&json!({"bytes":8,"idle_bytes":0,"description":"private"})),
+        Some(expected)
+    );
+    for report in [
+        json!({"bytes":5}),
+        json!({"bytes":5,"idle_bytes":6}),
+        json!({"bytes":5,"idle_bytes":-1}),
+        json!({"bytes":u64::MAX,"idle_bytes":1}),
+    ] {
+        assert!(cache_sample(&report).is_none());
+    }
 }
 
 pub(super) async fn run(

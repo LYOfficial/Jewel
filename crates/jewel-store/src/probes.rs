@@ -37,6 +37,16 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
             .execute(&mut *tx)
             .await?;
     }
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('probe_history') WHERE name='build_cache')",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        sqlx::query("ALTER TABLE probe_history ADD COLUMN build_cache TEXT")
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -56,6 +66,8 @@ pub struct ProbeSample {
     pub workspace_cleanup: Option<Value>,
     #[sqlx(json(nullable))]
     pub artifact_quota: Option<Value>,
+    #[sqlx(json(nullable))]
+    pub build_cache: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -144,7 +156,7 @@ impl Store {
         }
         sqlx::query(
             "INSERT INTO probe_history(server_id,automatic,status,error,rtt_us,bytes_per_second,
-            disk_available_bytes,disk_total_bytes,workspace_cleanup,artifact_quota) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            disk_available_bytes,disk_total_bytes,workspace_cleanup,artifact_quota,build_cache) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(id)
         .bind(actor.is_none())
@@ -156,6 +168,7 @@ impl Store {
         .bind(node["disk_total_bytes"].as_i64())
         .bind(node.get("workspace_cleanup").map(Value::to_string))
         .bind(node.get("artifact_quota").map(Value::to_string))
+        .bind(node.get("build_cache").map(Value::to_string))
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM probe_history WHERE server_id=? AND id <= (SELECT id FROM probe_history WHERE server_id=? ORDER BY id DESC LIMIT 1 OFFSET 96)")

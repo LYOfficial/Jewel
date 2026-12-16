@@ -354,6 +354,8 @@ pub struct ActivityCounts {
     pub artifact_unknown: i64,
     pub artifact_low: i64,
     pub artifact_full: i64,
+    pub cache_unknown: i64,
+    pub cache_high: i64,
     pub requests: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -1101,6 +1103,8 @@ impl Store {
              CROSS JOIN (SELECT count(*) FILTER (WHERE level='unknown') artifact_unknown,
                          count(*) FILTER (WHERE level IN ('artifact_low','artifact_full')) artifact_low,
                          count(*) FILTER (WHERE level='artifact_full') artifact_full FROM artifact_pressure_v1)
+             CROSS JOIN (SELECT count(*) FILTER (WHERE level='unknown') cache_unknown,
+                         count(*) FILTER (WHERE level='cache_high') cache_high FROM build_cache_pressure_v1)
              CROSS JOIN (SELECT coalesce(sum(request_count),0) requests,
                          coalesce(sum(used_input),0) input_tokens, coalesce(sum(used_output),0) output_tokens
                          FROM gateway_tokens)",
@@ -5028,6 +5032,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_cache_alerts_require_positive_recovery_evidence() -> Result<(), StoreError> {
+        use serde_json::{json, Value};
+        let path = std::env::temp_dir().join(format!("jewel-cache-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        unprobed_worker(&store, "worker", 1).await;
+        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('u','admin','Admin',1)")
+            .execute(store.pool()).await?;
+        let mut host = store.server("worker").await?;
+        let mut first = None;
+        let limit = 8_i64 << 30;
+        for (node, high, unknown) in [
+            (
+                json!({"build_cache":{"bytes":limit*3,"idle_bytes":limit-1}}),
+                0,
+                0,
+            ),
+            (
+                json!({"build_cache":{"bytes":limit,"idle_bytes":limit}}),
+                1,
+                0,
+            ),
+            (json!({"build_cache":{"unknown":true}}), 0, 1),
+            (json!({"build_cache":{"bytes":0,"idle_bytes":limit}}), 0, 1),
+            (json!({}), 0, 0),
+            (Value::Null, 0, 0),
+            (
+                json!({"build_cache":{"bytes":limit*2,"idle_bytes":limit+1}}),
+                1,
+                0,
+            ),
+            (json!({"build_cache":{"bytes":limit,"idle_bytes":0}}), 0, 0),
+        ] {
+            let outcome = if node.is_null() {
+                Err(ProbeFailure::Timeout)
+            } else {
+                Ok((&node, &Value::Null))
+            };
+            host = store.record_server_probe(&host, None, outcome).await?;
+            let counts = store.activity_counts().await?;
+            assert_eq!((counts.cache_high, counts.cache_unknown), (high, unknown));
+            assert_eq!(
+                store.probe_history("worker").await?[0].build_cache.as_ref(),
+                node.get("build_cache")
+            );
+            let inbox = store.notifications("u", 1, 10, false).await?;
+            assert_eq!(inbox.total, high);
+            if let Some(item) = inbox.items.first() {
+                assert_eq!(item.state, "cache_high");
+                if let Some(id) = &first {
+                    assert_eq!(id, &item.id);
+                    assert!(!item.unread);
+                } else {
+                    assert!(item.unread);
+                    first = Some(item.id.clone());
+                    assert_eq!(
+                        store
+                            .read_notifications("u", std::slice::from_ref(&item.id))
+                            .await?,
+                        1
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM notification_items WHERE kind='cache_high'"
+            )
+            .fetch_one(store.pool())
+            .await?,
+            0
+        );
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn quota_alerts_distinguish_busy_legacy_full_and_recovered() -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-quota-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await?;
@@ -5311,6 +5392,8 @@ mod tests {
         // Reopen a pre-capacity database with real history and migrate it in place.
         sqlx::raw_sql("DROP TRIGGER notify_storage_v1; DROP VIEW storage_alerts_v1; DROP VIEW server_storage_v1;
             DROP TRIGGER notify_artifacts_v1; DROP VIEW artifact_pressure_v1;
+            DROP TRIGGER notify_build_cache_v1; DROP VIEW build_cache_pressure_v1;
+            ALTER TABLE probe_history DROP COLUMN build_cache;
             ALTER TABLE probe_history DROP COLUMN artifact_quota;
             ALTER TABLE probe_history DROP COLUMN disk_total_bytes;
             ALTER TABLE probe_history DROP COLUMN workspace_cleanup;
@@ -5356,6 +5439,7 @@ mod tests {
         );
         assert_eq!(history[1].disk_total_bytes, Some(4096));
         assert_eq!(history[2].disk_available_bytes, Some(1024));
+        assert!(history[2].build_cache.is_none());
         assert!(history[2].disk_total_bytes.is_none() && history[2].workspace_cleanup.is_none());
         assert!(store.probe_history("b").await?.is_empty());
         store.pool.close().await;

@@ -104,6 +104,7 @@ const serverLabels = {
   cleanup_error: "inboxCleanup",
   artifact_low: "quotaLow",
   artifact_full: "quotaFull",
+  cache_high: "cacheHigh",
 } as const;
 
 export function InboxLink({ item, onOpen }: { item: Item; onOpen: () => void }) {

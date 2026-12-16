@@ -696,6 +696,21 @@ hidden from these alerts; check readiness separately. A new successful probe
 updates both alerts, retiring any condition it no longer reports. Missing disk
 measurements appear in `jewel_servers_disk_unknown`, not as low space.
 
+When the node detects a local Docker Engine, manual and scheduled probes also
+sample exclusive build cache via `GET /v1.44/system/df?type=build-cache`.
+The node limits this read to three seconds and 2 MiB. It sends only the total
+and idle bytes for records marked non-shared. The card and recent history
+distinguish an empty cache from an unavailable reading. The sample covers
+that Engine, not independent Buildx builders or other Docker contexts.
+Idle means the builder reports `InUse=false`; it does not identify the owner
+or guarantee reclaimable space. Check active builds and ownership before
+cleanup. Jewel never prunes a shared Engine's build cache during a probe.
+
+At 8 GiB or more idle, the same managers and operators get a separate
+notification. Use-only and deploy-only grants do not expose the totals.
+An unavailable measurement hides the alert but preserves read receipts.
+Only a complete reading below the threshold ends the episode.
+
 On Linux workers and trusted workers, a probe also asks updated nodes to
 reclaim abandoned Job, agent and evaluation workspaces. Each new attempt
 locks its directory in `~/.jewel/jobs/` and a corresponding record in
@@ -1187,6 +1202,12 @@ Except for the gateway histogram, proxy counters and data volume, samples come f
   `jewel_servers_artifact_quota_unknown` for old nodes, invalid configuration,
   busy transfers or incomplete directory scans. These gauges count nodes;
   they do not expose byte totals or host labels.
+- `jewel_servers_build_cache_high` counts ready nodes reporting at least
+  8 GiB of idle exclusive Docker build cache. `jewel_servers_build_cache_unknown`
+  counts ready nodes that detected Docker but could not measure the cache,
+  including outdated nodes and incomplete, oversized or timed-out responses.
+  Neither includes nodes without detected Docker. Check the latest probe time
+  and the node's socket access if an expected measurement disappears.
 - `jewel_releases_retrying` counts managed deployments awaiting recovery.
   `jewel_releases_stalled` counts those with an active five-minute alert,
   including alerts read by an operator. Both are gauges persisted across restarts.

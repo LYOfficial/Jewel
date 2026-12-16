@@ -1,9 +1,18 @@
 # Jewel 状态
 
+## 2026-12-17 M2/M9 · 监测 Docker 闲置构建缓存
+
+- **已实现**：手动和定时探测检测到 Docker 时，按能力调用 `node.build_cache`，只请求本机 Engine 的构建缓存。仅汇总非共享记录及其中闲置的字节数，接入最近 96 条历史、三语卡片、`cache_high` 通知和 `jewel_servers_build_cache_{high,unknown}`。闲置达到 8 GiB 提醒；未知、离线保留已读回执，实际低于阈值才结束本次提醒。仅超级管理员及该机管理、操作成员可读缓存用量，受信工作机仅超级管理员可读。
+- **未实现与已知问题**：不覆盖外部 Buildx 实例。未检测到 Docker 的节点不计入指标；检测到但缺少能力、请求超时、超过 2 MiB 或字段不完整时显示未知。闲置不代表资源归 Jewel 所有，不自动清理共享引擎。真实嵌套 Engine 的探测和历史比对待本次 Compose 运行。
+- **权限与界面**：`test-server-access.py` 通过，覆盖仅使用成员读取列表、启动快照与历史的隔离、操作权限变更、四类容量通知同屏、三语 375px 深链、撤权及离线。构建缓存用量、空缓存和未知样本分别验证。
+- **测试结果**：本机完整构建、220 项 Rust 测试、Clippy、fmt、Ruff、211 个源码头、离线备份恢复、类型检查、Web 构建、Worker 语法、Prettier、Web 交互回归通过。三语各 1598 条，首屏 9 个脚本 gzip 295465 字节。npm 官方源过期项与审计漏洞、GitHub 开放 PR 和 Dependabot 告警均为 0。208 只读复核根分区剩余 65G、使用率 32%，Docker 构建缓存 0B，线上实例健康。
+- **演示命令**：`cargo test -p jewel-node periodic_cache_query`；`cargo test -p jewel-store idle_cache_alerts`；`python scripts/test-server-access.py`；隔离验收机上 `bash --posix scripts/e2e-demo.sh`。
+
 ## 2026-12-17 M2 · 支持服务器 SSH 专用密钥轮换与中断继续
 
 - **已实现**：服务器详情按管理权限显示指纹和轮换操作，受信工作机限超级管理员。切换前独立验证新密钥，切换后刷新部署代理，只精确撤下旧行；旧密钥必须收到明确拒绝且新密钥再次登录成功才完成。每次远端写入前复核身份、权限和密文版本，记录审计；两个阶段可显式继续，监控 `jewel_servers_key_rotations_pending`。
-- **未实现与已知问题**：网页撤销整台服务器纳管待接入。轮换不关闭既有连接，旧备份恢复不能回退远端文件；多处授权、异常链接、手工修改或不明确的认证结果需复核。不对公网主机进行试验性轮换。新增三个隔离 SSH 角色的集成验证待本次 Compose 运行。
+- **未实现与已知问题**：网页撤销整台服务器纳管待接入。轮换不关闭既有连接，旧备份恢复不能回退远端文件；多处授权、异常链接、手工修改或不明确的认证结果需复核。不对公网主机进行试验性轮换。
+- **Linux 验收**：`e853288` CI `49883066634` 和 Compose `49883066316` 成功。工作机、部署机、受信工作机均验证新密钥登录、旧密钥拒绝、保留引导公钥及拒绝重放；工作机另验证硬链接与 `authorized_keys2` 备用授权阻断及恢复。16/16、跨卷恢复、中断回收和残留检查通过。镜像 `sha256:52983fa1bf94a9947461c996d13c9afc07da8fd03b4467e4a5463fe0f369bdbf`，Alpine 3.25.1，45 个系统包，0 HIGH/CRITICAL。
 - **测试结果**：独立 Linux 临时 HOME 实测安装、撤回、重复行、权限、链接、重放和并发编辑保护，目录已删除。浏览器通过三语窄屏确认、取消、失联后重查和两阶段继续的接口场景；旧登记、静态令牌、操作员与无授权目标由真实 API 拒绝。Web 类型检查、构建、三语各 1595 条、首屏 9 个脚本 gzip 295277 字节、Worker 语法、Web 回归及离线备份恢复通过。
 - **本机复核**：完整构建、217 项 Rust 测试、Clippy、fmt、Ruff 和 211 个源码头通过；覆盖撤权、要求改密、重启、切换事务中断、受信登记保留、离线快照内两份密文和损坏诊断。操作员展开服务器详情可读历史，未显示更新和轮换按钮。
 - **演示命令**：`cargo test -p jewel-store rotation_survives_restart`；Linux 上 `python3 scripts/test-authorized-keys.py crates/jewel-ssh/src/authorized-keys.sh`；`python scripts/test-server-access.py`；隔离验收机上 `bash --posix scripts/e2e-demo.sh`。

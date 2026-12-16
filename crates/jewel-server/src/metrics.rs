@@ -136,6 +136,8 @@ pub(super) async fn scrape(
         ),
         ("servers_artifact_quota_low", "gauge", s.artifact_low),
         ("servers_artifact_quota_full", "gauge", s.artifact_full),
+        ("servers_build_cache_unknown", "gauge", s.cache_unknown),
+        ("servers_build_cache_high", "gauge", s.cache_high),
         (
             "servers_workspace_cleanup_errors",
             "gauge",

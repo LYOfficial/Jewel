@@ -455,6 +455,8 @@ pub struct NodeInfo {
     #[serde(default)]
     pub docker_df: u8,
     #[serde(default)]
+    pub cache_probe: u8,
+    #[serde(default)]
     pub compose_preflight: u8,
     #[serde(default)]
     pub deployment_policy: u8,
@@ -925,6 +927,7 @@ pub async fn node_info() -> NodeInfo {
         docker_rpc: 2,
         image_retention: 1,
         docker_df: 1,
+        cache_probe: u8::from(cfg!(unix)),
         compose_preflight: 1,
         deployment_policy: 1,
         proxy_verify: 1,
@@ -1382,6 +1385,11 @@ pub async fn dispatch_request(
         .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
         "node.info" => serde_json::to_value(node_info().await)
             .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
+        "node.build_cache" if cfg!(unix) && request.params == serde_json::json!({}) => {
+            engine::cache_probe()
+                .await
+                .ok_or_else(|| NodeRequestError::InvalidParams("build cache unavailable".into()))
+        }
         "node.listeners"
             if cfg!(target_os = "linux") && request.params == serde_json::json!({}) =>
         {
@@ -3034,6 +3042,7 @@ mod tests {
         assert_eq!((node.docker_rpc, node.compose_preflight), (0, 0));
         assert_eq!(node.image_retention, 0);
         assert_eq!(node.docker_df, 0);
+        assert_eq!(node.cache_probe, 0);
         assert_eq!(node.deployment_policy, 0);
         assert_eq!(node.proxy_verify, 0);
         assert_eq!(node.port_audit, 0);

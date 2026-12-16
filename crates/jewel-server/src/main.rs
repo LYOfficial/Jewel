@@ -1832,7 +1832,11 @@ async fn list_servers(
     auth: server_access::Session,
 ) -> impl IntoResponse {
     match store.visible_servers(auth.as_deref()).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Ok(items) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"items": items})),
+        )
+            .into_response(),
         Err(error) => store_error(error),
     }
 }

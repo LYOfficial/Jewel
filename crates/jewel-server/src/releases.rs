@@ -7,6 +7,8 @@ use jewel_store::{DeploymentRecord, ManagedRelease, RelayUpdate, ReleaseOutcome}
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 mod git_build;
+mod retention;
+pub(super) use retention::collect_archives;
 
 // Auto is only a preview request. A binding always authorizes one concrete transport.
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
@@ -230,6 +232,7 @@ async fn preview_costs(
     source: &Source,
     preference: Preference,
     git_capable: bool,
+    retention: bool,
     link: Option<relay::Link>,
     probed_at: Option<String>,
     slot: tokio::sync::SemaphorePermit<'static>,
@@ -265,7 +268,8 @@ async fn preview_costs(
             )
         } else {
             let hash = digest(&archive);
-            let chunks = relay::prepare_chunks(&mut archive, &hash, 0, &link)?;
+            let receipt = retention.then_some("00000000000070000000000000000000");
+            let chunks = relay::prepare_chunks(&mut archive, &hash, receipt, 0, &link)?;
             let relay = WireCost {
                 wire_bytes: chunks.iter().map(|chunk| chunk.wire_bytes).sum(),
                 estimate_ms: chunks.iter().map(|chunk| chunk.estimate_ms).sum(),
@@ -344,6 +348,10 @@ pub(super) async fn preview(
             &source,
             request.transport,
             git_capable,
+            target
+                .last_probe
+                .as_ref()
+                .is_some_and(|p| p["node"]["archive_retention"] == 1),
             link,
             target.probed_at,
             slot,
@@ -471,6 +479,11 @@ async fn archive(path: PathBuf, revision: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+struct ArchiveIdentity {
+    digest: String,
+    receipt: Option<String>,
+}
+
 async fn transfer(
     store: &Store,
     session: &mut NodeSession,
@@ -510,13 +523,25 @@ async fn transfer(
     };
     jewel_node::validate_deployment_plan(&request).map_err(anyhow::Error::msg)?;
     let git_build = binding.transport == "git-build";
-    require_deployment_capabilities(session, &request.plan, git_build).await?;
+    let retention = require_deployment_capabilities(session, &request.plan, git_build).await?;
     let data = timeout(
         Duration::from_secs(30),
         archive(repo.clone(), &deployment.revision),
     )
     .await??;
     let hash = digest(&data);
+    let identity = {
+        let _gate = artifact_gate(&hash).lock().await;
+        let receipt = if retention {
+            Some(store.begin_release_archive(&deployment.id, &hash).await?)
+        } else {
+            None
+        };
+        ArchiveIdentity {
+            digest: hash.clone(),
+            receipt,
+        }
+    };
     if git_build {
         git_build::deliver(
             store,
@@ -524,12 +549,12 @@ async fn transfer(
             deployment,
             &repo,
             &task.repository_id,
-            &data,
+            (&data, &identity),
             rate,
         )
         .await?;
     } else {
-        relay_archive(store, session, deployment, data, &hash, rate).await?;
+        relay_archive(store, session, deployment, data, &identity, rate).await?;
     }
     for step in request
         .plan
@@ -565,16 +590,21 @@ async fn relay_archive(
     session: &mut NodeSession,
     deployment: &DeploymentRecord,
     data: Vec<u8>,
-    hash: &str,
+    identity: &ArchiveIdentity,
     rate: relay::Rate,
 ) -> Result<()> {
     let total = data.len() as u64;
+    let hash = identity.digest.as_str();
     let chunks: Vec<_> = data.chunks(RELAY_CHUNK).map(digest).collect();
+    let mut params = json!({"digest":hash,"total_size":total,"chunks":chunks});
+    if let Some(receipt) = &identity.receipt {
+        params["archive_receipt"] = json!(receipt);
+    }
     let response = session
         .request(RpcRequest {
             id: 1,
             method: "artifact.prepare".into(),
-            params: json!({"digest":hash,"total_size":total,"chunks":chunks}),
+            params,
         })
         .await?;
     let prepared: ArtifactPutChunkResponse =
@@ -599,7 +629,7 @@ async fn relay_archive(
         )
         .await?;
     if !prepared.complete {
-        send_missing(store, session, &deployment.id, data, hash, offset, rate).await?;
+        send_missing(store, session, &deployment.id, data, identity, offset, rate).await?;
     }
     Ok(())
 }
@@ -609,15 +639,18 @@ async fn send_missing(
     session: &mut NodeSession,
     id: &str,
     mut data: Vec<u8>,
-    hash: &str,
+    identity: &ArchiveIdentity,
     received: u64,
     rate: relay::Rate,
 ) -> Result<()> {
     let total = data.len() as u64;
     let link = relay::measure(session, rate).await?;
+    let hash = identity.digest.as_str();
     let digest = hash.to_owned();
+    let receipt = identity.receipt.clone();
     let (data, chunks, link) = tokio::task::spawn_blocking(move || {
-        let chunks = relay::prepare_chunks(&mut data, &digest, received, &link)?;
+        let chunks =
+            relay::prepare_chunks(&mut data, &digest, receipt.as_deref(), received, &link)?;
         Ok::<_, anyhow::Error>((data, chunks, link))
     })
     .await??;

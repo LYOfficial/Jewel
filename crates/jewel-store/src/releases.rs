@@ -1009,6 +1009,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_expiry_fences_reuse_and_keeps_git_evidence() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-archive-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        let tar = "a".repeat(64);
+        let bundle = "b".repeat(64);
+        let receipt = store.begin_release_archive("d1", &tar).await?;
+        assert!(store.begin_release_archive("d2", &tar).await.is_err());
+        assert!(store.begin_release_archive("d1", &bundle).await.is_err());
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(receipt, store.begin_release_archive("d1", &tar).await?);
+        assert_eq!(store.activity_counts().await?.release_archive_receipts, 1);
+        sqlx::raw_sql(
+            "UPDATE run_releases SET transport='git-build' WHERE deployment_id='d1';
+            INSERT INTO release_git_grants(run_id,actor) VALUES('one','admin');",
+        )
+        .execute(store.pool())
+        .await?;
+        store.pin_git_base("d1", None).await?;
+        store
+            .record_transfer(
+                "d1",
+                &bundle,
+                RelayUpdate::Manifest {
+                    total: 42,
+                    received: 42,
+                },
+                "test",
+            )
+            .await?;
+        store.confirm_git_archive("d1", &bundle, &tar).await?;
+        store.start_release_plan("d1").await?;
+        store
+            .finish_release("d1", ReleaseOutcome::RolledBack, "test")
+            .await?;
+        assert!(store.expired_release_archives(1).await?.is_empty());
+        sqlx::query("UPDATE deployments SET updated_at=datetime('now','-31 days') WHERE id='d1'")
+            .execute(store.pool())
+            .await?;
+        assert!(store.expired_release_archives(0).await?.is_empty());
+        assert!(store.expired_release_archives(32).await?.is_empty());
+        let item = store.expired_release_archives(30).await?.remove(0);
+        assert_eq!(item.digest, tar);
+        assert_eq!(item.receipt, receipt);
+        store.claim_deployment("d2").await?;
+        let newer = store.begin_release_archive("d2", &tar).await?;
+        assert_ne!(newer, receipt);
+        store
+            .record_transfer(
+                "d2",
+                &tar,
+                RelayUpdate::Manifest {
+                    total: 42,
+                    received: 0,
+                },
+                "test",
+            )
+            .await?;
+        assert!(!store.check_release_archive(&item, 30).await?);
+        store
+            .finish_release("d2", ReleaseOutcome::Failed, "lost transfer")
+            .await?;
+        assert!(store.expired_release_archives(30).await?.is_empty());
+        sqlx::query("UPDATE deployments SET updated_at=datetime('now','-31 days') WHERE id='d2'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(store.expired_release_archives(30).await?.len(), 2);
+        assert!(store.check_release_archive(&item, 30).await?);
+        assert!(store
+            .retire_release_archive(&item, "unknown")
+            .await
+            .is_err());
+        // Retire a failed transfer first. It must not become a legacy execution
+        // failure and pin the other deployment with the same digest.
+        let failed = store
+            .expired_release_archives(30)
+            .await?
+            .into_iter()
+            .find(|a| a.receipt == newer)
+            .unwrap();
+        store.retire_release_archive(&failed, "superseded").await?;
+        assert_eq!(
+            store.expired_release_archives(30).await?.as_slice(),
+            std::slice::from_ref(&item)
+        );
+        store.retire_release_archive(&item, "removed").await?;
+        assert!(!store.check_release_archive(&item, 30).await?);
+        assert_eq!(store.activity_counts().await?.release_archive_receipts, 0);
+        assert_eq!(sqlx::query_as::<_,(String,String)>("SELECT t.digest,g.archive_digest FROM release_transfers t JOIN release_git_sources g USING(deployment_id) WHERE deployment_id='d1'").fetch_one(store.pool()).await?,(bundle,tar));
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_pins_include_distinct_successes_proxy_rollback_and_unresolved_execution(
+    ) -> Result<(), StoreError> {
+        let path =
+            std::env::temp_dir().join(format!("jewel-archive-pins-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        store.begin_release_archive("d1", &"a".repeat(64)).await?;
+        store.start_release_plan("d1").await?;
+        store
+            .finish_release("d1", ReleaseOutcome::Failed, "unknown host state")
+            .await?;
+        sqlx::raw_sql("UPDATE deployments SET updated_at=datetime('now','-31 days');
+            UPDATE run_releases SET phase='finished' WHERE deployment_id='d2';
+            UPDATE deployments SET state='succeeded' WHERE id='d2';
+            INSERT INTO runs(id,task_id,state) VALUES('three','task','Succeeded'),('four','task','Succeeded');
+            INSERT INTO deployments(id,run_id,server_id,revision,state,health) VALUES
+                ('d3','three','s','b','succeeded','healthy'),('d4','four','s','c','succeeded','healthy');
+            INSERT INTO run_releases(run_id,server_id,deployment_id,config_digest,phase) VALUES
+                ('three','s','d3','digest','finished'),('four','s','d4','digest','finished');").execute(store.pool()).await?;
+        assert!(store.expired_release_archives(30).await?.is_empty());
+        sqlx::raw_sql(
+            "UPDATE deployments SET state='succeeded' WHERE id='d1';
+            UPDATE runs SET state='Succeeded' WHERE id='one';
+            UPDATE deployments SET revision='b' WHERE id='d4';",
+        )
+        .execute(store.pool())
+        .await?;
+        assert!(store.expired_release_archives(30).await?.is_empty());
+        sqlx::query("UPDATE deployments SET revision='c' WHERE id='d4'")
+            .execute(store.pool())
+            .await?;
+        let item = store.expired_release_archives(30).await?.remove(0);
+        for sql in ["UPDATE deployments SET rollback_revision='a' WHERE id='d4'",
+            "UPDATE deployments SET rollback_revision=NULL; INSERT INTO proxy_hosts(hostname,deployment_id,port,source,enabled,generation) VALUES('test.invalid','d1',8080,'none',0,'generation')",
+            "DELETE FROM proxy_hosts; UPDATE deployments SET state='deploying',rollback_revision='a' WHERE id='d2'; UPDATE run_releases SET phase='inspection' WHERE deployment_id='d2'"] {
+            sqlx::raw_sql(sql).execute(store.pool()).await?;
+            assert!(!store.check_release_archive(&item,30).await?);
+        }
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn image_retention_counts_distinct_revisions_and_keeps_rollback_targets(
     ) -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-pins-{}.db", uuid::Uuid::now_v7()));

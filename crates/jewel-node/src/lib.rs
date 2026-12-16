@@ -21,6 +21,7 @@ mod compose;
 mod engine;
 mod git_build;
 mod job_artifacts;
+mod release_archives;
 mod runtime;
 mod sandbox;
 mod storage;
@@ -431,6 +432,8 @@ pub struct NodeInfo {
     pub job_artifacts: u8,
     #[serde(default)]
     pub artifact_recovery: u8,
+    #[serde(default)]
+    pub archive_retention: u8,
     pub docker: bool,
     pub docker_rootless: Option<bool>,
     #[serde(default)]
@@ -897,6 +900,7 @@ pub async fn node_info() -> NodeInfo {
         workspace_budget: u8::from(cfg!(target_os = "linux")),
         job_artifacts: 1,
         artifact_recovery: 1,
+        archive_retention: u8::from(cfg!(all(target_os = "linux", target_pointer_width = "64"))),
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
@@ -1390,22 +1394,33 @@ pub async fn dispatch_request(
         | "job_artifact.get_chunk"
         | "job_artifact.remove"
         | "job_artifact.abandon" => job_artifacts::dispatch(&request.method, request.params),
+        "release_archive.remove" if cfg!(all(target_os = "linux", target_pointer_width = "64")) => {
+            release_archives::dispatch(request.params)
+        }
         "artifact.prepare" => {
+            let receipt = match release_archives::transfer_receipt(&request.params) {
+                Ok(receipt) => receipt,
+                Err(error) => return invalid_params_response(id, error),
+            };
             let params = match serde_json::from_value(request.params) {
                 Ok(params) => params,
                 Err(error) => return invalid_params_response(id, error.to_string()),
             };
-            artifact_prepare(params).and_then(|result| {
+            artifact_prepare(params, receipt.as_deref()).and_then(|result| {
                 serde_json::to_value(result)
                     .map_err(|error| NodeRequestError::Deployment(error.to_string()))
             })
         }
         "artifact.put_chunk" => {
+            let receipt = match release_archives::transfer_receipt(&request.params) {
+                Ok(receipt) => receipt,
+                Err(error) => return invalid_params_response(id, error),
+            };
             let params: ArtifactPutChunkRequest = match serde_json::from_value(request.params) {
                 Ok(params) => params,
                 Err(error) => return invalid_params_response(id, error.to_string()),
             };
-            artifact_put_chunk(params).and_then(|result| {
+            artifact_put_chunk(params, receipt.as_deref()).and_then(|result| {
                 serde_json::to_value(result)
                     .map_err(|error| NodeRequestError::Deployment(error.to_string()))
             })
@@ -1849,8 +1864,10 @@ fn artifact_have(request: ArtifactHaveRequest) -> Result<ArtifactHaveResponse, S
 }
 
 fn file_digest(path: &Path) -> Result<String, String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    reader_digest(std::fs::File::open(path).map_err(|e| e.to_string())?)
+}
+
+fn reader_digest(mut file: impl std::io::Read) -> Result<String, String> {
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 32768];
     loop {
@@ -1866,11 +1883,12 @@ fn file_digest(path: &Path) -> Result<String, String> {
 // Repair only the temporary copy; replace the published file after full verification.
 fn artifact_prepare(
     request: ArtifactPrepareRequest,
+    receipt: Option<&str>,
 ) -> Result<ArtifactPutChunkResponse, NodeRequestError> {
     let path = artifact_path(&request.digest).map_err(NodeRequestError::Deployment)?;
     request.validate().map_err(NodeRequestError::Deployment)?;
     let _budget = storage::artifact(&path, request.total_size, true)?;
-    prepare_at(path, request).map_err(NodeRequestError::Deployment)
+    prepare_at(path, request, Publication::Archive(receipt)).map_err(NodeRequestError::Deployment)
 }
 
 impl ArtifactPrepareRequest {
@@ -1891,6 +1909,7 @@ impl ArtifactPrepareRequest {
 fn prepare_at(
     path: PathBuf,
     request: ArtifactPrepareRequest,
+    publication: Publication<'_>,
 ) -> Result<ArtifactPutChunkResponse, String> {
     use std::io::Read;
     let digest = request.digest.to_ascii_lowercase();
@@ -1900,6 +1919,9 @@ fn prepare_at(
         && path.metadata().map_err(|e| e.to_string())?.len() == total
         && file_digest(&path)? == digest
     {
+        if let Publication::Archive(receipt) = publication {
+            release_archives::stamp(&path, receipt, false).map_err(|e| e.to_string())?;
+        }
         return Ok(ArtifactPutChunkResponse {
             digest,
             received: total,
@@ -1936,7 +1958,16 @@ fn prepare_at(
         if hex::encode(hash.finalize()) != digest {
             return Err("inconsistent relay manifest".into());
         }
-        std::fs::rename(part, path).map_err(|e| e.to_string())?;
+        if let Publication::Archive(receipt) = publication {
+            release_archives::stamp(&part, receipt, true).map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(part, &path).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if matches!(publication, Publication::Archive(Some(_))) {
+            std::fs::File::open(path.parent().unwrap())
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(ArtifactPutChunkResponse {
         digest,
@@ -1947,7 +1978,13 @@ fn prepare_at(
 
 fn artifact_put_chunk(
     request: ArtifactPutChunkRequest,
+    receipt: Option<&str>,
 ) -> Result<ArtifactPutChunkResponse, NodeRequestError> {
+    if receipt.is_some() && (!request.complete || request.total_size > git_build::MAX) {
+        return Err(NodeRequestError::InvalidParams(
+            "invalid archive frame".into(),
+        ));
+    }
     let final_path = artifact_path(&request.digest).map_err(NodeRequestError::Deployment)?;
     let data = decode_chunk(&request).map_err(NodeRequestError::Deployment)?;
     let _budget = storage::artifact(&final_path, request.total_size, false)?;
@@ -1958,7 +1995,7 @@ fn artifact_put_chunk(
         request.total_size,
         request.complete,
         &data,
-        None,
+        Publication::Archive(receipt),
     )
     .map_err(NodeRequestError::Deployment)
 }
@@ -1992,6 +2029,12 @@ fn decode_chunk(request: &ArtifactPutChunkRequest) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
+enum Publication<'a> {
+    Job(&'a str),
+    Archive(Option<&'a str>),
+    Bundle,
+}
+
 fn write_chunk(
     final_path: PathBuf,
     digest: &str,
@@ -1999,7 +2042,7 @@ fn write_chunk(
     total: u64,
     complete: bool,
     data: &[u8],
-    job_receipt: Option<&str>,
+    publication: Publication<'_>,
 ) -> Result<ArtifactPutChunkResponse, String> {
     let mut lock = state_file_lock(&final_path)?;
     let part_path = final_path.with_extension("part");
@@ -2030,17 +2073,35 @@ fn write_chunk(
     }
     // A crash after publishing must never leave the previous receipt valid.
     // Keep both locks through verification, fencing and the final rename.
-    if let Some(receipt) = job_receipt {
+    if let Publication::Job(receipt) = publication {
         lock.seek(SeekFrom::End(-32))
             .and_then(|_| lock.write_all(receipt.as_bytes()))
             .and_then(|_| lock.sync_data())
             .map_err(|error| error.to_string())?;
     }
     if complete {
+        if let Publication::Archive(receipt) = publication {
+            if final_path.is_file()
+                && final_path.metadata().is_ok_and(|m| m.len() == total)
+                && file_digest(&final_path)? == digest.to_ascii_lowercase()
+            {
+                // A delayed last frame must not overwrite a newly reused tar.
+                release_archives::stamp(&final_path, receipt, false).map_err(|e| e.to_string())?;
+                std::fs::remove_file(&part_path).map_err(|e| e.to_string())?;
+                return Ok(ArtifactPutChunkResponse {
+                    digest: digest.to_ascii_lowercase(),
+                    received,
+                    complete,
+                });
+            }
+            release_archives::stamp(&part_path, receipt, true).map_err(|e| e.to_string())?;
+        }
         std::fs::rename(&part_path, &final_path).map_err(|error| error.to_string())?;
     }
     #[cfg(unix)]
-    if job_receipt.is_some() {
+    if matches!(publication, Publication::Job(_))
+        || (complete && matches!(publication, Publication::Archive(Some(_))))
+    {
         std::fs::File::open(final_path.parent().unwrap())
             .and_then(|dir| dir.sync_all())
             .map_err(|error| error.to_string())?;
@@ -2095,6 +2156,9 @@ fn artifact_remove(request: ArtifactRemoveRequest) -> Result<ArtifactRemoveRespo
     // An idempotent remove should not create a digest lock on a miss.
     if removed {
         let _lock = state_file_lock(&path)?;
+        for file in [&path, &part_path] {
+            release_archives::allow_legacy_remove(file).map_err(|_| "archive receipt required")?;
+        }
         for file in [&path, &part_path] {
             if file.exists() {
                 std::fs::remove_file(file).map_err(|error| error.to_string())?;
@@ -3406,14 +3470,17 @@ mod tests {
         let path = artifact_path(&digest).unwrap();
         let part = path.with_extension("part");
         let prepare = || {
-            artifact_prepare(ArtifactPrepareRequest {
-                digest: digest.clone(),
-                total_size: content.len() as u64,
-                chunks: content
-                    .chunks(RELAY_CHUNK)
-                    .map(|c| hex::encode(Sha256::digest(c)))
-                    .collect(),
-            })
+            artifact_prepare(
+                ArtifactPrepareRequest {
+                    digest: digest.clone(),
+                    total_size: content.len() as u64,
+                    chunks: content
+                        .chunks(RELAY_CHUNK)
+                        .map(|c| hex::encode(Sha256::digest(c)))
+                        .collect(),
+                },
+                None,
+            )
             .unwrap()
         };
         assert_eq!(prepare().received, 0);
@@ -3428,14 +3495,17 @@ mod tests {
         std::fs::write(&part, &content[..content.len() - 1]).unwrap();
         let offset = prepare().received;
         assert_eq!(offset, 2 * RELAY_CHUNK as u64);
-        let ack = artifact_put_chunk(ArtifactPutChunkRequest {
-            digest: digest.clone(),
-            offset,
-            total_size: content.len() as u64,
-            data: BASE64.encode(zstd::bulk::compress(&content[offset as usize..], 1).unwrap()),
-            encoding: Some("zstd".into()),
-            complete: true,
-        })
+        let ack = artifact_put_chunk(
+            ArtifactPutChunkRequest {
+                digest: digest.clone(),
+                offset,
+                total_size: content.len() as u64,
+                data: BASE64.encode(zstd::bulk::compress(&content[offset as usize..], 1).unwrap()),
+                encoding: Some("zstd".into()),
+                complete: true,
+            },
+            None,
+        )
         .unwrap();
         assert!(ack.complete);
         assert_eq!(prepare(), ack);

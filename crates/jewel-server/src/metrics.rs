@@ -101,6 +101,11 @@ pub(super) async fn scrape(
         ("releases_retrying", "gauge", s.retrying_releases),
         ("releases_stalled", "gauge", s.stalled_releases),
         ("releases_interrupted", "gauge", s.interrupted_releases),
+        (
+            "release_archive_receipts",
+            "gauge",
+            s.release_archive_receipts,
+        ),
         ("servers", "gauge", s.servers),
         ("servers_ready", "gauge", s.ready),
         ("gateway_requests_total", "counter", s.requests),

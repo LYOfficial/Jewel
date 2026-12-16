@@ -967,6 +967,10 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   outcomes. `jewel_artifact_uploads_overdue` counts intents aged 24 hours,
   including those deferred by shared retention. If the backlog grows, check
   worker reachability, node version, clock skew and cleanup errors.
+- `jewel_release_archive_receipts` counts non-retired deployment archive
+  receipts, including in-flight transfers, protected versions and lost replies.
+  Several deployments may share one tar. This is neither a file count nor a
+  count of files eligible for deletion.
 - `jewel_pushes_pending` counts outstanding push workflow receipts, including
   `jewel_pushes_unconfirmed` awaiting publication evidence and
   `jewel_pushes_retrying` after read failures. `jewel_pushes_unresolved`
@@ -1058,6 +1062,33 @@ can still be reused when the budget is full. Check `du -ah --apparent-size
 ~/.jewel/artifacts` and reconcile active, interrupted and rollback revisions
 before archiving old deployment data. Job retention operates separately.
 Build commands and package managers need their own output and cache limits.
+
+### Deployment archive retention
+
+`relay.archive_retention_days` (`JEWEL_RELAY_ARCHIVE_RETENTION_DAYS`) applies
+to the final tar for both relay and Git delivery. The default is 30 days from
+deployment completion. Set 1–3650 days or 0 to pause collection. Receipts
+continue to be recorded while paused. Reducing the interval applies to
+existing receipts on the next pass after restart.
+
+The controller records the final SHA-256 before transfer to a node advertising
+`archive_retention:1`. A pass starts after a 60-second delay, checks up to 16
+receipts and has a 45-second SSH budget. Only ready, confirmed deployment
+targets qualify. All references on that target to the same tar must expire.
+The last two distinct successful managed revisions per repository, the latest
+success and latest managed success with their rollback targets, pending or
+active deployments, inspection holds, unresolved execution failures and
+approved proxy targets (including disabled routes) are protected. Retention
+does not remove deployment history, Git bases, extracted releases or images.
+
+On 64-bit Linux, new tar files use `user.jewel.archive_v1` to bind the receipt
+to the device and inode. A matching digest alone is insufficient. A copied
+marker, corrupt tar or invalid marker defers collection; check node logs and
+the original deployment before manual intervention. Files without user xattr
+support and unmarked legacy archives need manual review. Do not share a node
+state directory across controllers. Audit event `release.archive_retired`
+reports `removed`, `absent`, `superseded` (another receipt owns the file) or
+`unowned` (no marker). Only `removed` records an actual unlink by this pass.
 
 Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
 branch to require approval for managed releases. Check the spelling of all

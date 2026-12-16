@@ -173,6 +173,13 @@ During `inspection` the deployment stays `deploying` and the Run stays `Deployin
 
 Each manifest starts a new transfer pass. `pass_estimate_ms` sums the estimated durations of all missing chunks at the start of that pass. `remaining_ms` includes the entire in-flight chunk until acknowledged and reaches zero on the last receipt. `pass_elapsed_ms` totals only acknowledged RPC times and is null before the first receipt. These three fields are null on legacy rows, before the first send or when `resumed_at == total` (full reuse). Times exclude archive creation, link probing, retry waits and deployment commands.
 
+Archive retention leaves deployment and transfer responses intact. A completed
+transfer is historical evidence, not a promise that the tar is still on disk.
+`GET /metrics` reports `jewel_release_archive_receipts` for both transports.
+On upgraded deployment nodes the controller negotiates `archive_retention:1`;
+cleanup uses the final tar SHA-256 and a deployment-specific receipt. For
+`git-build` this SHA-256 is distinct from the transferred bundle identity.
+
 ### Smart HTTP limits
 
 Git RPC accepts identity or gzip request bodies (including chunked HTTP).

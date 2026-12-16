@@ -85,7 +85,7 @@ fn run(method: &str, params: Value) -> Result<Value> {
                 chunk.total_size,
                 chunk.complete,
                 &data,
-                Some(&receipt),
+                super::Publication::Job(&receipt),
             )
             .map_err(anyhow::Error::msg)?;
             Ok(json!({"receipt":receipt,"transfer":ack}))

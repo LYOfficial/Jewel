@@ -59,6 +59,8 @@ mod proxy;
 pub mod pushes;
 pub use models::ModelSelection;
 pub use proxy::ProxyRoute;
+mod release_archives;
+pub use release_archives::ReleaseArchive;
 mod releases;
 pub use releases::{ManagedRelease, RelayUpdate, ReleaseOutcome, ReleasePolicy};
 mod reviewer;
@@ -326,6 +328,7 @@ pub struct ActivityCounts {
     pub expired_artifact_copies: i64,
     pub pending_artifact_uploads: i64,
     pub overdue_artifact_uploads: i64,
+    pub release_archive_receipts: i64,
     pub pending_pushes: i64,
     pub unconfirmed_pushes: i64,
     pub retrying_pushes: i64,
@@ -899,6 +902,7 @@ impl Store {
         merge_journal::migrate(&pool).await?;
         path_approvals::migrate(&pool).await?;
         proxy::migrate(&pool).await?;
+        release_archives::migrate(&pool).await?;
         oauth::migrate(&pool).await?;
         imports::migrate(&pool).await?;
         // A merged PR must keep showing the reviewed pair after either ref moves.
@@ -1061,6 +1065,7 @@ impl Store {
                          FROM artifact_copies JOIN artifacts a USING(digest))
              CROSS JOIN (SELECT count(*) pending_artifact_uploads,
                          count(*) FILTER (WHERE due<=unixepoch()) overdue_artifact_uploads FROM artifact_uploads)
+             CROSS JOIN (SELECT count(receipt) release_archive_receipts FROM release_archives)
              CROSS JOIN (SELECT count(*) pending_pushes, count(*) FILTER (WHERE confirmed=0) unconfirmed_pushes,
                          count(*) FILTER (WHERE failures>0) retrying_pushes FROM pending_pushes WHERE done=0)
              CROSS JOIN (SELECT count(*) unresolved_pushes FROM pending_pushes WHERE done=1 AND confirmed=0 AND unresolved=1)

@@ -538,6 +538,10 @@ async fn serve() -> Result<()> {
     tokio::spawn(schedules::scheduler(store.clone()));
     tokio::spawn(pushes::scheduler(store.clone()));
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
+    let retention = config::get().relay.archive_retention_days;
+    if retention != 0 {
+        tokio::spawn(releases::collect_archives(store.clone(), retention));
+    }
     tokio::spawn(agents::scheduler(store.clone()));
     tokio::spawn(adaptation::cleanup(store.clone()));
     tokio::spawn(reviewer::scheduler(store.clone()));
@@ -4626,26 +4630,24 @@ async fn require_deployment_capabilities(
     session: &mut NodeSession,
     plan: &DeploymentPlan,
     git_build: bool,
-) -> Result<()> {
-    if git_build || plan.uses_compose() || plan.requires_policy() {
-        let info = session
-            .request(RpcRequest {
-                id: 999,
-                method: "node.info".into(),
-                params: json!({}),
-            })
-            .await?;
-        let capabilities = info
-            .result
-            .filter(|_| info.error.is_none())
-            .context("node.info failed")?;
-        check_deployment_capabilities(plan, &capabilities)?;
-        anyhow::ensure!(
-            !git_build || capabilities["git_build"] == 1,
-            "upgrade jewel-node: git-build unavailable"
-        );
-    }
-    Ok(())
+) -> Result<bool> {
+    let info = session
+        .request(RpcRequest {
+            id: 999,
+            method: "node.info".into(),
+            params: json!({}),
+        })
+        .await?;
+    let capabilities = info
+        .result
+        .filter(|_| info.error.is_none())
+        .context("node.info failed")?;
+    check_deployment_capabilities(plan, &capabilities)?;
+    anyhow::ensure!(
+        !git_build || capabilities["git_build"] == 1,
+        "upgrade jewel-node: git-build unavailable"
+    );
+    Ok(capabilities["archive_retention"] == 1)
 }
 
 fn check_deployment_capabilities(

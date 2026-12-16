@@ -16,7 +16,7 @@ def digest(data):
 
 def client(node, state):
     def rpc(method, reject=False, **params):
-        method = method if method.startswith(('artifact.', 'job_artifact.')) else 'git.' + method
+        method = method if '.' in method else 'git.' + method
         request = json.dumps(dict(id=1, method=method, params=params)) + '\n'
         result = json.loads(subprocess.check_output([node], input=request, text=True, timeout=15,
                             env=dict(os.environ, JEWEL_NODE_STATE_DIR=str(state))))
@@ -87,6 +87,59 @@ def job_copies(node, state):
     print('Job copies: partial expiry, published receipt, stale remove, replay and deployment isolation OK')
 
 
+def archive_receipts(rpc, artifacts):
+    data = b'relay archive published under a lease'
+    sha = digest(data)
+    path = artifacts / sha
+    part = path.with_suffix('.part')
+    first, second = ('1' * 12 + '70008' + '0' * 14 + n for n in ('1', '2'))
+    full = dict(digest=sha, offset=0, total_size=len(data), complete=True, data=base64.b64encode(data).decode())
+    manifest = dict(digest=sha, total_size=len(data), chunks=[sha])
+
+    def remove(receipt, reject=False):
+        reply = rpc('release_archive.remove', reject=reject, digest=sha, receipt=receipt)
+        if not reject:
+            assert reply['receipt'] == receipt and reply['digest'] == sha
+            return reply['outcome']
+
+    assert rpc('artifact.put_chunk', archive_receipt=first, **full)['complete']
+    assert rpc('artifact.prepare', archive_receipt=second, **manifest)['complete']
+    rpc('artifact.prepare', reject=True, archive_receipt=None, **manifest)
+    rpc('artifact.remove', reject=True, digest=sha)
+    backup = path.with_suffix('.orig')
+    path.rename(backup)
+    path.write_bytes(data)
+    os.setxattr(path, 'user.jewel.archive_v1', os.getxattr(backup, 'user.jewel.archive_v1'))
+    remove(second, True)
+    assert path.read_bytes() == data
+    backup.replace(path)
+    assert remove(first) == 'superseded'
+    rpc('artifact.put_chunk', reject=True, archive_receipt=first, **full)
+    assert remove(first) == 'superseded' and path.read_bytes() == data
+    link = artifacts / 'other-link'
+    link.hardlink_to(path)
+    remove(second, True)
+    link.unlink()
+    path.write_bytes(b'wrong')
+    remove(second, True)
+    path.write_bytes(data)
+    part.write_bytes(b'keep partial')
+    assert remove(second) == 'removed' and remove(second) == 'absent'
+    assert not path.exists() and part.read_bytes() == b'keep partial'
+    part.write_bytes(data)
+    assert rpc('artifact.prepare', archive_receipt=second, **manifest)['complete']
+    assert remove(second) == 'removed'
+    assert rpc('artifact.put_chunk', archive_receipt=first, **full)['complete']
+    assert rpc('artifact.prepare', **manifest)['complete']
+    assert remove(first) == 'unowned'
+    assert rpc('artifact.prepare', archive_receipt=second, **manifest)['complete']
+    assert remove(second) == 'unowned' and path.read_bytes() == data
+    os.setxattr(path, 'user.jewel.archive_v1', b'bad')
+    remove(second, True)
+    assert path.read_bytes() == data
+    print('Relay archive: delayed receipt, partial, hardlink, corruption and legacy ownership protected OK')
+
+
 def exercise(root, node):
     def git(*args):
         return subprocess.check_output(['git', *args], cwd=root, timeout=10)
@@ -146,12 +199,14 @@ def exercise(root, node):
     assert incoming.is_file() and not (artifacts / digest(tar)).exists()
     assert rpc('base', repository=repo)['base'] is None
     reserved.unlink()
-    assert rpc('archive', digest=digest(tar), **params) == digest(tar)
+    first, second = ('2' * 12 + '70008' + '0' * 14 + n for n in ('1', '2'))
+    assert rpc('archive', digest=digest(tar), archive_receipt=first, **params) == digest(tar)
     assert not incoming.exists() and (state / 'artifacts' / digest(tar)).read_bytes() == tar
     assert not incoming.with_suffix('.lock').exists()
     assert rpc('prepare', archive=digest(tar), archive_size=len(tar), **manifest)['complete']
     assert not incoming.with_suffix('.part').exists()
-    assert rpc('archive', digest=digest(tar), **params) == digest(tar)
+    assert rpc('archive', digest=digest(tar), archive_receipt=second, **params) == digest(tar)
+    assert rpc('release_archive.remove', digest=digest(tar), receipt=first)['outcome'] == 'superseded'
     assert rpc('base', repository=repo)['base'] == revision
     assert rpc('base', repository=digest(b'other'))['base'] is None
     cache = state / 'git-build/cache' / repo
@@ -159,7 +214,8 @@ def exercise(root, node):
     other = digest(b'new-repo')
     with (cache.parent / 'reserved').open('xb') as file:
         file.truncate(512 << 20)
-    (state / 'artifacts' / digest(tar)).unlink()
+    assert rpc('release_archive.remove', digest=digest(tar), receipt=second)['outcome'] == 'removed'
+    assert not (artifacts / digest(tar)).exists() and rpc('base', repository=repo)['base'] == revision
     assert rpc('prepare', **manifest)['received'] == 0
     incoming.with_suffix('.part').write_bytes(pack)
     assert rpc('prepare', **manifest)['complete']
@@ -196,6 +252,7 @@ def exercise(root, node):
     assert (artifacts / digest(tar)).read_bytes() == tar
     print('Artifacts: shared quota, partial resume, replay under pressure and published tar retention OK')
     job_copies(node, state)
+    archive_receipts(rpc, artifacts)
 
 
 if __name__ == '__main__':

@@ -106,10 +106,20 @@ pub struct Jobs {
     pub log_retention_days: u32,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Relay {
     pub bytes_per_second: u32,
+    pub archive_retention_days: u32,
+}
+
+impl Default for Relay {
+    fn default() -> Self {
+        Self {
+            bytes_per_second: 0,
+            archive_retention_days: 30,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -233,6 +243,10 @@ impl Settings {
         );
         ensure!(self.bench.max_cents <= 100_000, "invalid bench.max_cents");
         ensure!(
+            self.relay.archive_retention_days <= 3650,
+            "invalid relay.archive_retention_days"
+        );
+        ensure!(
             self.jobs.log_retention_days <= 3650,
             "invalid jobs.log_retention_days"
         );
@@ -276,6 +290,7 @@ const KEYS: &[&str] = &[
     "acme.root",
     "acme.agree_tos",
     "relay.bytes_per_second",
+    "relay.archive_retention_days",
     "probes.interval_seconds",
     "jobs.log_retention_days",
     "bench.max_cents",
@@ -415,6 +430,7 @@ mod tests {
             "[data]\nmaster_key = 'private-value'",
             "api_token = 'private-value'",
             "[relay]\nbytes_per_second = 1024",
+            "[relay]\narchive_retention_days = 3651",
             "[probes]\ninterval_seconds = 1",
             "[jobs]\nlog_retention_days = -1",
             "[jobs]\nlog_retention_days = 3651",

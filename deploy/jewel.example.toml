@@ -33,6 +33,8 @@ agree_tos = false
 
 [relay]
 bytes_per_second = 0
+# Both relay and git-build deployment tar files. 0 disables collection.
+archive_retention_days = 30
 
 [probes]
 # 0 disables automatic checks; otherwise 30 to 86400 seconds.

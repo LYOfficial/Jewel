@@ -111,6 +111,7 @@ def main(base, role, name, fingerprint):
     assert info['workspace_budget'] == 1
     assert info['job_artifacts'] == 1
     assert info['artifact_recovery'] == 1
+    assert info['archive_retention'] == 1
     assert info['image_retention'] == 1
     assert info['docker_df'] == 1
     if role == 'deploy':

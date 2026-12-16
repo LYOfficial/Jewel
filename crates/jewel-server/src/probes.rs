@@ -63,7 +63,7 @@ pub(super) async fn manual(
         .unwrap_or_else(store_error)
 }
 
-async fn measure(options: SshConnectOptions) -> Result<(Value, Value), ProbeFailure> {
+async fn measure(options: SshConnectOptions, worker: bool) -> Result<(Value, Value), ProbeFailure> {
     let mut session = NodeSession::connect(options).await.map_err(|e| match e {
         SshClientError::FingerprintMismatch { .. } => ProbeFailure::Identity,
         SshClientError::Key(_) | SshClientError::Authentication | SshClientError::Decryption => {
@@ -72,12 +72,15 @@ async fn measure(options: SshConnectOptions) -> Result<(Value, Value), ProbeFail
         SshClientError::Timeout => ProbeFailure::Timeout,
         _ => ProbeFailure::Connection,
     })?;
-    let result = capabilities(&mut session).await;
+    let result = capabilities(&mut session, worker).await;
     let _ = timeout(Duration::from_secs(1), session.close()).await;
     result
 }
 
-async fn capabilities(session: &mut NodeSession) -> Result<(Value, Value), ProbeFailure> {
+async fn capabilities(
+    session: &mut NodeSession,
+    worker: bool,
+) -> Result<(Value, Value), ProbeFailure> {
     let response = session
         .request(RpcRequest {
             id: 1,
@@ -103,12 +106,39 @@ async fn capabilities(session: &mut NodeSession) -> Result<(Value, Value), Probe
                 && n.hostname.len() <= 255
         })
         .ok_or(ProbeFailure::Invalid)?;
+    let mut snapshot = json!(node);
+    if worker && node.workspace_gc == 1 {
+        let request = session.request(RpcRequest {
+            id: 2,
+            method: "workspace.gc".into(),
+            params: json!({}),
+        });
+        let report = timeout(Duration::from_secs(8), request)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|r| r.error.is_none())
+            .and_then(|r| r.result)
+            .and_then(|r| {
+                Some(json!({
+                    "removed": r["removed"].as_u64()?,
+                    "errors": r["errors"].as_u64()?,
+                    "pressure": r["pressure"].as_bool()?
+                }))
+            });
+        let Some(report) = report else {
+            // A timed-out RPC may still have a reply pending on this channel.
+            snapshot["workspace_cleanup"] = json!({"failed":true});
+            return Ok((snapshot, Value::Null));
+        };
+        snapshot["workspace_cleanup"] = report;
+    }
     // A slow optional link sample must not invalidate a successful capability check.
     let link = timeout(Duration::from_secs(5), relay::measure(session, None))
         .await
         .ok()
         .and_then(Result::ok);
-    Ok((json!(node), json!(link)))
+    Ok((snapshot, json!(link)))
 }
 
 pub(super) async fn run(
@@ -130,9 +160,15 @@ pub(super) async fn run(
         enrollment::managed_options(store, &server).await
     };
     let measured = match options {
-        Ok(options) => timeout(Duration::from_secs(45), measure(options))
-            .await
-            .unwrap_or(Err(ProbeFailure::Timeout)),
+        Ok(options) => timeout(
+            Duration::from_secs(45),
+            measure(
+                options,
+                matches!(server.role.as_str(), "worker" | "trusted"),
+            ),
+        )
+        .await
+        .unwrap_or(Err(ProbeFailure::Timeout)),
         Err(StoreError::InvalidMasterKey | StoreError::InvalidValue(_)) => {
             Err(ProbeFailure::Credentials)
         }

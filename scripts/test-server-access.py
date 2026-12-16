@@ -199,6 +199,7 @@ def check_guidance(directory, base, member, worker, user, manager, alice):
     run = api(f"tasks/{task['id']}/runs", {}, user, 201)['id']
     path = 'runs/' + run
     api(path + '/dispatch', {}, user, 202)
+    queued = api(path, token=user)
     # Simulate only the assignment, without connecting to a real SSH server.
     attempt = secrets.token_hex(16)
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
@@ -221,7 +222,20 @@ def check_guidance(directory, base, member, worker, user, manager, alice):
     api(endpoint, dict(body, attempt='stale'), user, 409)
     page = member.context.new_page()
     page.set_viewport_size(dict(width=375, height=812))
+    # Deliver a delayed detail response behind the actual assignment events.
+    # Neither the queued snapshot nor an earlier Working attempt is actionable.
+    detail_url = base + '/api/v1/' + path
+    working = api(path, token=user)
+    stale = dict(working, takeover_preview=dict(working['takeover_preview'], attempt='previous'))
+    take = page.get_by_role('button', name=m['takeOver'], exact=True)
+    for snapshot in (queued, stale):
+        page.route(detail_url, lambda route, _request, value=snapshot: route.fulfill(json=value))
+        page.goto(base + '/#/run/' + run)
+        expect(take).to_be_disabled()
+        page.unroute(detail_url)
+        page.goto('about:blank')
     page.goto(base + '/#/run/' + run)
+    expect(take).to_be_enabled()
     box = page.get_by_role('textbox', name=m['guidanceLabel'])
     page.get_by_role('combobox', name=m['role'], exact=True).select_option('tester')
     expect(page.locator('.j-new-task')).to_be_hidden()

@@ -3330,6 +3330,18 @@ async fn list_job_artifacts(
     }
 }
 
+// serve() owns the data directory exclusively. Fence collection against an
+// upload of the same digest without holding a SQLite writer during SSH I/O.
+fn artifact_gate(digest: &str) -> &'static tokio::sync::Mutex<()> {
+    static GATES: [tokio::sync::Mutex<()>; 256] =
+        [const { tokio::sync::Mutex::const_new(()) }; 256];
+    let index = digest
+        .get(..2)
+        .and_then(|prefix| u8::from_str_radix(prefix, 16).ok())
+        .unwrap_or_default();
+    &GATES[usize::from(index)]
+}
+
 async fn upload_job_artifact(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -3359,18 +3371,18 @@ async fn upload_job_artifact(
                 .into_response()
         }
     };
-    let artifact = match store
-        .create_artifact(&CreateArtifactInput {
-            digest: &request.digest,
-            size: total_size,
-            media_type: &request.media_type,
-            retention_days: request.retention_days,
-        })
-        .await
-    {
-        Ok(artifact) => artifact,
-        Err(error) => return store_error(error),
+    let input = CreateArtifactInput {
+        digest: &request.digest,
+        size: total_size,
+        media_type: &request.media_type,
+        retention_days: request.retention_days,
     };
+    if let Err(error) = input.validate() {
+        return store_error(error);
+    }
+    if let Err(error) = Store::validate_artifact_name(&request.name) {
+        return store_error(error);
+    }
     let server_id = match job.runner_server_id.as_deref() {
         Some(server_id) => server_id,
         None => {
@@ -3381,13 +3393,21 @@ async fn upload_job_artifact(
                 .into_response()
         }
     };
+    let _gate = artifact_gate(&request.digest).lock().await;
+    match store.artifact(&request.digest).await {
+        Ok(record) if record.size != total_size => {
+            return store_error(StoreError::InvalidValue("artifact size mismatch".into()));
+        }
+        Ok(_) | Err(StoreError::NotFound) => (),
+        Err(error) => return store_error(error),
+    }
     let result = relay_artifact_chunk(
         &store,
         server_id,
         ArtifactPutChunkRequest {
             digest: request.digest.clone(),
             offset: request.offset,
-            total_size: artifact.size as u64,
+            total_size: request.total_size,
             data: request.data,
             encoding: request.encoding,
             complete: request.complete,
@@ -3396,6 +3416,10 @@ async fn upload_job_artifact(
     .await;
     match result {
         Ok(value) => {
+            let artifact = match store.create_artifact(&input).await {
+                Ok(artifact) => artifact,
+                Err(error) => return store_error(error),
+            };
             if request.complete {
                 if let Err(error) = store
                     .bind_job_artifact(&id, &request.digest, &request.name)
@@ -3410,7 +3434,7 @@ async fn upload_job_artifact(
             )
                 .into_response()
         }
-        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({"error": error}))).into_response(),
+        Err((status, error)) => (status, Json(json!({"error": error}))).into_response(),
     }
 }
 
@@ -3493,22 +3517,38 @@ async fn relay_artifact_chunk(
     store: &Store,
     server_id: &str,
     request: ArtifactPutChunkRequest,
-) -> Result<serde_json::Value, String> {
-    let mut session = node_session_for_server(store, server_id).await?;
+) -> Result<jewel_node::ArtifactPutChunkResponse, (StatusCode, &'static str)> {
+    let failed = (StatusCode::BAD_GATEWAY, "artifact relay failed");
+    let mut session = node_session_for_server(store, server_id)
+        .await
+        .map_err(|_| failed)?;
     let response = session
         .request(RpcRequest {
             id: 1,
             method: "artifact.put_chunk".into(),
-            params: serde_json::to_value(request).map_err(|error| error.to_string())?,
+            params: serde_json::to_value(&request).map_err(|_| failed)?,
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| failed)?;
     let _ = session.close().await;
-    response.result.ok_or_else(|| {
-        response
-            .error
-            .map_or_else(|| "artifact relay failed".into(), |error| error.message)
-    })
+    if let Some(error) = response.error {
+        return Err(if error.code == jewel_node::STORAGE_FULL {
+            (StatusCode::INSUFFICIENT_STORAGE, "artifact_storage_full")
+        } else {
+            failed
+        });
+    }
+    let ack: jewel_node::ArtifactPutChunkResponse =
+        serde_json::from_value(response.result.ok_or(failed)?).map_err(|_| failed)?;
+    if !ack.digest.eq_ignore_ascii_case(&request.digest)
+        || ack.complete != request.complete
+        || ack.received <= request.offset
+        || ack.received > request.total_size
+        || (ack.complete && ack.received != request.total_size)
+    {
+        return Err(failed);
+    }
+    Ok(ack)
 }
 
 async fn relay_artifact_get_chunk(
@@ -3853,6 +3893,14 @@ async fn cleanup_expired_artifacts(store: &Store) {
         return;
     }
     for artifact in expired {
+        let Ok(_gate) = artifact_gate(&artifact.digest).try_lock() else {
+            continue;
+        };
+        // The listing may predate a successful renewal. Recheck before the
+        // first remote deletion, not only before removing the database row.
+        if !matches!(store.artifact(&artifact.digest).await, Ok(current) if current == artifact) {
+            continue;
+        }
         let mut removed_everywhere = true;
         for server in &servers {
             if let Err(error) = relay_artifact_remove(store, &server.id, &artifact.digest).await {

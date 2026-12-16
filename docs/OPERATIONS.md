@@ -43,7 +43,7 @@ timestamps cannot mask changes to embedded Web assets or Python sources.
 The runtime image contains the installed binaries, not the build caches.
 
 For the isolated 16-scenario acceptance suite use a disposable Linux Docker
-host with Compose, Buildx, `sch_netem`, Git, curl and Python 3. Run
+host with Compose, Buildx, `sch_netem`, `flock`, Git, curl and Python 3. Run
 `JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
 The suite uses a random project name and a private `docker-container` builder.
 It removes the builder and its cache after loading the two temporary images.
@@ -53,8 +53,19 @@ with the demo profile, removes its volumes and drops the temporary image tags.
 Cleanup errors fail the run. `KEEP_JEWEL_E2E=1` retains the project and tags
 for debugging. `JEWEL_E2E_IMAGE` requests an extra output tag only after
 all 16 scenarios pass; use a new tag and remove it when finished. Shared base
-images are not pruned. A host crash or SIGKILL can bypass shell traps: use the
-printed project name to identify the exact builder, tags and Compose resources.
+images are not pruned.
+
+If a host crash or SIGKILL bypasses the exit trap, the next demo or stock
+install test checks `~/.local/state/jewel/acceptance`. To run the same check
+without starting a test, use `python3 scripts/demo_lease.py recover` as the
+original user with the same Docker context and daemon. Only marked directories
+at least an hour old with a matching device and inode and an available lock
+qualify. Recovery checks the builder driver and endpoint, filters by exact
+Compose project labels, limits named volumes and networks to known names,
+and verifies the owner label on each temporary image. A failed cleanup retains
+the marker for retry. Explicitly retained debug runs, old unmarked resources
+and exported release tags require separate management. This is an on-demand
+sweep; there is no background service on the host.
 
 For a shared deployment host, build on the GitHub **Compose acceptance**
 runner. Successful main runs retain `jewel-linux-amd64-<full commit SHA>` for
@@ -159,6 +170,16 @@ scheduler ticks. Committed purges resume even if the setting returns to zero.
 Job status, attempts, Run events and artifacts have separate lifecycles.
 SQLite can reuse freed pages; file size need not shrink. This is not secure
 erasure: pending rows, WAL and prior backups may still contain earlier output.
+
+### Job artifact retention
+
+Successful upload receipts extend retention by the requested 1–3650 days
+(default 30). Jobs sharing a digest share the longest expiry; the first size
+and media type are preserved. HTTP 507 `artifact_storage_full` means a worker
+rejected an upload for lack of capacity. Check its `~/.jewel/artifacts` usage
+and free space, then retry the rejected chunk. A rejected request does not
+extend retention. Collection skips uploads in progress and rechecks the
+expiry record before contacting workers. Offline workers can delay cleanup.
 
 ## Linux packages
 
@@ -466,6 +487,24 @@ Successful checks restore readiness. The last successful snapshot is retained.
 Managers and operators can expand **Details** for the latest 96 checks, including
 manual failures. The visible pool refreshes every 30 seconds. Audit entries
 are retained separately.
+
+On Linux workers and trusted workers, a probe also asks updated nodes to
+reclaim abandoned Job, agent and evaluation workspaces. Each new attempt
+locks its directory in `~/.jewel/jobs/` and a corresponding record in
+`~/.jewel/job-leases/` outside the sandbox. Normal channel close removes both.
+After a crash, a sweep removes at most 16 directories whose records are at
+least one hour old, unlocked and still match the original device and inode.
+It leaves unmarked legacy directories alone. Keep the node state directory
+private to the SSH account and use a filesystem with reliable file locks.
+
+Below 2 GiB free on the jobs filesystem, the minimum record age drops to
+one minute and opening a new attempt also triggers a sweep. If less than
+1 GiB remains after cleanup or free space cannot be measured, the node
+refuses to open the workspace. This
+is an admission check, not a limit on the aggregate writes of running jobs.
+Check `last_probe.node.workspace_cleanup` and `server.probed` audit events
+for cleanup errors or disk pressure. A failed cleanup RPC leaves the node
+reachable but skips that connection's link measurement.
 
 If the program is missing, choose **Install jewel-node and check capabilities**
 on the server card. The authenticated SSH session checks `uname -s` and
@@ -912,6 +951,31 @@ and use a fresh Run to select relay. `git-build.manifest` records the actual
 base (null on a cold start), revision and byte counts. `git-build.sending` and
 `git-build.confirmed` report raw bundle bytes, four estimated round trips per
 chunk and actual elapsed time. SSH and control overhead are excluded.
+
+On upgraded Linux nodes, Git transfers share a 256 MiB `incoming` budget and
+a 512 MiB `cache` budget, measured by file length. A full cache skips the new
+cache entry but still delivers the verified tar. A full staging area or less
+than 1 GiB free after the estimated write stops delivery before execution.
+Allow another 192 MiB plus the tar size when materializing a snapshot.
+Check `df -h ~/.jewel` and `du -ah --apparent-size ~/.jewel/git-build`.
+Keep any disconnected deployments in mind before removing a pinned base.
+
+Preparing a transfer reclaims up to 16 other marked, unlocked transfers whose
+files have all been idle for 24 hours. Success retires the incoming bundle.
+Temporary bare repositories in `git-build/scratch` have separate directory
+and lease locks. Preparation and materialization reclaim abandoned ones after
+one hour (one minute with less than 2 GiB free). Unmarked legacy directories
+need manual review.
+
+`~/.jewel/artifacts` has its own 8 GiB budget per upgraded node. Job uploads,
+relay partials, verified archives from both transports and sidecars all count
+by logical size. Linux nodes also check the 1 GiB free-space reserve. A new
+transfer can reclaim up to 16 other marked, unlocked partials idle for at least
+24 hours. It never removes a published archive to free space. A verified tar
+can still be reused when the budget is full. Check `du -ah --apparent-size
+~/.jewel/artifacts` and reconcile active, interrupted and rollback revisions
+before archiving old deployment data. Job retention operates separately.
+Build commands and package managers need their own output and cache limits.
 
 Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
 branch to require approval for managed releases. Check the spelling of all

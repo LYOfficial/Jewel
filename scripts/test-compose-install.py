@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the stock Compose service in two disposable projects, without the demo overlay."""
 import base64
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,21 +10,21 @@ import secrets
 import shutil
 import socket
 import subprocess
-import tempfile
 import time
 from urllib.request import urlopen
+
+import demo_lease
 
 
 ROOT = Path(__file__).resolve().parents[1]
 api = runpy.run_path(str(ROOT / 'scripts/test-oauth.py'))['api']
 
 
-def exercise(root):
+def exercise(root, project):
     image = os.environ.get('JEWEL_IMAGE', 'jewel:local')
     env = {k: v for k, v in os.environ.items() if not k.startswith(('JEWEL_', 'COMPOSE_'))}
     env['JEWEL_IMAGE'] = image
     shutil.copyfile(ROOT / 'docker-compose.yml', root / 'docker-compose.yml')
-    project = 'jewel-install-' + secrets.token_hex(8)
     restored = project + '-restore'
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -120,8 +121,19 @@ def exercise(root):
             compose(restored, 'down', '--volumes')
         finally:
             compose(project, 'down', '--volumes')
+        (root.parent / 'owner').unlink()
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as directory:
-        exercise(Path(directory))
+    lease = demo_lease.begin('install')
+    fd = os.open(lease, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            exercise(lease / 'work', lease.name)
+        finally:
+            shutil.rmtree(lease / 'work')
+            if not (lease / 'owner').exists():
+                lease.rmdir()
+    finally:
+        os.close(fd)

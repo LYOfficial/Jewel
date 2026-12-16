@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: compose-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   demo:
@@ -49,6 +49,8 @@ jobs:
         run: sudo apparmor_parser -R scripts/demo-worker.apparmor
       - name: Verify a stock installation and restore to a new volume
         run: JEWEL_IMAGE="$JEWEL_E2E_IMAGE" python3 scripts/test-compose-install.py
+      - name: Recover an interrupted demo and protect active runs
+        run: JEWEL_IMAGE="$JEWEL_E2E_IMAGE" python3 scripts/test-demo-lease.py
       - name: Check disposable resources were removed
         if: always()
         run: |
@@ -56,9 +58,12 @@ jobs:
           docker network ls --format '{{.Name}}' > "$RUNNER_TEMP/networks"
           docker volume ls -q > "$RUNNER_TEMP/volumes"
           docker image ls --format '{{.Repository}}:{{.Tag}}' > "$RUNNER_TEMP/images"
-          if grep -E '^(buildx_buildkit_)?jewel-(e2e|install)-|^jewel:(e2e|node)-' "$RUNNER_TEMP"/{containers,networks,volumes,images}; then
+          docker buildx ls --format '{{.Name}}' > "$RUNNER_TEMP/builders"
+          if grep -E '^(buildx_buildkit_)?jewel-(e2e|install)-|^jewel:(e2e|node)-' "$RUNNER_TEMP"/{containers,networks,volumes,images,builders}; then
             exit 1
           fi
+          ls -A "$HOME/.local/state/jewel/acceptance" > "$RUNNER_TEMP/leases"
+          test ! -s "$RUNNER_TEMP/leases"
       - name: Export the tested runtime image
         if: github.ref == 'refs/heads/main'
         run: |

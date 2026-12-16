@@ -107,6 +107,12 @@ def main(base, role, name, fingerprint):
     info = probe['node']
     assert info['os'] == 'linux' and info['arch'] == compose(host, 'uname', '-m').strip()
     assert info['agent_runtime'] is True
+    assert info['workspace_gc'] == 1
+    if role == 'deploy':
+        assert 'workspace_cleanup' not in info
+    else:
+        report = info['workspace_cleanup']
+        assert report['removed'] == report['errors'] == 0 and isinstance(report['pressure'], bool)
     if role != 'deploy':
         if info.get('job_sandbox') != 1 and os.environ.get('GITHUB_ACTIONS') == 'true':
             # Report only fixed capability bits, never the RPC payload or SSH arguments.

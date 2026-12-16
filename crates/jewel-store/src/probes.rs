@@ -13,6 +13,21 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     )
     .execute(pool)
     .await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('probe_history') WHERE name='disk_total_bytes')",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        sqlx::raw_sql(
+            "ALTER TABLE probe_history ADD COLUMN disk_total_bytes INTEGER;
+             ALTER TABLE probe_history ADD COLUMN workspace_cleanup TEXT;",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -26,6 +41,9 @@ pub struct ProbeSample {
     pub rtt_us: Option<i64>,
     pub bytes_per_second: Option<i64>,
     pub disk_available_bytes: Option<i64>,
+    pub disk_total_bytes: Option<i64>,
+    #[sqlx(json(nullable))]
+    pub workspace_cleanup: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -112,9 +130,21 @@ impl Store {
             sqlx::query("INSERT INTO server_probes(server_id,last_probe) VALUES (?,?) ON CONFLICT(server_id) DO UPDATE SET last_probe=excluded.last_probe,probed_at=CURRENT_TIMESTAMP")
                 .bind(id).bind(snapshot).execute(&mut *tx).await?;
         }
-        sqlx::query("INSERT INTO probe_history(server_id,automatic,status,error,rtt_us,bytes_per_second,disk_available_bytes) VALUES (?,?,?,?,?,?,?)")
-            .bind(id).bind(actor.is_none()).bind(status).bind(error).bind(link["rtt_us"].as_i64())
-            .bind(link["bytes_per_second"].as_i64()).bind(node["disk_available_bytes"].as_i64()).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO probe_history(server_id,automatic,status,error,rtt_us,bytes_per_second,
+            disk_available_bytes,disk_total_bytes,workspace_cleanup) VALUES (?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(id)
+        .bind(actor.is_none())
+        .bind(status)
+        .bind(error)
+        .bind(link["rtt_us"].as_i64())
+        .bind(link["bytes_per_second"].as_i64())
+        .bind(node["disk_available_bytes"].as_i64())
+        .bind(node["disk_total_bytes"].as_i64())
+        .bind(node.get("workspace_cleanup").map(Value::to_string))
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM probe_history WHERE server_id=? AND id <= (SELECT id FROM probe_history WHERE server_id=? ORDER BY id DESC LIMIT 1 OFFSET 96)")
             .bind(id).bind(id).execute(&mut *tx).await?;
         let mut event = json!({"event":"server.probed","server_id":id,"actor":actor,"automatic":actor.is_none(),"status":status,"error":error});

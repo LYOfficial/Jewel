@@ -386,6 +386,7 @@ pub struct NodeInfo {
     pub parallelism: Option<usize>,
     pub memory_total_bytes: Option<u64>,
     pub disk_available_bytes: Option<u64>,
+    pub disk_total_bytes: Option<u64>,
     pub user_namespace: Option<bool>,
     pub systemd_user: Option<bool>,
     pub agent_runtime: Option<bool>,
@@ -769,12 +770,18 @@ async fn probe_command(argv: &[&str]) -> bool {
 }
 
 fn disk_available(path: &Path) -> Option<u64> {
+    disk_space(path).map(|(available, _)| available)
+}
+
+// Sample both counters on the same filesystem. Reserved blocks are not
+// available to the SSH account, but still count towards total capacity.
+fn disk_space(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         let fs = nix::sys::statvfs::statvfs(path).ok()?;
-        (fs.blocks_available() as u128 * fs.fragment_size() as u128)
-            .try_into()
-            .ok()
+        let bytes =
+            |blocks| u64::try_from(u128::from(blocks) * u128::from(fs.fragment_size())).ok();
+        Some((bytes(fs.blocks_available())?, bytes(fs.blocks())?))
     }
     #[cfg(not(unix))]
     {
@@ -833,6 +840,7 @@ pub async fn node_info() -> NodeInfo {
         runtime::Runtime::probe(),
         sandbox::probe(),
     );
+    let disk = disk_space(&node_state_root());
     NodeInfo {
         version: env!("CARGO_PKG_VERSION").into(),
         os: std::env::consts::OS.into(),
@@ -842,7 +850,8 @@ pub async fn node_info() -> NodeInfo {
         memory_total_bytes: std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|s| memory_total(&s)),
-        disk_available_bytes: disk_available(&node_state_root()),
+        disk_available_bytes: disk.map(|(available, _)| available),
+        disk_total_bytes: disk.map(|(_, total)| total),
         user_namespace: Some(user_namespace),
         systemd_user: Some(systemd_user),
         agent_runtime: Some(agent_runtime),
@@ -2741,6 +2750,7 @@ mod tests {
         assert_eq!(node.agent_sandbox, 0);
         assert_eq!(node.job_env_pipe, 0);
         assert_eq!(node.workspace_gc, 0);
+        assert_eq!(node.disk_total_bytes, None);
         assert_eq!(node.git_build, 0);
         assert_eq!(
             (

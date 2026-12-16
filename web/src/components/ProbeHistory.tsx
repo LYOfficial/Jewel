@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useState } from "react";
 import { asError, useFeedback, useLanguage } from "../i18n";
+import { NodeDisk, type DiskSample } from "./NodeDisk";
 
-type Sample = {
+type Sample = DiskSample & {
   id: number;
   checked_at: string;
   automatic: boolean;
@@ -10,7 +11,6 @@ type Sample = {
   error: string | null;
   rtt_us: number | null;
   bytes_per_second: number | null;
-  disk_available_bytes: number | null;
 };
 type History = { items: Sample[]; interval_seconds: number };
 
@@ -83,13 +83,14 @@ export function ProbeHistory({
                 {sample.error ? (
                   <p className="text-[var(--bad)]">{diagnostic(sample.error)}</p>
                 ) : (
-                  <p className="text-[var(--muted)]">
-                    {sample.rtt_us != null && sample.bytes_per_second != null
-                      ? tr("nodeLink", units(sample.rtt_us, 1000), units(sample.bytes_per_second, 1024))
-                      : tr("probeNoLink")}
-                    {sample.disk_available_bytes != null &&
-                      ` · ${tr("probeFreeDisk", units(sample.disk_available_bytes, 2 ** 30))}`}
-                  </p>
+                  <>
+                    <p className="text-[var(--muted)]">
+                      {sample.rtt_us != null && sample.bytes_per_second != null
+                        ? tr("nodeLink", units(sample.rtt_us, 1000), units(sample.bytes_per_second, 1024))
+                        : tr("probeNoLink")}
+                    </p>
+                    <NodeDisk sample={sample} history />
+                  </>
                 )}
               </li>
             ))}

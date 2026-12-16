@@ -2494,6 +2494,37 @@ def exercise(directory, admin, password, browser):
     expect(apply).to_have_count(0)
     assert calls == [dict(action='check'), dict(action='apply', confirm=True, **hashes)]
     print('Mobile node comparison, cancel, digest confirmation and stale result invalidation OK')
+    # Keep the last good sample visible through a failed check. Older samples
+    # have no total; a missing cleanup response must not read as zero errors.
+    gib = 2**30
+    sample = dict(os='linux', arch='x86_64', git=True, disk_available_bytes=0, disk_total_bytes=100*gib,
+                  workspace_cleanup=dict(removed=3, errors=1, pressure=True))
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute('INSERT INTO server_probes(server_id,last_probe) VALUES(?,?)',
+                   (host, json.dumps(dict(node=sample))))
+        db.executemany('''INSERT INTO probe_history(server_id,automatic,status,disk_available_bytes,
+                       disk_total_bytes,workspace_cleanup) VALUES(?,1,'ready',?,?,?)''', [
+            (host, 4*gib, None, None),
+            (host, 5*gib, 100*gib, json.dumps(dict(failed=True))),
+            (host, 65*gib, 100*gib, json.dumps(dict(removed=0, errors=0, pressure=True))),
+        ])
+    assert api('servers/' + host + '/probe', {}, admin, 502)['error'] == 'probe_credentials'
+    page.reload()
+    expect(card.get_by_role('meter')).to_have_attribute('aria-valuenow', '0')
+    card.get_by_role('button', name=m['details'], exact=True).click()
+    region.get_by_role('button', name=m['allProbes'].format(8)).click()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        meter = card.get_by_role('meter', name=messages['nodeDisk'])
+        expect(meter).to_have_attribute('aria-valuemax', str(100*gib))
+        expect(card.get_by_text(messages['diskCritical'], exact=True)).to_be_visible()
+        expect(card.get_by_text(messages['cleanupResult'].format(3, 1))).to_be_visible()
+        for key in ('diskLow', 'workspacePressure', 'cleanupFailed'):
+            expect(region.get_by_text(messages[key], exact=True)).to_have_count(1)
+        expect(region.get_by_text(messages['probeFreeDisk'].format(4), exact=True)).to_have_count(1)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    print('Node disk: offline snapshot, zero free, relative warning, workspace pressure, failures and old samples OK')
     assert not errors, errors
     print('Server-specific check history, 375px expansion and three localized failure states OK')
     check_task_dialog(base, page, member, admin, user, model)

@@ -125,6 +125,7 @@ def main(base, role, name, fingerprint):
         assert info['agent_sandbox'] == 1, 'worker failed the isolated runtime and gateway probe'
     compose(host, 'python3', '-I', '-c', 'import importlib.util; assert importlib.util.find_spec("jewel_agent") is None')
     assert info['parallelism'] >= 1 and info['memory_total_bytes'] > 0 and info['disk_available_bytes'] > 0
+    assert info['disk_total_bytes'] >= info['disk_available_bytes']
     assert all(isinstance(info[k], bool) for k in ('user_namespace', 'systemd_user', 'bubblewrap'))
     assert probe['server']['probed_at'] and probe['server']['last_probe'] == dict(node=info, link=probe['link'])
     with urlopen(Request(base + '/api/v1/bootstrap', headers={'Authorization': 'Bearer ' + token}), timeout=5) as r:

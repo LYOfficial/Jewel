@@ -5045,7 +5045,7 @@ mod tests {
             serde_json::json!({"removed":0,"errors":0,"pressure":true}),
             serde_json::json!({"failed":true}),
         ] {
-            let node = serde_json::json!({"workspace_cleanup":report});
+            let node = serde_json::json!({"workspace_cleanup":report,"disk_available_bytes":10,"disk_total_bytes":250});
             store
                 .record_server_probe(&ready, None, Ok((&node, &serde_json::Value::Null)))
                 .await?;
@@ -5056,6 +5056,12 @@ mod tests {
             let event: serde_json::Value = serde_json::from_str(&event).unwrap();
             assert_eq!(event["workspace_cleanup"], report);
             assert_eq!(event["automatic"], true);
+            let samples = store.probe_history("managed").await?;
+            assert_eq!(samples.len(), 96);
+            assert_eq!(samples[0].disk_available_bytes, Some(10));
+            assert_eq!(samples[0].disk_total_bytes, Some(250));
+            assert_eq!(samples[0].workspace_cleanup.as_ref(), Some(&report));
+            assert!(samples.last().unwrap().workspace_cleanup.is_none());
         }
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
@@ -5069,7 +5075,14 @@ mod tests {
         let store = Store::connect(&path).await?;
         unprobed_worker(&store, "a", 1).await;
         unprobed_worker(&store, "b", 1).await;
-        let node = serde_json::json!({"os":"linux","arch":"aarch64","git":true});
+        // Reopen a pre-capacity database with real history and migrate it in place.
+        sqlx::raw_sql("ALTER TABLE probe_history DROP COLUMN disk_total_bytes;
+            ALTER TABLE probe_history DROP COLUMN workspace_cleanup;
+            INSERT INTO probe_history(server_id,automatic,status,disk_available_bytes) VALUES('a',1,'ready',1024);")
+            .execute(store.pool()).await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let node = serde_json::json!({"os":"linux","arch":"aarch64","git":true,"disk_total_bytes":4096,"workspace_cleanup":{"failed":true}});
         let link = serde_json::json!({"rtt_us":181,"bytes_per_second":80521});
         let a = store.server("a").await?;
         let server = store
@@ -5096,10 +5109,18 @@ mod tests {
             .is_err());
         assert_eq!(store.server("a").await?, list[0]);
         let history = store.probe_history("a").await?;
-        assert_eq!(history.len(), 2);
+        assert_eq!(history.len(), 3);
         assert_eq!(history[0].status, "offline");
         assert_eq!(history[0].rtt_us, None);
+        assert!(history[0].workspace_cleanup.is_none());
         assert_eq!(history[1].rtt_us, Some(181));
+        assert_eq!(
+            history[1].workspace_cleanup.as_ref(),
+            node.get("workspace_cleanup")
+        );
+        assert_eq!(history[1].disk_total_bytes, Some(4096));
+        assert_eq!(history[2].disk_available_bytes, Some(1024));
+        assert!(history[2].disk_total_bytes.is_none() && history[2].workspace_cleanup.is_none());
         assert!(store.probe_history("b").await?.is_empty());
         store.pool.close().await;
         let _ = std::fs::remove_file(path);

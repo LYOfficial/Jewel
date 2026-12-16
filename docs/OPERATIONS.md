@@ -488,6 +488,16 @@ Managers and operators can expand **Details** for the latest 96 checks, includin
 manual failures. The visible pool refreshes every 30 seconds. Audit entries
 are retained separately.
 
+The server card shows the last successful sample and its time, including
+when a later check failed. **Node disk** measures the filesystem containing
+the node state directory, before workspace cleanup. The bar represents
+space available to the SSH account, relative to total capacity. It warns
+below 10% or 2 GiB free and turns red below 1 GiB. These display thresholds
+do not change scheduling. Older nodes may report only free space. If Docker
+or the jobs directory is on another mount, monitor that mount separately.
+Each new history entry also records the workspace cleanup report when
+available, including pressure on the jobs filesystem and failed requests.
+
 On Linux workers and trusted workers, a probe also asks updated nodes to
 reclaim abandoned Job, agent and evaluation workspaces. Each new attempt
 locks its directory in `~/.jewel/jobs/` and a corresponding record in

@@ -34,7 +34,7 @@ mod job_control;
 mod job_history;
 pub use agents::{AgentClaim, PublicationIntent, PublicationSnapshot, RunChecks, TakeoverPreview};
 pub use git_access::GitKey;
-pub use job_control::JobAction;
+pub use job_control::{JobAction, JobVersion, RetryGroup};
 pub use job_history::{JobHistory, JobQuery};
 mod merge_pool;
 pub use merge_pool::Candidate;
@@ -815,6 +815,14 @@ impl Store {
                 .execute(&pool)
                 .await?;
         }
+        // Names and timestamps cannot prove that historical jobs were enqueued together.
+        if !job_columns.iter().any(|column| column == "graph_id") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN graph_id TEXT")
+                .execute(&pool)
+                .await?;
+        }
+        sqlx::query("CREATE INDEX IF NOT EXISTS jobs_by_graph ON jobs(graph_id,id) WHERE graph_id IS NOT NULL")
+            .execute(&pool).await?;
         if !job_columns.iter().any(|column| column == "run_oid") {
             sqlx::query("ALTER TABLE jobs ADD COLUMN run_oid TEXT")
                 .execute(&pool)
@@ -901,9 +909,10 @@ impl Store {
         guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
         // Rank only eligible workers. The region is a preference, never a requirement.
-        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v9 AS SELECT j.id,
+        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v10 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
+                AND dep.graph_id IS j.graph_id
                 AND (dep.job_key=need.value OR instr(dep.job_key, need.value || '[')=1)
                 GROUP BY need.key HAVING COUNT(dep.id)=0 OR COUNT(dep.id)<>COUNT(*) FILTER(WHERE dep.state='succeeded')) AS blocked,
             (SELECT s.id FROM servers s LEFT JOIN jobs active ON active.runner_server_id=s.id AND active.state='running'
@@ -2789,19 +2798,20 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         let mut created = Vec::with_capacity(jobs.len());
+        let graph_id = uuid::Uuid::now_v7().to_string();
         let deadline: i64 = sqlx::query_scalar("SELECT unixepoch()+?")
             .bind(first.workflow_timeout_minutes * 60)
             .fetch_one(&mut **tx)
             .await?;
         for (id, input) in jobs {
-            let mut job:JobRecord = sqlx::query_as("INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, required_labels, trust_level, runner_server_id, max_attempts, auto_assign, delegated_by, state, finished_at, timeout_minutes, workflow_deadline, run_oid)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING *")
+            let mut job:JobRecord = sqlx::query_as("INSERT INTO jobs (id, run_id, workflow_name, job_key, needs, matrix, commands, env, step_env, required_labels, trust_level, runner_server_id, max_attempts, auto_assign, delegated_by, state, finished_at, timeout_minutes, workflow_deadline, run_oid, graph_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING *")
                 .bind(*id).bind(input.run_id).bind(input.workflow_name).bind(input.job_key)
                 .bind(input.needs).bind(input.matrix).bind(input.commands).bind(input.env)
                 .bind(input.step_env).bind(input.required_labels).bind(input.trust_level)
                 .bind(input.runner_server_id).bind(input.max_attempts).bind(input.runner_server_id.is_none())
                 .bind(delegated_by).bind(if input.skipped {"skipped"} else {"queued"}).bind(input.skipped)
-                .bind(input.timeout_minutes).bind(deadline).bind(run_oid)
+                .bind(input.timeout_minutes).bind(deadline).bind(run_oid).bind(&graph_id)
                 .fetch_optional(&mut **tx).await?.ok_or(StoreError::Conflict)?;
             match source {
                 Some(WorkflowSource::Check(check)) => {
@@ -2843,7 +2853,7 @@ impl Store {
     // Filter before LIMIT: an unavailable label or blocked dependency must not stall other jobs.
     pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT j.* FROM jobs j JOIN job_dispatch_v9 d ON d.id=j.id
+            "SELECT j.* FROM jobs j JOIN job_dispatch_v10 d ON d.id=j.id
              WHERE j.workflow_deadline>unixepoch() AND NOT d.blocked AND d.worker IS NOT NULL ORDER BY j.created_at,j.rowid LIMIT ?",
         )
         .bind(limit.clamp(1, 100))
@@ -2871,7 +2881,7 @@ impl Store {
             ));
         }
         let (blocked, worker): (bool, Option<String>) =
-            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v9 WHERE id=?")
+            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v10 WHERE id=?")
                 .bind(id)
                 .fetch_one(&mut *transaction)
                 .await?;
@@ -5969,7 +5979,7 @@ mod tests {
                 workflow_changed: false,
             }),
         };
-        let jobs = [(
+        let post = (
             "post",
             CreateJobInput {
                 run_id: "run",
@@ -5988,7 +5998,18 @@ mod tests {
                 timeout_minutes: 30,
                 workflow_timeout_minutes: 360,
             },
-        )];
+        );
+        let jobs = [
+            post.clone(),
+            (
+                "ordinary",
+                CreateJobInput {
+                    job_key: "batch:ordinary",
+                    needs: r#"["batch:test"]"#,
+                    ..post.1
+                },
+            ),
+        ];
         assert!(matches!(
             with_request_actor(
                 "admin".into(),
@@ -6174,6 +6195,21 @@ mod tests {
             )
         };
         assert!(retry(interrupted.state_version - 1).await.is_err());
+        store.cancel_job("ordinary").await?;
+        assert!(matches!(
+            store.preview_group_retry("ordinary", None).await,
+            Err(StoreError::Forbidden)
+        ));
+        let group = with_request_actor(
+            "admin".into(),
+            store.preview_group_retry("ordinary", Some(&admin)),
+        )
+        .await?;
+        assert_eq!(group.targets.len(), 2);
+        assert!(matches!(
+            store.retry_group("ordinary", &group.expected, None).await,
+            Err(StoreError::Forbidden)
+        ));
         retry(interrupted.state_version).await?;
         assert_eq!(store.claim_job("post").await?.attempts, 3);
         let token = store.issue_job_git_token("post", 3, 60).await?;
@@ -6193,6 +6229,15 @@ mod tests {
             "cancelled"
         );
         assert_eq!(store.job("post").await?.state, "cancelled");
+        assert!(matches!(
+            with_request_actor(
+                "admin".into(),
+                store.preview_group_retry("ordinary", Some(&admin))
+            )
+            .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert_eq!(store.job("ordinary").await?.state, "cancelled");
         assert!(matches!(
             store.retry_job("post").await,
             Err(StoreError::Forbidden)
@@ -8050,6 +8095,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_group_fences_siblings_and_rolls_back_with_audit() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        ready_worker(&store, "worker", 4).await;
+        let input = CreateJobInput {
+            run_id: "run",
+            workflow_name: "CI",
+            job_key: "build[os=a]",
+            skipped: false,
+            trust_level: "presubmit",
+            commands: r#"[["true"]]"#,
+            needs: "[]",
+            matrix: "{}",
+            env: "{}",
+            step_env: "[]",
+            required_labels: "[]",
+            runner_server_id: None,
+            max_attempts: 2,
+            timeout_minutes: 30,
+            workflow_timeout_minutes: 60,
+        };
+        let graph = [
+            ("a", input.clone()),
+            (
+                "b",
+                CreateJobInput {
+                    job_key: "build[os=b]",
+                    ..input
+                },
+            ),
+            (
+                "c",
+                CreateJobInput {
+                    job_key: "lint",
+                    ..input
+                },
+            ),
+            (
+                "d",
+                CreateJobInput {
+                    job_key: "report",
+                    needs: r#"["build"]"#,
+                    ..input
+                },
+            ),
+        ];
+        let created = store.create_jobs_for(&graph, None).await?;
+        // The same workflow name and matrix prefix cannot join another graph.
+        store
+            .create_job(
+                "other",
+                &CreateJobInput {
+                    job_key: "build[os=c]",
+                    ..input
+                },
+            )
+            .await?;
+        store.cancel_job("other").await?;
+        store.claim_job("a").await?;
+        store.append_job_log("a", 1, "stdout", "first").await?;
+        let timed_out = store
+            .finish_job_attempt("a", 1, false, Some("job timeout"))
+            .await?;
+        store.cancel_job("b").await?;
+        let preview = store.preview_group_retry("a", None).await?;
+        assert_eq!((preview.expected.len(), preview.targets.len()), (4, 2));
+        store.claim_job("c").await?;
+        store.finish_job_attempt("c", 1, true, None).await?;
+        assert!(store
+            .retry_group("a", &preview.expected, None)
+            .await
+            .is_err());
+        let expected = store.preview_group_retry("a", None).await?.expected;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let retry = || store.retry_group("a", &expected, None);
+        assert!(store.retry_group("a", &expected[..3], None).await.is_err());
+        sqlx::query("UPDATE jobs SET attempts=max_attempts WHERE id='b'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            retry().await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        sqlx::raw_sql("UPDATE jobs SET attempts=0 WHERE id='b';
+            CREATE TRIGGER interrupt_retry BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind'='workflow.retry'
+            BEGIN SELECT RAISE(ABORT,'interrupted'); END;").execute(store.pool()).await?;
+        assert!(matches!(retry().await, Err(StoreError::Database(_))));
+        assert_eq!(store.job("a").await?, timed_out);
+        assert_eq!(store.job("b").await?.state, "cancelled");
+        sqlx::query("DROP TRIGGER interrupt_retry")
+            .execute(store.pool())
+            .await?;
+        let (a, b) = tokio::join!(retry(), retry());
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(a.or(b)?.len(), 2);
+        assert_eq!(store.job("other").await?.state, "cancelled");
+        assert_eq!(store.job("c").await?.state, "succeeded");
+        assert_eq!(store.job("d").await?, created[3]);
+        assert_eq!(store.job_logs("a", -1).await?[0].content, "first");
+        assert_eq!(
+            store.job("a").await?.workflow_deadline,
+            created[0].workflow_deadline
+        );
+        assert_eq!(store.claim_job("a").await?.attempts, 2);
+        store.finish_job_attempt("a", 2, true, None).await?;
+        assert!(store.claim_job("d").await.is_err());
+        store.claim_job("b").await?;
+        store.finish_job_attempt("b", 1, true, None).await?;
+        store.claim_job("d").await?;
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE event->>'$.kind' IN ('workflow.retry','job.retry')").fetch_one(store.pool()).await?,3);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn workflow_jobs_have_validated_lifecycle() {
         let path = std::env::temp_dir().join(format!("jewel-jobs-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await.unwrap();
@@ -8073,52 +8235,56 @@ mod tests {
             .await
             .unwrap();
         let run = store.create_run("run-1", &task.id).await.unwrap();
-        let build = store
-            .create_job(
-                "job-build",
-                &CreateJobInput {
-                    skipped: false,
-                    timeout_minutes: 30,
-                    workflow_timeout_minutes: 360,
-                    run_id: &run.id,
-                    workflow_name: "CI",
-                    job_key: "build",
-                    needs: "[]",
-                    matrix: r#"{"os":"linux"}"#,
-                    commands: r#"[["echo","build"]]"#,
-                    env: r#"{}"#,
-                    step_env: r#"[]"#,
-                    trust_level: "presubmit",
-                    runner_server_id: None,
-                    max_attempts: 3,
-                    required_labels: "[]",
-                },
+        let mut graph = store
+            .create_jobs_for(
+                &[
+                    (
+                        "job-build",
+                        CreateJobInput {
+                            skipped: false,
+                            timeout_minutes: 30,
+                            workflow_timeout_minutes: 360,
+                            run_id: &run.id,
+                            workflow_name: "CI",
+                            job_key: "build",
+                            needs: "[]",
+                            matrix: r#"{"os":"linux"}"#,
+                            commands: r#"[["echo","build"]]"#,
+                            env: r#"{}"#,
+                            step_env: r#"[]"#,
+                            trust_level: "presubmit",
+                            runner_server_id: None,
+                            max_attempts: 3,
+                            required_labels: "[]",
+                        },
+                    ),
+                    (
+                        "job-test",
+                        CreateJobInput {
+                            skipped: false,
+                            timeout_minutes: 30,
+                            workflow_timeout_minutes: 360,
+                            run_id: &run.id,
+                            workflow_name: "CI",
+                            job_key: "test[os=linux]",
+                            needs: r#"["build"]"#,
+                            matrix: r#"{"os":"linux"}"#,
+                            commands: r#"[["echo","test"]]"#,
+                            env: r#"{}"#,
+                            step_env: r#"[]"#,
+                            trust_level: "presubmit",
+                            runner_server_id: None,
+                            max_attempts: 3,
+                            required_labels: "[]",
+                        },
+                    ),
+                ],
+                None,
             )
             .await
             .unwrap();
-        let job = store
-            .create_job(
-                "job-test",
-                &CreateJobInput {
-                    skipped: false,
-                    timeout_minutes: 30,
-                    workflow_timeout_minutes: 360,
-                    run_id: &run.id,
-                    workflow_name: "CI",
-                    job_key: "test[os=linux]",
-                    needs: r#"["build"]"#,
-                    matrix: r#"{"os":"linux"}"#,
-                    commands: r#"[["echo","test"]]"#,
-                    env: r#"{}"#,
-                    step_env: r#"[]"#,
-                    trust_level: "presubmit",
-                    runner_server_id: None,
-                    max_attempts: 3,
-                    required_labels: "[]",
-                },
-            )
-            .await
-            .unwrap();
+        let job = graph.pop().unwrap();
+        let build = graph.pop().unwrap();
         assert_eq!(job.state, "queued");
         assert!(store.queued_jobs(1).await.unwrap().is_empty());
         assert!(store.claim_job(&build.id).await.is_err());

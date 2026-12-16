@@ -419,6 +419,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/jobs/{id}/cancel", post(cancel_job))
         .route("/api/v1/jobs/{id}/retry", post(retry_job))
         .route(
+            "/api/v1/jobs/{id}/retry-group",
+            get(preview_group_retry).post(retry_group),
+        )
+        .route(
             "/api/v1/jobs/{id}/artifacts",
             get(list_job_artifacts).post(upload_job_artifact),
         )
@@ -3568,6 +3572,42 @@ async fn update_job_state(
         request.expected_version,
     )
     .await
+}
+
+async fn preview_group_retry(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+) -> Response {
+    match store.preview_group_retry(&id, auth.as_deref()).await {
+        Ok(preview) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(preview),
+        )
+            .into_response(),
+        Err(error) => store_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryGroupRequest {
+    expected: Vec<jewel_store::JobVersion>,
+}
+
+async fn retry_group(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    Json(request): Json<RetryGroupRequest>,
+) -> Response {
+    match store
+        .retry_group(&id, &request.expected, auth.as_deref())
+        .await
+    {
+        Ok(queued) => Json(json!({"queued":queued})).into_response(),
+        Err(error) => store_error(error),
+    }
 }
 
 async fn retry_job(

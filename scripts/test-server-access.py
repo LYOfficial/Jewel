@@ -1276,8 +1276,16 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     assert cancelled['state'] == 'cancelled' and cancelled['dispatch_oid'] == revision
     retry = dict(expected_version=cancelled['state_version'])
     api(job + '/retry', retry, manager, 403)
+    group = job + '/retry-group'
+    snapshot = dict(expected=api(group, token=user)['expected'])
+    api(group, token=manager, status=403)
+    api(group, snapshot, manager, 403)
     api(permissions, grant(alice), admin)
     api(job + '/retry', retry, user, 403)
+    for actor in (user, admin, fixture['STATIC']):
+        api(group, token=actor, status=403)
+        api(group, snapshot, actor, 403)
+    assert api(job, token=admin)['state'] == 'cancelled'
     api(endpoint, request, user, 403)
     assert not api('runs/' + run + '/jobs', token=user)['items']
     assert len(api('runs/' + run + '/jobs', token=admin)['items']) == 3

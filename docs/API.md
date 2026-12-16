@@ -108,6 +108,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/jobs/{id}/logs` | Read persisted log segments after an optional exclusive `after` cursor |
 | POST | `/api/v1/jobs/{id}/cancel` | Cancel a queued or running Job. The legacy `/state` route accepts cancellation only. |
 | POST | `/api/v1/jobs/{id}/retry` | Requeue a cancelled or failed Job within its attempt limit |
+| GET, POST | `/api/v1/jobs/{id}/retry-group` | Preview and atomically retry failed and cancelled members of the same workflow invocation |
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
 | POST | `/api/v1/jobs/{id}/execute` | Execute an eligible manual Job in its worker sandbox; secrets and custom working directories are denied |
@@ -431,6 +432,10 @@ The defaults are 360 minutes per graph and 30 minutes per attempt. Each command 
 Job records carry an integer `state_version`. Send `{"expected_version": 0}` (using the version actually displayed) to `POST /api/v1/jobs/{id}/cancel` or `/retry`. The legacy `/state` endpoint requires the same guard with `state:"cancelled"`. A missing or null version in a JSON object, or an empty cancellation request, returns 428 `job_version_required`. An intervening state change returns 409, even if the job was cancelled and queued again before its first attempt. Re-read the job before deciding whether to act again. Heartbeats do not invalidate the version.
 
 Cancellation applies to queued or running jobs. A retry requeues the saved plan without resetting the attempt count or extending the workflow deadline. `force:true` only labels the audit event; it does not override these limits or the `/retest` requirement for platform checks. A successful response contains the updated job, including any pinned dispatch or merge revision. The state change, checkout revocation and operator audit commit together.
+
+For a failed or cancelled job with `grouped:true` in paged history, GET `/api/v1/jobs/{id}/retry-group`. `expected` is the ordered list of `{id,state_version}` for **every** job in that invocation (2–256), even outside the current page. `targets` lists only failed and cancelled jobs, with `job_key`, `state`, `attempts`, `max_attempts`, `trusted` and the same identity fields. The response is private and not cached. Historical jobs without an invocation ID, singletons and platform checks have no group preview.
+
+POST `{"expected":[...]}` to the same URL with the exact vector from the preview. A missing entry, reordered vector, changed sibling, expired workflow or exhausted target returns 409 with no changes. Every member must still be authorized (403); a group containing trusted jobs requires a signed-in human superadmin and live bindings. Success returns `{"queued":[{"id":"…","state_version":3},...]}` for the retried jobs only. Individual `job.retry` and collective `workflow.retry` audit entries commit with the updates. Plans, pinned commits, logs, dependency gates, remaining attempts and deadlines are preserved. Successful, skipped, queued and running siblings are left alone. A new invocation of the same workflow has a separate graph.
 
 ### Review and conflict handling
 

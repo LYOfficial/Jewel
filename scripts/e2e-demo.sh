@@ -1033,6 +1033,7 @@ api_curl -fsS "$blocked_api" | python3 -c 'import json,sys
 j=json.load(sys.stdin); assert j["error"]=="workflow timeout" and not j["attempts"] and not j["started_at"],j'
 clock_version=$(api_curl -fsS "$clock_api" | json_field '["state_version"]')
 test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"expected_version\":$clock_version}" "$clock_api/retry")" = 409
+test "$(api_curl -sS -o /dev/null -w '%{http_code}' "$clock_api/retry-group")" = 409
 i=0
 until docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'; do
   i=$((i+1))

@@ -11,11 +11,15 @@ pub(super) struct Sample {
 
 pub(super) fn sample() -> Sample {
     let data = &config::get().data;
-    let stats = fs4::statvfs(&data.dir).ok();
+    measure(&data.dir, data.reserve_mib << 20)
+}
+
+fn measure(path: &FsPath, reserve_bytes: u64) -> Sample {
+    let stats = fs4::statvfs(path).ok();
     Sample {
         disk_available_bytes: stats.as_ref().map(fs4::FsStats::available_space),
         disk_total_bytes: stats.as_ref().map(fs4::FsStats::total_space),
-        reserve_bytes: data.reserve_mib << 20,
+        reserve_bytes,
     }
 }
 
@@ -24,10 +28,13 @@ impl Sample {
         self.disk_available_bytes.is_none()
     }
 
-    pub(super) fn allows(&self, additional: u64) -> bool {
+    fn headroom(&self) -> Option<u64> {
         self.disk_available_bytes
             .and_then(|n| n.checked_sub(self.reserve_bytes))
-            .is_some_and(|remaining| remaining >= additional)
+    }
+
+    pub(super) fn allows(&self, additional: u64) -> bool {
+        self.headroom().is_some_and(|n| n >= additional)
     }
 
     pub(super) fn low(&self) -> bool {
@@ -37,6 +44,22 @@ impl Sample {
                 || free.saturating_mul(10) < self.disk_total_bytes.unwrap_or_default()
         })
     }
+}
+
+// A bare repository or its object store may be on a different mount. The
+// receipt database and HTTP scratch file still need the data volume reserve.
+pub(super) fn push_budget(repo: &FsPath) -> Option<u64> {
+    let data = &config::get().data;
+    push_space(&data.dir, repo, data.reserve_mib << 20)
+}
+
+pub(super) fn push_space(root: &FsPath, repo: &FsPath, reserve: u64) -> Option<u64> {
+    let mut budget = measure(root, reserve).headroom()?;
+    for path in [repo.to_owned(), repo.join("objects")] {
+        budget = budget.min(measure(&path, reserve).headroom()?);
+    }
+    // Git treats a zero receive.maxInputSize as unlimited.
+    (budget > 0).then_some(budget.min(1 << 30))
 }
 
 pub(super) async fn report(auth: server_access::Session) -> Response {

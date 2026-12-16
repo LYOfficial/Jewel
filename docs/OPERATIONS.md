@@ -347,6 +347,24 @@ initialize the default branch. Push subsequent work to a topic branch and open
 a PR. An SSH transfer is limited to ten minutes and a 1 GiB input pack. Run
 `python scripts/test-git-ssh.py` after a debug build to exercise both protocols.
 
+## Git push storage and hooks
+
+Smart HTTP and SSH pushes require space above `data.reserve_mib` on the
+data, bare repository and objects volumes. The smallest headroom, capped
+at 1 GiB, limits the incoming pack. HTTP also needs room to stage the
+decoded request. Jewel samples while forwarding input (250 ms intervals)
+and checks again in `pre-receive` while new objects are quarantined. Under
+pressure Git can reject the push before updating refs. This does not impose
+a hard quota on expansion or concurrent writes. Normal clones still work
+below the reserve; HTTP fetch negotiations over 64 KiB need scratch space.
+
+All pushes require executable Jewel hooks on the data volume, including
+when no workflow is enabled. An existing receive hook in the repository's
+effective hooks directory blocks pushes to avoid silently bypassing it.
+Check the mount options and `git rev-parse --path-format=absolute --git-path hooks`
+in the bare repository if reads work but pushes fail. Do not remove a local
+policy hook without first accounting for its requirements.
+
 ## Interrupted push checks
 
 Opt-in push workflows require Git's files ref backend, executable service hooks

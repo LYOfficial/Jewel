@@ -4,7 +4,7 @@ use super::*;
 use async_compression::tokio::bufread::GzipDecoder;
 use axum::body::Bytes;
 use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
 use tokio_stream::StreamExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 
@@ -13,48 +13,69 @@ const FETCH_LIMIT: u64 = 64 << 20;
 const DEADLINE: Duration = Duration::from_secs(600);
 static PUSH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 static FETCH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+static STAGE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-// Stage on the data volume, not the container's small /tmp. Git must never
-// apply a ref update before the gzip trailer and the entire request are valid.
-async fn stage(source: impl AsyncRead + Unpin, limit: u64) -> Result<std::fs::File, StatusCode> {
-    let root = data_path();
-    let file = tempfile::tempfile_in(root.parent().unwrap())
-        .map_err(|_| StatusCode::INSUFFICIENT_STORAGE)?;
-    let mut writer = BufWriter::with_capacity(65536, tokio::fs::File::from_std(file));
+enum Input {
+    Negotiation(Vec<u8>),
+    File(std::fs::File, u64),
+}
+
+// Ordinary fetch negotiations must still work below the disk floor. Keep
+// at most 64 KiB per fetch slot in memory. Validate the entire body including
+// gzip trailers before starting Git, even when no file was needed.
+async fn stage(source: impl AsyncRead + Unpin, limit: u64) -> Result<Input, StatusCode> {
+    const FULL: StatusCode = StatusCode::INSUFFICIENT_STORAGE;
+    let mut file = None;
     let mut input = source.take(limit + 1);
-    let mut buffer = vec![0; 65536];
+    let mut buffer = vec![0; 65537];
+    let mut used = 0;
+    let mut written = 0;
     loop {
-        let count = input.read(&mut buffer).await.map_err(|e| match e.kind() {
-            io::ErrorKind::FileTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            _ => StatusCode::BAD_REQUEST,
-        })?;
-        if count == 0 {
-            break;
-        }
+        let count = input
+            .read(&mut buffer[used..])
+            .await
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::FileTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                _ => StatusCode::BAD_REQUEST,
+            })?;
         if input.limit() == 0 {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
-        writer
-            .write_all(&buffer[..count])
-            .await
-            .map_err(|_| StatusCode::INSUFFICIENT_STORAGE)?;
+        used += count;
+        if count != 0 && used < buffer.len() {
+            continue;
+        }
+        if count == 0 && file.is_none() && limit == FETCH_LIMIT {
+            buffer.truncate(used);
+            return Ok(Input::Negotiation(buffer));
+        }
+        // Serialize only the local check and write, never a network read.
+        let _guard = STAGE_WRITE.lock().await;
+        if !data_disk::sample().allows(used as u64) {
+            return Err(FULL);
+        }
+        let writer = match file.as_mut() {
+            Some(file) => file,
+            None => file.insert(tokio::fs::File::from_std(
+                tempfile::tempfile_in(&config::get().data.dir).map_err(|_| FULL)?,
+            )),
+        };
+        writer.write_all(&buffer[..used]).await.map_err(|_| FULL)?;
+        writer.flush().await.map_err(|_| FULL)?;
+        written += used as u64;
+        used = 0;
+        if count == 0 {
+            break;
+        }
     }
-    writer
-        .flush()
-        .await
-        .map_err(|_| StatusCode::INSUFFICIENT_STORAGE)?;
-    let mut file = writer.into_inner();
+    let mut file = file.unwrap();
     file.rewind()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(file.into_std().await)
+    Ok(Input::File(file.into_std().await, written))
 }
 
-async fn request_file(
-    headers: &HeaderMap,
-    body: Body,
-    limit: u64,
-) -> Result<std::fs::File, StatusCode> {
+async fn request_file(headers: &HeaderMap, body: Body, limit: u64) -> Result<Input, StatusCode> {
     let mut encodings = headers.get_all(header::CONTENT_ENCODING).iter();
     let encoding = encodings
         .next()
@@ -97,6 +118,9 @@ pub(super) async fn rpc(
     hook: Option<pushes::Hook>,
 ) -> Response {
     let (limit, slots) = if command == "receive-pack" {
+        if data_disk::push_budget(&path).is_none() {
+            return git_error(StatusCode::INSUFFICIENT_STORAGE);
+        }
         (PUSH_LIMIT, &PUSH_SLOTS)
     } else {
         (FETCH_LIMIT, &FETCH_SLOTS)
@@ -109,7 +133,18 @@ pub(super) async fn rpc(
         Ok(Err(status)) => return git_error(status),
         Err(_) => return git_error(StatusCode::REQUEST_TIMEOUT),
     };
-    let Ok((mut process, guard)) = git_ssh::pack(&path, command, hook).await else {
+    let receive = if command == "receive-pack" {
+        let Input::File(_, bytes) = &input else {
+            unreachable!()
+        };
+        let Some(budget) = data_disk::push_budget(&path).filter(|n| n >= bytes) else {
+            return git_error(StatusCode::INSUFFICIENT_STORAGE);
+        };
+        Some((budget, hook))
+    } else {
+        None
+    };
+    let Ok((mut process, guard)) = git_ssh::pack(&path, command, receive).await else {
         return git_error(StatusCode::INTERNAL_SERVER_ERROR);
     };
     if let Some(protocol) = headers
@@ -118,14 +153,22 @@ pub(super) async fn rpc(
     {
         process.env("GIT_PROTOCOL", protocol);
     }
-    let Ok(mut child) = process
+    let feed = match input {
+        Input::File(file, _) if command == "upload-pack" => {
+            process.stdin(file);
+            None
+        }
+        other => {
+            process.stdin(Stdio::piped());
+            Some(other)
+        }
+    };
+    process
         .args(["--stateless-rpc", "--"])
-        .arg(path)
-        .stdin(input)
+        .arg(&path)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    let Ok((mut child, group)) = jewel_node::CommandGroup::spawn(&mut process) else {
         return git_error(StatusCode::INTERNAL_SERVER_ERROR);
     };
     drop(process);
@@ -134,11 +177,21 @@ pub(super) async fn rpc(
     tokio::spawn(async move {
         // Keep the first-push reservation until the child has exited. A closed
         // HTTP response must also cancel a child blocked before its first byte.
-        let _resources = (slot, guard);
+        let _resources = (slot, guard, group);
         // A stalled client cannot keep a timed-out child or its slot alive
         // waiting for space to report a truncated response.
         let Ok(failure) = sender.reserve().await else {
             return;
+        };
+        let stdin = child.stdin.take();
+        let send = async move {
+            match feed {
+                Some(Input::Negotiation(bytes)) => stdin.unwrap().write_all(&bytes).await,
+                Some(Input::File(file, _)) => {
+                    git_ssh::feed_push(tokio::fs::File::from_std(file), stdin.unwrap(), &path).await
+                }
+                None => Ok(()),
+            }
         };
         let deliver = async {
             while let Some(chunk) = output.next().await {
@@ -154,7 +207,7 @@ pub(super) async fn rpc(
         };
         let result = tokio::select! {
             _ = sender.closed() => None,
-            result = timeout(DEADLINE, deliver) => Some(result.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))),
+            result = timeout(DEADLINE, async { tokio::try_join!(send, deliver).map(|_| ()) }) => Some(result.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))),
         };
         if !matches!(result, Some(Ok(()))) {
             let _ = child.kill().await;

@@ -51,10 +51,15 @@ def exercise(root):
         api('git-keys', body, admin, 409)
         item, = api('git-keys', token=admin)['items']
         assert item['fingerprint'] == subprocess.check_output(['ssh-keygen', '-lf', key]).decode().split()[1]
-        fixture['Provider'].restart()
-        port = api('status', token=admin)['git_ssh']['port']
-        remote = f'ssh://git@127.0.0.1:{port}/admin/demo.git'
-        known.write_text(f'[127.0.0.1]:{port} ' + host.with_suffix('.pub').read_text())
+
+        def restart(reserve=1024):
+            (data / 'fixture.toml').write_text(f'[data]\nreserve_mib={reserve}\n')
+            fixture['Provider'].restart()
+            port = api('status', token=admin)['git_ssh']['port']
+            known.write_text(f'[127.0.0.1]:{port} ' + host.with_suffix('.pub').read_text())
+            return f'ssh://git@127.0.0.1:{port}/admin/demo.git'
+
+        remote = restart()
         git('init', '-qb', 'trunk')
         payload = secrets.token_bytes(3 * 1024 * 1024)
         path = '.jewel/workflows/push.yml'
@@ -113,7 +118,53 @@ jobs:
         rpc(body[:-1], 'gzip', 400, 'git-receive-pack')
         assert git('-C', bare, 'rev-parse', 'refs/heads/large').strip() == old
         print('Chunked 3 MiB HTTP push and fetch, gzip ls-refs, size limit and corrupt trailer rejection OK')
+        # Raise only the isolated fixture's floor, never fill the host disk.
+        remote = restart(4294967295)
+        rpc(body, 'gzip', 507, 'git-receive-pack')
+        rpc(iter([b'0000']), 'identity', 507, 'git-receive-pack')
+        rpc(gzip.compress(bytes(65537)), 'gzip', 507)
+        assert sha in rpc(query, 'gzip', 200)
+        for i, url in enumerate((remote, http)):
+            git('push', url, 'HEAD:refs/heads/pressure', fail=True)
+            git('clone', '-q', url, f'read-{i}')
+            assert (root / f'read-{i}' / 'payload.bin').read_bytes() == payload
+        assert git('-C', bare, 'rev-parse', 'refs/heads/large').strip() == old
+        git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/pressure', fail=True)
+        remote = restart()
         git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '--allow-empty', '-qm', 'change')
+        # Inject pressure *after* unpacking. The ungranted case still needs
+        # a capacity check and Git must discard the new object on rejection.
+        hooks = max(data.glob('.receive-*'), key=lambda p: p.stat().st_mtime_ns)
+        capacity = hooks / 'capacity-only' / 'pre-receive'
+        original = capacity.read_bytes()
+        candidate = git('rev-parse', 'HEAD').decode().strip()
+        try:
+            capacity.write_bytes(original.replace(b'exec ', b'export JEWEL_RECEIVE_RESERVE=4503599626321920\nexec '))
+            for url in (remote, http):
+                git('push', url, 'HEAD:refs/heads/pressure', fail=True)
+                git('-C', bare, 'cat-file', '-e', candidate, fail=True)
+                assert not list((bare / 'objects').glob('incoming-*'))
+        finally:
+            capacity.write_bytes(original)
+        if os.name == 'posix':
+            capacity.chmod(0o600)
+            try:
+                git('push', http, 'HEAD:refs/heads/pressure', fail=True)
+                git('-C', bare, 'cat-file', '-e', candidate, fail=True)
+            finally:
+                capacity.chmod(0o700)
+        custom = bare / 'custom-hooks'
+        custom.mkdir()
+        (custom / 'update').write_bytes(b'#!/bin/sh\nexit 1\n')
+        (custom / 'update').chmod(0o700)
+        git('-C', bare, 'config', 'core.hooksPath', 'custom-hooks')
+        try:
+            for url in (remote, http):
+                git('push', url, 'HEAD:refs/heads/pressure', fail=True)
+            git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/pressure', fail=True)
+        finally:
+            git('-C', bare, 'config', '--unset', 'core.hooksPath')
+        print('Data reserve: HTTP 507, SSH refusal, both clones, quarantine rejection and cleanup OK')
         for i, url in enumerate([remote, http]):
             git('push', url, f'HEAD:refs/heads/topic{i}')
             git('push', '--force', url, 'HEAD:refs/heads/trunk', fail=True)
@@ -167,10 +218,7 @@ jobs:
         git('push', remote, spec, 'HEAD:refs/heads/main', fail=True)
         with closing(sqlite3.connect(data / 'jewel.db')) as db:
             assert db.execute('SELECT new_oid,done FROM pending_pushes').fetchall() == [(first, 0)]
-        fixture['Provider'].restart()
-        port = api('status', token=admin)['git_ssh']['port']
-        remote = f'ssh://git@127.0.0.1:{port}/admin/demo.git'
-        known.write_text(f'[127.0.0.1]:{port} ' + host.with_suffix('.pub').read_text())
+        remote = restart()
         # An unavailable Git tree must retry without pausing the grant or
         # creating jobs from the untrusted pushed definition.
         hidden = bare.with_suffix('.away')

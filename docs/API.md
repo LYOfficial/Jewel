@@ -186,9 +186,13 @@ cleanup uses the final tar SHA-256 and a deployment-specific receipt. For
 Git RPC accepts identity or gzip request bodies (including chunked HTTP).
 `git-receive-pack` allows 1 GiB per request, `git-upload-pack` 64 MiB for
 negotiation. Both limits apply before and after decoding. An unsupported
-encoding returns 415; an oversized body returns 413. Each upload is staged
-in an anonymous file on the data volume and validated before starting Git.
-Allow room for that file and Git's own object storage. The server allows up
+encoding returns 415; an oversized body returns 413. The entire request is
+validated before Git starts. Fetch negotiations up to 64 KiB stay in memory;
+larger negotiations and pushes use anonymous files on the data volume.
+Unknown or insufficient space for staging or push admission returns 507.
+After staging a push, the smallest remaining budget above the reserve on
+the data, repository and objects volumes must cover the decoded request.
+Later rejections are reported by Git. The server allows up
 to eight concurrent pushes and 128 fetch RPCs, returning 503 when full.
 Request ingestion and Git execution each have a 600-second deadline. Pack
 responses stream with backpressure; a late error interrupts the stream.

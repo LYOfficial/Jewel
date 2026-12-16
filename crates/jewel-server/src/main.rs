@@ -119,7 +119,7 @@ enum Command {
 async fn main() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__jewel_receive")) {
         if pushes::receive().await.is_err() {
-            anyhow::bail!("cannot persist Jewel push receipt");
+            anyhow::bail!("Jewel receive check failed");
         }
         return Ok(());
     }

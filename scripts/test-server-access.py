@@ -986,6 +986,19 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
         discover('unavailable', 'unavailable')
         assert not db.execute('SELECT 1 FROM pending_checks WHERE run_id=?', (auto,)).fetchall()
         git('push', '-q', repo, body['source_oid'] + ':refs/heads/' + branch)
+        # 4 existing workflows plus 29 new ones. The same immutable snapshot
+        # cannot become valid on retry; no graph may be partially dispatched.
+        for i in range(29):
+            (work / f'.github/workflows/extra-{i}.yml').write_text(workflow, encoding='utf8')
+        git('add', '.github/workflows')
+        git('commit', '-qm', 'too many definitions')
+        git('push', '-q', repo, 'HEAD:refs/heads/main')
+        target = git('rev-parse', 'HEAD')
+        publish('too-many-files', body['source_oid'], target)
+        discover('too-many-files', 'limit_exceeded')
+        for request in [None, dict(body, target_oid=target)]:
+            assert api(checks, request, user, 413)['error'] == 'workflow file limit exceeded'
+        assert not api(checks + '?results_only=true', token=user)['items']
         api(permissions, grant(alice), admin)
     print('Opt-in dispatch, stale publication, revoked grant, automatic matrix and discovery polling OK')
     print('Aggregate instance and byte budgets, invalid definitions and bounded Git retries OK')

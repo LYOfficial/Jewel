@@ -1541,6 +1541,7 @@ fn git_edit_error(error: GitError) -> Response {
         GitError::CasRejected | GitError::PathOccupied => StatusCode::CONFLICT,
         GitError::NotFound => StatusCode::NOT_FOUND,
         GitError::InvalidPath | GitError::InvalidRef => StatusCode::BAD_REQUEST,
+        GitError::ChangedPathLimit | GitError::WorkflowFileLimit => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::UNPROCESSABLE_ENTITY,
     };
     (status, Json(json!({"error": error.to_string()}))).into_response()

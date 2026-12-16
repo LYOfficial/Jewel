@@ -84,7 +84,7 @@ pub(super) fn workflow_files(repo: &FsPath, revision: &str) -> Result<Vec<String
                 && (entry.name.ends_with(".yml") || entry.name.ends_with(".yaml"))
             {
                 if files.len() >= 32 {
-                    return Err(GitError::Operation("more than 32 workflow files".into()));
+                    return Err(GitError::WorkflowFileLimit);
                 }
                 files.push(format!("{dir}/{}", entry.name));
             }
@@ -147,56 +147,56 @@ async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
     {
         return Ok("stale");
     }
-    let (snapshot, batches, outcome) =
-        tokio::task::spawn_blocking(move || -> Result<_, GitError> {
-            let files = snapshot.files()?;
-            let mut batches = Vec::new();
-            let mut outcome = "no_match";
-            if !files.is_empty() {
-                let changes = if let Some(oid) = &snapshot.merged {
-                    // The PR may independently make the same workflow edit as
-                    // the target, leaving no first-parent diff in the merge.
-                    let mut changes =
-                        jewel_git::merge_paths(&snapshot.repo, &snapshot.target, oid)?;
-                    if !workflow_changed(&changes) {
-                        changes.extend(jewel_git::pull_request_paths(
-                            &snapshot.repo,
-                            &snapshot.target,
-                            &snapshot.source,
-                        )?);
-                    }
-                    changes
-                } else {
-                    jewel_git::pull_request_paths(
+    let discovery = tokio::task::spawn_blocking(move || -> Result<_, GitError> {
+        let files = snapshot.files()?;
+        let mut batches = Vec::new();
+        let mut outcome = "no_match";
+        if !files.is_empty() {
+            let changes = if let Some(oid) = &snapshot.merged {
+                // The PR may independently make the same workflow edit as
+                // the target, leaving no first-parent diff in the merge.
+                let mut changes = jewel_git::merge_paths(&snapshot.repo, &snapshot.target, oid)?;
+                if !workflow_changed(&changes) {
+                    changes.extend(jewel_git::pull_request_paths(
                         &snapshot.repo,
                         &snapshot.target,
                         &snapshot.source,
-                    )?
-                };
-                let mut budget = WorkflowBudget::default();
-                for path in files {
-                    match snapshot.plan(&path, &changes) {
-                        Ok((check, rows)) => {
-                            if !budget.accepts(&path, &rows) {
-                                return Ok((snapshot, Vec::new(), "limit_exceeded"));
-                            }
-                            batches.push((check, rows));
-                            if outcome == "no_match" {
-                                outcome = "matched";
-                            }
+                    )?);
+                }
+                changes
+            } else {
+                jewel_git::pull_request_paths(&snapshot.repo, &snapshot.target, &snapshot.source)?
+            };
+            let mut budget = WorkflowBudget::default();
+            for path in files {
+                match snapshot.plan(&path, &changes) {
+                    Ok((check, rows)) => {
+                        if !budget.accepts(&path, &rows) {
+                            return Ok((snapshot, Vec::new(), "limit_exceeded"));
                         }
-                        Err(reason)
-                            if matches!(reason.as_str(), "event_mismatch" | "paths_mismatch") =>
-                        {
-                            continue
+                        batches.push((check, rows));
+                        if outcome == "no_match" {
+                            outcome = "matched";
                         }
-                        Err(_) => outcome = "invalid_definition",
                     }
+                    Err(reason)
+                        if matches!(reason.as_str(), "event_mismatch" | "paths_mismatch") =>
+                    {
+                        continue
+                    }
+                    Err(_) => outcome = "invalid_definition",
                 }
             }
-            Ok((snapshot, batches, outcome))
-        })
-        .await??;
+        }
+        Ok((snapshot, batches, outcome))
+    })
+    .await?;
+    let (snapshot, batches, outcome) = match discovery {
+        Err(GitError::ChangedPathLimit | GitError::WorkflowFileLimit) => {
+            return Ok("limit_exceeded")
+        }
+        other => other?,
+    };
     // Post-merge discovery uses the durable pair and the exact merge commit.
     // It must also work after the source branch is removed or main advances.
     if !merged && !batches.is_empty() {

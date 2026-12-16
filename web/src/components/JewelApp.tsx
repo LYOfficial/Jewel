@@ -3,6 +3,7 @@
 
 import {
   useLanguage,
+  type Message,
   type Translator,
   asError,
   useErrorText,
@@ -1396,6 +1397,14 @@ type PushPreview = WorkflowPreview & {
   }[];
 };
 
+const pushOutcomes = new Map<string, Message>([
+  ["queued", "scheduleQueued"],
+  ["filtered", "pushFiltered"],
+  ["unavailable", "pushUnavailable"],
+  ["unconfirmed", "pushNotVerified"],
+  ["limit_exceeded", "pushLimit"],
+]);
+
 function PushWorkflows({ api, run }: { api: Api; run: string }) {
   const { tr, diagnostic } = useLanguage();
   const [open, setOpen] = useState(false);
@@ -1497,21 +1506,15 @@ function PushWorkflows({ api, run }: { api: Api; run: string }) {
                         </p>
                       )}
                       {(s.outcome || !s.pending) && (
-                        <p className={s.outcome === "unconfirmed" ? "text-[var(--warn)]" : undefined}>
+                        <p
+                          className={
+                            s.outcome === "unconfirmed" || s.outcome === "limit_exceeded"
+                              ? "text-[var(--warn)]"
+                              : undefined
+                          }
+                        >
                           {s.last_oid && `${s.last_oid.slice(0, 8)} · `}
-                          {tr(
-                            s.paused
-                              ? "pushPaused"
-                              : s.outcome === "queued"
-                                ? "scheduleQueued"
-                                : s.outcome === "filtered"
-                                  ? "pushFiltered"
-                                  : s.outcome === "unavailable"
-                                    ? "pushUnavailable"
-                                    : s.outcome === "unconfirmed"
-                                      ? "pushNotVerified"
-                                      : "pushWaiting",
-                          )}
+                          {tr(s.paused ? "pushPaused" : (pushOutcomes.get(s.outcome ?? "") ?? "pushWaiting"))}
                         </p>
                       )}
                     </div>

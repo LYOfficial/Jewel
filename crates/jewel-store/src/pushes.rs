@@ -135,6 +135,7 @@ pub struct Pending {
 pub enum Outcome<'a> {
     Queue(&'a [(&'a str, CreateJobInput<'a>)]),
     Filtered,
+    LimitExceeded,
     Changed,
     Unavailable,
 }
@@ -339,6 +340,7 @@ impl Store {
                     "queued"
                 }
                 Outcome::Filtered => "filtered",
+                Outcome::LimitExceeded => "limit_exceeded",
                 Outcome::Changed => "changed",
                 Outcome::Unavailable if event.failures < 5 => {
                     sqlx::query("UPDATE pending_pushes SET failures=failures+1,due=unixepoch()+(1 << failures) WHERE id=?")

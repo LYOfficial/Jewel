@@ -25,6 +25,17 @@ pub struct JobHistory {
     pub missing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_merge_discovery: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_grant: Option<GrantReceipt>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct GrantReceipt {
+    branch: String,
+    revision: String,
+    path: String,
+    revoked: bool,
+    attached: bool,
 }
 
 // Avoid reading command and environment payloads into the web list.
@@ -64,6 +75,8 @@ pub struct JobSummary {
     check_source_oid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     check_target_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trusted: Option<bool>,
 }
 
 macro_rules! history {
@@ -83,7 +96,7 @@ impl Store {
     pub async fn job_history(
         &self,
         run: &str,
-        member: Option<&AuthUserRecord>,
+        session: Option<&AuthUserRecord>,
         query: &JobQuery,
     ) -> Result<JobHistory, StoreError> {
         let limit = query.limit.unwrap_or(25);
@@ -99,7 +112,9 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("job history query".into()));
         }
-        let user = member.map(|m| m.user.id.as_str());
+        let user = session
+            .filter(|m| !m.is_superadmin)
+            .map(|m| m.user.id.as_str());
         let mut tx = self.pool.begin().await?;
         let totals: Vec<(String, i64, bool)> = sqlx::query_as(history!(
             "SELECT trust_level,count(*),max(state='queued') FROM visible GROUP BY trust_level"
@@ -117,6 +132,16 @@ impl Store {
         let post_merge_discovery = if user.is_none() {
             sqlx::query_scalar("SELECT coalesce(outcome,'pending') FROM merge_check_subscriptions WHERE run_id=? AND attempt IS NOT NULL")
                 .bind(run).fetch_optional(&mut *tx).await?
+        } else {
+            None
+        };
+        let workflow_grant = if let Some(actor) =
+            session.filter(|s| s.is_superadmin && s.user.kind == "human")
+        {
+            sqlx::query_as("SELECT g.branch,g.revision,g.path,g.revoked IS NOT NULL AS revoked,
+                EXISTS(SELECT 1 FROM trusted_jobs j WHERE j.run_id=g.run_id) AS attached
+                FROM workflow_grants g JOIN users u ON u.id=? AND u.is_superadmin AND u.kind='human' WHERE g.run_id=?")
+                .bind(&actor.user.id).bind(run).fetch_optional(&mut *tx).await?
         } else {
             None
         };
@@ -141,7 +166,8 @@ impl Store {
                 j.trust_level,j.runner_server_id,j.error,j.attempts,j.max_attempts,j.timeout_minutes,
                 j.workflow_deadline,j.attempt_deadline,j.created_at,j.started_at,j.finished_at,
                 j.merge_oid,j.dispatch_oid,j.run_oid,j.schedule_oid,j.scheduled_at,j.push_oid,j.push_branch,
-                c.pr_id AS check_pr_id,c.source_oid AS check_source_oid,c.target_oid AS check_target_oid
+                c.pr_id AS check_pr_id,c.source_oid AS check_source_oid,c.target_oid AS check_target_oid,
+                (SELECT 1 FROM trusted_jobs x WHERE x.job_id=j.id) AS trusted
              FROM workflow_job_details j JOIN (
                 SELECT id FROM filtered ", $range, " LIMIT ?4
              ) page ON page.id=j.id LEFT JOIN workflow_checks c ON c.job_id=j.id
@@ -197,6 +223,7 @@ impl Store {
             older,
             missing,
             post_merge_discovery,
+            workflow_grant,
         })
     }
 }

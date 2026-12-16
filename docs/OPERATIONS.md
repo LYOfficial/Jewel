@@ -24,6 +24,14 @@ docker compose exec jewel cat /data/bootstrap-admin.txt
 
 Sign in locally or over HTTPS, then change the initial password.
 
+### Workflow settings
+
+In **管理 → 工作流密钥与变量**, a signed-in human superadmin can select one repository, organization or the whole instance. Each save uses a fresh data key wrapped by `JEWEL_MASTER_KEY`. Both XChaCha20-Poly1305 envelopes authenticate the scope, type, name and revision. Names, timestamps and revision IDs are visible to administrators. Values cannot be displayed or exported. Keep originals in a separate password manager. If a save or deletion loses its response, refresh and check the revision before submitting again.
+
+Changes and their `workflow_value.saved` or `workflow_value.removed` audit entries commit together. Backup snapshots contain encrypted entries; restoring the matching master key is essential. `jewel doctor` authenticates a sample entry, including its wrapped key. Saving an entry alone does not grant a job access.
+
+Reserve a separate Linux host for **Trusted worker** in the server pool. Only a signed-in superadmin can enroll it, using a verified host key and a dedicated managed credential. Jewel rejects a matching host name or SSH fingerprint in either enrollment order. These checks cannot identify separate SSH daemons with different names and keys on the same physical machine. Keep the host separate from general workers and deployment targets. Members cannot receive permissions on it. Normal jobs, including manually submitted `postsubmit` jobs, cannot select it. Enrollment alone does not enable workflow access to secrets.
+
 The container runs as UID 10001, drops Linux capabilities, uses a read-only
 root filesystem, and writes only to the `/data` volume. It does not mount
 `docker.sock`.
@@ -485,6 +493,10 @@ merge checks. Use a compatible dedicated worker; the demo's outer container
 settings for nested namespaces are not a production host configuration.
 Steps cannot install dependencies from the network. Only the attempt directory
 persists across steps. No Docker socket, home directory or `/proc` is mounted.
+On updated nodes `job_env_pipe: 1` means the probe successfully passed a
+literal value over a private pipe to Bubblewrap. This keeps the environment
+out of the launcher's command line. Job scripts must also avoid passing
+credentials to child processes as command-line arguments.
 
 Queue time counts against the [workflow deadline](API.md#job-dispatch).
 On first upgrade, unfinished legacy jobs get a six-hour window and running
@@ -508,6 +520,45 @@ post-merge checks when dispatching the agent. Open the Run's workflow jobs
 and expand an entry to verify the full merge ID and logs. The PR can use
 `pull_request` checks independently. Deployment may start before these
 jobs finish; require manual deployment approval to review results first.
+
+#### Post-merge access
+
+For an offline script that needs a stored value, create a `secret` named
+`REPORT_KEY` and a `variable` named `ZONE` under **Workflow settings**. Use
+the narrowest scope available. Install and probe an independent **Trusted
+worker**. Check the sandbox, deadline and job environment pipe badges. Commit
+the following definition to the protected default branch before creating the Run:
+
+```yaml
+on: jewel.merged
+jobs:
+  report:
+    secrets:
+      REPORT_KEY: ${{ secrets.REPORT_KEY }}
+      REPORT_ZONE: ${{ vars.ZONE }}
+    steps:
+      - run: |
+          test -n "$REPORT_KEY" && test -n "$REPORT_ZONE" || exit 1
+          echo 'Report settings available'
+```
+
+Enable post-merge checks, choose the file under **Post-merge access** and
+verify the commit, names, source scopes and revisions before confirming.
+Leaving the default selection runs the checks without these values. A changed
+target or a change under any workflow directory also prevents injection.
+Bound jobs wait for a qualified trusted worker; they never move to an ordinary
+worker. All script steps and matrix instances of a bound job receive its values.
+Keep untrusted build or test code in separate jobs. A checkout can introduce
+PR-controlled code, even if the workflow itself is unchanged.
+
+Use **Revoke for this run** in the job history to stop access without
+changing other Runs. Replacing or deleting an entry instead revokes every
+grant pinned to that revision. A revoked Run cannot be reauthorized. If a
+value may already have been disclosed, rotate it at its issuer too. The
+log filter matches literal values across polls in each stream; transformed
+output, files and intentionally copied data are outside that protection.
+
+#### Manual and scheduled workflows
 
 For a one-off check, add `on: workflow_dispatch` to a default-branch
 workflow. In an existing Run, open **Workflow jobs → Run workflow manually**.

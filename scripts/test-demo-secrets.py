@@ -26,6 +26,7 @@ def main(base):
         'coder': b'demo-secret', 'reviewer': b'review-fixture',
         'worker login': os.environ['DEMO_WORKER_PASSWORD'].encode(),
         'key passphrase': os.environ['DEMO_KEY_PHRASE'].encode(),
+        'workflow key': os.environ['DEMO_REPORT_KEY'].encode(),
     }
     formats = {
         'TLS key': b'-----BEGIN PRIVATE KEY-----', 'ACME account': b'key_pkcs8',
@@ -54,7 +55,8 @@ def main(base):
         return value[field]
 
     servers = api('bootstrap', 'servers')
-    assert len(servers) >= 2
+    assert {s['role'] for s in servers} == {'worker', 'trusted', 'deploy'}
+    assert len({s['host_key_fingerprint'] for s in servers}) == 3
     for server in servers:
         history = api('servers/' + server['id'] + '/probe-history')
         assert 1 <= len(history) <= 96 and history[0]['status'] == 'ready'
@@ -87,13 +89,13 @@ def main(base):
             checkpoints += 1
     assert logs and checkpoints >= 2
 
-    output = compose('logs', '--no-color', 'jewel', 'sshd-worker', 'sshd-deploy', 'mock-llm')
+    output = compose('logs', '--no-color', 'jewel', 'sshd-worker', 'sshd-trusted', 'sshd-deploy', 'mock-llm')
     assert output
     check('service logs', output)
     db = compose('exec', '-T', 'jewel', 'sh', '-ec', 'cat /data/jewel.db /data/jewel.db-wal')
     assert db.startswith(b'SQLite format 3') and b'proxy_hosts' in db and b'mock-reviewer' in db
     check('SQLite and WAL', db)
-    for service in ('sshd-worker', 'sshd-deploy'):
+    for service in ('sshd-worker', 'sshd-trusted', 'sshd-deploy'):
         # Inspect only demo user state, never host files or the SSH daemon's own keys.
         files = compose('exec', '-T', service, 'tar', '-C', '/', '-cf', '-', 'home/jewel', 'tmp')
         with tarfile.open(fileobj=io.BytesIO(files)) as archive:
@@ -104,7 +106,7 @@ def main(base):
                     check(service, archive.extractfile(entry).read(), executable=entry.name == binary)
         compose('exec', '-T', service, 'test', '!', '-e', '/home/jewel/.docker/config.json')
     print(f'No plaintext demo keys: {requests} API responses, {logs} log rows, '
-          f'{checkpoints} checkpoints, service logs, SQLite/WAL and worker/deploy state OK')
+          f'{checkpoints} checkpoints, service logs, SQLite/WAL and worker/trusted/deploy state OK')
 
 
 if __name__ == '__main__':

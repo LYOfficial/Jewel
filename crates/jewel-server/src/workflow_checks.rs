@@ -22,6 +22,14 @@ struct Snapshot {
     merged: Option<String>,
 }
 
+fn workflow_changed(changes: &[String]) -> bool {
+    changes.iter().any(|p| {
+        workflow_paths()
+            .iter()
+            .any(|dir| p == dir || p.strip_prefix(dir).is_some_and(|s| s.starts_with('/')))
+    })
+}
+
 impl Snapshot {
     async fn load(store: &Store, id: &str) -> Result<Self, Response> {
         let pr = store.pull_request(id).await.map_err(store_error)?;
@@ -118,6 +126,7 @@ impl Snapshot {
             merge: self.merged.as_ref().map(|oid| MergeCheck {
                 attempt: String::new(),
                 oid: oid.clone(),
+                workflow_changed: workflow_changed(changes),
             }),
         };
         let revision = self.merged.as_ref().unwrap_or(&self.source);
@@ -144,8 +153,19 @@ async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
             let mut batches = Vec::new();
             let mut outcome = "no_match";
             if !files.is_empty() {
-                let changes = if merged {
-                    Vec::new()
+                let changes = if let Some(oid) = &snapshot.merged {
+                    // The PR may independently make the same workflow edit as
+                    // the target, leaving no first-parent diff in the merge.
+                    let mut changes =
+                        jewel_git::merge_paths(&snapshot.repo, &snapshot.target, oid)?;
+                    if !workflow_changed(&changes) {
+                        changes.extend(jewel_git::pull_request_paths(
+                            &snapshot.repo,
+                            &snapshot.target,
+                            &snapshot.source,
+                        )?);
+                    }
+                    changes
                 } else {
                     jewel_git::pull_request_paths(
                         &snapshot.repo,
@@ -281,11 +301,7 @@ pub(super) async fn list(
         let (files, modified) = tokio::task::spawn_blocking(move || -> Result<_, GitError> {
             let changes =
                 jewel_git::pull_request_paths(&snapshot.repo, &snapshot.target, &snapshot.source)?;
-            let modified = changes.iter().any(|p| {
-                workflow_paths()
-                    .iter()
-                    .any(|dir| p.strip_prefix(dir).is_some_and(|s| s.starts_with('/')))
-            });
+            let modified = workflow_changed(&changes);
             let mut files = Vec::new();
             for path in snapshot.files()? {
                 let reason = snapshot.plan(&path, &changes).err();

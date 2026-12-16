@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run inside the disposable worker as its unprivileged SSH user."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,11 +37,33 @@ def exercise(shared_budget=False):
                 call('sandbox.open', reject=True, job_id='sandbox-acceptance', attempt=2, budget_ms=invalid)
         opened = call('sandbox.open', job_id='sandbox-acceptance', attempt=2,
                       **({'budget_ms': 3000} if shared_budget else {}))
-        assert opened['job_deadline'] == 1
+        assert opened['job_deadline'] == opened['job_env_pipe'] == 1
         root = opened['path']
         assert Path(root).parent == home / '.jewel/jobs'
         call('exec.start', reject=True, argv=['true'])
         call('sandbox.start', reject=True, argv=['true'], cwd=str(home))
+        if not shared_budget:
+            marker = '--bind $HOME "测试";\n' + os.urandom(32).hex()
+            secret = marker.encode()
+            call('sandbox.start', reject=True, cwd=root, argv=['true'], env={'DATA': marker + '\0--bind'})
+            code = ('import os,sys,hashlib,time; assert sys.stdin.read()==""; '
+                    'assert os.environ["EMPTY"]=="" and len(os.environ["LONG"])==65536; '
+                    'print(hashlib.sha256(os.environb[b"DATA"]).hexdigest(),flush=True); time.sleep(30)')
+            session = call('sandbox.start', cwd=root, argv=['python3', '-I', '-c', code],
+                           env={'DATA': marker, 'EMPTY': '', 'LONG': 'x'*65536})
+            out = poll(session, False)
+            assert out['stdout'].strip() == hashlib.sha256(secret).hexdigest() and out['status'] is None
+            argv = []
+            for file in Path('/proc').glob('[0-9]*/cmdline'):
+                try:
+                    argv.append(file.read_bytes())
+                except (FileNotFoundError, ProcessLookupError):
+                    continue  # Other processes (including health probes) can exit mid-scan.
+            assert any(b'/usr/bin/bwrap' in a for a in argv) and not any(secret in a for a in argv)
+            assert call('exec.cancel', **session)['stopped']
+            clean = poll(call('sandbox.start', cwd=root, argv=['sh', '-ec', 'test -z "${DATA+x}"']), True)
+            assert clean['status'] == 0
+            print('Environment pipe: literal values, empty stdin, large input, clean argv and next step OK')
         if shared_budget:
             assert poll(call('sandbox.start', cwd=root, argv=['sleep', '1']), True)['status'] == 0
             session = call('sandbox.start', cwd=root, argv=['sleep', '30'], timeout_ms=60000)

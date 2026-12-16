@@ -41,6 +41,7 @@ def exercise(root):
                JEWEL_IMPORT_MAX_MIB='64', JEWEL__IMPORT__READONLY='false',
                JEWEL_PROXY_GLOBAL_RPS='300', JEWEL__PROXY__DOMAIN_RPS='40', JEWEL__PROXY__HSTS_SECONDS='0')
     model_secret = secrets.token_hex(32)
+    workflow_secret = secrets.token_hex(32)
 
     def doctor(failed=None, **overrides):
         result = subprocess.run([jewel, 'doctor'], env=dict(env, **overrides), capture_output=True,
@@ -125,6 +126,17 @@ def exercise(root):
         credentials = dict(line.split('=', 1) for line in (data / 'bootstrap-admin.txt').read_text().splitlines())
         admin = api('auth/login', credentials)['token']
         api('auth/change-password', dict(username='admin', password=secrets.token_hex(24)), admin)
+        vault = 'admin/workflow-values/instance'
+        metadata = api(vault, dict(kind='secret', name='BACKUP_CHECK', value=workflow_secret), admin)
+        assert set(metadata) == {'kind', 'scope', 'name', 'revision', 'updated_at'}
+        doctor()
+        with closing(sqlite3.connect(data / 'jewel.db')) as db:
+            with db:
+                db.execute("UPDATE workflow_values SET name='SWAPPED'")
+            doctor(master_check)
+            with db:
+                db.execute("UPDATE workflow_values SET name='BACKUP_CHECK'")
+        doctor()
         reviewed = api(f"tasks/{task['id']}/runs", {}, admin, 201)['id']
         for state in ('Queued', 'Planning', 'Working', 'PrCreated', 'Reviewing'):
             api(f'runs/{reviewed}/transition', dict(state=state, message='prepare'), admin)
@@ -176,7 +188,7 @@ def exercise(root):
     assert not (backup / 'bootstrap-admin.txt').exists()
     for file in backup.rglob('*'):
         if file.is_file():
-            assert all(v.encode() not in file.read_bytes() for v in (token, key, model_secret))
+            assert all(v.encode() not in file.read_bytes() for v in (token, key, model_secret, workflow_secret))
     if os.name == 'nt':
         for file in (repo / 'objects').rglob('*'):
             if file.is_file():
@@ -206,6 +218,7 @@ def exercise(root):
         server = serve()
         try:
             assert api(f'runs/{run}/events', token=token) == history
+            assert api(vault, token=admin) == dict(items=[metadata])
             assert api(f'runs/{run}', token=token)['state'] == 'Paused'
             assert len(api('repositories', token=token)['items']) == 2
             assert api(path, token=admin)['state'] == 'merged'

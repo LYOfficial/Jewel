@@ -57,7 +57,7 @@ pub struct Job {
     #[serde(rename = "if", default)]
     pub condition: Option<String>,
     #[serde(default)]
-    pub secrets: Option<serde_yaml::Value>,
+    pub secrets: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -164,12 +164,7 @@ pub fn parse_workflow(source: &str) -> Result<Workflow, WorkflowError> {
         if !identifier(job_name) || job_name.len() > 128 {
             return Err(WorkflowError::InvalidYaml("invalid job identifier".into()));
         }
-        if job.secrets.is_some() {
-            return Err(WorkflowError::Unsupported {
-                job: job_name.clone(),
-                reason: "secrets are not supported in submitted workflows".into(),
-            });
-        }
+        job.bindings(job_name, &workflow)?;
         if job.matrix.is_some() && job.strategy.as_ref().is_some_and(|s| s.matrix.is_some()) {
             return Err(WorkflowError::InvalidMatrix {
                 job: job_name.clone(),
@@ -279,6 +274,61 @@ fn identifier(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+/// Only static, whole-value references are accepted. They are deliberately
+/// separate from env and matrix expansion; ordinary plans have no bindings.
+impl Job {
+    pub fn bindings<'a>(
+        &'a self,
+        job: &str,
+        workflow: &Workflow,
+    ) -> Result<Vec<(&'a str, &'static str, &'a str)>, WorkflowError> {
+        let invalid = || {
+            WorkflowError::Unsupported {
+            job: job.into(),
+            reason: "secrets requires at most 16 distinct environment names mapped to ${{ secrets.NAME }} or ${{ vars.NAME }} in a jewel.merged workflow".into(),
+        }
+        };
+        if self.secrets.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.secrets.len() > 16
+            || !workflow
+                .triggers
+                .as_ref()
+                .is_some_and(|t| t.contains("jewel.merged"))
+        {
+            return Err(invalid());
+        }
+        self.secrets
+            .iter()
+            .map(|(key, value)| {
+                let raw = value
+                    .strip_prefix("${{")
+                    .and_then(|v| v.strip_suffix("}}"))
+                    .ok_or_else(invalid)?
+                    .trim();
+                let (kind, name) = match raw.split_once('.') {
+                    Some(("secrets", name)) => ("secret", name),
+                    Some(("vars", name)) => ("variable", name),
+                    _ => return Err(invalid()),
+                };
+                if !jewel_core::workflow_value_name(key)
+                    || !jewel_core::workflow_value_name(name)
+                    || workflow.env.contains_key(key)
+                    || self.env.as_ref().is_some_and(|e| e.contains_key(key))
+                    || self
+                        .steps
+                        .iter()
+                        .any(|s| s.env.as_ref().is_some_and(|e| e.contains_key(key)))
+                {
+                    return Err(invalid());
+                }
+                Ok((key.as_str(), kind, name))
+            })
+            .collect()
+    }
 }
 
 fn scalar_value(value: &serde_yaml::Value) -> Option<String> {

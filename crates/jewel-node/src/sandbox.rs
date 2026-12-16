@@ -50,7 +50,7 @@ impl Attempt {
             }
             return response;
         }
-        let (command, timeout) = match request.method.as_str() {
+        let (command, stdin, timeout) = match request.method.as_str() {
             "sandbox.checkout" if self.fresh => {
                 self.fresh = false;
                 let Some(git) = serde_json::from_value::<Checkout>(request.params)
@@ -59,7 +59,7 @@ impl Attempt {
                 else {
                     return invalid();
                 };
-                (git, 600_000)
+                (git, None, 600_000)
             }
             "sandbox.start" => {
                 self.fresh = false;
@@ -70,10 +70,10 @@ impl Attempt {
                 input
                     .env
                     .insert("JEWEL_JOB_ATTEMPT".into(), self.number.to_string());
-                let Ok(cmd) = command(&self.root, &input) else {
+                let Ok((cmd, data)) = job_command(&self.root, &input) else {
                     return invalid();
                 };
-                (cmd, input.timeout_ms.unwrap_or(30_000))
+                (cmd, Some(data), input.timeout_ms.unwrap_or(30_000))
             }
             _ => return invalid(),
         };
@@ -86,7 +86,7 @@ impl Attempt {
         if remaining == 0 {
             return invalid_params_response(id, "job timeout".into());
         }
-        match spawn_session(command, None, timeout.min(remaining)).await {
+        match spawn_session(command, stdin, timeout.min(remaining)).await {
             Ok(session) => {
                 self.session = Some(session.session_id.clone());
                 RpcResponse {
@@ -202,6 +202,43 @@ pub(super) fn isolated(
     request: &ExecSpawnRequest,
     runtime: Option<&Path>,
 ) -> Result<Command, NodeRequestError> {
+    if !request.env.is_empty() {
+        return Err(NodeRequestError::InvalidParams(
+            "unexpected runtime environment".into(),
+        ));
+    }
+    isolated_command(root, request, runtime, false)
+}
+
+// Bubblewrap consumes --args from the pipe before exec. No shell parsing,
+// environment file or secret-bearing argv, even for the wrapper processes.
+// Runtime and Git helpers keep their original stdin (including agent tasks).
+fn job_command(
+    root: &Path,
+    request: &ExecSpawnRequest,
+) -> Result<(Command, Vec<u8>), NodeRequestError> {
+    let cmd = isolated_command(root, request, None, true)?;
+    let mut data = Vec::new();
+    for (key, value) in &request.env {
+        if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(NodeRequestError::InvalidParams(
+                "invalid sandbox variable".into(),
+            ));
+        }
+        for field in ["--setenv", key, value] {
+            data.extend_from_slice(field.as_bytes());
+            data.push(0);
+        }
+    }
+    Ok((cmd, data))
+}
+
+fn isolated_command(
+    root: &Path,
+    request: &ExecSpawnRequest,
+    runtime: Option<&Path>,
+    piped_env: bool,
+) -> Result<Command, NodeRequestError> {
     validate_exec_request(request)?;
     let invalid = || NodeRequestError::InvalidParams("invalid sandbox workspace".into());
     let cwd = Path::new(request.cwd.as_deref().ok_or_else(invalid)?);
@@ -225,6 +262,13 @@ pub(super) fn isolated(
         "--core=0:0",
         "--nofile=1024:1024",
         "--",
+    ]);
+    if piped_env {
+        // --args closes the descriptor it consumes. Preserve the job's normal
+        // EOF on stdin instead of leaving fd 0 closed (e.g. Python stdin=None).
+        cmd.args(["/bin/sh", "-c", r#"exec "$@" 3<&0 </dev/null"#, "sh"]);
+    }
+    cmd.args([
         "/usr/bin/bwrap",
         "--unshare-user",
         "--uid",
@@ -254,37 +298,40 @@ pub(super) fn isolated(
     if let Some(path) = runtime {
         cmd.arg("--ro-bind").arg(path).arg("/runtime");
     }
+    // Bubblewrap exports the literal --chdir as PWD. Joining an empty suffix
+    // would produce /work/ instead of the canonical workspace root.
+    let mut inner = Path::new("/work").to_path_buf();
+    if !relative.as_os_str().is_empty() {
+        inner.push(relative);
+    }
     cmd.args([
         "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp", "--bind",
     ])
     .arg(root)
     .args(["/work", "--chdir"])
-    .arg(Path::new("/work").join(relative))
+    .arg(inner)
     .args([
         "--remount-ro",
         "/",
-        "--",
-        "/usr/bin/env",
-        "-i",
-        "--",
-        "PATH=/usr/bin:/bin",
-        "HOME=/tmp",
-        "LANG=C.UTF-8",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
     ]);
-    for (key, value) in &request.env {
-        if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return Err(NodeRequestError::InvalidParams(
-                "invalid sandbox variable".into(),
-            ));
-        }
-        cmd.arg(format!("{key}={value}"));
+    if piped_env {
+        cmd.args(["--args", "3"]);
     }
     if request.argv[0].contains('=') {
         return Err(NodeRequestError::InvalidParams(
             "invalid sandbox program".into(),
         ));
     }
-    cmd.args(&request.argv);
+    cmd.arg("--").args(&request.argv);
     Ok(cmd)
 }
 
@@ -297,18 +344,34 @@ pub(super) async fn probe() -> bool {
     };
     let request = ExecSpawnRequest {
         argv: vec!["/bin/sh".into(), "-ec".into(),
-            r#"test "$(id -u)" = 65534 && test "$PWD" = /work && test ! -e /home && test ! -e /proc && test ! -e /run && test ! -w / && echo ok > probe"#.into()],
+            r#"test "$JEWEL_ENV_PROBE" = '--probe value' && test "$(id -u)" = 65534 && test "$PWD" = /work && test ! -e /home && test ! -e /proc && test ! -e /run && test ! -w / && echo ok > probe"#.into()],
         cwd: Some(root.path().to_string_lossy().into_owned()),
-        env: Default::default(),
+        env: [("JEWEL_ENV_PROBE".into(), "--probe value".into())].into(),
         timeout_ms: Some(2000),
     };
-    let Ok(mut cmd) = command(root.path(), &request) else {
+    let Ok((mut cmd, data)) = job_command(root.path(), &request) else {
         return false;
     };
-    let output = cmd.kill_on_drop(true).output();
+    let output = async {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        let mut child = cmd
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing probe pipe"))?;
+        pipe.write_all(&data).await?;
+        drop(pipe);
+        child.wait().await
+    };
     tokio::time::timeout(Duration::from_secs(2), output)
         .await
-        .is_ok_and(|r| r.is_ok_and(|o| o.status.success()))
+        .is_ok_and(|r| r.is_ok_and(|o| o.success()))
         && std::fs::read(root.path().join("probe")).is_ok_and(|v| v == b"ok\n")
 }
 
@@ -372,22 +435,29 @@ mod tests {
             root.path().parent().unwrap().join("other"),
         ] {
             request.cwd = Some(cwd.to_string_lossy().into_owned());
-            assert!(command(root.path(), &request).is_err());
+            assert!(job_command(root.path(), &request).is_err());
         }
         request.cwd = Some(root.path().join("repo").to_string_lossy().into_owned());
-        let cmd = command(root.path(), &request).unwrap();
+        assert!(command(root.path(), &request).is_err());
+        let (cmd, data) = job_command(root.path(), &request).unwrap();
         let arguments = cmd
             .as_std()
             .get_args()
             .map(|s| s.to_string_lossy())
             .collect::<Vec<_>>();
         assert!(arguments.ends_with(&[
-            "LD_LIBRARY_PATH=fixture".into(),
+            "--args".into(),
+            "3".into(),
+            "--".into(),
             "sh".into(),
             "-c".into(),
             "echo hello".into()
         ]));
         assert_eq!(cmd.as_std().get_envs().count(), 0);
+        assert!(!arguments.iter().any(|a| a.contains("fixture")));
+        assert_eq!(data, b"--setenv\0LD_LIBRARY_PATH\0fixture\0");
+        request.env.insert("X".into(), "bad\0--bind".into());
+        assert!(job_command(root.path(), &request).is_err());
         assert_eq!(arguments.iter().filter(|a| *a == "--bind").count(), 1);
     }
 }

@@ -760,7 +760,9 @@ async fn require_api_token(
                 "service".to_owned()
             };
             let response = jewel_store::with_request_actor(actor, next.run(request)).await;
-            if let Some(pin) = read_pin {
+            // A missing or unpublished repository has no grant to recheck.
+            // Preserve its generic 404 instead of turning it into a 403.
+            if let Some(pin) = read_pin.filter(|_| response.status() != StatusCode::NOT_FOUND) {
                 if !pin.check(&store, false).await.unwrap_or(false) {
                     return store_error(StoreError::Forbidden);
                 }

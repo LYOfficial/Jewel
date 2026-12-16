@@ -8,6 +8,13 @@ OAuth provider listing and the OAuth login handshake are public.
 a human session. Job credentials are limited to their repository's Git fetches;
 gateway credentials apply only to the model chat endpoint for the bound Run.
 
+Repository creation, branch creation, editor commits, checkpoint append,
+agent dispatch, workspace commit and PR merge can return HTTP 507 with
+`{"error":"git_storage_full"}` when storage headroom cannot be verified.
+An open PR diff remains readable; `path_approvals` reports
+`{"invalid":true,"error":"git_storage_full"}` when the merge preview would
+need to write Git objects. Refresh the diff after restoring space.
+
 Repository commits compare `expected_head` against `branch` or, when creating
 a topic branch, against `create_from`. Source verification and topic creation
 share one Git ref transaction. A moved base returns 409 `branch changed while

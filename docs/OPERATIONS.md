@@ -358,6 +358,17 @@ pressure Git can reject the push before updating refs. This does not impose
 a hard quota on expansion or concurrent writes. Normal clones still work
 below the reserve; HTTP fetch negotiations over 64 KiB need scratch space.
 
+Internal Git writes require an additional 1 MiB above the reserve for metadata,
+plus the supplied file content for edits, checkpoints and workspace returns.
+Creation checks the nearest existing parent before `git init`. The editor,
+checkpoint, agent and merge paths check again before publishing refs. A late
+refusal can leave unreachable objects for normal Git maintenance. These checks
+do not bound the size of a merge tree. Under pressure, automatic merge
+candidates wait; opening a PR still returns the diff but skips `merge-tree`
+and disables approval in the UI. Recovery of existing publication receipts
+remains enabled. Restore space on all affected mounts, refresh, and recheck
+the branch before retrying an operation that returned `git_storage_full`.
+
 All pushes require executable Jewel hooks on the data volume, including
 when no workflow is enabled. An existing receive hook in the repository's
 effective hooks directory blocks pushes to avoid silently bypassing it.

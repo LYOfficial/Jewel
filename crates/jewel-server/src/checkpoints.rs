@@ -17,12 +17,8 @@ pub(super) struct Append {
 
 async fn repository(store: &Store, id: &str) -> Result<PathBuf, Response> {
     let task = store.task_for_run(id).await.map_err(store_error)?;
-    bare_repo_path(
-        data_path().parent().unwrap_or_else(|| FsPath::new("data")),
-        &task.repository_owner,
-        &task.repository_name,
-    )
-    .map_err(git_edit_error)
+    browse_repository_path(&task.repository_owner, &task.repository_name)
+        .map_err(IntoResponse::into_response)
 }
 
 pub(super) async fn append(
@@ -70,13 +66,15 @@ pub(super) async fn append(
                 previous_path: None,
             })
             .collect::<Vec<_>>();
-        let result = append_checkpoint(
+        data_disk::changes(&repo, &files)?;
+        let result = append_checkpoint_checked(
             &repo,
             &run,
             &business,
             &files,
             &format!("Checkpoint for {business}"),
             input.expected_commit.as_deref(),
+            data_disk::publish,
         )?;
         Ok((result, manifest["redactions"].clone()))
     })

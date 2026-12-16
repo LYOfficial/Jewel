@@ -62,6 +62,43 @@ pub(super) fn push_space(root: &FsPath, repo: &FsPath, reserve: u64) -> Option<u
     (budget > 0).then_some(budget.min(1 << 30))
 }
 
+// Allow for Git metadata, lock files and the publication journal. This is an
+// admission estimate, not a reservation against concurrent or external writers.
+const METADATA: u64 = 1 << 20;
+
+pub(super) fn new_repository(target: &FsPath) -> Result<(), GitError> {
+    let data = sample();
+    let mut parent = target.parent().ok_or(GitError::PathEscape)?;
+    while matches!(std::fs::symlink_metadata(parent), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        parent = parent.parent().ok_or(GitError::PathEscape)?;
+    }
+    if data.allows(METADATA) && measure(parent, data.reserve_bytes).allows(METADATA) {
+        Ok(())
+    } else {
+        Err(GitError::StorageFull)
+    }
+}
+
+pub(super) fn changes(repo: &FsPath, files: &[FileChange]) -> Result<(), GitError> {
+    let bytes = files.iter().fold(METADATA, |n, f| {
+        n.saturating_add(f.content.as_ref().map_or(0, String::len) as u64)
+    });
+    if push_budget(repo).is_some_and(|n| n >= bytes) {
+        Ok(())
+    } else {
+        Err(GitError::StorageFull)
+    }
+}
+
+pub(super) fn publish(repo: &FsPath) -> Result<(), GitError> {
+    changes(repo, &[])
+}
+
+pub(super) fn journal(repo: &FsPath) -> Result<(), StoreError> {
+    publish(repo).map_err(|_| StoreError::GitStorageFull)
+}
+
 pub(super) async fn report(auth: server_access::Session) -> Response {
     if !schedules::authorized(&auth) {
         return store_error(StoreError::Forbidden);

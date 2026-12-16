@@ -81,6 +81,8 @@ pub use workflow_checks::{
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("git_storage_full")]
+    GitStorageFull,
     #[error("password_service_busy")]
     PasswordBusy,
     #[error("server_access_denied")]

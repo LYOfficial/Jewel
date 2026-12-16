@@ -262,6 +262,10 @@ async fn commit_and_return(
     let task = store.task_for_run(&claim.run_id).await?;
     let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
         .map_err(|_| StoreError::NotFound)?;
+    if let Err(error) = data_disk::changes(&repo, &changes) {
+        return Ok(git_edit_error(error));
+    }
+    let destination = repo.clone();
     let (parent, holder, message) = (
         base.to_owned(),
         op.holder.clone(),
@@ -293,6 +297,7 @@ async fn commit_and_return(
     };
     let result = store
         .return_workspace(claim, handoff, |branch, original| {
+            data_disk::journal(&destination)?;
             commit
                 .pin(lease, branch, original)
                 .map_err(|_| StoreError::Conflict)

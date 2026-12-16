@@ -322,6 +322,7 @@ type IssueComment = Origin & { id: string; issue_id: string; author: string; bod
 type DiffSummary = {
   path_approvals?: {
     invalid?: boolean;
+    error?: string;
     conflict?: boolean;
     items?: { pattern: string; username: string; platform: boolean; approved: boolean }[];
   };
@@ -4736,7 +4737,7 @@ function PullRequestPage({
   onMerge: (id: string) => Promise<void>;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
 }) {
-  const { tr, term } = useLanguage();
+  const { tr, term, diagnostic } = useLanguage();
   const [diff, setDiff] = useState<DiffSummary | null>(null);
   const errorText = useErrorText();
   const [diffError, setDiffError] = useFeedback();
@@ -4934,7 +4935,7 @@ function PullRequestPage({
               )}
               {gate?.invalid && (
                 <p role="alert" className="my-2 text-[var(--bad)]">
-                  {tr("pathPolicyUnavailable")}
+                  {gate.error ? diagnostic(gate.error) : tr("pathPolicyUnavailable")}
                 </p>
               )}
               {gate?.conflict && <p className="my-2 text-[var(--warn)]">{term("MergeConflict")}</p>}

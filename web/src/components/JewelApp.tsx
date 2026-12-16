@@ -56,6 +56,7 @@ const TaskDialog = lazy(() => import("./TaskDialog"));
 const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
 const PersonalKeys = lazy(loadKeys);
 const GitTokens = lazy(() => import("./GitTokens"));
+const OrganizationMembers = lazy(() => import("./OrganizationMembers"));
 const OAuthAdmin = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthAdmin })));
 const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthButtons })));
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
@@ -4793,20 +4794,14 @@ function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh:
             )}
           </div>
         </div>
-        <div className="j-card">
-          <CardHead title={tr("organizations")} />
-          <div className="space-y-4 p-[18px] text-sm">
-            {data.organizations.length ? (
-              data.organizations.map((org) => (
-                <p key={org.id}>
-                  <b>{org.name}</b> · {org.slug}
-                </p>
-              ))
-            ) : (
-              <Empty title={tr("noOrganizations")} />
-            )}
-          </div>
-        </div>
+        <PageBoundary inline>
+          <OrganizationMembers
+            api={api}
+            organizations={data.organizations}
+            refresh={refresh}
+            manage={!!data.identity?.is_superadmin}
+          />
+        </PageBoundary>
       </div>
       {data.identity?.is_superadmin && (
         <PageBoundary inline>

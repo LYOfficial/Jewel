@@ -4,6 +4,50 @@ use jewel_store::{AuthUserRecord, ServerGrant};
 
 pub(super) type Session = Option<axum::Extension<AuthUserRecord>>;
 
+pub(super) fn admin<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a str, Response> {
+    bearer_token(headers)
+        .filter(|_| {
+            auth.as_ref().is_some_and(|a| {
+                a.is_superadmin && a.user.kind == "human" && !a.must_change_password
+            })
+        })
+        .ok_or_else(|| store_error(StoreError::Forbidden))
+}
+
+pub(super) async fn roster(
+    State(store): State<Store>,
+    Path(org): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+) -> Result<Json<jewel_store::Roster>, Response> {
+    store
+        .organization_members(admin(&auth, &headers)?, &org)
+        .await
+        .map(Json)
+        .map_err(store_error)
+}
+
+pub(super) async fn set_role(
+    State(store): State<Store>,
+    Path(org): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::RoleChange>,
+) -> Result<Json<jewel_store::Roster>, Response> {
+    store
+        .change_organization_role(admin(&auth, &headers)?, &org, &change)
+        .await
+        .map(Json)
+        .map_err(|e| match e {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"organization_members_changed"})),
+            )
+                .into_response(),
+            other => store_error(other),
+        })
+}
+
 pub(super) fn member(session: &Session) -> Option<&AuthUserRecord> {
     session.as_deref().filter(|u| !u.is_superadmin)
 }

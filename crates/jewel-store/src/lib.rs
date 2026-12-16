@@ -53,6 +53,8 @@ mod models;
 mod notifications;
 pub use notifications::{Inbox, Notification};
 mod oauth;
+mod organization_members;
+pub use organization_members::{RoleChange, Roster};
 mod path_approvals;
 pub mod pr_watches;
 pub use path_approvals::{MergePaths, PathApproval, PathPolicy};
@@ -950,6 +952,7 @@ impl Store {
                 .execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        organization_members::migrate(&pool).await?;
         git_access::migrate(&pool).await?;
         git_tokens::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
@@ -4058,6 +4061,19 @@ fn verify_password(password_hash: &str, password: &str) -> Result<(), StoreError
     Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .map_err(|_| StoreError::InvalidValue("invalid credentials".into()))
+}
+
+async fn admin_session(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &str,
+) -> Result<String, StoreError> {
+    let actor = schedules::admin(tx).await?;
+    if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM auth_sessions s JOIN auth_accounts a USING(user_id)
+        WHERE s.user_id=? AND s.token_hash=? AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password)")
+        .bind(&actor).bind(hash_token(session)).fetch_one(&mut **tx).await? {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(actor)
 }
 
 fn hash_token(token: &str) -> String {

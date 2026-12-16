@@ -153,8 +153,44 @@ def check_task_dialog(base, page, member, admin, user, model):
     print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
 
 
-def check_repository_visibility(directory, base, member, admin, user, alice):
-    org = api('organizations', dict(name='Shared', slug='shared'), admin, 201)['id']
+def check_repository_visibility(directory, base, member, admin, user, alice, page):
+    page.set_viewport_size(dict(width=375, height=812))
+    page.goto(base + '/#/admin')
+    page.locator('select:has(option[value="zh-TW"])').first.select_option('zh-CN')
+    panel = page.get_by_role('region', name=m['organizations'], exact=True)
+    panel.get_by_role('button', name=m['orgCreate']).click()
+    panel.locator('[name=name]').fill('Shared')
+    panel.locator('[name=slug]').fill('shared')
+    with page.expect_response(base + '/api/v1/organizations') as created:
+        panel.get_by_role('button', name=m['create'], exact=True).click()
+    assert created.value.status == 201
+    org = created.value.json()['id']
+    endpoint = f'admin/organizations/{org}/members'
+    url = base + '/api/v1/' + endpoint
+    form = page.locator('form:has(select[name=user])')
+    form.locator('select[name=user]').select_option(alice)
+    initial = api(endpoint, token=admin)
+    manager = api('auth/me', token=admin)['identity']['user']['id']
+    assert all(i['role'] is None and i['user_id'] != manager for i in initial['items'])
+    change = dict(user_id=alice, role='guest', expected_revision=initial['revision'])
+    for actor in (fixture['STATIC'], user):
+        api(endpoint, token=actor, status=403)
+        api(endpoint, change, actor, 403)
+    api(endpoint, dict(change, role='admin'), admin, 400)
+    api(endpoint, dict(change, user_id=manager), admin, 404)
+    assert api(endpoint, token=admin) == initial
+    # Include an ABA change by a second administrator's tab.
+    added = api(endpoint, change, admin)
+    removed = api(endpoint, dict(change, role='none', expected_revision=added['revision']), admin)
+    assert removed['items'] == initial['items'] and removed['revision'] != initial['revision']
+    form.locator('[name=role]').select_option('owner')
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(url) as conflict:
+        form.locator('[type=submit]').click()
+    assert conflict.value.status == 409
+    expect(panel.get_by_role('alert')).to_have_text(m['orgRefresh'])
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    assert api(endpoint, token=admin) == removed
     ids = {}
     for owner, name, visibility in [('shared', 'code', 'private'), ('bob', 'docs', 'public'), ('bob', 'team', 'internal')]:
         ids[name] = api('repositories', dict(owner=owner, name=name, visibility=visibility), admin, 201)['repository']['id']
@@ -179,10 +215,23 @@ def check_repository_visibility(directory, base, member, admin, user, alice):
     issue = api(path + 'issues', dict(title='Private issue', body='project only'), admin, 201)['id']
 
     def role(value):
-        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
-            db.execute('DELETE FROM organization_memberships WHERE organization_id=? AND user_id=?', (org, alice))
-            if value:
-                db.execute('INSERT INTO organization_memberships VALUES(?,?,?)', (org, alice, value))
+        lang = {'reporter': 'en', 'developer': 'zh-TW', None: 'zh-CN'}[value]
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        form.locator('select[name=user]').select_option(alice)
+        form.locator('select[name=role]').select_option(value or 'none')
+        expect(form.get_by_text(messages['orgPolicy'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        dialogs = []
+        page.once('dialog', lambda d: (dialogs.append(d.message), d.dismiss()))
+        form.locator('[type=submit]').click()
+        assert '@alice' in dialogs[0] and 'shared' in dialogs[0]
+        page.once('dialog', lambda d: d.accept())
+        with page.expect_response(url) as updated:
+            form.locator('[type=submit]').click()
+        assert updated.value.status == 200 and 'no-store' in updated.value.headers['cache-control']
+        assert updated.value.json() == api(endpoint, token=admin)
+        expect(form.get_by_role('status')).to_have_text(messages['orgSaved'].format('alice'))
         snapshot = api('bootstrap', token=user)
         assert snapshot['repositories'] == api('repositories', token=user)['items']
         seen = {r['id']: (r['can_push'], r['project_access']) for r in snapshot['repositories']}
@@ -250,6 +299,12 @@ def check_repository_visibility(directory, base, member, admin, user, alice):
     commit = api(path+'commit', edit, user, 201)['commit_id']
     assert git('-C', bare, 'show', '-s', '--format=%an', commit) == 'alice'
     role(None)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        changes = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE event LIKE '%organization.role%' ORDER BY id")]
+        assert [(e['previous'], e['role']) for e in changes] == [
+            (None, 'guest'), ('guest', None), (None, 'reporter'), ('reporter', 'developer'), ('developer', None)]
+        assert all(e['actor'] == manager and e['user_id'] == alice and e['organization_id'] == org for e in changes)
+    print('Organization roles: three locales, superadmin session, cancelled changes, stale revision and audit OK')
     api(path+'branches', token=user, status=403)
     api(path+'commit', dict(edit, branch='late'), user, 403)
     member.goto(base + '/#/r/shared~code')
@@ -2992,7 +3047,7 @@ def exercise(directory, admin, password, browser):
     assert not errors, errors
     print('Server-specific check history, 375px expansion and three localized failure states OK')
     check_task_dialog(base, page, member, admin, user, model)
-    check_repository_visibility(directory, base, member, admin, user, alice)
+    check_repository_visibility(directory, base, member, admin, user, alice, page)
     check_account_change(member, base, password)
     assert not errors, errors
 

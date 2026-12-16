@@ -249,6 +249,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/audit", post(audit))
         .route("/api/v1/users", get(list_users).post(create_user))
         .route("/api/v1/admin/members", post(server_access::invite))
+        .route(
+            "/api/v1/admin/organizations/{id}/members",
+            get(server_access::roster).post(server_access::set_role),
+        )
         .route("/api/v1/admin/storage", get(data_disk::report))
         .route(
             "/api/v1/admin/workflow-values/{scope}",

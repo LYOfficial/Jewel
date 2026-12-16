@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! External agents get a Git identity, never an interactive login or a Run's branch.
 use super::*;
-use sqlx::{Sqlite, Transaction};
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct AgentGitToken {
@@ -11,16 +10,6 @@ pub struct AgentGitToken {
     name: String,
     prefix: String,
     expires_at: String,
-}
-
-async fn admin(tx: &mut Transaction<'_, Sqlite>, session: &str) -> Result<String, StoreError> {
-    let actor = schedules::admin(tx).await?;
-    if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM auth_sessions s JOIN auth_accounts a USING(user_id)
-        WHERE s.user_id=? AND s.token_hash=? AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password)")
-        .bind(&actor).bind(hash_token(session)).fetch_one(&mut **tx).await? {
-        return Err(StoreError::Forbidden);
-    }
-    Ok(actor)
 }
 
 fn slug(s: &str) -> bool {
@@ -33,7 +22,7 @@ fn slug(s: &str) -> bool {
 impl Store {
     pub async fn agent_git_tokens(&self, session: &str) -> Result<Vec<AgentGitToken>, StoreError> {
         let mut tx = self.pool.begin().await?;
-        admin(&mut tx, session).await?;
+        admin_session(&mut tx, session).await?;
         Ok(sqlx::query_as("SELECT t.id,u.username,r.owner,r.name,t.prefix,t.expires_at
             FROM agent_git_tokens t JOIN users u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id
             WHERE t.expires_at>CURRENT_TIMESTAMP ORDER BY t.rowid DESC").fetch_all(&mut *tx).await?)
@@ -52,7 +41,7 @@ impl Store {
         }
         let prefix = format!("agent/external/{username}/{scope}/");
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = admin(&mut tx, session).await?;
+        let actor = admin_session(&mut tx, session).await?;
         let (owner, name): (String, String) =
             sqlx::query_as("SELECT owner,name FROM repositories WHERE id=?")
                 .bind(repo)
@@ -91,7 +80,7 @@ impl Store {
 
     pub async fn revoke_agent_git_token(&self, session: &str, id: &str) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = admin(&mut tx, session).await?;
+        let actor = admin_session(&mut tx, session).await?;
         let agent: String =
             sqlx::query_scalar("DELETE FROM agent_git_tokens WHERE id=? RETURNING user_id")
                 .bind(id)

@@ -65,6 +65,41 @@ def revoke_upload(http, token, revoke):
         assert stream.readline().startswith(b'HTTP/1.1 403 ')
 
 
+def organization_push(data, admin, root, env, http, git):
+    org = api('organizations', dict(name='Engineering', slug='engineering'), admin, 201)
+    members = f"admin/organizations/{org['id']}/members"
+    login = api('admin/members', dict(username='contributor'), admin, 201)
+    session = api('auth/login', dict(username='contributor', password=login['initial_password']))['token']
+    api('auth/change-password', dict(username='contributor', password=secrets.token_hex(20)), session)
+
+    def role(value):
+        expected = api(members, token=admin)['revision']
+        api(members, dict(user_id=login['user']['id'], role=value, expected_revision=expected), admin)
+
+    role('maintainer')
+    repo = api('repositories', dict(owner='engineering', name='demo', default_branch='trunk'), admin, 201)['repository']
+    url = http.replace('/admin/', '/engineering/')
+    bare = data / 'repos/engineering/demo.git'
+    git('push', url, 'trunk')
+    issued = api('git-tokens', dict(title='editor', repository_id=repo['id'], writable=True, days=1), session, 201)
+    token = issued['token']
+    connection = dict(env, GIT_CONFIG_VALUE_0='Authorization: Bearer ' + token)
+    hook = max(data.glob('.receive-*'), key=lambda p: p.stat().st_mtime_ns) / 'capacity-only/reference-transaction'
+    target = 'refs/heads/contribution'
+    with locked_push(hook, root, bare, connection, url, 'HEAD:' + target):
+        role('reporter')
+    git('-C', bare, 'show-ref', '--verify', '--quiet', target, fail=True)
+    assert b'refs/heads/trunk' in subprocess.check_output(['git', 'ls-remote', url], cwd=root, env=connection, timeout=20)
+    role('developer')
+    subprocess.run(['git', 'push', '-q', url, 'HEAD:' + target], env=connection, cwd=root, check=True, timeout=20)
+    with locked_push(hook, root, bare, connection, url, ':' + target):
+        role('none')
+    git('-C', bare, 'show-ref', '--verify', '--quiet', target)
+    assert subprocess.run(['git', 'ls-remote', url], cwd=root, env=connection, capture_output=True, timeout=20).returncode
+    api('git-tokens/' + issued['item']['id'] + '/revoke', {}, session, 204)
+    print('Organization Git: locked update and deletion rejected on downgrade and removal, read-only and regrant OK')
+
+
 def personal_tokens(data, admin, repository, root, http, sha, git):
     request = dict(title='laptop', repository_id=repository, writable=False, days=30)
     api('git-tokens', request, fixture['STATIC'], 403)
@@ -336,6 +371,7 @@ jobs:
         git('push', remote, 'HEAD:' + target)
         git('push', remote, ':' + target)
         print('Live Git access: mid-upload sign-out and same-key re-registration after ref lock rejected OK')
+        organization_push(data, admin, root, env, http, git)
         personal_tokens(data, admin, repository['id'], root, http, sha, git)
         git('clone', '-q', remote, 'via-ssh')
         git('clone', '-q', http, 'via-http')

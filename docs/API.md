@@ -77,6 +77,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/external-identities` | Current user's verified links and alias counts. No user-supplied identity assertions. |
 | POST | `/api/v1/external-identities/{provider}/unlink` | Remove own link and aliases while preserving a login method |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
+| GET/POST | `/api/v1/admin/organizations/{id}/members` | Human superadmin session: read candidates or change one organization-wide role using the current roster revision. |
 | POST | `/api/v1/import-jobs/discover` | `{provider,pat}` → accessible sources, destination owners and organization diagnostics |
 | POST | `/api/v1/import-jobs/preview` | `{access:{provider,pat},repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources actually reported as read-only. |
 | GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
@@ -204,8 +205,6 @@ On upgraded deployment nodes the controller negotiates `archive_retention:1`;
 cleanup uses the final tar SHA-256 and a deployment-specific receipt. For
 `git-build` this SHA-256 is distinct from the transferred bundle identity.
 
-If an older database contains a user and an organization with the same name, the organization owns that namespace. The matching username grants neither personal project access nor a personal import destination. Authorized organization imports remain available.
-
 ### Smart HTTP limits
 
 For HTTP sessions and scoped Git tokens, a failed access check after body
@@ -241,6 +240,14 @@ POST `{"hostname":"api.apps.example.org","port":8080,"deployment_id":"…","sour
 For subsequent changes POST `{"generation":"…","action":"disable"}` using the current `generation`. Actions: `enable`, `disable`, `delete`. On 409, refresh before deciding whether to retry. Deletion removes the stored certificate for this host. See [operations](OPERATIONS.md#application-domains).
 
 While a deployment owns the target, approval and re-enabling return 409. Disabling and deletion remain available. Managed releases with enabled routes require `node.info.proxy_verify: 1`. After local health succeeds, `POST /api/v1/deployments/{id}/status` can show `node.pending_action: {"phase":"verify_proxy"}`. A successful check is recorded as `node.proxy_verified: true` with the terminal journal. The verdict is internal to the original SSH channel; the HTTP API cannot submit it. A negative verdict produces `failure_phase: "verify"` and starts the original rollback plan. A missing success receipt on a gated deployment requires inspection.
+
+### Organization membership
+
+`GET /api/v1/admin/organizations/{id}/members` returns `{revision,items:[{user_id,username,role}]}` for ordinary human login accounts. A null role means no membership. Use the organization **ID**, not the slug. Both methods require a human superadmin session after password setup and return `Cache-Control: no-store`.
+
+POST `{user_id,role,expected_revision}` to the same endpoint. `guest` and `reporter` permit code reads, `developer` and `maintainer` also permit pushes, and `owner` additionally permits imports. `none` removes the assignment. Older `read`, `write` and `admin` rows still work but are not accepted for new assignments. A successful change returns the updated roster and records `organization.role` atomically. Unknown roles return 400, missing organization or ineligible account 404, stale revisions or unchanged assignments 409 (`organization_members_changed`). Refresh after a conflict or lost response.
+
+If an older database contains a user and an organization with the same name, the organization owns that namespace. The matching username grants neither personal project access nor a personal import destination. Authorized organization imports remain available.
 
 ### Server permissions
 

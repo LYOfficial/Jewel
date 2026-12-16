@@ -2,7 +2,7 @@
 //! Repository-scoped HTTPS credentials. Basic auth accepts only scoped Git
 //! tokens, never account passwords, session tokens or the deployment token.
 use super::*;
-use server_access::Session;
+use server_access::{admin, Session};
 
 pub(super) async fn authenticate(
     store: &Store,
@@ -110,13 +110,6 @@ pub(super) struct AgentIssue {
     repository_id: String,
     scope: String,
     days: u16,
-}
-
-fn admin<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a str, Response> {
-    human(auth)?;
-    bearer_token(headers)
-        .filter(|_| auth.as_ref().is_some_and(|a| a.is_superadmin))
-        .ok_or_else(|| store_error(StoreError::Forbidden))
 }
 
 pub(super) async fn agents(

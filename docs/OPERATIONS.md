@@ -365,8 +365,10 @@ must already define the health and rollback plan in `.jewel/jewel.yml`.
 
 Revoking worker use prevents new claims on that host and cancels running delegated
 jobs. Active Agents move to `NeedsHuman`. Revoking deployment removes unmerged
-bindings; an executing release continues through journal reconciliation. Revocation
-does not undo effects of already executed commands.
+bindings, closes held and queued delegated releases, and fails transfers before
+plan execution. Restoring the grant does not revive those releases. An executing
+release continues through journal reconciliation. Revocation does not undo
+effects of already executed commands.
 
 ## Enroll an SSH server
 
@@ -695,6 +697,13 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   headers, excluding subsequent downloads and WebSocket traffic.
 
 ## SSH archive delivery
+
+For a manual gate, select **Require superadmin approval after merge** before
+binding the target on the Run. The default is automatic delivery after merge.
+Open the resulting deployment from the inbox, check the target and full merge
+commit against the reviewed change, then approve or reject and confirm. A hold
+survives restarts without reserving the host. Reject an obsolete hold if a newer
+deployment has already queued or executed. Rejection preserves the Git merge.
 
 Use consistent `region` names when registering workers and deployment hosts.
 Bind the release target on the Run before dispatch to prefer workers in that

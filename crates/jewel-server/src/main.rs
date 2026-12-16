@@ -452,6 +452,7 @@ async fn serve() -> Result<()> {
             post(deployment_node_status),
         )
         .route("/api/v1/deployments/{id}/cancel", post(cancel_deployment))
+        .route("/api/v1/deployments/{id}/decision", post(releases::decide))
         .route("/api/v1/deployments/{id}/renew", post(renew_deployment))
         .route(
             "/api/v1/deployments/{id}/inspection",

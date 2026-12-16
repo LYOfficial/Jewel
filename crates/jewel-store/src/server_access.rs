@@ -357,6 +357,7 @@ impl Store {
             }
         }
         if !grant.deploy {
+            Self::revoke_releases(&mut tx, server, user, &actor.user.id).await?;
             sqlx::query(
                 "DELETE FROM run_releases WHERE server_id=? AND delegated_by=? AND phase='bound'",
             )

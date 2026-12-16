@@ -94,7 +94,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
 | GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event, with Run read access. |
-| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run as superadmin or personal repository owner with deployment rights on this target. |
+| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true}` to one Run as superadmin or personal repository owner with deployment rights on this target. Omitting `require_approval` preserves automatic delivery. |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
@@ -135,6 +135,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | POST | `/api/v1/deployments/{id}/status` | Reconcile deployment state from the target node journal |
 | POST | `/api/v1/deployments/{id}/cancel` | Cancel a running node deployment |
 | POST | `/api/v1/deployments/{id}/renew` | Renew the node deployment lease |
+| POST | `/api/v1/deployments/{id}/decision` | A signed-in human superadmin can approve or reject a held deployment once. Returns the updated detail. |
 | POST | `/api/v1/deployments/{id}/inspection` | Signed-in human superadmin only. Close a managed inspection hold as failed after checking the target. Returns the updated deployment detail. |
 | GET | `/api/v1/deployments/{id}/expose` | Read permitted `{host, port, tls}` entries from the current healthy managed release |
 | GET/POST | `/api/v1/proxy` | List targets and domain status or approve one deployment declaration |
@@ -146,7 +147,9 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 
 ### Managed deployment progress
 
-`release_phase` is `queued`, `transferring`, `executing`, `inspection`, `finished`, or `null` for an unmanaged record. The detail response is `private, no-store`. `transfer` is null until the first verified SSH archive manifest, including for historical releases lacking samples. List and bootstrap responses omit these fields.
+`release_phase` is `awaiting_approval`, `queued`, `transferring`, `executing`, `inspection`, `finished`, or `null` for an unmanaged record. The detail response is `private, no-store`. `transfer` is null until the first verified SSH archive manifest, including for historical releases lacking samples. List and bootstrap responses omit these fields.
+
+If the binding has `require_approval:true`, the merge creates an `awaiting_approval` deployment and an inbox item. No transfer starts and the target stays available. Send `{"decision":"approve","server_id":"<target ID>","revision":"<full merge commit ID>","confirm":true}` to `.../decision` to queue it. Use `"reject"` to close it as `rejected` / `finished` with health `not_checked`; the Run stays `Merged`. False confirmation returns 400, a member or static token gets 403, and mismatched identity, a repeated decision or an unavailable target on approval returns 409. Approval also fails if a newer deployment on the target has entered the queue or run. Re-read the detail after a lost response. The notification retires on either decision.
 
 During `inspection` the deployment stays `deploying` and the Run stays `Deploying` to reserve the server. The `release_interrupted` notification replaces any stall alert. No retries run. `POST .../status` reads the target journal. After verifying the host, submit `{"server_id":"<target ID>","revision":"<full deployment revision>","reason":"<findings>","confirm":true}` to `.../inspection`. The reason must be nonempty and at most 2000 UTF-8 bytes after trimming. It is visible in the Run and follow-up task. A false confirmation or invalid reason returns 400, a member or static credential gets 403, and a different target, revision, phase or repeated confirmation gets 409. Success records `release_inspected`, marks the deployment failed, moves the Run to `NeedsHuman`, creates a follow-up task and releases the queue in one transaction. No plan, rollback or proxy promotion is issued. If the reply is lost, read the detail again before acting.
 
@@ -383,7 +386,7 @@ New `run.created` and `run.transition` audit rows reference the exact event (inc
 
 The node stops once the required streak is reached or becomes impossible. HTTP uses one time budget for connection, request and response. Generated plans require `node.info.deployment_policy=1` before archive transfer. A manual `/execute` plan without a deadline and using default retry settings remains compatible with legacy nodes. An unsupported policy returns 409 before claiming a manual deployment. Malformed policy values return 400 after JSON decoding.
 
-Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
+Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → optional `awaiting_approval` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
 
 The target receives a Git tar archive (up to 64 MiB) under its node state directory at `artifacts/$JEWEL_ARCHIVE_SHA256`. Commands receive that digest, `JEWEL_REVISION` and `JEWEL_ROLLBACK_REVISION` (empty on first delivery). The deployment commands must install the archive and preserve the last healthy revision. A verified rollback ends in `RolledBack`; a failed rollback or delivery requires human intervention. Read `follow_up_task_id` for the failed revision and diagnostic context. See `scripts/demo-service/.jewel/jewel.yml` and `scripts/demo-release.py` for the isolated demo.
 

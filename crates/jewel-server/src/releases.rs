@@ -10,8 +10,55 @@ const CONFIG: &str = ".jewel/jewel.yml";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct BindRelease {
     server_id: String,
+    #[serde(default)]
+    require_approval: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Decision {
+    Approve,
+    Reject,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReleaseDecision {
+    server_id: String,
+    revision: String,
+    decision: Decision,
+    confirm: bool,
+}
+
+pub(super) async fn decide(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    Json(body): Json<ReleaseDecision>,
+) -> Response {
+    let Some(actor) = auth.filter(|a| a.is_superadmin) else {
+        return store_error(StoreError::Forbidden);
+    };
+    if !body.confirm {
+        return store_error(StoreError::InvalidValue("deployment confirmation".into()));
+    }
+    match store
+        .decide_release(
+            &id,
+            &actor.user.id,
+            &body.server_id,
+            &body.revision,
+            matches!(body.decision, Decision::Approve),
+        )
+        .await
+    {
+        Ok(()) => get_deployment(State(store), Some(actor), Path(id)).await,
+        Err(StoreError::Conflict) => StatusCode::CONFLICT.into_response(),
+        Err(e) => store_error(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -112,6 +159,7 @@ pub(super) async fn bind(
             &hash,
             &actor.user.id,
             !actor.is_superadmin,
+            request.require_approval,
         )
         .await
     {

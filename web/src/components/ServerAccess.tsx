@@ -217,7 +217,7 @@ export function ServerAccess({ api, id, role, admin }: { api: Api; id: string; r
 }
 
 type Target = { id: string; name: string; status: string; region: string };
-type Binding = { server_id: string; deployment_id?: string | null };
+type Binding = { server_id: string; deployment_id?: string | null; require_approval: boolean };
 // Match SQLite trim() and NOCASE for the scheduler's free-form region labels.
 const region = (host: Target) => host.region.replace(/^ +| +$/g, "");
 const regionKey = (host: Target) => region(host).replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -239,6 +239,7 @@ export function ReleaseTarget({
   const url = `/api/v1/runs/${encodeURIComponent(run)}/release`;
   const [bound, setBound] = useState<Binding | null>();
   const [target, setTarget] = useState("");
+  const [approval, setApproval] = useState(false);
   const selected = targets.find((t) => t.id === (bound?.server_id ?? target));
   const cross =
     selected && region(selected) ? workers.filter((w) => region(w) && regionKey(w) !== regionKey(selected)) : [];
@@ -266,7 +267,7 @@ export function ReleaseTarget({
     try {
       const result = await api<Binding>(url, {
         method: "POST",
-        body: JSON.stringify({ server_id: target }),
+        body: JSON.stringify({ server_id: target, require_approval: approval }),
       });
       setBound(result);
     } catch (e) {
@@ -288,7 +289,9 @@ export function ReleaseTarget({
               {tr("deploymentHistoryLabel")} · {hostLabel(selected)} →
             </a>
           ) : (
-            <p role="status">{tr("deployAfterMerge", hostLabel(selected))}</p>
+            <p role="status">
+              {tr(bound.require_approval ? "deployAfterApproval" : "deployAfterMerge", hostLabel(selected))}
+            </p>
           ))
         : bound === null &&
           bindable && (
@@ -307,6 +310,16 @@ export function ReleaseTarget({
                   </option>
                 ))}
               </select>
+              <label className="flex min-h-11 items-center gap-2">
+                <input
+                  type="checkbox"
+                  className="size-4 shrink-0"
+                  checked={approval}
+                  disabled={busy}
+                  onChange={(e) => setApproval(e.target.checked)}
+                />
+                {tr("requireDeploymentApproval")}
+              </label>
               <button
                 className="j-btn j-btn-sm"
                 disabled={selected?.status !== "ready" || busy}

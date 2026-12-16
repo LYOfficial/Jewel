@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A release is bound before merge. Only the reviewed merge transaction can queue it.
+//! A reviewed merge creates a release, optionally held for a human decision.
 use super::{Store, StoreError};
 use jewel_core::RunState;
 use serde::Serialize;
@@ -20,6 +20,11 @@ pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
     .execute(pool)
     .await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_releases') WHERE name='require_approval')")
+        .fetch_one(&mut *tx).await? {
+        sqlx::query("ALTER TABLE run_releases ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0 CHECK(require_approval IN (0,1))")
+            .execute(&mut *tx).await?;
+    }
     if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info('release_transfers') WHERE name='high_water')")
         .fetch_one(&mut *tx).await? {
         sqlx::query("ALTER TABLE release_transfers ADD COLUMN high_water INTEGER NOT NULL DEFAULT 0")
@@ -105,6 +110,7 @@ pub struct ManagedRelease {
     pub deployment_id: Option<String>,
     pub follow_up_task_id: Option<String>,
     pub phase: String,
+    pub require_approval: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,7 +352,7 @@ impl Store {
         digest: &str,
         actor: &str,
     ) -> Result<(), StoreError> {
-        self.bind_release_for(run, server, digest, actor, false)
+        self.bind_release_for(run, server, digest, actor, false, false)
             .await
     }
 
@@ -357,24 +363,25 @@ impl Store {
         digest: &str,
         actor: &str,
         delegated: bool,
+        require_approval: bool,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if delegated && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM authorized_run_servers WHERE run_id=? AND user_id=? AND server_id=? AND deploy)")
             .bind(run).bind(actor).bind(server).fetch_one(&mut *tx).await? {return Err(StoreError::Forbidden);}
         super::proxy::check_release(&mut tx, server, run, Some(digest)).await?;
-        let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest, delegated_by)
-            SELECT r.id, s.id, ?, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
+        let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest, delegated_by, require_approval)
+            SELECT r.id, s.id, ?, ?, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
             AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=r.id)
             AND NOT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=r.id)
             AND s.id = ? AND s.role = 'deploy' AND s.status = 'ready' AND s.host_key_confirmed = 1")
-            .bind(digest).bind(delegated.then_some(actor)).bind(run).bind(server).execute(&mut *tx).await?;
+            .bind(digest).bind(delegated.then_some(actor)).bind(require_approval).bind(run).bind(server).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(StoreError::InvalidTransition(
                 "release already bound or target not ready".into(),
             ));
         }
         sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
-            .bind(serde_json::json!({"event":"release.bound","actor":actor,"run_id":run,"server_id":server,"config_digest":digest}).to_string())
+            .bind(serde_json::json!({"event":"release.bound","actor":actor,"run_id":run,"server_id":server,"config_digest":digest,"require_approval":require_approval}).to_string())
             .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -402,31 +409,155 @@ impl Store {
         run: &str,
         revision: &str,
     ) -> Result<(), StoreError> {
-        let server: Option<String> = sqlx::query_scalar(
-            "SELECT server_id FROM run_releases WHERE run_id=? AND phase='bound'",
+        let binding: Option<(String, bool)> = sqlx::query_as(
+            "SELECT server_id,require_approval FROM run_releases WHERE run_id=? AND phase='bound'",
         )
         .bind(run)
         .fetch_optional(&mut **tx)
         .await?;
-        let Some(server) = server else {
+        let Some((server, held)) = binding else {
             return Self::transition_in(tx, run, RunState::Merged, &format!("merged {revision}"))
                 .await;
         };
         let id = uuid::Uuid::now_v7().to_string();
+        let phase = if held { "awaiting_approval" } else { "queued" };
         Self::transition_in(
             tx,
             run,
             RunState::Merged,
-            &format!("merged {revision}; deployment {id} queued"),
+            &format!("merged {revision}; deployment {id} {phase}"),
         )
         .await?;
-        sqlx::query("INSERT INTO deployments(id, run_id, server_id, revision, state, health) VALUES (?, ?, ?, ?, 'queued', 'pending')")
-            .bind(&id).bind(run).bind(server).bind(revision).execute(&mut **tx).await?;
-        sqlx::query("UPDATE run_releases SET deployment_id=?, phase='queued' WHERE run_id=?")
+        sqlx::query("INSERT INTO deployments(id, run_id, server_id, revision, state, health) VALUES (?, ?, ?, ?, ?, 'pending')")
+            .bind(&id).bind(run).bind(server).bind(revision).bind(phase).execute(&mut **tx).await?;
+        if held {
+            sqlx::query("INSERT INTO notification_items(kind,resource) VALUES('deployment',?)")
+                .bind(&id)
+                .execute(&mut **tx)
+                .await?;
+        }
+        sqlx::query("UPDATE run_releases SET deployment_id=?, phase=? WHERE run_id=?")
             .bind(id)
+            .bind(phase)
             .bind(run)
             .execute(&mut **tx)
             .await?;
+        Ok(())
+    }
+
+    pub async fn decide_release(
+        &self,
+        id: &str,
+        actor: &str,
+        server: &str,
+        revision: &str,
+        approve: bool,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)",
+        )
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
+        let binding: ManagedRelease = sqlx::query_as(
+            "SELECT b.* FROM run_releases b JOIN deployments d ON b.deployment_id=d.id
+             AND b.run_id=d.run_id AND b.server_id=d.server_id JOIN runs r ON r.id=b.run_id
+             WHERE d.id=? AND d.server_id=? AND d.revision=? AND r.state='Merged'
+             AND b.require_approval AND b.phase='awaiting_approval' AND d.state=b.phase",
+        )
+        .bind(id)
+        .bind(server)
+        .bind(revision)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::Conflict)?;
+        let run = &binding.run_id;
+        if approve {
+            if !Self::release_allowed(&mut tx, id).await? {
+                return Err(StoreError::Forbidden);
+            }
+            // An old prompt must not roll a target back over newer work. A
+            // rejected hold can still be retired even if the host is offline.
+            if !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM servers WHERE id=?1 AND role='deploy' AND status='ready' AND host_key_confirmed=1)
+                 AND NOT EXISTS(SELECT 1 FROM deployments WHERE server_id=?1 AND rowid>(SELECT rowid FROM deployments WHERE id=?2)
+                 AND state NOT IN ('awaiting_approval','rejected'))",
+            ).bind(server).bind(id).fetch_one(&mut *tx).await? {
+                return Err(StoreError::Conflict);
+            }
+            super::proxy::check_release(&mut tx, server, run, Some(&binding.config_digest)).await?;
+        }
+        let event = if approve {
+            "release.approved"
+        } else {
+            "release.rejected"
+        };
+        Self::resolve_release_in(&mut tx, id, actor, event).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn resolve_release_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+        actor: &str,
+        event: &str,
+    ) -> Result<(), StoreError> {
+        let approved = event == "release.approved";
+        sqlx::query(
+            "UPDATE deployments SET state=?,health=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        )
+        .bind(if approved { "queued" } else { "rejected" })
+        .bind(if approved { "pending" } else { "not_checked" })
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("UPDATE run_releases SET phase=? WHERE deployment_id=?")
+            .bind(if approved { "queued" } else { "finished" })
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("INSERT INTO run_events(run_id,sequence,state,message)
+            SELECT d.run_id,(SELECT coalesce(max(sequence),-1)+1 FROM run_events WHERE run_id=d.run_id),'Merged',
+            json_object('kind',?,'actor',?,'deployment_id',d.id,'server_id',d.server_id,'revision',d.revision)
+            FROM deployments d WHERE d.id=?")
+            .bind(event).bind(actor).bind(id).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO audit_log(event) SELECT json_object('event',?,'actor',?,'run_id',d.run_id,
+            'deployment_id',d.id,'server_id',d.server_id,'revision',d.revision,'config_digest',b.config_digest)
+            FROM deployments d JOIN run_releases b ON b.deployment_id=d.id WHERE d.id=?")
+            .bind(event).bind(actor).bind(id).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    pub(super) async fn revoke_releases(
+        tx: &mut Transaction<'_, Sqlite>,
+        server: &str,
+        user: &str,
+        actor: &str,
+    ) -> Result<(), StoreError> {
+        // Regranting access cannot revive an old prompt or a queued decision.
+        // Once execution starts the target's journal owns recovery instead.
+        let pending: Vec<(String, String)> = sqlx::query_as("SELECT deployment_id,phase FROM run_releases
+            WHERE server_id=? AND delegated_by=? AND phase IN ('awaiting_approval','queued','transferring')")
+            .bind(server).bind(user).fetch_all(&mut **tx).await?;
+        for (id, phase) in pending {
+            if phase == "transferring" {
+                Self::finish_release_in(
+                    tx,
+                    &id,
+                    ReleaseOutcome::Failed,
+                    "server_access_denied",
+                    false,
+                )
+                .await?;
+            } else {
+                Self::resolve_release_in(tx, &id, actor, "release.revoked").await?;
+            }
+        }
         Ok(())
     }
 
@@ -736,6 +867,126 @@ mod tests {
                 ('one','s','d1','digest','transferring'),('two','s','d2','digest','queued');")
             .execute(store.pool()).await?;
         Ok(store)
+    }
+
+    #[tokio::test]
+    async fn approval_is_durable_version_bound_and_single_use() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-approval-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        sqlx::raw_sql("UPDATE servers SET host_key_confirmed=1,status='ready';
+            UPDATE deployments SET state='succeeded' WHERE id='d1';
+            UPDATE run_releases SET phase='finished' WHERE deployment_id='d1';
+            INSERT INTO runs(id,task_id,state) VALUES('old','task','Created'),('new','task','Created');")
+            .execute(store.pool()).await?;
+        for run in ["old", "new"] {
+            store
+                .bind_release_for(run, "s", "digest", "admin", false, true)
+                .await?;
+            let mut tx = store.pool.begin().await?;
+            sqlx::query("UPDATE runs SET state='Merging' WHERE id=?")
+                .bind(run)
+                .execute(&mut *tx)
+                .await?;
+            Store::record_merge(&mut tx, run, run).await?;
+            tx.commit().await?;
+        }
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let old = store.release("old").await?.deployment_id.unwrap();
+        let new = store.release("new").await?.deployment_id.unwrap();
+        assert_eq!(store.pending_releases().await?.len(), 1);
+        assert_eq!(store.notifications("admin", 1, 10, true).await?.unread, 2);
+        assert!(store
+            .protected_revisions("s", 2)
+            .await?
+            .iter()
+            .any(|r| r == "old"));
+        assert!(store.claim_deployment(&new).await.is_err());
+        assert!(store.update_deployment_state(&new, "queued").await.is_err());
+        assert!(matches!(
+            store.decide_release(&new, "op", "s", "new", true).await,
+            Err(StoreError::Forbidden)
+        ));
+        for (server, revision) in [("wrong", "new"), ("s", "old")] {
+            assert!(matches!(
+                store
+                    .decide_release(&new, "admin", server, revision, true)
+                    .await,
+                Err(StoreError::Conflict)
+            ));
+        }
+        assert_eq!(store.deployment(&new).await?.state, "awaiting_approval");
+        let approve = || store.decide_release(&new, "admin", "s", "new", true);
+        let (a, b) = tokio::join!(approve(), approve());
+        assert!(matches!(
+            (a, b),
+            (Ok(()), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(()))
+        ));
+        assert_eq!(store.pending_releases().await?.len(), 2);
+        assert!(matches!(
+            store.decide_release(&old, "admin", "s", "old", true).await,
+            Err(StoreError::Conflict)
+        ));
+        store
+            .decide_release(&old, "admin", "s", "old", false)
+            .await?;
+        assert_eq!(store.run("old").await?.state, "Merged");
+        assert_eq!(store.deployment(&old).await?.state, "rejected");
+        assert!(store.claim_deployment(&old).await.is_err());
+        assert_eq!(store.notifications("admin", 1, 10, false).await?.total, 0);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE json_extract(event,'$.event') IN ('release.approved','release.rejected')").fetch_one(store.pool()).await?,2);
+        store.claim_deployment(&new).await?;
+        assert_eq!(store.run("new").await?.state, "Deploying");
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restoring_deploy_access_cannot_revive_old_approvals() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-revoke-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        sqlx::raw_sql("INSERT INTO auth_accounts(user_id,password_hash) VALUES('op','test');
+            UPDATE repositories SET owner='op'; UPDATE servers SET host_key_confirmed=1,status='ready';
+            UPDATE run_releases SET delegated_by='op';
+            INSERT INTO runs(id,task_id,state) VALUES('held','task','Created');").execute(store.pool()).await?;
+        let actor = crate::AuthUserRecord {
+            user: store.user("admin").await?,
+            is_superadmin: true,
+            must_change_password: false,
+        };
+        let grant = |deploy| crate::ServerGrant {
+            user_id: "op".into(),
+            deploy,
+            ..Default::default()
+        };
+        store.set_server_grant("s", &actor, &grant(true)).await?;
+        store
+            .bind_release_for("held", "s", "digest", "op", true, true)
+            .await?;
+        let mut tx = store.pool.begin().await?;
+        sqlx::query("UPDATE runs SET state='Merging' WHERE id='held'")
+            .execute(&mut *tx)
+            .await?;
+        Store::record_merge(&mut tx, "held", "revision").await?;
+        tx.commit().await?;
+        let id = store.release("held").await?.deployment_id.unwrap();
+        store.set_server_grant("s", &actor, &grant(false)).await?;
+        store.set_server_grant("s", &actor, &grant(true)).await?;
+        assert!(matches!(
+            store
+                .decide_release(&id, "admin", "s", "revision", true)
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.deployment(&id).await?.state, "rejected");
+        assert_eq!(store.deployment("d2").await?.state, "rejected");
+        assert_eq!(store.deployment("d1").await?.state, "failed");
+        assert!(store.start_release_plan("d1").await.is_err());
+        assert!(store.pending_releases().await?.is_empty());
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

@@ -149,7 +149,7 @@ os.kill(parent, signal.SIGKILL)'''
     print('Interrupted rollback: first receipt durable, partial step not repeated, third step not started')
 
 
-def inspect_in_browser(base, deployment):
+def inspect_in_browser(base, deployment, revision=None):
     from playwright.sync_api import expect, sync_playwright
 
     assert urlsplit(base).hostname in ('127.0.0.1', 'localhost', '::1')
@@ -166,6 +166,18 @@ def inspect_in_browser(base, deployment):
             page.locator('aside nav').wait_for(state='attached')
             page.goto(base + '/#/deploys/' + deployment)
             detail = page.locator('.j-deployment-detail')
+            if revision:
+                expect(detail.get_by_text(messages['deploymentApprovalHold'])).to_be_visible()
+                expect(detail.locator('aside')).to_contain_text(revision)
+                detail.get_by_role('button', name=messages['approveDeployment'], exact=True).click()
+                expect(detail.get_by_text(messages['approveDeploymentHint'])).to_be_visible()
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+                with page.expect_response(base + '/api/v1/deployments/' + deployment + '/decision') as receipt:
+                    detail.get_by_role('button', name=messages['confirmDeploy']).click()
+                assert receipt.value.status == 200 and receipt.value.json()['revision'] == revision
+                expect(detail.get_by_text(messages['deploymentApprovalHold'])).to_have_count(0)
+                print('Chromium: mobile administrator approved the exact merged revision')
+                return
             expect(detail.get_by_text(messages['inspectionHold'])).to_be_visible()
             detail.get_by_role('textbox').fill('Checked previous revision and live HTTP service')
             detail.get_by_role('checkbox').check()
@@ -223,7 +235,7 @@ def check_compose(revision):
 if __name__ == '__main__':
     if sys.argv[1] == 'compose':
         check_compose(sys.argv[2])
-    elif sys.argv[1] == 'inspect':
+    elif sys.argv[1] in ('inspect', 'approve'):
         inspect_in_browser(*sys.argv[2:])
     else:
         main(*sys.argv[1:])

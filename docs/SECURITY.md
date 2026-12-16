@@ -83,6 +83,10 @@ secrets. The offline OAuth and import fixtures check their own credentials.
   scheduling, not OS isolation. Only delegate to people trusted with that account and
   its files, network and socket privileges. Use separate hosts for different
   trust domains. A server manager can grant these rights to others.
+* The optional deployment approval is per Run. It is a separate action from
+  reviewing the PR, but does not require a different person. Only a human
+  superadmin session can decide for the exact target and merge commit. The
+  binding itself selects the gate; it is not a mandatory repository policy.
 * Keep deployment nodes separate from job workers. Only the deployment node
   needs access to a Docker socket. The node checks managed labels and container
   identity before changing a resource; trust administrators of that Engine.

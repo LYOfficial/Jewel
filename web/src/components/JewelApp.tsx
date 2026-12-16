@@ -349,7 +349,7 @@ function statusKind(value: string) {
     ].includes(value)
   )
     return "ok";
-  if (["NeedsHuman", "Paused", "Review", "pending", "degraded"].includes(value)) return "warn";
+  if (["NeedsHuman", "Paused", "Review", "pending", "degraded", "awaiting_approval"].includes(value)) return "warn";
   if (
     [
       "Failed",
@@ -1324,7 +1324,10 @@ function parseActivity(event: RunEvent): Activity {
 }
 function activityLabel(kind: string, state: string, { tr, term }: Translator) {
   if (kind === "ui.transition") return tr("uiAction", term(state));
-  const merged = /^merged ([a-f0-9]{40}|[a-f0-9]{64})(?:; deployment ([a-f0-9-]+) queued)?$/.exec(kind);
+  const merged = /^merged ([a-f0-9]{40}|[a-f0-9]{64})(?:; deployment ([a-f0-9-]+) (queued|awaiting_approval))?$/.exec(
+    kind,
+  );
+  if (merged?.[3] === "awaiting_approval") return tr("mergedAndHeld", merged[1], merged[2]);
   if (merged) return merged[2] ? tr("mergedAndQueued", merged[1], merged[2]) : `${term("merged")} ${merged[1]}`;
   return term(kind);
 }

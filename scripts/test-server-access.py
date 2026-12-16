@@ -1109,6 +1109,24 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     expect(form.get_by_role('alert')).to_be_visible()
     expect(submit).to_be_disabled()
     expect(notes).to_have_value('checked')
+    snapshot.update(state='awaiting_approval', release_phase='awaiting_approval', transfer=None)
+    expect(page.get_by_text(m['deploymentApprovalHold'])).to_be_visible(timeout=7000)
+    expect(page.get_by_role('button', name=m['approveDeployment'])).to_have_count(0)
+    decision = dict(server_id=target, revision=snapshot['revision'], decision='reject', confirm=True)
+    for actor in (user, manager, fixture['STATIC']):
+        api(detail + '/decision', decision, actor, 403)
+    api(detail + '/decision', dict(decision, confirm=False), admin, 400)
+    view.get_by_role('button', name=m['rejectDeployment'], exact=True).click(timeout=7000)
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        view.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(view.get_by_text(messages['rejectDeploymentHint'])).to_be_visible()
+        assert view.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with view.expect_response(url + '/decision') as response:
+        view.get_by_role('button', name=m['confirmRejectDeployment']).click()
+    assert response.value.status == 409 and response.value.request.post_data_json == decision
+    expect(view.get_by_text(m['deploymentApprovalConflict'])).to_be_visible()
+    expect(view.get_by_role('button', name=m['confirmRejectDeployment'])).to_have_count(0)
     view.close()
     api(permissions, grant(alice), admin)
     api(permissions, grant(bob), admin)
@@ -1370,9 +1388,11 @@ def exercise(directory, admin, password, browser):
     placement.keyboard.press('Escape')
     expect(menu).to_be_focused()
     expect(choice).to_have_value(target)
+    placement.get_by_role('checkbox', name=m['requireDeploymentApproval']).check()
     with placement.expect_response(base + '/api/v1/' + path + '/release') as bound:
         placement.get_by_role('button', name=m['bindDeployTarget']).click()
     assert bound.value.status == 200 and bound.value.json()['server_id'] == target
+    assert bound.value.json()['require_approval'] is True
     assert api(path + '/release', token=user)['phase'] == 'bound'
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute('UPDATE jobs SET runner_server_id=?,started_at=created_at WHERE id=?', (worker, job.split('/')[1]))
@@ -1391,11 +1411,11 @@ def exercise(directory, admin, password, browser):
         with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
             db.execute('UPDATE servers SET region=? WHERE id=?', (region, worker))
         placement.reload()
-        expect(placement.get_by_text(m['deployAfterMerge'].format('deploy · east'))).to_be_visible()
+        expect(placement.get_by_text(m['deployAfterApproval'].format('deploy · east'))).to_be_visible()
         expect(placement.get_by_text(m['crossRegionWorkers'].split('{')[0])).to_have_count(int(region == 'west'))
     api(permissions, grant(alice), admin)
     placement.reload()
-    expect(placement.get_by_text(m['deployAfterMerge'].format('deploy · east'))).to_be_visible()
+    expect(placement.get_by_text(m['deployAfterApproval'].format('deploy · east'))).to_be_visible()
     expect(placement.get_by_text(notice)).to_have_count(0)
     api(deploy_permissions, grant(alice), admin)
     api(path + '/release', token=admin, status=404)

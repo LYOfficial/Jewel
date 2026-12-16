@@ -661,8 +661,31 @@ PY
 check_child_diffs combined
 
 echo "Replay events, SSE, metrics, and persisted records"
-api_curl --fail --silent "$BASE_URL/api/v1/runs/$run_id/events" | grep -q 'Succeeded'
-api_curl --fail --silent --no-buffer --max-time 5 -H 'accept: text/event-stream' "$BASE_URL/api/v1/runs/$run_id/events/stream" | grep -q 'Succeeded'
+# Close the long-lived stream after the exact terminal frame. A curl timeout
+# inside api_curl otherwise trips Bash's inherited ERR trap even on success.
+python3 - "$BASE_URL/api/v1/runs/$run_id/events" <<'PY'
+import json, os, sys, time
+from urllib.request import Request, urlopen
+
+headers = {'Authorization': 'Bearer ' + os.environ['JEWEL_API_TOKEN']}
+with urlopen(Request(sys.argv[1], headers=headers), timeout=5) as response:
+    recorded = json.load(response)['items']
+assert recorded[-1]['state'] == 'Succeeded'
+headers['Accept'] = 'text/event-stream'
+deadline = time.monotonic() + 5
+with urlopen(Request(sys.argv[1] + '/stream', headers=headers), timeout=5) as stream:
+    assert stream.headers.get_content_type() == 'text/event-stream'
+    for row in recorded:
+        fields = {}
+        while True:
+            line = stream.readline()
+            assert line and time.monotonic() < deadline, 'incomplete SSE replay'
+            if not line.strip():
+                break
+            key, value = line.split(b':', 1)
+            fields[key] = value.strip()
+        assert int(fields[b'id']) == row['sequence'] and json.loads(fields[b'data']) == row
+PY
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values

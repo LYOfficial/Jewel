@@ -7,12 +7,28 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import traceback
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
 assert os.environ['COMPOSE_PROJECT_NAME'].startswith('jewel-e2e-')
+
+
+def report_failure(kind, error, trace):
+    # Public annotations must not include HTTP bodies, cookies or browser arguments.
+    frames = [f.lineno for f in traceback.extract_tb(trace) if f.filename == __file__]
+    if frames:
+        location = ', '.join(map(str, frames))
+        print(f'::error file=scripts/test-workspace.py,line={frames[-1]}::'
+              f'Workspace handoff failed ({kind.__name__}, lines {location})', file=sys.stderr)
+    sys.__excepthook__(kind, error, trace)
+
+
+if os.getenv('GITHUB_ACTIONS') == 'true':
+    sys.excepthook = report_failure
+
 session = sys.stdin.readline().strip()
 static = os.environ['JEWEL_API_TOKEN']
 
@@ -287,7 +303,7 @@ def browser_handoff(browser, account):
     page.locator('summary').filter(has_text='admin').click()
     expect(page.locator('details pre').filter(has_text=returned['commit_id'])).to_be_visible()
     verify_publication(base, returned)
-    expect(page.locator('.j-run-code')).to_contain_text('Verified the human edit.')
+    expect(page.locator('.j-run-code')).to_contain_text('Verified the human edit.', timeout=15000)
     expect(button('workspaceEdit')).to_have_count(0)
     published, = events_of('agent.published')
     checks = 'pull-requests/' + published['pull_request_id'] + '/checks?results_only=true'
@@ -295,7 +311,9 @@ def browser_handoff(browser, account):
     result = api(checks)
     assert result['source_oid'] == published['source_oid'] and result['target_oid'] == base
     assert len(result['items']) == 3
-    wait_for(lambda: all(row['state'] == 'succeeded' for row in api(checks)['items']))
+    expected = {row['job_id'] for row in result['items']}
+    assert len(expected) == 3
+    wait_for(lambda: {row['job_id'] for row in api(checks)['items'] if row['state'] == 'succeeded'} == expected)
     assert not errors, errors
     page.close()
     print('Chromium: login, atomic task, live edit, same SSH checkout, reviewed Git handoff and resumption OK')

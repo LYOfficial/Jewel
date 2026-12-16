@@ -32,7 +32,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/readyz` | Reads the Run table via the SQLite pool. Returns `{"status":"ready"}` or HTTP 503 `{"status":"unavailable"}` on error or a two-second timeout. |
 | GET | `/metrics` | Public Prometheus text: [activity, queues, readiness, deployment outcomes and gateway latency and usage](OPERATIONS.md#diagnostics). Returns 503 if the SQLite snapshot fails. |
 | GET | `/api/v1/status` | Build status and `git_ssh`: `null` or `{port,fingerprint}` |
-| GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity, resource lists and `inbox` (first five items with counts, or `null` for automation). |
+| GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity, resource lists, the four newest visible `deployments` with full `deploymentCounts`, and `inbox` (first five items with counts, or `null` for automation). |
 | GET | `/api/v1/notifications?page=1&limit=12&unread=false` | Human session. Returns `{total,unread,items}` newest first. One-based page, limit 1–50. Counts cover all currently visible items before pagination and filtering. |
 | POST | `/api/v1/notifications/read` | Human session. `{ids:[...]}` with 1–50 notification IDs (32 hexadecimal characters each). Returns `{changed}`. Already read, retired or inaccessible occurrences are ignored. |
 | GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |
@@ -133,7 +133,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/models/{id}/adaptation-reports` | `items` newest first, plus current `health`. `checks` is a JSON string with options, progress, candidate results and usage. Legacy arrays are configuration checks only. |
 | GET | `/api/v1/models/{id}/usage` | Provider usage in `items` and `harness` counters by Run, role and pinned version, including the number of attempts |
 | PUT | `/api/v1/models/{id}/harness` | Superadmin: `{"harness":"minimal@1"}` overrides future Runs and resets adaptation status to `unadapted` |
-| GET/POST | `/api/v1/deployments` | List or create a deployment record. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |
+| GET/POST | `/api/v1/deployments` | List or create a deployment record. Use `?limit=25` for paged reads. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |
 | GET | `/api/v1/deployments/{id}` | Single record with the same access as the list, plus `release_phase`, `transfer` and `retry`. Returns 404 for missing or inaccessible records. |
 | POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node`. Generated Compose plans require `compose_preflight=1` (409 on an incompatible node). Inspect `node.state`, `node.failure_phase` and `node.last_error`; a rejected configuration returns a failed journal with phase `preflight`. |
@@ -150,6 +150,12 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | POST | `/git/{owner}/{repo}[.git]/git-upload-pack` | Git Smart HTTP fetch transport |
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
+
+### Deployment history
+
+`GET /api/v1/deployments?limit=25` returns `{items,counts,older,newer,missing}` ordered by `(created_at,id)` descending. Pass the last ID as `before` for older results or the first ID as `after` for newer ones. Cursors are exclusive and mutually exclusive. `limit` defaults to 25 when a cursor is supplied and accepts 1–100. Empty or oversized cursors (over 128 bytes), invalid limits and unknown parameters return 400. Missing and inaccessible IDs both return the latest page with `missing:true`. Without any query parameters the legacy response is still `{items}` containing all visible deployments.
+
+`counts` and bootstrap `deploymentCounts` are `{total,finished,succeeded}` across all visible records, independent of the page. Only `succeeded`, `failed` and `rolled_back` count as finished. The dashboard displays `—` when none have finished. Each page, its cursor lookup and its counts use a single read snapshot. Responses are `private, no-store`.
 
 ### Managed deployment progress
 

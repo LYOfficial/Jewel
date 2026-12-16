@@ -24,6 +24,8 @@ use thiserror::Error;
 
 mod adaptation;
 mod agents;
+mod deployment_history;
+pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
 mod git_access;
 mod guidance;
 mod handoff;
@@ -902,6 +904,9 @@ impl Store {
         git_access::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS deployments_by_time ON deployments(created_at,id)")
+            .execute(&pool)
+            .await?;
         workflow_checks::migrate(&pool).await?;
         pr_watches::migrate(&pool).await?;
         workflow_values::migrate(&pool).await?;
@@ -5129,6 +5134,52 @@ mod tests {
                 .await?;
         }
         Ok((store, path))
+    }
+
+    #[tokio::test]
+    async fn deployment_pages_keep_totals_and_stable_time_ties() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("r", "task").await?;
+        unprobed_worker(&store, "target", 1).await;
+        sqlx::raw_sql("UPDATE servers SET role='deploy' WHERE id='target';
+            WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<1005)
+            INSERT INTO deployments(id,run_id,server_id,revision,state,health,created_at)
+            SELECT printf('%04d',n),'r','target','head',CASE n WHEN 1 THEN 'succeeded' WHEN 2 THEN 'failed'
+                WHEN 3 THEN 'rolled_back' WHEN 4 THEN 'rejected' ELSE 'queued' END,'pending','2026-01-01' FROM ids;")
+            .execute(store.pool()).await?;
+        let query = DeploymentQuery::default();
+        let first = store.deployment_history(None, &query).await?;
+        assert_eq!(
+            (
+                first.counts.total,
+                first.counts.finished,
+                first.counts.succeeded
+            ),
+            (1005, 3, 1)
+        );
+        assert!(first.older && !first.newer && !first.missing);
+        assert_eq!(first.items.len(), 25);
+        assert_eq!(first.items[24].id, "0981");
+        let next = DeploymentQuery {
+            before: Some("0981".into()),
+            ..Default::default()
+        };
+        let second = store.deployment_history(None, &next).await?;
+        assert!(second.older && second.newer && !second.missing);
+        assert_eq!(second.items[0].id, "0980");
+        sqlx::query("INSERT INTO deployments(id,run_id,server_id,revision,state,health) VALUES('latest','r','target','new','succeeded','healthy')")
+            .execute(store.pool()).await?;
+        let back = DeploymentQuery {
+            after: Some("0980".into()),
+            ..Default::default()
+        };
+        let earlier = store.deployment_history(None, &back).await?;
+        assert_eq!(earlier.items, first.items);
+        assert!(earlier.newer && earlier.older);
+        assert_eq!(earlier.counts.succeeded, 2);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

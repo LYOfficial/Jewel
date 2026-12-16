@@ -1712,12 +1712,27 @@ def check_notifications(directory, base, member, admin, user, manager, run, extr
 def check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob, admin_page):
     permissions = 'servers/' + target + '/permissions'
     api(permissions, grant(bob, operate=True), admin)
+    dashboard = admin_page.context.new_page()
+    dashboard.goto(base)
+    metric = dashboard.locator('.j-card').filter(has_text=m['deploymentSuccessRate'])
+    expect(metric).to_contain_text('—')
+    expect(metric).to_contain_text(m['noData'])
+    success = api('deployments', dict(run_id=run, server_id=target, revision='initial', health='healthy'), admin, 201)['id']
+    api('deployments/' + success + '/state', dict(state='succeeded'), admin)
+    for i in range(16):
+        api('deployments', dict(run_id=run, server_id=target, revision=f'queued-{i}'), admin, 201)
     ids = []
     for index in range(11):
         deployment = api('deployments', dict(run_id=run, server_id=target, revision=f'release-{index}',
                          rollback_revision='previous-release', health='failed'), admin, 201)['id']
         ids.append(deployment)
         api('deployments/' + deployment + '/state', dict(state='failed'), admin)
+        if index == 1:
+            api('deployments/' + deployment + '/state', dict(state='rolled_back'), admin)
+            dashboard.reload()
+            expect(metric).to_contain_text('33%')
+            expect(metric).to_contain_text(m['deploymentCount'].format(3))
+            dashboard.close()
     before = api('notifications', token=user)['items'][0]
     api('deployments/' + ids[-1] + '/state', dict(state='rolled_back'), admin)
     after = api('notifications', token=user)['items'][0]
@@ -1740,28 +1755,26 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     original = api(detail, token=manager)
     assert original['run_id'] is None and original['transfer'] is None and original['release_phase'] is None and original['retry'] is None
     assert api(detail, token=user)['run_id'] == run
-    assert all(d['run_id'] is None for d in api('deployments', token=manager)['items'])
-    assert all(d['run_id'] is None for d in api('bootstrap', token=manager)['deployments'])
+    complete = api('deployments', token=manager)['items']
+    assert len(complete) == 28 and all(d['run_id'] is None for d in complete)
+    summary = api('bootstrap', token=manager)
+    assert summary['deployments'] == complete[:4]
+    counts = dict(total=28, finished=12, succeeded=1)
+    assert summary['deploymentCounts'] == counts
+    for query in ['limit=0', 'limit=101', 'before=', 'after=a&before=b', 'actor=admin']:
+        api('deployments?' + query, token=manager, status=400)
+    first = api('deployments?limit=25', token=manager)
+    assert first == dict(items=complete[:25], counts=counts, missing=False, older=True, newer=False)
+    last = api('deployments?before=' + complete[24]['id'], token=manager)
+    assert last == dict(items=complete[25:], counts=counts, missing=False, older=False, newer=True)
+    assert api('deployments?after=' + complete[25]['id'], token=manager) == first
+    assert api('deployments?after=unknown', token=manager) == dict(first, missing=True)
+    assert api('deployments?limit=1', token=user)['items'][0]['run_id'] == run
+    assert api('deployments?limit=1', token=fixture['STATIC']) == api('deployments?limit=1', token=admin)
     page = member.context.new_page()
     page.set_viewport_size(dict(width=360, height=740))
     page.goto(base)
-    # Only completed attempts contribute to the success rate. Exercise the
-    # real dashboard with a mix of approval and execution states.
-    dashboard = admin_page.context.new_page()
-    data = api('bootstrap', token=admin)
-    states = ['awaiting_approval', 'rejected', 'queued', 'deploying']
-    data['deployments'] = [dict(row, state=state) for row, state in zip(data['deployments'], states, strict=False)]
-    dashboard.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=data))
-    dashboard.goto(base)
-    metric = dashboard.locator('.j-card').filter(has_text=m['deploymentSuccessRate'])
-    expect(metric).to_contain_text('—')
-    expect(metric).to_contain_text(m['noData'])
-    for state in ['succeeded', 'failed', 'rolled_back']:
-        data['deployments'].append(dict(original, id=state, state=state, run_id=run))
-    dashboard.reload()
-    expect(metric).to_contain_text('33%')
-    expect(metric).to_contain_text(m['deploymentCount'].format(3))
-    dashboard.close()
+    expect(page.locator('.j-card').filter(has_text=m['deploymentSuccessRate'])).to_contain_text('8%')
     for lang in ('en', 'zh-TW', 'zh-CN'):
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
@@ -1792,7 +1805,29 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.locator('a[href="#/deploys"]').filter(has_text=m['deploymentHistory']).click()
     cards = page.locator('a[href^="#/deploys/"]:visible')
-    expect(cards).to_have_count(11)
+    expect(cards).to_have_count(25)
+    page.route(base + '/api/v1/deployments?limit=25&before=*', lambda r: r.fulfill(status=503, json={}), times=1)
+    for lang, width in [('en', 360), ('zh-TW', 820), ('zh-CN', 1440)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=800))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        nav = page.get_by_role('navigation', name=messages['deploymentHistory'])
+        forward = nav.get_by_role('button', name=messages['inboxNext'])
+        back = nav.get_by_role('button', name=messages['inboxPrevious'])
+        expect(back).to_be_disabled()
+        assert forward.bounding_box()['height'] >= 44
+        forward.click()
+        if lang == 'en':
+            page.get_by_role('button', name=messages['retry'], exact=True).click()
+        expect(cards).to_have_count(3)
+        expect(cards.last).to_have_attribute('href', '#/deploys/' + success)
+        expect(forward).to_be_disabled()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        back.click()
+        expect(cards).to_have_count(25)
+        expect(cards.first).to_have_attribute('href', '#/deploys/' + ids[-1])
+    page.set_viewport_size(dict(width=360, height=740))
+    print('Deployment history: 4 recent of 28, scoped totals, 25+3 rows, retry and trilingual navigation OK')
     # Browser contract fixture. The SSH resume and rollback counters are checked in e2e-demo.sh.
     transfer = dict(confirmed=524288, total=1048576, resumed_at=0, manifests=2, rtt_us=200000,
                     pass_estimate_ms=3600, pass_elapsed_ms=2200, remaining_ms=1500,
@@ -1899,6 +1934,8 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     page.close()
     for token in (manager, user):
         api(detail, token=token, status=404)
+        assert api('deployments?before=' + ids[-1], token=token) == api('deployments?before=unknown', token=token)
+        assert api('bootstrap', token=token)['deploymentCounts'] == dict(total=0, finished=0, succeeded=0)
         assert api('notifications', token=token)['total'] == 0
         assert not api('notifications/read', dict(ids=[after['id']]), token)['changed']
     print('Deployment inbox: replacement, rollback, operator scope, mobile paging, three locales and revocation OK')

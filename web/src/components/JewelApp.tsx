@@ -345,6 +345,7 @@ type DataState = {
   servers: Server[];
   models: Model[];
   deployments: Deployment[];
+  deploymentCounts: { total: number; finished: number; succeeded: number };
   pullRequests: PullRequest[];
   users: User[];
   organizations: { id: string; slug: string; name: string }[];
@@ -384,6 +385,7 @@ const EMPTY_DATA: DataState = {
   servers: [],
   models: [],
   deployments: [],
+  deploymentCounts: { total: 0, finished: 0, succeeded: 0 },
   pullRequests: [],
   users: [],
   organizations: [],
@@ -933,10 +935,8 @@ function Dashboard({
   const today = new Date().toDateString();
   const todayRuns = data.runs.filter((run) => parseDate(run.created_at).toDateString() === today).length;
   const mergedPrs = data.pullRequests.filter((pullRequest) => ["merged", "Merged"].includes(pullRequest.state)).length;
-  const finished = data.deployments.filter(({ state }) => ["succeeded", "failed", "rolled_back"].includes(state));
-  const deploymentRate = finished.length
-    ? `${Math.round((finished.filter(({ state }) => state === "succeeded").length / finished.length) * 100)}%`
-    : "—";
+  const { finished, succeeded } = data.deploymentCounts;
+  const deploymentRate = finished ? `${Math.round((succeeded / finished) * 100)}%` : "—";
   return (
     <>
       <PageHead title={tr("dashboard")} description={tr("greeting", username)} />
@@ -947,7 +947,7 @@ function Dashboard({
           icon="cloud"
           value={deploymentRate}
           label={tr("deploymentSuccessRate")}
-          delta={finished.length ? tr("deploymentCount", finished.length) : tr("noData")}
+          delta={finished ? tr("deploymentCount", finished) : tr("noData")}
           kind="ok"
         />
         <Metric
@@ -5541,7 +5541,6 @@ function ModelsPage({
 }
 
 function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: string }) {
-  const { tr, time } = useLanguage();
   if (id)
     return (
       <DeploymentDetail
@@ -5553,20 +5552,90 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
         Chip={Chip}
       />
     );
+  return <DeploymentHistory key={data.identity?.user.id} api={api} servers={data.servers} />;
+}
+
+type DeploymentWindow = { before?: string; after?: string };
+type DeploymentPage = {
+  items: Deployment[];
+  counts: DataState["deploymentCounts"];
+  older: boolean;
+  newer: boolean;
+  missing: boolean;
+};
+
+function DeploymentHistory({ servers, api }: { servers: Server[]; api: Api }) {
+  const { tr, time } = useLanguage();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [query, go] = useState<DeploymentWindow>({});
+  const [result, setResult] = useState<{ query: DeploymentWindow; page?: DeploymentPage }>();
+  const waiting = query !== result?.query;
+  const page = waiting ? undefined : result?.page;
+  function turn(window: DeploymentWindow) {
+    heading.current?.focus({ preventScroll: true });
+    heading.current?.scrollIntoView({ block: "start" });
+    go(window);
+  }
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({ limit: "25", ...query });
+    void api<DeploymentPage>(`/api/v1/deployments?${params}`, {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+    })
+      .then((page) => {
+        if (!page.counts || !Array.isArray(page.items)) throw new Error();
+        if (!controller.signal.aborted) setResult({ query, page });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setResult({ query });
+      });
+    return () => controller.abort();
+  }, [api, query]);
   return (
     <>
-      <PageHead title={tr("deploymentsLabel")} description={tr("viewDeploymentTargetsHealthChecksAndRollbacks")} />
-      <div className="j-card overflow-hidden">
+      <PageHead
+        title={tr("deploymentsLabel")}
+        description={tr("viewDeploymentTargetsHealthChecksAndRollbacks")}
+        action={
+          <button className="j-btn min-h-11" disabled={waiting} onClick={() => go({})}>
+            <Icon name="rotate" size={15} />
+            {tr(page?.newer ? "latestJobs" : "refresh")}
+          </button>
+        }
+      />
+      <div className="j-card overflow-hidden" aria-busy={waiting}>
         <div className="j-card-head">
-          <h2 className="text-sm font-semibold">{tr("deploymentHistory")}</h2>
-          <span className="text-xs text-[var(--muted)]">
-            {data.deployments.length} {tr("records")}
-          </span>
+          <h2 ref={heading} tabIndex={-1} className="scroll-mt-24 text-sm font-semibold">
+            {tr("deploymentHistory")}
+          </h2>
+          {page && (
+            <span className="text-xs text-[var(--muted)]">
+              {page.counts.total} {tr("records")}
+            </span>
+          )}
         </div>
-        {data.deployments.length ? (
+        {page?.missing && (
+          <p role="status" className="p-4 text-sm text-[var(--warn)]">
+            {tr("inboxExpired")}
+          </p>
+        )}
+        {waiting ? (
+          <p role="status" className="j-muted p-4 text-sm">
+            {tr("loadingHistory")}
+          </p>
+        ) : !page ? (
+          <Empty
+            title={tr("couldNotLoadDataTryAgain")}
+            action={
+              <button className="j-btn min-h-11" onClick={() => go({ ...query })}>
+                {tr("retry")}
+              </button>
+            }
+          />
+        ) : page.items.length ? (
           <>
-            <div className="hidden divide-y divide-[var(--line2)] max-[820px]:block">
-              {data.deployments.map((item) => (
+            <div className="hidden divide-y divide-[var(--line2)] max-[821px]:block">
+              {page.items.map((item) => (
                 <a
                   key={item.id}
                   href={`#/deploys/${encodeURIComponent(item.id)}`}
@@ -5574,7 +5643,7 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
                 >
                   <div className="flex items-center justify-between gap-2">
                     <b className="truncate">
-                      {data.servers.find((s) => s.id === item.server_id)?.name ?? shortId(item.server_id)}
+                      {servers.find((s) => s.id === item.server_id)?.name ?? shortId(item.server_id)}
                     </b>
                     <Chip value={item.state} />
                   </div>
@@ -5585,7 +5654,7 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
                 </a>
               ))}
             </div>
-            <div className="overflow-auto max-[820px]:hidden">
+            <div className="overflow-auto max-[821px]:hidden">
               <table className="w-full border-collapse text-sm">
                 <thead>
                   <tr className="text-left text-xs text-[var(--faint)]">
@@ -5597,7 +5666,7 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
                   </tr>
                 </thead>
                 <tbody>
-                  {data.deployments.map((item) => (
+                  {page.items.map((item) => (
                     <tr
                       className="border-t hover:bg-[var(--bg2)]"
                       style={{ borderColor: "var(--line2)" }}
@@ -5626,6 +5695,27 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
           </>
         ) : (
           <Empty title={tr("noDeployments")} detail={tr("targetsAndHealthAppearOnceARun")} />
+        )}
+        {page && (page.newer || page.older) && (
+          <nav
+            aria-label={tr("deploymentHistory")}
+            className="j-divider flex flex-wrap justify-between gap-2 border-t p-3"
+          >
+            <button
+              className="j-btn min-h-11"
+              disabled={!page.newer}
+              onClick={() => turn({ after: page.items[0]?.id })}
+            >
+              {tr("inboxPrevious")}
+            </button>
+            <button
+              className="j-btn min-h-11"
+              disabled={!page.older}
+              onClick={() => turn({ before: page.items.at(-1)?.id })}
+            >
+              {tr("inboxNext")}
+            </button>
+          </nav>
         )}
       </div>
     </>

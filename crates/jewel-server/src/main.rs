@@ -829,13 +829,17 @@ async fn bootstrap(
     identity: Option<axum::Extension<jewel_store::AuthUserRecord>>,
 ) -> Response {
     let member = server_access::member(&identity);
+    let recent = jewel_store::DeploymentQuery {
+        limit: Some(4),
+        ..Default::default()
+    };
     let rows = tokio::try_join!(
         store.repositories(),
         store.tasks(),
         store.visible_runs(server_access::member(&identity)),
         store.visible_servers(identity.as_deref()),
         store.visible_models(member),
-        store.visible_deployments(identity.as_deref()),
+        store.deployment_history(identity.as_deref(), &recent),
         store.pull_requests(),
         async {
             match identity.as_deref() {
@@ -884,7 +888,7 @@ async fn bootstrap(
                 Json(
                     json!({"identity":identity.map(|auth| auth.0), "status":status,
                 "repositories":repositories, "tasks":tasks, "runs":runs, "servers":servers,
-                "models":models, "deployments":deployments, "pullRequests":pulls,
+                "models":models, "deployments":deployments.items, "deploymentCounts":deployments.counts, "pullRequests":pulls,
                 "users":users, "organizations":organizations, "inbox":inbox}),
                 ),
             )
@@ -4288,9 +4292,17 @@ fn default_health() -> String {
 async fn list_deployments(
     State(store): State<Store>,
     auth: server_access::Session,
+    Query(query): Query<jewel_store::DeploymentQuery>,
 ) -> impl IntoResponse {
+    let headers = [(header::CACHE_CONTROL, "private, no-store")];
+    if query.limit.is_some() || query.before.is_some() || query.after.is_some() {
+        return match store.deployment_history(auth.as_deref(), &query).await {
+            Ok(page) => (headers, Json(page)).into_response(),
+            Err(error) => store_error(error),
+        };
+    }
     match store.visible_deployments(auth.as_deref()).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Ok(items) => (headers, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
     }
 }

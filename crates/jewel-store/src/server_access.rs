@@ -209,16 +209,16 @@ impl Store {
     ) -> Result<Vec<DeploymentRecord<Option<String>>>, StoreError> {
         // The instance automation token retains read access for release monitoring.
         let Some(user) = auth.filter(|u| !u.is_superadmin) else {
-            return Ok(
-                sqlx::query_as("SELECT * FROM deployments ORDER BY created_at DESC")
-                    .fetch_all(&self.pool)
-                    .await?,
-            );
+            return Ok(sqlx::query_as(
+                "SELECT * FROM deployments ORDER BY created_at DESC,id DESC",
+            )
+            .fetch_all(&self.pool)
+            .await?);
         };
         Ok(sqlx::query_as(
             "SELECT d.id,a.visible_run AS run_id,d.server_id,d.revision,d.state,d.health,d.rollback_revision,d.created_at,d.updated_at
             FROM deployments d JOIN authorized_deployments a ON a.deployment_id=d.id
-            WHERE a.user_id=? ORDER BY d.created_at DESC",
+            WHERE a.user_id=? ORDER BY d.created_at DESC,d.id DESC",
         )
         .bind(&user.user.id)
         .fetch_all(&self.pool)

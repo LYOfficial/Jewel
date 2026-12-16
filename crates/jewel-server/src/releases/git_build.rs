@@ -8,6 +8,17 @@ use std::collections::BTreeSet;
 const OBJECTS: u64 = 32_768;
 const MAX_SOURCE: u64 = 10 << 20;
 
+fn checked(response: jewel_node::RpcResponse, failure: &'static str) -> Result<serde_json::Value> {
+    if let Some(err) = response.error {
+        ensure!(
+            err.code != jewel_node::STORAGE_FULL,
+            "deployment staging quota or disk reserve exceeded"
+        );
+        anyhow::bail!(failure);
+    }
+    response.result.context(failure)
+}
+
 fn oid(s: &str) -> bool {
     s.len() == 40
         && s.bytes()
@@ -204,7 +215,7 @@ async fn send(
             result=&mut reply=>result?,
             sent=&mut supply=>{ sent.map_err(|_|jewel_ssh::SshClientError::ChannelClosed)?;reply.await? },
         };
-        let result = response.result.context("target rejected Git chunk")?;
+        let result = checked(response, "target rejected Git chunk")?;
         if result["retry"] == true {
             return Err(jewel_ssh::SshClientError::ChannelClosed.into());
         }
@@ -277,7 +288,7 @@ pub(super) async fn deliver(
         })
         .await?;
     let ack: ArtifactPutChunkResponse =
-        serde_json::from_value(response.result.context("target rejected Git manifest")?)?;
+        serde_json::from_value(checked(response, "target rejected Git manifest")?)?;
     let received = ack.received;
     ensure!(
         ack.digest == hash
@@ -305,11 +316,10 @@ pub(super) async fn deliver(
         method: "git.archive".into(),
         params: json!({"repository":repository,"bundle":hash,"revision":revision,"base":base,"size":archive.len(),"digest":expected}),
     };
-    let result = session
+    let response = session
         .request_paced(request, Duration::from_secs(75), None)
-        .await?
-        .result
-        .context("target rejected Git snapshot or archive digest")?;
+        .await?;
+    let result = checked(response, "target rejected Git snapshot or archive digest")?;
     if result["retry"] == true {
         return Err(jewel_ssh::SshClientError::ChannelClosed.into());
     }

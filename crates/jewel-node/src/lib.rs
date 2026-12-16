@@ -447,6 +447,7 @@ pub struct ArtifactHaveResponse {
 }
 
 pub const RELAY_CHUNK: usize = 512 * 1024;
+pub const STORAGE_FULL: i32 = -32011;
 
 #[derive(Deserialize)]
 struct ArtifactPrepareRequest {
@@ -574,6 +575,8 @@ pub enum NodeRequestError {
     DockerPolicy(#[from] DockerPolicyError),
     #[error("deployment request failed: {0}")]
     Deployment(String),
+    #[error("deployment staging quota or disk reserve exceeded")]
+    StorageFull,
 }
 
 pub fn validate_exec_request(request: &ExecSpawnRequest) -> Result<(), NodeRequestError> {
@@ -1537,10 +1540,10 @@ pub async fn dispatch_request(
             id,
             result: None,
             error: Some(RpcError {
-                code: if matches!(error, NodeRequestError::UnsupportedMethod(_)) {
-                    -32601
-                } else {
-                    -32000
+                code: match error {
+                    NodeRequestError::UnsupportedMethod(_) => -32601,
+                    NodeRequestError::StorageFull => STORAGE_FULL,
+                    _ => -32000,
                 },
                 message: error.to_string(),
             }),

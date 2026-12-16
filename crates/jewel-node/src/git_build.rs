@@ -5,6 +5,7 @@ use super::*;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{fs, process::Stdio};
+mod storage;
 
 const MAX: u64 = 64 << 20;
 
@@ -99,6 +100,9 @@ async fn pull(root: &Path, p: Pull) -> Result<Value> {
         return Ok(json!({"retry":true}));
     }
     ensure!(hex::encode(Sha256::digest(&data)) == p.chunk);
+    // Never hold the cross-process accounting lock during a network read.
+    let _quota = storage::lock(root)?;
+    storage::incoming(&target, p.total_size, false)?;
     let ack = write_chunk(
         target,
         &p.digest,
@@ -174,20 +178,22 @@ async fn archive(root: &Path, a: Archive) -> Result<Value> {
     ensure!(valid(&a.revision, 40) && valid(&a.digest, 64) && (1..=MAX).contains(&a.size));
     let cache = path(root, "cache", &a.repository)?;
     let bundle = path(root, "incoming", &a.bundle)?;
-    fs::create_dir_all(cache.parent().unwrap())?;
+    let _quota = storage::lock(root)?;
+    storage::validate(&cache, &["", "sha256", "owner"])?;
+    storage::validate(&bundle, &["", "part", "lock"])?;
     let Some(_lock) = execution_lock(&cache).map_err(anyhow::Error::msg)? else {
         return Ok(json!({"retry":true}));
     };
     let output = root.join("artifacts").join(&a.digest);
     if archive_present(root, &a.digest, a.size) {
-        let _ = fs::remove_file(bundle);
+        storage::finish(&bundle)?;
         return Ok(json!(a.digest));
     }
     ensure!(
         bundle.metadata()?.len() <= MAX && file_digest(&bundle).ok().as_ref() == Some(&a.bundle)
     );
-    let temp = tempfile::tempdir_in(root.join("git-build"))?;
-    let dir = temp.path();
+    let temp = storage::scratch(root, a.size)?;
+    let dir = &temp.path;
     git(
         dir,
         &[
@@ -235,10 +241,13 @@ async fn archive(root: &Path, a: Archive) -> Result<Value> {
     out.write_all(&data)?;
     out.as_file().sync_all()?;
     let _artifact = state_file_lock(&output).map_err(anyhow::Error::msg)?;
+    let keep = storage::cache_fits(&cache, next.metadata()?.len())?;
     out.persist(output)?;
-    fs::rename(next, &cache)?;
-    fs::rename(checksum, cache.with_extension("sha256"))?;
-    let _ = fs::remove_file(bundle);
+    if keep {
+        fs::rename(next, &cache)?;
+        fs::rename(checksum, cache.with_extension("sha256"))?;
+    }
+    storage::finish(&bundle)?;
     Ok(json!(a.digest))
 }
 
@@ -253,11 +262,18 @@ async fn run(method: &str, params: Value) -> Result<Value> {
     }
     dir.recursive(true).create(root.join("git-build"))?;
     let root = root.canonicalize()?;
-    ensure!(!root.join("git-build").is_symlink());
+    ensure!(!root.join("git-build").is_symlink() && !root.join("artifacts").is_symlink());
     match method {
-        "git.base" => Ok(
-            json!({"base":verified_base(&path(&root,"cache",params["repository"].as_str().context("repository")?)?)}),
-        ),
+        "git.base" => {
+            let cache = path(
+                &root,
+                "cache",
+                params["repository"].as_str().context("repository")?,
+            )?;
+            let _quota = storage::lock(&root)?;
+            storage::validate(&cache, &["", "sha256"])?;
+            Ok(json!({"base":verified_base(&cache)}))
+        }
         "git.prepare" => {
             // A previous archive reply may have been lost after the incoming
             // bundle was removed. Recheck the final artifact before pulling.
@@ -275,6 +291,9 @@ async fn run(method: &str, params: Value) -> Result<Value> {
                     complete: true
                 }));
             }
+            let _quota = storage::lock(&root)?;
+            storage::sweep_scratch(&root)?;
+            storage::incoming(&file, p.total_size, true)?;
             Ok(json!(prepare_at(file, p).map_err(anyhow::Error::msg)?))
         }
         "git.pull" => pull(&root, serde_json::from_value(params)?).await,
@@ -290,7 +309,11 @@ async fn run(method: &str, params: Value) -> Result<Value> {
 }
 
 pub(super) async fn dispatch(method: &str, params: Value) -> Result<Value, NodeRequestError> {
-    run(method, params)
-        .await
-        .map_err(|_| NodeRequestError::Deployment(format!("{method} failed")))
+    run(method, params).await.map_err(|e| {
+        if e.is::<storage::Full>() {
+            NodeRequestError::StorageFull
+        } else {
+            NodeRequestError::Deployment(format!("{method} failed"))
+        }
+    })
 }

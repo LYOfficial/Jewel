@@ -61,17 +61,20 @@ fn identity(path: &Path) -> io::Result<String> {
 
 impl Lease {
     pub(super) fn claim(root: &Path, workspace: &Path) -> io::Result<Option<Self>> {
+        Self::claim_in(&root.join("job-leases"), workspace)
+    }
+
+    pub(super) fn claim_in(dir: &Path, workspace: &Path) -> io::Result<Option<Self>> {
         if !cfg!(any(target_os = "linux", test)) {
             return Ok(None);
         }
-        let dir = root.join("job-leases");
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.recursive(true).create(&dir)?;
+        builder.recursive(true).create(dir)?;
         if dir.is_symlink() {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -186,8 +189,10 @@ fn reclaim(record: &Path, workspace: &Path, age: Duration) -> io::Result<bool> {
 }
 
 fn sweep(root: &Path, pressure: bool) -> io::Result<(usize, usize)> {
-    let jobs = root.join("jobs");
-    let dir = root.join("job-leases");
+    sweep_in(&root.join("jobs"), &root.join("job-leases"), pressure)
+}
+
+pub(super) fn sweep_in(jobs: &Path, dir: &Path, pressure: bool) -> io::Result<(usize, usize)> {
     if dir.is_symlink() || jobs.is_symlink() {
         return Err(io::ErrorKind::InvalidData.into());
     }

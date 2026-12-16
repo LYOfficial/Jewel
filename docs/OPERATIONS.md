@@ -931,6 +931,21 @@ base (null on a cold start), revision and byte counts. `git-build.sending` and
 `git-build.confirmed` report raw bundle bytes, four estimated round trips per
 chunk and actual elapsed time. SSH and control overhead are excluded.
 
+On upgraded Linux nodes, Git transfers share a 256 MiB `incoming` budget and
+a 512 MiB `cache` budget, measured by file length. A full cache skips the new
+cache entry but still delivers the verified tar. A full staging area or less
+than 1 GiB free after the estimated write stops delivery before execution.
+Allow another 192 MiB plus the tar size when materializing a snapshot.
+Check `df -h ~/.jewel` and `du -ah --apparent-size ~/.jewel/git-build`.
+Keep any disconnected deployments in mind before removing a pinned base.
+
+Preparing a transfer reclaims up to 16 other marked, unlocked transfers whose
+files have all been idle for 24 hours. Success retires the incoming bundle.
+Temporary bare repositories in `git-build/scratch` have separate directory
+and lease locks. Preparation and materialization reclaim abandoned ones after
+one hour (one minute with less than 2 GiB free). Unmarked legacy directories
+need manual review. These limits do not cover `artifacts` or local build output.
+
 Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
 branch to require approval for managed releases. Check the spelling of all
 `deploy` fields before upgrading: unknown keys now prevent binding and transfer.

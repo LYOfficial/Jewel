@@ -21,6 +21,7 @@ type Props = {
   file: SourceFile;
   branch: string;
   author: string;
+  writable: boolean;
   protectedRef: boolean;
   url: string;
   api: <T>(url: string, options: RequestInit) => Promise<T>;
@@ -28,7 +29,7 @@ type Props = {
   loading: boolean;
   committed: string;
   toggle: () => void;
-  propose: (draft: { source: string; target?: string; title?: string; body?: string }) => void;
+  propose?: (draft: { source: string; target?: string; title?: string; body?: string }) => void;
   saved: (branch: string, file: SourceFile, created: boolean) => void;
 };
 
@@ -194,7 +195,7 @@ export default function RepoFile(props: Props) {
           <div className="j-card-head">
             <h2 className="min-w-0 font-mono text-sm font-semibold break-all">{file.path}</h2>
             {file.location && <span className="j-chip ml-auto">{tr("codeLine", file.location.line)}</span>}
-            {editable(file) ? (
+            {props.writable && editable(file) ? (
               <button className="j-btn j-btn-sm" disabled={loading} onClick={toggle}>
                 {tr("edit")}
               </button>
@@ -214,7 +215,7 @@ export default function RepoFile(props: Props) {
   );
 }
 
-function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved, propose }: Props) {
+function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved, propose, writable }: Props) {
   const { tr } = useLanguage();
   const [error, setError] = useFeedback();
   const [message, setMessage] = useState("");
@@ -318,6 +319,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
     });
   }
   async function save(batch: Draft[]) {
+    if (!writable) return setError("accessDenied");
     if (busy || !message.trim()) return;
     setError("");
     const edits = batch.filter(modifiedFile);
@@ -350,7 +352,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
         body,
       });
       saved(result.branch, { ...view, oid: result.commit_id }, true);
-      if (create && review)
+      if (create && review && propose)
         propose({
           source: result.branch,
           target: branch.startsWith("agent/") ? undefined : branch,
@@ -588,7 +590,8 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
               </span>
             )}
           </div>
-          <fieldset className="min-w-0 space-y-3 p-4 text-[13px]" disabled={busy}>
+          {!writable && <p role="alert">{tr("readOnly")}</p>}
+          <fieldset className="min-w-0 space-y-3 p-4 text-[13px]" disabled={busy || !writable}>
             <label className="block text-[13px] font-semibold">
               {tr("commitMessage")}
               <input
@@ -628,7 +631,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
               />
               {tr("editDirect", branch)}
             </label>
-            {create && (
+            {create && propose && (
               <label className="flex items-center gap-2">
                 <input type="checkbox" checked={review} onChange={(e) => setReview(e.target.checked)} />
                 {tr("editPropose")}

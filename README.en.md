@@ -16,4 +16,6 @@ The [Compose demo](scripts/e2e-demo.sh) exercises Git Smart HTTP, SSH workers, A
 
 Superadmins can issue [external agent Git tokens](docs/OPERATIONS.md#external-agent-git-tokens) with read access to one repository and push access restricted to a branch prefix.
 
+Signed-in members can browse their own repositories, authorized organization repositories, and public and internal code. The web editor and personal Git token options follow Git read and push permissions.
+
 GitHub and Gitee sign-in requires an existing linked account. One-time imports use a separate read-scoped PAT and preserve branch and tag object IDs, signed commits and discussion attribution. The offline integration test uses local TLS fixtures for both providers. See [scope and exclusions](docs/OPERATIONS.md#one-time-repository-imports).

@@ -84,7 +84,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |
 | POST | `/api/v1/import-jobs/{id}/cancel` | Stop unpublished work and discard the job credential |
 | GET | `/api/v1/pull-requests/{id}/history` | Archived comments, inline notes and provider reviews, separate from Jewel review decisions |
-| GET | `/api/v1/repositories` | List repositories |
+| GET | `/api/v1/repositories` | `{items}` contains the same readable repositories and capability flags as `bootstrap.repositories`. Responses are `private, no-store`. |
 | POST | `/api/v1/repositories` | Create a repository record |
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
@@ -237,7 +237,9 @@ While a deployment owns the target, approval and re-enabling return 409. Disabli
 
 ### Server permissions
 
-After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns personal repositories, tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
+After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns readable repositories, personal tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
+
+Repository discovery uses the Git read policy. Signed-in humans see their own repositories, authorized organization repositories, and `internal` and `public` code. Both visibility levels require authentication. `can_push` allows code writes subject to branch protection; `project_access` marks the personal or administrative project view. Neither flag replaces server-side checks. Organization roles alone do not grant Issue, pull request, task, Run, model or deployment access. The code-only view supports tree, blob, search, commits and branches. Read-only users can issue read-only personal Git tokens for these repositories.
 
 Notifications are a current view, not an audit history. Items contain `id,kind,resource,state,title,context,run_id,created_at,unread`. `resource` identifies a Run (`run`), PR (`review`, `signature`), Job (`job`), deployment (`deployment`) or server (`server`). An open local PR is not an assignment: only `signature` names a missing human approval from a checked automatic merge. Imported discussions and pending automated reviews are excluded. A host operator without repository access receives no Run link (`run_id: null`). Failed managed deliveries and rollbacks replace their corresponding Run alerts when the deployment is visible. Reads are personal and do not approve, retry or otherwise change the resource. Replacement occurrences have new IDs; the client must submit the IDs it displayed.
 

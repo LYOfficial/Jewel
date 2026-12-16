@@ -153,6 +153,111 @@ def check_task_dialog(base, page, member, admin, user, model):
     print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
 
 
+def check_repository_visibility(directory, base, member, admin, user, alice):
+    org = api('organizations', dict(name='Shared', slug='shared'), admin, 201)['id']
+    ids = {}
+    for owner, name, visibility in [('shared', 'code', 'private'), ('bob', 'docs', 'public'), ('bob', 'team', 'internal')]:
+        ids[name] = api('repositories', dict(owner=owner, name=name, visibility=visibility), admin, 201)['repository']['id']
+    work = directory / 'shared-seed'
+    work.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', work, '-c', 'user.name=Demo', '-c', 'user.email=demo@example.org',
+                                        *args], text=True).strip()
+
+    git('init', '-q', '-b', 'main')
+    (work / 'shared.txt').write_text('shared text\n')
+    git('add', '.')
+    git('commit', '-qm', 'shared seed')
+    bare = directory / 'repos/shared/code.git'
+    git('push', '-q', bare, 'main')
+    head = git('rev-parse', 'HEAD')
+    path = 'repositories/shared/code/'
+    params = dict(owner='shared', repository='code', title='Private task')
+    task = api('tasks', params, admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    issue = api(path + 'issues', dict(title='Private issue', body='project only'), admin, 201)['id']
+
+    def role(value):
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            db.execute('DELETE FROM organization_memberships WHERE organization_id=? AND user_id=?', (org, alice))
+            if value:
+                db.execute('INSERT INTO organization_memberships VALUES(?,?,?)', (org, alice, value))
+        snapshot = api('bootstrap', token=user)
+        assert snapshot['repositories'] == api('repositories', token=user)['items']
+        seen = {r['id']: (r['can_push'], r['project_access']) for r in snapshot['repositories']}
+        assert seen.get(ids['code']) == ((value == 'developer', False) if value else None)
+        assert seen[ids['docs']] == seen[ids['team']] == (False, False)
+        assert not any(r['owner'] == 'bob' and r['name'] == 'demo' for r in snapshot['repositories'])
+        assert all(t['id'] != task for t in snapshot['tasks']) and all(r['id'] != run for r in snapshot['runs'])
+        for route in (path+'issues', 'issues/'+issue, 'tasks/'+task, 'runs/'+run, path+'models', path+'path-approvals'):
+            api(route, token=user, status=403)
+        api('tasks', params, user, 403)
+        api('pull-requests', dict(params, source_branch='topic'), user, 403)
+        api(path+'issues', dict(title='denied'), user, 403)
+
+    role('reporter')
+    assert api(path+'search', dict(branch='main', expected_head=head, query='shared'), user)['items']
+    edit = dict(branch='topic', create_from='main', expected_head=head, message='test',
+                changes=[dict(path='shared.txt', content='new')])
+    api(path+'commit', edit, user, 403)
+    api(path+'branches', dict(name='topic', from_branch='main'), user, 403)
+    spec = dict(title='shared', repository_id=ids['code'], writable=True, days=1)
+    api('git-tokens', spec, user, 403)
+    member.set_viewport_size(dict(width=375, height=812))
+    member.goto(base + '/#/repos')
+    member.reload()
+    member.locator('#view a[href="#/r/shared~code"]').click()
+    view = member.locator('#view')
+    view.get_by_text('shared.txt', exact=True).click()
+    file = view.locator('.j-repo-file')
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        member.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(file.get_by_text(messages['readOnly'], exact=True)).to_be_visible()
+        for label in ('newTask', 'newFile', 'edit', 'newPullRequest'):
+            expect(member.get_by_role('button', name=messages[label], exact=True)).to_have_count(0)
+        expect(view.get_by_role('button', name=messages['codeSearch'])).to_be_visible()
+        assert member.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    expect(view.locator('nav a')).to_have_count(3)
+    view.get_by_role('button', name=m['clone'], exact=True).click()
+    clone = member.get_by_role('dialog', name=m['cloneRepository'])
+    expect(clone.get_by_text(m['readOnly'], exact=True)).to_be_visible()
+    clone.get_by_role('button', name=m['done']).click()
+    for tab in ['issues', 'pulls', 'settings', 'runs']:
+        member.goto(base + '/#/r/shared~code/' + tab)
+        expect(view.get_by_text(m['accessDenied'], exact=True)).to_be_visible()
+    role('developer')
+    member.goto(base + '/#/r/shared~code')
+    member.reload()
+    view.get_by_text('shared.txt', exact=True).click()
+    file.get_by_role('button', name=m['edit'], exact=True).click()
+    expect(file.get_by_role('button', name=m['createBranchAndCommit'])).to_be_visible()
+    expect(file.get_by_label(m['editPropose'])).to_have_count(0)
+    member.goto(base + '/#/settings')
+    card = member.get_by_role('region', name=m['gitTokens'])
+    card.get_by_role('button', name=m['gitTokenAdd']).click()
+    card.locator('[name=repository]').select_option(ids['code'])
+    card.locator('[name=access]').select_option('write')
+    card.locator('[name=repository]').select_option(ids['team'])
+    expect(card.locator('[name=access]')).to_have_value('read')
+    expect(card.locator('[name=access] option')).to_have_count(1)
+    member.locator('.j-new-task').click()
+    choices = member.locator('dialog.j-task [name=repository] option')
+    choices.first.wait_for(state='attached')
+    assert set(choices.all_text_contents()) == {'alice/demo', 'alice/draft'}
+    member.keyboard.press('Escape')
+    commit = api(path+'commit', edit, user, 201)['commit_id']
+    assert git('-C', bare, 'show', '-s', '--format=%an', commit) == 'alice'
+    role(None)
+    api(path+'branches', token=user, status=403)
+    api(path+'commit', dict(edit, branch='late'), user, 403)
+    member.goto(base + '/#/r/shared~code')
+    member.reload()
+    expect(view.get_by_text(m['repositoryNotFound'], exact=True)).to_be_visible()
+    print('Repository discovery: org role changes, public/internal, code-only access, three locales and token scope OK')
+
+
 def check_account_change(member, base, password):
     # Keep a dirty task open while another tab signs out and changes user.
     member.set_viewport_size(dict(width=375, height=812))
@@ -2857,6 +2962,7 @@ def exercise(directory, admin, password, browser):
     assert not errors, errors
     print('Server-specific check history, 375px expansion and three localized failure states OK')
     check_task_dialog(base, page, member, admin, user, model)
+    check_repository_visibility(directory, base, member, admin, user, alice)
     check_account_change(member, base, password)
     assert not errors, errors
 

@@ -884,7 +884,7 @@ async fn bootstrap(
         ..Default::default()
     };
     let rows = tokio::try_join!(
-        store.repositories(),
+        store.visible_repositories(identity.as_ref().map(|a| a.user.id.as_str())),
         store.tasks(),
         store.visible_runs(server_access::member(&identity)),
         store.visible_servers(identity.as_deref()),
@@ -917,7 +917,7 @@ async fn bootstrap(
     );
     match rows {
         Ok((
-            mut repositories,
+            repositories,
             mut tasks,
             runs,
             servers,
@@ -929,7 +929,6 @@ async fn bootstrap(
             organizations,
         )) => {
             if let Some(user) = server_access::member(&identity) {
-                repositories.retain(|r| r.owner == user.user.username);
                 tasks.retain(|t| t.repository_owner == user.user.username);
                 pulls.retain(|p| p.repository_owner == user.user.username);
             }
@@ -1640,13 +1639,15 @@ async fn list_repositories(
     State(store): State<Store>,
     auth: server_access::Session,
 ) -> impl IntoResponse {
-    match store.repositories().await {
-        Ok(mut repositories) => {
-            if let Some(user) = server_access::member(&auth) {
-                repositories.retain(|r| r.owner == user.user.username);
-            }
-            Json(json!({"items": repositories})).into_response()
-        }
+    match store
+        .visible_repositories(auth.as_ref().map(|a| a.user.id.as_str()))
+        .await
+    {
+        Ok(repositories) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"items": repositories})),
+        )
+            .into_response(),
         Err(error) => store_error(error),
     }
 }

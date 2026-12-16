@@ -86,6 +86,8 @@ const HistoricalPull = lazy(() => import("./ImportPage").then((m) => ({ default:
 
 export type Repository = {
   id: string;
+  can_push: boolean;
+  project_access: boolean;
   owner: string;
   name: string;
   default_branch: string;
@@ -578,6 +580,11 @@ function Layout({
   useEffect(() => setMenu(false), [path]);
   const avatar = Array.from(username)[0]?.toUpperCase() || "J";
   const unread = data.inbox?.unread ?? 0;
+  const showTask =
+    !path.startsWith("/r/") ||
+    data.repositories.some(
+      (r) => r.project_access && `${r.owner}~${r.name}` === decodeURIComponent(path.split("/")[2]),
+    );
   const active =
     path.startsWith("/r/") || path.startsWith("/imports")
       ? "/repos"
@@ -673,16 +680,18 @@ function Layout({
                 onClick={() => setMenu(false)}
               >
                 <b className="truncate border-b border-[var(--line)] p-2">{username}</b>
-                <button
-                  className="flex items-center gap-2 p-2 text-left font-semibold"
-                  onClick={() => {
-                    menuButton.current?.focus();
-                    onNewTask();
-                  }}
-                >
-                  <Icon name="plus" size={16} />
-                  {tr("newTask")}
-                </button>
+                {showTask && (
+                  <button
+                    className="flex items-center gap-2 p-2 text-left font-semibold"
+                    onClick={() => {
+                      menuButton.current?.focus();
+                      onNewTask();
+                    }}
+                  >
+                    <Icon name="plus" size={16} />
+                    {tr("newTask")}
+                  </button>
+                )}
                 <a className="p-2" href="#/settings">
                   {tr("personalSettings")}
                 </a>
@@ -711,10 +720,12 @@ function Layout({
             )}
           </div>
           <div className="flex items-center gap-2 max-[820px]:hidden">
-            <button className="j-btn j-btn-primary" onClick={onNewTask}>
-              <Icon name="plus" size={16} />
-              {tr("newTask")}
-            </button>
+            {showTask && (
+              <button className="j-btn j-btn-primary" onClick={onNewTask}>
+                <Icon name="plus" size={16} />
+                {tr("newTask")}
+              </button>
+            )}
             <button
               className="relative grid h-9 w-9 place-items-center rounded-[10px] border bg-[var(--card)] text-[var(--muted)]"
               style={{ borderColor: "var(--line)" }}
@@ -738,13 +749,15 @@ function Layout({
         <div id="view" className="mx-auto w-full max-w-[1520px] px-7 pb-16 pt-6 max-[820px]:px-4 max-[820px]:pb-36">
           {children}
         </div>
-        <button
-          className="j-new-task fixed bottom-[76px] right-4 z-20 hidden h-12 w-12 place-items-center rounded-full bg-gradient-to-br from-[var(--brand)] to-[var(--brand2)] text-white shadow-xl max-[820px]:grid"
-          onClick={onNewTask}
-          aria-label={tr("newTask")}
-        >
-          <Icon name="plus" size={23} />
-        </button>
+        {showTask && (
+          <button
+            className="j-new-task fixed bottom-[76px] right-4 z-20 hidden h-12 w-12 place-items-center rounded-full bg-gradient-to-br from-[var(--brand)] to-[var(--brand2)] text-white shadow-xl max-[820px]:grid"
+            onClick={onNewTask}
+            aria-label={tr("newTask")}
+          >
+            <Icon name="plus" size={23} />
+          </button>
+        )}
         <nav
           className="fixed bottom-0 left-0 right-0 z-20 hidden h-[60px] items-center justify-around border-t bg-[var(--card)]/95 backdrop-blur-xl max-[820px]:flex"
           style={{ borderColor: "var(--line)" }}
@@ -2407,10 +2420,11 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
                 <Icon name="book" size={18} />
               </span>
               <span className="min-w-0 flex-1">
-                <b className="block text-sm">
+                <b className="block break-all text-sm">
                   {repo.owner} / {repo.name}
                 </b>
                 <small className="text-xs text-[var(--muted)]">
+                  {!repo.project_access && <>{tr(repo.can_push ? "gitTokenWrite" : "readOnly")} · </>}
                   {term(repo.visibility)} {tr("defaultBranch")} {repo.default_branch} {tr("created")}{" "}
                   {time(repo.created_at)}
                 </small>
@@ -2472,6 +2486,7 @@ function RepositoryPage({
     ["branches", tr("branches")],
     ["settings", tr("settings")],
   ];
+  const visibleTabs = repo.project_access ? tabs : tabs.filter(([key]) => ["", "branches", "commits"].includes(key));
   return (
     <>
       <div className="mb-2">
@@ -2479,25 +2494,28 @@ function RepositoryPage({
           {tr("repositoryBreadcrumb")} {owner}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <h1 className="flex items-center gap-2 text-[23px] font-bold">
+          <h1 className="flex min-w-0 items-center gap-2 text-[23px] font-bold break-all">
             <Icon name="book" size={21} />
             {owner}/{name}
           </h1>
           <span className="j-chip">{term(repo?.visibility ?? "private")}</span>
+          {!repo.project_access && <span className="j-chip">{tr(repo.can_push ? "gitTokenWrite" : "readOnly")}</span>}
           <span className="ml-auto flex gap-2">
             <button className="j-btn j-btn-sm" onClick={() => onModal("clone")}>
               <Icon name="branch" size={15} />
               {tr("clone")}
             </button>
-            <button className="j-btn j-btn-sm j-btn-primary" onClick={onNewTask}>
-              <Icon name="sparkle" size={15} />
-              {tr("newTask")}
-            </button>
+            {repo.project_access && (
+              <button className="j-btn j-btn-sm j-btn-primary" onClick={onNewTask}>
+                <Icon name="sparkle" size={15} />
+                {tr("newTask")}
+              </button>
+            )}
           </span>
         </div>
       </div>
       <nav className="mb-[18px] flex gap-1 overflow-auto border-b" style={{ borderColor: "var(--line)" }}>
-        {tabs.map(([href, label]) => (
+        {visibleTabs.map(([href, label]) => (
           <a
             href={`#/r/${encodeURIComponent(`${owner}~${name}`)}${href ? `/${href}` : ""}`}
             key={href}
@@ -2509,7 +2527,9 @@ function RepositoryPage({
           </a>
         ))}
       </nav>
-      {tab === "pulls" ? (
+      {!visibleTabs.some(([key]) => key === tab) ? (
+        <Empty title={tr("accessDenied")} />
+      ) : tab === "pulls" ? (
         <>
           <div className="mb-3 flex justify-end">
             <button className="j-btn j-btn-primary j-btn-sm" onClick={() => setProposed({ source: "" })}>
@@ -2535,10 +2555,10 @@ function RepositoryPage({
           api={api}
           owner={owner}
           name={name}
-          propose={setProposed}
+          propose={repo.project_access ? setProposed : undefined}
         />
       )}
-      {proposed !== undefined && (
+      {repo.project_access && proposed !== undefined && (
         <NewPullRequest
           api={api}
           repo={repo}
@@ -2677,8 +2697,8 @@ function RepoCode({
   owner,
   name,
 }: {
-  repo?: Repository;
-  propose: (draft: PullDraft) => void;
+  repo: Repository;
+  propose?: (draft: PullDraft) => void;
   data: DataState;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
   owner: string;
@@ -2811,7 +2831,7 @@ function RepoCode({
                   {tr("codeSearch")}
                 </button>
               )}
-              {head && (
+              {head && repo.can_push && (
                 <button
                   className="j-btn j-btn-sm max-[820px]:min-h-11"
                   aria-haspopup="dialog"
@@ -2824,7 +2844,7 @@ function RepoCode({
                   {tr("newFile")}
                 </button>
               )}
-              {adding && head && (
+              {adding && head && repo.can_push && (
                 <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
                   <NewFile
                     key={head}
@@ -2868,7 +2888,7 @@ function RepoCode({
                   />
                 </Suspense>
               )}
-              {head && !protectedRef && (
+              {head && !protectedRef && propose && (
                 <button className="j-btn j-btn-primary j-btn-sm" onClick={() => propose({ source: refName })}>
                   {tr("newPullRequest")}
                 </button>
@@ -2922,7 +2942,7 @@ function RepoCode({
               ) : (
                 <Empty
                   title={error ? tr("cannotReadFileTree") : head ? tr("emptyDirectory") : tr("noCommitsYet")}
-                  detail={!head && !error ? tr("useTheCloneUrlAboveToPush") : undefined}
+                  detail={!head && !error && repo.can_push ? tr("useTheCloneUrlAboveToPush") : undefined}
                 />
               )}
             </div>
@@ -2937,6 +2957,7 @@ function RepoCode({
               url={repositoryUrl}
               branch={refName}
               author={author}
+              writable={repo.can_push}
               protectedRef={protectedRef}
               editing={editing}
               loading={loading}
@@ -2971,19 +2992,21 @@ function RepoCode({
               </p>
             </div>
           </div>
-          <div className="j-card">
-            <CardHead title={tr("agent")} />
-            <dl className="grid grid-cols-[1fr_auto] gap-2 px-[18px] py-4 text-[13px]">
-              <dt className="text-[var(--muted)]">{tr("totalRuns")}</dt>
-              <dd className="m-0 font-semibold">
-                {
-                  data.runs.filter((run) =>
-                    data.tasks.some((task) => task.id === run.task_id && task.repository_name === repo?.name),
-                  ).length
-                }
-              </dd>
-            </dl>
-          </div>
+          {repo.project_access && (
+            <div className="j-card">
+              <CardHead title={tr("agent")} />
+              <dl className="grid grid-cols-[1fr_auto] gap-2 px-[18px] py-4 text-[13px]">
+                <dt className="text-[var(--muted)]">{tr("totalRuns")}</dt>
+                <dd className="m-0 font-semibold">
+                  {
+                    data.runs.filter((run) =>
+                      data.tasks.some((task) => task.id === run.task_id && task.repository_name === repo?.name),
+                    ).length
+                  }
+                </dd>
+              </dl>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -3098,7 +3121,7 @@ function RepositoryBranches({
             key={item.name}
           >
             <Icon name="branch" size={16} />
-            <b className="flex-1">{item.name}</b>
+            <b className="min-w-0 flex-1 break-all">{item.name}</b>
             <span className="font-mono text-xs text-[var(--muted)]">{item.object_id.slice(0, 12)}</span>
           </div>
         ))
@@ -5213,6 +5236,7 @@ function TokenModal({
 function CloneModal({ data, path, onClose }: { data: DataState; path: string; onClose: () => void }) {
   const { tr } = useLanguage();
   const [owner, repository] = decodeURIComponent(path.split("/")[2]).split("~");
+  const canPush = data.repositories.some((r) => r.owner === owner && r.name === repository && r.can_push);
   const clonePath =
     owner && repository
       ? `/git/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}.git`
@@ -5233,7 +5257,9 @@ function CloneModal({ data, path, onClose }: { data: DataState; path: string; on
           </button>
         </div>
         <div className="space-y-4 p-6">
-          <p className="text-sm text-[var(--muted)]">{tr("afterTheFirstPushUpdateTheDefault")}</p>
+          <p className="text-sm text-[var(--muted)]">
+            {tr(canPush ? "afterTheFirstPushUpdateTheDefault" : "readOnly")}
+          </p>
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-[var(--muted)]">
               Git Smart HTTP
@@ -5638,11 +5664,13 @@ function FormModal({
                       {tr("organization")} {o.name}
                     </option>
                   ))}
-                  {data.repositories.map((r) => (
-                    <option key={r.id} value={`repository:${r.owner}/${r.name}`}>
-                      {tr("repository")} · {r.owner}/{r.name}
-                    </option>
-                  ))}
+                  {data.repositories
+                    .filter((r) => r.project_access)
+                    .map((r) => (
+                      <option key={r.id} value={`repository:${r.owner}/${r.name}`}>
+                        {tr("repository")} · {r.owner}/{r.name}
+                      </option>
+                    ))}
                 </select>
               </Field>
             </>
@@ -6422,7 +6450,7 @@ function Application() {
         <PageBoundary>
           <TaskDialog
             api={api}
-            repositories={data.repositories}
+            repositories={data.repositories.filter((r) => r.project_access)}
             admin={!!data.identity?.is_superadmin}
             initialRepo={path.startsWith("/r/") ? decodeURIComponent(path.split("/")[2]).replace("~", "/") : undefined}
             close={() => setModal(null)}

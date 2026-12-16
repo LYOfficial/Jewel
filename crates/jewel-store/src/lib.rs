@@ -42,7 +42,7 @@ mod job_control;
 mod job_history;
 mod job_retention;
 pub use agents::{AgentClaim, PublicationIntent, PublicationSnapshot, RunChecks, TakeoverPreview};
-pub use git_access::GitKey;
+pub use git_access::{GitKey, VisibleRepository};
 pub use job_control::{JobAction, JobVersion, RetryGroup};
 pub use job_history::{JobHistory, JobQuery};
 mod merge_pool;

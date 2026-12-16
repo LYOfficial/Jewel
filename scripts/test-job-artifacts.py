@@ -117,7 +117,7 @@ shim.replace(node)
     assert labels['com.docker.compose.project'] == project and labels['com.docker.compose.volume'] == 'jewel-data'
     subprocess.run([*helper(project), '--network', 'none', '--pull', 'never', '--read-only',
                     '--user', '10001:10001', '--mount', f'type=volume,src={volume},dst=/data',
-                    'python:3.11-slim', 'python3', '-I', '-c', '''
+                    os.environ['JEWEL_DEMO_PYTHON'], 'python3', '-I', '-c', '''
 import sqlite3, sys
 with sqlite3.connect('file:/data/jewel.db?mode=rw', uri=True, timeout=10) as db:
     assert db.execute('UPDATE artifacts SET retention_until=CURRENT_TIMESTAMP WHERE digest=? '

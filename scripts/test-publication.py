@@ -24,7 +24,7 @@ db = sqlite3.connect('file:/data/jewel.db?mode=rw', uri=True, timeout=10)
     try:
         return subprocess.check_output([
             *helper(os.environ['COMPOSE_PROJECT_NAME']), '-i', '--pull', 'never', '--network', 'none', '--read-only',
-            '--user', '10001:10001', '--volumes-from', container, 'python:3.11-slim', 'python', '-', run,
+            '--user', '10001:10001', '--volumes-from', container, os.environ['JEWEL_DEMO_PYTHON'], 'python', '-', run,
         ], input=program + code, timeout=75, text=True).strip()
     except subprocess.SubprocessError:
         if os.getenv('GITHUB_ACTIONS') == 'true':

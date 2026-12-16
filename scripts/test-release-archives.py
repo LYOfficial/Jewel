@@ -19,7 +19,7 @@ def main(live, failed, verify=False):
     rows = json.loads(subprocess.check_output([
         *helper(project), '--network', 'none', '--pull', 'never', '--read-only',
         '--user', '10001:10001', '--mount', f'type=volume,src={volume},dst=/data',
-        'python:3.11-slim', 'python3', '-I', '-c', '''
+        os.environ['JEWEL_DEMO_PYTHON'], 'python3', '-I', '-c', '''
 import json, sqlite3, sys
 live, failed, verify = sys.argv[1:]
 with sqlite3.connect('file:/data/jewel.db?mode=rw', uri=True, timeout=10) as db:
@@ -62,7 +62,7 @@ for name, receipt in zip(sys.argv[1::2], sys.argv[2::2]):
         # Only expose the two receipts to the collector after checking both inodes.
         subprocess.run([*helper(project), '--network', 'none', '--pull', 'never', '--read-only',
                         '--user', '10001:10001', '--mount', f'type=volume,src={volume},dst=/data',
-                        'python:3.11-slim', 'python3', '-I', '-c', '''
+                        os.environ['JEWEL_DEMO_PYTHON'], 'python3', '-I', '-c', '''
 import sqlite3, sys
 with sqlite3.connect('file:/data/jewel.db?mode=rw', uri=True, timeout=10) as db:
     assert db.execute("""UPDATE deployments SET updated_at=datetime('now','-31 days')

@@ -55,6 +55,7 @@ const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
 const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
 const PersonalKeys = lazy(loadKeys);
+const GitTokens = lazy(() => import("./GitTokens"));
 const OAuthAdmin = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthAdmin })));
 const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthButtons })));
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
@@ -4733,6 +4734,13 @@ function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh:
       {data.identity?.is_superadmin && <DataDisk api={api} />}
       {data.identity?.is_superadmin && <MemberForm api={api} refresh={refresh} />}
       {data.identity?.is_superadmin && (
+        <div className="mb-4">
+          <PageBoundary inline>
+            <GitTokens api={api} repositories={data.repositories} identity={{ refresh }} />
+          </PageBoundary>
+        </div>
+      )}
+      {data.identity?.is_superadmin && (
         <WorkflowValues api={api} repositories={data.repositories} organizations={data.organizations} />
       )}
       <div className="grid grid-cols-2 gap-4 max-[820px]:grid-cols-1">
@@ -4914,6 +4922,7 @@ function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
 
 function SettingsPage({
   installation,
+  repositories,
   member,
   api,
   sshEnabled,
@@ -4925,6 +4934,7 @@ function SettingsPage({
   onChangePassword,
 }: {
   installation: ReturnType<typeof useInstallApp>;
+  repositories: Repository[];
   member: boolean;
   api?: Api;
   sshEnabled: boolean;
@@ -5018,6 +5028,11 @@ function SettingsPage({
           {api && !mustChangePassword && (
             <PageBoundary inline>
               <OAuthButtons api={api} link />
+            </PageBoundary>
+          )}
+          {api && !mustChangePassword && (
+            <PageBoundary inline>
+              <GitTokens api={api} repositories={repositories} identity={{ username: account }} />
             </PageBoundary>
           )}
           {api && !mustChangePassword && <PersonalKeys api={api} />}
@@ -5230,7 +5245,14 @@ function CloneModal({ data, path, onClose }: { data: DataState; path: string; on
               />
             </label>
           </div>
-          <p className="text-xs text-[var(--faint)]">{tr("httpRequestsRequireAJewelBearerToken")}</p>
+          <p className="text-xs text-[var(--muted)]">
+            {tr("gitTokenLogin")}{" "}
+            {data.identity && (
+              <a href="#/settings" onClick={onClose} className="text-[var(--brand)]">
+                {tr("gitTokens")}
+              </a>
+            )}
+          </p>
           {ssh && owner && repository && (
             <div className="space-y-2">
               <label className="block text-xs font-semibold text-[var(--muted)]">
@@ -6206,6 +6228,7 @@ function Application() {
   const settings = (
     <SettingsPage
       installation={installation}
+      repositories={data.repositories}
       member={data.identity?.is_superadmin === false}
       api={data.identity ? api : undefined}
       sshEnabled={!!data.status?.git_ssh}

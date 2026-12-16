@@ -136,7 +136,9 @@ pub(super) async fn authorize(
         ["status" | "bootstrap" | "models" | "servers" | "deployments" | "runs"
         | "notifications"] => !write,
         ["tasks" | "repositories" | "pull-requests"] => true,
-        ["auth" | "git-keys" | "ssh-keys" | "external-identities" | "import-jobs", ..] => true,
+        ["auth" | "git-keys" | "git-tokens" | "ssh-keys" | "external-identities" | "import-jobs", ..] => {
+            true
+        }
         _ => false,
     };
     if !authorized {

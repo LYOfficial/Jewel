@@ -46,6 +46,12 @@ For the isolated 16-scenario acceptance suite use a disposable Linux Docker
 host with Compose, Buildx, `sch_netem`, `flock`, Git, curl and Python 3. Run
 `JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
 The suite uses a random project name and a private `docker-container` builder.
+The build uses BuildKit's bundled frontend. Docker Official Images for the
+build and the demo overlay come from ECR Public by digest. GitHub-hosted
+runners try Google's registry cache for the pinned BuildKit image, falling
+back to the same digest on Docker Hub. Pebble comes from GHCR. Helpers reuse
+the running model fixture's image ID; only the isolated nested Engine tags it
+as `python:3.11-slim`.
 Before building, it pulls missing external service images (including nginx only
 for the optional comparison), retrying after 10, 30 and 60 seconds. Compose
 starts the services with `--pull never`; the nested Engine starts in step 14.
@@ -325,6 +331,65 @@ the saved language and theme. It reloads the original link when the browser
 comes online. The worker stores no repository data, API responses or
 application bundles in Cache Storage. It does not queue edits or handle
 OAuth callbacks, query URLs, or server-generated error responses.
+
+## Personal Git tokens
+
+Sign in to **Personal settings → Personal Git tokens** over HTTPS or on
+localhost. Choose a unique name, one repository, read-only or read and push,
+and 1–365 days (default 30). Each user can have 32 active tokens. Store the
+token when it appears; Jewel only saves its SHA-256 hash. If the response is
+lost, refresh the list, revoke the entry and create a new token.
+
+Copy the HTTPS URL from **Clone**. Supply your Jewel username and enter the
+token at Git's password prompt. Keep tokens out of URLs and command history.
+For multiple repositories on one host, configure Git to distinguish paths:
+
+```sh
+git -c credential.useHttpPath=true clone https://forge.example/git/alice/demo.git
+git -C demo config credential.useHttpPath true
+```
+
+The token also works as a Bearer credential on the repository's Git Smart
+HTTP endpoints only. It grants no browser or REST API access. Pushes retain
+branch protections and use the owner's existing push workflow grants. Jewel
+checks current access at the request, after staging its body and again in
+`pre-receive` before accepting a push. Revocation does not interrupt an
+already streaming fetch or undo a push past the final check. Removing access
+blocks use while the permission is absent; revoke the token to retire it
+permanently. Signing out ends the browser session; changing the account
+password revokes all its personal Git tokens.
+
+## External agent Git tokens
+
+In **Administration → External agent Git tokens**, a human superadmin can
+choose a repository, a non-interactive agent username (3–40 characters), a
+scope (1–40) and a lifetime of 1–30 days (default 7). Both names must start
+with a lowercase ASCII letter and contain only lowercase letters, digits and
+hyphens. Each repository and prefix pair can have one active token. The
+instance limit is 256. Copy the token once and store it in a credential helper.
+
+For username `build-bot` and scope `docs`, enter `build-bot` and the token
+at the HTTPS prompts, then push under the prefix shown in the form:
+
+```sh
+git -c credential.useHttpPath=true clone https://forge.example/git/alice/demo.git
+git -C demo -c credential.useHttpPath=true push origin HEAD:refs/heads/agent/external/build-bot/docs/update
+```
+
+The token can read the whole repository. It can create, update and delete
+branches under its prefix, excluding protected branches and symbolic refs.
+The server rejects a mixed out-of-scope push before updating any refs. Keep
+each push to 32 refs or fewer and each full ref name to at most 255 bytes.
+The token cannot start a browser session, use the general API, or inherit a
+human's push workflow grants. No built-in Run is created for these branches.
+
+Revoke by token ID in the same panel. Changing the issuer's password or
+removing their superadmin role also revokes the token. Reissuing an identical
+prefix does not restore the old credential. The Git hook checks the original
+token ID again while the refs are locked. The `agent_git.prepared` audit event
+records the actor, token ID, receipt and authorized updates at that point;
+it is not confirmation that Git completed the transaction. As with personal
+tokens, revocation cannot undo an update past its last authorization check.
 
 ## Git over SSH
 

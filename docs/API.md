@@ -8,12 +8,22 @@ OAuth provider listing and the OAuth login handshake are public.
 a human session. Job credentials are limited to their repository's Git fetches;
 gateway credentials apply only to the model chat endpoint for the bound Run.
 
+Personal and external agent Git tokens work only on `/git/` via Basic (matching
+username and token) or Bearer. They do not authorize API calls. Use a human
+session after the initial password change for token management. Issuance
+returns 201 `{item,token}` once; store the token before closing the dialog.
+
 Repository creation, branch creation, editor commits, checkpoint append,
 agent dispatch, workspace commit and PR merge can return HTTP 507 with
 `{"error":"git_storage_full"}` when storage headroom cannot be verified.
 An open PR diff remains readable; `path_approvals` reports
 `{"invalid":true,"error":"git_storage_full"}` when the merge preview would
 need to write Git objects. Refresh the diff after restoring space.
+
+For editor commits, Jewel sets both Git author and committer from the session:
+`username <username@users.noreply.jewel>`, or `Jewel [API] <api@automation.jewel>`
+for the static automation token. Legacy `author` and `author_email` fields are
+ignored. This attribution does not authenticate authors in pushed Git objects.
 
 Repository commits compare `expected_head` against `branch` or, when creating
 a topic branch, against `create_from`. Source verification and topic creation
@@ -45,6 +55,12 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |
 | POST | `/api/v1/git-keys` | `{title,public_key}` with a single OpenSSH Ed25519 public key. Returns 201, or 409 for duplicate fingerprint or 32-key limit. |
 | POST | `/api/v1/git-keys/{id}/remove` | Remove own key (204); unknown or other user's key returns 404. |
+| GET | `/api/v1/git-tokens` | Own active `items` with `id,title,owner,name,writable,expires_at`. |
+| POST | `/api/v1/git-tokens` | `{title,repository_id,writable,days}`. Single repository, 1–365 days, up to 32 active per user. Requires current read or push access. |
+| POST | `/api/v1/git-tokens/{id}/revoke` | Revoke own token (204). |
+| GET | `/api/v1/admin/agent-git-tokens` | Human superadmin: active `items` with `id,username,owner,name,prefix,expires_at`. |
+| POST | `/api/v1/admin/agent-git-tokens` | Human superadmin: `{username,repository_id,scope,days}`. Read the repository, push only under `agent/external/{username}/{scope}/` subject to branch protection. 1–30 days, 256 active per instance. |
+| POST | `/api/v1/admin/agent-git-tokens/{id}/revoke` | Human superadmin: revoke the specified agent token (204). |
 | POST | `/api/v1/auth/login` | `{username,password}` returns a 30-day `token`, `user`, `is_superadmin` and `must_change_password`. Invalid credentials: 401. Throttled: 429 with `Retry-After` in seconds. |
 | POST | `/api/v1/auth/logout` | Revoke this human session only (204), including before first password change. Does not modify deployment tokens (403). |
 | POST | `/api/v1/auth/change-password` | `{username,password}` with current session. Members retain their username. On success, other sessions are revoked. Password work at capacity: 429 and `Retry-After`. |
@@ -74,7 +90,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |
 | POST | `/api/v1/repositories/{owner}/{repo}/new-file` | Write permission. `{branch,expected_head,path}` (8 KiB body) → 204 if the path can be created. Read-only preflight; reserves nothing. Branch movement returns 409 with `current_head`. |
-| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,message,author,author_email,changes:[{path,content,previous_path?,create_only?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. `create_only` defaults to false. |
+| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,message,changes:[{path,content,previous_path?,create_only?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. `create_only` defaults to false. |
 | GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
 | GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
 | POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch}` creates a new branch from an existing branch. |

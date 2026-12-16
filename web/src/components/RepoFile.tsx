@@ -337,8 +337,6 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
       create_from: create ? branch : undefined,
       expected_head: focus.oid,
       message: message.trim() + (details.trim() ? "\n\n" + details.trim() : ""),
-      author,
-      author_email: author + "@users.noreply.jewel",
       changes: edits.map(({ path, draft, added }) => ({ path, content: draft, create_only: added })),
     });
     if (new Blob([body]).size > 2 * 1024 * 1024) {

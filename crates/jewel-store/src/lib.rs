@@ -31,9 +31,11 @@ pub use guidance::Guidance;
 pub use handoff::{PendingHandoff, WorkspaceReturn};
 pub mod imports;
 mod job_control;
+mod job_history;
 pub use agents::{AgentClaim, PublicationIntent, PublicationSnapshot, RunChecks, TakeoverPreview};
 pub use git_access::GitKey;
 pub use job_control::JobAction;
+pub use job_history::{JobHistory, JobQuery};
 mod merge_pool;
 pub use merge_pool::Candidate;
 mod merge_journal;
@@ -878,6 +880,9 @@ impl Store {
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
         workflow_checks::migrate(&pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS jobs_by_run_time ON jobs(run_id,created_at,id)")
+            .execute(&pool)
+            .await?;
         handoff::migrate(&pool).await?;
         guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
@@ -4865,6 +4870,62 @@ mod tests {
                 .await?;
         }
         Ok((store, path))
+    }
+
+    #[tokio::test]
+    async fn job_history_cursors_keep_equal_timestamps_stable() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("r", "task").await?;
+        store.create_run("other", "task").await?;
+        sqlx::query(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<9)
+            INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,created_at)
+            SELECT n,CASE WHEN n=9 THEN 'other' ELSE 'r' END,'CI',n,
+            CASE WHEN n%2 THEN 'periodic' ELSE 'presubmit' END,'2026-01-01 00:00:00' FROM ids",
+        )
+        .execute(store.pool())
+        .await?;
+        let mut q = JobQuery {
+            limit: Some(2),
+            level: Some("periodic".into()),
+            ..Default::default()
+        };
+        let page = store.job_history("r", None, &q).await?;
+        assert_eq!(page.counts["periodic"], 4);
+        assert_eq!(page.counts["presubmit"], 4);
+        assert!(page.queued && page.older && !page.newer && !page.missing);
+        assert_eq!(page.items[0].id, "7");
+        assert_eq!(page.items[1].id, "5");
+        assert!(serde_json::to_value(&page).unwrap()["items"][0]
+            .get("commands")
+            .is_none());
+        q.before = Some("5".into());
+        sqlx::query("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level) VALUES('new','r','CI','new','periodic')").execute(store.pool()).await?;
+        let next = store.job_history("r", None, &q).await?;
+        assert!(next.newer && !next.older);
+        assert_eq!(next.items[0].id, "3");
+        assert_eq!(next.items[1].id, "1");
+        q.after = Some("3".into());
+        assert!(store.job_history("r", None, &q).await.is_err());
+        q.before = None;
+        let previous = store.job_history("r", None, &q).await?;
+        assert!(previous.newer && previous.older);
+        assert_eq!(previous.items[0].id, "7");
+        assert_eq!(previous.items[1].id, "5");
+        q.after = None;
+        for id in ["9", "8", "absent"] {
+            q.focus = Some(id.into());
+            let missing = store.job_history("r", None, &q).await?;
+            assert!(missing.missing && !missing.newer);
+            assert_eq!(missing.items[0].id, "new");
+        }
+        q.focus = Some("3".into());
+        let focused = store.job_history("r", None, &q).await?;
+        assert!(focused.newer && !focused.older && !focused.missing);
+        assert_eq!(focused.items[0].id, "3");
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

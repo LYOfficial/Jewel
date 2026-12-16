@@ -155,6 +155,7 @@ def check_legacy_job(page, directory, admin):
     print('Legacy recovery, job and workflow timeouts, mobile budgets in all three languages OK')
     check_reconnect(page, directory, admin, run)
     check_job_controls(page, admin, run)
+    check_job_history(page, directory, admin, run)
 
 
 def check_job_controls(page, admin, run):
@@ -195,7 +196,8 @@ def check_job_controls(page, admin, run):
     url = root + '/api/v1/' + endpoint
     page.route(url + '/cancel', supersede, times=1)
     page.once('dialog', lambda dialog: dialog.accept())
-    with page.expect_response(url + '/cancel') as stale, page.expect_response(root + '/api/v1/' + jobs) as latest:
+    listing = root + '/api/v1/' + jobs + '?limit=25&level=postsubmit&focus=' + job['id']
+    with page.expect_response(url + '/cancel') as stale, page.expect_response(listing) as latest:
         cancel.click()
     assert stale.value.status == 409 and stale.value.request.post_data_json == dict(expected_version=job['state_version'])
     current = next(j for j in latest.value.json()['items'] if j['id'] == job['id'])
@@ -213,6 +215,70 @@ def check_job_controls(page, admin, run):
     expect(page.get_by_text(m['jobRequeued'], exact=True)).to_be_visible()
     assert resumed.value.json()['workflow_deadline'] == job['workflow_deadline']
     print('Job deep link, trilingual filters, declined cancellation, stale queue cycle, cancel and retry OK')
+
+
+def check_job_history(page, directory, admin, run):
+    api = fixture['api']
+    root = api.__globals__['base']
+    jobs = f'runs/{run}/jobs'
+    for query in ('limit=0', 'limit=101', 'level=other', 'before=a&after=b', 'focus=', 'focus=a&before=a'):
+        api(jobs + '?' + query, token=admin, status=400)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.executemany("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,state,commands,created_at) "
+                       "VALUES(?,?,'CI',?,'periodic','succeeded',?,datetime('now','+1 minute'))",
+                       [(f'h{i:04}', run, f'history-{i:04}', json.dumps([['echo', 'a'*4096]])) for i in range(1000)])
+    endpoint = root + '/api/v1/' + jobs + '?limit=25'
+    url = root + '/#/run/' + run
+    page.route(endpoint, lambda r: r.abort(), times=1)
+    page.goto(url)
+    expect(page.locator('.j-run-panels')).to_be_visible()
+    alert = page.get_by_role('alert').filter(has_text=messages['zh-CN']['couldNotLoadDataTryAgain'])
+    with page.expect_response(endpoint) as retried:
+        alert.get_by_role('button').click()
+    response = retried.value
+    data = response.json()
+    assert len(data['items']) == 25 and data['counts'] == dict(periodic=1001, presubmit=3, postsubmit=1)
+    assert 'no-store' in response.headers['cache-control'] and len(response.body()) < 25000
+    assert all(not {'commands', 'env', 'step_env', 'required_labels'}.intersection(j) for j in data['items'])
+    rows = page.locator('button[aria-expanded]').filter(has_text='history-')
+    expect(rows).to_have_count(25)
+    expect(rows.first).to_contain_text('history-0999')
+    for lang, m in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        nav = page.get_by_role('navigation', name=m['jobHistory'])
+        nav.get_by_role('button', name=m['olderJobs']).click()
+        expect(rows.first).to_contain_text('history-0974')
+        expect(rows.last).to_contain_text('history-0950')
+        nav.get_by_role('button', name=m['newerJobs']).click()
+        expect(rows.first).to_contain_text('history-0999')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.get_by_role('group', name=m['workflowJobs']).get_by_role('button', name=m['terms']['presubmit']).click()
+    expect(page.locator('button[aria-expanded]').filter(has_text='timer')).to_have_count(1)
+    expect(rows).to_have_count(0)
+    with page.expect_request(root + '/api/v1/jobs/h0002/logs/stream'):
+        page.goto(url + '?job=h0002')
+    expect(rows.first).to_have_attribute('aria-expanded', 'true')
+    expect(rows.first).to_contain_text('history-0002')
+    nav.get_by_role('button', name=m['latestJobs']).click()
+    expect(rows.first).to_contain_text('history-0999')
+    with page.expect_request(root + '/api/v1/jobs/h0975/logs/stream'):
+        rows.last.click()
+    with (page.expect_response(endpoint + '&focus=h0999', timeout=15000) as pinned,
+          closing(sqlite3.connect(directory / 'jewel.db')) as db, db):
+        db.execute("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,state,created_at) "
+                   "VALUES('newer',?,'CI','history-newer','periodic','succeeded',datetime('now','+5 minutes'))", (run,))
+        db.execute("INSERT INTO run_events(run_id,sequence,state,message) "
+                   "SELECT ?,max(sequence)+1,'Created','new-job' FROM run_events WHERE run_id=?", (run, run))
+    assert pinned.value.json()['newer']
+    expect(nav.get_by_role('button', name=m['latestJobs'])).to_be_enabled()
+    expect(rows.last).to_have_attribute('aria-expanded', 'true')
+    expect(rows.last).to_contain_text('history-0975')
+    nav.get_by_role('button', name=m['latestJobs']).click()
+    expect(rows.first).to_contain_text('history-newer')
+    expect(page.get_by_text(m['inboxExpired'], exact=True)).to_have_count(0)
+    page.goto(url + '?job=unknown')
+    expect(page.get_by_text(m['inboxExpired'], exact=True)).to_be_visible()
+    print('Job history: 1005 rows, page bytes', len(response.body()), 'retry, filters, three locales and old links OK')
 
 
 def check_reconnect(page, directory, admin, run):

@@ -776,12 +776,19 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     expect(page).to_have_url(base + '/' + link)
     expect(page.locator('button[aria-expanded=true]').filter(has_text='verify[')).to_contain_text(ci)
     expect(page.get_by_text(m['waitingForSandbox'], exact=True)).to_be_visible()
+    history = f'runs/{run}/jobs?limit=1&focus={job}'
+    visible = api(history, token=user)
+    assert visible['items'][0]['id'] == job and visible['counts'] == {'presubmit': 3} and visible['queued']
+    assert not visible['missing'] and 'post_merge_discovery' not in visible
     page.go_back()
     expect(links).to_have_count(3)
     api(permissions, grant(alice), admin)
     expect(panel.get_by_text(m['checksForbidden'])).to_be_visible(timeout=8000)
     expect(links).to_have_count(0)
     assert not api(path, token=user)['items'] and len(api(path, token=admin)['items']) == 3
+    hidden = api(history, token=user)
+    assert hidden == api(f'runs/{run}/jobs?limit=1&focus=unknown', token=user)
+    assert hidden == dict(items=[], counts={}, queued=False, workers=[], newer=False, older=False, missing=True)
     api(f'jobs/{job}/logs', token=user, status=403)
     api(permissions, grant(alice, can_use=True), admin)
     auto = api(f'tasks/{task}/runs', {}, user, 201)['id']
@@ -1244,6 +1251,8 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
         assert fire(180, 'changed') is None
     rows = api(f'runs/{run}/jobs', token=admin)['items']
     assert len(rows) == 3 and not api(f'runs/{run}/jobs', token=user)['items']
+    hidden = api(f'runs/{run}/jobs?limit=25&focus=' + rows[0]['id'], token=user)
+    assert hidden == dict(items=[], counts={}, queued=False, workers=[], newer=False, older=False, missing=True)
     for j in rows:
         assert j['trust_level'] == 'periodic' and j['scheduled_at'] == 60 and j['schedule_oid'] == latest
         if not json.loads(j['needs']):

@@ -2951,7 +2951,24 @@ async fn list_run_jobs(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    Query(query): Query<jewel_store::JobQuery>,
 ) -> impl IntoResponse {
+    if query.limit.is_some()
+        || query.level.is_some()
+        || query.before.is_some()
+        || query.after.is_some()
+        || query.focus.is_some()
+    {
+        return match store
+            .job_history(&id, server_access::member(&auth), &query)
+            .await
+        {
+            Ok(page) => {
+                ([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response()
+            }
+            Err(error) => store_error(error),
+        };
+    }
     match store.visible_jobs(&id, server_access::member(&auth)).await {
         Ok((items, discovery)) => {
             let mut result = json!({"items":items});

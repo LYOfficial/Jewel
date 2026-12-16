@@ -178,7 +178,61 @@ type Job = {
   started_at?: string | null;
   finished_at?: string | null;
 };
-type JobList = { items: Job[]; post_merge_discovery?: string };
+type JobList = { items: Job[] };
+type JobPage = JobList & {
+  post_merge_discovery?: string;
+  counts: Record<string, number>;
+  workers: string[];
+  queued: boolean;
+  newer: boolean;
+  older: boolean;
+  missing: boolean;
+};
+type JobWindow = { level?: string; before?: string; after?: string; focus?: string };
+
+function useJobHistory(api: Api, run: Run, initial: string) {
+  const [query, go] = useState<JobWindow>(initial ? { focus: initial } : {});
+  const reading = useRef<{ query: JobWindow; first: string } | undefined>(undefined);
+  const [result, setResult] = useState<{ query: JobWindow; page: JobPage }>();
+  const [failure, setFailure] = useState<JobWindow>();
+  const [version, retry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    // Keep an open log in view even when a full matrix arrives between refreshes.
+    const pin = reading.current;
+    const params = new URLSearchParams({ limit: "25", ...query });
+    if (pin?.query === query) {
+      params.delete("before");
+      params.delete("after");
+      params.set("focus", pin.first);
+    }
+    void api<JobPage>(`/api/v1/runs/${encodeURIComponent(run.id)}/jobs?${params}`, { signal })
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        if (!Array.isArray(page.items) || !page.counts || !Array.isArray(page.workers)) throw new Error();
+        setResult({ query, page });
+        setFailure(undefined);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) setResult(undefined);
+        setFailure(query);
+      });
+    return () => controller.abort();
+  }, [api, run, query, version]);
+  return {
+    page: result?.query === query ? result.page : undefined,
+    failed: failure === query,
+    query,
+    go,
+    reading,
+    retry: () => {
+      setFailure(undefined);
+      retry((n) => n + 1);
+    },
+  };
+}
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
 type JobArtifact = { digest: string; size: number; media_type: string; retention_until: string; created_at: string };
 type Server = {
@@ -289,8 +343,6 @@ type DetailState =
       run: Run;
       events: RunEvent[];
       stream?: ReplayState;
-      jobs: Job[];
-      postMergeDiscovery?: string;
       refreshError?: Error;
     })
   | null;
@@ -1510,37 +1562,39 @@ function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () =>
 }
 
 function WorkflowJobs({
-  jobs,
+  history,
   api,
   refresh,
   initial,
-  discovery,
   children,
 }: {
-  jobs: Job[];
+  history: ReturnType<typeof useJobHistory>;
   api: Api;
   refresh: () => Promise<void>;
   initial: string;
-  discovery?: string;
   children?: ReactNode;
 }) {
   const { tr, term, time, diagnostic } = useLanguage();
-  const [filter, setFilter] = useState("");
+  const { page, query, go, failed, retry, reading } = history;
+  const discovery = page?.post_merge_discovery;
+  const jobs = page?.items ?? [];
+  const total = Object.values(page?.counts ?? {}).reduce((sum, n) => sum + n, 0);
+  const active = query.level ?? "";
   const categories = ["presubmit", "postsubmit", "periodic"]
     .map((level) => ({
       level,
-      count: jobs.filter((job) => job.trust_level === level).length,
+      count: page?.counts[level] ?? 0,
     }))
-    .filter(({ count }) => count);
-  const active = categories.some(({ level }) => level === filter) ? filter : "";
-  const visible = active ? jobs.filter((job) => job.trust_level === active) : jobs;
-  const [selected, setSelected] = useState<string | null>(() =>
-    jobs.some((job) => job.id === initial) ? initial : null,
-  );
+    .filter(({ count, level }) => count || active === level);
+  const [selected, setSelected] = useState<string | null>(null);
+  const pendingAnchor = useRef(initial);
   const anchor = useRef<HTMLButtonElement>(null);
   useEffect(() => {
+    if (!page || !pendingAnchor.current) return;
+    if (page.items.some((job) => job.id === pendingAnchor.current)) setSelected(pendingAnchor.current);
+    pendingAnchor.current = "";
     anchor.current?.scrollIntoView({ block: "center" });
-  }, []);
+  }, [page]);
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [stream, setStream] = useState<ReplayState>();
   const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
@@ -1550,10 +1604,11 @@ function WorkflowJobs({
     setStream(undefined);
     setSelected(id);
   }
-  const viewed = visible.find((job) => job.id === selected);
+  const viewed = jobs.find((job) => job.id === selected);
   useEffect(() => {
+    reading.current = viewed && page ? { query, first: page.items[0].id } : undefined;
     if (selected && !viewed) selectJob(null);
-  }, [selected, viewed]);
+  }, [selected, viewed, query, page, reading]);
   useEffect(() => {
     if (!selected) return;
     const url = `/api/v1/jobs/${encodeURIComponent(selected)}`;
@@ -1576,16 +1631,32 @@ function WorkflowJobs({
   }, [selected, api]);
   return (
     <div className="j-card mb-4">
-      <CardHead icon="play" title={tr("workflowJobs")} link={jobs.length ? String(jobs.length) : undefined} />
+      <CardHead icon="play" title={tr("workflowJobs")} link={total ? String(total) : undefined} />
       {children}
-      {categories.length > 1 && (
+      {failed ? (
+        <p role="alert" className="flex items-center justify-between gap-2 p-4 text-sm">
+          {tr("couldNotLoadDataTryAgain")}
+          <button className="j-btn j-btn-sm max-[820px]:min-h-11" onClick={retry}>
+            {tr("retry")}
+          </button>
+        </p>
+      ) : (
+        !page && (
+          <p role="status" className="j-muted p-4 text-sm">
+            {tr("loadingDetails")}
+          </p>
+        )
+      )}
+      {page && (categories.length > 1 || active) && (
         <div className="j-group-filter flex-wrap" role="group" aria-label={tr("workflowJobs")}>
-          {[{ level: "", count: jobs.length }, ...categories].map(({ level, count }) => (
+          {[{ level: "", count: total }, ...categories].map(({ level, count }) => (
             <button
               key={level}
               className="min-w-fit px-2"
               aria-pressed={active === level}
-              onClick={() => setFilter(level)}
+              onClick={() => {
+                if (active !== level) go(level ? { level } : {});
+              }}
             >
               {level ? term(level) : tr("all")} <span className="ml-1 tabular-nums">{count}</span>
             </button>
@@ -1603,108 +1674,142 @@ function WorkflowJobs({
                 : tr("postMergeChecksFailed")}
         </p>
       )}
-      {initial && !jobs.some((job) => job.id === initial) && (
+      {page?.missing && (
         <p role="status" className="p-4 text-sm">
           {tr("inboxExpired")}
         </p>
       )}
-      <div className="divide-y" style={{ borderColor: "var(--line2)" }}>
-        {jobs.length ? (
-          visible.map((job) => (
-            <div className="px-[18px] py-3" style={{ borderColor: "var(--line2)" }} key={job.id}>
-              <button
-                ref={job.id === initial ? anchor : undefined}
-                aria-expanded={selected === job.id}
-                className="flex w-full items-center gap-3 text-left max-[820px]:min-h-11"
-                onClick={() => selectJob(selected === job.id ? null : job.id)}
-              >
-                <IconBox kind={statusKind(job.state)}>
-                  <Icon
-                    name={job.state === "succeeded" ? "check" : job.state === "failed" ? "alert" : "play"}
-                    size={16}
-                  />
-                </IconBox>
-                <span className="min-w-0 flex-1">
-                  <b className="block truncate text-[13px]" title={job.job_key}>
-                    {jobInstance(job.job_key)}
-                  </b>
-                  <small className="block truncate text-xs text-[var(--muted)]">{jobMeta(job, { tr, term })}</small>
-                </span>
-                <Chip value={job.state} pulse={["queued", "running"].includes(job.state)} />
-              </button>
-              {job.error && diagnostic(job.error) !== job.error && (
-                <p className="mt-2 text-xs text-[var(--muted)]">{diagnostic(job.error)}</p>
-              )}
-              {selected === job.id && (
-                <>
-                  {(job.merge_oid || job.dispatch_oid || job.run_oid || job.schedule_oid) && (
-                    <p className="mt-2 text-xs text-[var(--muted)]">
-                      {tr(
-                        job.merge_oid
-                          ? "mergeCommit"
-                          : job.run_oid
-                            ? "runBaseline"
-                            : job.schedule_oid
-                              ? "scheduledVersion"
-                              : "manualWorkflow",
-                      )}{" "}
-                      <code className="break-all">
-                        {job.merge_oid ?? job.dispatch_oid ?? job.run_oid ?? job.schedule_oid}
-                      </code>
-                      {job.scheduled_at && ` · ${time(new Date(job.scheduled_at * 1000).toISOString())}`}
-                    </p>
-                  )}
-                  {job.workflow_deadline && job.state !== "skipped" && (
-                    <p className="j-muted mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs">
-                      <span>{tr("jobBudget", job.attempts, job.timeout_minutes)}</span>
-                      {job.attempt_deadline && (
-                        <span>{tr("attemptEnd", time(new Date(job.attempt_deadline * 1000).toISOString()))}</span>
-                      )}
-                      <span>{tr("workflowEnd", time(new Date(job.workflow_deadline * 1000).toISOString()))}</span>
-                    </p>
-                  )}
-                  <JobControls job={job} api={api} refresh={refresh} />
-                  <StreamNotice state={stream} />
-                  {logs.length ? (
-                    <VirtualLog
-                      rows={logs}
-                      height="mt-3 max-h-48 rounded-lg"
-                      render={(log) => (
-                        <>
-                          <span className="text-slate-400">{log.stream} </span>
-                          {log.content}
-                        </>
-                      )}
+      {page && (page.newer || page.older || page.missing) && (
+        <nav
+          aria-label={tr("jobHistory")}
+          className="flex flex-wrap items-center justify-between gap-2 px-[18px] py-2 text-xs"
+        >
+          <button
+            className="j-btn j-btn-sm max-[820px]:min-h-11"
+            disabled={!page.newer || !jobs.length}
+            onClick={() => go({ ...(active ? { level: active } : {}), after: jobs[0].id })}
+          >
+            {tr("newerJobs")}
+          </button>
+          <button
+            className="j-btn j-btn-sm max-[820px]:min-h-11"
+            disabled={!page.newer && !page.missing && !query.after && !query.focus && !query.before}
+            onClick={() => go(active ? { level: active } : {})}
+          >
+            {tr("latestJobs")}
+          </button>
+          <button
+            className="j-btn j-btn-sm max-[820px]:min-h-11"
+            disabled={!page.older || !jobs.length}
+            onClick={() => go({ ...(active ? { level: active } : {}), before: jobs.at(-1)!.id })}
+          >
+            {tr("olderJobs")}
+          </button>
+        </nav>
+      )}
+      {page && (
+        <div className="divide-y" style={{ borderColor: "var(--line2)" }}>
+          {jobs.length ? (
+            jobs.map((job) => (
+              <div className="px-[18px] py-3" style={{ borderColor: "var(--line2)" }} key={job.id}>
+                <button
+                  ref={job.id === initial ? anchor : undefined}
+                  aria-expanded={selected === job.id}
+                  className="flex w-full items-center gap-3 text-left max-[820px]:min-h-11"
+                  onClick={() => selectJob(selected === job.id ? null : job.id)}
+                >
+                  <IconBox kind={statusKind(job.state)}>
+                    <Icon
+                      name={job.state === "succeeded" ? "check" : job.state === "failed" ? "alert" : "play"}
+                      size={16}
                     />
-                  ) : stream === "live" ? (
-                    <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>
-                  ) : null}
-                  <div className="mt-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: "var(--line2)" }}>
-                    <b className="text-[var(--muted)]">{tr("artifacts")}</b>
-                    {artifacts.length ? (
-                      <div className="mt-1 space-y-1">
-                        {artifacts.map((artifact) => (
-                          <div className="flex flex-wrap gap-2" key={artifact.digest}>
-                            <span className="font-mono">{artifact.digest.slice(0, 12)}…</span>
-                            <span>{artifact.media_type}</span>
-                            <span className="text-[var(--muted)]">
-                              {Math.ceil(artifact.size / 1024)} {tr("retentionUntil")} {time(artifact.retention_until)}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="mt-1 text-[var(--muted)]">{tr("noLinkedArtifacts")}</div>
+                  </IconBox>
+                  <span className="min-w-0 flex-1">
+                    <b className="block truncate text-[13px]" title={job.job_key}>
+                      {jobInstance(job.job_key)}
+                    </b>
+                    <small className="block truncate text-xs text-[var(--muted)]">
+                      {job.scheduled_at ? `${time(new Date(job.scheduled_at * 1000).toISOString())} · ` : ""}
+                      {jobMeta(job, { tr, term })}
+                    </small>
+                  </span>
+                  <Chip value={job.state} pulse={["queued", "running"].includes(job.state)} />
+                </button>
+                {job.error && diagnostic(job.error) !== job.error && (
+                  <p className="mt-2 text-xs text-[var(--muted)]">{diagnostic(job.error)}</p>
+                )}
+                {selected === job.id && (
+                  <>
+                    {(job.merge_oid || job.dispatch_oid || job.run_oid || job.schedule_oid) && (
+                      <p className="mt-2 text-xs text-[var(--muted)]">
+                        {tr(
+                          job.merge_oid
+                            ? "mergeCommit"
+                            : job.run_oid
+                              ? "runBaseline"
+                              : job.schedule_oid
+                                ? "scheduledVersion"
+                                : "manualWorkflow",
+                        )}{" "}
+                        <code className="break-all">
+                          {job.merge_oid ?? job.dispatch_oid ?? job.run_oid ?? job.schedule_oid}
+                        </code>
+                        {job.scheduled_at && ` · ${time(new Date(job.scheduled_at * 1000).toISOString())}`}
+                      </p>
                     )}
-                  </div>
-                </>
-              )}
-            </div>
-          ))
-        ) : !discovery ? (
-          <Empty title={tr("noWorkflowJobsYet")} detail={tr("matrixJobsAndDependencyStatusAppearOnce")} />
-        ) : null}
-      </div>
+                    {job.workflow_deadline && job.state !== "skipped" && (
+                      <p className="j-muted mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                        <span>{tr("jobBudget", job.attempts, job.timeout_minutes)}</span>
+                        {job.attempt_deadline && (
+                          <span>{tr("attemptEnd", time(new Date(job.attempt_deadline * 1000).toISOString()))}</span>
+                        )}
+                        <span>{tr("workflowEnd", time(new Date(job.workflow_deadline * 1000).toISOString()))}</span>
+                      </p>
+                    )}
+                    <JobControls job={job} api={api} refresh={refresh} />
+                    <StreamNotice state={stream} />
+                    {logs.length ? (
+                      <VirtualLog
+                        rows={logs}
+                        height="mt-3 max-h-48 rounded-lg"
+                        render={(log) => (
+                          <>
+                            <span className="text-slate-400">{log.stream} </span>
+                            {log.content}
+                          </>
+                        )}
+                      />
+                    ) : stream === "live" ? (
+                      <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>
+                    ) : null}
+                    <div className="mt-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: "var(--line2)" }}>
+                      <b className="text-[var(--muted)]">{tr("artifacts")}</b>
+                      {artifacts.length ? (
+                        <div className="mt-1 space-y-1">
+                          {artifacts.map((artifact) => (
+                            <div className="flex flex-wrap gap-2" key={artifact.digest}>
+                              <span className="font-mono">{artifact.digest.slice(0, 12)}…</span>
+                              <span>{artifact.media_type}</span>
+                              <span className="text-[var(--muted)]">
+                                {Math.ceil(artifact.size / 1024)} {tr("retentionUntil")}{" "}
+                                {time(artifact.retention_until)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="mt-1 text-[var(--muted)]">{tr("noLinkedArtifacts")}</div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            ))
+          ) : !discovery && !page.missing ? (
+            <Empty title={tr("noWorkflowJobsYet")} detail={tr("matrixJobsAndDependencyStatusAppearOnce")} />
+          ) : null}
+        </div>
+      )}
     </div>
   );
 }
@@ -2367,7 +2472,8 @@ function RunDetailPage({
 }) {
   const { tr, term, time, diagnostic } = useLanguage();
   const errorText = useErrorText();
-  const { run, events, jobs, takeover } = detail;
+  const { run, events, takeover } = detail;
+  const history = useJobHistory(api, run, initialJob);
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
   const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
   const [busy, setBusy] = useState(false);
@@ -2409,7 +2515,7 @@ function RunDetailPage({
   const workers = data.servers.filter((s) => s.role === "worker" && (admin || s.permissions?.can_use));
   const targets = data.servers.filter((s) => s.role === "deploy" && (admin || s.permissions?.deploy));
   const bindable = ["Created", "Queued", "Planning", "Working", "Reviewing"].includes(run.state);
-  const assigned = new Set([worker, ...jobs.filter((j) => j.started_at).map((j) => j.runner_server_id)]);
+  const assigned = new Set([worker, ...(history.page?.workers ?? [])]);
   const eligible = run.state === "Created" && task && coder && (admin || (!isAuto && workers.length > 0));
   const dual = models.value?.items.some(
     (m) => m.role === "reviewer" && m.model_id !== models.value?.items.find((c) => c.role === "coder")?.model_id,
@@ -2798,7 +2904,7 @@ function RunDetailPage({
         api={api}
         models={models}
       />
-      {jobs.some((job) => job.state === "queued") &&
+      {history.page?.queued &&
         !workers.some(
           (s) => s.status === "ready" && s.last_probe?.node.job_sandbox === 1 && s.last_probe.node.job_deadline === 1,
         ) && (
@@ -2807,14 +2913,7 @@ function RunDetailPage({
             {tr("waitingForSandbox")}
           </p>
         )}
-      <WorkflowJobs
-        key={initialJob}
-        jobs={jobs}
-        api={api}
-        initial={initialJob}
-        discovery={detail.postMergeDiscovery}
-        refresh={refreshTakeover}
-      >
+      <WorkflowJobs key={initialJob} history={history} api={api} initial={initialJob} refresh={refreshTakeover}>
         {(admin || workers.length > 0) && <ManualWorkflows api={api} run={run.id} refresh={refreshTakeover} />}
         {admin && <WorkflowSchedules api={api} run={run.id} />}
       </WorkflowJobs>
@@ -6137,9 +6236,8 @@ function Application() {
       const version = ++runVersion.current;
       const url = `/api/v1/runs/${encodeURIComponent(id)}`;
       try {
-        const [run, jobs, takeover] = await Promise.all([
+        const [run, takeover] = await Promise.all([
           api<Run>(url, { signal }),
-          api<JobList>(`${url}/jobs`, { signal }),
           api<LeaseState>(`${url}/takeover`, { signal }),
         ]);
         if (!signal?.aborted && runVersion.current === version) {
@@ -6149,8 +6247,6 @@ function Application() {
               ? {
                   ...current,
                   run,
-                  jobs: jobs.items,
-                  postMergeDiscovery: jobs.post_merge_discovery,
                   takeover: takeover.takeover,
                   workspace: takeover.workspace,
                   refreshError: undefined,
@@ -6259,10 +6355,9 @@ function Application() {
       void (async () => {
         try {
           const initial = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
-          const [{ items }, run, jobs, takeover] = await Promise.all([
+          const [{ items }, run, takeover] = await Promise.all([
             api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }),
             api<Run>(url, { signal: initial }),
-            api<JobList>(`${url}/jobs`, { signal: initial }),
             api<LeaseState>(`${url}/takeover`, { signal: initial }),
           ]);
           if (signal.aborted) return;
@@ -6271,15 +6366,12 @@ function Application() {
             !items.length ||
             items.some((item, i) => item?.sequence !== i) ||
             run.id !== id ||
-            !Array.isArray(jobs.items) ||
             !("takeover" in takeover)
           )
             throw new ApiError("Failed to fetch", 0);
           setDetail({
             run,
             events: items,
-            jobs: jobs.items,
-            postMergeDiscovery: jobs.post_merge_discovery,
             takeover: takeover.takeover,
             workspace: takeover.workspace,
           });

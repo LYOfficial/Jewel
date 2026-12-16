@@ -9,6 +9,7 @@ export function subscribe<T extends { sequence: number }>(
   cursor: number,
   receive: (rows: T[]) => void,
   report?: (state: ReplayState) => void,
+  isBoundary?: (row: T) => boolean,
 ): () => void {
   let closed = false;
   let active: AbortController | undefined;
@@ -100,7 +101,7 @@ export function subscribe<T extends { sequence: number }>(
             const previous = rows.at(-1)?.sequence ?? cursor;
             if (!Number.isSafeInteger(row.sequence) || row.sequence < 0) throw new Error("Invalid sequence");
             if (row.sequence <= previous) continue;
-            if (row.sequence !== previous + 1) throw new Error("Missing event");
+            if (row.sequence !== previous + 1 && !isBoundary?.(row)) throw new Error("Missing event");
             rows.push(row);
           }
           if (rows.length) {

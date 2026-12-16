@@ -157,6 +157,7 @@ def check_legacy_job(page, directory, admin):
     check_job_controls(page, admin, run)
     check_job_history(page, directory, admin, run)
     check_group_retry(page, admin, run)
+    check_log_retention(page, directory, admin, run)
 
 
 def check_job_controls(page, admin, run):
@@ -336,6 +337,42 @@ jobs:
     expect(page.get_by_role('button', name=m['cancelJob'], exact=True)).to_be_enabled()
     assert api('jobs/' + rows[1]['id'], token=admin) == rows[1]
     print('Group retry: trilingual 360px preview across pages, stale sibling, atomic queue and receipt OK')
+
+
+def check_log_retention(page, directory, admin, run):
+    api = fixture['api']
+    root = api.__globals__['base']
+    route = 'jobs/legacy/logs'
+    url = root + '/api/v1/' + route + '/stream'
+    page.goto(root + '/#/run/' + run + '?job=legacy')
+    expect(page.get_by_text('offline-log-2', exact=False)).to_be_visible()
+    previous = api(route, token=admin)['items'][-1]['sequence']
+    # Expire a finished log while a reader is caught up. Restart also exercises
+    # the scheduler lease and Last-Event-ID handoff across server processes.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE jobs SET finished_at=datetime('now','-2 days') WHERE id='legacy'")
+    (directory / 'fixture.toml').write_text('[jobs]\nlog_retention_days = 1\n')
+    with page.expect_request(url, timeout=20000) as resumed:
+        fixture['Provider'].restart()
+    assert resumed.value.headers['last-event-id'] == str(previous)
+    for lang, m in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_text(m['jobLogsExpired'].split('{0}')[0])).to_be_visible(timeout=20000)
+        expect(page.get_by_text('offline-log-2', exact=False)).to_have_count(0)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    marker, = api(route, token=admin)['items']
+    assert marker['sequence'] == previous + 1 and marker['stream'] == 'expired' and marker['content'] == ''
+    assert api(route + '?after=0', token=admin)['items'] == [marker]
+    assert not api(route + '?after=' + str(previous+1), token=admin)['items']
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        assert db.execute("SELECT count(*) FROM job_logs WHERE job_id='legacy'").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM audit_log WHERE event LIKE '%job.logs_expired%'").fetchone() == (1,)
+        db.execute("INSERT INTO job_logs(job_id,sequence,stream,content) VALUES('legacy',?,'stdout','new-fragment')", (previous+2,))
+    expect(page.get_by_text('new-fragment', exact=False)).to_be_visible()
+    page.reload()
+    expect(page.get_by_text(m['jobLogsExpired'].split('{0}')[0])).to_be_visible()
+    expect(page.get_by_text('new-fragment', exact=False)).to_be_visible()
+    print('Job log expiry: trilingual notice, active reader reset, restart, exclusive JSON/SSE cursors and fresh replay OK')
 
 
 def check_reconnect(page, directory, admin, run):

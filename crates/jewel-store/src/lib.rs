@@ -32,6 +32,7 @@ pub use handoff::{PendingHandoff, WorkspaceReturn};
 pub mod imports;
 mod job_control;
 mod job_history;
+mod job_retention;
 pub use agents::{AgentClaim, PublicationIntent, PublicationSnapshot, RunChecks, TakeoverPreview};
 pub use git_access::GitKey;
 pub use job_control::{JobAction, JobVersion, RetryGroup};
@@ -908,6 +909,7 @@ impl Store {
         handoff::migrate(&pool).await?;
         guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
+        job_retention::migrate(&pool).await?;
         // Rank only eligible workers. The region is a preference, never a requirement.
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v10 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
@@ -3289,7 +3291,8 @@ impl Store {
 
     pub async fn job_log(&self, job_id: &str, sequence: i64) -> Result<JobLogRecord, StoreError> {
         sqlx::query_as(
-            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id = ? AND sequence = ?",
+            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id=?1 AND sequence=?2
+             AND sequence>=coalesce((SELECT purge_before FROM job_log_retention WHERE job_id=?1),0)",
         )
         .bind(job_id)
         .bind(sequence)
@@ -3314,7 +3317,9 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<JobLogRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id = ? AND sequence > ? ORDER BY sequence LIMIT ?",
+            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id=?1
+             AND sequence>max(?2,coalesce((SELECT purge_before-1 FROM job_log_retention WHERE job_id=?1),-1))
+             ORDER BY sequence LIMIT ?3",
         )
         .bind(job_id)
         .bind(after)
@@ -8089,6 +8094,102 @@ mod tests {
             store.finish_job_attempt(id, 1, true, None).await?;
         }
         store.claim_job("test").await?;
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_job_logs_resume_without_reusing_sequences() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        ready_worker(&store, "worker", 2).await;
+        // Upgrade a database containing a long completed log and an active job.
+        sqlx::raw_sql(r#"DROP TRIGGER schedule_log_expiry;
+            DROP TABLE job_log_retention;
+            INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,state,commands,attempts,max_attempts,auto_assign,finished_at)
+            SELECT value,'run','CI',value,'presubmit',value,'[["true"]]',1,3,1,datetime('now','-3 days')
+            FROM json_each('["cancelled","running","failed"]');
+            INSERT INTO job_logs(job_id,sequence,stream,content)
+            WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<39)
+            SELECT id,i,'stdout','old' FROM seq,jobs;
+            UPDATE jobs SET finished_at=datetime('now','-12 hours') WHERE id='failed';"#)
+            .execute(store.pool()).await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert!(store.maintain_job_logs(3651).await.is_err());
+        assert!(!store.maintain_job_logs(0).await?);
+        assert!(!store.maintain_job_logs(4).await?);
+        sqlx::query("CREATE TRIGGER interrupt_expiry BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind'='job.logs_expired'
+            BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+        assert!(store.maintain_job_logs(1).await.is_err());
+        assert_eq!(store.job_logs("cancelled", -1).await?.len(), 40);
+        sqlx::query("DROP TRIGGER interrupt_expiry")
+            .execute(store.pool())
+            .await?;
+        let before = store.job("cancelled").await?;
+        assert!(store.maintain_job_logs(1).await?);
+        assert_eq!(store.job("cancelled").await?, before);
+        for id in ["running", "failed"] {
+            assert_eq!(store.job_logs(id, -1).await?.len(), 40);
+        }
+        let logs = store.job_logs("cancelled", -1).await?;
+        assert_eq!(logs.len(), 1);
+        assert_eq!((logs[0].sequence, logs[0].stream.as_str()), (40, "expired"));
+        assert_eq!(store.job_log_page("cancelled", 39, 16).await?, logs);
+        assert!(store.job_logs("cancelled", 40).await?.is_empty());
+        assert!(matches!(
+            store.job_log("cancelled", 39).await,
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM job_logs WHERE job_id='cancelled'")
+                .fetch_one(store.pool())
+                .await?,
+            25
+        );
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        store.retry_job("cancelled").await?;
+        store.claim_job("cancelled").await?;
+        assert!(store
+            .append_job_log("cancelled", 1, "stdout", "late")
+            .await
+            .is_err());
+        assert!(store
+            .append_job_log("cancelled", 2, "expired", "")
+            .await
+            .is_err());
+        let fresh = store
+            .append_job_log("cancelled", 2, "stdout", "new")
+            .await?;
+        assert_eq!(fresh.sequence, 41);
+        store.finish_job_attempt("cancelled", 2, true, None).await?;
+        assert!(store.maintain_job_logs(0).await?);
+        assert!(!store.maintain_job_logs(0).await?);
+        assert_eq!(store.job_logs("cancelled", 40).await?, vec![fresh]);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM job_logs WHERE job_id='cancelled'")
+                .fetch_one(store.pool())
+                .await?,
+            2
+        );
+        sqlx::query("UPDATE jobs SET finished_at=datetime('now','-1 day') WHERE id='cancelled'")
+            .execute(store.pool())
+            .await?;
+        let (a, b) = tokio::join!(store.maintain_job_logs(1), store.maintain_job_logs(1));
+        assert!(!a? && !b?);
+        let logs = store.job_logs("cancelled", -1).await?;
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].sequence, 42);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE event->>'$.kind'='job.logs_expired'"
+            )
+            .fetch_one(store.pool())
+            .await?,
+            2
+        );
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

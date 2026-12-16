@@ -3739,6 +3739,7 @@ async fn execute_job(
 async fn job_scheduler(store: Store) {
     let holder = format!("{}-{}", std::process::id(), uuid::Uuid::now_v7());
     let mut artifact_cleanup_ticks = 0_u8;
+    let mut log_cleanup_ticks = 0_u8;
     loop {
         if !store
             .acquire_scheduler_lease("jobs", &holder, 10)
@@ -3752,6 +3753,21 @@ async fn job_scheduler(store: Store) {
             tracing::warn!(%error, "cannot expire workflow jobs");
         }
         let _ = store.recover_orphaned_jobs(120).await;
+        if log_cleanup_ticks == 0 {
+            log_cleanup_ticks = match store
+                .maintain_job_logs(config::get().jobs.log_retention_days)
+                .await
+            {
+                Ok(true) => 0,
+                Ok(false) => 29,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot expire job logs");
+                    29
+                }
+            };
+        } else {
+            log_cleanup_ticks -= 1;
+        }
         artifact_cleanup_ticks = artifact_cleanup_ticks.saturating_add(1);
         if artifact_cleanup_ticks >= 30 {
             artifact_cleanup_ticks = 0;

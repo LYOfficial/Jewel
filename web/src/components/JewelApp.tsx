@@ -1927,11 +1927,16 @@ function WorkflowJobs({
         if (!controller.signal.aborted) setArtifacts(items);
       })
       .catch(() => {});
+    const expired = (row: JobLog) => row.job_id === selected && row.stream === "expired" && row.content === "";
     const stop = subscribe<JobLog>(
       `${url}/logs/stream`,
       -1,
-      (rows) => setLogs((current) => current.concat(rows)),
+      (rows) => {
+        const boundary = rows.findLastIndex(expired);
+        setLogs((current) => (boundary < 0 ? current.concat(rows) : rows.slice(boundary)));
+      },
       setStream,
+      expired,
     );
     return () => {
       controller.abort();
@@ -2106,12 +2111,16 @@ function WorkflowJobs({
                       <VirtualLog
                         rows={logs}
                         height="mt-3 max-h-48 rounded-lg"
-                        render={(log) => (
-                          <>
-                            <span className="text-slate-400">{log.stream} </span>
-                            {log.content}
-                          </>
-                        )}
+                        render={(log) =>
+                          log.stream === "expired" ? (
+                            <span className="text-slate-300">{tr("jobLogsExpired", time(log.created_at))}</span>
+                          ) : (
+                            <>
+                              <span className="text-slate-400">{log.stream} </span>
+                              {log.content}
+                            </>
+                          )
+                        }
                       />
                     ) : stream === "live" ? (
                       <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>

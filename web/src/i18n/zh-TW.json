@@ -396,6 +396,7 @@
   "attemptEnd": "本次截止：{0}",
   "workflowEnd": "工作流程截止：{0}",
   "noLogSegmentsYet": "暫無日誌分段",
+  "jobLogsExpired": "先前的日誌已依保留原則清除（{0}）。",
   "artifacts": "產物",
   "retentionUntil": "KiB · 保留至",
   "noLinkedArtifacts": "暫無已綁定產物",

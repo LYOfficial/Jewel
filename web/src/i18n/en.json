@@ -396,6 +396,7 @@
   "attemptEnd": "Attempt deadline: {0}",
   "workflowEnd": "Workflow deadline: {0}",
   "noLogSegmentsYet": "No log segments yet",
+  "jobLogsExpired": "Earlier logs expired under the retention policy ({0}).",
   "artifacts": "Artifacts",
   "retentionUntil": " KiB · Retained until ",
   "noLinkedArtifacts": "No linked artifacts",

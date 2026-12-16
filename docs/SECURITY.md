@@ -81,7 +81,15 @@ secrets. The offline OAuth and import fixtures check their own credentials.
   agent Run. Enqueue rechecks the subscription, administrator role, merge
   attempt and all three commits. Plans come from the target before merge;
   the checked-out tree can still execute code from the PR. These jobs use
-  the same offline sandbox without secrets. They do not gate deployment.
+  the offline sandbox and do not gate deployment. Vault access defaults to off.
+* A separate [post-merge grant](API.md#post-merge-access) binds one Run,
+  target commit, workflow and exact revisions. Affected jobs require a
+  dedicated managed trusted worker. The controller checks authorization
+  before opening values for each script step and fences logs, checkout tokens
+  and completion against the running attempt. Rotation, removal, demotion or
+  explicit revocation stops further use. It cannot undo disclosure to an
+  existing process. Only authorize reviewed scripts and everything they invoke.
+  The host administrator and SSH account can see a running script's environment.
 * Manual workflow launches use only the default branch and require a human
   session with worker access. They are always unprivileged `presubmit` jobs.
   Retrying an actor-scoped request ID checks current permissions before

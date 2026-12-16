@@ -397,6 +397,14 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route(
+            "/api/v1/runs/{id}/workflow-grant",
+            get(workflow_values::preview),
+        )
+        .route(
+            "/api/v1/runs/{id}/workflow-grant/revoke",
+            post(workflow_values::revoke),
+        )
+        .route(
             "/api/v1/runs/{id}/workflows",
             get(workflow_dispatch::list).post(workflow_dispatch::start),
         )
@@ -2986,10 +2994,7 @@ async fn list_run_jobs(
         || query.after.is_some()
         || query.focus.is_some()
     {
-        return match store
-            .job_history(&id, server_access::member(&auth), &query)
-            .await
-        {
+        return match store.job_history(&id, auth.as_deref(), &query).await {
             Ok(page) => {
                 ([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response()
             }
@@ -3028,6 +3033,13 @@ async fn create_run_jobs(
                 .into_response()
         }
     };
+    if workflow.jobs.values().any(|j| !j.secrets.is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"submitted workflows cannot request secrets"})),
+        )
+            .into_response();
+    }
     if !matches!(
         request.trust_level.as_str(),
         "presubmit" | "postsubmit" | "periodic"
@@ -3441,6 +3453,22 @@ async fn node_session_for_server(store: &Store, server_id: &str) -> Result<NodeS
     .map_err(|error| error.to_string())
 }
 
+async fn trusted_job_session(store: &Store, server_id: &str) -> Result<NodeSession, String> {
+    let server = store
+        .server(server_id)
+        .await
+        .map_err(|_| "trusted worker unavailable")?;
+    if server.role != "trusted" || server.host_key_confirmed != 1 || server.status != "ready" {
+        return Err("trusted worker unavailable".into());
+    }
+    let options = enrollment::options(store, &server)
+        .await
+        .map_err(|_| "trusted worker credentials unavailable")?;
+    NodeSession::connect(options)
+        .await
+        .map_err(|_| "trusted worker connection failed".into())
+}
+
 async fn relay_artifact_chunk(
     store: &Store,
     server_id: &str,
@@ -3804,14 +3832,17 @@ fn redact_segment(tail: &mut String, chunk: &str, secrets: &[&str], finished: bo
 
 #[test]
 fn log_redaction_spans_polls_and_preserves_partial_nonmatches() {
-    let secrets = ["key-prefix", "key-prefix-long", "密钥🔒"];
-    let line = "✅key-prefix-long密钥🔒key-prefix!key-pre";
+    let secrets = ["key-prefix", "key-prefix-long", "密钥🔒", "7", "短"];
+    let line = "✅key-prefix-long密钥🔒key-prefix!7短key-pre";
     for (cut, _) in line.char_indices() {
         let mut tail = String::new();
         let mut output = redact_segment(&mut tail, &line[..cut], &secrets, false);
         output.push_str(&redact_segment(&mut tail, &line[cut..], &secrets, false));
         output.push_str(&redact_segment(&mut tail, "", &secrets, true));
-        assert_eq!(output, "✅[REDACTED][REDACTED][REDACTED]!key-pre");
+        assert_eq!(
+            output,
+            "✅[REDACTED][REDACTED][REDACTED]![REDACTED][REDACTED]key-pre"
+        );
         assert!(tail.is_empty());
     }
 }
@@ -3820,7 +3851,7 @@ async fn execute_job_claimed(
     store: Store,
     job: jewel_store::JobRecord,
     commands: Vec<Vec<String>>,
-    request: JobExecutionRequest,
+    mut request: JobExecutionRequest,
     capture: bool,
 ) -> Result<(jewel_store::JobRecord, jewel_node::ExecSpawnResponse), String> {
     let attempt = job.attempts;
@@ -3847,10 +3878,23 @@ async fn execute_job_claimed(
     let _heartbeat_guard = AbortOnDrop(heartbeat_task);
     let result = async {
         let server = job.runner_server_id.as_deref().ok_or("missing worker")?;
-        let mut session =
-            tokio::time::timeout_at(deadline, node_session_for_server(&store, server))
-                .await
-                .map_err(|_| "job timeout")??;
+        let trusted = store
+            .trusted_attempt(&job.id, attempt, server)
+            .await
+            .map_err(|_| "job authorization failed")?;
+        if trusted && capture {
+            return Err("manual execution forbidden".into());
+        }
+        request.allow_secrets = trusted;
+        let mut session = tokio::time::timeout_at(deadline, async {
+            if trusted {
+                trusted_job_session(&store, server).await
+            } else {
+                node_session_for_server(&store, server).await
+            }
+        })
+        .await
+        .map_err(|_| "job timeout")??;
         let result = tokio::time::timeout_at(
             deadline,
             run_job_steps(
@@ -3867,7 +3911,13 @@ async fn execute_job_claimed(
         // Close even if an RPC was cancelled mid-frame. EOF makes the node
         // stop the active command; never reuse a timed-out channel.
         let _ = timeout(Duration::from_secs(3), session.close()).await;
-        result.map_err(|_| "job timeout")?
+        let result = result.map_err(|_| "job timeout")?;
+        // A node error can contain arbitrary text, including an echoed RPC.
+        if trusted {
+            result.map_err(|_| "trusted job interrupted".to_owned())
+        } else {
+            result
+        }
     }
     .await;
     let error = match &result {
@@ -3924,11 +3974,12 @@ async fn run_job_steps(
         .await
         .map_err(|e| e.to_string())?
         .result
-        .filter(|v| v["job_deadline"] == 1)
+        .filter(|v| v["job_deadline"] == 1 && (!request.allow_secrets || v["job_env_pipe"]==1))
         .and_then(|v| v["path"].as_str().map(str::to_owned))
         .ok_or("job sandbox unavailable")?;
     let mut working_cwd = checkout_root.clone();
     let mut planned = Vec::new();
+    let mut first_script = 0;
     for (index, argv) in commands.into_iter().enumerate() {
         if argv.first().map(String::as_str) == Some("__jewel_checkout__") {
             // Older persisted plans may predate the first-active-step rule.
@@ -3944,6 +3995,7 @@ async fn run_job_steps(
             };
             working_cwd = format!("{checkout_root}/{checkout_path}");
             let mode = argv.get(3).map(String::as_str);
+            first_script = 2; // controlled clone followed by offline checkout
             planned.push((index, "sandbox.checkout", json!({
                 "url":clone_url, "reference":reference, "path":checkout_path, "merge":mode==Some("merge")
             })));
@@ -3985,6 +4037,30 @@ async fn run_job_steps(
         } else {
             None
         };
+        let values = if request.allow_secrets && method == "sandbox.start" && index >= first_script
+        {
+            let key = configured_master_key().map_err(|_| "workflow key unavailable")?;
+            let values = store
+                .open_job_values(
+                    id,
+                    attempt,
+                    job.runner_server_id.as_deref().ok_or("missing worker")?,
+                    &key,
+                )
+                .await
+                .map_err(|_| "workflow grant unavailable")?;
+            let env = params["env"]
+                .as_object_mut()
+                .ok_or("missing step environment")?;
+            for (name, value) in &values {
+                if env.insert(name.clone(), json!(value)).is_some() {
+                    return Err("conflicting workflow binding".into());
+                }
+            }
+            values
+        } else {
+            Default::default()
+        };
         let mut secrets: Vec<&str> = request
             .env
             .values()
@@ -3993,6 +4069,7 @@ async fn run_job_steps(
             .map(String::as_str)
             .collect();
         secrets.extend(checkout_token.as_deref());
+        secrets.extend(values.values().map(String::as_str));
         secrets.sort_unstable();
         secrets.dedup();
         let mut pending = [String::new(), String::new()];
@@ -4017,7 +4094,13 @@ async fn run_job_steps(
                 .unwrap_or_else(|| "node execution failed".into())),
             Err(error) => Err(error.to_string()),
         };
-        let session_id = session_id?;
+        let session_id = session_id.map_err(|e| {
+            if checkout_token.is_some() {
+                "worker checkout failed".into()
+            } else {
+                e
+            }
+        })?;
         let mut stdout_after = 0_u64;
         let mut stderr_after = 0_u64;
         loop {
@@ -4044,6 +4127,7 @@ async fn run_job_steps(
                 .await;
             let response = match response {
                 Ok(response) if response.error.is_none() => response,
+                _ if checkout_token.is_some() => return Err("worker checkout poll failed".into()),
                 Ok(response) => {
                     let message = response
                         .error

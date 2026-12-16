@@ -52,6 +52,27 @@ impl Store {
         if expected_version.is_some_and(|v| v != current.state_version) {
             return Err(stale());
         }
+        if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM trusted_jobs WHERE job_id=?)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            let actor = super::schedules::admin(&mut tx).await?;
+            if !session.is_some_and(|s| s.user.id == actor && s.is_superadmin) {
+                return Err(StoreError::Forbidden);
+            }
+            if expected_version.is_none()
+                || (matches!(action, JobAction::Retry { .. })
+                    && !sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM live_trusted_jobs WHERE job_id=?)",
+                    )
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?)
+            {
+                return Err(stale());
+            }
+        }
         let (kind, changed) = match action {
             JobAction::Cancel => ("job.cancelled", sqlx::query(
                 "UPDATE jobs SET state='cancelled',error='cancelled by operator',finished_at=CURRENT_TIMESTAMP,heartbeat_at=NULL

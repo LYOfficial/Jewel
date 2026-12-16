@@ -1007,7 +1007,8 @@ def check_post_merge(directory, base, admin_page, admin, user, task):
     git('rm', '-qr', '.github/workflows')
     path = '.jewel/workflows/after.yml'
     (work / path).parent.mkdir(exist_ok=True)
-    workflow = 'on: jewel.merged\njobs:\n  verify-merged:\n    steps:\n      - uses: actions/checkout@v7\n      - run: echo original\n'
+    workflow = ('on: jewel.merged\njobs:\n  verify-merged:\n    secrets:\n      CHECK_KEY: ${{ secrets.MERGE_KEY }}\n'
+                '    steps:\n      - uses: actions/checkout@v7\n      - run: echo original\n')
     (work / path).write_text(workflow, encoding='utf8')
     git('add', path)
     git('commit', '-qm', 'Check merges')
@@ -1015,21 +1016,68 @@ def check_post_merge(directory, base, admin_page, admin, user, task):
     target = git('rev-parse', 'HEAD')
     run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
     endpoint = 'runs/' + run
+    preview = endpoint + '/workflow-grant'
+    for actor in (user, fixture['STATIC']):
+        api(preview, token=actor, status=403)
+    assert api(preview, token=admin)['items'] == [dict(path=path, reason='unavailable')]
+    vault = 'admin/workflow-values/instance'
+    key = dict(name='MERGE_KEY', kind='secret', value=secrets.token_hex(30))
+    saved = api(vault, key, admin)
+    binding = dict(job='verify-merged', env='CHECK_KEY', scope='instance', kind='secret', name='MERGE_KEY', revision=saved['revision'])
+    approval = dict(branch='main', revision=target, path=path, bindings=[binding])
+    def submit(grant, status):
+        api(endpoint + '/dispatch', dict(post_merge_checks=True, workflow_grant=grant), admin, status)
+    api(endpoint + '/dispatch', dict(workflow_grant=approval), admin, 400)
+    api(endpoint + '/jobs', dict(workflow=workflow, trust_level='postsubmit'), admin, 400)
+    for bad in [dict(revision='0'*40), dict(branch='other'), dict(path='../bad'), dict(bindings=[]),
+                *(dict(bindings=[dict(binding, **{field: 'other'})]) for field in binding)]:
+        submit(dict(approval, **bad), 409)
+    assert api(endpoint, token=admin)['state'] == 'Created'
     page = admin_page.context.new_page()
     page.goto(base + '/#/run/' + run)
     toggle = page.get_by_role('checkbox', name=m['postMergeChecks'])
     expect(toggle).not_to_be_checked()
     toggle.check()
+    panel = page.get_by_role('region', name=m['grantTitle'])
+    choice = panel.get_by_role('combobox')
+    expect(choice).to_have_value('')
+    choice.select_option(path)
+    confirm = panel.get_by_role('checkbox', name=m['grantConfirm'])
+    expect(confirm).not_to_be_checked()
+    dispatch = page.get_by_role('button', name=m['dispatchAgent'])
+    expect(dispatch).to_be_disabled()
+    confirm.check()
+    expect(dispatch).to_be_enabled()
+    toggle.uncheck()
+    toggle.check()
+    expect(choice).to_have_value('')
+    choice.select_option(path)
+    expect(confirm).not_to_be_checked()
+    confirm.check()
+    saved = api(vault, dict(key, value=secrets.token_hex(30), expected_revision=saved['revision']), admin)
+    submit(approval, 409)
+    binding['revision'] = saved['revision']
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(choice).to_have_value('')
+    choice.select_option(path)
+    expect(panel).to_contain_text(saved['revision'][-12:])
+    expect(confirm).not_to_be_checked()
+    confirm.check()
     for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         page.set_viewport_size(dict(width=width, height=812))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         expect(page.get_by_role('checkbox', name=messages['postMergeChecks'])).to_be_checked()
+        region = page.get_by_role('region', name=messages['grantTitle'])
+        expect(region.get_by_role('checkbox', name=messages['grantConfirm'])).to_be_checked()
+        expect(region).to_contain_text('CHECK_KEY ← MERGE_KEY')
+        expect(region).to_contain_text(messages['grantWaiting'])
+        assert key['value'] not in page.content()
         expect(page.get_by_role('checkbox', name=messages['autoChecks'])).not_to_be_checked()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     with page.expect_response(base + '/api/v1/' + endpoint + '/dispatch') as accepted:
         page.get_by_role('button', name=m['dispatchAgent']).click()
-    assert accepted.value.status == 202 and accepted.value.request.post_data_json == dict(auto_checks=False, post_merge_checks=True)
+    assert accepted.value.status == 202 and accepted.value.request.post_data_json == dict(auto_checks=False, post_merge_checks=True, workflow_grant=approval)
     branch = 'agent/' + run
     (work / path).write_text(workflow.replace('original', 'replacement'), encoding='utf8')
     git('commit', '-qam', 'Update workflow')
@@ -1066,19 +1114,57 @@ def check_post_merge(directory, base, admin_page, admin, user, task):
         expect(check).to_contain_text(merge[:8], timeout=20000)
         check.click()
         expect(page.locator('code').filter(has_text=merge)).to_be_visible()
+        expect(panel).to_contain_text(m['grantUnused'])
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         page.close()
         result = api(endpoint + '/jobs', token=admin)
         assert result['post_merge_discovery'] == 'matched'
         job, = result['items']
         assert job['merge_oid'] == merge and job['trust_level'] == 'postsubmit'
+        assert db.execute('SELECT count(*) FROM workflow_grants WHERE run_id=?', (run,)).fetchone() == (1,)
+        assert db.execute('SELECT count(*) FROM trusted_jobs WHERE job_id=?', (job['id'],)).fetchone() == (0,)
+        assert 'CHECK_KEY' not in json.dumps(job)
         assert job['workflow_name'] == path and 'original' in job['commands'] and 'replacement' not in job['commands']
         assert json.loads(job['commands'])[:2] == [['__jewel_checkout__', 'main', '', 'pinned'], ['git', 'checkout', '--detach', merge]]
         assert api(endpoint + '/jobs', token=user) == dict(items=[])
         assert not api(url + '/checks', token=admin)['items']
         api('jobs/' + job['id'] + '/execute', dict(argv=['true']), admin, 409)
         api('jobs/' + job['id'] + '/logs', token=user, status=403)
-    print('Post-merge workflow: admin opt-in, target definition, deleted source, advanced main, exact commit and mobile receipt OK')
+    # A new Run sees the advanced target. Revoke before the merge, without
+    # relying on the tip staying fixed or removing the shared vault entry.
+    other = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    endpoint = 'runs/' + other
+    pin = dict(path=path, branch='main', revision=git('rev-parse', 'HEAD'))
+    submit(dict(pin, bindings=[binding]), 202)
+    revoke = endpoint + '/workflow-grant/revoke'
+    history = endpoint + '/jobs?limit=25'
+    for actor in (user, fixture['STATIC']):
+        assert 'workflow_grant' not in api(history, token=actor)
+        api(revoke, pin, actor, 403)
+    for bad in (dict(branch='other'), dict(path='other'), dict(revision=target)):
+        api(revoke, dict(pin, **bad), admin, 409)
+    assert api(history, token=admin)['workflow_grant'] == dict(pin, attached=False, revoked=False)
+    page = admin_page.context.new_page()
+    page.set_viewport_size(dict(width=360, height=800))
+    page.goto(base + '/#/run/' + other)
+    panel = page.get_by_role('region', name=m['grantTitle'])
+    button = panel.get_by_role('button', name=m['grantRevoke'])
+    page.once('dialog', lambda d: d.dismiss())
+    button.click()
+    assert not api(history, token=admin)['workflow_grant']['revoked']
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(base + '/api/v1/' + revoke) as revoked:
+        button.click()
+    assert revoked.value.status == 200 and revoked.value.request.post_data_json == pin
+    expect(panel).to_contain_text(m['grantRevoked'])
+    expect(button).to_have_count(0)
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.close()
+    api(revoke, pin, admin, 409)
+    assert api(history, token=admin)['workflow_grant']['revoked']
+    assert not api(f'runs/{run}/jobs?limit=25', token=admin)['workflow_grant']['revoked']
+    api(vault + '/' + saved['revision'] + '/remove', {}, admin)
+    print('Post-merge workflow: trilingual grant, stale and forged grants refused, edited workflow stripped, exact commit and mobile receipt OK')
 
 
 def check_manual_workflow(directory, base, member, admin, user, manager, task, permissions, grant, alice, admin_page):

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Keep the dispatch reserved until its SSH session is closed and the exact Git
 //! publication is accounted for. Never publish a second time during recovery.
+use super::workflow_values::PostMerge;
 use super::{CreateJobInput, Store, StoreError};
 use jewel_core::RunState;
 use serde_json::json;
@@ -244,15 +245,17 @@ impl Store {
             .await
     }
 
-    pub async fn dispatch_agent(
+    pub async fn dispatch_agent<'a>(
         &self,
         run: &str,
         actor: &str,
         delegated: bool,
         auto_checks: bool,
-        post_merge_checks: bool,
+        post_merge: impl Into<PostMerge<'a>>,
         checks: Option<RunChecks<'_>>,
     ) -> Result<(), StoreError> {
+        let post_merge = post_merge.into();
+        let post_merge_checks = !matches!(post_merge, PostMerge::Off);
         if delegated && post_merge_checks {
             return Err(StoreError::Forbidden);
         }
@@ -309,6 +312,9 @@ impl Store {
                 != 1
         {
             return Err(StoreError::Forbidden);
+        }
+        if let PostMerge::Trusted(approval) = post_merge {
+            approval.grant(&mut tx, run, actor).await?;
         }
         if let Some(plan) = &checks {
             let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.kind='human' AND (? OR u.is_superadmin))")

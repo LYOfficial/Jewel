@@ -84,6 +84,33 @@ cp -R scripts/demo-service/.github "$demo_dir/"
 # Only the rework adds the test. The first publication may be superseded by
 # its reviewer before discovery; neither timing may create an extra graph.
 sed -i "s|\*\*/\*.py|test_health.py|" "$demo_dir/.github/workflows/ci.yml"
+# Only the dependency report requests credentials. All other triggers exercise
+# the very same definition without any bindings.
+sed -i '/^  report:/,$d' "$demo_dir/.github/workflows/ci.yml"
+cat >> "$demo_dir/.github/workflows/ci.yml" <<'YAML'
+  report:
+    needs: verify
+    runs-on: linux
+    secrets:
+      REPORT_KEY: ${{ secrets.REPORT_KEY }}
+      REPORT_ZONE: ${{ vars.ZONE }}
+      REPORT_MARK: ${{ secrets.MARK }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          set -eu
+          if test -n "${REPORT_KEY:-}"; then
+            test "$REPORT_ZONE" = west && test "$REPORT_MARK" = '~' || exit 2
+            test "$JEWEL_JOB_ATTEMPT" = 2 || exit 3
+            git rev-parse HEAD
+            python3 -I -c 'import os,time,sys; k=os.environ["REPORT_KEY"]; assert len(k)==64; print(k[:14],end="",flush=True); time.sleep(.7); print(k[14:]); print(os.environ["REPORT_ZONE"],os.environ["REPORT_MARK"],file=sys.stderr)'
+            echo trusted-report
+          else
+            test -z "${REPORT_ZONE+x}${REPORT_MARK+x}${REPORT_KEY+x}"
+            echo unprivileged-report
+          fi
+          echo both-checks-passed
+YAML
 # Exercise bandwidth pacing on incompressible bytes and compression on the tail.
 python3 -c 'import pathlib,sys,hashlib; pathlib.Path(sys.argv[1]).write_bytes(hashlib.shake_256(b"relay").digest(256*1024) + b"relay fixture\n" * 30000)' "$demo_dir/relay.txt"
 git -C "$demo_dir" init -q -b main
@@ -186,6 +213,12 @@ wait_release() {
   printf '%s\n' "$result"
 }
 bind_release "$run_id"
+export DEMO_REPORT_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+printf '%s\n' "$session" | python3 -c 'import sys,json,os,urllib.request as u
+base,repo,org=sys.argv[1:]; session=sys.stdin.readline().strip()
+for scope,kind,name,value in [("instance","secret","MARK","~"),("instance","variable","ZONE","east"),("organization:"+org,"variable","ZONE","west"),("repository:"+repo,"secret","REPORT_KEY",os.environ["DEMO_REPORT_KEY"])]:
+    req=u.Request(base+"/api/v1/admin/workflow-values/"+scope,json.dumps(dict(kind=kind,name=name,value=value)).encode(),{"Authorization":"Bearer "+session,"Content-Type":"application/json"})
+    with u.urlopen(req,timeout=10) as response: assert json.load(response)["scope"]==scope' "$BASE_URL" "$(printf '%s' "$repo" | json_field '["repository"]["id"]')" "$(printf '%s' "$org" | json_field '["id"]')"
 base=$(git -C "$demo_dir" rev-parse HEAD)
 dispatch() {
   run_api="$BASE_URL/api/v1/runs/$1"
@@ -193,7 +226,11 @@ dispatch() {
     baseline=$(curl -fsS -H "Authorization: Bearer $session" "$run_api/workflows?event=jewel.run" | python3 -c 'import json,sys
 v=json.load(sys.stdin); assert v.pop("items")==[dict(path=".github/workflows/ci.yml",jobs=3)] and v==dict(branch="main",revision=sys.argv[1]),v
 print(json.dumps(dict(auto_checks=True,post_merge_checks=True,run_checks=v)))' "$base")
-    curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$baseline" "$run_api/dispatch"
+    approval=$(curl -fsS -H "Authorization: Bearer $session" "$run_api/workflow-grant" | python3 -c 'import json,sys
+v=json.load(sys.stdin); item,=v.pop("items"); data=json.loads(sys.argv[1]); assert data["run_checks"]==v
+assert [b["scope"].split(":")[0] for b in item["bindings"]]==["repository","instance","organization"]
+print(json.dumps(dict(data,workflow_grant=dict(v,**item))))' "$baseline")
+    curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$approval" "$run_api/dispatch"
   elif [ "${2:-}" = checks ]; then
     curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d '{"auto_checks":true}' "$run_api/dispatch"
   else
@@ -335,7 +372,7 @@ wait_job() {
     api_curl -fsS "$job_api/logs" >&2
     fail "${LINENO:-1}"
   done
-  test "$(printf '%s' "$job" | json_field '["runner_server_id"]')" = "$worker_id"
+  test "$(printf '%s' "$job" | json_field '["runner_server_id"]')" = "${2:-$worker_id}"
 }
 wait_job
 api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
@@ -371,6 +408,7 @@ for index in 0 1 2; do
 out="".join(x["content"] for x in json.load(sys.stdin)["items"])
 tokens=["first-check-passed","second-check-passed","both-checks-passed"]
 assert [k for k in tokens if k in out]==[tokens[int(sys.argv[1])]],out
+if sys.argv[1]=="2": assert "unprivileged-report" in out and "trusted-report" not in out
 if sys.argv[1]!="2": assert sys.argv[2] in out and "sandbox-verified" in out,out' "$index" "$source"
 done
 check_matrix_results() {
@@ -505,7 +543,7 @@ check_service() {
 check_service
 
 # The same definition ran before merge. Its second graph must be independent,
-# secret-free and pinned to the actual merge, not the reviewed source.
+# pinned to the actual merge. Only its explicitly granted report is privileged.
 jobs=$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/jobs" | python3 -c 'import json,sys
 v=json.load(sys.stdin); assert v.get("post_merge_discovery")=="matched",v
 rows=[j for j in v["items"] if j.get("merge_oid")]
@@ -513,14 +551,23 @@ assert len(rows)==3 and all(j["merge_oid"]==sys.argv[1] and j["trust_level"]=="p
 assert sum(bool(json.loads(j["needs"])) for j in rows)==1
 print(json.dumps(dict(items=sorted(rows,key=lambda j:bool(json.loads(j["needs"])) ))))' "$revision")
 for index in 0 1 2; do
-  wait_job "$index"
+  if [ "$index" = 2 ]; then
+    wait_job "$index" "$trusted_id"
+    test "$(printf '%s' "$job" | json_field '["attempts"]')" = 2
+    api_curl -fsS "$job_api/logs" | python3 -c 'import json,os,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+key=os.environ["DEMO_REPORT_KEY"]
+assert "trusted-report" in out and out.count("[REDACTED]")==3 and key[:14] not in out and key[14:] not in out and "west" not in out'
+  else
+    wait_job "$index"
+  fi
   test "$(printf '%s' "$job" | json_field '["merge_oid"]')" = "$revision"
   api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
 out="".join(x["content"] for x in json.load(sys.stdin)["items"])
 assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$revision" "$index"
 done
 check_matrix_results
-echo "jewel.merged: verified independent SSH matrix and dependent report on $revision"
+echo "jewel.merged: standard SSH matrix, dedicated trusted report, three scopes, retry and split masking on $revision"
 
 manual_api="$BASE_URL/api/v1/runs/$run_id/workflows"
 manual=$(curl -fsS -H "Authorization: Bearer $session" "$manual_api" | python3 -c 'import json,secrets,sys

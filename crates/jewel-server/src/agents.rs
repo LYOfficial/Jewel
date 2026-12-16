@@ -23,6 +23,7 @@ pub(super) mod workspace;
 pub(super) struct DispatchOptions {
     auto_checks: bool,
     post_merge_checks: bool,
+    workflow_grant: Option<jewel_store::workflow_values::Approval>,
     run_checks: Option<workflow_dispatch::RunTarget>,
 }
 
@@ -42,6 +43,16 @@ pub(super) async fn dispatch(
         Json::<DispatchOptions>::from_bytes(&body)
             .map_err(IntoResponse::into_response)?
             .0
+    };
+    use jewel_store::workflow_values::PostMerge;
+    let post_merge = if let Some(approval) = &options.workflow_grant {
+        if !options.post_merge_checks {
+            return Err(StatusCode::BAD_REQUEST.into_response());
+        }
+        workflow_values::verify(&store, &id, &auth, approval).await?;
+        PostMerge::Trusted(approval)
+    } else {
+        PostMerge::from(options.post_merge_checks)
     };
     let batches = if let Some(target) = &options.run_checks {
         workflow_dispatch::run_graphs(&store, &id, &auth, target).await?
@@ -65,7 +76,7 @@ pub(super) async fn dispatch(
             &actor.user.id,
             !actor.is_superadmin,
             options.auto_checks,
-            options.post_merge_checks,
+            post_merge,
             checks,
         )
         .await

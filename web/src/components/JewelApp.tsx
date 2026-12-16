@@ -110,6 +110,7 @@ type Probe = {
     bubblewrap: boolean;
     job_sandbox?: number;
     job_deadline?: number;
+    job_env_pipe?: number;
   };
   link: { rtt_us: number; bytes_per_second: number } | null;
 };
@@ -154,6 +155,7 @@ type RunTakeover = {
   workspace_attempt?: string;
 };
 type Job = {
+  trusted?: boolean;
   id: string;
   merge_oid?: string;
   dispatch_oid?: string;
@@ -186,6 +188,7 @@ type Job = {
 };
 type JobList = { items: Job[] };
 type JobPage = JobList & {
+  workflow_grant?: WorkflowTarget & { path: string; revoked: boolean; attached: boolean };
   post_merge_discovery?: string;
   counts: Record<string, number>;
   workers: string[];
@@ -1218,6 +1221,13 @@ type WorkflowTarget = {
 type WorkflowPreview = WorkflowTarget & {
   items: { path: string; jobs?: number; reason?: string }[];
 };
+type WorkflowGrant = WorkflowTarget & {
+  path: string;
+  bindings: { job: string; env: string; kind: string; name: string; scope: string; revision: string }[];
+};
+type GrantPreview = WorkflowTarget & {
+  items: { path: string; bindings?: WorkflowGrant["bindings"]; reason?: string }[];
+};
 
 type SchedulePreview = WorkflowTarget & {
   unavailable?: boolean;
@@ -1687,6 +1697,68 @@ function ManualWorkflows({ api, run, refresh }: { api: Api; run: string; refresh
   );
 }
 
+function GrantReceipt({
+  api,
+  run,
+  receipt,
+  discovery,
+  refresh,
+}: {
+  api: Api;
+  run: string;
+  receipt: NonNullable<JobPage["workflow_grant"]>;
+  discovery?: string;
+  refresh: () => void;
+}) {
+  const { tr } = useLanguage();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const { branch, path, revision, revoked, attached } = receipt;
+  const unused = !!discovery && discovery !== "pending" && !attached;
+  async function revoke() {
+    if (busy || !window.confirm(tr("grantRevokeConfirm", path))) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      await api(`/api/v1/runs/${encodeURIComponent(run)}/workflow-grant/revoke`, {
+        method: "POST",
+        body: JSON.stringify({ branch, revision, path }),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  }
+  return (
+    <section
+      aria-label={tr("grantTitle")}
+      className="j-divider flex flex-wrap items-center justify-between gap-2 border-t px-[18px] py-3 text-[13px] [overflow-wrap:anywhere]"
+    >
+      <div className="min-w-0">
+        <strong>
+          {tr("grantTitle")} · {revoked ? tr("grantRevoked") : unused ? tr("grantUnused") : tr("hasAccess")}
+        </strong>
+        <code className="j-muted block text-xs">
+          {path} · {branch} @ {revision.slice(0, 10)}
+        </code>
+      </div>
+      {!revoked && !unused && (
+        <button
+          className="j-btn j-btn-sm j-btn-danger max-[820px]:min-h-11"
+          disabled={busy}
+          onClick={() => void revoke()}
+        >
+          {tr("grantRevoke")}
+        </button>
+      )}
+      {failed && !revoked && <p role="alert">{tr("jobUnconfirmed")}</p>}
+    </section>
+  );
+}
+
 function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () => Promise<void> }) {
   const { tr } = useLanguage();
   const [busy, setBusy] = useState(false);
@@ -1981,7 +2053,14 @@ function WorkflowJobs({
                         <span>{tr("workflowEnd", time(new Date(job.workflow_deadline * 1000).toISOString()))}</span>
                       </p>
                     )}
-                    <JobControls job={job} api={api} refresh={refresh} />
+                    {job.trusted && (
+                      <p className="j-muted mt-2 text-xs">
+                        {tr("trustedWorker")} · {tr("grantTitle")}
+                      </p>
+                    )}
+                    {!(job.trusted && page?.workflow_grant?.revoked) && (
+                      <JobControls job={job} api={api} refresh={refresh} />
+                    )}
                     <StreamNotice state={stream} />
                     {logs.length ? (
                       <VirtualLog
@@ -2680,6 +2759,7 @@ function RunDetailPage({
     autoChecks?: boolean,
     postMergeChecks?: boolean,
     target?: WorkflowTarget,
+    grant?: WorkflowGrant,
   ) => Promise<void>;
   refreshTakeover: () => Promise<void>;
   initialJob: string;
@@ -2756,6 +2836,30 @@ function RunDetailPage({
       ? { branch: baseline.value.branch, revision: baseline.value.revision }
       : undefined;
   const [postMergeChecks, setPostMergeChecks] = useState(false);
+  const [grantVersion, reloadGrants] = useState(0);
+  const [grantPath, setGrantPath] = useState("");
+  const [confirmedGrant, confirmGrant] = useState<WorkflowGrant>();
+  function resetGrant(path = "") {
+    setGrantPath(path);
+    confirmGrant(undefined);
+  }
+  const showGrants = canDispatch && admin && postMergeChecks;
+  const trustedReady = data.servers.some(
+    (s) =>
+      s.role === "trusted" &&
+      s.status === "ready" &&
+      !!s.host_key_confirmed &&
+      s.last_probe?.node.job_env_pipe === 1 &&
+      s.last_probe.node.job_deadline === 1 &&
+      s.last_probe.node.job_sandbox === 1,
+  );
+  const grants = useResource<GrantPreview>(
+    api,
+    showGrants ? `/api/v1/runs/${encodeURIComponent(run.id)}/workflow-grant` : undefined,
+    grantVersion,
+  );
+  const bindings = grants.value?.items.find((item) => item.path === grantPath)?.bindings;
+  const grant = showGrants && confirmedGrant?.bindings === bindings ? confirmedGrant : undefined;
   const canControl = run.can_control && !terminal && run.state !== "Merged";
   const canCancel = canControl && !takeoverActive;
   const canPause =
@@ -2861,7 +2965,11 @@ function RunDetailPage({
                         className="size-4 shrink-0 accent-[var(--brand)]"
                         checked={postMergeChecks}
                         disabled={busy}
-                        onChange={(e) => setPostMergeChecks(e.target.checked)}
+                        onChange={(e) => {
+                          setPostMergeChecks(e.target.checked);
+                          resetGrant();
+                          reloadGrants((v) => v + 1);
+                        }}
                       />
                       {tr("postMergeChecks")}
                     </label>
@@ -2869,9 +2977,9 @@ function RunDetailPage({
                 </div>
                 <button
                   className="j-btn j-btn-sm j-btn-primary"
-                  disabled={busy || (runChecks && !target)}
+                  disabled={busy || (runChecks && !target) || (!!grantPath && !grant)}
                   onClick={() =>
-                    act(() => onTransition(run.id, "dispatch", autoChecks, admin && postMergeChecks, target))
+                    act(() => onTransition(run.id, "dispatch", autoChecks, admin && postMergeChecks, target, grant))
                   }
                 >
                   {tr("dispatchAgent")}
@@ -2932,6 +3040,100 @@ function RunDetailPage({
             )}
           </div>
         </div>
+        {showGrants && (
+          <section
+            className="j-divider mt-3 min-w-0 space-y-2 border-t pt-3 text-sm [overflow-wrap:anywhere]"
+            aria-label={tr("grantTitle")}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <strong>{tr("grantTitle")}</strong>
+              <button
+                className="j-btn j-btn-sm shrink-0 max-[820px]:min-h-11"
+                disabled={busy || (!grants.value && !grants.error)}
+                onClick={() => {
+                  resetGrant();
+                  reloadGrants((v) => v + 1);
+                }}
+              >
+                <Icon name="rotate" size={15} />
+                {tr("refresh")}
+              </button>
+            </div>
+            {grants.error ? (
+              <p role="alert">{grants.status === 404 ? tr("workflowNoBranch") : grants.error}</p>
+            ) : !grants.value ? (
+              <p role="status">{tr("loadingDetails")}</p>
+            ) : !grants.value.items.length ? (
+              <p className="j-muted">{tr("grantEmpty")}</p>
+            ) : (
+              <>
+                <select
+                  aria-label={tr("grantTitle")}
+                  className="j-input w-full min-w-0 max-w-full max-[820px]:min-h-11"
+                  value={grantPath}
+                  disabled={busy || !window.isSecureContext}
+                  onChange={(e) => resetGrant(e.target.value)}
+                >
+                  <option value="">{tr("grantNone")}</option>
+                  {grants.value.items.map((item) => (
+                    <option key={item.path} value={item.path} disabled={!item.bindings}>
+                      {item.path}
+                      {!item.bindings && ` · ${tr("grantUnavailable")}`}
+                    </option>
+                  ))}
+                </select>
+                {!window.isSecureContext && <p className="j-muted">{tr("workflowHttps")}</p>}
+                {bindings && (
+                  <>
+                    <code className="block text-xs">
+                      {grants.value.branch} · {grants.value.revision}
+                    </code>
+                    <ul className="max-h-56 space-y-2 overflow-y-auto" tabIndex={0} aria-label={tr("workflowValues")}>
+                      {bindings.map((b) => (
+                        <li key={`${b.job}:${b.env}`}>
+                          <code>
+                            {b.job} · {b.env} ← {b.name}
+                          </code>
+                          <span className="j-muted block text-xs">
+                            {tr(b.kind === "secret" ? "workflowSecret" : "workflowVariable")} ·{" "}
+                            {term(b.scope.split(":")[0])} · <code title={b.revision}>{b.revision.slice(-12)}</code>
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="j-muted">{tr("grantPolicy")}</p>
+                    {!trustedReady && (
+                      <p role="status" className="j-muted">
+                        {tr("grantWaiting")}
+                      </p>
+                    )}
+                    <label className="flex min-h-11 cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        className="size-4 shrink-0 accent-[var(--brand)]"
+                        disabled={busy}
+                        checked={!!grant}
+                        onChange={(e) =>
+                          confirmGrant(
+                            e.target.checked && grants.value
+                              ? {
+                                  branch: grants.value.branch,
+                                  revision: grants.value.revision,
+                                  path: grantPath,
+                                  bindings,
+                                }
+                              : undefined,
+                          )
+                        }
+                      />
+                      {tr("grantConfirm")}
+                    </label>
+                  </>
+                )}
+              </>
+            )}
+          </section>
+        )}
         {canDispatch && runChecks && (
           <section
             className="j-run-baseline j-divider mt-3 space-y-2 border-t pt-3 text-sm [overflow-wrap:anywhere]"
@@ -3129,6 +3331,20 @@ function RunDetailPage({
           </p>
         )}
       <WorkflowJobs key={initialJob} history={history} api={api} initial={initialJob} refresh={refreshTakeover}>
+        {admin && history.page?.workflow_grant && (
+          <GrantReceipt
+            api={api}
+            run={run.id}
+            receipt={history.page.workflow_grant}
+            discovery={history.page.post_merge_discovery}
+            refresh={history.retry}
+          />
+        )}
+        {admin && !trustedReady && history.page?.items.some((j) => j.trusted && j.state === "queued") && (
+          <p role="status" className="j-muted px-[18px] py-3 text-sm">
+            {tr("grantWaiting")}
+          </p>
+        )}
         {(admin || workers.length > 0) && <ManualWorkflows api={api} run={run.id} refresh={refreshTakeover} />}
         {admin && <WorkflowSchedules api={api} run={run.id} />}
         {admin && <PushWorkflows api={api} run={run.id} />}
@@ -5017,6 +5233,7 @@ function ServerCard({
                     ["Bubblewrap", result.node.bubblewrap],
                     [tr("nodeSandbox"), result.node.job_sandbox === 1],
                     [tr("nodeDeadline"), result.node.job_deadline === 1],
+                    [tr("nodeEnvPipe"), result.node.job_env_pipe === 1],
                     [tr("nodeUserNamespace"), result.node.user_namespace],
                     [tr("nodeSystemdUser"), result.node.systemd_user],
                   ] as const
@@ -6768,6 +6985,7 @@ function Application() {
     autoChecks = false,
     postMergeChecks = false,
     target?: WorkflowTarget,
+    grant?: WorkflowGrant,
   ) => {
     try {
       if (state === "Cancelled" && !window.confirm(tr("cancelThisRunThisCannotBeUndone"))) return;
@@ -6778,6 +6996,7 @@ function Application() {
             auto_checks: autoChecks,
             post_merge_checks: postMergeChecks || undefined,
             run_checks: target,
+            workflow_grant: grant,
           }),
         });
       else

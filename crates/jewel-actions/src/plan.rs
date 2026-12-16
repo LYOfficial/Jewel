@@ -254,6 +254,33 @@ mod tests {
     }
 
     #[test]
+    fn vault_references_never_expand_into_ordinary_plans() {
+        let yaml = "on: [pull_request, jewel.merged]\njobs:\n  report:\n    secrets:\n      KEY: ${{ secrets.TOKEN }}\n      FLAG: ${{vars.RELEASE}}\n    steps: [{run: echo done}]";
+        let workflow = parse_workflow(yaml).unwrap();
+        assert_eq!(
+            workflow.jobs["report"]
+                .bindings("report", &workflow)
+                .unwrap(),
+            [("FLAG", "variable", "RELEASE"), ("KEY", "secret", "TOKEN")]
+        );
+        let jobs = plan(yaml).unwrap();
+        assert!(jobs[0].env.is_empty() && jobs[0].command_env[0].is_empty());
+        for invalid in [
+            "plain",
+            "${{ secrets.lower }}",
+            "${{ secrets.JEWEL_BAD }}",
+            "${{ matrix.key }}",
+            "${{ secrets.TOKEN }}tail",
+        ] {
+            assert!(plan(&yaml.replace("${{ secrets.TOKEN }}", invalid)).is_err());
+        }
+        assert!(plan(&yaml.replace(", jewel.merged", "")).is_err());
+        assert!(
+            plan(&yaml.replace("run: echo done", "env: {KEY: shadow}, run: echo done")).is_err()
+        );
+    }
+
+    #[test]
     fn job_and_workflow_timeouts_are_bounded_before_expansion() {
         let yaml = "timeout-minutes: 60\njobs:\n  build: {timeout-minutes: 2, matrix: {n: [1, 2]}, steps: [{run: echo ok}]}\n  report: {needs: build, steps: [{run: echo done}]}";
         let workflow = parse_workflow(yaml).unwrap();

@@ -177,6 +177,7 @@ pub struct PendingCheck {
 pub struct MergeCheck {
     pub attempt: String,
     pub oid: String,
+    pub workflow_changed: bool,
 }
 
 #[derive(Serialize)]
@@ -373,6 +374,25 @@ impl CheckSource {
         };
         if inserted.rows_affected() != 1 {
             return Err(StoreError::Conflict);
+        }
+        if let Some(merge) = self.merge.as_ref().filter(|m| !m.workflow_changed) {
+            let job = instance.split('[').next().unwrap_or_default();
+            // A grant is scoped to exactly one initial target commit, workflow
+            // and run. A changed target or workflow always runs without values.
+            sqlx::query(
+                "INSERT INTO trusted_jobs(job_id,run_id,job,attempt,source_oid,merge_oid)
+                SELECT j.id,j.run_id,?1,?2,?3,?4 FROM jobs j JOIN live_workflow_grants g USING(run_id)
+                WHERE j.id=?5 AND g.revision=?6 AND g.path=j.workflow_name
+                AND EXISTS(SELECT 1 FROM workflow_bindings b WHERE b.run_id=j.run_id AND b.job=?1)",
+            )
+            .bind(job)
+            .bind(&merge.attempt)
+            .bind(&self.source_oid)
+            .bind(&merge.oid)
+            .bind(id)
+            .bind(&self.target_oid)
+            .execute(&mut **tx)
+            .await?;
         }
         Ok(())
     }

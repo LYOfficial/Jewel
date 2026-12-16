@@ -8,13 +8,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+mod trusted;
+pub use trusted::{Approval, Binding, PostMerge, Reference};
+
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::query("CREATE TABLE IF NOT EXISTS workflow_values (
         scope TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('secret','variable')), name TEXT NOT NULL,
         revision TEXT NOT NULL UNIQUE, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         wrapped_key BLOB NOT NULL, ciphertext BLOB NOT NULL, PRIMARY KEY(scope,kind,name))")
         .execute(pool).await?;
-    Ok(())
+    trusted::migrate(pool).await
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -128,13 +131,7 @@ impl Store {
             expected_revision,
         } = input;
         if !matches!(kind.as_str(), "secret" | "variable")
-            || name.is_empty()
-            || name.len() > 64
-            || name.starts_with(|c: char| c.is_ascii_digit())
-            || name.starts_with("JEWEL_")
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+            || !jewel_core::workflow_value_name(name)
             || value.is_empty()
             || value.len() > 4096
             || value.contains(['\0', '\r', '\n'])

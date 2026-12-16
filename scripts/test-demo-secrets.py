@@ -26,6 +26,7 @@ def main(base):
         'coder': b'demo-secret', 'reviewer': b'review-fixture',
         'worker login': os.environ['DEMO_WORKER_PASSWORD'].encode(),
         'key passphrase': os.environ['DEMO_KEY_PHRASE'].encode(),
+        'workflow key': os.environ['DEMO_REPORT_KEY'].encode(),
     }
     formats = {
         'TLS key': b'-----BEGIN PRIVATE KEY-----', 'ACME account': b'key_pkcs8',
@@ -105,7 +106,7 @@ def main(base):
                     check(service, archive.extractfile(entry).read(), executable=entry.name == binary)
         compose('exec', '-T', service, 'test', '!', '-e', '/home/jewel/.docker/config.json')
     print(f'No plaintext demo keys: {requests} API responses, {logs} log rows, '
-          f'{checkpoints} checkpoints, service logs, SQLite/WAL and worker/deploy state OK')
+          f'{checkpoints} checkpoints, service logs, SQLite/WAL and worker/trusted/deploy state OK')
 
 
 if __name__ == '__main__':

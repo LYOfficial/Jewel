@@ -901,7 +901,7 @@ impl Store {
         guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
         // Rank only eligible workers. The region is a preference, never a requirement.
-        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v8 AS SELECT j.id,
+        sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v9 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need
                 LEFT JOIN jobs dep ON dep.run_id=j.run_id AND dep.workflow_name=j.workflow_name
                 AND (dep.job_key=need.value OR instr(dep.job_key, need.value || '[')=1)
@@ -910,7 +910,10 @@ impl Store {
                 LEFT JOIN server_probes probe ON probe.server_id=s.id
                 LEFT JOIN run_releases b ON b.run_id=j.run_id
                 LEFT JOIN servers target ON target.id=b.server_id
-                WHERE s.role='worker' AND s.status='ready' AND s.host_key_confirmed=1
+                WHERE ((x.job_id IS NULL AND s.role='worker') OR (x.job_id IS NOT NULL
+                    AND EXISTS(SELECT 1 FROM live_trusted_jobs l WHERE l.job_id=j.id)
+                    AND EXISTS(SELECT 1 FROM trusted_nodes n WHERE n.id=s.id)))
+                AND s.status='ready' AND s.host_key_confirmed=1
                 AND json_type(probe.last_probe,'$.node.job_sandbox')='integer'
                 AND json_extract(probe.last_probe,'$.node.job_sandbox')=1
                 AND json_type(probe.last_probe,'$.node.job_deadline')='integer'
@@ -922,10 +925,18 @@ impl Store {
                 GROUP BY s.id HAVING COUNT(active.id) + (SELECT coalesce(sum(slots),0) FROM worker_slots a WHERE a.worker=s.id) < s.capacity
                 ORDER BY coalesce(nullif(trim(target.region),'')=trim(s.region) COLLATE NOCASE,0) DESC,
                     COUNT(active.id),s.id LIMIT 1) AS worker
-            FROM jobs j WHERE j.state='queued' AND j.attempts<j.max_attempts").execute(&pool).await?;
+            FROM jobs j LEFT JOIN trusted_jobs x ON x.job_id=j.id WHERE j.state='queued' AND j.attempts<j.max_attempts").execute(&pool).await?;
         sqlx::query("CREATE TRIGGER IF NOT EXISTS end_job_checkout AFTER UPDATE OF state ON jobs WHEN NEW.state <> 'running' BEGIN DELETE FROM job_tokens WHERE job_id=NEW.id; END").execute(&pool).await?;
-        sqlx::query("CREATE VIEW IF NOT EXISTS active_job_attempts AS SELECT * FROM authorized_jobs WHERE state='running' AND attempt_deadline>unixepoch() AND workflow_deadline>unixepoch()")
-            .execute(&pool).await?;
+        // Upgrade the existing view atomically. Log writes, checkout token use
+        // and each execution poll must all observe the same live authorization.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::raw_sql("DROP VIEW IF EXISTS active_job_attempts;
+            CREATE VIEW active_job_attempts AS SELECT j.* FROM authorized_jobs j
+            WHERE j.state='running' AND j.attempt_deadline>unixepoch() AND j.workflow_deadline>unixepoch()
+            AND (NOT EXISTS(SELECT 1 FROM trusted_jobs WHERE job_id=j.id) OR EXISTS(
+                SELECT 1 FROM live_trusted_jobs x JOIN trusted_nodes n ON n.id=j.runner_server_id WHERE x.job_id=j.id));")
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS unfinished_job_deadlines ON jobs(workflow_deadline,attempt_deadline) WHERE state IN ('queued','running')").execute(&pool).await?;
         sqlx::query("CREATE TRIGGER IF NOT EXISTS audit_job_timeout AFTER UPDATE OF state ON jobs
             WHEN OLD.state IN ('queued','running') AND NEW.state='failed' AND NEW.error IN ('workflow timeout','job timeout') BEGIN
@@ -2832,7 +2843,7 @@ impl Store {
     // Filter before LIMIT: an unavailable label or blocked dependency must not stall other jobs.
     pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT j.* FROM jobs j JOIN job_dispatch_v8 d ON d.id=j.id
+            "SELECT j.* FROM jobs j JOIN job_dispatch_v9 d ON d.id=j.id
              WHERE j.workflow_deadline>unixepoch() AND NOT d.blocked AND d.worker IS NOT NULL ORDER BY j.created_at,j.rowid LIMIT ?",
         )
         .bind(limit.clamp(1, 100))
@@ -2860,7 +2871,7 @@ impl Store {
             ));
         }
         let (blocked, worker): (bool, Option<String>) =
-            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v8 WHERE id=?")
+            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v9 WHERE id=?")
                 .bind(id)
                 .fetch_one(&mut *transaction)
                 .await?;
@@ -2885,7 +2896,7 @@ impl Store {
 
     pub async fn heartbeat_job(&self, id: &str, attempt: i64) -> Result<(), StoreError> {
         let result = sqlx::query(
-            "UPDATE jobs SET heartbeat_at = CURRENT_TIMESTAMP WHERE id = ? AND attempts=? AND state = 'running' AND attempt_deadline>unixepoch() AND workflow_deadline>unixepoch()",
+            "UPDATE jobs SET heartbeat_at = CURRENT_TIMESTAMP WHERE id = ? AND attempts=? AND EXISTS(SELECT 1 FROM active_job_attempts a WHERE a.id=jobs.id)",
         )
         .bind(id)
         .bind(attempt)
@@ -3160,7 +3171,7 @@ impl Store {
         let result = sqlx::query_as(
             "UPDATE jobs SET state = ?, state_version=state_version+1, error = ?, heartbeat_at = NULL, attempt_deadline=CASE WHEN ? <> 'queued' THEN attempt_deadline END,
                 finished_at = CASE WHEN ? IN ('succeeded', 'failed') THEN CURRENT_TIMESTAMP ELSE NULL END
-             WHERE id = ? AND attempts=? AND state = 'running' AND attempt_deadline>unixepoch() AND workflow_deadline>unixepoch() RETURNING *",
+             WHERE id = ? AND attempts=? AND EXISTS(SELECT 1 FROM active_job_attempts a WHERE a.id=jobs.id) RETURNING *",
         )
         .bind(state)
         .bind(error)
@@ -3178,11 +3189,12 @@ impl Store {
         self.expire_jobs().await?;
         let current = self.job(id).await?;
         if current.attempts == attempt
-            && current.state == "failed"
-            && matches!(
-                current.error.as_deref(),
-                Some("workflow timeout" | "job timeout")
-            )
+            && (current.state == "cancelled"
+                || (current.state == "failed"
+                    && matches!(
+                        current.error.as_deref(),
+                        Some("workflow timeout" | "job timeout" | "trusted job interrupted")
+                    )))
         {
             return Ok(current);
         }
@@ -3192,7 +3204,18 @@ impl Store {
     /// Expire even unclaimable jobs (no worker or blocked dependencies). A
     /// heartbeat does not extend either budget. Leaving running revokes checkout.
     pub async fn expire_jobs(&self) -> Result<u64, StoreError> {
-        Ok(sqlx::query("UPDATE jobs SET state='failed', heartbeat_at=NULL, finished_at=CURRENT_TIMESTAMP,
+        let revoked=sqlx::query("UPDATE jobs SET state='cancelled',heartbeat_at=NULL,finished_at=CURRENT_TIMESTAMP,error='workflow grant revoked'
+            WHERE state IN ('queued','running') AND EXISTS(SELECT 1 FROM trusted_jobs x WHERE x.job_id=jobs.id)
+            AND NOT EXISTS(SELECT 1 FROM live_trusted_jobs l WHERE l.job_id=jobs.id)")
+            .execute(&self.pool).await?.rows_affected();
+        // A lost capability fences the current attempt, not the grant. A later
+        // explicit retry must qualify again and can use a different trusted host.
+        let interrupted=sqlx::query("UPDATE jobs SET state='failed',heartbeat_at=NULL,finished_at=CURRENT_TIMESTAMP,error='trusted job interrupted'
+            WHERE state='running' AND workflow_deadline>unixepoch() AND attempt_deadline>unixepoch()
+            AND EXISTS(SELECT 1 FROM trusted_jobs x WHERE x.job_id=jobs.id)
+            AND NOT EXISTS(SELECT 1 FROM trusted_nodes n WHERE n.id=jobs.runner_server_id)")
+            .execute(&self.pool).await?.rows_affected();
+        Ok(revoked + interrupted + sqlx::query("UPDATE jobs SET state='failed', heartbeat_at=NULL, finished_at=CURRENT_TIMESTAMP,
                 error=CASE WHEN workflow_deadline<=unixepoch() THEN 'workflow timeout' ELSE 'job timeout' END
              WHERE state IN ('queued','running') AND (workflow_deadline<=unixepoch() OR (state='running' AND attempt_deadline<=unixepoch()))")
             .execute(&self.pool).await?.rows_affected())
@@ -3453,7 +3476,7 @@ impl Store {
             "UPDATE jobs SET state_version=state_version+(state<>?), state = ?, error = ?, heartbeat_at = CASE WHEN ? = 'running' THEN CURRENT_TIMESTAMP END,
                 finished_at = CASE WHEN ? IN ('succeeded', 'failed', 'cancelled') THEN CURRENT_TIMESTAMP END
              WHERE id = ? AND state=? AND attempts=? AND workflow_deadline>unixepoch()
-                AND (state='queued' OR attempt_deadline>unixepoch()) RETURNING *",
+                AND (state='queued' OR EXISTS(SELECT 1 FROM active_job_attempts a WHERE a.id=jobs.id)) RETURNING *",
         )
         .bind(state)
         .bind(state)
@@ -5825,9 +5848,62 @@ mod tests {
             ));
             assert_eq!(store.run("run").await?.state, "Created");
         }
-        store
-            .dispatch_agent("run", "admin", false, false, true, None)
-            .await?;
+        use workflow_values::{Approval, PostMerge, Reference, Write};
+        let master = MasterKey::generate();
+        let input = Write {
+            kind: "secret".into(),
+            name: "TOKEN".into(),
+            value: "测试值".into(),
+            expected_revision: None,
+        };
+        let refs = [Reference {
+            job: "test".into(),
+            env: "KEY".into(),
+            kind: input.kind.clone(),
+            name: input.name.clone(),
+        }];
+        let granted = with_request_actor("admin".into(), async {
+            store
+                .write_workflow_value("instance", &input, &master)
+                .await?;
+            let mut approval = Approval {
+                branch: "main".into(),
+                revision: "base".into(),
+                path: "ci.yml".into(),
+                bindings: store.preview_bindings("run", &refs).await?,
+            };
+            let granted = store
+                .write_workflow_value("repository:repo", &input, &master)
+                .await?;
+            assert!(matches!(
+                store
+                    .dispatch_agent(
+                        "run",
+                        "admin",
+                        false,
+                        false,
+                        PostMerge::Trusted(&approval),
+                        None
+                    )
+                    .await,
+                Err(StoreError::InvalidTransition(_))
+            ));
+            assert_eq!(store.run("run").await?.state, "Created");
+            approval.bindings = store.preview_bindings("run", &refs).await?;
+            assert_eq!(approval.bindings[0].revision, granted.revision);
+            store
+                .dispatch_agent(
+                    "run",
+                    "admin",
+                    false,
+                    false,
+                    PostMerge::Trusted(&approval),
+                    None,
+                )
+                .await?;
+            Ok::<_, StoreError>(granted)
+        })
+        .await?;
         let claim = store.claim_agent().await?.unwrap();
         publish_fixture(&store, &claim, "source", "checkpoint").await?;
         let pr = store.pull_requests().await?.pop().unwrap().id;
@@ -5890,6 +5966,7 @@ mod tests {
             merge: Some(MergeCheck {
                 attempt,
                 oid: "other".into(),
+                workflow_changed: false,
             }),
         };
         let jobs = [(
@@ -5907,7 +5984,7 @@ mod tests {
                 required_labels: "[]",
                 runner_server_id: None,
                 skipped: false,
-                max_attempts: 1,
+                max_attempts: 3,
                 timeout_minutes: 30,
                 workflow_timeout_minutes: 360,
             },
@@ -5921,7 +5998,7 @@ mod tests {
             Err(StoreError::Forbidden)
         ));
         check.merge.as_mut().unwrap().oid = "merged".into();
-        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+        sqlx::query("UPDATE merge_check_subscriptions SET actor='reader' WHERE run_id='run'")
             .execute(store.pool())
             .await?;
         assert!(matches!(
@@ -5932,7 +6009,7 @@ mod tests {
             .await,
             Err(StoreError::Forbidden)
         ));
-        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+        sqlx::query("UPDATE merge_check_subscriptions SET actor='admin' WHERE run_id='run'")
             .execute(store.pool())
             .await?;
         let enqueue = || {
@@ -5981,6 +6058,145 @@ mod tests {
         assert!(matches!(enqueue().await, Err(StoreError::Forbidden)));
         assert!(store.pending_checks().await?.is_empty());
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE event->>'$.trigger'='jewel.merged' AND event->>'$.actor'='admin'").fetch_one(store.pool()).await?,2);
+        // A standard worker is available but cannot claim this job. Neither can
+        // a dedicated node with an old probe or a changed host identity.
+        assert!(store.queued_jobs(10).await?.is_empty());
+        assert!(matches!(
+            store.claim_job("post").await,
+            Err(StoreError::Conflict)
+        ));
+        let node = CreateServerInput {
+            name: "trusted",
+            host: "separate",
+            port: 22,
+            user: "jewel",
+            role: "trusted",
+            region: "test",
+            host_key_confirmed: true,
+            host_key_fingerprint: "SHA256:dedicated",
+            labels: "[]",
+            capacity: 1,
+        };
+        with_request_actor(
+            "admin".into(),
+            store.register_server("trusted", &node, Some((b"key", "admin"))),
+        )
+        .await?;
+        isolated_worker(&store, "trusted").await;
+        assert!(store.queued_jobs(10).await?.is_empty());
+        sqlx::raw_sql("UPDATE server_probes SET last_probe=json_set(last_probe,'$.node.job_env_pipe',1) WHERE server_id='trusted';
+            UPDATE trusted_workers SET fingerprint='changed';").execute(store.pool()).await?;
+        assert!(store.queued_jobs(10).await?.is_empty());
+        sqlx::query("UPDATE trusted_workers SET fingerprint='SHA256:dedicated'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(
+            store.claim_job("post").await?.runner_server_id.as_deref(),
+            Some("trusted")
+        );
+        assert!(store.trusted_attempt("post", 1, "trusted").await?);
+        assert!(store
+            .open_job_values("post", 1, "worker", &master)
+            .await
+            .is_err());
+        assert!(store
+            .open_job_values("post", 1, "trusted", &MasterKey::generate())
+            .await
+            .is_err());
+        assert_eq!(
+            store.open_job_values("post", 1, "trusted", &master).await?["KEY"],
+            input.value
+        );
+        store
+            .finish_job_attempt("post", 1, false, Some("retry"))
+            .await?;
+        assert_eq!(store.claim_job("post").await?.attempts, 2);
+        assert!(store
+            .open_job_values("post", 1, "trusted", &master)
+            .await
+            .is_err());
+        assert_eq!(
+            store.open_job_values("post", 2, "trusted", &master).await?["KEY"],
+            input.value
+        );
+        let token = store.issue_job_git_token("post", 2, 60).await?;
+        assert!(store.job_git_token_allows(&token, "acme", "api").await?);
+        // Exercise permanent loss of authority and rotation independently of
+        // removal, and verify that the cancellation rolls back with the change.
+        for mutation in ["UPDATE users SET is_superadmin=0 WHERE id='admin'; UPDATE users SET is_superadmin=1 WHERE id='admin';",
+            "UPDATE workflow_values SET revision='rotated' WHERE scope='repository:repo';"] {
+            let mut tx=store.pool.begin().await?;
+            sqlx::raw_sql(mutation).execute(&mut *tx).await?;
+            assert!(sqlx::query_scalar::<_,bool>("SELECT NOT EXISTS(SELECT 1 FROM live_workflow_grants) AND NOT EXISTS(SELECT 1 FROM job_tokens) AND EXISTS(SELECT 1 FROM jobs WHERE id='post' AND state='cancelled')").fetch_one(&mut *tx).await?);
+            tx.rollback().await?;
+        }
+        sqlx::query("UPDATE server_probes SET last_probe=json_set(last_probe,'$.node.job_env_pipe',0) WHERE server_id='trusted'")
+            .execute(store.pool()).await?;
+        assert!(!store.job_git_token_allows(&token, "acme", "api").await?);
+        assert!(store
+            .append_job_log("post", 2, "stdout", "late")
+            .await
+            .is_err());
+        assert!(!store.job_attempt_active("post", 2).await?);
+        assert!(store.heartbeat_job("post", 2).await.is_err());
+        assert!(store
+            .update_job_state("post", "succeeded", None)
+            .await
+            .is_err());
+        assert!(store
+            .open_job_values("post", 2, "trusted", &master)
+            .await
+            .is_err());
+        let interrupted = store.finish_job_attempt("post", 2, true, None).await?;
+        assert_eq!(interrupted.state, "failed");
+        assert_eq!(
+            interrupted.error.as_deref(),
+            Some("trusted job interrupted")
+        );
+        sqlx::query("UPDATE server_probes SET last_probe=json_set(last_probe,'$.node.job_env_pipe',1) WHERE server_id='trusted'")
+            .execute(store.pool())
+            .await?;
+        assert!(!store.job_git_token_allows(&token, "acme", "api").await?);
+        let admin = AuthUserRecord {
+            user: store.user("admin").await?,
+            is_superadmin: true,
+            must_change_password: false,
+        };
+        let retry = |version| {
+            with_request_actor(
+                "admin".into(),
+                store.control_job(
+                    "post",
+                    JobAction::Retry { force: false },
+                    version,
+                    Some(&admin),
+                ),
+            )
+        };
+        assert!(retry(None).await.is_err());
+        retry(Some(interrupted.state_version)).await?;
+        assert_eq!(store.claim_job("post").await?.attempts, 3);
+        let token = store.issue_job_git_token("post", 3, 60).await?;
+        with_request_actor(
+            "admin".into(),
+            store.remove_workflow_value(&granted.scope, &granted.revision),
+        )
+        .await?;
+        assert!(store
+            .open_job_values("post", 3, "trusted", &master)
+            .await
+            .is_err());
+        assert_eq!(store.expire_jobs().await?, 0);
+        assert!(!store.job_git_token_allows(&token, "acme", "api").await?);
+        assert_eq!(
+            store.finish_job_attempt("post", 3, true, None).await?.state,
+            "cancelled"
+        );
+        assert_eq!(store.job("post").await?.state, "cancelled");
+        assert!(matches!(
+            store.retry_job("post").await,
+            Err(StoreError::Forbidden)
+        ));
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

@@ -14,6 +14,16 @@ pub use schedule::Schedule;
 pub const DEFAULT_JOB_MINUTES: i64 = 30;
 pub const MAX_WORKFLOW_MINUTES: i64 = 360;
 
+pub fn workflow_value_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.starts_with("JEWEL_")
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
 macro_rules! id_type {
     ($name:ident) => {
         #[derive(

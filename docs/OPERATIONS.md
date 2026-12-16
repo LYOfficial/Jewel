@@ -521,6 +521,45 @@ and expand an entry to verify the full merge ID and logs. The PR can use
 `pull_request` checks independently. Deployment may start before these
 jobs finish; require manual deployment approval to review results first.
 
+#### Post-merge access
+
+For an offline script that needs a stored value, create a `secret` named
+`REPORT_KEY` and a `variable` named `ZONE` under **Workflow settings**. Use
+the narrowest scope available. Install and probe an independent **Trusted
+worker**. Check the sandbox, deadline and job environment pipe badges. Commit
+the following definition to the protected default branch before creating the Run:
+
+```yaml
+on: jewel.merged
+jobs:
+  report:
+    secrets:
+      REPORT_KEY: ${{ secrets.REPORT_KEY }}
+      REPORT_ZONE: ${{ vars.ZONE }}
+    steps:
+      - run: |
+          test -n "$REPORT_KEY" && test -n "$REPORT_ZONE" || exit 1
+          echo 'Report settings available'
+```
+
+Enable post-merge checks, choose the file under **Post-merge access** and
+verify the commit, names, source scopes and revisions before confirming.
+Leaving the default selection runs the checks without these values. A changed
+target or a change under any workflow directory also prevents injection.
+Bound jobs wait for a qualified trusted worker; they never move to an ordinary
+worker. All script steps and matrix instances of a bound job receive its values.
+Keep untrusted build or test code in separate jobs. A checkout can introduce
+PR-controlled code, even if the workflow itself is unchanged.
+
+Use **Revoke for this run** in the job history to stop access without
+changing other Runs. Replacing or deleting an entry instead revokes every
+grant pinned to that revision. A revoked Run cannot be reauthorized. If a
+value may already have been disclosed, rotate it at its issuer too. The
+log filter matches literal values across polls in each stream; transformed
+output, files and intentionally copied data are outside that protection.
+
+#### Manual and scheduled workflows
+
 For a one-off check, add `on: workflow_dispatch` to a default-branch
 workflow. In an existing Run, open **Workflow jobs → Run workflow manually**.
 Verify the branch, commit and job count, then run the selected file. An

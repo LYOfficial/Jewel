@@ -7,7 +7,9 @@ third-party Python dependency.
 """
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import http.client
 import json
+import socket
 import time
 from typing import Any
 from urllib import request as urlrequest
@@ -22,6 +24,15 @@ class ModelOutputTruncated(ValueError):
 
 class ModelOutputFiltered(ValueError):
     """The provider declined to return this response."""
+
+
+class _WorkerGateway(http.client.HTTPConnection):
+    """Only the node can choose the remote end of this per-attempt socket."""
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect('/runtime/gateway.sock')
 
 
 @dataclass
@@ -69,12 +80,21 @@ class HttpModel:
             headers["authorization"] = f"Bearer {self.api_key}"
         if self.gateway_token:
             headers["x-jewel-gateway-token"] = self.gateway_token
-        endpoint = self.base_url if self.base_url.endswith("/chat") else f"{self.base_url}/v1/chat/completions"
-        request = urlrequest.Request(
-            endpoint, payload, headers, method="POST"
-        )
-        with urlrequest.urlopen(request, timeout=self.timeout) as response:
-            value = json.load(response)
+        if self.base_url == 'jewel:gateway':
+            connection = _WorkerGateway('localhost', timeout=self.timeout)
+            try:
+                connection.request('POST', '/chat', payload, dict(headers, connection='close'))
+                with connection.getresponse() as response:
+                    if response.status != 200:
+                        raise ValueError('gateway request failed')
+                    value = json.load(response)
+            finally:
+                connection.close()
+        else:
+            endpoint = self.base_url if self.base_url.endswith("/chat") else f"{self.base_url}/v1/chat/completions"
+            request = urlrequest.Request(endpoint, payload, headers, method="POST")
+            with urlrequest.urlopen(request, timeout=self.timeout) as response:
+                value = json.load(response)
         usage = value.get("usage") or {}
         finish = value['choices'][0].get('finish_reason') if value.get('choices') else None
         if value.get('stop_reason') == 'max_tokens' or finish in ('length', 'content_filter'):

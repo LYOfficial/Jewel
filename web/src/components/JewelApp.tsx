@@ -101,6 +101,7 @@ type Probe = {
     user_namespace?: boolean | null;
     systemd_user?: boolean | null;
     agent_runtime?: boolean | null;
+    agent_sandbox?: number;
     git: boolean;
     docker: boolean;
     podman: boolean;
@@ -188,6 +189,8 @@ type Server = {
   last_probe?: Probe | null;
   probed_at?: string | null;
 };
+const agentWorker = (s: Server) =>
+  s.role === "worker" && s.status === "ready" && !!s.host_key_confirmed && s.last_probe?.node.agent_sandbox === 1;
 type Model = {
   id: string;
   name: string;
@@ -2115,11 +2118,6 @@ function RunDetailPage({
               />
             </Suspense>
           )}
-        {task?.mode === "group" &&
-          ["Created", "Queued"].includes(run.state) &&
-          !workers.some((s) => s.status === "ready" && s.capacity >= 2) && (
-            <p className="mt-3 text-sm text-[var(--warn)]">{tr("groupsNeedAReadyWorkerWithAt")}</p>
-          )}
         {eligible &&
           isAuto &&
           (!dual ? (
@@ -2159,14 +2157,15 @@ function RunDetailPage({
             {tr("linkAModelAndCreateANew")}
           </p>
         )}
-        {canDispatch && !workers.some((s) => s.status === "ready") && (
-          <p className="mt-3 text-sm text-[var(--warn)]">
-            {tr("waitingForWorker")}{" "}
-            <a href="#/servers" className="underline">
-              {tr("openServers")}
-            </a>
-          </p>
-        )}
+        {(canDispatch || run.state === "Queued" || run.state === "Rework") &&
+          !workers.some((s) => agentWorker(s) && s.capacity >= (task?.mode === "group" ? 2 : 1)) && (
+            <p className="mt-3 text-sm text-[var(--warn)]">
+              {tr(task?.mode === "group" ? "groupsNeedAReadyWorkerWithAt" : "waitingForWorker")}{" "}
+              <a href="#/servers" className="underline">
+                {tr("openServers")}
+              </a>
+            </p>
+          )}
         {takeoverActive && (
           <p
             role="status"
@@ -4130,6 +4129,7 @@ function ServerCard({
                   [
                     ["Git", result.node.git],
                     [tr("nodeAgentRuntime"), result.node.agent_runtime],
+                    [tr("nodeAgentSandbox"), result.node.agent_sandbox === 1],
                     ["Docker", result.node.docker],
                     ["Podman", result.node.podman],
                     ["Bubblewrap", result.node.bubblewrap],
@@ -4360,7 +4360,7 @@ function ModelsPage({
                       setup={setup === model.id}
                       model={model}
                       admin={!!data.identity?.is_superadmin}
-                      available={data.servers.some((s) => s.role === "worker" && s.status === "ready")}
+                      available={data.servers.some(agentWorker)}
                       api={api}
                       reload={reload}
                       time={time}

@@ -120,6 +120,10 @@ struct Checkout {
 
 impl Checkout {
     fn command(self, root: &Path) -> Option<Command> {
+        self.clone_command(root, false)
+    }
+
+    fn clone_command(self, root: &Path, no_tags: bool) -> Option<Command> {
         let url = reqwest::Url::parse(&self.url).ok()?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -161,6 +165,9 @@ impl Checkout {
         if !self.merge {
             git.arg("--single-branch");
         }
+        if no_tags {
+            git.arg("--no-tags");
+        }
         if !self.reference.is_empty() {
             git.arg(format!("--branch={}", self.reference));
         }
@@ -169,9 +176,31 @@ impl Checkout {
     }
 }
 
+pub(super) fn agent_clone(root: &Path, port: u16, branch: &str, token: &str) -> Option<Command> {
+    if branch.is_empty() || branch.starts_with('-') || branch.chars().any(char::is_control) {
+        return None;
+    }
+    Checkout {
+        url: format!("http://127.0.0.1:{port}/repo.git"),
+        token: token.into(),
+        reference: branch.into(),
+        path: "repo".into(),
+        merge: false,
+    }
+    .clone_command(root, true)
+}
+
 pub(super) fn command(
     root: &Path,
     request: &ExecSpawnRequest,
+) -> Result<Command, NodeRequestError> {
+    isolated(root, request, None)
+}
+
+pub(super) fn isolated(
+    root: &Path,
+    request: &ExecSpawnRequest,
+    runtime: Option<&Path>,
 ) -> Result<Command, NodeRequestError> {
     validate_exec_request(request)?;
     let invalid = || NodeRequestError::InvalidParams("invalid sandbox workspace".into());
@@ -221,6 +250,9 @@ pub(super) fn command(
         "/lib64",
     ] {
         cmd.args(["--ro-bind-try", directory, directory]);
+    }
+    if let Some(path) = runtime {
+        cmd.arg("--ro-bind").arg(path).arg("/runtime");
     }
     cmd.args([
         "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp", "--bind",

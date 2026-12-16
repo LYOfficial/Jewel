@@ -4,7 +4,7 @@
 use super::*;
 use anyhow::ensure;
 use jewel_agent_bridge::{canonical_bundle, Bundle, Decoder, Event as WireEvent};
-use jewel_node::{ExecPollResponse, ExecSpawnResponse, ExecStartResponse};
+use jewel_node::{ExecPollResponse, ExecStartResponse};
 use jewel_store::{AgentClaim, IssueGatewayTokenInput, ModelSelection};
 use serde_json::Value;
 use std::{
@@ -324,36 +324,14 @@ impl Worker {
         serde_json::from_value(reply.result.context(method)?).context(method)
     }
 
-    async fn checkout(
-        &mut self,
-        claim: &AgentClaim,
-        branch: &str,
-        base: &str,
-        url: &str,
-        key: &str,
-    ) -> Result<()> {
+    pub(super) async fn open_agent(&mut self, id: &str, port: u16) -> Result<()> {
         let workspace: Value = self
             .rpc(
-                "workspace.open",
-                json!({"job_id":claim.attempt,"attempt":1}),
+                "agent.open",
+                json!({"job_id":id,"attempt":1,"gateway_port":port}),
             )
             .await?;
-        let cwd = workspace["path"].as_str().context("missing workspace")?;
-        let result:ExecSpawnResponse=self.rpc("exec.spawn",json!({
-            "cwd":cwd,"argv":["git","clone","--single-branch","--no-tags","--branch",branch,"--",format!("{url}/repo.git"),"repo"],
-            "env":{"GIT_CONFIG_COUNT":"1","GIT_CONFIG_KEY_0":"http.extraHeader","GIT_CONFIG_VALUE_0":format!("Authorization: Bearer {key}"),"GIT_TERMINAL_PROMPT":"0"}
-        })).await?;
-        ensure!(result.status == 0, "private checkout failed");
-        let result: ExecSpawnResponse = self
-            .rpc(
-                "exec.spawn",
-                json!({"cwd":cwd,"argv":["git","-C","repo","rev-parse","HEAD"]}),
-            )
-            .await?;
-        ensure!(
-            result.status == 0 && result.stdout.trim() == base,
-            "checkout changed"
-        );
+        ensure!(workspace["agent_sandbox"] == 1, "agent sandbox unavailable");
         Ok(())
     }
 
@@ -624,7 +602,6 @@ async fn work(
         .session
         .forward_loopback(listener.local_addr()?.port())
         .await?;
-    let url = format!("http://127.0.0.1:{port}");
     let app = Router::new()
         .route("/repo.git/info/refs", get(fetch_repo))
         .route("/repo.git/git-upload-pack", post(fetch_repo))
@@ -634,15 +611,25 @@ async fn work(
         let _ = axum::serve(listener, app).await;
     }));
     endpoint.store.agent_heartbeat(claim).await?;
-    worker
-        .checkout(claim, branch, base, &url, &endpoint.git_key)
-        .await?;
+    worker.open_agent(&claim.attempt, port).await?;
+    let cloned = worker
+        .rpc::<bool>(
+            "agent.checkout",
+            json!({"branch":branch,"base":base,"token":endpoint.git_key}),
+        )
+        .await;
     endpoint.checkout.store(false, Ordering::Release);
+    ensure!(cloned?, "private checkout failed");
     let store = &endpoint.store;
+    store.agent_heartbeat(claim).await?;
+    ensure!(
+        worker.rpc::<bool>("agent.materialize", json!({})).await?,
+        "checkout changed"
+    );
     store
         .agent_event(
             claim,
-            &json!({"kind":"agent.checkout", "attempt":claim.attempt, "data":{"base":base}})
+            &json!({"kind":"agent.checkout", "attempt":claim.attempt, "data":{"base":base,"sandbox":"bubblewrap"}})
                 .to_string(),
         )
         .await?;
@@ -658,7 +645,7 @@ async fn work(
     }
     store.agent_heartbeat(claim).await?;
     let started:ExecStartResponse=worker.rpc("agent.run",json!({
-        "run_id":claim.run_id,"model_url":format!("{url}/chat"),"model":model.model,"harness":model.harness,
+        "run_id":claim.run_id,"model":model.model,"harness":model.harness,
         "mode":if endpoint.tester_harness.is_some(){"group"}else{"single"},"tester_harness":endpoint.tester_harness,
         "child_tokens":endpoint.child_tokens,"role":"coder","gateway_token":endpoint.token,"prompt":prompt,"max_seconds":570
     })).await?;

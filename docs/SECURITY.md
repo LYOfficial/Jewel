@@ -59,9 +59,18 @@ secrets. The offline OAuth and import fixtures check their own credentials.
   and repository visibility. The deployment credential remains instance-wide.
   Both transports hide `refs/jewel/` and block direct changes to an initialized
   default branch and `main`. Hidden refs are not an object confidentiality boundary.
-* Agent tool policy, prompt data filtering, checkpoint redaction and host-key
-  confirmation are separate from workflow job isolation. Treat Agent and
-  deployment commands as running with the SSH account's privileges.
+* Scheduled agents and Harness trials require a verified Linux Bubblewrap
+  sandbox. The dedicated SSH channel accepts one trial or one checkout and
+  agent attempt. Only a node-built `git clone --no-checkout` uses the temporary
+  Git grant. The forge disables it before the node checks the expected HEAD
+  and materializes files offline. Group worktrees share one sandbox, not one
+  sandbox per role. Child patch extraction also runs offline.
+* The Python package is mounted read-only at `/runtime`. A Unix socket there
+  relays to the single SSH loopback forward chosen for this attempt. It is a
+  byte relay, not a URL filter. The forge validates role tokens and Run IDs;
+  the sandbox has no direct external network. Keep the worker account, its
+  system binaries and the node trusted. General node RPC and deployment
+  commands on other channels still run with the SSH account's privileges.
 * All workflow jobs require a successful offline Bubblewrap probe and repeat it
   before setup. A dedicated SSH channel accepts one optional no-checkout clone
   into a fresh directory before any job step. Subsequent commands use separate

@@ -566,6 +566,8 @@ async fn execute(
         info.agent_runtime == Some(true),
         "worker runtime unavailable"
     );
+    progress["stage"] = json!("bench_sandbox");
+    ensure!(info.agent_sandbox == 1, "agent sandbox unavailable");
     progress["stage"] = json!("bench_tunnel");
     let listener = TokioListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let port = worker
@@ -579,12 +581,19 @@ async fn execute(
     let _proxy = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     }));
+    progress["stage"] = json!("bench_sandbox");
+    worker.open_agent(&e.report, port).await?;
+    progress["sandbox"] = json!("bubblewrap");
     progress["stage"] = json!("bench_setup");
-    worker
-        .rpc::<Value>("workspace.open", json!({"job_id":e.report,"attempt":1}))
+    let launched: ExecStartResponse = worker
+        .rpc(
+            "bench.run",
+            json!({
+                "gateway_token":e.token, "run_id":e.report, "model":e.model.model,
+                "profiles":e.options.profiles, "repeats":e.options.repeats
+            }),
+        )
         .await?;
-    let launched:ExecStartResponse=worker.rpc("bench.run",json!({"model_url":format!("http://127.0.0.1:{port}/chat"),"gateway_token":e.token,"run_id":e.report,
-        "model":e.model.model,"profiles":e.options.profiles,"repeats":e.options.repeats})).await?;
     progress["stage"] = json!("bench_incomplete");
     let result = collect(&e, &mut worker, &launched.session_id, progress).await;
     if result.is_err() {

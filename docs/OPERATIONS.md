@@ -437,6 +437,16 @@ a dash indicates an old probe or node, and a failed check means Python or
 temporary storage needs attention. A ready SSH connection alone does not
 establish that the worker can run the agent.
 
+**Agents and Harness evaluations** require Linux, `bubblewrap`, `util-linux`,
+unprivileged user namespaces and a non-root SSH account. Drain active attempts,
+update the forge, install its bundled node and probe again. Look for **Agent and
+evaluation sandbox** in addition to the Python check. The probe runs the embedded
+package with system Python in isolation, verifies Git, a workspace write and a
+round trip over a private Unix socket to a temporary loopback listener. This
+does not test provider access or SSH port forwarding. Without a qualifying
+worker, dispatched agents wait and evaluations cannot start. Older controllers
+using `workspace.open` require their matching older node on rollback.
+
 For **workflow jobs**, install `bubblewrap` and `util-linux` on a Linux worker
 with unprivileged user namespaces, `/usr/bin/git` and a non-root SSH account.
 Update `jewel-node`, probe the worker and check **Offline job sandbox** and

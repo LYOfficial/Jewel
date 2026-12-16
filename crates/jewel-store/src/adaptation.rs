@@ -115,8 +115,8 @@ impl Store {
     ) -> Result<String, StoreError> {
         self.expire_trials().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let worker:String=sqlx::query_scalar("SELECT s.id FROM servers s WHERE role='worker' AND status='ready' AND host_key_confirmed=1
-            AND NOT EXISTS(SELECT 1 FROM harness_trials WHERE model_id=?)
+        let worker:String=sqlx::query_scalar("SELECT s.id FROM agent_workers_v1 s
+            WHERE NOT EXISTS(SELECT 1 FROM harness_trials WHERE model_id=?)
             AND (SELECT coalesce(sum(slots),0) FROM worker_slots)<8
             AND s.capacity > (SELECT count(*) FROM jobs WHERE runner_server_id=s.id AND state='running')
                 + (SELECT coalesce(sum(slots),0) FROM worker_slots WHERE worker=s.id)

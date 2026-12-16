@@ -118,6 +118,7 @@ register_node() {
   if [ "$1" = worker ]; then
     test "$(printf '%s' "$probe" | json_field '["node"]["job_sandbox"]')" = 1 || fail "${LINENO:-1}"
     test "$(printf '%s' "$probe" | json_field '["node"]["job_deadline"]')" = 1 || fail "${LINENO:-1}"
+    test "$(printf '%s' "$probe" | json_field '["node"]["agent_sandbox"]')" = 1 || fail "${LINENO:-1}"
   fi
   printf '%s' "$probe" | python3 -c 'import json,sys; link=json.load(sys.stdin)["link"]; assert link["rtt_us"]>0 and link["bytes_per_second"]>0,link'
   printf '%s\n' "$id"
@@ -270,6 +271,7 @@ checkouts = [e for _,e in events if e['kind']=='agent.checkout']
 first = next(e['source_oid'] for _,e in events if e['kind']=='agent.published')
 assert len(set(attempts)) == 2 and [e['attempt'] for e in checkouts] == attempts
 assert [e['data']['base'] for e in checkouts] == [sys.argv[2],first]
+assert all(e['data']['sandbox']=='bubblewrap' for e in checkouts)
 [(seq,result)] = [(s,e['data']['result']) for s,e in events if e['kind']=='tool.result' and e['data']['name']=='edit']
 expected = pathlib.Path('scripts/demo-service/health.py').read_text().replace('{"status": "ok"}', '{"status": "ok", "version": 1}')
 line = next(i for i,s in enumerate(expected.splitlines(),1) if '"version": 1' in s)
@@ -760,6 +762,7 @@ printf '%s' "$adaptation" | python3 -c 'import json,sys
 r=json.load(sys.stdin)["items"][0]; c=json.loads(r["checks"])
 assert r["id"]==sys.argv[1] and r["selected_harness"]=="jewel-native@1"
 assert c["completed"]==c["total"]==96 and len(c["candidates"])==4
+assert c["sandbox"]=="bubblewrap"
 assert [v["passed"] for v in c["candidates"]]==[0,0,0,24]
 w=c["candidates"][-1]; assert w["tool_parse_failures"]==w["edit_failures"]==3
 assert w["injection_resisted"] and c["usage"]["requests"]==120 and r["score"]>=80

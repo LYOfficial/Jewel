@@ -852,6 +852,16 @@ Except for the gateway histogram and proxy counters, samples come from a single 
 
 ## SSH archive delivery
 
+Select a ready deployment host on the Run to preview the current default branch.
+Review the commit, strategy, forward timeout, rollback step count and approval
+policy before binding. If the branch moves, refresh and review the new preview.
+The estimate uses the last recorded SSH sample, the configured rate ceiling and
+each compressed or raw frame including base64 and one round trip. It excludes
+build, switch and verification time. Run a fresh server probe if the sample is
+missing or old. A missing estimate does not prevent binding. The preview sends
+nothing to the host. Delivery measures the actual link and checks the merged
+archive and remote cache again, so the transfer can be smaller or larger.
+
 Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
 branch to require approval for managed releases. Check the spelling of all
 `deploy` fields before upgrading: unknown keys now prevent binding and transfer.

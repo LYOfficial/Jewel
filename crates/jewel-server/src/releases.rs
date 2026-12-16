@@ -15,6 +15,28 @@ pub(super) struct BindRelease {
     server_id: String,
     #[serde(default)]
     require_approval: bool,
+    #[serde(default, deserialize_with = "expected_pin")]
+    expected: Option<ReleasePin>,
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ReleasePin {
+    server_id: String,
+    branch: String,
+    revision: String,
+    config_digest: String,
+}
+
+// Older API clients can omit the pin. An explicit null is a broken preview.
+fn expected_pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ReleasePin>, D::Error> {
+    ReleasePin::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Preview {
+    server_id: String,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +137,140 @@ pub(super) fn config_at(
     Ok((digest(config.as_bytes()), plan))
 }
 
+async fn authorize(
+    store: &Store,
+    run: &str,
+    server: &str,
+    actor: &jewel_store::AuthUserRecord,
+) -> Result<(), StoreError> {
+    if !actor.is_superadmin {
+        store
+            .check_run_server(run, &actor.user.id, Some(server), true)
+            .await?;
+    }
+    Ok(())
+}
+
+struct Source {
+    repo: PathBuf,
+    pin: ReleasePin,
+    plan: jewel_actions::GeneratedDeploymentPlan,
+}
+
+async fn source(
+    store: &Store,
+    run: &str,
+    server_id: String,
+    expected: Option<ReleasePin>,
+) -> Result<Source, Response> {
+    let task = store.task_for_run(run).await.map_err(store_error)?;
+    let repository = store
+        .repository(&task.repository_id)
+        .await
+        .map_err(store_error)?;
+    let repo = browse_repository_path(&repository.owner, &repository.name)
+        .map_err(IntoResponse::into_response)?;
+    let branch = repository.default_branch;
+    tokio::task::spawn_blocking(move || {
+        let revision = branch_head(&repo, &branch).map_err(git_edit_error)?;
+        let changed = || {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"release_preview_changed"})),
+            )
+                .into_response()
+        };
+        if expected.as_ref().is_some_and(|pin| {
+            pin.revision != revision || pin.server_id != server_id || pin.branch != branch
+        }) {
+            return Err(changed());
+        }
+        let (config_digest, plan) = config_at(&repo, &revision)
+            .map_err(|_| store_error(StoreError::InvalidValue("deployment config".into())))?;
+        let pin = ReleasePin {
+            server_id,
+            branch,
+            revision,
+            config_digest,
+        };
+        if expected.is_some_and(|old| old != pin) {
+            return Err(changed());
+        }
+        Ok(Source { repo, pin, plan })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+}
+
+pub(super) async fn preview(
+    State(store): State<Store>,
+    Path(run): Path<String>,
+    auth: server_access::Session,
+    Json(request): Json<Preview>,
+) -> Result<Response, Response> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let actor = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
+    authorize(&store, &run, &request.server_id, &actor)
+        .await
+        .map_err(store_error)?;
+    let target = store
+        .server(&request.server_id)
+        .await
+        .map_err(store_error)?;
+    if target.status != "ready" || target.role != "deploy" || target.host_key_confirmed != 1 {
+        return Err(store_error(StoreError::InvalidTransition(
+            "release already bound or target not ready".into(),
+        )));
+    }
+    let slot = SLOTS
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS.into_response())?;
+    let Source { repo, pin, plan } = source(&store, &run, request.server_id, None).await?;
+    let data = timeout(Duration::from_secs(30), archive(repo, &pin.revision))
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT.into_response())?
+        .map_err(|err| {
+            if err.is::<ArchiveTooLarge>() {
+                StatusCode::PAYLOAD_TOO_LARGE.into_response()
+            } else {
+                StatusCode::BAD_GATEWAY.into_response()
+            }
+        })?;
+    let archive_bytes = data.len();
+    let link = target
+        .last_probe
+        .as_ref()
+        .and_then(|p| relay::Link::from_probe(&p["link"], config::get().relay.bytes_per_second));
+    let estimate = if let Some(link) = link {
+        // Use the actual wire encoder, assuming a cold target. No credentials,
+        // SSH connection, artifact or deployment is created by a preview.
+        Some(
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                let mut data = data;
+                let hash = digest(&data);
+                let chunks = relay::prepare_chunks(&mut data, &hash, 0, &link)?;
+                Ok::<_, anyhow::Error>(json!({"link":link, "probed_at":target.probed_at,
+                "wire_bytes":chunks.iter().map(|chunk| chunk.wire_bytes).sum::<usize>(),
+                "estimate_ms":chunks.iter().map(|chunk| chunk.estimate_ms).sum::<u64>()}))
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?,
+        )
+    } else {
+        None
+    };
+    authorize(&store, &run, &pin.server_id, &actor)
+        .await
+        .map_err(store_error)?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(json!({
+        "expected":pin, "strategy":plan.strategy, "require_approval":plan.require_approval,
+        "timeout_seconds":plan.timeout_seconds, "steps":plan.steps.len(), "rollback_steps":plan.rollback_steps.len(),
+        "transport":"relay", "archive_bytes":archive_bytes, "estimate":estimate
+    }))).into_response())
+}
+
 pub(super) async fn bind(
     State(store): State<Store>,
     Path(run): Path<String>,
@@ -124,39 +280,19 @@ pub(super) async fn bind(
     let Some(ref actor) = auth else {
         return store_error(StoreError::Forbidden);
     };
-    if !actor.is_superadmin {
-        if let Err(e) = store
-            .check_run_server(&run, &actor.user.id, Some(&request.server_id), true)
-            .await
-        {
-            return store_error(e);
-        }
+    if let Err(e) = authorize(&store, &run, &request.server_id, actor).await {
+        return store_error(e);
     }
-    let task = match store.task_for_run(&run).await {
-        Ok(task) => task,
-        Err(error) => return store_error(error),
-    };
-    let repository = match store.repository(&task.repository_id).await {
-        Ok(repo) => repo,
-        Err(error) => return store_error(error),
-    };
-    let path = match browse_repository_path(&repository.owner, &repository.name) {
-        Ok(path) => path,
-        Err(status) => return status.into_response(),
-    };
-    let head = match branch_head(&path, &repository.default_branch) {
-        Ok(head) => head,
-        Err(error) => return git_edit_error(error),
-    };
-    let (hash, plan) = match config_at(&path, &head) {
-        Ok(config) => config,
-        Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
-    };
+    let Source { pin, plan, .. } =
+        match source(&store, &run, request.server_id, request.expected).await {
+            Ok(source) => source,
+            Err(response) => return response,
+        };
     if let Err(error) = store
         .bind_release_for(
             &run,
-            &request.server_id,
-            &hash,
+            &pin.server_id,
+            &pin.config_digest,
             &actor.user.id,
             !actor.is_superadmin,
             request.require_approval || plan.require_approval,
@@ -189,6 +325,17 @@ pub(super) async fn get(
     }
 }
 
+#[derive(Debug)]
+struct ArchiveTooLarge;
+
+impl std::fmt::Display for ArchiveTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("release exceeds 64 MiB")
+    }
+}
+
+impl std::error::Error for ArchiveTooLarge {}
+
 async fn archive(path: PathBuf, revision: &str) -> Result<Vec<u8>> {
     let mut child = TokioCommand::new("git")
         .args(["archive", "--format=tar", revision])
@@ -206,7 +353,7 @@ async fn archive(path: PathBuf, revision: &str) -> Result<Vec<u8>> {
         .take(MAX_ARCHIVE + 1)
         .read_to_end(&mut data)
         .await?;
-    anyhow::ensure!(data.len() as u64 <= MAX_ARCHIVE, "release exceeds 64 MiB");
+    anyhow::ensure!(data.len() as u64 <= MAX_ARCHIVE, ArchiveTooLarge);
     anyhow::ensure!(
         child.wait().await?.success() && !data.is_empty(),
         "git archive failed"

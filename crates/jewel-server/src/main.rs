@@ -359,6 +359,7 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/release",
             get(releases::get).post(releases::bind),
         )
+        .route("/api/v1/runs/{id}/release/preview", post(releases::preview))
         .route("/api/v1/runs/{id}/events", get(run_events_json))
         .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
         .route("/api/v1/runs/{id}/checkpoints", post(checkpoints::append))

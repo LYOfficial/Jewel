@@ -96,7 +96,8 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
 | GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event, with Run read access. |
-| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true}` to one Run as superadmin or personal repository owner with deployment rights on this target. The returned `require_approval` is the effective policy (request OR repository). |
+| POST | `/api/v1/runs/{id}/release/preview` | Preview `{"server_id":"…"}` as a signed-in superadmin or personal repository owner with deployment rights. No SSH or reservation. |
+| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true,"expected":{…}}` to one Run with the same rights. The returned `require_approval` is the effective policy (request OR repository). |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
@@ -469,6 +470,10 @@ Set `deploy.require_approval: true` in the default branch's `.jewel/jewel.yml` t
 | `timeout_ms` | 5000 | 1–60000 for TCP or HTTP, 1–600000 for command |
 
 The node stops once the required streak is reached or becomes impossible. HTTP uses one time budget for connection, request and response. Generated plans require `node.info.deployment_policy=1` before archive transfer. A manual `/execute` plan without a deadline and using default retry settings remains compatible with legacy nodes. An unsupported policy returns 409 before claiming a manual deployment. Malformed policy values return 400 after JSON decoding.
+
+Preview the ready `deploy` target with `POST …/release/preview`. The private, non-cacheable response contains `expected:{server_id,branch,revision,config_digest}`, `strategy`, `steps` and `rollback_steps` (counts), `timeout_seconds`, repository `require_approval`, `transport:"relay"`, `archive_bytes` and `estimate`. A usable probe gives `{probed_at,link:{rtt_us,bytes_per_second},wire_bytes,estimate_ms}`; otherwise `estimate` is null. These numbers assume the current default-branch commit and an empty target cache. The server allows two concurrent previews (429 when busy), at most 64 MiB of tar data (413) and 30 seconds for Git archive (504).
+
+Send the complete `expected` object back unchanged on bind. A different target, default branch, commit or config digest returns 409 `release_preview_changed`; refresh and review again. Legacy clients may omit `expected` to bind the current configuration directly; null or an incomplete object returns 422. Neither a preview nor an estimate reserves a target or grants permission.
 
 Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → optional `awaiting_approval` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
 

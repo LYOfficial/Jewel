@@ -186,8 +186,17 @@ run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
 run_id=$(printf '%s' "$run" | json_field '["id"]')
 test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/models" | json_field '["items"][0]["model_id"]')" = "$model_id"
 bind_release() {
+  preview=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+    -d '{"server_id":"'"$deploy_id"'"}' "$BASE_URL/api/v1/runs/$1/release/preview")
+  expected=$(printf '%s' "$preview" | python3 -c 'import json,sys
+p=json.load(sys.stdin); e=p["estimate"]; speed=e["link"]["bytes_per_second"]
+assert p["transport"]=="relay" and p["strategy"]=="script" and p["archive_bytes"]>524288
+assert 0 < speed <= 131072 and 0 < e["wire_bytes"] < p["archive_bytes"]
+assert e["estimate_ms"]*speed >= e["wire_bytes"]*1000 and e["probed_at"]
+print("SSH preview:",p["archive_bytes"],"bytes,",e["wire_bytes"],"framed,",e["estimate_ms"],"ms",file=sys.stderr)
+print(json.dumps(p["expected"]))') || fail "${LINENO:-1}"
   curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
-    -d '{"server_id":"'"$deploy_id"'","require_approval":'"${2:-false}"'}' "$BASE_URL/api/v1/runs/$1/release" | grep -q '"phase":"bound"'
+    -d '{"server_id":"'"$deploy_id"'","require_approval":'"${2:-false}"',"expected":'"$expected"'}' "$BASE_URL/api/v1/runs/$1/release" | grep -q '"phase":"bound"'
 }
 wait_release() {
   i=0

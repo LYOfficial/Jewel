@@ -1949,6 +1949,9 @@ def exercise(directory, admin, password, browser):
         api(resource, token=manager, status=403)
     api(path + '/dispatch', {}, user, 403)
     api(path + '/release', dict(server_id=target), user, 403)
+    preview_path = path + '/release/preview'
+    for token in (user, manager, static):
+        api(preview_path, dict(server_id=target), token, 403)
     api(path + '/workflow', {}, user, 403)
     assert api(path, token=user)['can_control'] is False
     api(path + '/transition', dict(state='Queued', message='queue'), user, 403)
@@ -2108,12 +2111,63 @@ def exercise(directory, admin, password, browser):
     api(deploy_permissions, grant(alice, deploy=True), admin)
     api('servers/' + target + '/docker', dict(method='info'), user, 403)
     api('deployments', {}, user, 403)
+    api(preview_path, dict(server_id=worker), user, 403)
+    api(preview_path, dict(server_id=worker), admin, 409)
+    api(preview_path, dict(server_id=target, revision='main'), user, 422)
+    plan = api(preview_path, dict(server_id=target), user)
+    pin = plan['expected']
+    assert pin == dict(branch='main', server_id=target,
+                       revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip(),
+                       config_digest=hashlib.sha256(subprocess.check_output(['git', 'show', 'HEAD:.jewel/jewel.yml'], cwd=source)).hexdigest())
+    assert plan['estimate'] is None and plan['strategy'] == 'script' and not plan['require_approval']
+    assert plan['steps'] == plan['rollback_steps'] == 1 and plan['timeout_seconds'] == 30
+    assert plan['archive_bytes'] == len(subprocess.check_output(['git', 'archive', '--format=tar', 'HEAD'], cwd=source))
+    assert 'demo-release' not in json.dumps(plan)
+    for key in pin:
+        stale = dict(pin, **{key: 'other'})
+        assert api(path + '/release', dict(server_id=target, expected=stale), user, 409)['error'] == 'release_preview_changed'
+    for malformed in [None, {}, dict(pin, strategy='script')]:
+        api(path + '/release', dict(server_id=target, expected=malformed), user, 422)
+    api(path + '/release', token=admin, status=404)
     # A real binding, with the previous job assignment in the disposable fixture.
     placement = member.context.new_page()
     placement.set_viewport_size(dict(width=360, height=760))
     placement.goto(base + '/#/run/' + run)
     choice = placement.get_by_label(m['selectDeployTarget'])
     choice.select_option(target)
+    expect(placement.get_by_text(m['releaseNoProbe'])).to_be_visible()
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute('INSERT INTO server_probes(server_id,last_probe) VALUES(?,?)',
+                   (target, json.dumps(dict(link=dict(rtt_us=200000, bytes_per_second=10000)))))
+    with placement.expect_response(base + '/api/v1/' + preview_path) as refreshed:
+        placement.get_by_role('button', name=m['refreshReleasePreview']).click()
+    assert 'no-store' in refreshed.value.headers['cache-control']
+    estimate = refreshed.value.json()['estimate']
+    assert 0 < estimate['wire_bytes'] < plan['archive_bytes']
+    assert estimate['estimate_ms'] == 200 + (estimate['wire_bytes']+9)//10
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        placement.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        summary = placement.get_by_role('region', name=labels['releasePreview'])
+        expect(summary).to_contain_text(labels['releaseScript'])
+        expect(summary).to_contain_text(pin['revision'][:12])
+        expect(summary).to_contain_text(labels['releaseEstimate'].split('{0}')[0])
+        assert placement.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    # Even an unrelated new commit must invalidate what was displayed.
+    for args in [('-c', 'user.name=Demo', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-qm', 'move'),
+                 ('push', '-q', directory / 'repos/alice/demo.git', 'main')]:
+        subprocess.run(['git', *args], cwd=source, check=True)
+    submit = placement.get_by_role('button', name=m['bindDeployTarget'])
+    with placement.expect_response(base + '/api/v1/' + path + '/release') as rejected:
+        submit.click()
+    assert rejected.value.status == 409 and rejected.value.request.post_data_json['expected'] == pin
+    expect(placement.get_by_text(m['releasePreviewChanged'])).to_be_visible()
+    expect(submit).to_be_disabled()
+    api(path + '/release', token=admin, status=404)
+    with placement.expect_response(base + '/api/v1/' + preview_path) as current:
+        placement.get_by_role('button', name=m['refreshReleasePreview']).click()
+    current_pin = current.value.json()['expected']
+    assert current_pin['revision'] != pin['revision']
     expect(placement.get_by_text(m['preferWorkerRegion'].format('east'))).to_be_visible()
     expect(placement.locator('.j-new-task')).to_be_hidden()
     menu = placement.get_by_role('button', name=m['moreNavigation'])
@@ -2127,6 +2181,7 @@ def exercise(directory, admin, password, browser):
     with placement.expect_response(base + '/api/v1/' + path + '/release') as bound:
         placement.get_by_role('button', name=m['bindDeployTarget']).click()
     assert bound.value.status == 200 and bound.value.json()['server_id'] == target
+    assert bound.value.request.post_data_json['expected'] == current_pin
     assert bound.value.json()['require_approval'] is True
     assert api(path + '/release', token=user)['phase'] == 'bound'
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
@@ -2154,12 +2209,25 @@ def exercise(directory, admin, password, browser):
     expect(placement.get_by_text(notice)).to_have_count(0)
     api(deploy_permissions, grant(alice), admin)
     api(path + '/release', token=admin, status=404)
+    api(preview_path, dict(server_id=target), user, 403)
+    api(path + '/release', dict(server_id=target, expected=current_pin), user, 403)
     # A new default-branch policy must win even when a client explicitly opts out.
     policy = source / '.jewel/jewel.yml'
     policy.write_bytes(policy.read_bytes().replace(b'deploy:', b'deploy:\n  require_approval: true'))
     for args in [('-c', 'user.name=Demo', '-c', 'user.email=test@example.org', 'commit', '-qam', 'require approval'),
                  ('push', '-q', directory / 'repos/alice/demo.git', 'main')]:
         subprocess.run(['git', *args], cwd=source, check=True)
+    api(deploy_permissions, grant(alice, deploy=True), admin)
+    placement.reload()
+    choice.select_option(target)
+    expect(placement.get_by_text(m['releaseForcedApproval'])).to_be_visible()
+    forced = placement.get_by_role('checkbox', name=m['requireDeploymentApproval'])
+    expect(forced).to_be_checked()
+    expect(forced).to_be_disabled()
+    choice.select_option('')
+    expect(forced).not_to_be_checked()
+    expect(submit).to_be_disabled()
+    print('Mobile release preview: three locales, missing sample, compressed wire estimate, stale HEAD and forced approval OK')
     for body in (dict(server_id=target), dict(server_id=target, require_approval=False)):
         api(deploy_permissions, grant(alice, deploy=True), admin)
         assert api(path + '/release', body, user)['require_approval'] is True

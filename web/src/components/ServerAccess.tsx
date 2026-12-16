@@ -218,6 +218,60 @@ export function ServerAccess({ api, id, role, admin }: { api: Api; id: string; r
 
 type Target = { id: string; name: string; status: string; region: string };
 type Binding = { server_id: string; deployment_id?: string | null; require_approval: boolean };
+type ReleasePreview = {
+  expected: { server_id: string; branch: string; revision: string; config_digest: string };
+  strategy: "script" | "compose" | "systemd";
+  steps: number;
+  rollback_steps: number;
+  timeout_seconds: number;
+  require_approval: boolean;
+  archive_bytes: number;
+  estimate: null | {
+    link: { rtt_us: number; bytes_per_second: number };
+    probed_at: string;
+    wire_bytes: number;
+    estimate_ms: number;
+  };
+};
+
+function ReleaseSummary({ plan }: { plan: ReleasePreview }) {
+  const { tr, time, locale } = useLanguage();
+  const { expected, estimate } = plan;
+  const format = (n: number) => n.toLocaleString(locale, { maximumFractionDigits: 2 });
+  const strategy =
+    plan.strategy === "script" ? tr("releaseScript") : plan.strategy === "compose" ? "Docker Compose" : "systemd";
+  return (
+    <section
+      aria-label={tr("releasePreview")}
+      className="w-full space-y-1 rounded-lg bg-[var(--bg2)] px-3 py-2 text-xs text-[var(--muted)] tabular-nums"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-x-3 font-semibold text-[var(--text)]">
+        <h4>
+          {tr("releasePreview")} · {strategy}
+        </h4>
+        <code title={expected.revision}>
+          {expected.branch} · {expected.revision.slice(0, 12)}
+        </code>
+      </div>
+      <p>{tr("releasePlanCounts", plan.steps, plan.rollback_steps, format(plan.timeout_seconds))}</p>
+      <p>{tr("releaseArchive", format(plan.archive_bytes))}</p>
+      {estimate ? (
+        <>
+          <p className="font-semibold text-[var(--text)]">
+            {tr("releaseEstimate", format(estimate.wire_bytes), format(estimate.estimate_ms))}
+          </p>
+          <p>
+            {time(estimate.probed_at)} ·{" "}
+            {tr("nodeLink", format(estimate.link.rtt_us / 1000), format(estimate.link.bytes_per_second / 1024))}
+          </p>
+        </>
+      ) : (
+        <p>{tr("releaseNoProbe")}</p>
+      )}
+      {plan.require_approval && <p className="font-semibold text-[var(--text)]">{tr("releaseForcedApproval")}</p>}
+    </section>
+  );
+}
 // Match SQLite trim() and NOCASE for the scheduler's free-form region labels.
 const region = (host: Target) => host.region.replace(/^ +| +$/g, "");
 const regionKey = (host: Target) => region(host).replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -240,6 +294,8 @@ export function ReleaseTarget({
   const [bound, setBound] = useState<Binding | null>();
   const [target, setTarget] = useState("");
   const [approval, setApproval] = useState(false);
+  const [preview, setPreview] = useState<ReleasePreview>();
+  const [refresh, setRefresh] = useState(0);
   const selected = targets.find((t) => t.id === (bound?.server_id ?? target));
   const cross =
     selected && region(selected) ? workers.filter((w) => region(w) && regionKey(w) !== regionKey(selected)) : [];
@@ -260,18 +316,57 @@ export function ReleaseTarget({
       });
     return () => controller.abort();
   }, [api, url, setError, bindable]);
+  const ready = bindable && bound === null && selected?.status === "ready";
+  useEffect(() => {
+    if (!ready) return;
+    const controller = new AbortController();
+    api<ReleasePreview>(`${url}/preview`, {
+      method: "POST",
+      body: JSON.stringify({ server_id: target }),
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(35000)]),
+    })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        if (data.expected?.server_id !== target || !data.expected.revision || !data.expected.config_digest) {
+          setError("releaseEstimateFailed");
+          return;
+        }
+        setPreview(data);
+      })
+      .catch((e) => {
+        if (controller.signal.aborted) return;
+        if (e instanceof ApiError && e.status === 400) setError("releaseConfigRequired");
+        else if (e instanceof ApiError && e.status === 413) setError("releaseArchiveLimit");
+        else if (e instanceof ApiError && [403, 409].includes(e.status)) setError(asError(e));
+        else setError("releaseEstimateFailed");
+      });
+    return () => controller.abort();
+  }, [api, url, ready, target, refresh, setError]);
+  function reset(next: string) {
+    setError("");
+    setPreview(undefined);
+    setTarget(next);
+    setRefresh((n) => n + 1);
+  }
   async function bind() {
-    if (!bindable || selected?.status !== "ready" || busy) return;
+    if (!ready || !preview || preview.expected.server_id !== target || busy) return;
     setBusy(true);
     setError("");
     try {
       const result = await api<Binding>(url, {
         method: "POST",
-        body: JSON.stringify({ server_id: target, require_approval: approval }),
+        body: JSON.stringify({
+          server_id: target,
+          require_approval: approval || preview.require_approval,
+          expected: preview.expected,
+        }),
+        signal: AbortSignal.timeout(30000),
       });
       setBound(result);
     } catch (e) {
-      setError(e instanceof ApiError && e.status === 400 ? "releaseConfigRequired" : asError(e));
+      setPreview(undefined);
+      if (e instanceof ApiError && e.code === "release_preview_changed") setError("releasePreviewChanged");
+      else setError(e instanceof ApiError && e.status === 400 ? "releaseConfigRequired" : asError(e));
     } finally {
       setBusy(false);
     }
@@ -297,11 +392,11 @@ export function ReleaseTarget({
           bindable && (
             <div className="flex flex-wrap items-center gap-2">
               <select
-                className="j-input min-w-0 max-w-xs"
+                className="j-input min-w-0 max-w-full"
                 aria-label={tr("selectDeployTarget")}
                 value={target}
                 disabled={busy}
-                onChange={(e) => setTarget(e.target.value)}
+                onChange={(e) => reset(e.target.value)}
               >
                 <option value="">{tr("selectDeployTarget")}</option>
                 {targets.map((t) => (
@@ -310,23 +405,26 @@ export function ReleaseTarget({
                   </option>
                 ))}
               </select>
+              {ready &&
+                (preview ? <ReleaseSummary plan={preview} /> : !error && <p role="status">{tr("loadingDetails")}</p>)}
               <label className="flex min-h-11 items-center gap-2">
                 <input
                   type="checkbox"
                   className="size-4 shrink-0"
-                  checked={approval}
-                  disabled={busy}
+                  checked={approval || !!preview?.require_approval}
+                  disabled={busy || preview?.require_approval}
                   onChange={(e) => setApproval(e.target.checked)}
                 />
                 {tr("requireDeploymentApproval")}
               </label>
-              <button
-                className="j-btn j-btn-sm"
-                disabled={selected?.status !== "ready" || busy}
-                onClick={() => void bind()}
-              >
+              <button className="j-btn j-btn-sm" disabled={!ready || !preview || busy} onClick={() => void bind()}>
                 {tr("bindDeployTarget")}
               </button>
+              {ready && (preview || error) && (
+                <button className="j-btn j-btn-sm" disabled={busy} onClick={() => reset(target)}>
+                  {tr("refreshReleasePreview")}
+                </button>
+              )}
             </div>
           )}
       {selected &&

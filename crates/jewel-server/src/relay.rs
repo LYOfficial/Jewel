@@ -17,6 +17,19 @@ pub struct Link {
 }
 
 impl Link {
+    pub fn from_probe(probe: &serde_json::Value, cap: u32) -> Option<Self> {
+        let rtt_us = probe["rtt_us"].as_u64()?;
+        let measured = probe["bytes_per_second"].as_u64()?;
+        if !(1..=5_000_000).contains(&rtt_us) || measured == 0 {
+            return None;
+        }
+        Some(Self {
+            rtt_us,
+            bytes_per_second: measured
+                .min(NonZeroU32::new(cap).map_or(u64::MAX, |r| u64::from(r.get()))),
+        })
+    }
+
     pub fn estimate(&self, bytes: usize) -> Duration {
         Duration::from_micros(
             self.rtt_us + (bytes as u64 * 1_000_000).div_ceil(self.bytes_per_second),
@@ -122,6 +135,22 @@ pub async fn measure(session: &mut NodeSession, rate: Rate) -> Result<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_uses_the_slower_of_measured_speed_and_operator_cap() {
+        let sample = json!({"rtt_us":200000,"bytes_per_second":131072});
+        for (cap, expected) in [(0, 1200), (65536, 2200), (200000, 1200)] {
+            let link = Link::from_probe(&sample, cap).unwrap();
+            assert_eq!(link.estimate(131072).as_millis(), expected);
+        }
+        for missing in [
+            json!(null),
+            json!({"rtt_us":1,"bytes_per_second":0}),
+            json!({"rtt_us":-1,"bytes_per_second":1}),
+        ] {
+            assert!(Link::from_probe(&missing, 4096).is_none());
+        }
+    }
+
     #[test]
     fn slow_transfer_can_outlive_the_default_rpc_deadline() {
         let link = Link {

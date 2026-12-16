@@ -371,6 +371,12 @@ jobs:
 
 The defaults are 360 minutes per graph and 30 minutes per attempt. Each command still has a separate 600-second cap. Job responses include `timeout_minutes`, `workflow_deadline` and `attempt_deadline` (UTC Unix seconds, nullable for historical data or no current attempt). The attempt deadline is the earlier of the two limits. `job timeout` fails that attempt without automatic retry; an explicit retry needs both attempts and workflow time left. `workflow timeout` fails all remaining queued and running jobs, including blocked dependencies, and prevents retry (409). Expiration records `job.timed_out` once per affected Job and prevents late results, logs or checkout grants. Neither heartbeats nor service restarts extend a deadline.
 
+### Cancelling and retrying jobs
+
+Job records carry an integer `state_version`. Send `{"expected_version": 0}` (using the version actually displayed) to `POST /api/v1/jobs/{id}/cancel` or `/retry`. The legacy `/state` endpoint accepts the same guard with `state:"cancelled"`. An intervening state change returns 409, even if the job was cancelled and queued again before its first attempt. Re-read the job before deciding whether to act again. Omitting the guard retains the legacy behavior of acting on the current state. Heartbeats do not invalidate the version.
+
+Cancellation applies to queued or running jobs. A retry requeues the saved plan without resetting the attempt count or extending the workflow deadline. `force:true` only labels the audit event; it does not override these limits or the `/retest` requirement for platform checks. A successful response contains the updated job, including any pinned dispatch or merge revision. The state change, checkout revocation and operator audit commit together.
+
 ### Review and conflict handling
 
 `GET /api/v1/pull-requests/{id}/diff` returns the unified `patch` (up to 2 MiB) and ordered `files` with `{path,start,additions,deletions,binary}`. `path` is the unquoted UTF-8 Git path. `start` is the zero-based line index in `patch`; stop before the next file's `start` or at the end. Renames appear as deletion and addition. A file type change can include two Git headers in one entry. Empty diffs have no entries. The reader rejects oversized output rather than returning a partial patch.

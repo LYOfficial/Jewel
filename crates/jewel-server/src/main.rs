@@ -28,8 +28,8 @@ use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateArtifactInput, CreateDeploymentInput, CreateIssueCommentInput, CreateIssueInput,
     CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
-    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store,
-    StoreError, UpdateIssueInput,
+    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, JobAction, MasterKey,
+    Store, StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -2920,9 +2920,17 @@ struct JobExecutionRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RetryJobRequest {
     #[serde(default)]
     force: bool,
+    expected_version: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelJobRequest {
+    expected_version: Option<i64>,
 }
 
 fn default_job_trust_level() -> String {
@@ -3147,6 +3155,7 @@ async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl Int
 #[derive(Debug, Deserialize)]
 struct JobStateRequest {
     state: String,
+    expected_version: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3438,6 +3447,7 @@ async fn job_logs_stream(
 async fn update_job_state(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Json(request): Json<JobStateRequest>,
 ) -> impl IntoResponse {
     if request.state != "cancelled" {
@@ -3445,31 +3455,69 @@ async fn update_job_state(
             "only the dispatcher can publish execution results".into(),
         ));
     }
-    match store.cancel_job(&id).await {
-        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
-        Err(error) => store_error(error),
-    }
+    control_job(
+        &store,
+        &id,
+        auth,
+        JobAction::Cancel,
+        request.expected_version,
+    )
+    .await
 }
 
 async fn retry_job(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Json(request): Json<RetryJobRequest>,
 ) -> impl IntoResponse {
-    if let Err(response) = merge_pool::allow_manual_job(&store, &id).await {
-        return response;
-    }
-    if request.force {
-        let _ = store.append_audit(&format!("job.retry.force:{id}")).await;
-    }
-    match store.retry_job(&id).await {
-        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
-        Err(error) => store_error(error),
-    }
+    control_job(
+        &store,
+        &id,
+        auth,
+        JobAction::Retry {
+            force: request.force,
+        },
+        request.expected_version,
+    )
+    .await
 }
 
-async fn cancel_job(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.cancel_job(&id).await {
+async fn cancel_job(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    body: axum::body::Bytes,
+) -> Response {
+    // Older clients POST without a body. Never silently drop an invalid guard.
+    let request = if body.is_empty() {
+        CancelJobRequest::default()
+    } else if let Ok(request) = serde_json::from_slice(&body) {
+        request
+    } else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    control_job(
+        &store,
+        &id,
+        auth,
+        JobAction::Cancel,
+        request.expected_version,
+    )
+    .await
+}
+
+async fn control_job(
+    store: &Store,
+    id: &str,
+    auth: server_access::Session,
+    action: JobAction,
+    version: Option<i64>,
+) -> Response {
+    match store
+        .control_job(id, action, version, auth.as_deref())
+        .await
+    {
         Ok(job) => (StatusCode::OK, Json(job)).into_response(),
         Err(error) => store_error(error),
     }

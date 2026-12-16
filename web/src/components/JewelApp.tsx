@@ -156,6 +156,8 @@ type Job = {
   id: string;
   merge_oid?: string;
   dispatch_oid?: string;
+  state_version: number;
+  max_attempts: number;
   attempts: number;
   timeout_minutes: number;
   attempt_deadline: number | null;
@@ -1277,20 +1279,102 @@ function ManualWorkflows({ api, run, refresh }: { api: Api; run: string; refresh
   );
 }
 
+function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () => Promise<void> }) {
+  const { tr } = useLanguage();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useFeedback();
+  const [receipt, setReceipt] = useState<Job>();
+  const cancel = job.state === "queued" || job.state === "running";
+  const retry = job.state === "failed" || job.state === "cancelled";
+  const required = job.workflow_name === "Jewel required" && job.job_key === `required-${job.id}`;
+  const expired = job.workflow_deadline !== null && job.workflow_deadline * 1000 <= Date.now();
+  const pending = receipt && receipt.state_version > job.state_version;
+  async function act() {
+    if (busy || pending || !Number.isSafeInteger(job.state_version)) return;
+    if (cancel && !window.confirm(tr("confirmCancelJob", jobInstance(job.job_key)))) return;
+    setBusy(true);
+    setError(null);
+    setReceipt(undefined);
+    try {
+      const result = await api<Job>(`/api/v1/jobs/${encodeURIComponent(job.id)}/${cancel ? "cancel" : "retry"}`, {
+        method: "POST",
+        body: JSON.stringify({ expected_version: job.state_version }),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (result.id !== job.id || !(result.state_version > job.state_version)) throw new Error();
+      setReceipt(result);
+    } catch (e) {
+      setError(
+        e instanceof ApiError && e.status === 409
+          ? "jobChanged"
+          : e instanceof ApiError && e.status === 403
+            ? "checksForbidden"
+            : "jobUnconfirmed",
+      );
+    } finally {
+      setBusy(false);
+      void refresh();
+    }
+  }
+  if (!cancel && !retry && !error) return null;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs" aria-busy={busy}>
+      {retry && required ? (
+        <span className="j-muted">{tr("requiredJobRetry")}</span>
+      ) : retry && job.attempts >= job.max_attempts ? (
+        <span className="j-muted">{tr("attemptsExhausted")}</span>
+      ) : (cancel || retry) &&
+        !expired &&
+        job.error !== "job has no commands" &&
+        Number.isSafeInteger(job.state_version) ? (
+        <button
+          className={`j-btn j-btn-sm max-[820px]:min-h-11 ${cancel ? "j-btn-danger" : ""}`}
+          disabled={busy || pending}
+          onClick={() => void act()}
+        >
+          <Icon name={cancel ? "x" : "rotate"} size={14} />
+          {tr(cancel ? "cancelJob" : "retryJob")}
+        </button>
+      ) : null}
+      {error && (
+        <span role="alert" className="text-[var(--warn)]">
+          {error}
+        </span>
+      )}
+      {receipt && receipt.state_version >= job.state_version && (
+        <span role="status" className="j-muted">
+          {tr(receipt.state === "queued" ? "jobRequeued" : "jobCancelled")}
+        </span>
+      )}
+    </div>
+  );
+}
+
 function WorkflowJobs({
   jobs,
   api,
+  refresh,
   initial,
   discovery,
   children,
 }: {
   jobs: Job[];
   api: Api;
+  refresh: () => Promise<void>;
   initial: string;
   discovery?: string;
   children?: ReactNode;
 }) {
   const { tr, term, time, diagnostic } = useLanguage();
+  const [filter, setFilter] = useState("");
+  const categories = ["presubmit", "postsubmit", "periodic"]
+    .map((level) => ({
+      level,
+      count: jobs.filter((job) => job.trust_level === level).length,
+    }))
+    .filter(({ count }) => count);
+  const active = categories.some(({ level }) => level === filter) ? filter : "";
+  const visible = active ? jobs.filter((job) => job.trust_level === active) : jobs;
   const [selected, setSelected] = useState<string | null>(() =>
     jobs.some((job) => job.id === initial) ? initial : null,
   );
@@ -1301,6 +1385,16 @@ function WorkflowJobs({
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [stream, setStream] = useState<ReplayState>();
   const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
+  function selectJob(id: string | null) {
+    setLogs([]);
+    setArtifacts([]);
+    setStream(undefined);
+    setSelected(id);
+  }
+  const viewed = visible.find((job) => job.id === selected);
+  useEffect(() => {
+    if (selected && !viewed) selectJob(null);
+  }, [selected, viewed]);
   useEffect(() => {
     if (!selected) return;
     const url = `/api/v1/jobs/${encodeURIComponent(selected)}`;
@@ -1325,6 +1419,20 @@ function WorkflowJobs({
     <div className="j-card mb-4">
       <CardHead icon="play" title={tr("workflowJobs")} link={jobs.length ? String(jobs.length) : undefined} />
       {children}
+      {categories.length > 1 && (
+        <div className="j-group-filter flex-wrap" role="group" aria-label={tr("workflowJobs")}>
+          {[{ level: "", count: jobs.length }, ...categories].map(({ level, count }) => (
+            <button
+              key={level}
+              className="min-w-fit px-2"
+              aria-pressed={active === level}
+              onClick={() => setFilter(level)}
+            >
+              {level ? term(level) : tr("all")} <span className="ml-1 tabular-nums">{count}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {discovery && discovery !== "matched" && (
         <p role="status" className="px-[18px] py-3 text-[13px] text-[var(--muted)]">
           {discovery === "pending"
@@ -1343,18 +1451,13 @@ function WorkflowJobs({
       )}
       <div className="divide-y" style={{ borderColor: "var(--line2)" }}>
         {jobs.length ? (
-          jobs.map((job) => (
+          visible.map((job) => (
             <div className="px-[18px] py-3" style={{ borderColor: "var(--line2)" }} key={job.id}>
               <button
                 ref={job.id === initial ? anchor : undefined}
                 aria-expanded={selected === job.id}
-                className="flex w-full items-center gap-3 text-left"
-                onClick={() => {
-                  setLogs([]);
-                  setArtifacts([]);
-                  setStream(undefined);
-                  setSelected(selected === job.id ? null : job.id);
-                }}
+                className="flex w-full items-center gap-3 text-left max-[820px]:min-h-11"
+                onClick={() => selectJob(selected === job.id ? null : job.id)}
               >
                 <IconBox kind={statusKind(job.state)}>
                   <Icon
@@ -1390,6 +1493,7 @@ function WorkflowJobs({
                       <span>{tr("workflowEnd", time(new Date(job.workflow_deadline * 1000).toISOString()))}</span>
                     </p>
                   )}
+                  <JobControls job={job} api={api} refresh={refresh} />
                   <StreamNotice state={stream} />
                   {logs.length ? (
                     <VirtualLog
@@ -2436,7 +2540,14 @@ function RunDetailPage({
             {tr("waitingForSandbox")}
           </p>
         )}
-      <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} discovery={detail.postMergeDiscovery}>
+      <WorkflowJobs
+        key={initialJob}
+        jobs={jobs}
+        api={api}
+        initial={initialJob}
+        discovery={detail.postMergeDiscovery}
+        refresh={refreshTakeover}
+      >
         {(admin || workers.length > 0) && <ManualWorkflows api={api} run={run.id} refresh={refreshTakeover} />}
       </WorkflowJobs>
       {editing && (

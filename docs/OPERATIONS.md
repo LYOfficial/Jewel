@@ -482,6 +482,13 @@ unconfirmed submission can be retried in the same panel with its original
 request ID. After leaving the page, inspect the job list before launching
 again: a new submission intentionally creates another batch.
 
+When multiple job categories are present, use **Pre-submit**, **Post-submit**
+or **Periodic** to filter the list. Expand a job to see logs and controls.
+**Cancel job** leaves dependents waiting. **Retry job** uses the remaining
+attempts and time of the same workflow. For a required merge check, use
+`/retest` on the pull request. If the page reports a conflict or a missing
+receipt, check the current state before acting again.
+
 Server details show the last **successful** measurement and its timestamp,
 even when the server is currently offline. CPU parallelism is the estimate
 available to the node process. Linux memory is `/proc/meminfo` `MemTotal`,

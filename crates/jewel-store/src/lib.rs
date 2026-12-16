@@ -30,8 +30,10 @@ mod handoff;
 pub use guidance::Guidance;
 pub use handoff::{PendingHandoff, WorkspaceReturn};
 pub mod imports;
+mod job_control;
 pub use agents::{AgentClaim, PublicationIntent, PublicationSnapshot, TakeoverPreview};
 pub use git_access::GitKey;
+pub use job_control::JobAction;
 mod merge_pool;
 pub use merge_pool::Candidate;
 mod merge_journal;
@@ -372,6 +374,7 @@ pub struct JobRecord {
     pub step_env: String,
     pub required_labels: String,
     pub state: String,
+    pub state_version: i64,
     pub trust_level: String,
     pub runner_server_id: Option<String>,
     pub error: Option<String>,
@@ -785,6 +788,20 @@ impl Store {
                 .execute(&pool)
                 .await?;
         }
+        if !job_columns.iter().any(|column| column == "state_version") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN state_version INTEGER NOT NULL DEFAULT 0")
+                .execute(&pool)
+                .await?;
+        }
+        // SQLite RETURNING precedes AFTER triggers. Writers returning a job inline
+        // increment explicitly; this covers bulk recovery, expiry and revocations.
+        sqlx::query(
+            "CREATE TRIGGER IF NOT EXISTS advance_job_version AFTER UPDATE OF state ON jobs
+            WHEN OLD.state<>NEW.state AND OLD.state_version=NEW.state_version BEGIN
+            UPDATE jobs SET state_version=state_version+1 WHERE id=NEW.id; END",
+        )
+        .execute(&pool)
+        .await?;
         if !job_columns.iter().any(|column| column == "timeout_minutes") {
             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
             sqlx::query("ALTER TABLE jobs ADD COLUMN timeout_minutes INTEGER NOT NULL DEFAULT 30 CHECK(timeout_minutes BETWEEN 1 AND 360)").execute(&mut *tx).await?;
@@ -2757,7 +2774,7 @@ impl Store {
             ));
         }
         let job = sqlx::query_as(
-            "UPDATE jobs SET runner_server_id=?, state = 'running', attempts = attempts + 1, error = NULL,
+            "UPDATE jobs SET runner_server_id=?, state = 'running', attempts = attempts + 1, state_version=state_version+1, error = NULL,
                 started_at = COALESCE(started_at, CURRENT_TIMESTAMP), heartbeat_at = CURRENT_TIMESTAMP,
                 attempt_deadline=min(workflow_deadline,unixepoch()+timeout_minutes*60)
              WHERE id = ? AND state = 'queued' AND workflow_deadline>unixepoch() RETURNING *",
@@ -3045,7 +3062,7 @@ impl Store {
             "failed"
         };
         let result = sqlx::query_as(
-            "UPDATE jobs SET state = ?, error = ?, heartbeat_at = NULL, attempt_deadline=CASE WHEN ? <> 'queued' THEN attempt_deadline END,
+            "UPDATE jobs SET state = ?, state_version=state_version+1, error = ?, heartbeat_at = NULL, attempt_deadline=CASE WHEN ? <> 'queued' THEN attempt_deadline END,
                 finished_at = CASE WHEN ? IN ('succeeded', 'failed') THEN CURRENT_TIMESTAMP ELSE NULL END
              WHERE id = ? AND attempts=? AND state = 'running' AND attempt_deadline>unixepoch() AND workflow_deadline>unixepoch() RETURNING *",
         )
@@ -3074,55 +3091,6 @@ impl Store {
             return Ok(current);
         }
         Err(StoreError::Conflict)
-    }
-
-    pub async fn cancel_job(&self, id: &str) -> Result<JobRecord, StoreError> {
-        let current = self.job(id).await?;
-        if !matches!(current.state.as_str(), "queued" | "running") {
-            return Err(StoreError::InvalidTransition(format!(
-                "job cannot be cancelled from {}",
-                current.state
-            )));
-        }
-        sqlx::query_as(
-            "UPDATE jobs SET state = 'cancelled', error = 'cancelled by operator', finished_at = CURRENT_TIMESTAMP, heartbeat_at = NULL
-             WHERE id = ? AND state=? AND attempts=? AND workflow_deadline>unixepoch()
-             AND (state='queued' OR attempt_deadline>unixepoch()) RETURNING *",
-        )
-        .bind(id)
-        .bind(&current.state)
-        .bind(current.attempts)
-        .fetch_optional(&self.pool)
-        .await?.ok_or_else(|| StoreError::InvalidTransition("job changed or workflow timeout".into()))
-    }
-
-    pub async fn retry_job(&self, id: &str) -> Result<JobRecord, StoreError> {
-        let current = self.job(id).await?;
-        if !matches!(current.state.as_str(), "failed" | "cancelled") {
-            return Err(StoreError::InvalidTransition(format!(
-                "job cannot be retried from {}",
-                current.state
-            )));
-        }
-        validate_job_commands(&current.commands)?;
-        if current.attempts >= current.max_attempts {
-            return Err(StoreError::InvalidTransition(
-                "job retry budget exhausted".into(),
-            ));
-        }
-        // Only terminal rows predating the deadline migration have no window.
-        // Give them one on the first explicit retry, never extend a real one.
-        sqlx::query_as(
-            "UPDATE jobs SET state = 'queued', error = NULL, finished_at = NULL, heartbeat_at = NULL, attempt_deadline=NULL,
-                workflow_deadline=coalesce(workflow_deadline,unixepoch()+?)
-             WHERE id = ? AND state IN ('failed','cancelled') AND attempts=? AND attempts<max_attempts
-                AND (workflow_deadline IS NULL OR workflow_deadline>unixepoch()) RETURNING *",
-        )
-        .bind(jewel_core::MAX_WORKFLOW_MINUTES*60)
-        .bind(id)
-        .bind(current.attempts)
-        .fetch_optional(&self.pool)
-        .await?.ok_or_else(|| StoreError::InvalidTransition("job changed or workflow timeout".into()))
     }
 
     /// Expire even unclaimable jobs (no worker or blocked dependencies). A
@@ -3386,11 +3354,12 @@ impl Store {
             return Ok(current);
         }
         sqlx::query_as(
-            "UPDATE jobs SET state = ?, error = ?, heartbeat_at = CASE WHEN ? = 'running' THEN CURRENT_TIMESTAMP END,
+            "UPDATE jobs SET state_version=state_version+(state<>?), state = ?, error = ?, heartbeat_at = CASE WHEN ? = 'running' THEN CURRENT_TIMESTAMP END,
                 finished_at = CASE WHEN ? IN ('succeeded', 'failed', 'cancelled') THEN CURRENT_TIMESTAMP END
              WHERE id = ? AND state=? AND attempts=? AND workflow_deadline>unixepoch()
                 AND (state='queued' OR attempt_deadline>unixepoch()) RETURNING *",
         )
+        .bind(state)
         .bind(state)
         .bind(error)
         .bind(state)
@@ -5198,6 +5167,12 @@ mod tests {
         assert!(store.claim_job("job").await.is_err());
         assert!(store.claim_agent().await?.is_none());
         assert!(store.check_job_owner("job", "acme").await.is_err());
+        assert!(matches!(
+            store
+                .control_job("job", JobAction::Cancel, Some(0), Some(&member))
+                .await,
+            Err(StoreError::Forbidden)
+        ));
         store.set_server_grant("b", &admin, &use_b).await?;
         assert_eq!(
             store.claim_job("job").await?.runner_server_id.as_deref(),
@@ -6763,6 +6738,67 @@ mod tests {
             store.retry_job("failed").await?.workflow_deadline,
             saved.workflow_deadline
         );
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn job_controls_fence_requeues_and_commit_with_audit() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        ready_worker(&store, "worker", 1).await;
+        sqlx::query(r#"INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,max_attempts,workflow_deadline,auto_assign)
+            VALUES('j','run','CI','build','[["true"]]','presubmit',2,unixepoch()+60,1)"#).execute(store.pool()).await?;
+        let before = store.job("j").await?;
+        let cancel = |v| store.control_job("j", JobAction::Cancel, Some(v), None);
+        let (a, b) = with_request_actor("operator".into(), async {
+            tokio::join!(cancel(before.state_version), cancel(before.state_version))
+        })
+        .await;
+        assert_ne!(a.is_ok(), b.is_ok());
+        let cancelled = a.or(b)?;
+        let retry = |v| store.control_job("j", JobAction::Retry { force: false }, Some(v), None);
+        let queued = retry(cancelled.state_version).await?;
+        assert_eq!(queued.attempts, before.attempts);
+        assert_eq!(queued.workflow_deadline, before.workflow_deadline);
+        assert!(cancel(before.state_version).await.is_err());
+        let running = store.claim_job("j").await?;
+        assert!(cancel(queued.state_version).await.is_err());
+        let token = store.issue_job_git_token("j", 1, 60).await?;
+        store.heartbeat_job("j", 1).await?;
+        sqlx::query("CREATE TRIGGER no_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+        assert!(matches!(
+            cancel(running.state_version).await,
+            Err(StoreError::Database(_))
+        ));
+        assert!(store.job_git_token_allows(&token, "acme", "api").await?);
+        sqlx::query("DROP TRIGGER no_audit")
+            .execute(store.pool())
+            .await?;
+        let stopped = cancel(running.state_version).await?;
+        assert!(!store.job_git_token_allows(&token, "acme", "api").await?);
+        assert!(retry(cancelled.state_version).await.is_err());
+        let rows: Vec<(String,String,i64)>=sqlx::query_as("SELECT event->>'$.kind',event->>'$.actor',event->>'$.state_version' FROM audit_log WHERE json_valid(event) AND event->>'$.job_id'='j' ORDER BY rowid").fetch_all(store.pool()).await?;
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "job.cancelled".into(),
+                    "operator".into(),
+                    cancelled.state_version
+                ),
+                ("job.retry".into(), "system".into(), queued.state_version),
+                (
+                    "job.cancelled".into(),
+                    "system".into(),
+                    stopped.state_version
+                )
+            ]
+        );
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.job("j").await?, stopped);
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

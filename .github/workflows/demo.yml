@@ -17,6 +17,8 @@ jobs:
   demo:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    env:
+      JEWEL_E2E_IMAGE: jewel:verified-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,6 +48,30 @@ jobs:
         if: always() && env.JEWEL_DEMO_WORKER_PROFILE == 'jewel-demo-worker'
         run: sudo apparmor_parser -R scripts/demo-worker.apparmor
       - name: Verify a stock installation and restore to a new volume
-        env:
-          JEWEL_IMAGE: jewel:e2e
-        run: python3 scripts/test-compose-install.py
+        run: JEWEL_IMAGE="$JEWEL_E2E_IMAGE" python3 scripts/test-compose-install.py
+      - name: Check disposable resources were removed
+        if: always()
+        run: |
+          docker ps -a --format '{{.Names}}' > "$RUNNER_TEMP/containers"
+          docker network ls --format '{{.Name}}' > "$RUNNER_TEMP/networks"
+          docker volume ls -q > "$RUNNER_TEMP/volumes"
+          docker image ls --format '{{.Repository}}:{{.Tag}}' > "$RUNNER_TEMP/images"
+          if grep -E '^(buildx_buildkit_)?jewel-(e2e|install)-|^jewel:(e2e|node)-' "$RUNNER_TEMP"/{containers,networks,volumes,images}; then
+            exit 1
+          fi
+      - name: Export the tested runtime image
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p "$RUNNER_TEMP/verified"
+          cd "$RUNNER_TEMP/verified"
+          docker image inspect --format '{{.Id}}' "$JEWEL_E2E_IMAGE" > image.id
+          docker save "$JEWEL_E2E_IMAGE" | gzip -1 > image.tar.gz
+          sha256sum image.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: jewel-linux-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/verified/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

@@ -31,7 +31,7 @@ services:
       PEBBLE_WFE_NONCEREJECT: '0'
   sshd-worker:
     <<: &ssh
-      image: jewel:demo-node
+      image: ${JEWEL_DEMO_NODE:-jewel:demo-node}
       environment:
         DEMO_AUTHORIZED_KEY: ${DEMO_AUTHORIZED_KEY:-}
       healthcheck:

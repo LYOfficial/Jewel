@@ -19,10 +19,11 @@ fail() {
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 BASE_URL=${JEWEL_E2E_URL:-http://127.0.0.1:3000}
-export COMPOSE_PROJECT_NAME="jewel-e2e-$$"
+run_key=$(python3 -c 'import secrets; print(secrets.token_hex(10))')
+export COMPOSE_PROJECT_NAME="jewel-e2e-$run_key"
 export COMPOSE_FILE="docker-compose.yml:scripts/compose-demo.yml"
-demo_dir=$(mktemp -d)
-export JEWEL_IMAGE="${JEWEL_E2E_IMAGE:-jewel:e2e}"
+export JEWEL_IMAGE="jewel:e2e-$run_key"
+export JEWEL_DEMO_NODE="jewel:node-$run_key"
 export JEWEL_RELAY_BYTES_PER_SECOND=131072
 export JEWEL_DEMO_DOMAIN_RPS=2000
 export JEWEL_MASTER_KEY="$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
@@ -41,16 +42,48 @@ json_field() {
   python3 -c "import json,sys; value=json.load(sys.stdin); print(value${field})"
 }
 
+demo_dir=$(mktemp -d)
+builder=
 cleanup() {
-  rm -rf -- "$demo_dir"
-  if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
-    docker compose --profile demo down --volumes --remove-orphans >/dev/null 2>&1 || true
+  status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  failed=0
+  rm -rf -- "$demo_dir" || failed=1
+  if [ -n "$builder" ]; then
+    docker buildx rm "$builder" || failed=1
   fi
+  if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
+    docker compose --profile demo down --volumes --remove-orphans || failed=1
+    for tag in "$JEWEL_IMAGE" "$JEWEL_DEMO_NODE"; do
+      if docker image inspect "$tag" >/dev/null 2>&1; then
+        docker image rm "$tag" >/dev/null || failed=1
+      fi
+    done
+  fi
+  if [ "$failed" != 0 ]; then
+    echo "Incomplete cleanup for $COMPOSE_PROJECT_NAME ($JEWEL_IMAGE, $JEWEL_DEMO_NODE)" >&2
+    if [ "$status" = 0 ]; then status=1; fi
+  fi
+  exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "[1/16] start Jewel and wait for readiness"
-docker compose up -d --build jewel mock-llm >/dev/null
+echo "Disposable Compose project: $COMPOSE_PROJECT_NAME"
+# Keep all layers and cache mounts out of the host's shared builder. Remove
+# the dedicated builder immediately after loading the two runtime images.
+builder=$COMPOSE_PROJECT_NAME
+docker buildx create --driver docker-container --name "$builder" >/dev/null
+docker buildx build --builder "$builder" --load -t "$JEWEL_IMAGE" .
+docker buildx build --builder "$builder" --load -f scripts/Dockerfile.demo-node -t "$JEWEL_DEMO_NODE" .
+docker buildx rm "$builder"
+builder=
+docker compose up -d --no-build --pull missing jewel mock-llm >/dev/null
 i=0
 until api_curl --fail --silent "$BASE_URL/healthz" >/dev/null; do
   i=$((i + 1))
@@ -127,7 +160,6 @@ test "$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)" = "$(git -C "$
 echo "[3/16] pin the worker, trusted worker and deployment host and verify node RPC"
 DEMO_AUTHORIZED_KEY=$(docker compose exec -T jewel cat /data/demo_ed25519.pub)
 export DEMO_AUTHORIZED_KEY
-docker compose build sshd-worker >/dev/null
 docker compose up -d --no-build --pull never --wait sshd-worker sshd-trusted sshd-deploy >/dev/null
 export DEMO_WORKER_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 export DEMO_KEY_PHRASE="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
@@ -457,7 +489,7 @@ netem() {
   target=$(docker compose ps -q sshd-deploy)
   test -n "$target"
   docker run --rm --network "container:$target" --cap-drop ALL --cap-add NET_ADMIN \
-    --entrypoint /usr/sbin/tc jewel:demo-node "$@"
+    --entrypoint /usr/sbin/tc "$JEWEL_DEMO_NODE" "$@"
 }
 if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
   netem qdisc add dev eth0 root netem delay 200ms loss 2% rate 2mbit
@@ -1165,9 +1197,12 @@ python3 scripts/test-deploy-recovery.py compose "$revision"
 echo "[15/16] import signed personal and organization repositories via offline GitHub/Gitee"
 # The fixture kills and restarts its Jewel process. Use the same built binary
 # in a separate networkless container, leaving the live deployment intact.
-docker build -q -f scripts/Dockerfile.demo-import --build-arg JEWEL_IMAGE="$JEWEL_IMAGE" -t "$COMPOSE_PROJECT_NAME-import" . >/dev/null
-docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=256m "$COMPOSE_PROJECT_NAME-import"
-docker image rm "$COMPOSE_PROJECT_NAME-import" >/dev/null
+docker compose cp jewel:/usr/local/bin/jewel "$demo_dir/jewel"
+chmod 755 "$demo_dir/jewel"
+tar -cf - -C "$demo_dir" jewel -C "$ROOT/scripts" test-import.py test-oauth.py |
+  docker run --rm -i --init --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=256m \
+    --user jewel -e HOME=/tmp -e JEWEL_TEST_BINARY=/tmp/jewel -w /tmp --entrypoint sh "$JEWEL_DEMO_NODE" \
+    -ec 'tar -xf - && exec python3 -I test-import.py'
 echo "[16/16] issue HTTPS via Pebble and proxy the loopback-only release over SSH"
 docker compose up -d pebble >/dev/null
 docker compose cp pebble:/test/certs/pebble.minica.pem "$demo_dir/pebble.pem"
@@ -1176,3 +1211,10 @@ printf '%s\n' "$session" | python3 scripts/test-proxy.py "$BASE_URL" "$deploymen
 docker compose exec -T jewel jewel doctor
 printf '%s\n' "$session" | python3 scripts/test-demo-secrets.py "$BASE_URL"
 echo "E2E demo passed (16/16)"
+if [ -n "${JEWEL_E2E_IMAGE:-}" ]; then
+  if docker image inspect "$JEWEL_E2E_IMAGE" >/dev/null 2>&1; then
+    echo 'Refusing to replace an existing output image' >&2
+    exit 1
+  fi
+  docker image tag "$JEWEL_IMAGE" "$JEWEL_E2E_IMAGE"
+fi

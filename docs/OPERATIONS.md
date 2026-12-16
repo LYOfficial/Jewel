@@ -43,11 +43,27 @@ timestamps cannot mask changes to embedded Web assets or Python sources.
 The runtime image contains the installed binaries, not the build caches.
 
 For the isolated 16-scenario acceptance suite use a disposable Linux Docker
-host with Compose, `sch_netem`, Git, curl and Python 3. Run
+host with Compose, Buildx, `sch_netem`, Git, curl and Python 3. Run
 `JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
-This builds images, runs a privileged nested demo Engine, checks the temporary
-project for fixture key leakage, then removes its volumes. The Compose acceptance
-workflow runs this suite for code pushes to main and on manual dispatch.
+The suite uses a random project name and a private `docker-container` builder.
+It removes the builder and its cache after loading the two temporary images.
+It runs a privileged nested demo Engine and checks for fixture key leakage.
+On exit, including errors and HUP/INT/TERM, it takes down the entire project
+with the demo profile, removes its volumes and drops the temporary image tags.
+Cleanup errors fail the run. `KEEP_JEWEL_E2E=1` retains the project and tags
+for debugging. `JEWEL_E2E_IMAGE` requests an extra output tag only after
+all 16 scenarios pass; use a new tag and remove it when finished. Shared base
+images are not pruned. A host crash or SIGKILL can bypass shell traps: use the
+printed project name to identify the exact builder, tags and Compose resources.
+
+For a shared deployment host, build on the GitHub **Compose acceptance**
+runner. Successful main runs retain `jewel-linux-amd64-<full commit SHA>` for
+one day after checking a fresh install, a separate restore volume and cleanup.
+Verify the artifact digest against the successful run for the intended commit,
+then load `image.tar.gz` with `docker load` and compare the full image ID of
+`jewel:verified-<full commit SHA>` with `image.id`. Use `--no-build --pull never`
+when starting that image. Retain the active and previous known-good releases;
+remove older release tags explicitly after checking what still references them.
 
 To include the browser handoff check in scenario 11, install Playwright in
 the same Python environment as the suite and use a loopback URL:

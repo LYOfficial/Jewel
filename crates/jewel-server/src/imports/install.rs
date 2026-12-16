@@ -71,8 +71,8 @@ fn reconcile(item: &ImportItemRecord, nonce: &str, state: InstallState) -> Resul
 async fn resolve(store: &Store, id: &str) -> Result<()> {
     let mut cleanup = None;
     store
-        .resolve_import_install(id, |item, nonce, published| {
-            reconcile(item, nonce, published).map_err(|_| StoreError::Conflict)?;
+        .resolve_import_install(id, |item, nonce, state| {
+            reconcile(item, nonce, state).map_err(|_| StoreError::Conflict)?;
             cleanup = Some((
                 stage(item).map_err(|_| StoreError::Conflict)?,
                 nonce.to_owned(),
@@ -83,8 +83,15 @@ async fn resolve(store: &Store, id: &str) -> Result<()> {
     if let Some((stage, nonce)) = cleanup {
         // The potentially large deletion is outside the SQLite writer lock.
         tokio::task::spawn_blocking(move || {
-            if stage.try_exists()? {
-                fs::remove_dir_all(&stage)?;
+            // A cancelled Git process may still be releasing its last handle.
+            // Retry only private staging, never the public destination.
+            for retry in 0..=5 {
+                match fs::remove_dir_all(&stage) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == ErrorKind::NotFound && !stage.try_exists()? => break,
+                    Err(e) if retry == 5 => return Err(e),
+                    Err(_) => std::thread::sleep(Duration::from_millis(20 << retry)),
+                }
             }
             let _ = fs::remove_dir(stage.parent().unwrap());
             Ok::<_, std::io::Error>(())

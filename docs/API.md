@@ -55,9 +55,9 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | POST | `/api/v1/external-identities/{provider}/unlink` | Remove own link and aliases while preserving a login method |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
 | POST | `/api/v1/import-jobs/discover` | `{provider,pat}` → accessible sources, destination owners and organization diagnostics |
-| POST | `/api/v1/import-jobs/preview` | `{access:{provider,pat},repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail` |
+| POST | `/api/v1/import-jobs/preview` | `{access:{provider,pat},repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources actually reported as read-only. |
 | GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
-| GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions |
+| GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions. A changed provider account, repository identity, default branch or unconfirmed read-only access blocks publication. `server_access_denied` on an item indicates loss of destination permission. |
 | GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |
 | POST | `/api/v1/import-jobs/{id}/cancel` | Stop unpublished work and discard the job credential |
 | GET | `/api/v1/pull-requests/{id}/history` | Archived comments, inline notes and provider reviews, separate from Jewel review decisions |

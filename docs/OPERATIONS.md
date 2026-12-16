@@ -419,6 +419,15 @@ Inspect the private destination names and size estimate before confirming.
 Read-only sources require separate confirmation; `JEWEL_IMPORT_READONLY=0`
 disables copying them. Progress and reports reopen from `#/imports`.
 
+An import rechecks the provider account ID, repository ID, default branch,
+size and permission before copying and again after Git verification. A change
+from write to read requires a fresh preview and explicit confirmation, even
+if the client sent `allow_readonly` while it still had write access. Older
+queued plans without recorded consent must be resubmitted for read-only
+sources. Membership is checked again at enqueue, before transfer and inside
+the publication transaction. Revoking an organization role blocks unpublished
+items. Remote checks cannot be atomic with the local SQLite transaction.
+
 The single server processes one job at a time, up to 20 repositories per job.
 `JEWEL_IMPORT_MAX_MIB` (1024) limits the declared and staged Git size;
 `JEWEL_IMPORT_BATCH_MIB` (4096) limits both the batch estimate and the sum

@@ -52,6 +52,9 @@ class Forge(oauth['Provider']):
     attempts = {}
     pause = False
     pause_team = False
+    account = WRITER
+    writable = True
+    on_fetch = None
 
     def smart(self, post):
         auth = self.headers.get('Authorization')
@@ -67,6 +70,9 @@ class Forge(oauth['Provider']):
             args = ['upload-pack', '--stateless-rpc', '.']
             body = self.rfile.read(int(self.headers['Content-Length']))
             data = git(self.src, *args, data=body)
+            if Forge.on_fetch:
+                callback, Forge.on_fetch = Forge.on_fetch, None
+                callback()
             kind = 'result'
         else:
             assert self.path.endswith('/info/refs?service=git-upload-pack')
@@ -93,9 +99,9 @@ class Forge(oauth['Provider']):
         host = self.headers['Host']
         github = host == 'api.github.com'
         personal = dict(id=11, full_name='writer/one', owner=WRITER, size=5, default_branch='trunk', private=True)
-        team = dict(id=12, full_name='team/two', owner=dict(id=71), size=5, default_branch='trunk', permissions=dict(push=True))
+        team = dict(id=12, full_name='team/two', owner=dict(id=71), size=5, default_branch='trunk', permissions=dict(push=self.writable))
         if path == '/user':
-            return self.reply(WRITER)
+            return self.reply(self.account)
         if path == '/user/repos':
             return self.reply([personal])
         if path in ('/user/memberships/orgs', '/user/orgs'):
@@ -199,7 +205,8 @@ def check_limits(directory, admin, plan):
     Forge.restart()
     result = wait(path, admin, lambda j: j['state'] not in ('running', 'queued'))
     assert (result['job']['imported'], result['job']['failed']) == (1, 1)
-    assert result['items'][1]['item']['error'] == 'import_size_limit'
+    failure = result['items'][1]['item']['error']
+    assert failure == 'import_size_limit', failure
     assert not (directory / 'imports' / job['id']).exists()
     for index, entry in enumerate(selected):
         target = directory / 'repos' / entry['owner'] / (entry['name'] + '.git')
@@ -279,6 +286,95 @@ def check_install(directory, admin, plan):
     print('Import install: deferred COMMIT failure, copied marker isolation, proven rollback and committed recovery OK')
 
 
+def check_grants(directory, admin, plan):
+    database = directory / 'jewel.db'
+    member = api('admin/members', dict(username='importer'), admin, 201)
+    token = api('auth/login', dict(username='importer', password=member['initial_password']))['token']
+    api('auth/change-password', dict(username='importer', password=secrets.token_hex(16)), token)
+    actor = member['user']['id']
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO organization_memberships SELECT id,?,'admin' FROM organizations WHERE slug='team'", (actor,))
+    db.close()
+    dest = directory / 'repos' / 'team' / 'grant.git'
+    selection = dict(plan['repositories'][1], name='grant', allow_readonly=True)
+    request = dict(plan, history=False, repositories=[selection])
+    writable = api('import-jobs/preview', request, token)
+    assert not writable['items'][0]['allow_readonly']
+
+    def start(preview, history=False):
+        job = api('import-jobs', dict(request, history=history, confirmation=preview['confirmation']), token, 202)
+        return 'import-jobs/' + job['id']
+
+    def refused(path, error):
+        report = wait(path, token, lambda j: j['state'] not in ('queued', 'running'))
+        assert report['job']['failed'] == 1 and report['items'][0]['item']['error'] == error
+        assert not dest.exists() and not (directory / 'imports' / report['job']['id']).exists()
+        assert Forge.on_fetch is None
+
+    changed = '清单已变化，请重新预览并确认'
+    readonly = '只读仓库需确认复制权限，且实例策略必须允许'
+    Forge.on_fetch = lambda: setattr(Forge, 'account', OTHER)
+    refused(start(writable), changed)
+    Forge.account = WRITER
+    Forge.on_fetch = lambda: setattr(Forge, 'writable', False)
+    refused(start(writable), readonly)
+    api('import-jobs', dict(request, confirmation=writable['confirmation']), token, 409)
+    api('import-jobs/preview', dict(request, repositories=[dict(selection, allow_readonly=False)]), token, 400)
+    read = api('import-jobs/preview', dict(request, history=True), token)
+    assert read['items'][0]['allow_readonly']
+    for mode in ('cancel', 'expired', 'legacy', 'policy', 'confirmed'):
+        Forge.pause = True
+        path = start(read, history=True)
+        paused = wait(path, token, lambda j: '限流' in (j['cursor'] or ''))
+        stage = directory / 'imports' / paused['job']['id']
+        assert stage.is_dir()
+        if mode == 'cancel':
+            api(path + '/cancel', {}, token, 204)
+            Forge.restart()
+            assert api(path, token=token)['job']['state'] == 'cancelled'
+            assert not dest.exists() and not stage.exists()
+            continue
+        if mode == 'expired':
+            with sqlite3.connect(database) as db:
+                db.execute('UPDATE import_queue SET deadline=0 WHERE job_id=?', (paused['job']['id'],))
+            db.close()
+            Forge.restart()
+            refused(path, '任务超时或授权不可用')
+            continue
+        if mode == 'legacy':
+            with sqlite3.connect(database) as db:
+                db.execute("UPDATE import_results SET plan=json_remove(plan,'$.allow_readonly') WHERE item_id=?",
+                           (paused['items'][0]['item']['id'],))
+            db.close()
+        policy = 'false' if mode == 'policy' else 'true'
+        (directory / 'fixture.toml').write_text(f'[data]\nreserve_mib=32\n[import]\nreadonly={policy}\n')
+        Forge.restart()
+        Forge.pause = False
+        if mode != 'confirmed':
+            refused(path, readonly)
+            storage(directory, admin, 32)
+    assert wait(path, token, lambda j: j['state'] == 'succeeded')['job']['imported'] == 1
+    assert git(dest, 'rev-parse', 'HEAD') == git(Forge.src, 'rev-parse', 'HEAD')
+    Forge.writable = True
+    selection['name'] = 'revoked'
+    dest = dest.with_name('revoked.git')
+    writable = api('import-jobs/preview', request, token)
+    # Revoke after the provider checks, immediately before publish_import's
+    # writer transaction. A pre-fetch permission check cannot catch this.
+    with sqlite3.connect(database) as db:
+        db.executescript('''CREATE TRIGGER revoke_import AFTER UPDATE OF prepared ON import_installs
+            WHEN NEW.prepared=1 BEGIN UPDATE organization_memberships SET role='reporter'
+            WHERE user_id=(SELECT id FROM users WHERE username='importer'); END;''')
+    db.close()
+    refused(start(writable), 'server_access_denied')
+    api('import-jobs/preview', request, token, 400)
+    with sqlite3.connect(database) as db:
+        db.execute('DROP TRIGGER revoke_import')
+        assert db.execute('SELECT role FROM organization_memberships WHERE user_id=?', (actor,)).fetchone() == ('reporter',)
+    db.close()
+    print('Import grants: account switch, downgrade, cancel, expiry, old plan, policy, confirmed restart and last-moment revocation OK')
+
+
 def exercise(directory, admin):
     storage(directory, admin, 32)
     Forge.src = fixture(directory)
@@ -352,6 +448,7 @@ def exercise(directory, admin):
         print(provider, 'personal + org, real Git refs, signatures, PR/Issue history, rate limits, attribution and idempotence OK')
     assert Forge.attempts[('api.github.com', '/repos/writer/one/issues')] == 1
     check_install(directory, admin, plan)
+    check_grants(directory, admin, plan)
     check_limits(directory, admin, plan)
     with sqlite3.connect(directory / 'jewel.db') as db:
         for table in ['import_queue', 'import_pages', 'import_installs', 'tasks', 'runs', 'jobs', 'reviews', 'deployments',
@@ -359,7 +456,7 @@ def exercise(directory, admin):
                       'merge_check_subscriptions', 'merge_check_jobs', 'workflow_dispatches', 'dispatched_jobs',
                       'workflow_schedules', 'push_grants', 'pending_pushes']:
             assert db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0, table
-        assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 5
+        assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 6
     db.close()
     for file in directory.rglob('*'):
         # Windows locks the contents of the empty service coordination file.

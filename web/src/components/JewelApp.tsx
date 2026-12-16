@@ -853,11 +853,9 @@ function Dashboard({
   const today = new Date().toDateString();
   const todayRuns = data.runs.filter((run) => parseDate(run.created_at).toDateString() === today).length;
   const mergedPrs = data.pullRequests.filter((pullRequest) => ["merged", "Merged"].includes(pullRequest.state)).length;
-  const successfulDeployments = data.deployments.filter((deployment) =>
-    ["succeeded", "success", "Succeeded"].includes(deployment.state),
-  ).length;
-  const deploymentRate = data.deployments.length
-    ? `${Math.round((successfulDeployments / data.deployments.length) * 100)}%`
+  const finished = data.deployments.filter(({ state }) => ["succeeded", "failed", "rolled_back"].includes(state));
+  const deploymentRate = finished.length
+    ? `${Math.round((finished.filter(({ state }) => state === "succeeded").length / finished.length) * 100)}%`
     : "—";
   return (
     <>
@@ -869,7 +867,7 @@ function Dashboard({
           icon="cloud"
           value={deploymentRate}
           label={tr("deploymentSuccessRate")}
-          delta={data.deployments.length ? tr("deploymentCount", data.deployments.length) : tr("noData")}
+          delta={finished.length ? tr("deploymentCount", finished.length) : tr("noData")}
           kind="ok"
         />
         <Metric

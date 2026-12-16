@@ -275,7 +275,7 @@
   "mergedPullRequests": "Merged pull requests",
   "allTime": "All time",
   "deploymentSuccessRate": "Deployment success rate",
-  "deploymentCount": "{0} deployments",
+  "deploymentCount": "{0} completed",
   "noData": "No data",
   "readyServers": "Ready servers",
   "serverCount": "{0} total",

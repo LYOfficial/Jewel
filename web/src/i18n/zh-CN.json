@@ -275,7 +275,7 @@
   "mergedPullRequests": "已合并拉取请求",
   "allTime": "累计",
   "deploymentSuccessRate": "部署成功率",
-  "deploymentCount": "{0} 次",
+  "deploymentCount": "已完成 {0} 次",
   "noData": "暂无数据",
   "readyServers": "就绪服务器",
   "serverCount": "共 {0} 台",

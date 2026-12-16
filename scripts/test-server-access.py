@@ -1003,6 +1003,23 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     page = member.context.new_page()
     page.set_viewport_size(dict(width=360, height=740))
     page.goto(base)
+    # Only completed attempts contribute to the success rate. Exercise the
+    # real dashboard with a mix of approval and execution states.
+    dashboard = admin_page.context.new_page()
+    data = api('bootstrap', token=admin)
+    states = ['awaiting_approval', 'rejected', 'queued', 'deploying']
+    data['deployments'] = [dict(row, state=state) for row, state in zip(data['deployments'], states, strict=False)]
+    dashboard.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=data))
+    dashboard.goto(base)
+    metric = dashboard.locator('.j-card').filter(has_text=m['deploymentSuccessRate'])
+    expect(metric).to_contain_text('—')
+    expect(metric).to_contain_text(m['noData'])
+    for state in ['succeeded', 'failed', 'rolled_back']:
+        data['deployments'].append(dict(original, id=state, state=state, run_id=run))
+    dashboard.reload()
+    expect(metric).to_contain_text('33%')
+    expect(metric).to_contain_text(m['deploymentCount'].format(3))
+    dashboard.close()
     for lang in ('en', 'zh-TW', 'zh-CN'):
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)

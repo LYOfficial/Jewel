@@ -1690,6 +1690,68 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     print('Deployment inbox: replacement, rollback, operator scope, mobile paging, three locales and revocation OK')
 
 
+def check_workflow_values(directory, page, admin, user, repo):
+    root = 'admin/workflow-values/'
+    org = api('organizations', dict(name='Workflow', slug='workflow'), admin, 201)['id']
+    scopes = ['repository:' + repo, 'organization:' + org, 'instance']
+    values = [secrets.token_hex(32) for _ in range(6)]
+    entry = dict(kind='secret', name='RELEASE_TOKEN', value=values[0])
+    for actor in (user, fixture['STATIC']):
+        api(root + 'instance', token=actor, status=403)
+        api(root + 'instance', entry, actor, 403)
+    api(root + 'repository:missing', entry, admin, 404)
+    for invalid in (dict(name='JEWEL_RESERVED'), dict(name='1BAD'), dict(name='lower'), dict(kind='other'),
+                    dict(value='多'*1366), dict(value=''), dict(value='a\nb'), dict(value='\0'), dict(extra=True)):
+        response = api(root + 'instance', dict(entry, **invalid), admin, 400)
+        assert values[0] not in json.dumps(response)
+    page.reload()
+    for index, (locale, width) in enumerate([('en', 360), ('zh-TW', 960), ('zh-CN', 375)]):
+        scope = scopes[index]
+        path = root + scope
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        panel = page.get_by_role('region', name=messages['workflowValues'])
+        panel.get_by_label(messages['scope'], exact=True).select_option(scope)
+        expect(panel).to_contain_text(messages['workflowValuesEmpty'])
+        panel.get_by_role('button', name=messages['addWorkflowValue']).click()
+        panel.locator('[name=name]').fill(entry['name'])
+        panel.locator('[name=value]').fill(values[index])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        panel.get_by_role('button', name=messages['create'], exact=True).click()
+        expect(panel.get_by_role('status')).to_have_text(messages['workflowValueSaved'])
+        saved, = api(path, token=admin)['items']
+        assert set(saved) == {'name', 'kind', 'scope', 'revision', 'updated_at'} and saved['scope'] == scope
+        api(path, entry, admin, 409)
+        panel.get_by_role('button', name=messages['replaceWorkflowValue']).click()
+        expect(panel.locator('[name=value]')).to_have_value('')
+        panel.locator('[name=value]').fill(values[index+3])
+        if index == 0:
+            api(path, dict(entry, expected_revision=saved['revision']), admin)
+        panel.get_by_role('button', name=messages['saveChanges']).click()
+        if index == 0:
+            expect(panel.get_by_role('alert')).to_have_text(messages['workflowValueChanged'])
+            panel.get_by_role('button', name=messages['refresh']).click()
+        else:
+            expect(panel.get_by_role('status')).to_have_text(messages['workflowValueSaved'])
+        current, = api(path, token=admin)['items']
+        assert current['revision'] != saved['revision']
+        api(path + '/' + saved['revision'] + '/remove', {}, admin, 409)
+        api(path + '/' + current['revision'] + '/remove', {}, user, 403)
+        page.once('dialog', lambda d: d.accept())
+        panel.get_by_role('button', name=messages['remove'], exact=True).click()
+        expect(panel.get_by_role('status')).to_have_text(messages['workflowValueRemoved'])
+        assert not api(path, token=admin)['items']
+        api(path, dict(entry, kind='variable', value=values[index]), admin)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        assert db.execute('SELECT count(DISTINCT wrapped_key) FROM workflow_values').fetchone() == (3,)
+        assert db.execute("SELECT count(*) FROM audit_log WHERE event LIKE '%workflow_value.%'").fetchone() == (12,)
+    for file in (directory / 'server.log', *directory.glob('jewel.db*')):
+        content = file.read_bytes()
+        assert not any(v.encode() in content for v in values)
+    print('Workflow vault: three scopes, three locales, write-only values, stale edits, revocation and audit OK')
+
+
 def exercise(directory, admin, password, browser):
     base = api.__globals__['base']
     static = fixture['STATIC']
@@ -1765,6 +1827,7 @@ def exercise(directory, admin, password, browser):
     snapshot = api('bootstrap', token=user)
     assert all(snapshot[k] == [] for k in ('models', 'users', 'organizations', 'servers'))
     assert [r['owner'] for r in snapshot['repositories']] == ['alice']
+    check_workflow_values(directory, page, admin, user, snapshot['repositories'][0]['id'])
     with urlopen(Request(base + '/api/v1/repositories/alice/demo/models', json.dumps(dict(coder=model)).encode(),
                          {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + admin}, method='PUT')) as r:
         assert r.status == 200

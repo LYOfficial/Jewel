@@ -78,6 +78,7 @@ mod schedules;
 mod server_access;
 mod workflow_checks;
 mod workflow_dispatch;
+mod workflow_values;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -227,6 +228,14 @@ async fn serve() -> Result<()> {
         .route("/api/v1/audit", post(audit))
         .route("/api/v1/users", get(list_users).post(create_user))
         .route("/api/v1/admin/members", post(server_access::invite))
+        .route(
+            "/api/v1/admin/workflow-values/{scope}",
+            get(workflow_values::list).post(workflow_values::write),
+        )
+        .route(
+            "/api/v1/admin/workflow-values/{scope}/{revision}/remove",
+            post(workflow_values::remove),
+        )
         .route("/api/v1/external-identities", get(oauth::links))
         .route(
             "/api/v1/external-identities/{provider}/unlink",

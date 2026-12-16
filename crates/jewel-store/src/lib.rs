@@ -62,6 +62,7 @@ mod schedules;
 mod ssh_keys;
 mod task_runs;
 mod workflow_checks;
+pub mod workflow_values;
 pub use reviewer::ReviewClaim;
 pub use schedules::WorkflowSchedule;
 pub use ssh_keys::PersonalKey;
@@ -890,6 +891,7 @@ impl Store {
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
         workflow_checks::migrate(&pool).await?;
+        workflow_values::migrate(&pool).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS jobs_by_run_time ON jobs(run_id,created_at,id)")
             .execute(&pool)
             .await?;
@@ -960,6 +962,9 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
         let Some(key) = key else { return Ok(false) };
+        if !workflow_values::diagnose(&mut tx, key).await? {
+            return Ok(false);
+        }
         for (table, column, query) in [
             ("server_keys", "ciphertext", "SELECT 'server-key:'||server_id, ciphertext FROM server_keys LIMIT 1"),
             ("personal_ssh_keys", "ciphertext", "SELECT 'personal-ssh:'||user_id||':'||id, ciphertext FROM personal_ssh_keys LIMIT 1"),

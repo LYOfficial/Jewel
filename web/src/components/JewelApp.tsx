@@ -58,6 +58,7 @@ const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
+const WorkflowValues = lazy(() => import("./WorkflowValues"));
 const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ReleaseTarget })));
 const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
 const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
@@ -5387,6 +5388,9 @@ function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh:
         <Metric icon="shield" value="GPL" label={tr("license")} delta="v3-or-later" />
       </div>
       {data.identity?.is_superadmin && <MemberForm api={api} refresh={refresh} />}
+      {data.identity?.is_superadmin && (
+        <WorkflowValues api={api} repositories={data.repositories} organizations={data.organizations} />
+      )}
       <div className="grid grid-cols-2 gap-4 max-[820px]:grid-cols-1">
         <div className="j-card">
           <CardHead title={tr("users")} />

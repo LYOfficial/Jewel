@@ -24,6 +24,12 @@ docker compose exec jewel cat /data/bootstrap-admin.txt
 
 Sign in locally or over HTTPS, then change the initial password.
 
+### Workflow settings
+
+In **管理 → 工作流密钥与变量**, a signed-in human superadmin can select one repository, organization or the whole instance. Each save uses a fresh data key wrapped by `JEWEL_MASTER_KEY`. Both XChaCha20-Poly1305 envelopes authenticate the scope, type, name and revision. Names, timestamps and revision IDs are visible to administrators. Values cannot be displayed or exported. Keep originals in a separate password manager. If a save or deletion loses its response, refresh and check the revision before submitting again.
+
+Changes and their `workflow_value.saved` or `workflow_value.removed` audit entries commit together. Backup snapshots contain encrypted entries; restoring the matching master key is essential. `jewel doctor` authenticates a sample entry, including its wrapped key. Saving an entry alone does not grant a job access.
+
 The container runs as UID 10001, drops Linux capabilities, uses a read-only
 root filesystem, and writes only to the `/data` volume. It does not mount
 `docker.sock`.

@@ -104,7 +104,7 @@ impl Channel {
             params["branch"].as_str()?,
             params["token"].as_str()?,
         )?;
-        if !success(&mut git).await {
+        if !success(&mut git, root).await {
             return None;
         }
         self.phase = Phase::Cloned(base.into());
@@ -132,7 +132,7 @@ impl Channel {
             },
         )
         .ok()?;
-        if !success(&mut git).await {
+        if !success(&mut git, root).await {
             return None;
         }
         self.phase = Phase::Ready;
@@ -140,8 +140,11 @@ impl Channel {
     }
 }
 
-async fn success(cmd: &mut Command) -> bool {
+async fn success(cmd: &mut Command, root: &Path) -> bool {
     use std::process::Stdio;
+    if !super::workspace_budget::headroom(root).await {
+        return false;
+    }
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -149,8 +152,17 @@ async fn success(cmd: &mut Command) -> bool {
     let Ok((mut child, mut group)) = super::CommandGroup::spawn(cmd) else {
         return false;
     };
-    let result = tokio::time::timeout(Duration::from_secs(25), child.wait()).await;
-    group.stop().is_ok() && result.is_ok_and(|r| r.is_ok_and(|s| s.success()))
+    let success = tokio::select! {
+        result = child.wait() => result.is_ok_and(|status| status.success()),
+        _ = tokio::time::sleep(Duration::from_secs(25)) => false,
+        _ = super::workspace_budget::watch(Some(root)) => false,
+    };
+    let stopped = group.stop().is_ok();
+    if !success {
+        let _ = child.kill().await;
+        return false;
+    }
+    stopped && super::workspace_budget::within(root).await
 }
 
 impl Drop for Runtime {

@@ -62,6 +62,12 @@ def main(base):
         assert 1 <= len(history) <= 96 and history[0]['status'] == 'ready'
         assert any(row['automatic'] and row['status'] == 'ready' and row['rtt_us'] and row['disk_available_bytes']
                    for row in history), 'missing automatic check'
+        assert history[0]['disk_total_bytes'] >= history[0]['disk_available_bytes'] > 0
+        if server['role'] == 'deploy':
+            assert all(row['workspace_cleanup'] is None for row in history)
+        else:
+            assert any(row['automatic'] and row['workspace_cleanup'] and 'removed' in row['workspace_cleanup']
+                       for row in history), 'missing automatic workspace cleanup sample'
         if server['role'] == 'worker':
             assert any(row['status'] == 'degraded' and row['error'] and row['rtt_us'] is None for row in history)
         assert all(row['id'] > prev['id'] for row, prev in pairwise(history))

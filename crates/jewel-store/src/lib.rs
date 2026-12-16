@@ -24,6 +24,8 @@ use thiserror::Error;
 
 mod adaptation;
 mod agents;
+mod artifact_copies;
+pub use artifact_copies::ArtifactCleanup;
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
 mod git_access;
@@ -320,6 +322,10 @@ pub struct ActivityCounts {
     pub jobs: i64,
     pub queued_jobs: i64,
     pub running_jobs: i64,
+    pub artifact_copies: i64,
+    pub expired_artifact_copies: i64,
+    pub pending_artifact_uploads: i64,
+    pub overdue_artifact_uploads: i64,
     pub pending_pushes: i64,
     pub unconfirmed_pushes: i64,
     pub retrying_pushes: i64,
@@ -778,6 +784,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS job_logs (job_id TEXT NOT NULL REFERENCES jobs(id), sequence INTEGER NOT NULL, stream TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS artifacts (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL, retention_until TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_artifacts (job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL REFERENCES artifacts(digest), name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, digest, name))").execute(&pool).await?;
+        artifact_copies::migrate(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS scheduler_leases (name TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, expires_at TEXT NOT NULL)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS gateway_tokens (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, model_id TEXT NOT NULL REFERENCES model_profiles(id), run_id TEXT NOT NULL REFERENCES runs(id), expires_at TEXT NOT NULL, input_budget INTEGER NOT NULL, output_budget INTEGER NOT NULL, used_input INTEGER NOT NULL DEFAULT 0, used_output INTEGER NOT NULL DEFAULT 0, requests_per_minute INTEGER NOT NULL DEFAULT 60, request_count INTEGER NOT NULL DEFAULT 0, window_started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
@@ -1049,6 +1056,11 @@ impl Store {
              (SELECT count(*) runs, count(*) FILTER (WHERE state='Queued') queued_runs FROM runs)
              CROSS JOIN (SELECT count(*) jobs, count(*) FILTER (WHERE state='queued') queued_jobs,
                          count(*) FILTER (WHERE state='running') running_jobs FROM jobs)
+             CROSS JOIN (SELECT count(*) artifact_copies,
+                         count(*) FILTER (WHERE a.retention_until<=CURRENT_TIMESTAMP) expired_artifact_copies
+                         FROM artifact_copies JOIN artifacts a USING(digest))
+             CROSS JOIN (SELECT count(*) pending_artifact_uploads,
+                         count(*) FILTER (WHERE due<=unixepoch()) overdue_artifact_uploads FROM artifact_uploads)
              CROSS JOIN (SELECT count(*) pending_pushes, count(*) FILTER (WHERE confirmed=0) unconfirmed_pushes,
                          count(*) FILTER (WHERE failures>0) retrying_pushes FROM pending_pushes WHERE done=0)
              CROSS JOIN (SELECT count(*) unresolved_pushes FROM pending_pushes WHERE done=1 AND confirmed=0 AND unresolved=1)
@@ -3197,7 +3209,9 @@ impl Store {
         }
         let state = if success {
             "succeeded"
-        } else if current.attempts < current.max_attempts && error != Some("job timeout") {
+        } else if current.attempts < current.max_attempts
+            && !matches!(error, Some("job timeout" | "workspace limit"))
+        {
             "queued"
         } else {
             "failed"
@@ -3350,29 +3364,6 @@ impl Store {
         .await?)
     }
 
-    pub async fn create_artifact(
-        &self,
-        input: &CreateArtifactInput<'_>,
-    ) -> Result<ArtifactRecord, StoreError> {
-        input.validate()?;
-        // Digests can be shared across jobs. Never let another upload shorten
-        // retention, relabel the original bytes or change the declared size.
-        sqlx::query_as(
-            "INSERT INTO artifacts (digest, size, media_type, retention_until)
-             VALUES (?, ?, ?, datetime('now', ?)) ON CONFLICT(digest) DO UPDATE SET
-             retention_until = MAX(artifacts.retention_until, excluded.retention_until)
-             WHERE artifacts.size = excluded.size
-             RETURNING digest, size, media_type, retention_until, created_at",
-        )
-        .bind(input.digest.to_ascii_lowercase())
-        .bind(input.size)
-        .bind(input.media_type)
-        .bind(format!("+{} days", input.retention_days))
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| StoreError::InvalidValue("artifact size mismatch".into()))
-    }
-
     pub async fn artifact(&self, digest: &str) -> Result<ArtifactRecord, StoreError> {
         sqlx::query_as("SELECT digest, size, media_type, retention_until, created_at FROM artifacts WHERE digest = ?")
             .bind(digest.to_ascii_lowercase())
@@ -3388,64 +3379,12 @@ impl Store {
         Ok(())
     }
 
-    pub async fn bind_job_artifact(
-        &self,
-        job_id: &str,
-        digest: &str,
-        name: &str,
-    ) -> Result<(), StoreError> {
-        self.job(job_id).await?;
-        self.artifact(digest).await?;
-        Self::validate_artifact_name(name)?;
-        sqlx::query("INSERT INTO job_artifacts (job_id, digest, name) VALUES (?, ?, ?) ON CONFLICT(job_id, digest, name) DO NOTHING")
-            .bind(job_id)
-            .bind(digest.to_ascii_lowercase())
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     pub async fn artifacts_for_job(&self, job_id: &str) -> Result<Vec<ArtifactRecord>, StoreError> {
         self.job(job_id).await?;
         Ok(sqlx::query_as("SELECT a.digest, a.size, a.media_type, a.retention_until, a.created_at FROM artifacts a JOIN job_artifacts ja ON ja.digest = a.digest WHERE ja.job_id = ? ORDER BY ja.created_at")
             .bind(job_id)
             .fetch_all(&self.pool)
             .await?)
-    }
-
-    pub async fn expired_artifacts(&self) -> Result<Vec<ArtifactRecord>, StoreError> {
-        Ok(sqlx::query_as(
-            "SELECT digest, size, media_type, retention_until, created_at FROM artifacts WHERE retention_until <= CURRENT_TIMESTAMP ORDER BY retention_until LIMIT 256",
-        )
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
-    pub async fn remove_expired_artifact(&self, digest: &str) -> Result<bool, StoreError> {
-        let mut transaction = self.pool.begin().await?;
-        let expired = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM artifacts WHERE digest = ? AND retention_until <= CURRENT_TIMESTAMP",
-        )
-        .bind(digest.to_ascii_lowercase())
-        .fetch_one(&mut *transaction)
-        .await?;
-        if expired == 0 {
-            transaction.commit().await?;
-            return Ok(false);
-        }
-        sqlx::query("DELETE FROM job_artifacts WHERE digest = ?")
-            .bind(digest.to_ascii_lowercase())
-            .execute(&mut *transaction)
-            .await?;
-        let result = sqlx::query(
-            "DELETE FROM artifacts WHERE digest = ? AND retention_until <= CURRENT_TIMESTAMP",
-        )
-        .bind(digest.to_ascii_lowercase())
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(result.rows_affected() > 0)
     }
 
     pub async fn acquire_scheduler_lease(
@@ -5045,7 +4984,7 @@ mod tests {
             serde_json::json!({"removed":0,"errors":0,"pressure":true}),
             serde_json::json!({"failed":true}),
         ] {
-            let node = serde_json::json!({"workspace_cleanup":report});
+            let node = serde_json::json!({"workspace_cleanup":report,"disk_available_bytes":10,"disk_total_bytes":250});
             store
                 .record_server_probe(&ready, None, Ok((&node, &serde_json::Value::Null)))
                 .await?;
@@ -5056,6 +4995,12 @@ mod tests {
             let event: serde_json::Value = serde_json::from_str(&event).unwrap();
             assert_eq!(event["workspace_cleanup"], report);
             assert_eq!(event["automatic"], true);
+            let samples = store.probe_history("managed").await?;
+            assert_eq!(samples.len(), 96);
+            assert_eq!(samples[0].disk_available_bytes, Some(10));
+            assert_eq!(samples[0].disk_total_bytes, Some(250));
+            assert_eq!(samples[0].workspace_cleanup.as_ref(), Some(&report));
+            assert!(samples.last().unwrap().workspace_cleanup.is_none());
         }
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
@@ -5069,7 +5014,14 @@ mod tests {
         let store = Store::connect(&path).await?;
         unprobed_worker(&store, "a", 1).await;
         unprobed_worker(&store, "b", 1).await;
-        let node = serde_json::json!({"os":"linux","arch":"aarch64","git":true});
+        // Reopen a pre-capacity database with real history and migrate it in place.
+        sqlx::raw_sql("ALTER TABLE probe_history DROP COLUMN disk_total_bytes;
+            ALTER TABLE probe_history DROP COLUMN workspace_cleanup;
+            INSERT INTO probe_history(server_id,automatic,status,disk_available_bytes) VALUES('a',1,'ready',1024);")
+            .execute(store.pool()).await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let node = serde_json::json!({"os":"linux","arch":"aarch64","git":true,"disk_total_bytes":4096,"workspace_cleanup":{"failed":true}});
         let link = serde_json::json!({"rtt_us":181,"bytes_per_second":80521});
         let a = store.server("a").await?;
         let server = store
@@ -5096,10 +5048,18 @@ mod tests {
             .is_err());
         assert_eq!(store.server("a").await?, list[0]);
         let history = store.probe_history("a").await?;
-        assert_eq!(history.len(), 2);
+        assert_eq!(history.len(), 3);
         assert_eq!(history[0].status, "offline");
         assert_eq!(history[0].rtt_us, None);
+        assert!(history[0].workspace_cleanup.is_none());
         assert_eq!(history[1].rtt_us, Some(181));
+        assert_eq!(
+            history[1].workspace_cleanup.as_ref(),
+            node.get("workspace_cleanup")
+        );
+        assert_eq!(history[1].disk_total_bytes, Some(4096));
+        assert_eq!(history[2].disk_available_bytes, Some(1024));
+        assert!(history[2].disk_total_bytes.is_none() && history[2].workspace_cleanup.is_none());
         assert!(store.probe_history("b").await?.is_empty());
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
@@ -8857,6 +8817,14 @@ mod tests {
         let (a, b) = tokio::join!(store.claim_job("a"), store.claim_job("b"));
         assert_ne!(a.is_ok(), b.is_ok());
         assert!(store.queued_jobs(16).await.unwrap().is_empty());
+        let active = a.or(b).unwrap();
+        let limited = store
+            .finish_job_attempt(&active.id, 1, false, Some("workspace limit"))
+            .await
+            .unwrap();
+        assert_eq!(limited.state, "failed");
+        assert!(limited.attempts < limited.max_attempts);
+        assert_eq!(store.retry_job(&active.id).await.unwrap().state, "queued");
         assert!(matches!(
             store.retry_job(&first.id).await,
             Err(StoreError::InvalidTransition(_))
@@ -9117,26 +9085,125 @@ mod tests {
             media_type: "application/zip",
             retention_days: 30,
         };
-        let original = store.create_artifact(&input).await.unwrap();
-        input.retention_days = 1;
-        input.media_type = "text/plain";
-        assert_eq!(store.create_artifact(&input).await.unwrap(), original);
-        input.size = 13;
-        input.retention_days = 60;
-        assert!(matches!(
-            store.create_artifact(&input).await,
-            Err(StoreError::InvalidValue(_))
-        ));
-        assert_eq!(store.artifact(digest).await.unwrap(), original);
-        input.size = 12;
-        let extended = store.create_artifact(&input).await.unwrap();
-        assert!(extended.retention_until > original.retention_until);
-        assert_eq!(extended.media_type, original.media_type);
-        store
-            .bind_job_artifact(&job.id, digest, "bundle.zip")
+        for worker in ["one", "two", "unrelated"] {
+            ready_worker(&store, worker, 1).await;
+        }
+        sqlx::query("UPDATE jobs SET runner_server_id='one'")
+            .execute(store.pool())
             .await
             .unwrap();
+        let job = store.job(&job.id).await.unwrap();
+        let first = &store
+            .begin_artifact_upload(&input, &job, None)
+            .await
+            .unwrap();
+        assert!(store
+            .record_artifact_copy(&input, &job.id, "absent", first, None)
+            .await
+            .is_err());
+        assert!(matches!(
+            store.artifact(digest).await,
+            Err(StoreError::NotFound)
+        ));
+        let original = store
+            .record_artifact_copy(&input, &job.id, "one", first, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .record_artifact_copy(&input, &job.id, "one", first, Some("late.zip"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(store.artifacts_for_job(&job.id).await.unwrap().is_empty());
+        input.retention_days = 1;
+        input.media_type = "text/plain";
+        let second = &store
+            .begin_artifact_upload(&input, &job, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .record_artifact_copy(&input, &job.id, "one", second, Some("bundle.zip"))
+                .await
+                .unwrap(),
+            original
+        );
+        input.size = 13;
+        input.retention_days = 60;
+        let invalid = &store
+            .begin_artifact_upload(&input, &job, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .record_artifact_copy(&input, &job.id, "one", invalid, None)
+                .await,
+            Err(StoreError::InvalidValue(_))
+        ));
+        assert_eq!(
+            store
+                .activity_counts()
+                .await
+                .unwrap()
+                .pending_artifact_uploads,
+            1
+        );
+        store
+            .dismiss_artifact_upload(digest, "one", invalid)
+            .await
+            .unwrap();
+        assert_eq!(store.artifact(digest).await.unwrap(), original);
+        input.size = 12;
+        sqlx::query("UPDATE jobs SET runner_server_id='two'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.begin_artifact_upload(&input, &job, None).await,
+            Err(StoreError::Conflict)
+        ));
+        let reassigned = store.job(&job.id).await.unwrap();
+        let other = &store
+            .begin_artifact_upload(&input, &reassigned, None)
+            .await
+            .unwrap();
+        let extended = store
+            .record_artifact_copy(&input, &job.id, "two", other, None)
+            .await
+            .unwrap();
+        assert!(extended.retention_until > original.retention_until);
+        assert_eq!(extended.media_type, original.media_type);
+        assert_eq!(
+            store.artifact_source(&job.id, digest, None).await.unwrap(),
+            ("one".into(), true)
+        );
+        sqlx::raw_sql(
+            "INSERT INTO users(id,username,display_name) VALUES('owner','acme','Owner');
+            UPDATE jobs SET delegated_by='owner';
+            INSERT INTO server_grants VALUES('two','owner',0,0,1,0);",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        store.check_job_owner(&job.id, "owner").await.unwrap();
+        assert!(matches!(
+            store.artifact_source(&job.id, digest, Some("owner")).await,
+            Err(StoreError::NotFound)
+        ));
+        sqlx::query("INSERT INTO server_grants VALUES('one','owner',0,0,1,0)")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .artifact_source(&job.id, digest, Some("owner"))
+                .await
+                .unwrap(),
+            ("one".into(), true)
+        );
         assert_eq!(store.artifacts_for_job(&job.id).await.unwrap().len(), 1);
+        store.update_server_status("two", "offline").await.unwrap();
         sqlx::query(
             "UPDATE artifacts SET retention_until = datetime('now', '-1 day') WHERE digest = ?",
         )
@@ -9144,14 +9211,267 @@ mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
-        assert_eq!(store.expired_artifacts().await.unwrap().len(), 1);
-        assert!(store.remove_expired_artifact(digest).await.unwrap());
+        assert_eq!(
+            store.expired_copies().await.unwrap(),
+            [ArtifactCleanup {
+                digest: digest.into(),
+                server_id: "one".into(),
+                receipt: second.clone(),
+                pending: false
+            }]
+        );
+        assert!(store
+            .check_expired_copy(digest, "one", second)
+            .await
+            .unwrap());
+        sqlx::query("UPDATE jobs SET runner_server_id='one'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let owner = AuthUserRecord {
+            user: store.user("owner").await.unwrap(),
+            is_superadmin: false,
+            must_change_password: false,
+        };
+        let revoked = store
+            .begin_artifact_upload(&input, &job, Some(&owner))
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM server_grants WHERE server_id='one'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .record_artifact_copy(&input, &job.id, "one", &revoked, Some("late.zip"))
+                .await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(store
+            .check_expired_copy(digest, "one", second)
+            .await
+            .unwrap());
+        store
+            .dismiss_artifact_upload(digest, "one", &revoked)
+            .await
+            .unwrap();
+        let last = &store
+            .begin_artifact_upload(&input, &job, None)
+            .await
+            .unwrap();
+        store
+            .record_artifact_copy(&input, &job.id, "one", last, Some("bundle.zip"))
+            .await
+            .unwrap();
+        assert!(!store
+            .check_expired_copy(digest, "one", second)
+            .await
+            .unwrap());
+        assert!(!store
+            .forget_expired_copy(digest, "one", last)
+            .await
+            .unwrap());
+        sqlx::query("UPDATE artifacts SET retention_until=CURRENT_TIMESTAMP")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(!store
+            .forget_expired_copy(digest, "one", second)
+            .await
+            .unwrap());
+        assert_eq!(
+            store.artifact_source(&job.id, digest, None).await.unwrap(),
+            ("one".into(), true)
+        );
+        assert!(store
+            .forget_expired_copy(digest, "one", last)
+            .await
+            .unwrap());
+        assert!(store.artifacts_for_job(&job.id).await.unwrap().is_empty());
+        assert!(store.artifact(digest).await.is_ok());
+        assert!(store.expired_copies().await.unwrap().is_empty());
+        store.update_server_status("two", "ready").await.unwrap();
+        assert_eq!(
+            store.expired_copies().await.unwrap(),
+            [ArtifactCleanup {
+                digest: digest.into(),
+                server_id: "two".into(),
+                receipt: other.clone(),
+                pending: false
+            }]
+        );
+        assert!(store
+            .forget_expired_copy(digest, "two", other)
+            .await
+            .unwrap());
         assert!(matches!(
             store.artifact(digest).await,
             Err(StoreError::NotFound)
         ));
         assert!(store.artifacts_for_job(&job.id).await.unwrap().is_empty());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn artifact_receipts_cannot_cross_demotion_or_same_worker_retry() -> Result<(), StoreError>
+    {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store.create_run("run", "task").await?;
+        sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1);
+            INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,runner_server_id)
+            VALUES('job','run','CI','report','presubmit','worker')").execute(store.pool()).await?;
+        let admin = AuthUserRecord {
+            user: store.user("admin").await?,
+            is_superadmin: true,
+            must_change_password: false,
+        };
+        let job = store.job("job").await?;
+        let input = CreateArtifactInput {
+            digest: &"a".repeat(64),
+            size: 42,
+            media_type: "text/plain",
+            retention_days: 1,
+        };
+        let first = store
+            .begin_artifact_upload(&input, &job, Some(&admin))
+            .await?;
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store
+                .record_artifact_copy(&input, "job", "worker", &first, Some("report"))
+                .await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store
+                .begin_artifact_upload(&input, &job, Some(&admin))
+                .await,
+            Err(StoreError::Forbidden)
+        ));
+        let second = store.begin_artifact_upload(&input, &job, None).await?;
+        sqlx::query("UPDATE jobs SET attempts=attempts+1,state_version=state_version+1")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store
+                .record_artifact_copy(&input, "job", "worker", &second, Some("report"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        let counts = store.activity_counts().await?;
+        assert_eq!(
+            (counts.pending_artifact_uploads, counts.artifact_copies),
+            (2, 0)
+        );
+        assert!(store.artifacts_for_job("job").await?.is_empty());
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_artifact_receipts_survive_restart_and_respect_renewals() -> Result<(), StoreError>
+    {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        ready_worker(&store, "other", 1).await;
+        let digest = "a".repeat(64);
+        let input = CreateArtifactInput {
+            digest: &digest.to_uppercase(),
+            size: 42,
+            media_type: "text/plain",
+            retention_days: 1,
+        };
+        store.create_run("run", "task").await?;
+        sqlx::query("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,runner_server_id) VALUES('job','run','CI','report','presubmit','worker')").execute(store.pool()).await?;
+        let job = store.job("job").await?;
+        let lost = store.begin_artifact_upload(&input, &job, None).await?;
+        assert!(matches!(
+            store
+                .record_artifact_copy(&input, "job", "other", &lost, None)
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        store.pool().close().await;
+        let store = Store::connect(&path).await?;
+        assert!(matches!(
+            store.artifact(&digest).await,
+            Err(StoreError::NotFound)
+        ));
+        assert!(store.expired_copies().await?.is_empty());
+        let counts = store.activity_counts().await?;
+        assert_eq!(
+            (
+                counts.pending_artifact_uploads,
+                counts.overdue_artifact_uploads,
+                counts.artifact_copies
+            ),
+            (1, 0, 0)
+        );
+        sqlx::query("UPDATE artifact_uploads SET due=0")
+            .execute(store.pool())
+            .await?;
+        store.update_server_status("worker", "offline").await?;
+        assert!(store.expired_copies().await?.is_empty());
+        store.update_server_status("worker", "ready").await?;
+        let pending = ArtifactCleanup {
+            digest: digest.clone(),
+            server_id: "worker".into(),
+            receipt: lost.clone(),
+            pending: true,
+        };
+        assert_eq!(
+            store.expired_copies().await?.as_slice(),
+            std::slice::from_ref(&pending)
+        );
+        assert!(store.check_abandoned_upload(&pending).await?);
+        assert!(matches!(
+            store
+                .record_artifact_copy(&input, "job", "worker", &lost, Some("late.txt"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        let renewed = store.begin_artifact_upload(&input, &job, None).await?;
+        store
+            .record_artifact_copy(&input, "job", "worker", &renewed, None)
+            .await?;
+        assert!(!store.check_abandoned_upload(&pending).await?);
+        assert!(store.expired_copies().await?.is_empty());
+        sqlx::query("UPDATE artifacts SET retention_until=CURRENT_TIMESTAMP")
+            .execute(store.pool())
+            .await?;
+        let counts = store.activity_counts().await?;
+        assert_eq!(
+            (
+                counts.pending_artifact_uploads,
+                counts.overdue_artifact_uploads,
+                counts.artifact_copies,
+                counts.expired_artifact_copies
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(store.expired_copies().await?.len(), 2);
+        store
+            .dismiss_artifact_upload(&digest, "worker", &lost)
+            .await?;
+        assert!(!store.check_abandoned_upload(&pending).await?);
+        assert!(
+            store
+                .check_expired_copy(&digest, "worker", &renewed)
+                .await?
+        );
+        assert!(
+            store
+                .forget_expired_copy(&digest, "worker", &renewed)
+                .await?
+        );
+        assert!(store.expired_copies().await?.is_empty());
+        store.pool().close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

@@ -84,7 +84,7 @@ fn valid(path: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn pinned(dir: &std::fs::File) -> PathBuf {
+pub(super) fn pinned(dir: &std::fs::File) -> PathBuf {
     use std::os::unix::io::AsRawFd;
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
@@ -184,12 +184,21 @@ fn file(root: &Path, input: &Value) -> Option<Value> {
         if input["expected_sha256"] != digest(&content) {
             return Some(json!({"error":"changed"}));
         }
+        if disk_available(root)? < workspace_gc::RESERVE + LIMIT as u64 {
+            return None;
+        }
         let mut tmp = tempfile::NamedTempFile::new_in(pinned(&parent)).ok()?;
         tmp.write_all(text.as_bytes()).ok()?;
         tmp.as_file()
             .set_permissions(Permissions::from_mode(meta.mode() & 0o777))
             .ok()?;
         tmp.as_file().sync_all().ok()?;
+        // Include both versions until the rename commits. Rejection drops the
+        // temporary file without replacing the last good version.
+        workspace_budget::inspect(root).ok()?;
+        if disk_available(root)? < workspace_gc::RESERVE {
+            return None;
+        }
         let current = dest.symlink_metadata().ok()?;
         if (meta.dev(), meta.ino(), 1) != (current.dev(), current.ino(), current.nlink()) {
             return None;
@@ -235,6 +244,14 @@ fn attached_checkout_is_single_owner_and_writes_require_the_read_digest() {
     assert_eq!(result["content"], "before\r\n");
     read["expected_sha256"] = result["sha256"].clone();
     read["content"] = json!("after\n");
+    let full = root.join("sparse");
+    std::fs::File::create(&full)
+        .unwrap()
+        .set_len(2 << 30)
+        .unwrap();
+    assert!(file(root, &read).is_none());
+    assert_eq!(std::fs::read_dir(repo.join("src")).unwrap().count(), 1);
+    std::fs::remove_file(full).unwrap();
     assert_eq!(file(root, &read).unwrap()["content"], "after\n");
     assert_eq!(file(root, &read).unwrap()["error"], "changed");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");

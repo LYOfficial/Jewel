@@ -27,6 +27,7 @@ import {
   useState,
 } from "react";
 import { Icon, type IconName } from "./Icon";
+import { NodeDisk, type DiskSample } from "./NodeDisk";
 import { subscribe, type ReplayState } from "./replay";
 import { saveSession, sessionToken } from "./session";
 import { requestId } from "./requestId";
@@ -95,13 +96,12 @@ export type ModelSelection = { role: string; model_id: string; model: string; pr
 type NodeUpdate = { installed_sha256: string; bundled_sha256: string };
 type ProbeAction = "probe" | "install" | NodeUpdate;
 type Probe = {
-  node: {
+  node: DiskSample & {
     os: string;
     arch: string;
     version?: string;
     parallelism?: number | null;
     memory_total_bytes?: number | null;
-    disk_available_bytes?: number | null;
     user_namespace?: boolean | null;
     systemd_user?: boolean | null;
     agent_runtime?: boolean | null;
@@ -5223,6 +5223,14 @@ function ServerCard({
       <p className="text-xs text-[var(--muted)]">
         {server.region || tr("noRegion")} · {term(server.role)}
       </p>
+      {result && (
+        <div className="space-y-1">
+          <NodeDisk sample={result.node} />
+          {server.probed_at && (
+            <p className="text-xs text-[var(--muted)]">{tr("lastSuccessfulProbe", time(server.probed_at))}</p>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap gap-1.5">
         <span className="j-chip">
           {server.host_key_confirmed ? tr("identityVerified") : tr("awaitingVerification")}
@@ -5265,20 +5273,10 @@ function ServerCard({
           </p>
           {result && (
             <div className="space-y-2" role="status">
-              {server.probed_at && (
-                <p className="text-[var(--muted)]">{tr("lastSuccessfulProbe", time(server.probed_at))}</p>
-              )}
               <p>
                 jewel-node {result.node.version || "—"} · {result.node.os} / {result.node.arch}
               </p>
-              <p>
-                {tr(
-                  "nodeResources",
-                  result.node.parallelism,
-                  gib(result.node.memory_total_bytes),
-                  gib(result.node.disk_available_bytes),
-                )}
-              </p>
+              <p>{tr("nodeResources", result.node.parallelism, gib(result.node.memory_total_bytes))}</p>
               <div className="flex flex-wrap gap-1.5">
                 {(
                   [

@@ -20,11 +20,16 @@ use tokio::sync::{oneshot, watch, Mutex};
 mod compose;
 mod engine;
 mod git_build;
+mod job_artifacts;
 mod runtime;
 mod sandbox;
 mod storage;
 mod workspace;
+mod workspace_budget;
 mod workspace_gc;
+
+/// Synthetic exec status; a process exit code cannot be negative.
+pub const WORKSPACE_LIMIT: i32 = -2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest<T = serde_json::Value> {
@@ -198,15 +203,21 @@ async fn start_exec_session(
     if let Some(cwd) = request.cwd.as_deref() {
         command.current_dir(cwd);
     }
-    spawn_session(command, None, request.timeout_ms.unwrap_or(30_000)).await
+    spawn_session(command, None, request.timeout_ms.unwrap_or(30_000), None).await
 }
 
 async fn spawn_session(
     mut command: tokio::process::Command,
     task: Option<Vec<u8>>,
     timeout_ms: u64,
+    workspace: Option<PathBuf>,
 ) -> Result<ExecStartResponse, NodeRequestError> {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    if let Some(root) = &workspace {
+        if !workspace_budget::headroom(root).await {
+            return Err(NodeRequestError::StorageFull);
+        }
+    }
     command
         .stdin(if task.is_some() {
             std::process::Stdio::piped()
@@ -245,21 +256,28 @@ async fn spawn_session(
     let stdout_task = tokio::spawn(drain_exec_output(stdout_pipe, stdout.clone()));
     let stderr_task = tokio::spawn(drain_exec_output(stderr_pipe, stderr.clone()));
     tokio::spawn(async move {
-        let exited = tokio::select! {
-            result = child.wait() => Some(result),
-            _ = tokio::time::sleep_until(deadline) => None,
-            _ = &mut cancel_receiver => None,
+        let (exited, interrupted) = tokio::select! {
+            result = child.wait() => (Some(result), -1),
+            _ = tokio::time::sleep_until(deadline) => (None, -1),
+            _ = &mut cancel_receiver => (None, -1),
+            _ = workspace_budget::watch(workspace.as_deref()) => (None, WORKSPACE_LIMIT),
         };
         // A closed watch without a final status means cleanup failed. Never
         // acknowledge a reusable workspace on that path, even after a panic.
         let signalled = group.stop();
-        let code = match exited {
+        let mut code = match exited {
             Some(Ok(status)) => status.code().unwrap_or(-1),
-            None if child.kill().await.is_ok() => -1,
+            None if child.kill().await.is_ok() => interrupted,
             _ => return,
         };
         let drained = tokio::join!(stdout_task, stderr_task);
         if signalled.is_ok() && matches!(drained, (Ok(Ok(())), Ok(Ok(())))) {
+            // Include fast commands and the last write before cancellation.
+            if let Some(root) = &workspace {
+                if code != WORKSPACE_LIMIT && !workspace_budget::within(root).await {
+                    code = WORKSPACE_LIMIT;
+                }
+            }
             let _ = finished.send(Some(code));
         }
     });
@@ -365,10 +383,13 @@ async fn cancel_exec_session(
         .map(|sender| sender.send(()).is_ok())
         .unwrap_or(false);
     let mut status = session.status.clone();
-    tokio::time::timeout(Duration::from_secs(5), status.wait_for(Option::is_some))
+    let code = *tokio::time::timeout(Duration::from_secs(5), status.wait_for(Option::is_some))
         .await
         .map_err(|_| CommandExecutionError::Timeout)?
         .map_err(|_| NodeRequestError::InvalidParams("exec cleanup failed".into()))?;
+    if code == Some(WORKSPACE_LIMIT) {
+        return Err(NodeRequestError::StorageFull);
+    }
     Ok(ExecCancelResponse {
         session_id: request.session_id,
         cancelled,
@@ -386,6 +407,7 @@ pub struct NodeInfo {
     pub parallelism: Option<usize>,
     pub memory_total_bytes: Option<u64>,
     pub disk_available_bytes: Option<u64>,
+    pub disk_total_bytes: Option<u64>,
     pub user_namespace: Option<bool>,
     pub systemd_user: Option<bool>,
     pub agent_runtime: Option<bool>,
@@ -403,6 +425,12 @@ pub struct NodeInfo {
     pub job_env_pipe: u8,
     #[serde(default)]
     pub workspace_gc: u8,
+    #[serde(default)]
+    pub workspace_budget: u8,
+    #[serde(default)]
+    pub job_artifacts: u8,
+    #[serde(default)]
+    pub artifact_recovery: u8,
     pub docker: bool,
     pub docker_rootless: Option<bool>,
     #[serde(default)]
@@ -576,7 +604,7 @@ pub enum NodeRequestError {
     DockerPolicy(#[from] DockerPolicyError),
     #[error("deployment request failed: {0}")]
     Deployment(String),
-    #[error("deployment staging quota or disk reserve exceeded")]
+    #[error("storage quota or disk reserve exceeded")]
     StorageFull,
 }
 
@@ -769,12 +797,18 @@ async fn probe_command(argv: &[&str]) -> bool {
 }
 
 fn disk_available(path: &Path) -> Option<u64> {
+    disk_space(path).map(|(available, _)| available)
+}
+
+// Sample both counters on the same filesystem. Reserved blocks are not
+// available to the SSH account, but still count towards total capacity.
+fn disk_space(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         let fs = nix::sys::statvfs::statvfs(path).ok()?;
-        (fs.blocks_available() as u128 * fs.fragment_size() as u128)
-            .try_into()
-            .ok()
+        let bytes =
+            |blocks| u64::try_from(u128::from(blocks) * u128::from(fs.fragment_size())).ok();
+        Some((bytes(fs.blocks_available())?, bytes(fs.blocks())?))
     }
     #[cfg(not(unix))]
     {
@@ -833,6 +867,7 @@ pub async fn node_info() -> NodeInfo {
         runtime::Runtime::probe(),
         sandbox::probe(),
     );
+    let disk = disk_space(&node_state_root());
     NodeInfo {
         version: env!("CARGO_PKG_VERSION").into(),
         os: std::env::consts::OS.into(),
@@ -842,7 +877,8 @@ pub async fn node_info() -> NodeInfo {
         memory_total_bytes: std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|s| memory_total(&s)),
-        disk_available_bytes: disk_available(&node_state_root()),
+        disk_available_bytes: disk.map(|(available, _)| available),
+        disk_total_bytes: disk.map(|(_, total)| total),
         user_namespace: Some(user_namespace),
         systemd_user: Some(systemd_user),
         agent_runtime: Some(agent_runtime),
@@ -854,6 +890,9 @@ pub async fn node_info() -> NodeInfo {
         job_deadline: 1,
         job_env_pipe: u8::from(sandbox),
         workspace_gc: u8::from(cfg!(target_os = "linux")),
+        workspace_budget: u8::from(cfg!(target_os = "linux")),
+        job_artifacts: 1,
+        artifact_recovery: 1,
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
@@ -1105,7 +1144,7 @@ impl NodeConnection {
                 return invalid_params_response(request.id, "agent sandbox unavailable".into());
             };
             agent.phase = Phase::Closed;
-            return match spawn_session(cmd, Some(input), 600_000).await {
+            return match spawn_session(cmd, Some(input), 600_000, Some(root.clone())).await {
                 Ok(session) => {
                     agent.phase = Phase::Running {
                         session: session.session_id.clone(),
@@ -1121,6 +1160,7 @@ impl NodeConnection {
                         error: None,
                     }
                 }
+                Err(NodeRequestError::StorageFull) => storage_full_response(request.id),
                 Err(_) => invalid_params_response(request.id, "agent launch failed".into()),
             };
         }
@@ -1205,6 +1245,7 @@ impl NodeConnection {
                     error: None,
                 }
             }
+            Err(error) if error == workspace_gc::DISK_ERROR => storage_full_response(request.id),
             Err(error) => invalid_params_response(request.id, error),
         }
     }
@@ -1338,6 +1379,11 @@ pub async fn dispatch_request(
         "git.base" | "git.prepare" | "git.pull" | "git.archive" => {
             git_build::dispatch(&request.method, request.params).await
         }
+        "job_artifact.put_chunk"
+        | "job_artifact.upload"
+        | "job_artifact.get_chunk"
+        | "job_artifact.remove"
+        | "job_artifact.abandon" => job_artifacts::dispatch(&request.method, request.params),
         "artifact.prepare" => {
             let params = match serde_json::from_value(request.params) {
                 Ok(params) => params,
@@ -1548,6 +1594,17 @@ pub async fn dispatch_request(
     }
 }
 
+fn storage_full_response(id: u64) -> RpcResponse {
+    RpcResponse {
+        id,
+        result: None,
+        error: Some(RpcError {
+            code: STORAGE_FULL,
+            message: NodeRequestError::StorageFull.to_string(),
+        }),
+    }
+}
+
 fn invalid_params_response(id: u64, message: String) -> RpcResponse<serde_json::Value> {
     RpcResponse {
         id,
@@ -1752,6 +1809,10 @@ fn node_state_root() -> PathBuf {
 }
 
 fn artifact_path(digest: &str) -> Result<PathBuf, String> {
+    artifact_file(digest, "")
+}
+
+fn artifact_file(digest: &str, prefix: &str) -> Result<PathBuf, String> {
     if digest.len() != 64
         || !digest
             .chars()
@@ -1760,7 +1821,7 @@ fn artifact_path(digest: &str) -> Result<PathBuf, String> {
         return Err("artifact digest must be a 64-character hexadecimal SHA-256".into());
     }
     let dir = node_state_root().join("artifacts");
-    let path = dir.join(digest.to_ascii_lowercase());
+    let path = dir.join(format!("{prefix}{}", digest.to_ascii_lowercase()));
     if dir.is_symlink() || storage::validate(&path, &[""]).is_err() {
         return Err("invalid artifact storage".into());
     }
@@ -1891,6 +1952,7 @@ fn artifact_put_chunk(
         request.total_size,
         request.complete,
         &data,
+        None,
     )
     .map_err(NodeRequestError::Deployment)
 }
@@ -1931,8 +1993,9 @@ fn write_chunk(
     total: u64,
     complete: bool,
     data: &[u8],
+    job_receipt: Option<&str>,
 ) -> Result<ArtifactPutChunkResponse, String> {
-    let _lock = state_file_lock(&final_path)?;
+    let mut lock = state_file_lock(&final_path)?;
     let part_path = final_path.with_extension("part");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -1958,7 +2021,23 @@ fn write_chunk(
         if actual != digest.to_ascii_lowercase() {
             return Err("artifact digest does not match content".into());
         }
+    }
+    // A crash after publishing must never leave the previous receipt valid.
+    // Keep both locks through verification, fencing and the final rename.
+    if let Some(receipt) = job_receipt {
+        lock.seek(SeekFrom::End(-32))
+            .and_then(|_| lock.write_all(receipt.as_bytes()))
+            .and_then(|_| lock.sync_data())
+            .map_err(|error| error.to_string())?;
+    }
+    if complete {
         std::fs::rename(&part_path, &final_path).map_err(|error| error.to_string())?;
+    }
+    #[cfg(unix)]
+    if job_receipt.is_some() {
+        std::fs::File::open(final_path.parent().unwrap())
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| error.to_string())?;
     }
     Ok(ArtifactPutChunkResponse {
         digest: digest.to_ascii_lowercase(),
@@ -1971,6 +2050,13 @@ fn artifact_get_chunk(
     request: ArtifactGetChunkRequest,
 ) -> Result<ArtifactGetChunkResponse, String> {
     let path = artifact_path(&request.digest)?;
+    read_chunk(path, request)
+}
+
+fn read_chunk(
+    path: PathBuf,
+    request: ArtifactGetChunkRequest,
+) -> Result<ArtifactGetChunkResponse, String> {
     if request.length == 0 || request.length > 4 * 1024 * 1024 {
         return Err("artifact chunk length must be between 1 and 4194304".into());
     }
@@ -2000,8 +2086,7 @@ fn artifact_remove(request: ArtifactRemoveRequest) -> Result<ArtifactRemoveRespo
     let _budget = storage::artifact_lock(&path).map_err(|_| "invalid artifact storage")?;
     let part_path = path.with_extension("part");
     let removed = path.exists() || part_path.exists();
-    // Collection visits all workers. Avoid leaving one empty lock per digest
-    // on workers that never received this artifact.
+    // An idempotent remove should not create a digest lock on a miss.
     if removed {
         let _lock = state_file_lock(&path)?;
         for file in [&path, &part_path] {
@@ -2741,6 +2826,10 @@ mod tests {
         assert_eq!(node.agent_sandbox, 0);
         assert_eq!(node.job_env_pipe, 0);
         assert_eq!(node.workspace_gc, 0);
+        assert_eq!(node.workspace_budget, 0);
+        assert_eq!(node.job_artifacts, 0);
+        assert_eq!(node.artifact_recovery, 0);
+        assert_eq!(node.disk_total_bytes, None);
         assert_eq!(node.git_build, 0);
         assert_eq!(
             (
@@ -3348,6 +3437,52 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), content);
         std::env::remove_var("JEWEL_NODE_STATE_DIR");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn job_artifact_cleanup_is_fenced_by_receipt_and_archive_namespace() {
+        use serde_json::json;
+        let _guard = DEPLOYMENT_TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("JEWEL_NODE_STATE_DIR", tmp.path());
+        let data = b"identical deployment archive";
+        let digest = hex::encode(Sha256::digest(data));
+        let archive = artifact_path(&digest).unwrap();
+        let job = archive.with_file_name(format!("job-{digest}"));
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, data).unwrap();
+        let put = |receipt: &str| {
+            job_artifacts::dispatch(
+                "job_artifact.put_chunk",
+                json!({
+                    "digest":digest,"offset":0,"total_size":data.len(),"data":BASE64.encode(data),
+                    "complete":true,"receipt":receipt.repeat(32)
+                }),
+            )
+        };
+        let remove = |receipt: &str| {
+            job_artifacts::dispatch(
+                "job_artifact.remove",
+                json!({"digest":digest,"receipt":receipt.repeat(32)}),
+            )
+        };
+        assert!(put("g").is_err());
+        assert_eq!(put("a").unwrap()["transfer"]["complete"], true);
+        assert_eq!(put("b").unwrap()["receipt"], "b".repeat(32));
+        assert!(remove("a").is_err());
+        assert_eq!(std::fs::read(&job).unwrap(), data);
+        std::fs::write(&job, b"replaced").unwrap();
+        assert!(remove("b").is_err());
+        assert_eq!(std::fs::read(&job).unwrap(), b"replaced");
+        std::fs::write(&job, data).unwrap();
+        assert_eq!(remove("b").unwrap()["removed"], true);
+        assert_eq!(remove("b").unwrap()["removed"], false);
+        assert!(!job.exists() && !job.with_extension("lock").exists());
+        assert_eq!(std::fs::read(&archive).unwrap(), data);
+        std::fs::write(&job, b"unmarked").unwrap();
+        assert!(remove("b").is_err() && put("c").is_err());
+        assert_eq!(std::fs::read(&job).unwrap(), b"unmarked");
+        std::env::remove_var("JEWEL_NODE_STATE_DIR");
     }
 
     #[allow(clippy::await_holding_lock)]

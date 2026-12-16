@@ -178,8 +178,33 @@ Successful upload receipts extend retention by the requested 1–3650 days
 and media type are preserved. HTTP 507 `artifact_storage_full` means a worker
 rejected an upload for lack of capacity. Check its `~/.jewel/artifacts` usage
 and free space, then retry the rejected chunk. A rejected request does not
-extend retention. Collection skips uploads in progress and rechecks the
-expiry record before contacting workers. Offline workers can delay cleanup.
+extend retention.
+
+Upgrade ordinary workers to `job_artifacts:1` and `artifact_recovery:1`
+before accepting new uploads. Keep worker and controller clocks synchronized:
+the worker rejects upload requests more than five minutes from its clock.
+HTTP 409 `artifact_node_update_required` means the selected node needs an
+update. Job copies use `~/.jewel/artifacts/job-<sha256>`; deployment archives
+retain their bare digest names. The two copies count separately toward the
+same disk budget. The controller records each acknowledged worker, and only
+a verified final chunk publishes a download. After job reassignment a member
+still needs permission on the original source worker to download its copy.
+
+After a 60-second delay between passes, the collector considers up to 32
+copies on ready, confirmed workers with a 45-second SSH budget per pass. It
+skips busy digests and rechecks expiry, worker and upload receipt. The node
+also checks the published bytes before removal. Do not remove `.lock` files:
+they carry the receipt that prevents a delayed request deleting a new copy.
+Offline workers defer collection. The controller records the intended receipt
+before sending each chunk, then rechecks job version, assignment and access
+when accepting the reply. Retry an upload after a lost response: recovery
+never publishes an unacknowledged file. After 24 hours the same collector
+can reclaim an unacknowledged copy if no active retention covers the digest.
+It leaves a different valid receipt alone and retries on a damaged marker.
+The age check uses the controller's clock. No expiry is inferred from a
+worker file's modification time for a completed upload.
+Legacy uploads keep the original download path and require manual review
+before removal. Never delete a bare digest on the basis of job expiry alone.
 
 ## Linux packages
 
@@ -488,23 +513,56 @@ Managers and operators can expand **Details** for the latest 96 checks, includin
 manual failures. The visible pool refreshes every 30 seconds. Audit entries
 are retained separately.
 
+The server card shows the last successful sample and its time, including
+when a later check failed. **Node disk** measures the filesystem containing
+the node state directory, before workspace cleanup. The bar represents
+space available to the SSH account, relative to total capacity. It warns
+below 10% or 2 GiB free and turns red below 1 GiB. These display thresholds
+do not change scheduling. Older nodes may report only free space. If Docker
+or the jobs directory is on another mount, monitor that mount separately.
+Each new history entry also records the workspace cleanup report when
+available, including pressure on the jobs filesystem and failed requests.
+
 On Linux workers and trusted workers, a probe also asks updated nodes to
 reclaim abandoned Job, agent and evaluation workspaces. Each new attempt
 locks its directory in `~/.jewel/jobs/` and a corresponding record in
 `~/.jewel/job-leases/` outside the sandbox. Normal channel close removes both.
 After a crash, a sweep removes at most 16 directories whose records are at
 least one hour old, unlocked and still match the original device and inode.
-It leaves unmarked legacy directories alone. Keep the node state directory
-private to the SSH account and use a filesystem with reliable file locks.
+It leaves unmarked legacy directories alone. Each pass inspects at most 256
+lease entries, including malformed records. On 64-bit Linux, concurrent
+sweeps skip a busy lease directory. A full page saves a directory position
+in `user.jewel.lease_scan_v1` on that directory; the next pass resumes there
+and the scan restarts after reaching the end. This hint never authorizes a
+deletion. Concurrent changes can delay a record until the next traversal.
+The same limits apply separately to Git scratch leases. Keep the node state
+directory private to the SSH account and use a filesystem with reliable file
+locks and user extended attributes. A full page that cannot save its position
+reports a cleanup failure.
 
 Below 2 GiB free on the jobs filesystem, the minimum record age drops to
 one minute and opening a new attempt also triggers a sweep. If less than
 1 GiB remains after cleanup or free space cannot be measured, the node
-refuses to open the workspace. This
-is an admission check, not a limit on the aggregate writes of running jobs.
+refuses to open the workspace.
 Check `last_probe.node.workspace_cleanup` and `server.probed` audit events
 for cleanup errors or disk pressure. A failed cleanup RPC leaves the node
 reachable but skips that connection's link measurement.
+
+On Linux, verify `last_probe.node.workspace_budget == 1` after updating the
+worker. During checkout, workflow steps, agent runs and evaluations the node
+samples free space every 250 ms and starts a tree scan one second after the
+previous scan finishes. It checks the 1 GiB reserve at launch and checks the
+tree again on completion, including fast commands. The whole attempt shares
+2 GiB, 100,000 entries and 64 directory levels. Each entry counts the greater
+of its apparent and allocated bytes; symlinks are not followed. Handoff edits
+must fit with the original and temporary file both present.
+
+A failed check stops the process group. A Job records `workspace limit` and
+does not retry automatically. Check the worker's free space and the checkout,
+dependency and output sizes before retrying manually. Older workers lack this
+guard. For a hard limit use filesystem quotas or a dedicated bounded volume:
+bursts between samples, open unlinked files and simultaneous attempts can
+still exhaust the filesystem.
 
 If the program is missing, choose **Install jewel-node and check capabilities**
 on the server card. The authenticated SSH session checks `uname -s` and
@@ -885,6 +943,12 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   records, not attempts. `jewel_runs_queued`, `jewel_jobs_queued` and
   `jewel_jobs_running` count records currently in each state, including
   queued jobs waiting for dependencies or workers.
+- `jewel_artifact_copies` counts acknowledged worker/digest pairs including
+  partial uploads. `jewel_artifact_copies_expired` counts those past retention.
+  `jewel_artifact_uploads_pending` includes in-flight chunks and uncertain
+  outcomes. `jewel_artifact_uploads_overdue` counts intents aged 24 hours,
+  including those deferred by shared retention. If the backlog grows, check
+  worker reachability, node version, clock skew and cleanup errors.
 - `jewel_pushes_pending` counts outstanding push workflow receipts, including
   `jewel_pushes_unconfirmed` awaiting publication evidence and
   `jewel_pushes_retrying` after read failures. `jewel_pushes_unresolved`

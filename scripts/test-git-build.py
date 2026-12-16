@@ -7,25 +7,92 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def exercise(root, node):
-    def git(*args):
-        return subprocess.check_output(['git', *args], cwd=root, timeout=10)
-
+def client(node, state):
     def rpc(method, reject=False, **params):
-        method = method if method.startswith('artifact.') else 'git.' + method
+        method = method if method.startswith(('artifact.', 'job_artifact.')) else 'git.' + method
         request = json.dumps(dict(id=1, method=method, params=params)) + '\n'
         result = json.loads(subprocess.check_output([node], input=request, text=True, timeout=15,
                             env=dict(os.environ, JEWEL_NODE_STATE_DIR=str(state))))
         assert ('error' in result) == reject, result
         return result['error'] if reject else result['result']
+    return rpc
+
+
+def job_copies(node, state):
+    rpc = client(node, state)
+    data = b'job and deployment archive'
+    sha = digest(data)
+    archive = state / 'artifacts' / sha
+    job = archive.with_name('job-' + sha)
+    marker, part = job.with_suffix('.lock'), job.with_suffix('.part')
+    full = dict(digest=sha, total_size=len(data), offset=0, data=base64.b64encode(data).decode(), complete=True)
+    start = dict(full, complete=False, data=base64.b64encode(data[:3]).decode())
+    a, b, c = ('1' * 32, '2' * 32, '3' * 32)
+    assert rpc('artifact.put_chunk', **full)['complete']
+    assert rpc('job_artifact.put_chunk', receipt=a, **start)['transfer']['received'] == 3
+    rpc('job_artifact.get_chunk', reject=True, digest=sha, offset=0)
+    assert part.read_bytes() == data[:3] and not job.exists()
+    for path in (marker, part):
+        os.utime(path, (1, 1))
+    other = dict(digest=digest(b'another'), total_size=7, chunks=[digest(b'another')])
+    rpc('artifact.prepare', **other)
+    assert not part.exists() and not marker.exists() and archive.read_bytes() == data
+    assert rpc('job_artifact.put_chunk', receipt=b, **full)['transfer']['complete']
+    assert not rpc('job_artifact.abandon', digest=sha, receipt=a)['removed']
+    assert job.read_bytes() == data and marker.read_bytes().endswith(b.encode())
+    assert rpc('job_artifact.put_chunk', receipt=c, **start)['receipt'] == c
+    for path in (marker, part, job):
+        os.utime(path, (1, 1))
+    rpc('artifact.prepare', **other)
+    assert not part.exists() and marker.read_bytes().endswith(c.encode())
+    assert base64.b64decode(rpc('job_artifact.get_chunk', digest=sha, offset=0)['data']) == data
+    rpc('job_artifact.remove', reject=True, digest=sha, receipt=b)
+    if os.name == 'posix':
+        part.symlink_to(archive)
+        rpc('job_artifact.remove', reject=True, digest=sha, receipt=c)
+        rpc('job_artifact.put_chunk', reject=True, receipt=a, **start)
+        part.unlink()
+    assert job.read_bytes() == archive.read_bytes() == data
+    assert rpc('job_artifact.remove', digest=sha, receipt=c)['removed']
+    assert not rpc('job_artifact.remove', digest=sha, receipt=c)['removed']
+    # Drop the successful final reply. An earlier cleanup cannot remove it,
+    # and replaying the matching cleanup after losing its reply is harmless.
+    now = int(time.time()) * 1000
+    a = f'{now:012x}70008' + 'a' * 15
+    rpc('job_artifact.upload', reject=True, receipt=f'{now - 86400000:012x}' + a[12:], **full)
+    assert not any(job.parent.glob(job.name + '*'))
+    bad = dict(full, data=base64.b64encode(b'x' * len(data)).decode())
+    rpc('job_artifact.upload', reject=True, receipt=a, **bad)
+    assert not job.exists() and part.is_file() and marker.read_bytes().endswith(a.encode())
+    assert rpc('job_artifact.abandon', digest=sha, receipt=a)['removed']
+    assert not any(job.parent.glob(job.name + '*'))
+    rpc('job_artifact.upload', receipt=a, **full)
+    rpc('job_artifact.upload', reject=True, receipt=a[:-1] + '9', **start)
+    assert not part.exists() and marker.read_bytes().endswith(a.encode())
+    assert not rpc('job_artifact.abandon', digest=sha, receipt=c)['removed']
+    marker.write_bytes(b'torn')
+    rpc('job_artifact.abandon', reject=True, digest=sha, receipt=a)
+    assert job.read_bytes() == data
+    marker.write_bytes(b'jewel-job-v1:' + a.encode())
+    assert rpc('job_artifact.abandon', digest=sha, receipt=a)['removed']
+    assert not rpc('job_artifact.abandon', digest=sha, receipt=a)['removed']
+    assert not any(job.parent.glob(job.name + '*')) and archive.read_bytes() == data
+    print('Job copies: partial expiry, published receipt, stale remove, replay and deployment isolation OK')
+
+
+def exercise(root, node):
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root, timeout=10)
 
     state = root / 'state'
+    rpc = client(node, state)
     repo = digest(b'repo')
     assert rpc('base', repository=repo) == {'base': None}
     rpc('base', reject=True, repository='../other')
@@ -128,6 +195,7 @@ def exercise(root, node):
     assert target.read_bytes() == data and not target.with_suffix('.part').exists()
     assert (artifacts / digest(tar)).read_bytes() == tar
     print('Artifacts: shared quota, partial resume, replay under pressure and published tar retention OK')
+    job_copies(node, state)
 
 
 if __name__ == '__main__':

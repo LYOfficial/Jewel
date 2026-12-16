@@ -110,6 +110,7 @@ async fn pull(root: &Path, p: Pull) -> Result<Value> {
         p.total_size,
         p.offset + size == p.total_size,
         &data,
+        None,
     )
     .map_err(anyhow::Error::msg)?;
     Ok(json!(ack))

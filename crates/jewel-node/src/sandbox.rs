@@ -18,6 +18,7 @@ pub(super) struct Attempt {
     deadline: Instant,
     fresh: bool,
     session: Option<String>,
+    exhausted: bool,
 }
 
 impl Attempt {
@@ -28,12 +29,16 @@ impl Attempt {
             deadline,
             fresh: true,
             session: None,
+            exhausted: false,
         }
     }
 
     pub(super) async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
         let id = request.id;
         let invalid = || invalid_params_response(id, "invalid sandbox operation".into());
+        if self.exhausted {
+            return super::storage_full_response(id);
+        }
         if let Some(session) = &self.session {
             if !matches!(request.method.as_str(), "exec.poll" | "exec.cancel")
                 || request.params["session_id"].as_str() != Some(session)
@@ -41,6 +46,14 @@ impl Attempt {
                 return invalid();
             }
             let response = dispatch_request(request).await;
+            self.exhausted = response
+                .result
+                .as_ref()
+                .is_some_and(|r| r["status"] == super::WORKSPACE_LIMIT)
+                || response
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.code == super::STORAGE_FULL);
             if response
                 .result
                 .as_ref()
@@ -86,7 +99,14 @@ impl Attempt {
         if remaining == 0 {
             return invalid_params_response(id, "job timeout".into());
         }
-        match spawn_session(command, stdin, timeout.min(remaining)).await {
+        match spawn_session(
+            command,
+            stdin,
+            timeout.min(remaining),
+            Some(self.root.clone()),
+        )
+        .await
+        {
             Ok(session) => {
                 self.session = Some(session.session_id.clone());
                 RpcResponse {
@@ -94,6 +114,10 @@ impl Attempt {
                     result: Some(serde_json::json!(session)),
                     error: None,
                 }
+            }
+            Err(NodeRequestError::StorageFull) => {
+                self.exhausted = true;
+                super::storage_full_response(id)
             }
             Err(_) => invalid_params_response(id, "sandbox launch failed".into()),
         }

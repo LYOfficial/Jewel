@@ -24,7 +24,11 @@ mod runtime;
 mod sandbox;
 mod storage;
 mod workspace;
+mod workspace_budget;
 mod workspace_gc;
+
+/// Synthetic exec status; a process exit code cannot be negative.
+pub const WORKSPACE_LIMIT: i32 = -2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest<T = serde_json::Value> {
@@ -198,15 +202,21 @@ async fn start_exec_session(
     if let Some(cwd) = request.cwd.as_deref() {
         command.current_dir(cwd);
     }
-    spawn_session(command, None, request.timeout_ms.unwrap_or(30_000)).await
+    spawn_session(command, None, request.timeout_ms.unwrap_or(30_000), None).await
 }
 
 async fn spawn_session(
     mut command: tokio::process::Command,
     task: Option<Vec<u8>>,
     timeout_ms: u64,
+    workspace: Option<PathBuf>,
 ) -> Result<ExecStartResponse, NodeRequestError> {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    if let Some(root) = &workspace {
+        if !workspace_budget::headroom(root).await {
+            return Err(NodeRequestError::StorageFull);
+        }
+    }
     command
         .stdin(if task.is_some() {
             std::process::Stdio::piped()
@@ -245,21 +255,28 @@ async fn spawn_session(
     let stdout_task = tokio::spawn(drain_exec_output(stdout_pipe, stdout.clone()));
     let stderr_task = tokio::spawn(drain_exec_output(stderr_pipe, stderr.clone()));
     tokio::spawn(async move {
-        let exited = tokio::select! {
-            result = child.wait() => Some(result),
-            _ = tokio::time::sleep_until(deadline) => None,
-            _ = &mut cancel_receiver => None,
+        let (exited, interrupted) = tokio::select! {
+            result = child.wait() => (Some(result), -1),
+            _ = tokio::time::sleep_until(deadline) => (None, -1),
+            _ = &mut cancel_receiver => (None, -1),
+            _ = workspace_budget::watch(workspace.as_deref()) => (None, WORKSPACE_LIMIT),
         };
         // A closed watch without a final status means cleanup failed. Never
         // acknowledge a reusable workspace on that path, even after a panic.
         let signalled = group.stop();
-        let code = match exited {
+        let mut code = match exited {
             Some(Ok(status)) => status.code().unwrap_or(-1),
-            None if child.kill().await.is_ok() => -1,
+            None if child.kill().await.is_ok() => interrupted,
             _ => return,
         };
         let drained = tokio::join!(stdout_task, stderr_task);
         if signalled.is_ok() && matches!(drained, (Ok(Ok(())), Ok(Ok(())))) {
+            // Include fast commands and the last write before cancellation.
+            if let Some(root) = &workspace {
+                if code != WORKSPACE_LIMIT && !workspace_budget::within(root).await {
+                    code = WORKSPACE_LIMIT;
+                }
+            }
             let _ = finished.send(Some(code));
         }
     });
@@ -365,10 +382,13 @@ async fn cancel_exec_session(
         .map(|sender| sender.send(()).is_ok())
         .unwrap_or(false);
     let mut status = session.status.clone();
-    tokio::time::timeout(Duration::from_secs(5), status.wait_for(Option::is_some))
+    let code = *tokio::time::timeout(Duration::from_secs(5), status.wait_for(Option::is_some))
         .await
         .map_err(|_| CommandExecutionError::Timeout)?
         .map_err(|_| NodeRequestError::InvalidParams("exec cleanup failed".into()))?;
+    if code == Some(WORKSPACE_LIMIT) {
+        return Err(NodeRequestError::StorageFull);
+    }
     Ok(ExecCancelResponse {
         session_id: request.session_id,
         cancelled,
@@ -404,6 +424,8 @@ pub struct NodeInfo {
     pub job_env_pipe: u8,
     #[serde(default)]
     pub workspace_gc: u8,
+    #[serde(default)]
+    pub workspace_budget: u8,
     pub docker: bool,
     pub docker_rootless: Option<bool>,
     #[serde(default)]
@@ -577,7 +599,7 @@ pub enum NodeRequestError {
     DockerPolicy(#[from] DockerPolicyError),
     #[error("deployment request failed: {0}")]
     Deployment(String),
-    #[error("deployment staging quota or disk reserve exceeded")]
+    #[error("storage quota or disk reserve exceeded")]
     StorageFull,
 }
 
@@ -863,6 +885,7 @@ pub async fn node_info() -> NodeInfo {
         job_deadline: 1,
         job_env_pipe: u8::from(sandbox),
         workspace_gc: u8::from(cfg!(target_os = "linux")),
+        workspace_budget: u8::from(cfg!(target_os = "linux")),
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
@@ -1114,7 +1137,7 @@ impl NodeConnection {
                 return invalid_params_response(request.id, "agent sandbox unavailable".into());
             };
             agent.phase = Phase::Closed;
-            return match spawn_session(cmd, Some(input), 600_000).await {
+            return match spawn_session(cmd, Some(input), 600_000, Some(root.clone())).await {
                 Ok(session) => {
                     agent.phase = Phase::Running {
                         session: session.session_id.clone(),
@@ -1130,6 +1153,7 @@ impl NodeConnection {
                         error: None,
                     }
                 }
+                Err(NodeRequestError::StorageFull) => storage_full_response(request.id),
                 Err(_) => invalid_params_response(request.id, "agent launch failed".into()),
             };
         }
@@ -1214,6 +1238,7 @@ impl NodeConnection {
                     error: None,
                 }
             }
+            Err(error) if error == workspace_gc::DISK_ERROR => storage_full_response(request.id),
             Err(error) => invalid_params_response(request.id, error),
         }
     }
@@ -1554,6 +1579,17 @@ pub async fn dispatch_request(
                 message: error.to_string(),
             }),
         },
+    }
+}
+
+fn storage_full_response(id: u64) -> RpcResponse {
+    RpcResponse {
+        id,
+        result: None,
+        error: Some(RpcError {
+            code: STORAGE_FULL,
+            message: NodeRequestError::StorageFull.to_string(),
+        }),
     }
 }
 
@@ -2750,6 +2786,7 @@ mod tests {
         assert_eq!(node.agent_sandbox, 0);
         assert_eq!(node.job_env_pipe, 0);
         assert_eq!(node.workspace_gc, 0);
+        assert_eq!(node.workspace_budget, 0);
         assert_eq!(node.disk_total_bytes, None);
         assert_eq!(node.git_build, 0);
         assert_eq!(

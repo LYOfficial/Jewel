@@ -12,7 +12,8 @@ use std::{
 };
 
 const PRESSURE: u64 = 2 << 30;
-const RESERVE: u64 = 1 << 30;
+pub(super) const RESERVE: u64 = 1 << 30;
+pub(super) const DISK_ERROR: &str = "insufficient or unknown worker disk space";
 const BATCH: usize = 16;
 
 pub(super) struct Lease {
@@ -238,10 +239,10 @@ pub(super) fn admit(root: &Path, jobs: &Path) -> Result<(), String> {
 }
 
 fn admit_with(root: &Path, available: impl Fn() -> Option<u64>) -> Result<(), String> {
-    if available().ok_or("cannot determine worker disk space")? < PRESSURE {
+    if available().ok_or(DISK_ERROR)? < PRESSURE {
         sweep(root, true).map_err(|e| e.to_string())?;
         if available().is_none_or(|n| n < RESERVE) {
-            return Err("insufficient worker disk space".into());
+            return Err(DISK_ERROR.into());
         }
     }
     Ok(())

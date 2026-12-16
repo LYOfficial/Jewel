@@ -137,6 +137,8 @@ def check_legacy_job(page, directory, admin):
                    "'[[\"true\"]]',CURRENT_TIMESTAMP,unixepoch(),unixepoch()+600)", (run,))
         db.execute("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,commands,workflow_deadline) "
                    "VALUES('waiting',?,'CI','waiting','presubmit','[[\"true\"]]',unixepoch())", (run,))
+        db.execute("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,state,attempts,commands,error) "
+                   "VALUES('quota',?,'CI','quota','presubmit','failed',1,'[[\"true\"]]','workspace limit')", (run,))
     page.set_viewport_size(dict(width=375, height=812))
     page.goto(api.__globals__['base'] + '/#/run/' + run)
     page.reload()
@@ -145,7 +147,7 @@ def check_legacy_job(page, directory, admin):
     for lang, m in messages.items():
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         expect(page.get_by_text(m['errors']['job has no commands'], exact=True)).to_be_visible(timeout=12000)
-        for reason in ('job timeout', 'workflow timeout'):
+        for reason in ('job timeout', 'workflow timeout', 'workspace limit'):
             expect(page.get_by_text(m['errors'][reason], exact=True)).to_be_visible(timeout=12000)
         expect(page.get_by_text(m['jobBudget'].replace('{0}', '1').replace('{1}', '30'), exact=True)).to_be_visible()
         for label in ('attemptEnd', 'workflowEnd'):
@@ -174,7 +176,7 @@ def check_job_controls(page, admin, run):
     for lang, m in messages.items():
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         group = page.get_by_role('group', name=m['workflowJobs'], exact=True)
-        for level, count in [('periodic', 1), ('presubmit', 3), ('postsubmit', 1)]:
+        for level, count in [('periodic', 1), ('presubmit', 4), ('postsubmit', 1)]:
             button = group.get_by_role('button', name=f"{m['terms'][level]} {count}", exact=True)
             button.click()
             expect(button).to_have_attribute('aria-pressed', 'true')
@@ -239,7 +241,7 @@ def check_job_history(page, directory, admin, run):
         alert.get_by_role('button').click()
     response = retried.value
     data = response.json()
-    assert len(data['items']) == 25 and data['counts'] == dict(periodic=1001, presubmit=3, postsubmit=1)
+    assert len(data['items']) == 25 and data['counts'] == dict(periodic=1001, presubmit=4, postsubmit=1)
     assert 'no-store' in response.headers['cache-control'] and len(response.body()) < 25000
     assert all(not {'commands', 'env', 'step_env', 'required_labels'}.intersection(j) for j in data['items'])
     rows = page.locator('button[aria-expanded]').filter(has_text='history-')
@@ -280,7 +282,7 @@ def check_job_history(page, directory, admin, run):
     expect(page.get_by_text(m['inboxExpired'], exact=True)).to_have_count(0)
     page.goto(url + '?job=unknown')
     expect(page.get_by_text(m['inboxExpired'], exact=True)).to_be_visible()
-    print('Job history: 1005 rows, page bytes', len(response.body()), 'retry, filters, three locales and old links OK')
+    print('Job history: 1006 rows, page bytes', len(response.body()), 'retry, filters, three locales and old links OK')
 
 
 def check_group_retry(page, admin, run):

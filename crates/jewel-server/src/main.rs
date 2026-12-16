@@ -4049,6 +4049,9 @@ async fn execute_job_claimed(
     .await;
     let error = match &result {
         Ok(output) if output.status == 0 => None,
+        Ok(output) if output.status == jewel_node::WORKSPACE_LIMIT => {
+            Some("workspace limit".into())
+        }
         Ok(output) => Some(format!("job command exited with status {}", output.status)),
         Err(message) => Some(message.clone()),
     };
@@ -4092,16 +4095,24 @@ async fn run_job_steps(
         "{public_base}/git/{}/{}.git",
         task.repository_owner, task.repository_name
     );
-    let checkout_root = session
+    let opened = session
         .request(RpcRequest {
             id: 0,
             method: "sandbox.open".into(),
             params: json!({"job_id":id,"attempt":attempt,"budget_ms":deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64}),
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if opened
+        .error
+        .is_some_and(|e| e.code == jewel_node::STORAGE_FULL)
+    {
+        output.status = jewel_node::WORKSPACE_LIMIT;
+        return Ok(output);
+    }
+    let checkout_root = opened
         .result
-        .filter(|v| v["job_deadline"] == 1 && (!request.allow_secrets || v["job_env_pipe"]==1))
+        .filter(|v| v["job_deadline"] == 1 && (!request.allow_secrets || v["job_env_pipe"] == 1))
         .and_then(|v| v["path"].as_str().map(str::to_owned))
         .ok_or("job sandbox unavailable")?;
     let mut working_cwd = checkout_root.clone();
@@ -4208,6 +4219,21 @@ async fn run_job_steps(
             })
             .await;
         let session_id = match result {
+            Ok(response)
+                if response
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.code == jewel_node::STORAGE_FULL) =>
+            {
+                if let Some(token) = &checkout_token {
+                    store
+                        .revoke_job_git_token(token)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                output.status = jewel_node::WORKSPACE_LIMIT;
+                return Ok(output);
+            }
             Ok(response) if response.error.is_none() => response
                 .result
                 .as_ref()

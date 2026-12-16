@@ -1388,6 +1388,7 @@
     "worker access revoked": "Worker access was revoked.",
     "job has no commands": "No commands were saved for this job. Recreate it from the workflow.",
     "job timeout": "This attempt timed out. Automatic retries stopped.",
+    "workspace limit": "The workspace exceeded its limits or disk space could not be verified. Automatic retries stopped. Check file counts, sizes and free space on the worker.",
     "workflow timeout": "The workflow timed out. This job can no longer run.",
     "job sandbox unavailable": "The worker failed its sandbox check. Update the node and check it again.",
     "sandbox launch failed": "The worker could not start the offline sandbox.",

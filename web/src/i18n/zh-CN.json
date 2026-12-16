@@ -1388,6 +1388,7 @@
     "worker access revoked": "工作机使用权限已撤销。",
     "job has no commands": "此作业没有保存执行命令，请从工作流重新创建。",
     "job timeout": "本次作业已超时，已停止自动重试。",
+    "workspace limit": "工作区超限或无法确认磁盘余量，已停止自动重试。请检查文件数量、大小和工作机可用空间。",
     "workflow timeout": "工作流已超时，无法再执行此作业。",
     "job sandbox unavailable": "工作机未通过沙箱检查，请更新节点并重新探测。",
     "sandbox launch failed": "工作机无法启动离线沙箱。",

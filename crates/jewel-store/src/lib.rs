@@ -3197,7 +3197,9 @@ impl Store {
         }
         let state = if success {
             "succeeded"
-        } else if current.attempts < current.max_attempts && error != Some("job timeout") {
+        } else if current.attempts < current.max_attempts
+            && !matches!(error, Some("job timeout" | "workspace limit"))
+        {
             "queued"
         } else {
             "failed"
@@ -8878,6 +8880,14 @@ mod tests {
         let (a, b) = tokio::join!(store.claim_job("a"), store.claim_job("b"));
         assert_ne!(a.is_ok(), b.is_ok());
         assert!(store.queued_jobs(16).await.unwrap().is_empty());
+        let active = a.or(b).unwrap();
+        let limited = store
+            .finish_job_attempt(&active.id, 1, false, Some("workspace limit"))
+            .await
+            .unwrap();
+        assert_eq!(limited.state, "failed");
+        assert!(limited.attempts < limited.max_attempts);
+        assert_eq!(store.retry_job(&active.id).await.unwrap().state, "queued");
         assert!(matches!(
             store.retry_job(&first.id).await,
             Err(StoreError::InvalidTransition(_))

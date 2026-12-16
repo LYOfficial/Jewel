@@ -10,7 +10,7 @@ import tempfile
 import time
 
 
-def exercise(shared_budget=False):
+def exercise(shared_budget=False, quota=None):
     home = Path.home()
     assert os.getuid() != 0 and home == Path('/home/jewel')
     node = home / '.jewel/bin/jewel-node'
@@ -42,6 +42,20 @@ def exercise(shared_budget=False):
         assert Path(root).parent == home / '.jewel/jobs'
         call('exec.start', reject=True, argv=['true'])
         call('sandbox.start', reject=True, argv=['true'], cwd=str(home))
+        if quota:
+            # No physical disk pressure: each sparse file is below RLIMIT_FSIZE.
+            setup = 'mkdir nested; ln -s / nested/link; truncate -s 240M a b c d nested/e'
+            assert poll(call('sandbox.start', cwd=root, argv=['sh', '-ec', setup]), True)['status'] == 0
+            fill = 'truncate -s 240M f g h nested/i; echo written'
+            if quota == 'running':
+                fill += '; sleep 30 & wait'
+            session = call('sandbox.start', cwd=root, argv=['sh', '-ec', fill])
+            out = poll(session, True)
+            assert out['status'] == -2 and out['stdout'] == 'written\n', out
+            call('sandbox.start', reject=True, cwd=root, argv=['true'])
+            process.stdin.close()
+            assert process.wait(timeout=7) == 0 and not Path(root).exists()
+            return
         if not shared_budget:
             marker = '--bind $HOME "测试";\n' + os.urandom(32).hex()
             secret = marker.encode()
@@ -179,6 +193,9 @@ if __name__ == '__main__':
     crash_cleanup()
     exercise()
     exercise(shared_budget=True)
+    exercise(quota='running')
+    exercise(quota='fast')
+    print('Workspace budget: multiple steps, sparse files, process stop, final scan and cleanup OK')
     print('Offline sandbox: clean environment, scoped session, step and shared deadlines, cancel, EOF and cleanup OK')
     agent_channel(True)
     agent_channel(False)

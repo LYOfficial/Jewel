@@ -510,11 +510,26 @@ private to the SSH account and use a filesystem with reliable file locks.
 Below 2 GiB free on the jobs filesystem, the minimum record age drops to
 one minute and opening a new attempt also triggers a sweep. If less than
 1 GiB remains after cleanup or free space cannot be measured, the node
-refuses to open the workspace. This
-is an admission check, not a limit on the aggregate writes of running jobs.
+refuses to open the workspace.
 Check `last_probe.node.workspace_cleanup` and `server.probed` audit events
 for cleanup errors or disk pressure. A failed cleanup RPC leaves the node
 reachable but skips that connection's link measurement.
+
+On Linux, verify `last_probe.node.workspace_budget == 1` after updating the
+worker. During checkout, workflow steps, agent runs and evaluations the node
+samples free space every 250 ms and starts a tree scan one second after the
+previous scan finishes. It checks the 1 GiB reserve at launch and checks the
+tree again on completion, including fast commands. The whole attempt shares
+2 GiB, 100,000 entries and 64 directory levels. Each entry counts the greater
+of its apparent and allocated bytes; symlinks are not followed. Handoff edits
+must fit with the original and temporary file both present.
+
+A failed check stops the process group. A Job records `workspace limit` and
+does not retry automatically. Check the worker's free space and the checkout,
+dependency and output sizes before retrying manually. Older workers lack this
+guard. For a hard limit use filesystem quotas or a dedicated bounded volume:
+bursts between samples, open unlinked files and simultaneous attempts can
+still exhaust the filesystem.
 
 If the program is missing, choose **Install jewel-node and check capabilities**
 on the server card. The authenticated SSH session checks `uname -s` and

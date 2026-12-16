@@ -1,10 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Keep the dispatch reserved until its SSH session is closed and the exact Git
 //! publication is accounted for. Never publish a second time during recovery.
-use super::{Store, StoreError};
+use super::{CreateJobInput, Store, StoreError};
 use jewel_core::RunState;
 use serde_json::json;
 use sqlx::{SqliteConnection, SqlitePool};
+
+/// Server-built graphs from one default-branch snapshot. An initial dispatch
+/// commits them with the agent reservation; resuming and rework never replan.
+pub struct RunChecks<'a> {
+    pub branch: &'a str,
+    pub revision: &'a str,
+    pub graphs: Vec<Vec<(&'a str, CreateJobInput<'a>)>>,
+}
+
+impl RunChecks<'_> {
+    fn validate(&self, run: &str, member: Option<&str>) -> Result<(), StoreError> {
+        if self.graphs.is_empty()
+            || self.graphs.len() > 32
+            || self.graphs.iter().map(Vec::len).sum::<usize>() > 256
+            || !matches!(self.revision.len(), 40 | 64)
+            || !self.revision.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(StoreError::InvalidValue("run checks".into()));
+        }
+        let mut paths = std::collections::HashSet::new();
+        for graph in &self.graphs {
+            Store::validate_workflow(graph, member)?;
+            let first = &graph[0].1;
+            if first.run_id != run
+                || first.runner_server_id.is_some()
+                || first.trust_level != "presubmit"
+                || !paths.insert(first.workflow_name)
+            {
+                return Err(StoreError::Forbidden);
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct TakeoverPreview {
@@ -206,7 +240,7 @@ impl Store {
         actor: &str,
         delegated: bool,
     ) -> Result<(), StoreError> {
-        self.dispatch_agent(run, actor, delegated, false, false)
+        self.dispatch_agent(run, actor, delegated, false, false, None)
             .await
     }
 
@@ -217,9 +251,14 @@ impl Store {
         delegated: bool,
         auto_checks: bool,
         post_merge_checks: bool,
+        checks: Option<RunChecks<'_>>,
     ) -> Result<(), StoreError> {
         if delegated && post_merge_checks {
             return Err(StoreError::Forbidden);
+        }
+        let member = delegated.then_some(actor);
+        if let Some(plan) = &checks {
+            plan.validate(run, member)?;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if delegated {
@@ -271,11 +310,36 @@ impl Store {
         {
             return Err(StoreError::Forbidden);
         }
+        if let Some(plan) = &checks {
+            let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.kind='human' AND (? OR u.is_superadmin))")
+                .bind(actor).bind(delegated).fetch_one(&mut *tx).await?;
+            if !allowed {
+                return Err(StoreError::Forbidden);
+            }
+            let current:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs r JOIN tasks t ON t.id=r.task_id JOIN repositories p ON p.id=t.repository_id WHERE r.id=? AND p.default_branch=?)")
+                .bind(run).bind(plan.branch).fetch_one(&mut *tx).await?;
+            if !current {
+                return Err(StoreError::InvalidTransition(
+                    "default branch changed".into(),
+                ));
+            }
+            for graph in &plan.graphs {
+                Self::enqueue_workflow_in(&mut tx, graph, member, None, Some(plan.revision))
+                    .await?;
+                let event = json!({"event":"workflow.requested","trigger":"jewel.run","actor":actor,
+                    "run_id":run,"branch":plan.branch,"revision":plan.revision,"path":graph[0].1.workflow_name,
+                    "jobs":graph.iter().map(|(id,_)|id).collect::<Vec<_>>()});
+                sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
+                    .bind(event.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         Self::transition_in(
             &mut tx,
             run,
             RunState::Queued,
-            &json!({"kind":"agent.queued","actor":actor,"auto_checks":auto_checks,"post_merge_checks":post_merge_checks}).to_string(),
+            &json!({"kind":"agent.queued","actor":actor,"auto_checks":auto_checks,"post_merge_checks":post_merge_checks,"run_checks":checks.is_some(),"run_oid":checks.as_ref().map(|p|p.revision)}).to_string(),
         )
         .await?;
         tx.commit().await?;

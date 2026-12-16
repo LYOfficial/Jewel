@@ -4,6 +4,7 @@ on:
   pull_request:
     paths: ['**/*.py']
   workflow_dispatch:
+  jewel.run:
   jewel.merged:
 jobs:
   verify:

@@ -152,13 +152,11 @@ async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
                         &snapshot.source,
                     )?
                 };
-                let (mut jobs, mut bytes) = (0, 0);
+                let mut budget = WorkflowBudget::default();
                 for path in files {
                     match snapshot.plan(&path, &changes) {
                         Ok((check, rows)) => {
-                            jobs += rows.len();
-                            bytes += rows.iter().map(|r| r.size(&path)).sum::<usize>();
-                            if jobs > 256 || bytes > 8 * 1024 * 1024 {
+                            if !budget.accepts(&path, &rows) {
                                 return Ok((snapshot, Vec::new(), "limit_exceeded"));
                             }
                             batches.push((check, rows));

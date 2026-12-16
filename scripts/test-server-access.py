@@ -1016,6 +1016,9 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
         return git('rev-parse', 'HEAD')
 
     assert api(endpoint, token=admin)['items'] == []  # jewel.merged only
+    no_match = api(endpoint + '?event=jewel.run', token=admin)
+    assert not no_match.pop('items')
+    assert api('runs/' + run + '/dispatch', dict(run_checks=no_match), admin, 422)['error'] == 'no_run_workflow'
     (work / path).parent.mkdir(parents=True, exist_ok=True)
     workflow = (ROOT / 'scripts/demo-service' / path).read_text(encoding='utf8')
     (work / path).write_text(workflow, encoding='utf8')
@@ -1099,6 +1102,80 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
         events = db.execute("SELECT event FROM audit_log WHERE json_valid(event) AND json_extract(event,'$.trigger')='workflow_dispatch' AND json_extract(event,'$.run_id')=?", (run,)).fetchall()
         assert len(events) == 1 and json.loads(events[0][0])['request'] == request
     print('Manual workflow: access, stale branch, trilingual mobile, lost receipt, exact replay after advance and revocation OK')
+
+    # A dispatch is all-or-nothing across definitions and the agent itself.
+    initial = 'runs/' + api(f'tasks/{task}/runs', {}, user, 201)['id']
+    preview_url = initial + '/workflows?event=jewel.run'
+    dispatch = initial + '/dispatch'
+    target = dict(branch='main', revision=latest)
+    for token in (manager, fixture['STATIC'], user):
+        api(preview_url, token=token, status=403)
+        api(dispatch, dict(run_checks=target), token, 403)
+    api(permissions, grant(alice, can_use=True), admin)
+    api(initial + '/workflows?event=push', token=user, status=400)
+    api(dispatch, dict(run_checks=dict(target, path=path)), user, 422)
+    assert api(dispatch, dict(run_checks=target), user, 422)['error'] == 'invalid_run_workflow'
+    assert api(initial, token=user)['state'] == 'Created'
+    page = member.context.new_page()
+    page.goto(base + '/#/' + initial.replace('runs/', 'run/'))
+    toggle = page.get_by_role('checkbox', name=m['runChecks'])
+    expect(toggle).not_to_be_checked()
+    toggle.check()
+    panel = page.locator('.j-run-baseline')
+    start = page.get_by_role('button', name=m['dispatchAgent'])
+    expect(panel).to_contain_text(invalid)
+    expect(start).to_be_disabled()
+    git('rm', '-q', invalid)
+    extra = '.github/workflows/second.yml'
+    large = f'on: jewel.run\njobs:\n  large:\n    matrix: {{n: {list(range(254))}}}\n    steps: [{{run: echo ok}}]\n'
+    (work / extra).write_text(large, encoding='utf8')
+    git('add', extra)
+    target['revision'] = advance()
+    assert api(preview_url, token=user)['items'][-1]['reason'] == 'run_workflow_limit'
+    assert api(dispatch, dict(run_checks=target), user, 422)['error'] == 'run_workflow_limit'
+    (work / extra).write_text('on: jewel.run\njobs:\n  verify:\n    steps: [{run: echo second}]\n', encoding='utf8')
+    git('add', extra)
+    target['revision'] = advance()
+    assert api(initial + '/workflows', token=user)['items'] == [valid]
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel).to_contain_text(target['revision'])
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_role('checkbox', name=messages['runChecks'])).to_be_checked()
+        expect(panel).to_contain_text(messages['runWorkflowJobs'].format(3))
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    target['revision'] = advance()
+    with page.expect_response(base + '/api/v1/' + dispatch) as stale:
+        start.click()
+    assert stale.value.status == 409 and not api(initial + '/jobs', token=user)['items']
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel).to_contain_text(target['revision'])
+    with page.expect_response(base + '/api/v1/' + dispatch) as accepted:
+        start.click()
+    assert accepted.value.status == 202 and accepted.value.request.post_data_json == dict(auto_checks=False, run_checks=target)
+    expect(page.get_by_role('button').filter(has_text=m['runBaseline'])).to_have_count(4)
+    page.close()
+    api(dispatch, dict(run_checks=target), user, 409)
+    jobs = api(initial + '/jobs', token=user)['items']
+    assert len(jobs) == 4 and all(j['run_oid'] == target['revision'] and j['trust_level'] == 'presubmit' for j in jobs)
+    assert {j['workflow_name'] for j in jobs} == {path, extra}
+    assert len({j['job_key'].split(':')[0] for j in jobs}) == 2
+    for j in jobs:
+        commands = json.loads(j['commands'])
+        if j['workflow_name'] == path and not json.loads(j['needs']):
+            assert commands[1] == ['git', 'checkout', '--detach', target['revision']]
+        api('jobs/' + j['id'] + '/execute', dict(argv=['true']), user, 409)
+    api(permissions, grant(alice), admin)
+    assert not api(initial + '/jobs', token=user)['items']
+    # Unclaimed jobs wait for a current grant, just like the agent reservation.
+    assert api(initial + '/jobs', token=admin)['items'] == jobs
+    for j in jobs:
+        api('jobs/' + j['id'] + '/cancel', dict(expected_version=j['state_version']), user, 403)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        assert not db.execute('SELECT id FROM authorized_jobs WHERE run_id=?', (initial.split('/')[1],)).fetchall()
+    print('jewel.run: permission, invalid and oversized graphs, trilingual preview, stale dispatch, atomic graphs and revocation OK')
 
 
 def check_notifications(directory, base, member, admin, user, manager, run, extra, job):

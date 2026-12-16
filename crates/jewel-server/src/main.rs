@@ -3006,6 +3006,20 @@ async fn create_run_jobs(
     .await
 }
 
+#[derive(Default)]
+struct WorkflowBudget {
+    jobs: usize,
+    bytes: usize,
+}
+
+impl WorkflowBudget {
+    fn accepts(&mut self, path: &str, rows: &[WorkflowRow]) -> bool {
+        self.jobs += rows.len();
+        self.bytes += rows.iter().map(|r| r.size(path)).sum::<usize>();
+        self.jobs <= 256 && self.bytes <= 8 * 1024 * 1024
+    }
+}
+
 fn workflow_rows(
     workflow: &jewel_actions::Workflow,
     workflow_name: &str,
@@ -3020,7 +3034,7 @@ fn workflow_rows(
         return Err("empty workflow".into());
     }
     let mut rows = Vec::new();
-    let mut expanded_bytes = 0usize;
+    let mut budget = WorkflowBudget::default();
     for job in plan {
         let mut labels = job.required_labels;
         labels.extend(extra_labels.iter().cloned());
@@ -3046,8 +3060,7 @@ fn workflow_rows(
             step_env,
             skipped: job.skipped,
         };
-        expanded_bytes += row.size(workflow_name);
-        if rows.len() >= 256 || expanded_bytes > 8 * 1024 * 1024 {
+        if !budget.accepts(workflow_name, std::slice::from_ref(&row)) {
             return Err("expanded workflow exceeds 256 jobs or 8 MiB".into());
         }
         rows.push(row);
@@ -3064,15 +3077,14 @@ struct WorkflowBatch<'a> {
 }
 
 impl WorkflowBatch<'_> {
-    async fn persist(
-        &self,
-        store: &Store,
-        run_id: &str,
-        delegated_by: Option<&str>,
-    ) -> Result<Vec<jewel_store::JobRecord>, StoreError> {
-        let jobs = self
-            .rows
-            .iter()
+    fn inputs<'a>(
+        run_id: &'a str,
+        name: &'a str,
+        rows: &'a [WorkflowRow],
+        trust: &'a str,
+        runner: Option<&'a str>,
+    ) -> Vec<(&'a str, CreateJobInput<'a>)> {
+        rows.iter()
             .map(|row| {
                 (
                     row.id.as_str(),
@@ -3080,7 +3092,7 @@ impl WorkflowBatch<'_> {
                         run_id,
                         workflow_timeout_minutes: row.workflow_timeout_minutes,
                         timeout_minutes: row.timeout_minutes,
-                        workflow_name: self.name,
+                        workflow_name: name,
                         job_key: &row.key,
                         skipped: row.skipped,
                         needs: &row.needs,
@@ -3089,13 +3101,22 @@ impl WorkflowBatch<'_> {
                         env: &row.env,
                         step_env: &row.step_env,
                         required_labels: &row.labels,
-                        trust_level: self.trust,
-                        runner_server_id: self.runner,
+                        trust_level: trust,
+                        runner_server_id: runner,
                         max_attempts: 3,
                     },
                 )
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    async fn persist(
+        &self,
+        store: &Store,
+        run_id: &str,
+        delegated_by: Option<&str>,
+    ) -> Result<Vec<jewel_store::JobRecord>, StoreError> {
+        let jobs = Self::inputs(run_id, self.name, &self.rows, self.trust, self.runner);
         store
             .enqueue_workflow(&jobs, delegated_by, self.source)
             .await

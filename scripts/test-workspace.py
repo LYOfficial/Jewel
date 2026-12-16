@@ -201,6 +201,7 @@ finally:
 verify_publication(base, returned)
 queued = events_of('agent.queued')[0]
 assert not api(run + '/jobs')['items'] and not queued['auto_checks'] and not queued['post_merge_checks']
+assert not queued['run_checks'] and queued['run_oid'] is None
 print('Human Git parent, private checkout, fresh attempt, combined review and single publication OK')
 
 

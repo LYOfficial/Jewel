@@ -127,6 +127,10 @@ request, = [e for e in records if e.get('event') == 'workflow.requested'
             and e.get('trigger') == 'pull_request' and e['run_id'] == run]
 assert db.execute('SELECT actor,attempt,due FROM merge_check_subscriptions WHERE run_id=?', (run,)).fetchone() == (actor,None,None)
 assert actor == receipt['actor'] == request['actor'] and request['check']['publication'] == receipt['publication']
+baseline, = [e for e in records if e.get('trigger') == 'jewel.run' and e['run_id'] == run]
+assert baseline['actor'] == actor and baseline['revision'] == receipt['target_oid']
+assert len(baseline['jobs']) == 3 and set(baseline['jobs']) == {row[0] for row in db.execute(
+    'SELECT id FROM jobs WHERE run_id=? AND run_oid=?', (run, baseline['revision']))}
 assert request['check']['target_oid'] == receipt['target_oid'] != reviews[0][1]
 assert db.execute('SELECT count(*) FROM workflow_checks WHERE pr_id=? AND source_oid=?', reviews[1][:2]).fetchone() == (3,)
 ''')

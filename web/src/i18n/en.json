@@ -303,6 +303,9 @@
   "createATaskOrClearTheFilter": "Create a task or clear the filter.",
   "workflowJobs": "Workflow jobs",
   "manualWorkflow": "Run workflow manually",
+  "runBaseline": "Default branch at dispatch",
+  "runChecks": "Check the default branch at dispatch",
+  "runChecksHint": "These checks queue alongside the agent without secrets. They do not block merges or deployments.",
   "manualWorkflowHint": "Use this default branch commit without secrets. These jobs do not block merges or deployments.",
   "noManualWorkflows": "This commit has no manually triggered workflows.",
   "workflowNoBranch": "The default branch has no readable commit yet.",
@@ -1245,6 +1248,10 @@
     "new": "New"
   },
   "errors": {
+    "invalid_run_workflow": "Invalid workflow. Fix it and refresh the preview, or turn off dispatch checks.",
+    "no_run_workflow": "This commit has no jewel.run workflow. Clear the checkbox or update the default branch.",
+    "run_workflow_limit": "Dispatch checks exceed 256 jobs or 8 MiB in total. Reduce the workflow size.",
+    "invalid run transition: default branch changed": "The default branch changed. Refresh the preview before dispatching.",
     "guidance_invalid": "Enter a single line of up to 500 characters without keys or passwords.",
     "guidance_changed": "The attempt ended, the role is unavailable, or the message limit was reached. Check the Run status.",
     "search_invalid": "Check the directory and enter a single line of up to 128 characters.",

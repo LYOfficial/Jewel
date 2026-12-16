@@ -156,6 +156,7 @@ type Job = {
   id: string;
   merge_oid?: string;
   dispatch_oid?: string;
+  run_oid?: string;
   state_version: number;
   max_attempts: number;
   attempts: number;
@@ -419,6 +420,7 @@ function jobMeta(job: Job, { tr, term }: Translator) {
     if (jobInstance(job.job_key) !== job.job_key) parts.unshift(job.workflow_name);
     if (job.merge_oid) parts.unshift(`${tr("mergeCommit")} ${job.merge_oid.slice(0, 8)}`);
     if (job.dispatch_oid) parts.unshift(`${tr("manualWorkflow")} · ${job.dispatch_oid.slice(0, 8)}`);
+    if (job.run_oid) parts.unshift(`${tr("runBaseline")} · ${job.run_oid.slice(0, 8)}`);
     const values = Object.entries(matrix).map(([key, value]) => key + "=" + value);
     if (values.length) parts.push(values.join(" · "));
     parts.push(term(job.trust_level));
@@ -1146,9 +1148,11 @@ function StreamNotice({ state }: { state?: ReplayState }) {
   );
 }
 
-type WorkflowPreview = {
+type WorkflowTarget = {
   branch: string;
   revision: string;
+};
+type WorkflowPreview = WorkflowTarget & {
   items: { path: string; jobs?: number; reason?: string }[];
 };
 
@@ -1478,10 +1482,10 @@ function WorkflowJobs({
               )}
               {selected === job.id && (
                 <>
-                  {(job.merge_oid || job.dispatch_oid) && (
+                  {(job.merge_oid || job.dispatch_oid || job.run_oid) && (
                     <p className="mt-2 text-xs text-[var(--muted)]">
-                      {tr(job.merge_oid ? "mergeCommit" : "manualWorkflow")}{" "}
-                      <code className="break-all">{job.merge_oid ?? job.dispatch_oid}</code>
+                      {tr(job.merge_oid ? "mergeCommit" : job.run_oid ? "runBaseline" : "manualWorkflow")}{" "}
+                      <code className="break-all">{job.merge_oid ?? job.dispatch_oid ?? job.run_oid}</code>
                     </p>
                   )}
                   {job.workflow_deadline && job.state !== "skipped" && (
@@ -2183,12 +2187,18 @@ function RunDetailPage({
   detail: NonNullable<DetailState>;
   data: DataState;
   api: <T>(endpoint: string, options?: RequestInit) => Promise<T>;
-  onTransition: (id: string, state: string, autoChecks?: boolean, postMergeChecks?: boolean) => Promise<void>;
+  onTransition: (
+    id: string,
+    state: string,
+    autoChecks?: boolean,
+    postMergeChecks?: boolean,
+    target?: WorkflowTarget,
+  ) => Promise<void>;
   refreshTakeover: () => Promise<void>;
   initialJob: string;
   initialCheckpoint: string;
 }) {
-  const { tr, term, time } = useLanguage();
+  const { tr, term, time, diagnostic } = useLanguage();
   const errorText = useErrorText();
   const { run, events, jobs, takeover } = detail;
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
@@ -2238,6 +2248,17 @@ function RunDetailPage({
   );
   const canDispatch = eligible && (!isAuto || !!config.value?.configuration);
   const [autoChecks, setAutoChecks] = useState(false);
+  const [runChecks, setRunChecks] = useState(false);
+  const [checkVersion, reloadChecks] = useState(0);
+  const baseline = useResource<WorkflowPreview>(
+    api,
+    canDispatch && runChecks ? `/api/v1/runs/${encodeURIComponent(run.id)}/workflows?event=jewel.run` : undefined,
+    checkVersion,
+  );
+  const target =
+    runChecks && baseline.value?.items.length && baseline.value.items.every((item) => item.jobs && !item.reason)
+      ? { branch: baseline.value.branch, revision: baseline.value.revision }
+      : undefined;
   const [postMergeChecks, setPostMergeChecks] = useState(false);
   const canControl = run.can_control && !terminal && run.state !== "Merged";
   const canCancel = canControl && !takeoverActive;
@@ -2306,6 +2327,19 @@ function RunDetailPage({
                     <input
                       type="checkbox"
                       className="size-4 shrink-0 accent-[var(--brand)]"
+                      checked={runChecks}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setRunChecks(e.target.checked);
+                        reloadChecks((v) => v + 1);
+                      }}
+                    />
+                    {tr("runChecks")}
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 max-[820px]:min-h-11">
+                    <input
+                      type="checkbox"
+                      className="size-4 shrink-0 accent-[var(--brand)]"
                       checked={autoChecks}
                       disabled={busy}
                       onChange={(e) => setAutoChecks(e.target.checked)}
@@ -2327,8 +2361,10 @@ function RunDetailPage({
                 </div>
                 <button
                   className="j-btn j-btn-sm j-btn-primary"
-                  disabled={busy}
-                  onClick={() => act(() => onTransition(run.id, "dispatch", autoChecks, admin && postMergeChecks))}
+                  disabled={busy || (runChecks && !target)}
+                  onClick={() =>
+                    act(() => onTransition(run.id, "dispatch", autoChecks, admin && postMergeChecks, target))
+                  }
                 >
                   {tr("dispatchAgent")}
                 </button>
@@ -2388,6 +2424,49 @@ function RunDetailPage({
             )}
           </div>
         </div>
+        {canDispatch && runChecks && (
+          <section
+            className="j-run-baseline j-divider mt-3 space-y-2 border-t pt-3 text-sm [overflow-wrap:anywhere]"
+            aria-label={tr("runBaseline")}
+            aria-live="polite"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="j-muted">{tr("runChecksHint")}</p>
+              <button
+                className="j-btn j-btn-sm shrink-0 max-[820px]:min-h-11"
+                disabled={busy || (!baseline.value && !baseline.error)}
+                onClick={() => reloadChecks((v) => v + 1)}
+              >
+                <Icon name="rotate" size={15} />
+                {tr("refresh")}
+              </button>
+            </div>
+            {baseline.error ? (
+              <p role="alert">{baseline.status === 404 ? tr("workflowNoBranch") : baseline.error}</p>
+            ) : !baseline.value ? (
+              <p>{tr("loadingDetails")}</p>
+            ) : (
+              <>
+                <code className="text-xs">
+                  {baseline.value.branch} · {baseline.value.revision}
+                </code>
+                {!baseline.value.items.length && <p role="alert">{diagnostic("no_run_workflow")}</p>}
+                {baseline.value.items.map((item) => (
+                  <div key={item.path} className="flex flex-wrap justify-between gap-2 text-xs">
+                    <code>{item.path}</code>
+                    {item.reason ? (
+                      <span role="alert" className="text-[var(--warn)]">
+                        {diagnostic(item.reason)}
+                      </span>
+                    ) : (
+                      <span>{tr("runWorkflowJobs", item.jobs!)}</span>
+                    )}
+                  </div>
+                ))}
+              </>
+            )}
+          </section>
+        )}
         <StreamNotice state={detail.stream} />
         {detail.refreshError && (
           <p role="alert" className="mt-3 text-sm text-[var(--warn)]">
@@ -6174,13 +6253,23 @@ function Application() {
       setSaving(false);
     }
   };
-  const transition = async (id: string, state: string, autoChecks = false, postMergeChecks = false) => {
+  const transition = async (
+    id: string,
+    state: string,
+    autoChecks = false,
+    postMergeChecks = false,
+    target?: WorkflowTarget,
+  ) => {
     try {
       if (state === "Cancelled" && !window.confirm(tr("cancelThisRunThisCannotBeUndone"))) return;
       if (state === "dispatch")
         await api(`/api/v1/runs/${encodeURIComponent(id)}/dispatch`, {
           method: "POST",
-          body: JSON.stringify({ auto_checks: autoChecks, post_merge_checks: postMergeChecks || undefined }),
+          body: JSON.stringify({
+            auto_checks: autoChecks,
+            post_merge_checks: postMergeChecks || undefined,
+            run_checks: target,
+          }),
         });
       else
         await api(`/api/v1/runs/${encodeURIComponent(id)}/transition`, {

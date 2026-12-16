@@ -303,6 +303,9 @@
   "createATaskOrClearTheFilter": "创建任务或清空筛选后再试。",
   "workflowJobs": "工作流作业",
   "manualWorkflow": "手动运行工作流",
+  "runBaseline": "派发时的默认分支",
+  "runChecks": "派发时检查默认分支",
+  "runChecksHint": "以下检查与智能体同时排队，不使用密钥，不阻止合并或部署。",
   "manualWorkflowHint": "使用默认分支的以下版本，不注入密钥，也不影响合并或部署。",
   "noManualWorkflows": "此版本没有可手动运行的工作流。",
   "workflowNoBranch": "默认分支尚无可读取的提交。",
@@ -1245,6 +1248,10 @@
     "new": "新增"
   },
   "errors": {
+    "invalid_run_workflow": "工作流定义无效。请修正后刷新预览，或取消勾选派发时检查。",
+    "no_run_workflow": "此版本未配置派发时检查。请取消勾选或更新默认分支。",
+    "run_workflow_limit": "派发时检查合计超过 256 个作业或 8 MiB。请缩小工作流规模。",
+    "invalid run transition: default branch changed": "默认分支已变更，请刷新预览后再派发。",
     "guidance_invalid": "请输入不超过 500 字的单行消息，避免包含密钥或口令。",
     "guidance_changed": "本轮已结束、角色不可用或消息已达上限，请核对运行状态。",
     "search_invalid": "请检查目录和搜索内容，输入不超过 128 个字符的单行文本。",

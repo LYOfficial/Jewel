@@ -468,6 +468,14 @@ SQLite persists Unix seconds; the dispatcher and worker use monotonic clocks
 for the remaining execution time. Expiry is enforced on writes even before
 the scheduler's next sweep. Check the Run's job details for both limits.
 
+To check the repository before comparing the agent's changes, put
+`on: jewel.run` in a default-branch workflow. On a new Run, select **Check
+the default branch at dispatch**. Review the commit, paths and expanded job
+counts. If the branch moves, refresh the preview. The agent and checks queue
+together and can start in either order. Expand **Default branch at dispatch**
+jobs to compare their exact checkout with later PR checks. To run without
+these checks, clear the checkbox before dispatching.
+
 To check the merged result, commit a workflow with `on: jewel.merged` to
 the default branch **before** the change to test. As a superadmin, enable
 post-merge checks when dispatching the agent. Open the Run's workflow jobs

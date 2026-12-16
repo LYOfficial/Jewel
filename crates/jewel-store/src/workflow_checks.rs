@@ -459,7 +459,7 @@ impl Store {
 
     pub async fn is_workflow_check(&self, job: &str) -> Result<bool, StoreError> {
         Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE job_id=?1 UNION ALL SELECT 1 FROM merge_check_jobs WHERE job_id=?1 UNION ALL SELECT 1 FROM dispatched_jobs WHERE job_id=?1)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE job_id=?1 UNION ALL SELECT 1 FROM merge_check_jobs WHERE job_id=?1 UNION ALL SELECT 1 FROM dispatched_jobs WHERE job_id=?1 UNION ALL SELECT 1 FROM jobs WHERE id=?1 AND run_oid IS NOT NULL)")
                 .bind(job)
                 .fetch_one(&self.pool)
                 .await?,

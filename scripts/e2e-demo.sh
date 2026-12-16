@@ -187,8 +187,11 @@ bind_release "$run_id"
 base=$(git -C "$demo_dir" rev-parse HEAD)
 dispatch() {
   run_api="$BASE_URL/api/v1/runs/$1"
-  if [ "${2:-}" = both ]; then
-    curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d '{"auto_checks":true,"post_merge_checks":true}' "$run_api/dispatch"
+  if [ "${2:-}" = all ]; then
+    baseline=$(curl -fsS -H "Authorization: Bearer $session" "$run_api/workflows?event=jewel.run" | python3 -c 'import json,sys
+v=json.load(sys.stdin); assert v.pop("items")==[dict(path=".github/workflows/ci.yml",jobs=3)] and v==dict(branch="main",revision=sys.argv[1]),v
+print(json.dumps(dict(auto_checks=True,post_merge_checks=True,run_checks=v)))' "$base")
+    curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$baseline" "$run_api/dispatch"
   elif [ "${2:-}" = checks ]; then
     curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d '{"auto_checks":true}' "$run_api/dispatch"
   else
@@ -250,7 +253,7 @@ test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: applicatio
 confirm_pool "$run_id"
 echo "[6/16] dispatch the Agent on the worker and verify branch and PR publication"
 python3 scripts/test-publication.py arm "$run_id"
-dispatch "$run_id" both
+dispatch "$run_id" all
 guide coder
 echo "[7/16] wait for independent reviewer rejection, rework and approval"
 python3 scripts/test-publication.py recover "$run_id"
@@ -334,6 +337,19 @@ wait_job() {
 }
 wait_job
 api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
+jobs=$(api_curl -fsS "$run_api/jobs" | python3 -c 'import json,sys
+rows=[j for j in json.load(sys.stdin)["items"] if j.get("run_oid")]
+assert len(rows)==3 and all(j["run_oid"]==sys.argv[1] and j["trust_level"]=="presubmit" for j in rows),rows
+assert sum(bool(json.loads(j["needs"])) for j in rows)==1
+print(json.dumps(dict(items=sorted(rows,key=lambda j:bool(json.loads(j["needs"])) ))))' "$base")
+for index in 0 1 2; do
+  wait_job "$index"
+  test "$(printf '%s' "$job" | json_field '["run_oid"]')" = "$base"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$base" "$index"
+done
+echo "jewel.run: original default branch, isolated SSH matrix and one report across restart and rework OK"
 review comment /hold
 api_curl -fsS "$pr_api/merge-pool" | grep -q '"held":true'
 workflow=$(api_curl -fsS "$pr_api/checks" | python3 -c 'import json,sys
@@ -754,7 +770,7 @@ PY
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
-assert values["jewel_jobs_total"]=="12" and values["jewel_deployments_total"]=="2", values
+assert values["jewel_jobs_total"]=="15" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values

@@ -193,3 +193,84 @@ impl Store {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::with_request_actor;
+
+    #[tokio::test]
+    async fn replacements_bind_both_envelopes_and_commit_with_audit() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("values-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)")
+            .execute(store.pool()).await?;
+        let key = MasterKey::generate();
+        let request = Write {
+            kind: "secret".into(),
+            name: "SIGNING_KEY".into(),
+            value: "值".repeat(1365) + "!",
+            expected_revision: None,
+        };
+        let read = || {
+            sqlx::query_as::<_, Envelope>("SELECT * FROM workflow_values WHERE name='SIGNING_KEY'")
+                .fetch_one(store.pool())
+        };
+        with_request_actor("admin".into(), async {
+            let first = store.write_workflow_value("instance", &request, &key).await?;
+            let mut old = read().await?;
+            assert_eq!(old.open(&key)?, request.value.as_bytes());
+            assert!(old.open(&MasterKey::generate()).is_err());
+            old.meta.name.push('X');
+            assert!(old.open(&key).is_err());
+            old.meta.name.clone_from(&first.name);
+            old.meta.kind = "variable".into();
+            assert!(old.open(&key).is_err());
+            old.meta.kind.clone_from(&first.kind);
+            old.meta.scope = "repository:other".into();
+            assert!(old.open(&key).is_err());
+            old.meta.scope.clone_from(&first.scope);
+            old.meta.revision.push('X');
+            assert!(old.open(&key).is_err());
+            old.meta = first;
+            let replacement = Write { value: "replacement".into(), expected_revision: Some(old.meta.revision.clone()), ..request };
+            sqlx::query("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'no audit'); END")
+                .execute(store.pool()).await?;
+            assert!(store.write_workflow_value("instance", &replacement, &key).await.is_err());
+            assert!(store.remove_workflow_value("instance", &old.meta.revision).await.is_err());
+            assert_eq!(read().await?.ciphertext, old.ciphertext);
+            sqlx::query("DROP TRIGGER fail_audit").execute(store.pool()).await?;
+            let replace = || store.write_workflow_value("instance", &replacement, &key);
+            let pair = tokio::join!(replace(), replace());
+            assert!(matches!(pair, (Ok(_), Err(StoreError::InvalidTransition(_))) | (Err(StoreError::InvalidTransition(_)), Ok(_))));
+            let mut new = read().await?;
+            assert_eq!(new.open(&key)?, b"replacement");
+            let data_key = |row: &Envelope| {
+                let m = &row.meta;
+                key.open(&row.wrapped_key, &context(&m.scope, &m.kind, &m.name, &m.revision))
+            };
+            assert_ne!(data_key(&new)?, data_key(&old)?);
+            std::mem::swap(&mut new.ciphertext, &mut old.ciphertext);
+            assert!(new.open(&key).is_err());
+            std::mem::swap(&mut new.wrapped_key, &mut old.wrapped_key);
+            assert!(new.open(&key).is_err());
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log").fetch_one(store.pool()).await?, 2);
+            let mut entry = Write { expected_revision: None, kind: "variable".into(), ..replacement };
+            for i in 1..128 {
+                entry.name = format!("VAR_{i}");
+                store.write_workflow_value("instance", &entry, &key).await?;
+            }
+            entry.name = "LIMIT".into();
+            assert!(matches!(store.write_workflow_value("instance", &entry, &key).await, Err(StoreError::InvalidTransition(_))));
+            entry.name = new.meta.name;
+            entry.kind = new.meta.kind;
+            entry.expected_revision = Some(new.meta.revision);
+            store.write_workflow_value("instance", &entry, &key).await?;
+            assert_eq!(store.workflow_values("instance").await?.len(), 128);
+            Ok::<_, StoreError>(())
+        }).await?;
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+}

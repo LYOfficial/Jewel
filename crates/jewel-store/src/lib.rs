@@ -705,6 +705,8 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS import_items (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES import_jobs(id), source_url TEXT NOT NULL, target_owner TEXT NOT NULL, target_name TEXT NOT NULL, state TEXT NOT NULL, error TEXT, UNIQUE(job_id, source_url))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0, host_key_fingerprint TEXT NOT NULL DEFAULT '', labels TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 1)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_keys (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, ciphertext BLOB NOT NULL)").execute(&pool).await?;
+        // Never promote a legacy free-form role string to an enrolled trusted host.
+        sqlx::query("CREATE TABLE IF NOT EXISTS trusted_workers (server_id TEXT PRIMARY KEY REFERENCES server_keys(server_id) ON DELETE CASCADE, fingerprint TEXT NOT NULL UNIQUE, enrolled_by TEXT NOT NULL REFERENCES users(id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_probes (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, last_probe TEXT NOT NULL, probed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         probes::migrate(&pool).await?;
         let server_columns: Vec<String> =
@@ -2258,13 +2260,37 @@ impl Store {
         if input.host.trim().is_empty()
             || input.port == 0
             || (input.host_key_confirmed && input.host_key_fingerprint.trim().is_empty())
-            || input.role.trim().is_empty()
+            || !matches!(input.role, "worker" | "deploy" | "trusted")
             || !(1..=1024).contains(&input.capacity)
         {
             return Err(StoreError::InvalidValue("server fields".into()));
         }
         serde_json::from_str::<Vec<String>>(input.labels)
             .map_err(|_| StoreError::InvalidValue("server labels".into()))?;
+        Ok(())
+    }
+
+    // Check before sending bootstrap credentials and again under the insert lock.
+    // The host key also catches aliases, alternate ports and different SSH users.
+    pub async fn check_server_isolation(
+        &self,
+        input: &CreateServerInput<'_>,
+    ) -> Result<(), StoreError> {
+        Self::check_isolation_in(&mut *self.pool.acquire().await?, input).await
+    }
+
+    async fn check_isolation_in(
+        db: &mut sqlx::SqliteConnection,
+        input: &CreateServerInput<'_>,
+    ) -> Result<(), StoreError> {
+        let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM servers WHERE (role='trusted' OR ?1='trusted')
+            AND (rtrim(trim(host),'.')=rtrim(trim(?2),'.') COLLATE NOCASE OR (host_key_fingerprint<>'' AND host_key_fingerprint=?3)))")
+            .bind(input.role).bind(input.host).bind(input.host_key_fingerprint).fetch_one(db).await?;
+        if conflict {
+            return Err(StoreError::InvalidTransition(
+                "dedicated_worker_required".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -2275,7 +2301,17 @@ impl Store {
         key: Option<(&[u8], &str)>,
     ) -> Result<ServerRecord, StoreError> {
         Self::validate_server(input)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if input.role == "trusted" {
+            if !input.host_key_confirmed || key.is_none_or(|(k, _)| k.is_empty()) {
+                return Err(StoreError::InvalidValue("managed SSH key required".into()));
+            }
+            let actor = schedules::admin(&mut tx).await?;
+            if key.is_none_or(|(_, id)| actor != id) {
+                return Err(StoreError::Forbidden);
+            }
+        }
+        Self::check_isolation_in(&mut tx, input).await?;
         let status = "pending";
         sqlx::query("INSERT INTO servers (id, name, host, port, user, role, region, status, host_key_confirmed, host_key_fingerprint, labels, capacity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(id)
@@ -2306,8 +2342,18 @@ impl Store {
                 .bind(ciphertext)
                 .execute(&mut *tx)
                 .await?;
+            if input.role == "trusted" {
+                sqlx::query(
+                    "INSERT INTO trusted_workers(server_id,fingerprint,enrolled_by) VALUES(?,?,?)",
+                )
+                .bind(id)
+                .bind(input.host_key_fingerprint)
+                .bind(actor)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
-                .bind(serde_json::json!({"event":"server.enrolled","server_id":id,"actor":actor,"fingerprint":input.host_key_fingerprint}).to_string())
+                .bind(serde_json::json!({"event":"server.enrolled","server_id":id,"actor":actor,"role":input.role,"fingerprint":input.host_key_fingerprint}).to_string())
                 .execute(&mut *tx).await?;
         }
         let server = sqlx::query_as("SELECT * FROM servers WHERE id=?")
@@ -2441,7 +2487,9 @@ impl Store {
         input: &CreateDeploymentInput<'_>,
     ) -> Result<DeploymentRecord, StoreError> {
         self.run(input.run_id).await?;
-        self.server(input.server_id).await?;
+        if self.server(input.server_id).await?.role != "deploy" {
+            return Err(StoreError::InvalidValue("deployment target role".into()));
+        }
         if input.revision.trim().is_empty()
             || !matches!(input.health, "pending" | "healthy" | "failed")
         {
@@ -2725,7 +2773,7 @@ impl Store {
         if let Some(WorkflowSource::Check(check)) = source {
             check.validate(tx, first, delegated_by).await?;
         }
-        if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM servers WHERE id=?))")
+        if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM servers WHERE id=? AND role='worker'))")
             .bind(first.run_id).bind(first.runner_server_id).bind(first.runner_server_id).fetch_one(&mut **tx).await? {
             return Err(StoreError::NotFound);
         }
@@ -4705,6 +4753,159 @@ mod tests {
     async fn ready_worker(store: &Store, name: &str, capacity: i64) {
         unprobed_worker(store, name, capacity).await;
         isolated_worker(store, name).await;
+    }
+
+    #[tokio::test]
+    async fn trusted_host_is_exclusive_and_not_a_general_worker() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1),('user','user','User',0);
+          INSERT INTO auth_accounts(user_id,password_hash) VALUES('user','unused');").execute(store.pool()).await?;
+        let admin = AuthUserRecord {
+            user: store.user("admin").await?,
+            is_superadmin: true,
+            must_change_password: false,
+        };
+        let dedicated = CreateServerInput {
+            name: "dedicated",
+            host: "trusted.example",
+            port: 22,
+            user: "runner",
+            role: "trusted",
+            region: "west",
+            host_key_confirmed: true,
+            host_key_fingerprint: "SHA256:dedicated",
+            labels: "[]",
+            capacity: 1,
+        };
+        let register =
+            || store.register_server("dedicated", &dedicated, Some((b"ciphertext", "admin")));
+        assert!(store.create_server("dedicated", &dedicated).await.is_err());
+        assert!(matches!(
+            with_request_actor("user".into(), register()).await,
+            Err(StoreError::Forbidden)
+        ));
+        with_request_actor("admin".into(), register()).await?;
+        for role in ["worker", "deploy"] {
+            for (host, host_key_fingerprint) in [
+                ("TRUSTED.EXAMPLE.", "SHA256:other"),
+                ("alias.example", dedicated.host_key_fingerprint),
+            ] {
+                let alias = CreateServerInput {
+                    name: "other",
+                    user: "other",
+                    host,
+                    port: 2222,
+                    role,
+                    host_key_fingerprint,
+                    ..dedicated
+                };
+                assert!(matches!(
+                    store.create_server("other", &alias).await,
+                    Err(StoreError::InvalidTransition(_))
+                ));
+            }
+        }
+        for rights in [
+            ServerGrant {
+                manage: true,
+                ..Default::default()
+            },
+            ServerGrant {
+                operate: true,
+                ..Default::default()
+            },
+            ServerGrant {
+                can_use: true,
+                ..Default::default()
+            },
+            ServerGrant {
+                deploy: true,
+                ..Default::default()
+            },
+        ] {
+            let grant = ServerGrant {
+                user_id: "user".into(),
+                ..rights
+            };
+            assert!(matches!(
+                store.set_server_grant("dedicated", &admin, &grant).await,
+                Err(StoreError::Forbidden)
+            ));
+        }
+        isolated_worker(&store, "dedicated").await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_workers_v1")
+                .fetch_one(store.pool())
+                .await?,
+            0
+        );
+        store.create_run("run", "task").await?;
+        let job = CreateJobInput {
+            run_id: "run",
+            workflow_name: "test",
+            job_key: "fake",
+            trust_level: "postsubmit",
+            commands: r#"[["true"]]"#,
+            needs: "[]",
+            matrix: "{}",
+            env: "{}",
+            step_env: "[]",
+            required_labels: "[]",
+            runner_server_id: Some("dedicated"),
+            skipped: false,
+            max_attempts: 1,
+            timeout_minutes: 10,
+            workflow_timeout_minutes: 30,
+        };
+        assert!(store.create_job("fake", &job).await.is_err());
+        assert!(matches!(
+            store
+                .create_deployment(
+                    "deploy",
+                    &CreateDeploymentInput {
+                        run_id: "run",
+                        server_id: "dedicated",
+                        revision: "abc123",
+                        health: "pending",
+                        rollback_revision: None
+                    }
+                )
+                .await,
+            Err(StoreError::InvalidValue(_))
+        ));
+        store
+            .create_job(
+                "fake",
+                &CreateJobInput {
+                    runner_server_id: None,
+                    ..job
+                },
+            )
+            .await?;
+        assert!(store.queued_jobs(10).await?.is_empty());
+        assert!(store.claim_job("fake").await.is_err());
+        ready_worker(&store, "ordinary", 1).await;
+        assert_eq!(
+            store.claim_job("fake").await?.runner_server_id.as_deref(),
+            Some("ordinary")
+        );
+        let alias = CreateServerInput {
+            name: "another",
+            host: "localhost",
+            host_key_fingerprint: "SHA256:third",
+            ..dedicated
+        };
+        assert!(matches!(
+            with_request_actor(
+                "admin".into(),
+                store.register_server("another", &alias, Some((b"ciphertext", "admin")))
+            )
+            .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

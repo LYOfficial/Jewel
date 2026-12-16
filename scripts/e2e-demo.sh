@@ -97,11 +97,11 @@ demo_git() {
 demo_git push -q "$git_url" main
 test "$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)" = "$(git -C "$demo_dir" rev-parse HEAD)"
 
-echo "[3/16] pin both SSH hosts and verify node RPC"
+echo "[3/16] pin the worker, trusted worker and deployment host and verify node RPC"
 DEMO_AUTHORIZED_KEY=$(docker compose exec -T jewel cat /data/demo_ed25519.pub)
 export DEMO_AUTHORIZED_KEY
 docker compose build sshd-worker >/dev/null
-docker compose up -d --no-build --pull never --wait sshd-worker sshd-deploy >/dev/null
+docker compose up -d --no-build --pull never --wait sshd-worker sshd-trusted sshd-deploy >/dev/null
 export DEMO_WORKER_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 export DEMO_KEY_PHRASE="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 register_node() {
@@ -115,7 +115,7 @@ register_node() {
   fi
   test "$(printf '%s' "$probe" | json_field '["server"]["status"]')" = ready
   test "$(printf '%s' "$probe" | json_field '["node"]["git"]')" = True
-  if [ "$1" = worker ]; then
+  if [ "$1" != deploy ]; then
     test "$(printf '%s' "$probe" | json_field '["node"]["job_sandbox"]')" = 1 || fail "${LINENO:-1}"
     test "$(printf '%s' "$probe" | json_field '["node"]["job_deadline"]')" = 1 || fail "${LINENO:-1}"
     test "$(printf '%s' "$probe" | json_field '["node"]["agent_sandbox"]')" = 1 || fail "${LINENO:-1}"
@@ -126,7 +126,9 @@ register_node() {
 worker_id=$(register_node worker worker-a)
 docker compose exec -T --user jewel -e HOME=/home/jewel sshd-worker python3 -I - < scripts/test-job-sandbox.py
 deploy_id=$(register_node deploy deploy-b)
+trusted_id=$(register_node trusted trusted-c)
 test "$worker_id" != "$deploy_id"
+test "$trusted_id" != "$worker_id" && test "$trusted_id" != "$deploy_id"
 
 echo "[4/16] register and bind a repository-scoped model profile"
 model=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
@@ -654,6 +656,11 @@ jobs:
 print(json.dumps(dict(workflow=workflow,trust_level='postsubmit',runner_server_id=sys.argv[2])))
 PY
 )
+for reserved in "$trusted_id" "$deploy_id"; do
+  forged=$(printf '%s' "$postsubmit" | python3 -c 'import json,sys; print(json.dumps(dict(json.load(sys.stdin), runner_server_id=sys.argv[1])))' "$reserved")
+  code=$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "$forged" "$BASE_URL/api/v1/runs/$run_id/jobs")
+  test "$code" = 404 || fail "${LINENO:-1}"
+done
 jobs=$(api_curl -fsS -H 'content-type: application/json' -d "$postsubmit" "$BASE_URL/api/v1/runs/$run_id/jobs")
 wait_job
 test "$(printf '%s' "$job" | json_field '["attempts"]')" = 2
@@ -859,7 +866,7 @@ assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
 assert values["jewel_jobs_total"]=="24" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
-assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values
+assert values["jewel_servers_ready"]=="3" and values["jewel_server_ready_ratio"]=="1", values
 assert int(values["jewel_gateway_requests_total"])>0 and int(values["jewel_gateway_input_tokens"])>0, values
 print("Persisted activity totals:",values)'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'

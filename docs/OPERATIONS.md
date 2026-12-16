@@ -30,6 +30,8 @@ In **管理 → 工作流密钥与变量**, a signed-in human superadmin can sel
 
 Changes and their `workflow_value.saved` or `workflow_value.removed` audit entries commit together. Backup snapshots contain encrypted entries; restoring the matching master key is essential. `jewel doctor` authenticates a sample entry, including its wrapped key. Saving an entry alone does not grant a job access.
 
+Reserve a separate Linux host for **Trusted worker** in the server pool. Only a signed-in superadmin can enroll it, using a verified host key and a dedicated managed credential. Jewel rejects a matching host name or SSH fingerprint in either enrollment order. These checks cannot identify separate SSH daemons with different names and keys on the same physical machine. Keep the host separate from general workers and deployment targets. Members cannot receive permissions on it. Normal jobs, including manually submitted `postsubmit` jobs, cannot select it. Enrollment alone does not enable workflow access to secrets.
+
 The container runs as UID 10001, drops Linux capabilities, uses a read-only
 root filesystem, and writes only to the `/data` volume. It does not mount
 `docker.sock`.

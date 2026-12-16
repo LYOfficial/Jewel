@@ -463,7 +463,7 @@ async fn connection_options(
     if let Some(ciphertext) = store.server_key(&row.id).await? {
         return Ok(managed(server, ciphertext, configured_master_key()?));
     }
-    if !allow_legacy {
+    if !allow_legacy || row.role == "trusted" {
         return Err(StoreError::Conflict);
     }
     let path = std::env::var_os("JEWEL_SSH_PRIVATE_KEY")
@@ -484,11 +484,11 @@ pub(super) async fn create(
     if let Err(e) = Store::validate_server(&input) {
         return store_error(e);
     }
-    if !input.host_key_confirmed
-        || !valid(input.host, input.port)
-        || !matches!(input.role, "worker" | "deploy")
-    {
+    if !input.host_key_confirmed || !valid(input.host, input.port) {
         return error(StatusCode::BAD_REQUEST, "请核对并确认服务器身份。");
+    }
+    if let Err(e) = store.check_server_isolation(&input).await {
+        return store_error(e);
     }
     let Ok(master) = configured_master_key() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "ssh_key_master");

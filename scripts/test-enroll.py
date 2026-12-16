@@ -40,7 +40,7 @@ def main(base, role, name, fingerprint):
     address = dict(host=host, port=22)
     post('/identity', address, 403, os.environ['JEWEL_API_TOKEN'])
     assert post('/identity', address, 200) == {'fingerprint': fingerprint}
-    if role == 'worker':
+    if role != 'deploy':
         password = os.environ['DEMO_WORKER_PASSWORD']
         compose(host, 'chpasswd', data='jewel:' + password + '\n')
         login = dict(method='password', password=password)
@@ -62,7 +62,7 @@ def main(base, role, name, fingerprint):
     before = compose(host, 'cat', path)
     post('', dict(request, host_key_confirmed=False), 400)
     post('', dict(request, host_key_fingerprint='SHA256:mismatch'), 409)
-    if role == 'worker':
+    if role != 'deploy':
         post('', dict(request, login=dict(login, password='wrong')), 502)
     else:
         post('', dict(request, login=dict(login, passphrase='wrong')), 400)
@@ -77,9 +77,13 @@ def main(base, role, name, fingerprint):
     result = post('', request, 201)
     keys = compose(host, 'cat', path)
     assert keys.startswith(before) and keys.count(' jewel-') == 1 and ' jewel-' + result['id'] in keys
-    post('', request, 400)
+    post('', request, 409 if role == 'trusted' else 400)
+    if role == 'trusted':
+        for other in ('worker', 'deploy'):
+            post('', dict(request, name='alias', host='unused.invalid', role=other), 409)
+            post('', dict(request, name='alias', host_key_fingerprint='SHA256:other', role=other), 409)
     assert compose(host, 'cat', path).split() == keys.split()
-    if role == 'worker':
+    if role != 'deploy':
         compose(host, 'passwd', '-d', 'jewel')
     else:
         post('/ssh-keys/' + saved['id'] + '/remove', {}, 200)
@@ -103,7 +107,7 @@ def main(base, role, name, fingerprint):
     info = probe['node']
     assert info['os'] == 'linux' and info['arch'] == compose(host, 'uname', '-m').strip()
     assert info['agent_runtime'] is True
-    if role == 'worker':
+    if role != 'deploy':
         if info.get('job_sandbox') != 1 and os.environ.get('GITHUB_ACTIONS') == 'true':
             # Report only fixed capability bits, never the RPC payload or SSH arguments.
             print('::error file=scripts/test-enroll.py::Offline sandbox probe failed; '

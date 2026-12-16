@@ -5090,7 +5090,7 @@ function ServerCard({
             {tr("containersAndImages")}
           </a>
         )}
-        {manage && (
+        {manage && server.role !== "trusted" && (
           <button
             className="j-btn j-btn-sm col-span-full"
             aria-expanded={permissionsOpen}
@@ -5101,7 +5101,9 @@ function ServerCard({
           </button>
         )}
       </div>
-      {manage && permissionsOpen && <ServerAccess api={api} id={server.id} role={server.role} admin={admin} />}
+      {manage && server.role !== "trusted" && permissionsOpen && (
+        <ServerAccess api={api} id={server.id} role={server.role} admin={admin} />
+      )}
     </div>
   );
 }
@@ -5955,7 +5957,9 @@ function FormModal({
     setValues((current) => ({
       ...current,
       [key]: value,
-      ...(["host", "port", "user"].includes(key) ? { host_key_confirmed: false, host_key_fingerprint: "" } : {}),
+      ...(["host", "port", "user", "role"].includes(key)
+        ? { host_key_confirmed: false, host_key_fingerprint: "" }
+        : {}),
     }));
   const identify = type === "server" && !values.host_key_fingerprint;
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -6101,9 +6105,11 @@ function FormModal({
                 <select
                   className="j-input"
                   value={String(values.role)}
+                  disabled={checking || saving}
                   onChange={(event) => set("role", event.target.value)}
                 >
                   <option value="worker">{tr("agentWorker")}</option>
+                  <option value="trusted">{tr("trustedWorker")}</option>
                   <option value="deploy">{tr("deploymentTarget")}</option>
                 </select>
               </Field>
@@ -6115,7 +6121,10 @@ function FormModal({
                   placeholder="production"
                 />
               </Field>
-              {values.role === "worker" && (
+              {values.role === "trusted" && (
+                <p className="col-span-full text-xs text-[var(--warn)]">{tr("trustedWorkerHint")}</p>
+              )}
+              {values.role !== "deploy" && (
                 <Field label={tr("concurrencyLabel")} full>
                   <input
                     className="j-input"

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Overlay for scripts/e2e-demo.sh. No host ports for either SSH server.
+# Overlay for scripts/e2e-demo.sh. No host ports for the SSH servers.
 services:
   jewel:
     networks:
@@ -38,9 +38,9 @@ services:
         test: ["CMD-SHELL", "test -s /run/sshd.pid && kill -0 $$(cat /run/sshd.pid)"]
         interval: 1s
         retries: 20
-    # Nested unprivileged namespaces in the disposable worker only. No host
+    # Nested unprivileged namespaces in the disposable workers only. No host
     # mounts, Docker socket, published ports or deployment credentials.
-    security_opt:
+    security_opt: &worker_security
       - seccomp=unconfined
       - apparmor=${JEWEL_DEMO_WORKER_PROFILE:-unconfined}
     pids_limit: 512
@@ -48,6 +48,11 @@ services:
     build:
       context: .
       dockerfile: scripts/Dockerfile.demo-node
+  sshd-trusted:
+    <<: *ssh
+    security_opt: *worker_security
+    pids_limit: 512
+    mem_limit: 2g
   sshd-deploy:
     <<: *ssh
     networks:

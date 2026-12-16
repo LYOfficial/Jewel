@@ -200,7 +200,7 @@ impl Store {
         }
         Ok(sqlx::query_as("SELECT s.*,p.last_probe,p.probed_at,json_object('user_id',g.user_id,'manage',json(iif(g.manage,'true','false')),'operate',json(iif(g.operate,'true','false')),'can_use',json(iif(g.can_use,'true','false')),'deploy',json(iif(g.deploy,'true','false'))) AS permissions
             FROM server_grants g JOIN servers s ON s.id=g.server_id LEFT JOIN server_probes p ON p.server_id=s.id
-            WHERE g.user_id=? ORDER BY s.name").bind(&user.user.id).fetch_all(&self.pool).await?)
+            WHERE g.user_id=? AND s.role<>'trusted' ORDER BY s.name").bind(&user.user.id).fetch_all(&self.pool).await?)
     }
 
     pub async fn visible_deployments(
@@ -272,7 +272,7 @@ impl Store {
     }
 
     pub async fn server_grant(&self, server: &str, user: &str) -> Result<ServerGrant, StoreError> {
-        sqlx::query_as("SELECT * FROM server_grants WHERE server_id=? AND user_id=?")
+        sqlx::query_as("SELECT * FROM server_grants WHERE server_id=? AND user_id=? AND NOT EXISTS(SELECT 1 FROM servers WHERE id=server_id AND role='trusted')")
             .bind(server)
             .bind(user)
             .fetch_optional(&self.pool)
@@ -314,6 +314,9 @@ impl Store {
         }
         let role:String=sqlx::query_scalar("SELECT s.role FROM servers s JOIN users u ON u.id=? AND u.kind='human' AND NOT u.is_superadmin JOIN auth_accounts a ON a.user_id=u.id WHERE s.id=?")
             .bind(user).bind(server).fetch_optional(&mut *tx).await?.ok_or(StoreError::NotFound)?;
+        if role == "trusted" && (grant.manage || grant.operate || grant.can_use || grant.deploy) {
+            return Err(StoreError::Forbidden);
+        }
         if (grant.can_use && role != "worker") || (grant.deploy && role != "deploy") {
             return Err(StoreError::InvalidValue("server role".into()));
         }

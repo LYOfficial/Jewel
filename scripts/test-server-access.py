@@ -1871,6 +1871,22 @@ def exercise(directory, admin, password, browser):
     print('Cross-account repository, model, run and manager boundaries OK')
 
     page.goto(base + '/#/servers')
+    dedicated = dict(name='trusted', role='trusted', host='localhost', user='demo',
+                     host_key_fingerprint='SHA256:dedicated', host_key_confirmed=True)
+    api('servers', dedicated, admin, 400)
+    api('servers', dict(dedicated, login=dict(method='password', password='unused')), admin, 409)
+    api('servers', dict(dedicated, role='arbitrary'), admin, 400)
+    for locale, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        page.get_by_role('button', name=messages['addServer']).click()
+        dialog = page.get_by_role('dialog', name=messages['addServer'])
+        dialog.locator('select:has(option[value="trusted"])').select_option('trusted')
+        expect(dialog.get_by_text(messages['trustedWorkerHint'])).to_be_visible()
+        assert dialog.evaluate('d => d.scrollWidth <= d.clientWidth')
+        dialog.get_by_role('button', name=messages['close']).click()
+    print('Dedicated workers: managed enrollment only, host reuse refused, trilingual role prompt OK')
     page.get_by_role('button', name=m['serverPermissions']).first.click()
     selector = page.get_by_label(m['grantMember'])
     selector.select_option(alice)

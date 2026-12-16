@@ -717,7 +717,7 @@ wrong ELF architectures and files larger than 64 MiB before transfer.
 
 Installation runs as the SSH user and creates `~/.jewel/bin/jewel-node`.
 The host needs compatible runtime libraries, a writable,
-executable home, `flock`, `grep` and GNU coreutils (`id`, `stat`, `head`,
+executable home, `flock`, `grep`, GNU `find` and GNU coreutils (`id`, `stat`, `head`,
 `timeout`, `sha256sum`, `ln -T` and `mv -T`). Under the installation directory
 lock, the remote command checks that the upload would leave at least 1 GiB
 free before accepting the binary. It checks the byte count, SHA-256, a
@@ -742,7 +742,9 @@ digests and capabilities again. This separate probe does not undo a completed
 replacement. On the next confirmed install or update the directory lock also
 protects cleanup of an interrupted upload. Before checking free space Jewel
 matches `.jewel-node.stage-v1/candidate` to the external hard link
-`.jewel-upload-v1` in `~/.jewel/bin`. It removes only the known staging names;
+`.jewel-upload-v1` in `~/.jewel/bin`. Unknown entries, unexpected candidate
+links or unsafe candidate permissions stop cleanup before removing evidence.
+It removes only the known staging names;
 an old executable must still be installed or have a verified backup. If the
 links are incomplete, replaced or unsafe, inspect them manually before retrying
 (`node_update_inspection`). Old random staging directories have no such evidence

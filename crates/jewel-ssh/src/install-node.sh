@@ -45,13 +45,31 @@ flock -n 9 || exit 75
 dir=./.jewel-node.stage-v1
 stage=$dir/candidate
 pin=./.jewel-upload-v1
+uid=$(id -u)
 owned() {
-    test ! -L "$dir" && test -d "$dir" && test "$(stat -c '%u:%a' "$dir")" = "$(id -u):700" &&
-        test ! -L "$pin" && test -f "$pin" && test ! -L "$stage" && test "$stage" -ef "$pin"
+    test ! -L "$dir" && test -d "$dir" && test "$(stat -c '%u:%a' "$dir")" = "$uid:700" &&
+        test ! -L "$pin" && test -f "$pin" && test ! -L "$stage" && test "$stage" -ef "$pin" || return 1
+    # Check the entire slot before unlinking even one piece of evidence.
+    extra=$(find "$dir" -mindepth 1 -maxdepth 1 ! -name candidate ! -name candidate.old \
+        ! -name candidate.new -printf x -quit) || return 1
+    test -z "$extra" && test ! -L "$stage.old" && test ! -L "$stage.new" || return 1
+    links=2
+    if test -e "$stage.new"; then
+        test "$stage.new" -ef "$pin" && test -e "$stage.old" || return 1
+        links=3
+    elif test ! -L jewel-node && test jewel-node -ef "$pin"; then
+        links=3
+    fi
+    case "$(stat -c '%u:%a:%h' "$pin")" in
+        "$uid:600:$links"|"$uid:700:$links") ;;
+        *) return 1 ;;
+    esac
 }
 cleanup() {
-    owned && test ! -L "$stage.old" && test ! -L "$stage.new" || return 1
-    if test -e "$stage.new"; then test "$stage.new" -ef "$pin" || return 1; fi
+    owned || return 1
+    if test -e "$stage.old"; then
+        test -f "$stage.old" && ! test "$stage.old" -ef "$pin" && test ! -L jewel-node || return 1
+    fi
     if test -e "$stage.old" && ! test "$stage.old" -ef jewel-node; then
         # Never discard the last copy of the old executable.
         test -f "$stage.old" && test "$(stat -c %s "$stage.old")" -le 67108864 || return 1
@@ -59,7 +77,7 @@ cleanup() {
         hash=${hash%% *}
         matches "jewel-node.backup-$hash" "$hash" || return 1
     fi
-    owned && rm -f "$stage.old" "$stage.new" && rm "$stage" "$pin" && rmdir "$dir"
+    owned && rm -f "$stage.new" "$stage.old" && rm "$stage" "$pin" && rmdir "$dir"
 }
 if test -e "$dir" || test -L "$dir" || test -e "$pin" || test -L "$pin"; then
     cleanup || exit 78
@@ -78,6 +96,7 @@ owned || exit 78
 test "$(stat -c %s "$stage")" = "$size" || exit 74
 chmod 700 "$stage"
 matches "$stage" "$digest" && healthy "$stage" && matches "$stage" "$digest" || exit 74
+owned || exit 78
 reserve 0 || exit 76
 if test -z "$expected"; then
     ln -T "$stage" jewel-node || exit 73

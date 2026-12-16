@@ -121,6 +121,10 @@ impl Store {
         if actor.is_some() && result.is_ok() {
             event["capabilities"] = node.clone();
             event["link"] = link.clone();
+        } else if let Some(gc) = node.get("workspace_cleanup") {
+            if gc["removed"] != 0 || gc["errors"] != 0 || gc["pressure"] == true {
+                event["workspace_cleanup"] = gc.clone();
+            }
         }
         sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
             .bind(event.to_string())

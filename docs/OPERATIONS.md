@@ -467,6 +467,24 @@ Managers and operators can expand **Details** for the latest 96 checks, includin
 manual failures. The visible pool refreshes every 30 seconds. Audit entries
 are retained separately.
 
+On Linux workers and trusted workers, a probe also asks updated nodes to
+reclaim abandoned Job, agent and evaluation workspaces. Each new attempt
+locks its directory in `~/.jewel/jobs/` and a corresponding record in
+`~/.jewel/job-leases/` outside the sandbox. Normal channel close removes both.
+After a crash, a sweep removes at most 16 directories whose records are at
+least one hour old, unlocked and still match the original device and inode.
+It leaves unmarked legacy directories alone. Keep the node state directory
+private to the SSH account and use a filesystem with reliable file locks.
+
+Below 2 GiB free on the jobs filesystem, the minimum record age drops to
+one minute and opening a new attempt also triggers a sweep. If less than
+1 GiB remains after cleanup or free space cannot be measured, the node
+refuses to open the workspace. This
+is an admission check, not a limit on the aggregate writes of running jobs.
+Check `last_probe.node.workspace_cleanup` and `server.probed` audit events
+for cleanup errors or disk pressure. A failed cleanup RPC leaves the node
+reachable but skips that connection's link measurement.
+
 If the program is missing, choose **Install jewel-node and check capabilities**
 on the server card. The authenticated SSH session checks `uname -s` and
 `uname -m` and selects `jewel-node-x86_64` or `jewel-node-aarch64` next to the

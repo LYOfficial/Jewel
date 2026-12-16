@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Keep the ownership record outside the sandbox's writable bind mount.
+//! An old timestamp alone never authorizes deletion: require an unlocked
+//! record for that exact attempt and the original directory identity.
+use super::{disk_available, validate_session_id};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const PRESSURE: u64 = 2 << 30;
+const RESERVE: u64 = 1 << 30;
+const BATCH: usize = 16;
+
+pub(super) struct Lease {
+    path: PathBuf,
+    identity: String,
+    lock: File,
+    #[cfg(target_os = "linux")]
+    _directory: File,
+}
+
+// A replacement name is not covered by a lock on the original inode.
+fn same_record(file: &File, path: &Path) -> io::Result<bool> {
+    let named = path.symlink_metadata()?;
+    let locked = file.metadata()?;
+    if !named.is_file() || !locked.is_file() || path.parent().is_some_and(Path::is_symlink) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(locked.nlink() == 1 && named.dev() == locked.dev() && named.ino() == locked.ino())
+    }
+    #[cfg(not(unix))]
+    Ok(named.created()? == locked.created()?)
+}
+
+fn identity(path: &Path) -> io::Result<String> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // On filesystems supporting birth time, also detect inode reuse.
+        let born = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |t| t.as_nanos());
+        Ok(format!("v1:{}:{}:{born}", meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    Ok(format!("v1:{:?}", meta.created()?))
+}
+
+impl Lease {
+    pub(super) fn claim(root: &Path, workspace: &Path) -> io::Result<Option<Self>> {
+        if !cfg!(any(target_os = "linux", test)) {
+            return Ok(None);
+        }
+        let dir = root.join("job-leases");
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(true).create(&dir)?;
+        if dir.is_symlink() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let path = dir.join(workspace.file_name().unwrap());
+        #[cfg(target_os = "linux")]
+        let directory = {
+            let handle = File::open(workspace)?;
+            handle.try_lock().map_err(io::Error::from)?;
+            handle
+        };
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .read(true)
+            .open(&path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        let identity = identity(workspace)?;
+        if let Err(e) = file.write_all(identity.as_bytes()) {
+            if same_record(&file, &path).unwrap_or(false) {
+                let _ = fs::remove_file(path);
+            }
+            return Err(e);
+        }
+        Ok(Some(Self {
+            path,
+            identity,
+            lock: file,
+            #[cfg(target_os = "linux")]
+            _directory: directory,
+        }))
+    }
+
+    pub(super) fn owns(&self, workspace: &Path) -> bool {
+        identity(workspace).is_ok_and(|id| id == self.identity)
+    }
+
+    pub(super) fn release(self) {
+        if same_record(&self.lock, &self.path).unwrap_or(false) {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+fn attempt(name: &str) -> bool {
+    let mut parts = name.rsplitn(3, '-');
+    let stamp = parts.next().unwrap_or_default();
+    let number = parts.next().unwrap_or_default();
+    stamp.len() == 19
+        && stamp.bytes().all(|b| b.is_ascii_digit())
+        && matches!(number.parse::<u8>(), Ok(1..=10))
+        && validate_session_id(parts.next().unwrap_or_default()).is_ok()
+}
+
+fn reclaim(record: &Path, workspace: &Path, age: Duration) -> io::Result<bool> {
+    let meta = record.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > 128 || meta.modified()?.elapsed().unwrap_or_default() < age {
+        return Ok(false);
+    }
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        if meta.nlink() != 1 {
+            return Ok(false);
+        }
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = options.read(true).write(true).open(record)?;
+    match file.try_lock() {
+        Ok(()) => (),
+        Err(TryLockError::WouldBlock) => return Ok(false),
+        Err(TryLockError::Error(e)) => return Err(e),
+    }
+    if !same_record(&file, record)?
+        || file.metadata()?.modified()?.elapsed().unwrap_or_default() < age
+    {
+        return Ok(false);
+    }
+    let mut expected = String::new();
+    (&file).take(129).read_to_string(&mut expected)?;
+    match identity(workspace) {
+        Ok(actual) if actual == expected => {
+            #[cfg(target_os = "linux")]
+            let _directory = {
+                use std::os::unix::fs::OpenOptionsExt;
+                let dir = File::options()
+                    .read(true)
+                    .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+                    .open(workspace)?;
+                match dir.try_lock() {
+                    Ok(()) => dir,
+                    Err(TryLockError::WouldBlock) => return Ok(false),
+                    Err(TryLockError::Error(e)) => return Err(e),
+                }
+            };
+            if !same_record(&file, record)?
+                || workspace.parent().is_some_and(Path::is_symlink)
+                || identity(workspace)? != expected
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            fs::remove_dir_all(workspace)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::remove_file(record)?;
+            return Ok(false);
+        }
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    }
+    fs::remove_file(record)?;
+    Ok(true)
+}
+
+fn sweep(root: &Path, pressure: bool) -> io::Result<(usize, usize)> {
+    let jobs = root.join("jobs");
+    let dir = root.join("job-leases");
+    if dir.is_symlink() || jobs.is_symlink() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        result => result?,
+    };
+    let age = Duration::from_secs(if pressure { 60 } else { 3600 });
+    let (mut removed, mut errors) = (0, 0);
+    for entry in entries {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !attempt(&name) {
+            continue;
+        }
+        match reclaim(&entry.path(), &jobs.join(name), age) {
+            Ok(true) => removed += 1,
+            Ok(false) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => errors += 1,
+        }
+        if removed == BATCH {
+            break;
+        }
+    }
+    Ok((removed, errors))
+}
+
+pub(super) fn collect(root: &Path) -> io::Result<Value> {
+    let jobs = root.join("jobs");
+    let pressure = disk_available(&jobs).is_some_and(|n| n < PRESSURE);
+    let (removed, errors) = sweep(root, pressure)?;
+    Ok(json!({"removed":removed, "errors":errors, "pressure":pressure}))
+}
+
+pub(super) fn admit(root: &Path, jobs: &Path) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    admit_with(root, || disk_available(jobs))
+}
+
+fn admit_with(root: &Path, available: impl Fn() -> Option<u64>) -> Result<(), String> {
+    if available().ok_or("cannot determine worker disk space")? < PRESSURE {
+        sweep(root, true).map_err(|e| e.to_string())?;
+        if available().is_none_or(|n| n < RESERVE) {
+            return Err("insufficient worker disk space".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeConnection;
+    use std::time::SystemTime;
+
+    fn age(root: &Path, workspace: &Path, seconds: u64) {
+        let path = root.join("job-leases").join(workspace.file_name().unwrap());
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    #[test]
+    fn pressure_reclaims_only_abandoned_attempts_and_rechecks_free_space() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let mut live = NodeConnection::default();
+        let current = live.open_workspace(root, "task", 1).unwrap();
+        age(root, &current, 4000);
+        let mut lost = NodeConnection::default();
+        let abandoned = lost.open_workspace(root, "task", 2).unwrap();
+        lost.workspace.take();
+        drop(lost);
+        age(root, &abandoned, 120);
+        let legacy = root.join("jobs/task-1-1234567890123456789");
+        fs::create_dir(&legacy).unwrap();
+        assert_eq!(sweep(root, false).unwrap(), (0, 0));
+        admit_with(root, || Some(if abandoned.exists() { 0 } else { RESERVE })).unwrap();
+        assert!(admit_with(root, || Some(RESERVE - 1)).is_err());
+        assert!(admit_with(root, || None).is_err());
+        assert!(current.is_dir() && legacy.is_dir() && !abandoned.exists());
+        drop(live);
+        assert_eq!(fs::read_dir(root.join("job-leases")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sweeps_are_bounded_and_skip_corrupt_or_recent_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for i in 0..BATCH + 1 {
+            let mut node = NodeConnection::default();
+            let path = node.open_workspace(root, &format!("old-{i}"), 1).unwrap();
+            node.workspace.take();
+            drop(node);
+            age(root, &path, 4000);
+        }
+        let mut recent = NodeConnection::default();
+        let path = recent.open_workspace(root, "recent", 1).unwrap();
+        recent.workspace.take();
+        drop(recent);
+        assert_eq!(sweep(root, false).unwrap(), (BATCH, 0));
+        assert_eq!(sweep(root, false).unwrap(), (1, 0));
+        assert_eq!(sweep(root, true).unwrap(), (0, 0));
+        fs::write(
+            root.join("job-leases").join(path.file_name().unwrap()),
+            "torn",
+        )
+        .unwrap();
+        age(root, &path, 4000);
+        assert_eq!(sweep(root, false).unwrap(), (0, 1));
+        assert!(path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacing_a_live_record_does_not_transfer_ownership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut node = NodeConnection::default();
+        let path = node.open_workspace(root, "live", 1).unwrap();
+        let record = root.join("job-leases").join(path.file_name().unwrap());
+        fs::rename(&record, root.join("original")).unwrap();
+        fs::copy(root.join("original"), &record).unwrap();
+        age(root, &path, 4000);
+        assert_eq!(sweep(root, true).unwrap(), (0, 0));
+        assert!(path.is_dir());
+        drop(node);
+        assert!(record.is_file());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn stale_record_cannot_delete_replacement_or_unrelated_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let mut owner = NodeConnection::default();
+        let path = owner.open_workspace(root, "my-job", 10).unwrap();
+        age(root, &path, 4000);
+        fs::rename(&path, root.join("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), "unrelated").unwrap();
+        drop(owner);
+        assert_eq!(sweep(root, true).unwrap(), (0, 1));
+        assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "unrelated");
+        assert!(root.join("original").is_dir());
+    }
+}

@@ -23,6 +23,7 @@ mod git_build;
 mod runtime;
 mod sandbox;
 mod workspace;
+mod workspace_gc;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest<T = serde_json::Value> {
@@ -399,6 +400,8 @@ pub struct NodeInfo {
     pub job_deadline: u8,
     #[serde(default)]
     pub job_env_pipe: u8,
+    #[serde(default)]
+    pub workspace_gc: u8,
     pub docker: bool,
     pub docker_rootless: Option<bool>,
     #[serde(default)]
@@ -761,16 +764,19 @@ async fn probe_command(argv: &[&str]) -> bool {
     .is_ok_and(|result| result.status == 0)
 }
 
-fn disk_available() -> Option<u64> {
+fn disk_available(path: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
-        let fs = nix::sys::statvfs::statvfs(node_state_root().as_path()).ok()?;
+        let fs = nix::sys::statvfs::statvfs(path).ok()?;
         (fs.blocks_available() as u128 * fs.fragment_size() as u128)
             .try_into()
             .ok()
     }
     #[cfg(not(unix))]
-    None
+    {
+        let _ = path;
+        None
+    }
 }
 
 fn memory_total(meminfo: &str) -> Option<u64> {
@@ -832,7 +838,7 @@ pub async fn node_info() -> NodeInfo {
         memory_total_bytes: std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|s| memory_total(&s)),
-        disk_available_bytes: disk_available(),
+        disk_available_bytes: disk_available(&node_state_root()),
         user_namespace: Some(user_namespace),
         systemd_user: Some(systemd_user),
         agent_runtime: Some(agent_runtime),
@@ -843,6 +849,7 @@ pub async fn node_info() -> NodeInfo {
         job_sandbox: u8::from(sandbox),
         job_deadline: 1,
         job_env_pipe: u8::from(sandbox),
+        workspace_gc: u8::from(cfg!(target_os = "linux")),
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
@@ -857,6 +864,7 @@ pub async fn node_info() -> NodeInfo {
 #[derive(Default)]
 pub struct NodeConnection {
     workspace: Option<PathBuf>,
+    workspace_lease: Option<workspace_gc::Lease>,
     sandbox: Option<sandbox::Attempt>,
     agent: Option<runtime::Channel>,
     handoff: workspace::Handoff,
@@ -934,6 +942,7 @@ impl NodeConnection {
         if jobs.is_symlink() {
             return Err("invalid workspace root".into());
         }
+        workspace_gc::admit(root, &jobs)?;
         let path = jobs.join(format!("{job_id}-{attempt}-{}", next_session_id()));
         let mut dir = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -944,6 +953,10 @@ impl NodeConnection {
         dir.recursive(false)
             .create(&path)
             .map_err(|e| e.to_string())?;
+        self.workspace_lease = workspace_gc::Lease::claim(root, &path).map_err(|e| {
+            let _ = std::fs::remove_dir(&path);
+            e.to_string()
+        })?;
         self.workspace = Some(path.clone());
         Ok(path)
     }
@@ -1259,8 +1272,13 @@ async fn read_child_diff(mut git: tokio::process::Command, oid: &str) -> Option<
 impl Drop for NodeConnection {
     fn drop(&mut self) {
         if let Some(path) = self.workspace.take() {
-            if !path.parent().is_some_and(Path::is_symlink) {
-                let _ = std::fs::remove_dir_all(path);
+            if !path.parent().is_some_and(Path::is_symlink)
+                && self.workspace_lease.as_ref().is_none_or(|l| l.owns(&path))
+                && std::fs::remove_dir_all(path).is_ok()
+            {
+                if let Some(lease) = self.workspace_lease.take() {
+                    lease.release();
+                }
             }
         }
     }
@@ -1278,6 +1296,13 @@ pub async fn dispatch_request(
         .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
         "node.info" => serde_json::to_value(node_info().await)
             .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
+        "workspace.gc" if cfg!(target_os = "linux") && request.params == serde_json::json!({}) => {
+            tokio::task::spawn_blocking(|| workspace_gc::collect(&node_state_root()))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| NodeRequestError::InvalidParams("workspace cleanup failed".into()))
+        }
         "node.relay_probe" => match request.params["sample"].as_str() {
             Some(sample) if sample.len() <= 32768 => Ok(serde_json::json!(sample.len())),
             _ => Err(NodeRequestError::InvalidParams(
@@ -2691,6 +2716,7 @@ mod tests {
         assert_eq!(node.agent_runtime, None);
         assert_eq!(node.agent_sandbox, 0);
         assert_eq!(node.job_env_pipe, 0);
+        assert_eq!(node.workspace_gc, 0);
         assert_eq!(node.git_build, 0);
         assert_eq!(
             (

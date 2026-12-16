@@ -91,6 +91,36 @@ def exercise(shared_budget=False):
     assert not Path(root).exists()
 
 
+def crash_cleanup():
+    node = Path.home() / '.jewel/bin/jewel-node'
+    with tempfile.TemporaryDirectory() as state:
+        env = dict(os.environ, JEWEL_NODE_STATE_DIR=state)
+
+        def collect(params):
+            request = dict(id=1, method='workspace.gc', params=params)
+            return json.loads(subprocess.check_output([node], env=env, input=json.dumps(request)+'\n',
+                                                      text=True, timeout=10))
+
+        with subprocess.Popen([node], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
+            request = dict(id=1, method='sandbox.open', params=dict(job_id='crashed', attempt=1))
+            worker.stdin.write(json.dumps(request)+'\n')
+            worker.stdin.flush()
+            path = Path(json.loads(worker.stdout.readline())['result']['path'])
+            marker = Path(state) / 'job-leases' / path.name
+            (path / 'data').write_bytes(b'uncommitted')
+            sentinel = Path(state) / 'unrelated'
+            sentinel.write_bytes(b'keep')
+            (path / 'link').symlink_to(sentinel)
+            os.utime(marker, (1, 1))
+            assert collect({})['result']['removed'] == 0 and path.is_dir()
+            worker.kill()
+            worker.wait(timeout=5)
+        assert path.exists() and 'error' in collect({'path': str(path)})
+        assert collect({})['result']['removed'] == 1 and sentinel.read_bytes() == b'keep'
+        assert not marker.exists() and not path.exists() and collect({})['result']['removed'] == 0
+    print('Workspace GC: live cross-process lock, SIGKILL, symlink isolation and repeat sweep OK')
+
+
 def agent_channel(cancel):
     home = Path.home()
     node = home / '.jewel/bin/jewel-node'
@@ -146,6 +176,7 @@ def agent_channel(cancel):
 
 
 if __name__ == '__main__':
+    crash_cleanup()
     exercise()
     exercise(shared_budget=True)
     print('Offline sandbox: clean environment, scoped session, step and shared deadlines, cancel, EOF and cleanup OK')

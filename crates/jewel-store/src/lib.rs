@@ -5022,6 +5022,23 @@ mod tests {
         let samples = store.probe_history("managed").await?;
         assert!(samples[0].automatic && samples[0].error.is_none());
         assert_eq!(samples[1].status, "degraded");
+        for report in [
+            serde_json::json!({"removed":1,"errors":0,"pressure":false}),
+            serde_json::json!({"removed":0,"errors":0,"pressure":true}),
+            serde_json::json!({"failed":true}),
+        ] {
+            let node = serde_json::json!({"workspace_cleanup":report});
+            store
+                .record_server_probe(&ready, None, Ok((&node, &serde_json::Value::Null)))
+                .await?;
+            let event: String =
+                sqlx::query_scalar("SELECT event FROM audit_log ORDER BY rowid DESC LIMIT 1")
+                    .fetch_one(store.pool())
+                    .await?;
+            let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+            assert_eq!(event["workspace_cleanup"], report);
+            assert_eq!(event["automatic"], true);
+        }
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

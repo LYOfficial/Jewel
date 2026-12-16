@@ -931,11 +931,14 @@ mod tests {
             .decide_release(&old, "admin", "s", "old", false)
             .await?;
         assert_eq!(store.run("old").await?.state, "Merged");
-        assert_eq!(store.deployment(&old).await?.state, "rejected");
+        let rejected = store.deployment(&old).await?;
+        assert_eq!(rejected.state, "rejected");
+        assert_eq!(rejected.health, "not_checked");
         assert!(store.claim_deployment(&old).await.is_err());
         assert_eq!(store.notifications("admin", 1, 10, false).await?.total, 0);
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE json_extract(event,'$.event') IN ('release.approved','release.rejected')").fetch_one(store.pool()).await?,2);
-        store.claim_deployment(&new).await?;
+        let claimed = store.claim_deployment(&new).await?;
+        assert_eq!(claimed.rollback_revision.as_deref(), Some("a"));
         assert_eq!(store.run("new").await?.state, "Deploying");
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
@@ -982,6 +985,9 @@ mod tests {
         assert_eq!(store.deployment(&id).await?.state, "rejected");
         assert_eq!(store.deployment("d2").await?.state, "rejected");
         assert_eq!(store.deployment("d1").await?.state, "failed");
+        assert_eq!(store.run("one").await?.state, "NeedsHuman");
+        assert!(store.release("one").await?.follow_up_task_id.is_some());
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE event->>'$.event'='release.revoked' AND event->>'$.actor'='admin'").fetch_one(store.pool()).await?,2);
         assert!(store.start_release_plan("d1").await.is_err());
         assert!(store.pending_releases().await?.is_empty());
         store.pool.close().await;

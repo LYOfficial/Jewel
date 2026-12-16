@@ -698,8 +698,12 @@ Except for the gateway histogram and proxy counters, samples come from a single 
 
 ## SSH archive delivery
 
-For a manual gate, select **Require superadmin approval after merge** before
-binding the target on the Run. The default is automatic delivery after merge.
+Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
+branch to require approval for managed releases. Check the spelling of all
+`deploy` fields before upgrading: unknown keys now prevent binding and transfer.
+If an older automatic binding ignored a required gate, create a new Run and bind
+again. Otherwise you can opt in for just one Run by selecting **Require superadmin
+approval after merge** before binding the target. Both settings default to false.
 Open the resulting deployment from the inbox, check the target and full merge
 commit against the reviewed change, then approve or reject and confirm. A hold
 survives restarts without reserving the host. Reject an obsolete hold if a newer

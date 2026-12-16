@@ -986,6 +986,9 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     detail = 'deployments/' + ids[-1]
     config = (ROOT / 'scripts/demo-service/.jewel/jewel.yml').read_text(encoding='utf8')
     plan = api(detail + '/plan', dict(config=config), admin)['plan']
+    required = config.replace('deploy:', 'deploy:\n  require_approval: true')
+    assert api(detail + '/plan', dict(config=required), admin)['require_approval'] is True
+    api(detail + '/plan', dict(config=required.replace('require_approval:', 'require_aproval:')), admin, 400)
     check = plan['health_check']
     assert plan['timeout_seconds'] == 30 and check == plan['rollback_health_check']
     assert (check['attempts'], check['consecutive_successes'], check['interval_ms']) == (6, 2, 200)
@@ -1419,6 +1422,17 @@ def exercise(directory, admin, password, browser):
     expect(placement.get_by_text(notice)).to_have_count(0)
     api(deploy_permissions, grant(alice), admin)
     api(path + '/release', token=admin, status=404)
+    # A new default-branch policy must win even when a client explicitly opts out.
+    policy = source / '.jewel/jewel.yml'
+    policy.write_bytes(policy.read_bytes().replace(b'deploy:', b'deploy:\n  require_approval: true'))
+    for args in [('-c', 'user.name=Demo', '-c', 'user.email=test@example.org', 'commit', '-qam', 'require approval'),
+                 ('push', '-q', directory / 'repos/alice/demo.git', 'main')]:
+        subprocess.run(['git', *args], cwd=source, check=True)
+    for body in (dict(server_id=target), dict(server_id=target, require_approval=False)):
+        api(deploy_permissions, grant(alice, deploy=True), admin)
+        assert api(path + '/release', body, user)['require_approval'] is True
+        api(deploy_permissions, grant(alice), admin)
+        api(path + '/release', token=admin, status=404)
     placement.reload()
     expect(placement.locator('.j-run-steps')).to_be_visible()
     expect(placement.get_by_text('deploy · east', exact=False)).to_have_count(0)

@@ -86,7 +86,9 @@ secrets. The offline OAuth and import fixtures check their own credentials.
 * The optional deployment approval is per Run. It is a separate action from
   reviewing the PR, but does not require a different person. Only a human
   superadmin session can decide for the exact target and merge commit. The
-  binding itself selects the gate; it is not a mandatory repository policy.
+  default branch can require the gate with `deploy.require_approval: true`;
+  a Run can add the gate but cannot remove it. Review changes to this file.
+  This policy applies to managed releases, not standalone administrator plans.
 * Keep deployment nodes separate from job workers. Only the deployment node
   needs access to a Docker socket. The node checks managed labels and container
   identity before changing a resource; trust administrators of that Engine.

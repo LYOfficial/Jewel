@@ -148,7 +148,7 @@ pub(super) async fn bind(
         Ok(head) => head,
         Err(error) => return git_edit_error(error),
     };
-    let (hash, _) = match config_at(&path, &head) {
+    let (hash, plan) = match config_at(&path, &head) {
         Ok(config) => config,
         Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
     };
@@ -159,7 +159,7 @@ pub(super) async fn bind(
             &hash,
             &actor.user.id,
             !actor.is_superadmin,
-            request.require_approval,
+            request.require_approval || plan.require_approval,
         )
         .await
     {
@@ -228,6 +228,11 @@ async fn transfer(
     anyhow::ensure!(
         config_digest == binding.config_digest,
         "deployment config changed since administrator binding"
+    );
+    // A binding created by a previous release could have ignored this field.
+    anyhow::ensure!(
+        !config.require_approval || binding.require_approval,
+        "repository requires approval; bind a new run"
     );
     let mut request = DeployPlanRequest {
         deployment_id: deployment.id.clone(),

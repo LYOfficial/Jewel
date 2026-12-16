@@ -469,8 +469,11 @@ pub enum DeployStrategy {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DeployConfig {
     pub strategy: DeployStrategy,
+    #[serde(default)]
+    pub require_approval: bool,
     #[serde(default)]
     pub expose: Vec<Exposure>,
     #[serde(default)]
@@ -516,6 +519,7 @@ pub struct Exposure {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct GeneratedDeploymentPlan {
     pub strategy: DeployStrategy,
+    pub require_approval: bool,
     pub expose: Vec<Exposure>,
     pub steps: Vec<DeployCommandConfig>,
     pub rollback_steps: Vec<DeployCommandConfig>,
@@ -654,6 +658,7 @@ pub fn generate_deployment_plan(
     steps.extend(config.commands);
     Ok(GeneratedDeploymentPlan {
         strategy: config.strategy,
+        require_approval: config.require_approval,
         expose: config.expose,
         steps,
         rollback_steps: config.rollback_commands,
@@ -874,6 +879,24 @@ mod tests {
             build_job_plan(&workflow),
             Err(WorkflowError::InvalidMatrixAxis { .. })
         ));
+    }
+
+    #[test]
+    fn approval_is_opt_in_and_malformed_policy_never_enables_automatic_deployment() {
+        let base = "deploy:\n  strategy: systemd\n  unit: app\n";
+        assert!(!parse_deployment_config(base).unwrap().require_approval);
+        let parse = |option: &str| parse_deployment_config(&format!("{base}  {option}\n"));
+        assert!(parse("require_approval: true").unwrap().require_approval);
+        assert!(!parse("require_approval: false").unwrap().require_approval);
+        for option in [
+            "require-approval: true",
+            "require_approval: 'true'",
+            "require_approval: null",
+            "require_approval: 0",
+            "require_approval: true\n  require_approval: false",
+        ] {
+            assert!(parse(option).is_err(), "{option}");
+        }
     }
 
     #[test]

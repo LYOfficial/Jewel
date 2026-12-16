@@ -4177,7 +4177,7 @@ async fn generate_deployment_plan(
     };
     (
         StatusCode::OK,
-        Json(json!({"deployment": deployment, "plan": plan})),
+        Json(json!({"deployment": deployment, "plan": plan, "require_approval": generated.require_approval})),
     )
         .into_response()
 }

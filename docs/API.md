@@ -94,7 +94,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
 | GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event, with Run read access. |
-| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true}` to one Run as superadmin or personal repository owner with deployment rights on this target. Omitting `require_approval` preserves automatic delivery. |
+| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true}` to one Run as superadmin or personal repository owner with deployment rights on this target. The returned `require_approval` is the effective policy (request OR repository). |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
@@ -374,6 +374,8 @@ The web client advances only after delivering complete, contiguous records. It i
 New `run.created` and `run.transition` audit rows reference the exact event (including its reason) by `run_id` and `sequence`. The server records the authenticated user ID, `api-token` for static automation or `system` for background schedulers. Treat the message as user content, not proof of who performed the action. `pull_request.reviewed` records the review ID, decision and revision pair; `pull_request.merged` records the merge actor separately from the approver. Existing rows without attribution remain historical.
 
 ### Managed releases
+
+Set `deploy.require_approval: true` in the default branch's `.jewel/jewel.yml` to require a decision for every new managed binding. The field is a boolean and defaults to false. Neither omission nor explicit false in the request can override a true repository policy. Unknown keys directly under `deploy` are rejected. The standalone `/plan` response reports the YAML setting beside `plan`; standalone administrator operations are separate from managed releases.
 
 `POST /api/v1/deployments/{id}/plan` maps `deploy.timeout_seconds` (1–86400, default 1800) to `plan.timeout_seconds`. It maps `health` and `rollback_health` to `health_check` and `rollback_health_check`. Both support the same flat fields for `http`, `tcp` and `command`:
 

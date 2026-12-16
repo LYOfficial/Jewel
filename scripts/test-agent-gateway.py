@@ -386,7 +386,7 @@ def exercise(directory, provider, node, base):
     for item in (normal, report):
         assert item['state'] == 'skipped' and item['finished_at'] and not item['started_at'] and not item['attempts']
         assert item['commands'] == '[]'
-        expect_error(409, f"jobs/{item['id']}/retry", {})
+        expect_error(409, f"jobs/{item['id']}/retry", dict(expected_version=item['state_version']))
         expect_error(409, f"jobs/{item['id']}/execute", dict(argv=['true']))
     print('Matrix labels, conditional steps, skipped dependencies and replay refusal OK')
     test_pr_checks(api, expect_error, directory, task, workflow)
@@ -480,14 +480,24 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     job = 'jobs/' + rows[0]['id']
     expect_error(409, job + '/execute', dict(argv=['true']))
     expect_error(400, job + '/cancel', dict(expected_version='0'))
-    cancelled = api(job + '/cancel', {})
+    expect_error(428, job + '/cancel', method='POST')
+    for missing in [{}, dict(expected_version=None)]:
+        expect_error(428, job + '/cancel', missing)
+        expect_error(428, job + '/state', dict(missing, state='cancelled'))
+    assert api(job)['state_version'] == rows[0]['state_version']
+    cancelled = api(job + '/cancel', dict(expected_version=rows[0]['state_version']))
     assert api(checks)['items'][0]['state'] == 'cancelled'
+    expect_error(428, job + '/retry', {})
+    expect_error(428, job + '/retry', dict(expected_version=None, force=True))
     expect_error(409, job + '/retry', dict(expected_version=rows[0]['state_version'], force=True))
     queued = api(job + '/retry', dict(expected_version=cancelled['state_version']))
     assert queued['attempts'] == 0 and queued['state_version'] > cancelled['state_version']
     expect_error(409, job + '/cancel', dict(expected_version=rows[0]['state_version']))
     expect_error(409, job + '/state', dict(state='cancelled', expected_version=rows[0]['state_version']))
     assert api(checks)['items'][0]['state'] == 'queued'
+    expect_error(428, job + '/cancel', {})
+    stopped = api(job + '/state', dict(state='cancelled', expected_version=queued['state_version']))
+    assert stopped['state'] == 'cancelled' and stopped['state_version'] > queued['state_version']
     git('commit', '--allow-empty', '-qm', 'new PR revision')
     git('push', '-q', str(bare), branch)
     assert not api(checks)['items']

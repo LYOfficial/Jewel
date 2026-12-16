@@ -5497,7 +5497,7 @@ mod tests {
         assert!(store.check_job_owner("job", "acme").await.is_err());
         assert!(matches!(
             store
-                .control_job("job", JobAction::Cancel, Some(0), Some(&member))
+                .control_job("job", JobAction::Cancel, 0, Some(&member))
                 .await,
             Err(StoreError::Forbidden)
         ));
@@ -6173,8 +6173,8 @@ mod tests {
                 ),
             )
         };
-        assert!(retry(None).await.is_err());
-        retry(Some(interrupted.state_version)).await?;
+        assert!(retry(interrupted.state_version - 1).await.is_err());
+        retry(interrupted.state_version).await?;
         assert_eq!(store.claim_job("post").await?.attempts, 3);
         let token = store.issue_job_git_token("post", 3, 60).await?;
         with_request_actor(
@@ -7302,14 +7302,14 @@ mod tests {
         sqlx::query(r#"INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,max_attempts,workflow_deadline,auto_assign)
             VALUES('j','run','CI','build','[["true"]]','presubmit',2,unixepoch()+60,1)"#).execute(store.pool()).await?;
         let before = store.job("j").await?;
-        let cancel = |v| store.control_job("j", JobAction::Cancel, Some(v), None);
+        let cancel = |v| store.control_job("j", JobAction::Cancel, v, None);
         let (a, b) = with_request_actor("operator".into(), async {
             tokio::join!(cancel(before.state_version), cancel(before.state_version))
         })
         .await;
         assert_ne!(a.is_ok(), b.is_ok());
         let cancelled = a.or(b)?;
-        let retry = |v| store.control_job("j", JobAction::Retry { force: false }, Some(v), None);
+        let retry = |v| store.control_job("j", JobAction::Retry { force: false }, v, None);
         let queued = retry(cancelled.state_version).await?;
         assert_eq!(queued.attempts, before.attempts);
         assert_eq!(queued.workflow_deadline, before.workflow_deadline);

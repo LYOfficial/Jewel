@@ -10,12 +10,16 @@ pub enum JobAction {
 }
 
 impl Store {
-    pub async fn cancel_job(&self, id: &str) -> Result<JobRecord, StoreError> {
-        self.control_job(id, JobAction::Cancel, None, None).await
+    #[cfg(test)]
+    pub(super) async fn cancel_job(&self, id: &str) -> Result<JobRecord, StoreError> {
+        let version = self.job(id).await?.state_version;
+        self.control_job(id, JobAction::Cancel, version, None).await
     }
 
-    pub async fn retry_job(&self, id: &str) -> Result<JobRecord, StoreError> {
-        self.control_job(id, JobAction::Retry { force: false }, None, None)
+    #[cfg(test)]
+    pub(super) async fn retry_job(&self, id: &str) -> Result<JobRecord, StoreError> {
+        let version = self.job(id).await?.state_version;
+        self.control_job(id, JobAction::Retry { force: false }, version, None)
             .await
     }
 
@@ -23,7 +27,7 @@ impl Store {
         &self,
         id: &str,
         action: JobAction,
-        expected_version: Option<i64>,
+        expected_version: i64,
         session: Option<&AuthUserRecord>,
     ) -> Result<JobRecord, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -49,7 +53,7 @@ impl Store {
             .await?
             .ok_or(StoreError::NotFound)?;
         let stale = || StoreError::InvalidTransition("job changed or workflow timeout".into());
-        if expected_version.is_some_and(|v| v != current.state_version) {
+        if expected_version != current.state_version {
             return Err(stale());
         }
         if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM trusted_jobs WHERE job_id=?)")
@@ -61,14 +65,13 @@ impl Store {
             if !session.is_some_and(|s| s.user.id == actor && s.is_superadmin) {
                 return Err(StoreError::Forbidden);
             }
-            if expected_version.is_none()
-                || (matches!(action, JobAction::Retry { .. })
-                    && !sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(SELECT 1 FROM live_trusted_jobs WHERE job_id=?)",
-                    )
-                    .bind(id)
-                    .fetch_one(&mut *tx)
-                    .await?)
+            if matches!(action, JobAction::Retry { .. })
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM live_trusted_jobs WHERE job_id=?)",
+                )
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?
             {
                 return Err(stale());
             }

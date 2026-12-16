@@ -1,5 +1,12 @@
 # Jewel 状态
 
+## 2026-12-16 M3 · 作业变更强制校验版本
+
+- **已实现**：作业取消、重试和旧状态接口统一要求显示时的 `state_version`。省略或传空版本返回 428 `job_version_required`，过时版本返回 409。存储层也要求传入版本，在同一写事务内复核授权、当前版本与剩余额度。
+- **测试结果**：构建、179 项 Rust、Clippy、格式、Ruff、177 个源码头、演示脚本语法通过。网关验证静态令牌、空请求、空版本、强制重试及旧状态入口；Chrome 验证旧窗取消请求遇到其他操作者先取消再重排时返回 409，刷新后可继续操作。
+- **未实现与已知问题**：旧客户端需先读取作业并传入版本；本次仅支持单项操作。
+- **演示命令**：`uv run --no-project --python 3.12 scripts/test-agent-gateway.py`、`python scripts/test-web-feedback.py`。
+
 ## 2026-12-16 M3/M6 · 超限检查立即结束
 
 - **已实现**：推送、拉取请求和合并后检查区分不可变版本超限与临时读取失败。超过 10,000 条路径、1 MiB 路径清单或 32 个目标工作流时记录 `limit_exceeded`，不重试、不创建部分作业。推送授权保持有效，后续回执继续处理。网页三语提示原因，手动检查返回 413，已有结果仍可独立读取。
@@ -1311,8 +1318,9 @@ curl -X POST -H 'content-type: application/json' \
 curl -X POST -H 'content-type: application/json' \
   -d '{"workflow":"name: CI\non: workflow_dispatch\njobs:\n  build:\n    runs-on: linux\n    steps:\n      - run: echo ok"}' \
   http://127.0.0.1:3000/api/v1/runs/<id>/jobs
-curl -X POST http://127.0.0.1:3000/api/v1/jobs/<id>/cancel
-curl -X POST -H 'content-type: application/json' -d '{}' \
+curl -X POST -H 'content-type: application/json' -d '{"expected_version":0}' \
+  http://127.0.0.1:3000/api/v1/jobs/<id>/cancel
+curl -X POST -H 'content-type: application/json' -d '{"expected_version":1}' \
   http://127.0.0.1:3000/api/v1/jobs/<id>/retry
 git clone http://127.0.0.1:3000/git/<owner>/<repository>.git
 ```

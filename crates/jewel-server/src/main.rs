@@ -3241,6 +3241,7 @@ async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl Int
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobStateRequest {
     state: String,
     expected_version: Option<i64>,
@@ -3593,7 +3594,7 @@ async fn cancel_job(
     auth: server_access::Session,
     body: axum::body::Bytes,
 ) -> Response {
-    // Older clients POST without a body. Never silently drop an invalid guard.
+    // Treat legacy empty requests as missing a precondition, not as wildcards.
     let request = if body.is_empty() {
         CancelJobRequest::default()
     } else if let Ok(request) = serde_json::from_slice(&body) {
@@ -3618,6 +3619,13 @@ async fn control_job(
     action: JobAction,
     version: Option<i64>,
 ) -> Response {
+    let Some(version) = version else {
+        return (
+            StatusCode::PRECONDITION_REQUIRED,
+            Json(json!({"error":"job_version_required"})),
+        )
+            .into_response();
+    };
     match store
         .control_job(id, action, version, auth.as_deref())
         .await

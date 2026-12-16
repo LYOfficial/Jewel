@@ -754,7 +754,8 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     expect(links.first.get_by_text('variant=normal', exact=True)).to_be_visible()
     expect(start).to_have_count(0)
     api(path, body, user, 409)
-    api(f'jobs/{job}/cancel', {}, user)
+    assert api(f'jobs/{job}/cancel', {}, user, 428)['error'] == 'job_version_required'
+    api(f'jobs/{job}/cancel', dict(expected_version=rows[0]['state_version']), user)
     expect(links.first).to_contain_text(m['terms']['cancelled'], timeout=8000)
     for lang, width in [('en', 360), ('zh-TW', 390), ('zh-CN', 1440)]:
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))

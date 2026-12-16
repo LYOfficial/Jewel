@@ -428,7 +428,7 @@ The defaults are 360 minutes per graph and 30 minutes per attempt. Each command 
 
 ### Cancelling and retrying jobs
 
-Job records carry an integer `state_version`. Send `{"expected_version": 0}` (using the version actually displayed) to `POST /api/v1/jobs/{id}/cancel` or `/retry`. The legacy `/state` endpoint accepts the same guard with `state:"cancelled"`. An intervening state change returns 409, even if the job was cancelled and queued again before its first attempt. Re-read the job before deciding whether to act again. Omitting the guard retains the legacy behavior of acting on the current state. Heartbeats do not invalidate the version.
+Job records carry an integer `state_version`. Send `{"expected_version": 0}` (using the version actually displayed) to `POST /api/v1/jobs/{id}/cancel` or `/retry`. The legacy `/state` endpoint requires the same guard with `state:"cancelled"`. A missing or null version in a JSON object, or an empty cancellation request, returns 428 `job_version_required`. An intervening state change returns 409, even if the job was cancelled and queued again before its first attempt. Re-read the job before deciding whether to act again. Heartbeats do not invalidate the version.
 
 Cancellation applies to queued or running jobs. A retry requeues the saved plan without resetting the attempt count or extending the workflow deadline. `force:true` only labels the audit event; it does not override these limits or the `/retest` requirement for platform checks. A successful response contains the updated job, including any pinned dispatch or merge revision. The state change, checkout revocation and operator audit commit together.
 

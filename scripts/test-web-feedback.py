@@ -189,8 +189,8 @@ def check_job_controls(page, admin, run):
 
     # Another operator cancels and requeues before the guarded request arrives.
     def supersede(route):
-        api(endpoint + '/cancel', {}, admin)
-        api(endpoint + '/retry', {}, admin)
+        stopped = api(endpoint + '/cancel', dict(expected_version=job['state_version']), admin)
+        api(endpoint + '/retry', dict(expected_version=stopped['state_version']), admin)
         route.continue_()
 
     url = root + '/api/v1/' + endpoint

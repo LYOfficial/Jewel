@@ -35,6 +35,10 @@ def preview_in_browser(base, deploy, session, old):
             page.locator('aside nav').wait_for(state='attached')
             page.goto(base + '/#/servers/' + deploy + '/engine')
             expect(page.get_by_text(m['engineStorageScope'], exact=True)).to_be_visible(timeout=25000)
+            page.get_by_role('button', name=m['portAudit'], exact=True).click()
+            expect(page.get_by_text(m['listenerScope'], exact=True)).to_be_visible(timeout=20000)
+            expect(page.locator('code').filter(has_text='0.0.0.0:22')).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
             page.get_by_role('button', name=m['images'], exact=True).click()
             page.get_by_role('spinbutton').fill('1')
             preview = page.get_by_role('button', name=m['previewCleanup'], exact=True)
@@ -66,6 +70,8 @@ def main(base, deploy, worker, revision):
         try:
             with urlopen(req, timeout=35) as response:
                 assert response.status == expected, (method, response.status)
+                if method == 'listeners':
+                    assert response.headers.get('Cache-Control') == 'no-store'
                 return json.load(response)['docker']
         except HTTPError as exc:
             assert exc.code == expected, (method, exc.code, exc.read()[:300])
@@ -74,6 +80,12 @@ def main(base, deploy, worker, revision):
         compose('exec', '-T', service, 'test', '!', '-S', '/var/run/docker.sock')
     api('ps', token=os.environ['JEWEL_API_TOKEN'], expected=403)
     api('df', token=os.environ['JEWEL_API_TOKEN'], expected=403)
+    api('listeners', token=os.environ['JEWEL_API_TOKEN'], expected=403)
+    api('listeners', server=worker, expected=409)
+    listeners = api('listeners')
+    assert listeners['complete'] and any(i['address'].endswith(':22') for i in listeners['items']), listeners
+    assert all(not i['address'].endswith(':8080') for i in listeners['items'])
+    assert all(set(i) == {'protocol', 'address', 'container', 'pid'} for i in listeners['items'])
     api('df', server=worker, expected=409)
     api('ps', server=worker, expected=409)
     assert api('info')['rootless'] is False

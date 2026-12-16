@@ -42,13 +42,18 @@ type Stats = {
 };
 type Inspect = { started_at: string; image: string; env_names: string[]; restarts: number; state: string };
 type Query = <T>(method: string, params?: Record<string, unknown>, signal?: AbortSignal) => Promise<T>;
-const tabs = ["overview", "containers", "images", "volumes", "networks", "projects"] as const;
+const tabs = ["overview", "containers", "images", "volumes", "networks", "portAudit", "projects"] as const;
+type Inventory = {
+  complete: boolean;
+  items: { protocol: "tcp" | "udp"; address: string; pid: number | null; container: string | null }[];
+};
 type Tab = (typeof tabs)[number];
 type Snapshot = {
   tab: Tab;
   info?: { rootless: boolean; version: string; containers: number; images: number };
   containers?: Container[];
   images?: Plan;
+  listeners?: Inventory;
   resources?: Resource[];
 };
 
@@ -396,6 +401,7 @@ export function EnginePanel({
         else if (tab === "containers" || tab === "projects")
           result.containers = (await query<{ items: Container[] }>("ps", {}, signal)).items;
         else if (tab === "images") result.images = await query("images.ls", {}, signal);
+        else if (tab === "portAudit") result.listeners = await query("listeners", {}, signal);
         else
           result.resources = (
             await query<{ items: Resource[] }>(tab === "volumes" ? "volumes.ls" : "networks.ls", {}, signal)
@@ -504,6 +510,33 @@ export function EnginePanel({
         </section>
       )}
       {info && <EngineStorage query={query} />}
+      {current?.listeners && (
+        <section className="j-card divide-y divide-[var(--line2)]">
+          <div className="space-y-2 p-4">
+            <h2 className="font-bold">{tr("nonLoopback", current.listeners.items.length)}</h2>
+            <p className="text-xs text-[var(--muted)]">{tr("listenerScope")}</p>
+            {!current.listeners.complete && (
+              <p role="alert" className="text-[var(--warn)]">
+                {tr("portAuditIncomplete")}
+              </p>
+            )}
+          </div>
+          {current.listeners.items.map((item, index) => (
+            <div className="flex flex-wrap items-center gap-2 p-4" key={index}>
+              <span className="j-chip">{item.protocol.toUpperCase()}</span>
+              <code className="min-w-0 flex-1 basis-40">{item.address}</code>
+              <span className="text-xs text-[var(--muted)]">
+                {[
+                  item.container && tr("listenerContainer", item.container.slice(0, 12)),
+                  item.pid && tr("listenerProcess", item.pid),
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || term("unknown")}
+              </span>
+            </div>
+          ))}
+        </section>
+      )}
       {current?.containers && (!containers.length || !groups.length) && (
         <p>
           {tr("nothingToShow")}

@@ -20,6 +20,7 @@ pub struct Settings {
     pub proxy: Proxy,
     pub acme: Acme,
     pub relay: Relay,
+    pub deploy: Deploy,
     pub probes: Probes,
     pub jobs: Jobs,
     pub bench: Bench,
@@ -110,6 +111,12 @@ pub struct Acme {
 #[serde(default, deny_unknown_fields)]
 pub struct Jobs {
     pub log_retention_days: u32,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Deploy {
+    pub block_exposed_ports: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -303,6 +310,7 @@ const KEYS: &[&str] = &[
     "acme.agree_tos",
     "relay.bytes_per_second",
     "relay.archive_retention_days",
+    "deploy.block_exposed_ports",
     "probes.interval_seconds",
     "jobs.log_retention_days",
     "bench.max_cents",
@@ -403,6 +411,15 @@ mod tests {
             &BTreeMap::new(),
         )?;
         assert_eq!(toml::to_string(&defaults)?, toml::to_string(&example)?);
+        assert!(!defaults.deploy.block_exposed_ports);
+        assert!(
+            parse(
+                "",
+                &BTreeMap::from([("deploy.block_exposed_ports".into(), "1".into())])
+            )?
+            .deploy
+            .block_exposed_ports
+        );
         let text = r#"
             [http]
             public_base_url = "https://forge.example.org"

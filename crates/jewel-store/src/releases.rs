@@ -39,6 +39,22 @@ pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
         sqlx::query("ALTER TABLE run_releases ADD COLUMN proxy_required INTEGER NOT NULL DEFAULT 0 CHECK(proxy_required IN (0,1))")
             .execute(&mut *tx).await?;
     }
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_releases') WHERE name='port_block')",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        sqlx::query(
+            "ALTER TABLE run_releases ADD COLUMN port_block INTEGER CHECK(port_block IN (0,1))",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("CREATE TABLE IF NOT EXISTS release_port_reports (
+        deployment_id TEXT PRIMARY KEY REFERENCES deployments(id) ON DELETE CASCADE,
+        block INTEGER NOT NULL, complete INTEGER NOT NULL, exposed INTEGER NOT NULL CHECK(exposed BETWEEN 0 AND 1024))")
+        .execute(&mut *tx).await?;
     if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info('release_transfers') WHERE name='high_water')")
         .fetch_one(&mut *tx).await? {
         sqlx::query("ALTER TABLE release_transfers ADD COLUMN high_water INTEGER NOT NULL DEFAULT 0")
@@ -102,8 +118,17 @@ pub struct TransferProgress {
     pub updated_at: String,
 }
 
+// Repository readers can see the finding, never other tenants' addresses or PIDs.
+#[derive(Clone, Copy, Debug, Serialize, sqlx::FromRow, PartialEq, Eq)]
+pub struct PortReport {
+    pub block: bool,
+    pub complete: bool,
+    pub exposed: i64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DeploymentDetail {
+    pub port_audit: Option<PortReport>,
     #[serde(flatten)]
     pub record: super::DeploymentRecord<Option<String>>,
     pub release_phase: Option<String>,
@@ -135,6 +160,8 @@ pub enum RelayUpdate {
 pub struct ManagedRelease {
     #[serde(skip)]
     pub proxy_required: bool,
+    #[serde(skip)]
+    pub port_block: Option<bool>,
     pub run_id: String,
     pub server_id: String,
     pub config_digest: String,
@@ -714,6 +741,7 @@ impl Store {
         &self,
         id: &str,
         generations: &[String],
+        port_block: bool,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !Self::release_allowed(&mut tx, id).await? {
@@ -742,8 +770,8 @@ impl Store {
                 "proxy approvals changed before switching".into(),
             ));
         }
-        let updated = sqlx::query("UPDATE run_releases SET phase='executing',proxy_required=? WHERE deployment_id=? AND phase='transferring'")
-            .bind(!generations.is_empty()).bind(id).execute(&mut *tx).await?;
+        let updated = sqlx::query("UPDATE run_releases SET phase='executing',proxy_required=?,port_block=? WHERE deployment_id=? AND phase='transferring'")
+            .bind(!generations.is_empty()).bind(port_block).bind(id).execute(&mut *tx).await?;
         if updated.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
@@ -799,7 +827,8 @@ impl Store {
         outcome: ReleaseOutcome,
         reason: &str,
     ) -> Result<(), StoreError> {
-        self.reconcile_release(id, outcome, reason, false).await
+        self.reconcile_release(id, outcome, reason, false, None)
+            .await
     }
 
     pub async fn reconcile_release(
@@ -808,8 +837,33 @@ impl Store {
         outcome: ReleaseOutcome,
         reason: &str,
         failed_during_deploy: bool,
+        report: Option<PortReport>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(report) = report {
+            let run: Option<String> = sqlx::query_scalar(
+                "SELECT run_id FROM run_releases WHERE deployment_id=? AND phase='executing'",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(run) = run {
+                sqlx::query("INSERT INTO release_port_reports(deployment_id,block,complete,exposed) VALUES(?,?,?,?)")
+                    .bind(id).bind(report.block).bind(report.complete).bind(report.exposed).execute(&mut *tx).await?;
+                if !report.complete || report.exposed != 0 {
+                    let kind = if report.exposed != 0 {
+                        "port_exposed"
+                    } else {
+                        "port_audit_incomplete"
+                    };
+                    let message =
+                        serde_json::json!({"kind":kind,"deployment_id":id,"report":report});
+                    sqlx::query("INSERT INTO run_events(run_id,sequence,state,message)
+                        SELECT ?,coalesce(max(sequence),-1)+1,'Deploying',? FROM run_events WHERE run_id=?")
+                        .bind(&run).bind(message.to_string()).bind(&run).execute(&mut *tx).await?;
+                }
+            }
+        }
         Self::finish_release_in(&mut tx, id, outcome, reason, failed_during_deploy).await?;
         tx.commit().await?;
         Ok(())
@@ -944,7 +998,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("jewel-inspection-{}.db", uuid::Uuid::now_v7()));
         let store = release_queue(&path).await?;
-        store.start_release_plan("d1", &[]).await?;
+        store.start_release_plan("d1", &[], false).await?;
         store.defer_release("d1").await?;
         sqlx::query("UPDATE release_retries SET since=datetime('now','-6 minutes')")
             .execute(store.pool())
@@ -1080,7 +1134,7 @@ mod tests {
             )
             .await?;
         store.confirm_git_archive("d1", &bundle, &tar).await?;
-        store.start_release_plan("d1", &[]).await?;
+        store.start_release_plan("d1", &[], false).await?;
         store
             .finish_release("d1", ReleaseOutcome::RolledBack, "test")
             .await?;
@@ -1150,7 +1204,7 @@ mod tests {
             std::env::temp_dir().join(format!("jewel-archive-pins-{}.db", uuid::Uuid::now_v7()));
         let store = release_queue(&path).await?;
         store.begin_release_archive("d1", &"a".repeat(64)).await?;
-        store.start_release_plan("d1", &[]).await?;
+        store.start_release_plan("d1", &[], false).await?;
         store
             .finish_release("d1", ReleaseOutcome::Failed, "unknown host state")
             .await?;
@@ -1260,7 +1314,8 @@ mod tests {
         sqlx::raw_sql(
             "DROP TRIGGER revoke_git_delivery; DROP TABLE release_git_grants;
             DROP TABLE release_git_sources; ALTER TABLE run_releases DROP COLUMN transport;
-            ALTER TABLE run_releases DROP COLUMN proxy_required;",
+            ALTER TABLE run_releases DROP COLUMN proxy_required;
+            ALTER TABLE run_releases DROP COLUMN port_block;",
         )
         .execute(store.pool())
         .await?;
@@ -1268,6 +1323,7 @@ mod tests {
         let store = Store::connect(&path).await?;
         assert_eq!(store.release("one").await?.transport, "relay");
         assert!(!store.release("one").await?.proxy_required);
+        assert_eq!(store.release("one").await?.port_block, None);
         assert_eq!(store.release("two").await?.transport, "relay");
         sqlx::raw_sql("INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES('other','admin','other','main','private');
             INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework)
@@ -1389,7 +1445,7 @@ mod tests {
             )
             .await?;
         assert!(matches!(
-            store.start_release_plan(&id, &[]).await,
+            store.start_release_plan(&id, &[], false).await,
             Err(StoreError::InvalidTransition(_))
         ));
         assert!(matches!(
@@ -1407,7 +1463,7 @@ mod tests {
         assert!(!store.release_authorized(&id).await?);
         assert!(matches!(manifest().await, Err(StoreError::Forbidden)));
         assert!(matches!(
-            store.start_release_plan(&id, &[]).await,
+            store.start_release_plan(&id, &[], false).await,
             Err(StoreError::InvalidTransition(_))
         ));
         store.pool.close().await;
@@ -1534,7 +1590,7 @@ mod tests {
         assert_eq!(store.run("one").await?.state, "NeedsHuman");
         assert!(store.release("one").await?.follow_up_task_id.is_some());
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE event->>'$.event'='release.revoked' AND event->>'$.actor'='admin'").fetch_one(store.pool()).await?,2);
-        assert!(store.start_release_plan("d1", &[]).await.is_err());
+        assert!(store.start_release_plan("d1", &[], false).await.is_err());
         assert!(store.pending_releases().await?.is_empty());
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
@@ -1755,7 +1811,7 @@ mod tests {
                 );
                 assert_eq!(store.pending_releases().await?[0].run_id, "two");
                 store.claim_deployment("d2").await?;
-                store.start_release_plan("d2", &[]).await?;
+                store.start_release_plan("d2", &[], false).await?;
             } else {
                 assert_eq!(store.release("two").await?.phase, "executing");
                 assert_eq!(store.activity_counts().await?.stalled_releases, 1);
@@ -2035,13 +2091,14 @@ mod tests {
                     .map(|r| r.generation)
                     .collect();
                 if !pins.is_empty() {
-                    assert!(store.start_release_plan(&id, &[]).await.is_err());
+                    assert!(store.start_release_plan(&id, &[], false).await.is_err());
                     assert!(store
-                        .start_release_plan(&id, &["stale".into()])
+                        .start_release_plan(&id, &["stale".into()], false)
                         .await
                         .is_err());
                 }
-                store.start_release_plan(&id, &pins).await?;
+                store.start_release_plan(&id, &pins, run == "next").await?;
+                assert_eq!(store.release(run).await?.port_block, Some(run == "next"));
                 assert_eq!(store.release(run).await?.proxy_required, !pins.is_empty());
                 assert_eq!(
                     store.proxy_verdict_allowed(&id, &pins).await?,
@@ -2073,12 +2130,30 @@ mod tests {
                     .await
                     .is_err());
             }
+            let report = (run == "first").then_some(PortReport {
+                block: false,
+                complete: true,
+                exposed: 2,
+            });
             let (a, b) = tokio::join!(
-                store.reconcile_release(&id, outcome, "node status", run == "step-failed"),
-                store.reconcile_release(&id, outcome, "node status", run == "step-failed")
+                store.reconcile_release(&id, outcome, "node status", run == "step-failed", report),
+                store.reconcile_release(&id, outcome, "node status", run == "step-failed", report)
             );
             a?;
             b?;
+            assert_eq!(
+                store.visible_deployment(&id, None).await?.port_audit,
+                report
+            );
+            assert_eq!(
+                store
+                    .run_events(run)
+                    .await?
+                    .iter()
+                    .filter(|e| e.message.contains("port_exposed"))
+                    .count(),
+                usize::from(report.is_some())
+            );
             let binding = store.release(run).await?;
             assert_eq!(binding.phase, "finished");
             assert_eq!(

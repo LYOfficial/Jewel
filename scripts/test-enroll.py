@@ -117,6 +117,7 @@ def main(base, role, name, fingerprint):
     assert info['artifact_quota']['used_bytes'] == 0
     assert info['image_retention'] == 1
     assert info['docker_df'] == 1
+    assert info['port_audit'] == info['proxy_verify'] == 1
     if role == 'deploy':
         assert 'workspace_cleanup' not in info
     else:

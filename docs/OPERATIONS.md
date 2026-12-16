@@ -501,6 +501,39 @@ include `docker`, `docker_rootless` and `docker_rpc`. Never share this socket
 with Jewel, build workers or Agents. The operator and anyone able to label
 resources on that engine must be trusted.
 
+### Check deployment ports
+
+Upgrade each deployment node and confirm `port_audit: 1` before starting a
+new plan. In the server pool, select **Containers and images → Port audit**
+as a host operator or superadmin. This view reads the Linux node's own network
+namespace. It works without Docker; when present, the local Engine adds
+published TCP and UDP bindings. Missing PIDs are normal when the SSH account
+cannot read another process's file descriptors. Sandbox IDs are hidden.
+
+Jewel samples before the first step and again after local health, before any
+proxy check. A new non-loopback listener, a replacement socket at the same
+address or a non-loopback TCP binding on a declared proxy port is a finding.
+Other existing services such as SSH are excluded from the comparison. A
+`deploy.expose` entry permits proxying only. Bind the application to loopback,
+for example `127.0.0.1:8080:80` in Compose. The Compose preflight still rejects
+unsafe mappings regardless of the runtime policy.
+
+By default findings and incomplete checks are warnings. To block, set
+`deploy.block_exposed_ports = true` in the controller configuration or
+`JEWEL_DEPLOY_BLOCK_EXPOSED_PORTS=1` and restart. Supply rollback steps even
+for manual plans. An incomplete baseline stops the plan before any command;
+a finding or incomplete second sample triggers rollback. Verify recovery if
+rollback fails. A deployment can be briefly reachable before rollback.
+
+Each sample has three seconds, at most 1024 entries and 4 MiB per `/proc/net`
+table. Check permissions and the Engine socket on incomplete results. Compose,
+an explicit socket path or a previously detected Engine requires a working
+Engine for the check. The inventory does not test external reachability, other
+namespaces or listeners that start later. Unrelated concurrent service changes
+may appear in the comparison; use a dedicated target for strict enforcement.
+
+### Inspect storage and retain images
+
 On the deployment host overview, **Docker storage usage** is an on-demand
 snapshot from the local Engine (`docker_df: 1`). Compare its layer, writable
 layer, volume and exclusive cache figures with `docker system df` on the same

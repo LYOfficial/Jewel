@@ -509,6 +509,10 @@ async fn transfer(
         proxy::ReleaseCheck::prepare(store, control, &deployment.server_id, &config).await?;
     let mut request = DeployPlanRequest {
         deployment_id: deployment.id.clone(),
+        port_policy: Some(jewel_node::PortPolicy {
+            block: config::get().deploy.block_exposed_ports,
+            declared: config.expose.iter().map(|entry| entry.port).collect(),
+        }),
         plan: DeploymentPlan {
             plan_id: format!("release-{}", deployment.id),
             revision: deployment.revision.clone(),
@@ -744,6 +748,7 @@ async fn process(
         .await
         .map_err(|_| anyhow::anyhow!("SSH target unavailable"))?;
     let mut verification = None;
+    let mut port_block = binding.port_block;
     let mut deadline = Duration::from_secs(30);
     let request = if binding.phase == "executing" {
         // A lost response is ambiguous. Never repeat a switch or a rollback.
@@ -770,7 +775,13 @@ async fn process(
             .as_ref()
             .map(proxy::ReleaseCheck::generations)
             .unwrap_or_default();
-        if let Err(error) = store.start_release_plan(id, &pins).await {
+        let block = plan
+            .port_policy
+            .as_ref()
+            .context("missing port policy")?
+            .block;
+        port_block = Some(block);
+        if let Err(error) = store.start_release_plan(id, &pins, block).await {
             if let StoreError::InvalidTransition(reason) = error {
                 store
                     .finish_release(id, ReleaseOutcome::Failed, &reason)
@@ -835,6 +846,13 @@ async fn process(
         }
     }
     if journal.needs_inspection()
+        || (journal.state == "succeeded"
+            && port_block.is_some_and(|block| {
+                journal
+                    .port_audit
+                    .as_ref()
+                    .is_none_or(|audit| audit.block != block || (block && !audit.clear()))
+            }))
         || (proxy_required && journal.state == "succeeded" && journal.proxy_verified != Some(true))
     {
         let _ = session.close().await;
@@ -891,6 +909,14 @@ async fn process(
             outcome,
             &reason.chars().take(2048).collect::<String>(),
             journal.failure_phase.as_deref() == Some("deploy"),
+            journal
+                .port_audit
+                .as_ref()
+                .map(|audit| jewel_store::PortReport {
+                    block: audit.block,
+                    complete: audit.complete,
+                    exposed: audit.port_exposed.len() as i64,
+                }),
         )
         .await?;
     if outcome == ReleaseOutcome::Healthy {

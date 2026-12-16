@@ -22,6 +22,8 @@ mod deployment_gate;
 mod engine;
 mod git_build;
 mod job_artifacts;
+mod listeners;
+pub use listeners::{Inventory as ListenerInventory, PortAudit, PortPolicy};
 mod release_archives;
 mod runtime;
 mod sandbox;
@@ -458,6 +460,8 @@ pub struct NodeInfo {
     pub deployment_policy: u8,
     #[serde(default)]
     pub proxy_verify: u8,
+    #[serde(default)]
+    pub port_audit: u8,
     pub podman: bool,
 }
 
@@ -924,6 +928,7 @@ pub async fn node_info() -> NodeInfo {
         compose_preflight: 1,
         deployment_policy: 1,
         proxy_verify: 1,
+        port_audit: u8::from(cfg!(target_os = "linux")),
         podman,
     }
 }
@@ -1377,6 +1382,11 @@ pub async fn dispatch_request(
         .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
         "node.info" => serde_json::to_value(node_info().await)
             .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
+        "node.listeners"
+            if cfg!(target_os = "linux") && request.params == serde_json::json!({}) =>
+        {
+            Ok(serde_json::json!(listeners::snapshot(false).await))
+        }
         "workspace.gc" if cfg!(target_os = "linux") && request.params == serde_json::json!({}) => {
             tokio::task::spawn_blocking(|| workspace_gc::collect(&node_state_root()))
                 .await
@@ -1761,6 +1771,8 @@ impl DeploymentPlan {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeployPlanRequest {
     pub deployment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_policy: Option<PortPolicy>,
     pub plan: DeploymentPlan,
     #[serde(default = "default_lease_seconds")]
     pub lease_seconds: u64,
@@ -1789,6 +1801,7 @@ pub struct DeployRenewRequest {
 #[serde(tag = "phase", content = "step", rename_all = "snake_case")]
 pub enum PendingAction {
     Deploy(String),
+    AuditPorts,
     Verify,
     VerifyProxy,
     Rollback(String),
@@ -1812,6 +1825,8 @@ pub struct DeploymentJournal {
     /// Only written together with a successful terminal receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_audit: Option<PortAudit>,
     pub last_error: Option<String>,
     pub lease_expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2215,6 +2230,14 @@ fn deployment_path(deployment_id: &str) -> Result<PathBuf, String> {
 
 pub fn validate_deployment_plan(request: &DeployPlanRequest) -> Result<(), String> {
     deployment_path(&request.deployment_id)?;
+    if let Some(policy) = &request.port_policy {
+        if policy.declared.len() > 32 || policy.declared.contains(&0) {
+            return Err("invalid deployment port policy".into());
+        }
+        if policy.block && request.plan.rollback_steps.is_empty() {
+            return Err("blocking port audit requires rollback steps".into());
+        }
+    }
     if request.plan.plan_id.is_empty() || request.plan.revision.is_empty() {
         return Err("plan_id and revision are required".into());
     }
@@ -2358,11 +2381,11 @@ fn interruption(
     }
 }
 
-async fn guarded_action<F: std::future::Future<Output = Result<(), String>>>(
+async fn guarded_action<T, F: std::future::Future<Output = Result<T, String>>>(
     id: &str,
     deadline: tokio::time::Instant,
     action: F,
-) -> Result<(), String> {
+) -> Result<T, String> {
     tokio::pin!(action);
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     loop {
@@ -2471,6 +2494,7 @@ async fn execute_plan(
         completed_rollback_steps: Vec::new(),
         pending_action: None,
         proxy_verified: None,
+        port_audit: None,
         last_error: None,
         failure_phase: None,
         lease_expires_at: Some(now_epoch_seconds().saturating_add(request.lease_seconds)),
@@ -2480,15 +2504,31 @@ async fn execute_plan(
     // Validate all projects before any mutation, including hooks or image pulls.
     // A rejected preflight must not execute rollback commands either.
     let mut projects = compose::Projects::default();
-    if request.plan.uses_compose() {
-        if let Err(reason) = guarded_action(
-            &request.deployment_id,
-            deadline,
-            projects.prepare(&request.plan),
-        )
-        .await
-        {
+    let compose = request.plan.uses_compose();
+    let preflight = async {
+        if compose {
+            projects.prepare(&request.plan).await?;
+        }
+        let Some(policy) = &request.port_policy else {
+            return Ok(None);
+        };
+        let before = listeners::snapshot(compose).await;
+        if policy.block && !before.complete {
+            return Err("port audit unavailable".into());
+        }
+        Ok(Some((policy, before)))
+    };
+    let baseline = match guarded_action(&request.deployment_id, deadline, preflight).await {
+        Ok(baseline) => baseline,
+        Err(reason) => {
             let _lock = journal_lock(&path)?;
+            if reason == "port audit unavailable" {
+                journal.port_audit = Some(PortAudit {
+                    block: true,
+                    complete: false,
+                    port_exposed: Vec::new(),
+                });
+            }
             journal.state = "failed".into();
             journal.failure_phase = Some("preflight".into());
             journal.lease_expires_at = None;
@@ -2496,7 +2536,7 @@ async fn execute_plan(
             write_deployment_journal(&path, &journal)?;
             return serde_json::to_value(journal).map_err(|e| e.to_string());
         }
-    }
+    };
     for (index, step) in request.plan.steps.iter().enumerate() {
         journal.begin_action(&path, PendingAction::Deploy(step.id.clone()))?;
         let result =
@@ -2521,6 +2561,43 @@ async fn execute_plan(
         .await
         {
             return rollback(&path, &request.plan, &projects, journal, "verify", reason).await;
+        }
+    }
+    if let Some((policy, before)) = baseline {
+        journal.begin_action(&path, PendingAction::AuditPorts)?;
+        let after = match guarded_action(&request.deployment_id, deadline, async {
+            Ok(listeners::snapshot(compose || before.engine).await)
+        })
+        .await
+        {
+            Ok(after) => after,
+            Err(reason) => {
+                return rollback(&path, &request.plan, &projects, journal, "verify", reason).await
+            }
+        };
+        let audit = policy.compare(before, after);
+        let blocked = policy.block && !audit.clear();
+        let reason = if audit.complete {
+            "port_exposed"
+        } else {
+            "port audit unavailable"
+        };
+        {
+            let _lock = journal_lock(&path)?;
+            journal = read_deployment_journal(&request.deployment_id)?;
+            journal.port_audit = Some(audit);
+            write_deployment_journal(&path, &journal)?;
+        }
+        if blocked {
+            return rollback(
+                &path,
+                &request.plan,
+                &projects,
+                journal,
+                "verify",
+                reason.into(),
+            )
+            .await;
         }
     }
     let proxy_verified = gate.is_some();
@@ -2588,6 +2665,7 @@ fn reconcile_deployment(identity: DeployIdentity) -> Result<DeploymentJournal, S
         completed_rollback_steps: Vec::new(),
         pending_action: None,
         proxy_verified: None,
+        port_audit: None,
         last_error: Some(
             "deployment journal missing; late execution blocked; verify target manually".into(),
         ),
@@ -2933,6 +3011,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn port_block_cannot_switch_without_a_restore_action() {
+        let mut request: DeployPlanRequest = serde_json::from_value(serde_json::json!({
+            "deployment_id":"audit", "port_policy":{"block":true,"declared":[8080]},
+            "plan":{"plan_id":"release-audit","revision":"v1","steps":[{"id":"switch","command":["true"]}]}
+        })).unwrap();
+        assert_eq!(
+            validate_deployment_plan(&request).unwrap_err(),
+            "blocking port audit requires rollback steps"
+        );
+        request.port_policy.as_mut().unwrap().block = false;
+        validate_deployment_plan(&request).unwrap();
+    }
+
+    #[test]
     fn older_node_does_not_imply_new_capabilities_or_resource_values() {
         let node: NodeInfo = serde_json::from_value(serde_json::json!({
             "os":"linux", "arch":"aarch64", "hostname":"worker", "git":true,
@@ -2944,6 +3036,7 @@ mod tests {
         assert_eq!(node.docker_df, 0);
         assert_eq!(node.deployment_policy, 0);
         assert_eq!(node.proxy_verify, 0);
+        assert_eq!(node.port_audit, 0);
         assert_eq!(node.agent_runtime, None);
         assert_eq!(node.agent_sandbox, 0);
         assert_eq!(node.job_env_pipe, 0);
@@ -3797,6 +3890,7 @@ mod tests {
         let state_dir = deployment_test_state_dir("idempotent");
         std::env::set_var("JEWEL_NODE_STATE_DIR", &state_dir);
         let request = DeployPlanRequest {
+            port_policy: None,
             deployment_id: "deploy-idempotent".into(),
             plan: DeploymentPlan {
                 plan_id: "plan-1".into(),
@@ -3824,6 +3918,7 @@ mod tests {
         let mut conflicting = first.clone();
         conflicting.revision = "revision-2".into();
         let conflict = deploy_plan(DeployPlanRequest {
+            port_policy: None,
             deployment_id: conflicting.deployment_id,
             plan: DeploymentPlan {
                 plan_id: conflicting.plan_id,
@@ -3860,6 +3955,7 @@ mod tests {
         })
         .unwrap();
         let response = deploy_plan(DeployPlanRequest {
+            port_policy: None,
             deployment_id: id.into(),
             lease_seconds: 60,
             plan: DeploymentPlan {
@@ -3915,6 +4011,7 @@ mod tests {
         std::env::set_var("JEWEL_NODE_STATE_DIR", &state_dir);
         let failed: DeploymentJournal = serde_json::from_value(
             deploy_plan(DeployPlanRequest {
+                port_policy: None,
                 deployment_id: "deploy-failed".into(),
                 plan: DeploymentPlan {
                     plan_id: "plan-failed".into(),
@@ -3941,6 +4038,7 @@ mod tests {
 
         let spawn_failed: DeploymentJournal = serde_json::from_value(
             deploy_plan(DeployPlanRequest {
+                port_policy: None,
                 deployment_id: "deploy-spawn-failed".into(),
                 plan: DeploymentPlan {
                     plan_id: "plan-spawn-failed".into(),
@@ -3972,6 +4070,7 @@ mod tests {
             &DeploymentJournal {
                 deployment_id: "deploy-cancelled".into(),
                 proxy_verified: None,
+                port_audit: None,
                 plan_id: "plan-cancelled".into(),
                 failure_phase: None,
                 revision: "revision-cancelled".into(),
@@ -3995,6 +4094,7 @@ mod tests {
             &DeploymentJournal {
                 deployment_id: "deploy-expired".into(),
                 proxy_verified: None,
+                port_audit: None,
                 plan_id: "plan-expired".into(),
                 failure_phase: None,
                 revision: "revision-expired".into(),
@@ -4021,6 +4121,7 @@ mod tests {
             &DeploymentJournal {
                 deployment_id: "deploy-renew".into(),
                 proxy_verified: None,
+                port_audit: None,
                 plan_id: "plan-renew".into(),
                 failure_phase: None,
                 revision: "revision-renew".into(),
@@ -4046,6 +4147,7 @@ mod tests {
         );
 
         let health = deploy_plan(DeployPlanRequest {
+            port_policy: None,
             deployment_id: "deploy-health-rollback".into(),
             plan: DeploymentPlan {
                 plan_id: "plan-health-rollback".into(),

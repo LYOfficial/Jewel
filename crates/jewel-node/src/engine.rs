@@ -52,6 +52,16 @@ pub(super) async fn probe() -> Option<bool> {
     info["rootless"].as_bool()
 }
 
+pub(super) async fn published_ports(required: bool) -> Result<Option<Value>> {
+    if !required
+        && std::env::var_os("JEWEL_DOCKER_SOCKET").is_none()
+        && !socket_path()?.try_exists().map_err(|_| Error::Engine)?
+    {
+        return Ok(None);
+    }
+    local()?.get("/containers/json").await.map(Some)
+}
+
 pub(super) async fn execute(op: Op, p: Params) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(13), local()?.run(op, p))
         .await
@@ -227,7 +237,7 @@ fn hex_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-fn sandbox(l: &Value) -> bool {
+pub(super) fn sandbox(l: &Value) -> bool {
     l["io.jewel.sandbox"] == "true"
 }
 fn owner(l: &Value) -> Value {

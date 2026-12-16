@@ -359,6 +359,38 @@ blocks use while the permission is absent; revoke the token to retire it
 permanently. Signing out ends the browser session; changing the account
 password revokes all its personal Git tokens.
 
+## External agent Git tokens
+
+In **Administration → External agent Git tokens**, a human superadmin can
+choose a repository, a non-interactive agent username (3–40 characters), a
+scope (1–40) and a lifetime of 1–30 days (default 7). Both names must start
+with a lowercase ASCII letter and contain only lowercase letters, digits and
+hyphens. Each repository and prefix pair can have one active token. The
+instance limit is 256. Copy the token once and store it in a credential helper.
+
+For username `build-bot` and scope `docs`, enter `build-bot` and the token
+at the HTTPS prompts, then push under the prefix shown in the form:
+
+```sh
+git -c credential.useHttpPath=true clone https://forge.example/git/alice/demo.git
+git -C demo -c credential.useHttpPath=true push origin HEAD:refs/heads/agent/external/build-bot/docs/update
+```
+
+The token can read the whole repository. It can create, update and delete
+branches under its prefix, excluding protected branches and symbolic refs.
+The server rejects a mixed out-of-scope push before updating any refs. Keep
+each push to 32 refs or fewer and each full ref name to at most 255 bytes.
+The token cannot start a browser session, use the general API, or inherit a
+human's push workflow grants. No built-in Run is created for these branches.
+
+Revoke by token ID in the same panel. Changing the issuer's password or
+removing their superadmin role also revokes the token. Reissuing an identical
+prefix does not restore the old credential. The Git hook checks the original
+token ID again while the refs are locked. The `agent_git.prepared` audit event
+records the actor, token ID, receipt and authorized updates at that point;
+it is not confirmation that Git completed the transaction. As with personal
+tokens, revocation cannot undo an update past its last authorization check.
+
 ## Git over SSH
 
 Git SSH is off by default. Use a dedicated persistent OpenSSH host key,

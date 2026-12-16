@@ -10,7 +10,25 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
         title TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, writable INTEGER NOT NULL CHECK(writable IN (0,1)),
         expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE(user_id,title));").execute(pool).await?;
+        UNIQUE(user_id,title));
+        CREATE TABLE IF NOT EXISTS agent_git_tokens(
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+        issuer TEXT NOT NULL REFERENCES auth_accounts(user_id) ON DELETE CASCADE,
+        prefix TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL,
+        UNIQUE(repository_id,prefix));
+        CREATE TRIGGER IF NOT EXISTS invalidate_agent_issuer AFTER UPDATE OF is_superadmin,kind ON users
+        WHEN NEW.kind<>'human' OR NOT NEW.is_superadmin BEGIN
+            INSERT INTO audit_log(event) SELECT json_object('event','agent_git.invalidated','agent',user_id,'token_id',id,'issuer',issuer)
+                FROM agent_git_tokens WHERE issuer=NEW.id;
+            DELETE FROM agent_git_tokens WHERE issuer=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS invalidate_agent_identity AFTER UPDATE OF username,kind,is_superadmin ON users
+        WHEN OLD.kind='agent' BEGIN
+            INSERT INTO audit_log(event) SELECT json_object('event','agent_git.invalidated','agent',user_id,'token_id',id,'issuer',issuer)
+                FROM agent_git_tokens WHERE user_id=OLD.id;
+            DELETE FROM agent_git_tokens WHERE user_id=OLD.id;
+        END;").execute(pool).await?;
     Ok(())
 }
 
@@ -31,10 +49,29 @@ pub struct GitTokenGrant {
     pub user_id: String,
     pub owner: String,
     pub name: String,
+    pub agent_prefix: Option<String>,
 }
 
 impl GitTokenGrant {
     async fn valid(&self, db: &mut SqliteConnection, write: bool) -> Result<bool, StoreError> {
+        if let Some(prefix) = &self.agent_prefix {
+            return Ok(sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM agent_git_tokens t
+                JOIN users u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id
+                JOIN users i ON i.id=t.issuer JOIN auth_accounts a ON a.user_id=t.issuer
+                WHERE t.id=? AND t.user_id=? AND r.owner=? AND r.name=? AND t.prefix=?
+                AND u.kind='agent' AND NOT u.is_superadmin AND i.kind='human' AND i.is_superadmin
+                AND NOT a.must_change_password AND t.expires_at>CURRENT_TIMESTAMP
+                AND NOT EXISTS(SELECT 1 FROM auth_accounts WHERE user_id=u.id))",
+            )
+            .bind(&self.id)
+            .bind(&self.user_id)
+            .bind(&self.owner)
+            .bind(&self.name)
+            .bind(prefix)
+            .fetch_one(db)
+            .await?);
+        }
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM git_tokens t
             JOIN auth_accounts a ON a.user_id=t.user_id JOIN repositories r ON r.id=t.repository_id
@@ -63,6 +100,26 @@ impl GitTokenGrant {
         let mut tx = db.begin().await?;
         self.valid(&mut tx, true).await
     }
+
+    // Record authorization while Git holds the ref locks. A later Git failure
+    // or crash must never be reported as a successful ref change.
+    pub async fn prepare_agent_push(
+        &self,
+        path: &Path,
+        receipt: uuid::Uuid,
+        updates: &str,
+    ) -> Result<(), StoreError> {
+        let mut db =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path)).await?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        if self.agent_prefix.is_none() || !self.valid(&mut tx, true).await? {
+            return Err(StoreError::Forbidden);
+        }
+        schedules::audit(&mut tx, serde_json::json!({"event":"agent_git.prepared", "actor":self.user_id,
+            "owner":self.owner, "name":self.name, "token_id":self.id, "receipt":receipt.to_string(), "updates":updates})).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 pub(super) async fn password_changed(
@@ -71,6 +128,12 @@ pub(super) async fn password_changed(
 ) -> Result<(), StoreError> {
     sqlx::query("INSERT INTO audit_log(event) SELECT json_object('event','git.token.reset','actor',user_id,'token_id',id)
         FROM git_tokens WHERE user_id=?").bind(user).execute(&mut *db).await?;
+    sqlx::query("INSERT INTO audit_log(event) SELECT json_object('event','agent_git.reset','actor',issuer,'token_id',id)
+        FROM agent_git_tokens WHERE issuer=?").bind(user).execute(&mut *db).await?;
+    sqlx::query("DELETE FROM agent_git_tokens WHERE issuer=?")
+        .bind(user)
+        .execute(&mut *db)
+        .await?;
     sqlx::query("DELETE FROM git_tokens WHERE user_id=?")
         .bind(user)
         .execute(db)
@@ -155,7 +218,13 @@ impl Store {
         secret: &str,
         username: Option<&str>,
     ) -> Result<Option<GitTokenGrant>, StoreError> {
-        Ok(sqlx::query_as("SELECT t.id,t.user_id,r.owner,r.name FROM git_tokens t JOIN users u ON u.id=t.user_id
+        if secret.starts_with("jewel_bot_") {
+            return Ok(sqlx::query_as("SELECT t.id,t.user_id,r.owner,r.name,t.prefix AS agent_prefix
+                FROM agent_git_tokens t JOIN users u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id
+                WHERE t.token_hash=? AND t.expires_at>CURRENT_TIMESTAMP AND (? IS NULL OR u.username=?) AND u.kind='agent'")
+                .bind(hash_token(secret)).bind(username).bind(username).fetch_optional(&self.pool).await?);
+        }
+        Ok(sqlx::query_as("SELECT t.id,t.user_id,r.owner,r.name,NULL AS agent_prefix FROM git_tokens t JOIN users u ON u.id=t.user_id
             JOIN repositories r ON r.id=t.repository_id WHERE t.token_hash=? AND t.expires_at>CURRENT_TIMESTAMP
             AND (? IS NULL OR u.username=?) AND u.kind='human'")
             .bind(hash_token(secret)).bind(username).bind(username).fetch_optional(&self.pool).await?)

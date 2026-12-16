@@ -4,7 +4,11 @@
 use super::*;
 use jewel_store::pushes::{self as receipts, Outcome, Pending, Phase, Reservation};
 use sha2::{Digest, Sha256};
-use std::{env, fs, io::BufRead, sync::OnceLock};
+use std::{
+    env, fs,
+    io::{BufRead, Read},
+    sync::OnceLock,
+};
 use workflow_dispatch::Target;
 
 static HOOKS: OnceLock<PathBuf> = OnceLock::new();
@@ -16,6 +20,7 @@ pub(super) fn install() -> Result<tempfile::TempDir> {
         .prefix(".receive-")
         .tempdir_in(data_path().parent().unwrap())?;
     fs::create_dir(dir.path().join("capacity-only"))?;
+    fs::create_dir(dir.path().join("agent"))?;
     for (name, phase) in [
         ("pre-receive", "capacity"),
         ("reference-transaction", "$1"),
@@ -36,6 +41,9 @@ pub(super) fn install() -> Result<tempfile::TempDir> {
         dir.path().join("pre-receive"),
         dir.path().join("capacity-only/pre-receive"),
     )?;
+    for name in ["pre-receive", "reference-transaction"] {
+        fs::copy(dir.path().join(name), dir.path().join("agent").join(name))?;
+    }
     HOOKS
         .set(std::path::absolute(dir.path())?)
         .map_err(|_| anyhow::anyhow!("duplicate receive hook"))?;
@@ -48,6 +56,13 @@ pub(super) struct Hook {
 }
 
 impl Hook {
+    pub(super) fn agent() -> Self {
+        Self {
+            ids: vec![],
+            transport: "agent",
+        }
+    }
+
     pub(super) async fn load(
         store: &Store,
         owner: &str,
@@ -91,12 +106,17 @@ impl Hook {
             );
         }
         let mut path = HOOKS.get().context("missing receive hook")?.clone();
-        if grant.is_none() {
+        let agent = grant.as_ref().is_some_and(|g| g.transport == "agent");
+        if agent {
+            path.push("agent");
+        } else if grant.is_none() {
             path.push("capacity-only");
         }
         // Git silently ignores a hook without execute access, including on
         // a noexec mount. Reject the push before Git accepts any objects.
-        let required = if grant.is_some() {
+        let required = if agent {
+            &["pre-receive", "reference-transaction"][..]
+        } else if grant.is_some() {
             &["pre-receive", "reference-transaction", "post-receive"][..]
         } else {
             &["pre-receive"][..]
@@ -125,6 +145,7 @@ impl Hook {
                 (config::get().data.reserve_mib << 20).to_string(),
             )
             .env_remove("JEWEL_RECEIVE_TOKEN_PIN")
+            .env_remove("JEWEL_RECEIVE_TRANSPORT")
             .env_remove("JEWEL_RECEIVE_GRANTS");
         if let Some(grant) = grant {
             git.env("JEWEL_RECEIVE_GRANTS", grant.ids.join(","))
@@ -153,17 +174,75 @@ fn remove_proof(path: &FsPath) {
     }
 }
 
+// Check the entire requested update set before quarantine is released, then
+// check the actual locked refs as well. A symbolic ref may resolve elsewhere.
+fn agent_refs(input: impl Read, prefix: &str, requested: bool) -> Result<String> {
+    const LIMIT: u64 = 32 * 512;
+    let mut bytes = Vec::new();
+    input.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= LIMIT as usize && bytes.ends_with(b"\n"));
+    let head = git_ssh::default_ref(&env::current_dir()?)?;
+    let default = head
+        .strip_prefix("refs/heads/")
+        .context("missing default branch")?;
+    let updates = String::from_utf8(bytes)?;
+    for (index, line) in updates.split_terminator('\n').enumerate() {
+        let mut fields = line.split(' ');
+        for _ in 0..2 {
+            let oid = fields.next().context("missing object")?;
+            anyhow::ensure!(oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        let reference = fields.next().context("missing reference")?;
+        anyhow::ensure!(index < 32 && fields.next().is_none() && reference.len() <= 255);
+        jewel_git::validate_push_ref(reference, true, &["main", default])?;
+        let branch = reference
+            .strip_prefix("refs/heads/")
+            .context("invalid branch")?;
+        anyhow::ensure!(branch.starts_with(prefix) && !branch.eq_ignore_ascii_case(default));
+        if requested {
+            let status = std::process::Command::new("git")
+                .args(["symbolic-ref", "-q", "--no-recurse", reference])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            anyhow::ensure!(status.code() == Some(1));
+        }
+    }
+    Ok(updates)
+}
+
 pub(super) async fn receive() -> Result<()> {
-    let phase = match env::args().nth(2).as_deref() {
+    let phase_name = env::args().nth(2).context("missing phase")?;
+    let agent = env::var("JEWEL_RECEIVE_TRANSPORT").as_deref() == Ok("agent");
+    if agent && matches!(phase_name.as_str(), "aborted" | "committed" | "preparing") {
+        std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+        return Ok(());
+    }
+    let phase = match phase_name.as_str() {
         // At this point Git has finished unpacking into quarantine and has
         // not published any objects or changed any refs. Let Git unwind a
         // rejection itself, including cleanup of the quarantine directory.
-        Some("capacity") => {
-            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+        "capacity" | "prepared" if agent || phase_name == "capacity" => {
             let db = PathBuf::from(env::var_os("JEWEL_RECEIVE_DB").context("missing database")?);
-            if let Some(pin) = env::var_os("JEWEL_RECEIVE_TOKEN_PIN") {
-                let token: jewel_store::GitTokenGrant =
-                    serde_json::from_str(pin.to_str().context("invalid token pin")?)?;
+            let token: Option<jewel_store::GitTokenGrant> = env::var_os("JEWEL_RECEIVE_TOKEN_PIN")
+                .map(|raw| serde_json::from_slice(raw.as_encoded_bytes()))
+                .transpose()?;
+            if agent {
+                let grant = token.as_ref().context("missing agent grant")?;
+                let prefix = grant.agent_prefix.as_deref().context("missing prefix")?;
+                let updates =
+                    agent_refs(std::io::stdin().lock(), prefix, phase_name == "capacity")?;
+                if phase_name == "prepared" {
+                    let receipt = uuid::Uuid::parse_str(&env::var("JEWEL_RECEIPT")?)?;
+                    grant.prepare_agent_push(&db, receipt, &updates).await?;
+                    return Ok(());
+                }
+            } else {
+                anyhow::ensure!(token.as_ref().is_none_or(|t| t.agent_prefix.is_none()));
+                std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+            }
+            if let Some(token) = token {
                 anyhow::ensure!(
                     token.check_receive(&db).await?,
                     "Git token no longer authorized"
@@ -179,13 +258,13 @@ pub(super) async fn receive() -> Result<()> {
         }
         // Git >= 2.54 also invokes us before it locks or resolves refs. Drain
         // the entire pipe, but reserve only at the subsequent locked phase.
-        Some("preparing") => {
+        "preparing" => {
             std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
             return Ok(());
         }
-        Some("prepared") => Phase::Prepared,
-        Some("committed") => Phase::Committed,
-        Some("aborted") => Phase::Aborted,
+        "prepared" => Phase::Prepared,
+        "committed" => Phase::Committed,
+        "aborted" => Phase::Aborted,
         _ => anyhow::bail!("unknown reference transaction phase"),
     };
     let db = PathBuf::from(env::var_os("JEWEL_RECEIVE_DB").context("missing receipt database")?);

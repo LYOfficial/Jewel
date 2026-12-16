@@ -4734,6 +4734,13 @@ function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh:
       {data.identity?.is_superadmin && <DataDisk api={api} />}
       {data.identity?.is_superadmin && <MemberForm api={api} refresh={refresh} />}
       {data.identity?.is_superadmin && (
+        <div className="mb-4">
+          <PageBoundary inline>
+            <GitTokens api={api} repositories={data.repositories} identity={{ refresh }} />
+          </PageBoundary>
+        </div>
+      )}
+      {data.identity?.is_superadmin && (
         <WorkflowValues api={api} repositories={data.repositories} organizations={data.organizations} />
       )}
       <div className="grid grid-cols-2 gap-4 max-[820px]:grid-cols-1">
@@ -5025,7 +5032,7 @@ function SettingsPage({
           )}
           {api && !mustChangePassword && (
             <PageBoundary inline>
-              <GitTokens api={api} repositories={repositories} username={account} />
+              <GitTokens api={api} repositories={repositories} identity={{ username: account }} />
             </PageBoundary>
           )}
           {api && !mustChangePassword && <PersonalKeys api={api} />}

@@ -228,6 +228,14 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/git-tokens/{id}/revoke", post(git_tokens::revoke))
         .route(
+            "/api/v1/admin/agent-git-tokens",
+            get(git_tokens::agents).post(git_tokens::issue_agent),
+        )
+        .route(
+            "/api/v1/admin/agent-git-tokens/{id}/revoke",
+            post(git_tokens::revoke_agent),
+        )
+        .route(
             "/api/v1/ssh-keys",
             get(enrollment::list_keys).post(enrollment::save_key),
         )
@@ -1204,12 +1212,15 @@ async fn git_dispatch(
     } else {
         "upload-pack"
     };
-    let hook = if let Some(actor) = request_parts
+    let hook = if command != "receive-pack" {
+        None
+    } else if grant.is_some_and(|token| token.agent_prefix.is_some()) {
+        Some(pushes::Hook::agent())
+    } else if let Some(actor) = request_parts
         .extensions
         .get::<jewel_store::AuthUserRecord>()
         .map(|auth| &auth.user.id)
         .or_else(|| grant.map(|token| &token.user_id))
-        .filter(|_| command == "receive-pack")
     {
         match pushes::Hook::load(&store, &owner, &repo, actor, "http").await {
             Ok(hook) => hook,

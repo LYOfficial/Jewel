@@ -65,9 +65,9 @@ def personal_tokens(data, admin, repository, root, http, sha, git):
 
     # Stock Git first receives a 401 challenge. Supply the secret only through
     # the disposable helper's environment and disable all host credential stores.
-    def client(token, *args, fail=False):
-        helper = '!f() { if test "$1" = get; then echo username=admin; echo "password=$JEWEL_TEST_TOKEN"; fi; }; f'
-        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='0', JEWEL_TEST_TOKEN=token)
+    def client(token, *args, fail=False, user='admin'):
+        helper = '!f() { if test "$1" = get; then echo "username=$JEWEL_TEST_USER"; echo "password=$JEWEL_TEST_TOKEN"; fi; }; f'
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='0', JEWEL_TEST_TOKEN=token, JEWEL_TEST_USER=user)
         proc = subprocess.run(['git', '-c', 'credential.helper=', '-c', 'credential.helper=' + helper, *args],
                               cwd=root, env=env, capture_output=True, timeout=30)
         assert fail == bool(proc.returncode), (args, proc.returncode)
@@ -143,11 +143,101 @@ def personal_tokens(data, admin, repository, root, http, sha, git):
     replacement = api('git-tokens', request, admin, 201)
     api('git-tokens/' + issued['item']['id'] + '/revoke', {}, admin, 404)
     call('Bearer ' + replacement['token'], 200)
+    bots = 'admin/agent-git-tokens'
+    spec = dict(username='build-bot', scope='docs', days=1, repository_id=repository)
+    api(bots, spec, fixture['STATIC'], 403)
+    api(bots, token=fixture['STATIC'], status=403)
+    api(bots, dict(spec, username='admin'), admin, 409)
+    for extra in (dict(username='jewel[reviewer]'), dict(scope='../../'), dict(scope='main/'), dict(days=31)):
+        api(bots, dict(spec, **extra), admin, 400)
+    bot = api(bots, spec, admin, 201)
+    api(bots, spec, admin, 409)
+    api(bots, token=bot['token'], status=401)
+    api('bootstrap', token=bot['token'], status=401)
+    api('git-tokens', token=bot['token'], status=401)
+    assert api(bots, token=admin)['items'] == [bot['item']]
+    assert bot['item']['prefix'] == 'agent/external/build-bot/docs/'
+    branch = 'refs/heads/' + bot['item']['prefix']
+    call(basic('admin', bot['token']), 401)
+    call('Bearer ' + bot['token'], 200)
+    call('Bearer ' + bot['token'], 403, url=http.replace('demo.git', 'other-private.git'))
+
+    def push(*refs, fail=False):
+        client(bot['token'], 'push', http, *refs, fail=fail, user=spec['username'])
+
+    client(bot['token'], 'clone', '-q', http, 'via-bot', user=spec['username'])
+    assert git('-C', 'via-bot', 'rev-parse', 'HEAD').strip() == sha
+    push('HEAD:' + branch + 'one', 'HEAD:' + branch + 'two')
+    for ref in ('refs/heads/main', 'refs/heads/agent/another-run', 'refs/tags/test', 'refs/heads/free',
+                branch.rstrip('/') + '-other/update', branch.replace('build-bot', 'someone') + 'change'):
+        push('HEAD:' + branch + 'mixed', 'HEAD:' + ref, fail=True)
+        git('-C', bare, 'show-ref', '--verify', '--quiet', branch + 'mixed', fail=True)
+        git('-C', bare, 'show-ref', '--verify', '--quiet', ref, fail=True)
+    push(':refs/heads/trunk', fail=True)
+    git('-C', bare, 'symbolic-ref', branch + 'alias', 'refs/heads/trunk')
+    push(':' + branch + 'alias', fail=True)
+    git('-C', bare, 'symbolic-ref', '--delete', branch + 'alias')
+    assert git('-C', bare, 'rev-parse', 'trunk').strip() == sha
+    push(':' + branch + 'one', ':' + branch + 'two')
+    with closing(sqlite3.connect(data / 'jewel.db')) as db:
+        actor, = db.execute("SELECT id FROM users WHERE username='build-bot'").fetchone()
+        records = [json.loads(row[0]) for row in db.execute("SELECT event FROM audit_log WHERE event->>'$.event'='agent_git.prepared'")]
+        assert records and all(e['actor'] == actor and e['token_id'] == bot['item']['id'] for e in records)
+        assert sorted(line.split()[-1] for e in records for line in e['updates'].splitlines()) == [branch + s for s in ('one', 'one', 'two', 'two')]
+        assert not db.execute('SELECT 1 FROM pending_pushes').fetchall()
+    # Delay the locked transaction, after pre-receive. Reissuing the exact
+    # same prefix must not let the previous token finish that update.
+    locked = hook.parent.parent / 'agent/reference-transaction'
+    script = locked.read_bytes()
+    previous = bot
+    try:
+        locked.write_bytes(script.replace(b'exec ', b'if test "$1" = prepared; then\n touch token-test-waiting\n while test -f token-test-waiting; do sleep .1; done\nfi\nexec '))
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraHeader',
+                   GIT_CONFIG_VALUE_0='Authorization: Bearer ' + previous['token'])
+        with subprocess.Popen(['git', 'push', http, 'HEAD:' + branch + 'late'], cwd=root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                deadline = time.monotonic() + 15
+                while not marker.exists():
+                    assert proc.poll() is None and time.monotonic() < deadline
+                    time.sleep(.05)
+                api(bots + '/' + previous['item']['id'] + '/revoke', {}, admin, 204)
+                bot = api(bots, spec, admin, 201)
+                marker.unlink()
+                proc.communicate(timeout=20)
+                assert proc.returncode
+            finally:
+                marker.unlink(missing_ok=True)
+                if proc.poll() is None:
+                    proc.kill()
+    finally:
+        locked.write_bytes(script)
+    git('-C', bare, 'show-ref', '--verify', '--quiet', branch + 'late', fail=True)
+    call('Bearer ' + previous['token'], 401)
+    push('HEAD:' + branch + 'late')
+    push(':' + branch + 'late')
+    print('Agent Git tokens: actor audit, no delegated workflow, locked same-prefix replacement rejected OK')
+    # Even a never-initialized default branch inside the prefix stays protected.
+    empty = api('repositories', dict(owner='admin', name='empty-bot', default_branch=bot['item']['prefix'] + 'seed'), admin, 201)
+    seed = api(bots, dict(spec, repository_id=empty['repository']['id']), admin, 201)
+    client(seed['token'], 'push', http.replace('demo.git', 'empty-bot.git'), 'HEAD:' + branch + 'seed',
+           fail=True, user=spec['username'])
+    git('-C', data / 'repos/admin/empty-bot.git', 'show-ref', '--verify', '--quiet', branch + 'seed', fail=True)
+    api(bots + '/' + seed['item']['id'] + '/revoke', {}, admin, 204)
+    call('Bearer ' + seed['token'], 401, url=http.replace('demo.git', 'empty-bot.git'))
+    with closing(sqlite3.connect(data / 'jewel.db')) as db:
+        assert db.execute('SELECT token_hash FROM agent_git_tokens').fetchone() == (hashlib.sha256(bot['token'].encode()).hexdigest(),)
+        assert db.execute("SELECT kind FROM users WHERE username='build-bot'").fetchall() == [('agent',)]
+        assert not db.execute("SELECT 1 FROM auth_accounts a JOIN users u ON a.user_id=u.id WHERE u.username='build-bot'").fetchall()
     api('auth/change-password', dict(username='admin', password=secrets.token_hex(20)), admin)
+    call('Bearer ' + bot['token'], 401)
+    assert not api(bots, token=admin)['items']
+    print('Agent Git tokens: identity, clone, scoped push/delete, mixed refs, symbolic ref, protected seed, revoke and reset OK')
     call('Bearer ' + replacement['token'], 401)
-    for path in [data / 'server.log', *data.glob('jewel.db*'), root / 'via-token/.git/config']:
+    for path in [data / 'server.log', *data.glob('jewel.db*'), root / 'via-token/.git/config', root / 'via-bot/.git/config']:
         raw = path.read_bytes()
-        assert not any(t.encode() in raw for t in (read, write['token'], pending['token'], newer['token'], replacement['token']))
+        assert not any(t.encode() in raw for t in (read, write['token'], pending['token'], newer['token'], replacement['token'],
+                                                   previous['token'], bot['token'], seed['token']))
     print('Personal Git tokens: Basic clone, Bearer, single repository, scope, protected refs, revoke, expiry and reset OK')
 
 

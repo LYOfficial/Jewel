@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Repository-scoped HTTPS credentials. Basic auth accepts only personal Git
+//! Repository-scoped HTTPS credentials. Basic auth accepts only scoped Git
 //! tokens, never account passwords, session tokens or the deployment token.
 use super::*;
 use server_access::Session;
@@ -25,7 +25,8 @@ pub(super) async fn authenticate(
     } else {
         return None;
     };
-    if !secret.starts_with("jewel_git_") || secret.len() != 53 {
+    if !(secret.starts_with("jewel_git_") || secret.starts_with("jewel_bot_")) || secret.len() != 53
+    {
         return None;
     }
     store
@@ -97,6 +98,77 @@ pub(super) async fn revoke(
 ) -> Result<StatusCode, Response> {
     store
         .revoke_git_token(human(&auth)?, &id)
+        .await
+        .map_err(store_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentIssue {
+    username: String,
+    repository_id: String,
+    scope: String,
+    days: u16,
+}
+
+fn admin<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a str, Response> {
+    human(auth)?;
+    bearer_token(headers)
+        .filter(|_| auth.as_ref().is_some_and(|a| a.is_superadmin))
+        .ok_or_else(|| store_error(StoreError::Forbidden))
+}
+
+pub(super) async fn agents(
+    State(store): State<Store>,
+    auth: Session,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Response> {
+    let items = store
+        .agent_git_tokens(admin(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(json!({"items":items})))
+}
+
+pub(super) async fn issue_agent(
+    State(store): State<Store>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(request): Json<AgentIssue>,
+) -> Result<Response, Response> {
+    let (item, token) = store
+        .issue_agent_git_token(
+            admin(&auth, &headers)?,
+            &request.username,
+            &request.repository_id,
+            &request.scope,
+            request.days,
+        )
+        .await
+        .map_err(|e| match e {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"agent_git_conflict"})),
+            )
+                .into_response(),
+            other => store_error(other),
+        })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"item":item,"token":token})),
+    )
+        .into_response())
+}
+
+pub(super) async fn revoke_agent(
+    State(store): State<Store>,
+    auth: Session,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Response> {
+    store
+        .revoke_agent_git_token(admin(&auth, &headers)?, &id)
         .await
         .map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT)

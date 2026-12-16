@@ -46,6 +46,9 @@ For the isolated 16-scenario acceptance suite use a disposable Linux Docker
 host with Compose, Buildx, `sch_netem`, `flock`, Git, curl and Python 3. Run
 `JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
 The suite uses a random project name and a private `docker-container` builder.
+Before building, it pulls missing external service images (including nginx only
+for the optional comparison), retrying after 10, 30 and 60 seconds. Compose
+starts the services with `--pull never`; the nested Engine starts in step 14.
 It removes the builder and its cache after loading the two temporary images.
 It runs a privileged nested demo Engine and checks for fixture key leakage.
 On exit, including errors and HUP/INT/TERM, it takes down the entire project

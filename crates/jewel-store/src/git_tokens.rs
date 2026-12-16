@@ -57,7 +57,7 @@ pub struct GitToken {
 enum Credential {
     #[default]
     Token,
-    Session,
+    Session(String),
     Ssh,
 }
 
@@ -73,11 +73,11 @@ pub struct GitGrant {
 }
 
 impl GitGrant {
-    pub fn session(session: &str, user: &str, owner: &str, name: &str) -> Self {
+    pub fn session(session: &str, user: &UserRecord, owner: &str, name: &str) -> Self {
         Self {
-            credential: Credential::Session,
+            credential: Credential::Session(user.username.clone()),
             id: hash_token(session),
-            user_id: user.into(),
+            user_id: user.id.clone(),
             owner: owner.into(),
             name: name.into(),
             agent_prefix: None,
@@ -115,11 +115,12 @@ impl GitGrant {
             .fetch_one(db)
             .await?);
         }
-        let current: bool = match self.credential {
-            Credential::Session => sqlx::query_scalar(
+        let current: bool = match &self.credential {
+            Credential::Session(username) => sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM auth_sessions s JOIN auth_accounts a ON a.user_id=s.user_id
-                 WHERE s.token_hash=? AND s.user_id=? AND NOT a.must_change_password AND s.expires_at>CURRENT_TIMESTAMP)",
-            ).bind(&self.id).bind(&self.user_id).fetch_one(&mut *db).await?,
+                 JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.user_id=? AND u.username=?
+                 AND u.kind='human' AND NOT a.must_change_password AND s.expires_at>CURRENT_TIMESTAMP)",
+            ).bind(&self.id).bind(&self.user_id).bind(username).fetch_one(&mut *db).await?,
             Credential::Ssh => sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM git_keys k JOIN auth_accounts a ON a.user_id=k.user_id
                  WHERE k.id=? AND k.user_id=? AND NOT a.must_change_password)",

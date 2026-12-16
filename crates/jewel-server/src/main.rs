@@ -1170,7 +1170,7 @@ async fn git_dispatch(
         let Some(secret) = bearer_token(&request_parts.headers) else {
             return git_error(StatusCode::FORBIDDEN);
         };
-        session = jewel_store::GitGrant::session(secret, &auth.user.id, &owner, &repo);
+        session = jewel_store::GitGrant::session(secret, &auth.user, &owner, &repo);
         Some(&session)
     } else {
         request_parts.extensions.get::<jewel_store::GitGrant>()
@@ -1440,10 +1440,72 @@ async fn repository_branches(Path((owner, repo)): Path<(String, String)>) -> imp
     }
 }
 
+// Body extraction may have taken arbitrarily long since middleware authorization.
+// Keep only a scoped pin through the blocking Git work, never the bearer token.
+struct WebWriter {
+    store: Store,
+    pin: Option<jewel_store::GitGrant>,
+}
+
+impl WebWriter {
+    async fn authorize(
+        store: Store,
+        auth: &server_access::Session,
+        headers: &HeaderMap,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Self, Response> {
+        let pin = if let Some(actor) = auth {
+            let token = bearer_token(headers).ok_or_else(|| store_error(StoreError::Forbidden))?;
+            let grant = jewel_store::GitGrant::session(token, &actor.user, owner, repo);
+            if !grant.check(&store, true).await.map_err(store_error)? {
+                return Err(store_error(StoreError::Forbidden));
+            }
+            Some(grant)
+        } else {
+            // Only the static API token can reach these endpoints without a session.
+            None
+        };
+        Ok(Self { store, pin })
+    }
+
+    // Called only inside spawn_blocking. Bound the wait while refs are locked.
+    fn recheck(&self) -> Result<(), GitError> {
+        if let Some(pin) = &self.pin {
+            let allowed = tokio::runtime::Handle::current().block_on(timeout(
+                Duration::from_secs(2),
+                pin.check(&self.store, true),
+            ));
+            if !matches!(allowed, Ok(Ok(true))) {
+                return Err(GitError::AccessRevoked);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(&self, path: &FsPath, branch: &str) -> Result<(), GitError> {
+        if git_ssh::default_ref(path)
+            .ok()
+            .is_none_or(|head| head == format!("refs/heads/{branch}"))
+        {
+            return Err(GitError::ProtectedBranch);
+        }
+        data_disk::publish(path)?;
+        self.recheck()
+    }
+}
+
 async fn repository_branch(
+    State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<RepositoryBranchRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    let writer = match WebWriter::authorize(store, &auth, &headers, &owner, &repo).await {
+        Ok(writer) => writer,
+        Err(response) => return response,
+    };
     let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
         Err(status) => {
@@ -1459,20 +1521,29 @@ async fn repository_branch(
     if let Err(error) = data_disk::publish(&path) {
         return git_edit_error(error);
     }
-    match create_branch_cas(
-        &path,
-        &request.name,
-        &format!("refs/heads/{}", request.from_branch),
-    ) {
-        Ok(branch) => (StatusCode::CREATED, Json(branch)).into_response(),
-        Err(error) => git_edit_error(error),
+    match tokio::task::spawn_blocking(move || {
+        create_branch_cas(&path, &request.name, &request.from_branch, |repo| {
+            writer.publish(repo, &request.name)
+        })
+    })
+    .await
+    {
+        Ok(Ok(branch)) => (StatusCode::CREATED, Json(branch)).into_response(),
+        Ok(Err(error)) => git_edit_error(error),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
 async fn repository_new_file(
+    State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<NewFileRequest>,
 ) -> Response {
+    if let Err(response) = WebWriter::authorize(store, &auth, &headers, &owner, &repo).await {
+        return response;
+    }
     let Ok(repo) = browse_repository_path(&owner, &repo) else {
         return git_edit_error(GitError::NotFound);
     };
@@ -1499,10 +1570,16 @@ async fn repository_new_file(
 }
 
 async fn repository_commit(
+    State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<RepositoryCommitRequest>,
 ) -> Response {
+    let writer = match WebWriter::authorize(store, &auth, &headers, &owner, &repo).await {
+        Ok(writer) => writer,
+        Err(response) => return response,
+    };
     // Older clients send author fields. Only the authenticated principal can
     // supply Git identity. The static API token has no personal account.
     let (author, email) = match auth.as_deref() {
@@ -1520,7 +1597,7 @@ async fn repository_commit(
             return (status, Json(json!({"error":"repository not found"}))).into_response()
         }
     };
-    tokio::task::spawn_blocking(move || commit_response(&path, request, &author, &email))
+    tokio::task::spawn_blocking(move || commit_response(&path, request, &author, &email, &writer))
         .await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -1530,6 +1607,7 @@ fn commit_response(
     request: RepositoryCommitRequest,
     author: &str,
     email: &str,
+    writer: &WebWriter,
 ) -> Response {
     if git_ssh::default_ref(path)
         .ok()
@@ -1554,7 +1632,7 @@ fn commit_response(
         branch: &request.branch,
         create_from: request.create_from.as_deref(),
         create_only: &create_only,
-        before_publish: data_disk::publish,
+        before_publish: &|repo| writer.publish(repo, &request.branch),
     };
     let base = target.create_from.unwrap_or(target.branch);
     let changes: Vec<FileChange> = request
@@ -1602,6 +1680,11 @@ fn commit_response(
                     json!({"path": change.path, "content": content, "mode": mode})
                 })
                 .collect::<Vec<_>>();
+            // A stale base skips the publication callback. Check again before
+            // returning file contents from the newer, possibly private tree.
+            if let Err(error) = writer.recheck() {
+                return git_edit_error(error);
+            }
             (
                 StatusCode::CONFLICT,
                 [(header::CACHE_CONTROL, "private, no-store")],
@@ -1620,7 +1703,9 @@ fn commit_response(
 fn git_edit_error(error: GitError) -> Response {
     let status = match error {
         GitError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
-        GitError::ProtectedBranch | GitError::AgentBranch => StatusCode::FORBIDDEN,
+        GitError::ProtectedBranch | GitError::AgentBranch | GitError::AccessRevoked => {
+            StatusCode::FORBIDDEN
+        }
         GitError::CasRejected | GitError::PathOccupied => StatusCode::CONFLICT,
         GitError::NotFound => StatusCode::NOT_FOUND,
         GitError::InvalidPath | GitError::InvalidRef => StatusCode::BAD_REQUEST,

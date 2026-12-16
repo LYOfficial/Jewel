@@ -25,6 +25,14 @@ For editor commits, Jewel sets both Git author and committer from the session:
 for the static automation token. Legacy `author` and `author_email` fields are
 ignored. This attribution does not authenticate authors in pushed Git objects.
 
+Editor commits and branch creation recheck the original human session, username
+and current push permission after reading the body and again with Git refs
+locked. Revocation before the final check returns 403 and no ref moves.
+`from_branch` is a branch name, not a Git revision expression. Creating a branch
+verifies its source and creates its destination in the same transaction.
+The new-file preflight checks authorization after body extraction. A stale
+commit rechecks it before returning the current file contents in a 409.
+
 Repository commits compare `expected_head` against `branch` or, when creating
 a topic branch, against `create_from`. Source verification and topic creation
 share one Git ref transaction. A moved base returns 409 `branch changed while

@@ -444,6 +444,11 @@ public key again does not authorize a push started under the old registration.
 A rejection after quarantine can leave unreachable Git objects. Revocation
 does not reverse an update past the last check or stop an active download.
 
+Web edits and new branches also recheck the session and write permission while
+Git holds the reference locks. An expired session, changed login name, lost
+permission or unavailable final authorization aborts the transaction. The
+editor rejects symbolic destinations. Refresh access before retrying a 403.
+
 Smart HTTP and SSH pushes require space above `data.reserve_mib` on the
 data, bare repository and objects volumes. The smallest headroom, capped
 at 1 GiB, limits the incoming pack. HTTP also needs room to stage the

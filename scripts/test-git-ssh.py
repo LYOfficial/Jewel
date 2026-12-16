@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -50,19 +51,56 @@ def locked_push(hook, root, bare, env, url, spec):
         hook.write_bytes(original)
 
 
-def revoke_upload(http, token, revoke):
+def revoke_upload(http, token, revoke, body=None):
     # Hyper sends 100 Continue only once the handler starts reading the body.
-    url = urlsplit(http)
+    url = urlsplit(http + '/git-receive-pack' if body is None else http)
+    payload = b'0000' if body is None else json.dumps(body).encode()
     with socket.create_connection((url.hostname, url.port), timeout=15) as sock, sock.makefile('rb') as stream:
-        sock.sendall((f'POST {url.path}/git-receive-pack HTTP/1.1\r\nHost: {url.netloc}\r\n'
-                      f'Authorization: Bearer {token}\r\nContent-Length: 4\r\n'
+        sock.sendall((f'POST {url.path} HTTP/1.1\r\nHost: {url.netloc}\r\n'
+                      f'Authorization: Bearer {token}\r\nContent-Length: {len(payload)}\r\n'
+                      'Content-Type: application/json\r\n'
                       'Expect: 100-continue\r\nConnection: close\r\n\r\n').encode())
         assert stream.readline().startswith(b'HTTP/1.1 100 ')
         while stream.readline().strip():
             pass
         revoke()
-        sock.sendall(b'0000')
+        sock.sendall(payload)
         assert stream.readline().startswith(b'HTTP/1.1 403 ')
+
+
+def locked_web_write(bare, endpoint, body, session, revoke):
+    # Pause Git after it has prepared the exact transaction in this disposable repo.
+    hook = bare / 'hooks/reference-transaction'
+    marker = bare / 'editor-waiting'
+    assert not hook.exists() and not marker.exists()
+    hook.write_bytes(b'''#!/bin/sh
+cat >/dev/null
+if test "$1" = prepared; then
+    touch editor-waiting
+    while test -f editor-waiting; do sleep .1; done
+fi
+''')
+    hook.chmod(0o700)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(api, endpoint, body, session, 403)
+            try:
+                deadline = time.monotonic() + 10
+                while not marker.exists():
+                    if pending.done():
+                        pending.result()
+                        raise AssertionError('write stopped before Git locked the ref')
+                    assert time.monotonic() < deadline
+                    time.sleep(.05)
+                assert (bare / 'refs/heads' / (body.get('branch', body.get('name')) + '.lock')).exists()
+                revoke()
+            finally:
+                marker.unlink(missing_ok=True)
+            pending.result(timeout=10)
+    finally:
+        hook.unlink()
+        marker.unlink(missing_ok=True)
+    assert not list((bare / 'refs').rglob('*.lock'))
 
 
 def organization_push(data, admin, root, env, http, git):
@@ -98,6 +136,45 @@ def organization_push(data, admin, root, env, http, git):
     assert subprocess.run(['git', 'ls-remote', url], cwd=root, env=connection, capture_output=True, timeout=20).returncode
     api('git-tokens/' + issued['item']['id'] + '/revoke', {}, session, 204)
     print('Organization Git: locked update and deletion rejected on downgrade and removal, read-only and regrant OK')
+    role('developer')
+    path = 'repositories/engineering/demo/'
+    branch = dict(name='web-branch', from_branch='trunk')
+    head = git('-C', bare, 'rev-parse', target).strip().decode()
+    edit = dict(branch='contribution', expected_head=head, message='editor', changes=[dict(path='new', content='a')])
+    before = git('-C', bare, 'show-ref')
+    endpoint = api.__globals__['base'] + '/api/v1/' + path
+    revoke_upload(endpoint + 'commit', session, lambda: role('guest'), edit)
+    role('developer')
+    revoke_upload(endpoint + 'branches', session, lambda: role('none'), branch)
+    role('developer')
+    revoke_upload(endpoint + 'new-file', session, lambda: role('guest'),
+                  dict(branch='contribution', expected_head=head, path='new'))
+    role('maintainer')
+    locked_web_write(bare, path + 'commit', edit, session, lambda: role('reporter'))
+    role('developer')
+    locked_web_write(bare, path + 'commit', dict(edit, branch='new-topic', create_from='trunk'), session, lambda: role('none'))
+    role('owner')
+    locked_web_write(bare, path + 'branches', branch, session, lambda: api('auth/logout', {}, session, 204))
+
+    def rename(name):
+        api('auth/change-password', dict(username=name, password=secrets.token_hex(20)), admin)
+
+    locked_web_write(bare, path + 'commit', edit, admin, lambda: rename('renamed-admin'))
+    rename('admin')
+    assert git('-C', bare, 'show-ref') == before
+    git('-C', bare, 'symbolic-ref', 'refs/heads/alias', 'refs/heads/trunk')
+    api(path + 'commit', dict(edit, branch='alias'), admin, 403)
+    assert git('-C', bare, 'symbolic-ref', 'refs/heads/alias').strip() == b'refs/heads/trunk'
+    git('-C', bare, 'symbolic-ref', '--delete', 'refs/heads/alias')
+    git('-C', bare, 'symbolic-ref', 'refs/heads/web-branch', 'refs/heads/missing')
+    api(path + 'branches', branch, admin, 403)
+    assert git('-C', bare, 'symbolic-ref', 'refs/heads/web-branch').strip() == b'refs/heads/missing'
+    git('-C', bare, 'symbolic-ref', '--delete', 'refs/heads/web-branch')
+    assert git('-C', bare, 'show-ref') == before
+    api(path + 'branches', dict(branch, from_branch='trunk~0'), admin, 400)
+    api(path + 'branches', branch, admin, 201)
+    api(path + 'commit', edit, admin, 201)
+    print('Web edits: upload downgrade, locked edit, topic and branch revocation, rename, aliases and retry OK')
 
 
 def personal_tokens(data, admin, repository, root, http, sha, git):

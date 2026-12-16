@@ -3,6 +3,8 @@
 # Keep JEWEL_MASTER_KEY and JEWEL_API_TOKEN in the service environment only.
 [data]
 dir = "data"
+# Keep this much free for the running forge when admitting repository imports.
+reserve_mib = 1024
 
 [http]
 host = "127.0.0.1"

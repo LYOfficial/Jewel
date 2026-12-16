@@ -38,7 +38,7 @@ def exercise(root):
     env = {k: v for k, v in os.environ.items() if not k.startswith('JEWEL_')}
     env.update(JEWEL_CONFIG=str(config), JEWEL_API_TOKEN=token, JEWEL_MASTER_KEY=key,
                JEWEL_HTTP_PORT='2', JEWEL__HTTP__PORT=str(port), JEWEL_PROXY_ENABLED='0',
-               JEWEL_IMPORT_MAX_MIB='64', JEWEL__IMPORT__READONLY='false',
+               JEWEL_IMPORT_MAX_MIB='64', JEWEL__IMPORT__READONLY='false', JEWEL_DATA_RESERVE_MIB='256',
                JEWEL_JOBS_LOG_RETENTION_DAYS='10', JEWEL__JOBS__LOG_RETENTION_DAYS='3650',
                JEWEL_PROXY_GLOBAL_RPS='300', JEWEL__PROXY__DOMAIN_RPS='40', JEWEL__PROXY__HSTS_SECONDS='0')
     model_secret = secrets.token_hex(32)
@@ -185,6 +185,7 @@ def exercise(root):
     assert settings['import']['max_mib'] == 64 and not settings['import']['readonly']
     assert settings['jobs']['log_retention_days'] == 3650
     assert not settings['proxy']['enabled'] and Path(settings['data']['dir']) == data
+    assert settings['data']['reserve_mib'] == 256
     assert settings['proxy']['global_rps'] == 300 and settings['proxy']['domain_rps'] == 40
     assert settings['proxy']['hsts_seconds'] == 0
     assert not (backup / 'bootstrap-admin.txt').exists()

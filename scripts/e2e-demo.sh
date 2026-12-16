@@ -1029,6 +1029,8 @@ assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_su
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="3" and values["jewel_server_ready_ratio"]=="1", values
 assert values["jewel_servers_disk_unknown"]==values["jewel_servers_workspace_cleanup_errors"]=="0", values
+assert values["jewel_data_disk_unknown"]==values["jewel_data_disk_below_reserve"]=="0", values
+assert values["jewel_data_disk_low"] in ("0","1"), values
 assert 0 <= int(values["jewel_servers_disk_critical"]) <= int(values["jewel_servers_disk_low"]) <= 3, values
 assert int(values["jewel_gateway_requests_total"])>0 and int(values["jewel_gateway_input_tokens"])>0, values
 print("Persisted activity totals:",values)'

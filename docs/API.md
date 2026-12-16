@@ -43,6 +43,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | POST | `/api/v1/auth/change-password` | `{username,password}` with current session. Members retain their username. On success, other sessions are revoked. Password work at capacity: 429 and `Retry-After`. |
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Available during initial password rotation. |
 | POST | `/api/v1/admin/members` | Superadmin session: `{username}` creates a personal login. Returns 201 `{user,initial_password}` once, with `Cache-Control: no-store`. Occupied namespace: 409. |
+| GET | `/api/v1/admin/storage` | Human superadmin session only, `no-store`. Current data volume: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are `null`; no host path is returned. |
 | POST | `/api/v1/audit` | Append a `client.submitted` event; the supplied JSON is nested under `payload` |
 | GET/POST | `/api/v1/users` | List or create local user records |
 | GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
@@ -55,7 +56,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET/POST | `/api/v1/organizations` | List or create organization records |
 | POST | `/api/v1/import-jobs/discover` | `{provider,pat}` → accessible sources, destination owners and organization diagnostics |
 | POST | `/api/v1/import-jobs/preview` | `{access:{provider,pat},repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail` |
-| GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id}`, 409 for changed plans |
+| GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
 | GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions |
 | GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |
 | POST | `/api/v1/import-jobs/{id}/cancel` | Stop unpublished work and discard the job credential |

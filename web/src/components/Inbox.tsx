@@ -35,7 +35,7 @@ function destination(item: Item) {
   }
 }
 
-function useRefresh(refresh: () => void, enabled: boolean) {
+export function useRefresh(refresh: () => void, enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
     const update = () => {

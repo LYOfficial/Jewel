@@ -335,6 +335,14 @@ impl Store {
         Ok(())
     }
 
+    pub async fn import_git_bytes(&self, item: &str) -> Result<u64, StoreError> {
+        let bytes: i64 = sqlx::query_scalar("SELECT json_extract(summary,'$.bytes') FROM import_results WHERE item_id=? AND json_type(summary,'$.bytes')='integer'")
+            .bind(item).fetch_one(&self.pool).await?;
+        bytes
+            .try_into()
+            .map_err(|_| StoreError::InvalidValue("import size".into()))
+    }
+
     pub async fn import_summary(&self, item: &str) -> Result<Value, StoreError> {
         let raw: Option<String> =
             sqlx::query_scalar("SELECT summary FROM import_results WHERE item_id=?")

@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import time
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 oauth = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
 api = oauth['api']
@@ -48,6 +49,7 @@ def fixture(directory):
 class Forge(oauth['Provider']):
     attempts = {}
     pause = False
+    pause_team = False
 
     def smart(self, post):
         auth = self.headers.get('Authorization')
@@ -118,7 +120,7 @@ class Forge(oauth['Provider']):
             return self.reply([dict(row, id=202, number=4 if github else 'IA4', title='old issue'),
                                dict(row, id=203, number=8, pull_request={})])
         if suffix == '/pulls':
-            if self.pause or self.attempts[key] == 1:
+            if self.pause or (self.pause_team and repo is team) or self.attempts[key] == 1:
                 self.send_response(429 if github else 403)
                 self.send_header('Retry-After', '1')
                 self.end_headers()
@@ -143,7 +145,68 @@ def wait(path, admin, predicate):
     raise TimeoutError(report['job'])
 
 
+def storage(directory, admin, reserve, batch=4096):
+    # The networkless Compose fixture has its own 256 MiB tmpfs. Exercise
+    # pressure by raising the configured floor, never filling the host disk.
+    (directory / 'fixture.toml').write_text(f'[data]\nreserve_mib={reserve}\n[import]\nbatch_mib={batch}\n')
+    Forge.restart()
+    disk = api('admin/storage', token=admin)
+    assert set(disk) == {'disk_available_bytes', 'disk_total_bytes', 'reserve_bytes'}
+    assert 0 < disk['disk_available_bytes'] <= disk['disk_total_bytes']
+    assert disk['reserve_bytes'] == reserve << 20
+    with urlopen(api.__globals__['base'] + '/metrics', timeout=5) as response:
+        metrics = dict(line.split() for line in response.read().decode().splitlines() if line.startswith('jewel_data_disk_'))
+    assert metrics['jewel_data_disk_unknown'] == '0'
+    assert metrics['jewel_data_disk_below_reserve'] == str(int(reserve > 32))
+    if reserve > 32:
+        assert metrics['jewel_data_disk_low'] == '1'
+
+
+def check_limits(directory, admin, plan):
+    selected = [dict(s, name=s['name'] + '-budget') for s in plan['repositories']]
+    request = dict(plan, repositories=selected)
+    preview = api('import-jobs/preview', request, admin)
+    request['confirmation'] = preview['confirmation']
+    before = api('import-jobs', token=admin)
+    storage(directory, admin, 4294967295)
+    assert api('import-jobs', request, admin, 507) == {'error': 'import_storage_full'}
+    assert api('import-jobs', token=admin) == before
+    storage(directory, admin, 32)
+    Forge.pause = True
+    job = api('import-jobs', request, admin, 202)
+    path = 'import-jobs/' + job['id']
+    wait(path, admin, lambda j: '限流' in (j['cursor'] or ''))
+    storage(directory, admin, 4294967295)
+    result = wait(path, admin, lambda j: j['state'] == 'failed')
+    assert [row['item']['error'] for row in result['items']] == ['import_storage_full'] * 2
+    assert not (directory / 'imports' / job['id']).exists()
+    Forge.pause = False
+    storage(directory, admin, 32, batch=1)
+    # *.bin is tracked by LFS in this fixture. Count actual Git objects on
+    # hosts with and without a globally installed LFS filter.
+    (Forge.src / 'large.dat').write_bytes(secrets.token_bytes(600 * 1024))
+    git(Forge.src, 'add', 'large.dat')
+    git(Forge.src, 'commit', '-m', 'under-reported size')
+    assert int(git(Forge.src, 'cat-file', '-s', 'HEAD:large.dat')) == 600 * 1024
+    Forge.pause_team = True
+    job = api('import-jobs', request, admin, 202)
+    path = 'import-jobs/' + job['id']
+    partial = wait(path, admin, lambda j: '限流' in (j['cursor'] or ''))
+    assert partial['items'][0]['summary']['bytes'] > 512 * 1024
+    Forge.pause_team = False
+    Forge.restart()
+    result = wait(path, admin, lambda j: j['state'] not in ('running', 'queued'))
+    assert (result['job']['imported'], result['job']['failed']) == (1, 1)
+    assert result['items'][1]['item']['error'] == 'import_size_limit'
+    assert not (directory / 'imports' / job['id']).exists()
+    for index, entry in enumerate(selected):
+        target = directory / 'repos' / entry['owner'] / (entry['name'] + '.git')
+        assert target.exists() == (index == 0)
+    print('Data reserve: HTTP 507, restart refusal, actual batch bytes after restart and private staging cleanup OK')
+
+
 def exercise(directory, admin):
+    storage(directory, admin, 32)
     Forge.src = fixture(directory)
     api('organizations', dict(name='Team', slug='team'), admin, 201)
     api('import-jobs', token=oauth['STATIC'], status=403)
@@ -214,13 +277,14 @@ def exercise(directory, admin):
         wait('import-jobs/' + job['id'], admin, lambda j: j['skipped'] == 2)
         print(provider, 'personal + org, real Git refs, signatures, PR/Issue history, rate limits, attribution and idempotence OK')
     assert Forge.attempts[('api.github.com', '/repos/writer/one/issues')] == 1
+    check_limits(directory, admin, plan)
     with sqlite3.connect(directory / 'jewel.db') as db:
         for table in ['import_queue', 'import_pages', 'tasks', 'runs', 'jobs', 'reviews', 'deployments',
                       'notification_items', 'check_subscriptions', 'pending_checks', 'workflow_checks',
                       'merge_check_subscriptions', 'merge_check_jobs', 'workflow_dispatches', 'dispatched_jobs',
                       'workflow_schedules', 'push_grants', 'pending_pushes']:
             assert db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0, table
-        assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 4
+        assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 5
     db.close()
     for file in directory.rglob('*'):
         # Windows locks the contents of the empty service coordination file.

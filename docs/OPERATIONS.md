@@ -403,9 +403,22 @@ disables copying them. Progress and reports reopen from `#/imports`.
 
 The single server processes one job at a time, up to 20 repositories per job.
 `JEWEL_IMPORT_MAX_MIB` (1024) limits the declared and staged Git size;
-`JEWEL_IMPORT_BATCH_MIB` (4096) limits the batch estimate. `JEWEL_IMPORT_TIMEOUT`
-(3600 seconds) includes queue time. Reserve additional disk for pack expansion
-and SQLite. History pages are capped at 4 MiB each and 32 MiB per repository.
+`JEWEL_IMPORT_BATCH_MIB` (4096) limits both the batch estimate and the sum
+of staged Git file lengths. Published items are charged at their recorded
+import size even after a restart. Skipped items do not count. `JEWEL_IMPORT_TIMEOUT`
+(3600 seconds) includes queue time. History pages are capped at 4 MiB each and 32 MiB per repository.
+
+Set `data.reserve_mib` (`JEWEL_DATA_RESERVE_MIB`, default 1024, range
+1–4294967295) to leave room on the data volume for SQLite and logs. The
+admin page shows the available space and reserve. An import requires room
+for the estimated batch above this floor. Unknown or insufficient space
+returns HTTP 507 before the credential is queued. Jewel checks again for
+each repository, before caching history, during remote Git operations
+(250 ms sampling), at Git completion and before publication. A failed item
+does not roll back earlier imports. These are admission checks, not a hard
+filesystem quota: allow headroom for bursts, concurrent writes and SQLite
+growth. Monitor any separate mounts independently.
+
 On restart, completed repositories and cached pages are reused; an incomplete
 Git transfer restarts. Cancellation keeps published repositories. For a retry,
 submit a fresh preview with **跳过** to skip existing destinations.
@@ -968,7 +981,7 @@ after restore, check the original key and snapshot together. Do not generate
 a replacement key to recover previously encrypted data.
 
 `/metrics` exposes instance-wide Prometheus aggregates without resource IDs.
-Except for the gateway histogram and proxy counters, samples come from a single SQLite read snapshot.
+Except for the gateway histogram, proxy counters and data volume, samples come from a single SQLite read snapshot.
 
 - `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total` count
   records, not attempts. `jewel_runs_queued`, `jewel_jobs_queued` and
@@ -994,6 +1007,11 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   `jewel_server_ready_ratio` divides `jewel_servers_ready` by `jewel_servers`
   using the last recorded status, not a network probe at scrape time. Both
   report `NaN` without a denominator.
+- `jewel_data_disk_unknown`, `jewel_data_disk_low` and
+  `jewel_data_disk_below_reserve` are 0/1 gauges sampled from `data.dir` at
+  scrape time. Low means below 2 GiB, 10% or the configured reserve. Alert
+  immediately on unknown or below reserve. Only a human superadmin can view
+  exact byte counts in Jewel. Readiness is independent of this threshold.
 - `jewel_servers_disk_low` counts ready nodes with less than 2 GiB or less
   than 10% free on the node state filesystem. It includes all nodes counted
   by `jewel_servers_disk_critical` (less than 1 GiB). Alert immediately on

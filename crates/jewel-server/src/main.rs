@@ -55,6 +55,7 @@ mod backup;
 mod checkpoints;
 mod code_search;
 mod config;
+mod data_disk;
 mod doctor;
 mod enrollment;
 mod git_http;
@@ -228,6 +229,7 @@ async fn serve() -> Result<()> {
         .route("/api/v1/audit", post(audit))
         .route("/api/v1/users", get(list_users).post(create_user))
         .route("/api/v1/admin/members", post(server_access::invite))
+        .route("/api/v1/admin/storage", get(data_disk::report))
         .route(
             "/api/v1/admin/workflow-values/{scope}",
             get(workflow_values::list).post(workflow_values::write),

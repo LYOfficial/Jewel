@@ -23,6 +23,16 @@ type ApiResult = Result<Response, Response>;
 fn max_size() -> u64 {
     config::get().import.max_mib * 1024 * 1024
 }
+const STORAGE_ERROR: &str = "import_storage_full";
+const SIZE_ERROR: &str = "import_size_limit";
+
+fn require_space(bytes: u64) -> Result<()> {
+    ensure!(
+        data_disk::sample().allows(bytes),
+        provider::Diagnostic(STORAGE_ERROR)
+    );
+    Ok(())
+}
 fn directory() -> PathBuf {
     data_path().parent().unwrap().to_path_buf()
 }
@@ -210,6 +220,14 @@ pub(super) async fn submit(
         )
             .into_response());
     }
+    let estimated_kib: u64 = plans.iter().filter(|p| !p.skip).map(|p| p.size_kib).sum();
+    if require_space(estimated_kib * 1024).is_err() {
+        return Err((
+            StatusCode::INSUFFICIENT_STORAGE,
+            Json(json!({"error": STORAGE_ERROR})),
+        )
+            .into_response());
+    }
     let id = uuid::Uuid::now_v7().to_string();
     let job = Job {
         id: id.clone(),
@@ -328,7 +346,15 @@ async fn run(store: &Store, id: &str) -> Result<()> {
     let provider = serde_json::from_value(json!(job.provider))?;
     let mut forge = Forge::new(provider, &pat)?;
     let work = async {
-        for item in store.import_items(id).await? {
+        let items = store.import_items(id).await?;
+        // Only charge successfully published Git trees, including those from
+        // before a restart. Never trust the provider's estimate as actual usage.
+        let mut remaining = config::get().import.batch_mib << 20;
+        for item in items.iter().filter(|i| i.state == "succeeded") {
+            let bytes = store.import_git_bytes(&item.id).await?;
+            remaining = remaining.saturating_sub(bytes);
+        }
+        for item in items {
             if !matches!(item.state.as_str(), "queued" | "running") {
                 continue;
             }
@@ -336,16 +362,19 @@ async fn run(store: &Store, id: &str) -> Result<()> {
             store.import_progress(&item, "核对来源").await?;
             let stage = directory().join("imports").join(id).join(&item.id);
             let result = tokio::select! {
-                outcome=migrate(store,&item,&plan,&account,&mut forge,&stage)=>outcome,
+                outcome=migrate(store,&item,&plan,&account,&mut forge,&stage,remaining.min(max_size()))=>outcome,
                 _=async{loop{sleep(Duration::from_millis(500)).await;if !store.import_job(id).await.is_ok_and(|j|j.state=="running"){break}}}=>Err(anyhow::anyhow!("cancelled")),
             };
             let _ = fs::remove_dir_all(stage);
-            if let Err(e) = result {
-                let message = e.downcast_ref::<provider::Diagnostic>().map_or(
-                    "迁入失败，请检查 Git 读取权限、来源版本、历史完整性与体积限额",
-                    |d| d.0,
-                );
-                store.fail_import_item(&item.id, message).await?;
+            match result {
+                Ok(bytes) => remaining = remaining.saturating_sub(bytes),
+                Err(e) => {
+                    let message = e.downcast_ref::<provider::Diagnostic>().map_or(
+                        "迁入失败，请检查 Git 读取权限、来源版本、历史完整性与体积限额",
+                        |d| d.0,
+                    );
+                    store.fail_import_item(&item.id, message).await?;
+                }
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -362,7 +391,8 @@ async fn migrate(
     account: &str,
     forge: &mut Forge,
     stage: &FsPath,
-) -> Result<()> {
+    limit: u64,
+) -> Result<u64> {
     let target = bare_repo_path(&directory(), &plan.owner, &plan.name)?;
     let repo = stage.join("repo");
     let marker = "jewel-import-id";
@@ -381,8 +411,14 @@ async fn migrate(
             .any(|r| r.owner == plan.owner && r.name == plan.name));
         fs::rename(&target, &repo)?;
     }
+    require_space(0)?;
     let remote = forge.repository(&plan.source, account).await?;
     ensure!(remote.id == plan.remote_id && remote.branch == plan.branch);
+    ensure!(
+        remote.size_kib <= limit / 1024,
+        provider::Diagnostic(SIZE_ERROR)
+    );
+    require_space(remote.size_kib * 1024)?;
     let history = if plan.history {
         forge.discussions(store, item, plan).await?
     } else {
@@ -391,7 +427,9 @@ async fn migrate(
     store
         .import_progress(item, "抓取分支、标签与校验对象")
         .await?;
-    let (summary, authors) = git::transfer(forge, plan, &history, &repo).await?;
+    require_space(remote.size_kib * 1024)?;
+    let (summary, authors) = git::transfer(forge, plan, &history, &repo, limit).await?;
+    let bytes = summary["bytes"].as_u64().context("import size")?;
     let publication = Publication {
         branch: plan.branch.clone(),
         discussions: history,
@@ -401,6 +439,7 @@ async fn migrate(
     store.import_progress(item, "发布私有仓库").await?;
     let _guard = INSTALL.lock().await;
     ensure!(!target.exists());
+    require_space(0)?;
     fs::create_dir_all(target.parent().context("target")?)?;
     fs::write(repo.join(marker), &item.id)?;
     store
@@ -409,5 +448,5 @@ async fn migrate(
         })
         .await?;
     let _ = fs::remove_file(target.join(marker));
-    Ok(())
+    Ok(bytes)
 }

@@ -1580,6 +1580,7 @@ dependencies = [
  "jewel-core",
  "nix 0.32.0",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

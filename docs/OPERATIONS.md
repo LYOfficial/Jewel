@@ -521,8 +521,16 @@ locks its directory in `~/.jewel/jobs/` and a corresponding record in
 `~/.jewel/job-leases/` outside the sandbox. Normal channel close removes both.
 After a crash, a sweep removes at most 16 directories whose records are at
 least one hour old, unlocked and still match the original device and inode.
-It leaves unmarked legacy directories alone. Keep the node state directory
-private to the SSH account and use a filesystem with reliable file locks.
+It leaves unmarked legacy directories alone. Each pass inspects at most 256
+lease entries, including malformed records. On 64-bit Linux, concurrent
+sweeps skip a busy lease directory. A full page saves a directory position
+in `user.jewel.lease_scan_v1` on that directory; the next pass resumes there
+and the scan restarts after reaching the end. This hint never authorizes a
+deletion. Concurrent changes can delay a record until the next traversal.
+The same limits apply separately to Git scratch leases. Keep the node state
+directory private to the SSH account and use a filesystem with reliable file
+locks and user extended attributes. A full page that cannot save its position
+reports a cleanup failure.
 
 Below 2 GiB free on the jobs filesystem, the minimum record age drops to
 one minute and opening a new attempt also triggers a sweep. If less than

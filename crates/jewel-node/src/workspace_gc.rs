@@ -15,6 +15,7 @@ const PRESSURE: u64 = 2 << 30;
 pub(super) const RESERVE: u64 = 1 << 30;
 pub(super) const DISK_ERROR: &str = "insufficient or unknown worker disk space";
 const BATCH: usize = 16;
+const SCAN: usize = 256;
 
 pub(super) struct Lease {
     path: PathBuf,
@@ -197,31 +198,96 @@ pub(super) fn sweep_in(jobs: &Path, dir: &Path, pressure: bool) -> io::Result<(u
     if dir.is_symlink() || jobs.is_symlink() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let entries = match fs::read_dir(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
-        result => result?,
-    };
     let age = Duration::from_secs(if pressure { 60 } else { 3600 });
     let (mut removed, mut errors) = (0, 0);
-    for entry in entries {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !attempt(&name) {
-            continue;
+    let result = visit(dir, |name| {
+        if !attempt(name) {
+            return true;
         }
-        match reclaim(&entry.path(), &jobs.join(name), age) {
+        match reclaim(&dir.join(name), &jobs.join(name), age) {
             Ok(true) => removed += 1,
             Ok(false) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(_) => errors += 1,
         }
-        if removed == BATCH {
-            break;
-        }
+        removed < BATCH
+    });
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        result => result?,
     }
     Ok((removed, errors))
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
+    for entry in fs::read_dir(dir)?.take(SCAN) {
+        if let Some(name) = entry?.file_name().to_str() {
+            if !inspect(name) {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+// The directory cookie is only a scheduling hint, never evidence of ownership.
+// Store it on the lease directory itself, so replacement resets the position
+// and a sweep never has to open or overwrite an unrelated cursor file.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
+    use rustix::fs::{fgetxattr, fremovexattr, fsetxattr, Dir, XattrFlags};
+    use std::os::unix::fs::OpenOptionsExt;
+    const CURSOR: &str = "user.jewel.lease_scan_v1";
+    let guard = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(dir)?;
+    match guard.try_lock() {
+        Ok(()) => (),
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::Error(e)) => return Err(e),
+    }
+    let mut entries = Dir::read_from(&guard)?;
+    let mut buf = [0u8; 8];
+    let resumed = match fgetxattr(&guard, CURSOR, &mut buf) {
+        Ok(8) => {
+            if entries.seek(i64::from_le_bytes(buf)).is_err() {
+                entries.rewind();
+            }
+            true
+        }
+        Ok(_) | Err(rustix::io::Errno::RANGE) => true,
+        Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => false,
+        Err(e) => return Err(e.into()),
+    };
+    let mut scanned = 0;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if matches!(name, b"." | b"..") {
+            continue;
+        }
+        scanned += 1;
+        let more = std::str::from_utf8(name).map_or(true, &mut inspect);
+        if scanned == SCAN || !more {
+            // A full deletion batch already made progress. On small directories
+            // avoid requiring xattr support just to resume after those deletions.
+            if scanned == SCAN || resumed {
+                fsetxattr(
+                    &guard,
+                    CURSOR,
+                    &entry.offset().to_le_bytes(),
+                    XattrFlags::empty(),
+                )?;
+            }
+            return Ok(());
+        }
+    }
+    if resumed {
+        fremovexattr(&guard, CURSOR)?;
+    }
+    Ok(())
 }
 
 pub(super) fn collect(root: &Path) -> io::Result<Value> {
@@ -313,6 +379,38 @@ mod tests {
         age(root, &path, 4000);
         assert_eq!(sweep(root, false).unwrap(), (0, 1));
         assert!(path.exists());
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn paged_scan_resumes_across_processes_and_wraps_after_the_last_entry() -> io::Result<()> {
+        use std::collections::HashSet;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        for i in 0..2 * SCAN + 7 {
+            File::create_new(dir.join(i.to_string()))?;
+        }
+        let guard = File::open(dir)?;
+        guard.lock()?;
+        visit(dir, |_| panic!("overlapping sweep"))?;
+        drop(guard);
+        let mut seen = HashSet::new();
+        for size in [SCAN, SCAN, 7] {
+            let before = seen.len();
+            visit(dir, |name| {
+                assert!(seen.insert(name.to_owned()));
+                true
+            })?;
+            assert_eq!(seen.len() - before, size);
+        }
+        let mut wrapped = 0;
+        visit(dir, |name| {
+            assert!(seen.contains(name));
+            wrapped += 1;
+            true
+        })?;
+        assert_eq!(wrapped, SCAN);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

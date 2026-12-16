@@ -468,6 +468,59 @@ SQLite persists Unix seconds; the dispatcher and worker use monotonic clocks
 for the remaining execution time. Expiry is enforced on writes even before
 the scheduler's next sweep. Check the Run's job details for both limits.
 
+To check the repository before comparing the agent's changes, put
+`on: jewel.run` in a default-branch workflow. On a new Run, select **Check
+the default branch at dispatch**. Review the commit, paths and expanded job
+counts. If the branch moves, refresh the preview. The agent and checks queue
+together and can start in either order. Expand **Default branch at dispatch**
+jobs to compare their exact checkout with later PR checks. To run without
+these checks, clear the checkbox before dispatching.
+
+To check the merged result, commit a workflow with `on: jewel.merged` to
+the default branch **before** the change to test. As a superadmin, enable
+post-merge checks when dispatching the agent. Open the Run's workflow jobs
+and expand an entry to verify the full merge ID and logs. The PR can use
+`pull_request` checks independently. Deployment may start before these
+jobs finish; require manual deployment approval to review results first.
+
+For a one-off check, add `on: workflow_dispatch` to a default-branch
+workflow. In an existing Run, open **Workflow jobs → Run workflow manually**.
+Verify the branch, commit and job count, then run the selected file. An
+unconfirmed submission can be retried in the same panel with its original
+request ID. After leaving the page, inspect the job list before launching
+again: a new submission intentionally creates another batch.
+
+For periodic checks, add a single UTC schedule to the default branch, for example:
+
+```yaml
+on:
+  schedule:
+    - cron: '*/15 4 * * *'
+jobs:
+  check:
+    steps:
+      - uses: actions/checkout@v7
+      - run: git rev-parse HEAD
+```
+
+As a human superadmin, open **Workflow jobs → Scheduled workflows** on the
+Run that should hold the logs. Verify the commit, path and job count before
+enabling. This example runs at 04:00, 04:15, 04:30 and 04:45 UTC every day.
+The next time is shown in local time. Each batch uses the latest sampled
+default-branch commit without secrets. If a previous batch is active the
+slot is skipped. The timer survives restarts and completion of the Run.
+Remove it from the same Run to stop future batches. If access is revoked or
+the definition changes or becomes unreadable, review the cause and remove
+the paused timer before authorizing a new one. See the [API](API.md#scheduled-repository-workflows)
+for the supported cron syntax and audit outcomes.
+
+When multiple job categories are present, use **Pre-submit**, **Post-submit**
+or **Periodic** to filter the list. Expand a job to see logs and controls.
+**Cancel job** leaves dependents waiting. **Retry job** uses the remaining
+attempts and time of the same workflow. For a required merge check, use
+`/retest` on the pull request. If the page reports a conflict or a missing
+receipt, check the current state before acting again.
+
 Server details show the last **successful** measurement and its timestamp,
 even when the server is currently offline. CPU parallelism is the estimate
 available to the node process. Linux memory is `/proc/meminfo` `MemTotal`,

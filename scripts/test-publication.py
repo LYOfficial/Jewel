@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from uuid import UUID
 
 
@@ -18,10 +19,17 @@ import sqlite3, sys, time, json
 run = sys.argv[1]
 db = sqlite3.connect('file:/data/jewel.db?mode=rw', uri=True, timeout=10)
 '''
-    return subprocess.check_output([
-        'docker', 'run', '--rm', '-i', '--pull', 'never', '--network', 'none', '--read-only',
-        '--user', '10001:10001', '--volumes-from', container, 'python:3.11-slim', 'python', '-', run,
-    ], input=program + code, timeout=75, text=True).strip()
+    try:
+        return subprocess.check_output([
+            'docker', 'run', '--rm', '-i', '--pull', 'never', '--network', 'none', '--read-only',
+            '--user', '10001:10001', '--volumes-from', container, 'python:3.11-slim', 'python', '-', run,
+        ], input=program + code, timeout=75, text=True).strip()
+    except subprocess.SubprocessError:
+        if os.getenv('GITHUB_ACTIONS') == 'true':
+            line = traceback.extract_stack(limit=2)[0].lineno
+            print(f'::error file=scripts/test-publication.py,line={line}::Publication database check failed',
+                  file=sys.stderr)
+        raise
 
 
 def arm(number):
@@ -70,10 +78,21 @@ else:
 
 def recover():
     attempt, pr, source, checkpoint = interrupt(0)
-    # Acquire the SQLite writer lock after seeing Git advance: this also
-    # verifies that the failed transaction returned control to SQLite.
-    arm(1)
+    # Crash the publication, not unrelated SSH jobs. Their 120 s orphan
+    # lease outlives the demo's job wait. Keep the first abort armed even if
+    # a slow worker lets the live reconciliation pass run before shutdown.
+    database('''
+deadline = time.monotonic() + 60
+while True:
+    states = db.execute('SELECT state FROM jobs WHERE run_id=? AND run_oid IS NOT NULL', (run,)).fetchall()
+    assert len(states) == 3 and all(s in ('queued', 'running', 'succeeded') for s, in states), states
+    if all(s == 'succeeded' for s, in states):
+        break
+    assert time.monotonic() < deadline, states
+    time.sleep(.25)
+''')
     compose('stop', '-t', '0', 'jewel')
+    arm(1)
     # Check the interrupted snapshot with no network or access to the original
     # database for writes. A mismatched receipt must prevent startup.
     subprocess.run([
@@ -115,15 +134,22 @@ assert reviews == [(e['pr_id'], e['revision'], e['checkpoint']) for e in resolve
 deadline = time.monotonic() + 45
 while time.monotonic() < deadline:
     records = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE event LIKE '%workflow.%'")]
-    receipts = [e for e in records if e.get('event') == 'workflow.discovery' and e['publication'] == resolved[1]['attempt']]
+    receipts = [e for e in records if e.get('event') == 'workflow.discovery'
+                and e.get('trigger') == 'pull_request' and e['publication'] == resolved[1]['attempt']]
     if receipts:
         break
     time.sleep(.2)
 receipt, = receipts
 assert receipt['outcome'] == 'matched' and receipt['source_oid'] == reviews[1][1], receipt
 actor, = db.execute('SELECT actor FROM check_subscriptions WHERE run_id=?', (run,)).fetchone()
-request, = [e for e in records if e.get('event') == 'workflow.requested' and e['run_id'] == run]
+request, = [e for e in records if e.get('event') == 'workflow.requested'
+            and e.get('trigger') == 'pull_request' and e['run_id'] == run]
+assert db.execute('SELECT actor,attempt,due FROM merge_check_subscriptions WHERE run_id=?', (run,)).fetchone() == (actor,None,None)
 assert actor == receipt['actor'] == request['actor'] and request['check']['publication'] == receipt['publication']
+baseline, = [e for e in records if e.get('trigger') == 'jewel.run' and e['run_id'] == run]
+assert baseline['actor'] == actor and baseline['revision'] == receipt['target_oid']
+assert len(baseline['jobs']) == 3 and set(baseline['jobs']) == {row[0] for row in db.execute(
+    'SELECT id FROM jobs WHERE run_id=? AND run_oid=?', (run, baseline['revision']))}
 assert request['check']['target_oid'] == receipt['target_oid'] != reviews[0][1]
 assert db.execute('SELECT count(*) FROM workflow_checks WHERE pr_id=? AND source_oid=?', reviews[1][:2]).fetchone() == (3,)
 ''')

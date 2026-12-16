@@ -22,6 +22,8 @@ pub(super) mod workspace;
 #[serde(default, deny_unknown_fields)]
 pub(super) struct DispatchOptions {
     auto_checks: bool,
+    post_merge_checks: bool,
+    run_checks: Option<workflow_dispatch::RunTarget>,
 }
 
 pub(super) async fn dispatch(
@@ -30,7 +32,9 @@ pub(super) async fn dispatch(
     auth: server_access::Session,
     body: axum::body::Bytes,
 ) -> Result<StatusCode, Response> {
-    let actor = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
+    let actor = auth
+        .as_ref()
+        .ok_or_else(|| store_error(StoreError::Forbidden))?;
     // Older clients send an empty POST, sometimes with a JSON content type.
     let options = if body.is_empty() {
         DispatchOptions::default()
@@ -39,12 +43,30 @@ pub(super) async fn dispatch(
             .map_err(IntoResponse::into_response)?
             .0
     };
+    let batches = if let Some(target) = &options.run_checks {
+        workflow_dispatch::run_graphs(&store, &id, &auth, target).await?
+    } else {
+        Vec::new()
+    };
+    let checks = options
+        .run_checks
+        .as_ref()
+        .map(|target| jewel_store::RunChecks {
+            branch: &target.branch,
+            revision: &target.revision,
+            graphs: batches
+                .iter()
+                .map(|(path, rows)| WorkflowBatch::inputs(&id, path, rows, "presubmit", None))
+                .collect(),
+        });
     store
         .dispatch_agent(
             &id,
             &actor.user.id,
             !actor.is_superadmin,
             options.auto_checks,
+            options.post_merge_checks,
+            checks,
         )
         .await
         .map_err(store_error)?;

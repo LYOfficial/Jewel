@@ -28,8 +28,8 @@ use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateArtifactInput, CreateDeploymentInput, CreateIssueCommentInput, CreateIssueInput,
     CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
-    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, MasterKey, Store,
-    StoreError, UpdateIssueInput,
+    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, JobAction, MasterKey,
+    Store, StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -73,8 +73,10 @@ mod proxy;
 mod relay;
 mod releases;
 mod reviewer;
+mod schedules;
 mod server_access;
 mod workflow_checks;
+mod workflow_dispatch;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -311,6 +313,14 @@ async fn serve() -> Result<()> {
         .route("/api/v1/tasks/{id}/runs", post(create_run))
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
+        .route(
+            "/api/v1/runs/{id}/schedules",
+            get(schedules::list).post(schedules::start),
+        )
+        .route(
+            "/api/v1/runs/{id}/schedules/{schedule}/stop",
+            post(schedules::stop),
+        )
         .route("/api/v1/runs/{id}/dispatch", post(agents::dispatch))
         .route(
             "/api/v1/runs/{id}/guidance",
@@ -364,6 +374,10 @@ async fn serve() -> Result<()> {
             post(release_run_takeover),
         )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
+        .route(
+            "/api/v1/runs/{id}/workflows",
+            get(workflow_dispatch::list).post(workflow_dispatch::start),
+        )
         .route(
             "/api/v1/runs/{id}/jobs",
             get(list_run_jobs).post(create_run_jobs),
@@ -476,6 +490,7 @@ async fn serve() -> Result<()> {
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
     tokio::spawn(workflow_checks::scheduler(store.clone()));
+    tokio::spawn(schedules::scheduler(store.clone()));
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));
     tokio::spawn(agents::scheduler(store.clone()));
     tokio::spawn(adaptation::cleanup(store.clone()));
@@ -2915,9 +2930,17 @@ struct JobExecutionRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RetryJobRequest {
     #[serde(default)]
     force: bool,
+    expected_version: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelJobRequest {
+    expected_version: Option<i64>,
 }
 
 fn default_job_trust_level() -> String {
@@ -2930,7 +2953,13 @@ async fn list_run_jobs(
     auth: server_access::Session,
 ) -> impl IntoResponse {
     match store.visible_jobs(&id, server_access::member(&auth)).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Ok((items, discovery)) => {
+            let mut result = json!({"items":items});
+            if let Some(outcome) = discovery {
+                result["post_merge_discovery"] = outcome.into();
+            }
+            Json(result).into_response()
+        }
         Err(error) => store_error(error),
     }
 }
@@ -2987,21 +3016,35 @@ async fn create_run_jobs(
     .await
 }
 
+#[derive(Default)]
+struct WorkflowBudget {
+    jobs: usize,
+    bytes: usize,
+}
+
+impl WorkflowBudget {
+    fn accepts(&mut self, path: &str, rows: &[WorkflowRow]) -> bool {
+        self.jobs += rows.len();
+        self.bytes += rows.iter().map(|r| r.size(path)).sum::<usize>();
+        self.jobs <= 256 && self.bytes <= 8 * 1024 * 1024
+    }
+}
+
 fn workflow_rows(
     workflow: &jewel_actions::Workflow,
     workflow_name: &str,
     extra_labels: &[String],
-    pin: Option<(&jewel_store::CheckSource, &str)>,
+    pin: Option<(&str, &str, &str)>,
 ) -> Result<Vec<WorkflowRow>, String> {
     let mut plan = build_job_plan(workflow).map_err(|e| e.to_string())?;
-    if let Some((check, run)) = pin {
-        workflow_checks::pin_plan(&mut plan, check, run).map_err(|e| e.to_string())?;
+    if let Some((batch, branch, revision)) = pin {
+        workflow_checks::pin_plan(&mut plan, batch, branch, revision).map_err(|e| e.to_string())?;
     }
     if plan.is_empty() {
         return Err("empty workflow".into());
     }
     let mut rows = Vec::new();
-    let mut expanded_bytes = 0usize;
+    let mut budget = WorkflowBudget::default();
     for job in plan {
         let mut labels = job.required_labels;
         labels.extend(extra_labels.iter().cloned());
@@ -3027,8 +3070,7 @@ fn workflow_rows(
             step_env,
             skipped: job.skipped,
         };
-        expanded_bytes += row.size(workflow_name);
-        if rows.len() >= 256 || expanded_bytes > 8 * 1024 * 1024 {
+        if !budget.accepts(workflow_name, std::slice::from_ref(&row)) {
             return Err("expanded workflow exceeds 256 jobs or 8 MiB".into());
         }
         rows.push(row);
@@ -3041,19 +3083,18 @@ struct WorkflowBatch<'a> {
     rows: Vec<WorkflowRow>,
     trust: &'a str,
     runner: Option<&'a str>,
-    source: Option<&'a jewel_store::CheckSource>,
+    source: Option<jewel_store::WorkflowSource<'a>>,
 }
 
 impl WorkflowBatch<'_> {
-    async fn persist(
-        &self,
-        store: &Store,
-        run_id: &str,
-        delegated_by: Option<&str>,
-    ) -> Result<Vec<jewel_store::JobRecord>, StoreError> {
-        let jobs = self
-            .rows
-            .iter()
+    fn inputs<'a>(
+        run_id: &'a str,
+        name: &'a str,
+        rows: &'a [WorkflowRow],
+        trust: &'a str,
+        runner: Option<&'a str>,
+    ) -> Vec<(&'a str, CreateJobInput<'a>)> {
+        rows.iter()
             .map(|row| {
                 (
                     row.id.as_str(),
@@ -3061,7 +3102,7 @@ impl WorkflowBatch<'_> {
                         run_id,
                         workflow_timeout_minutes: row.workflow_timeout_minutes,
                         timeout_minutes: row.timeout_minutes,
-                        workflow_name: self.name,
+                        workflow_name: name,
                         job_key: &row.key,
                         skipped: row.skipped,
                         needs: &row.needs,
@@ -3070,14 +3111,25 @@ impl WorkflowBatch<'_> {
                         env: &row.env,
                         step_env: &row.step_env,
                         required_labels: &row.labels,
-                        trust_level: self.trust,
-                        runner_server_id: self.runner,
+                        trust_level: trust,
+                        runner_server_id: runner,
                         max_attempts: 3,
                     },
                 )
             })
-            .collect::<Vec<_>>();
-        store.enqueue_jobs(&jobs, delegated_by, self.source).await
+            .collect()
+    }
+
+    async fn persist(
+        &self,
+        store: &Store,
+        run_id: &str,
+        delegated_by: Option<&str>,
+    ) -> Result<Vec<jewel_store::JobRecord>, StoreError> {
+        let jobs = Self::inputs(run_id, self.name, &self.rows, self.trust, self.runner);
+        store
+            .enqueue_workflow(&jobs, delegated_by, self.source)
+            .await
     }
 
     async fn enqueue(self, store: &Store, run_id: &str, delegated_by: Option<&str>) -> Response {
@@ -3134,6 +3186,7 @@ async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl Int
 #[derive(Debug, Deserialize)]
 struct JobStateRequest {
     state: String,
+    expected_version: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3425,6 +3478,7 @@ async fn job_logs_stream(
 async fn update_job_state(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Json(request): Json<JobStateRequest>,
 ) -> impl IntoResponse {
     if request.state != "cancelled" {
@@ -3432,31 +3486,69 @@ async fn update_job_state(
             "only the dispatcher can publish execution results".into(),
         ));
     }
-    match store.cancel_job(&id).await {
-        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
-        Err(error) => store_error(error),
-    }
+    control_job(
+        &store,
+        &id,
+        auth,
+        JobAction::Cancel,
+        request.expected_version,
+    )
+    .await
 }
 
 async fn retry_job(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Json(request): Json<RetryJobRequest>,
 ) -> impl IntoResponse {
-    if let Err(response) = merge_pool::allow_manual_job(&store, &id).await {
-        return response;
-    }
-    if request.force {
-        let _ = store.append_audit(&format!("job.retry.force:{id}")).await;
-    }
-    match store.retry_job(&id).await {
-        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
-        Err(error) => store_error(error),
-    }
+    control_job(
+        &store,
+        &id,
+        auth,
+        JobAction::Retry {
+            force: request.force,
+        },
+        request.expected_version,
+    )
+    .await
 }
 
-async fn cancel_job(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.cancel_job(&id).await {
+async fn cancel_job(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    body: axum::body::Bytes,
+) -> Response {
+    // Older clients POST without a body. Never silently drop an invalid guard.
+    let request = if body.is_empty() {
+        CancelJobRequest::default()
+    } else if let Ok(request) = serde_json::from_slice(&body) {
+        request
+    } else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    control_job(
+        &store,
+        &id,
+        auth,
+        JobAction::Cancel,
+        request.expected_version,
+    )
+    .await
+}
+
+async fn control_job(
+    store: &Store,
+    id: &str,
+    auth: server_access::Session,
+    action: JobAction,
+    version: Option<i64>,
+) -> Response {
+    match store
+        .control_job(id, action, version, auth.as_deref())
+        .await
+    {
         Ok(job) => (StatusCode::OK, Json(job)).into_response(),
         Err(error) => store_error(error),
     }

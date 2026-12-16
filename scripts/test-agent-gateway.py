@@ -477,9 +477,14 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     assert len(api(f'runs/{run}/jobs')['items']) == 3
     job = 'jobs/' + rows[0]['id']
     expect_error(409, job + '/execute', dict(argv=['true']))
-    api(job + '/cancel', {})
+    expect_error(400, job + '/cancel', dict(expected_version='0'))
+    cancelled = api(job + '/cancel', {})
     assert api(checks)['items'][0]['state'] == 'cancelled'
-    api(job + '/retry', {})
+    expect_error(409, job + '/retry', dict(expected_version=rows[0]['state_version'], force=True))
+    queued = api(job + '/retry', dict(expected_version=cancelled['state_version']))
+    assert queued['attempts'] == 0 and queued['state_version'] > cancelled['state_version']
+    expect_error(409, job + '/cancel', dict(expected_version=rows[0]['state_version']))
+    expect_error(409, job + '/state', dict(state='cancelled', expected_version=rows[0]['state_version']))
     assert api(checks)['items'][0]['state'] == 'queued'
     git('commit', '--allow-empty', '-qm', 'new PR revision')
     git('push', '-q', str(bare), branch)

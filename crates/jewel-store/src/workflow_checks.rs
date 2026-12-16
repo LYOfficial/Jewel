@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A PR check is evidence for a particular pair of commits, never a merge gate.
-use super::{audit_actor, CreateJobInput, Store, StoreError};
+//! Advisory PR checks and independently subscribed post-merge workflow runs.
+use super::{audit_actor, CreateJobInput, JobRecord, Store, StoreError};
 use serde::Serialize;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
@@ -22,7 +22,142 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::query("CREATE INDEX IF NOT EXISTS pending_checks_due ON pending_checks(due)")
         .execute(pool)
         .await?;
+    // An opt-in becomes due only in the commit recording a real Git merge.
+    // No migration or restart reconstructs triggers from historical merges.
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS merge_check_subscriptions (
+        run_id TEXT PRIMARY KEY REFERENCES agent_dispatch(run_id), actor TEXT NOT NULL REFERENCES users(id),
+        attempt TEXT UNIQUE, pr_id TEXT UNIQUE REFERENCES pull_requests(id),
+        failures INTEGER NOT NULL DEFAULT 0, due TEXT, outcome TEXT);
+        CREATE INDEX IF NOT EXISTS merge_checks_due ON merge_check_subscriptions(due) WHERE due IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS merge_check_jobs (
+        job_id TEXT PRIMARY KEY REFERENCES jobs(id), pr_id TEXT NOT NULL REFERENCES merge_check_subscriptions(pr_id),
+        path TEXT NOT NULL, instance TEXT NOT NULL, UNIQUE(pr_id,path,instance));")
+        .execute(pool).await?;
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS workflow_dispatches (
+        actor TEXT NOT NULL REFERENCES users(id), request_id TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES runs(id), branch TEXT NOT NULL, revision TEXT NOT NULL,
+        path TEXT NOT NULL, batch TEXT PRIMARY KEY, UNIQUE(actor,request_id));
+        CREATE TABLE IF NOT EXISTS dispatched_jobs (
+        job_id TEXT PRIMARY KEY REFERENCES jobs(id), batch TEXT NOT NULL REFERENCES workflow_dispatches(batch));
+        CREATE INDEX IF NOT EXISTS dispatched_batch ON dispatched_jobs(batch);
+        CREATE VIEW IF NOT EXISTS workflow_job_details AS
+        SELECT j.*,m.merge_oid,d.revision AS dispatch_oid FROM jobs j
+        LEFT JOIN merge_check_jobs c ON c.job_id=j.id LEFT JOIN merge_revisions m ON m.pr_id=c.pr_id
+        LEFT JOIN dispatched_jobs a ON a.job_id=j.id LEFT JOIN workflow_dispatches d ON d.batch=a.batch;")
+        .execute(pool).await?;
     Ok(())
+}
+
+#[derive(Debug, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualWorkflow {
+    pub request_id: String,
+    pub branch: String,
+    pub revision: String,
+    pub path: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum WorkflowSource<'a> {
+    Check(&'a CheckSource),
+    Manual(&'a ManualWorkflow, &'a str),
+}
+
+impl ManualWorkflow {
+    // A lost response can be retried even if the branch has since advanced.
+    // Recheck the caller's authority before returning any previously stored jobs.
+    pub(super) async fn receipt_in(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        run: &str,
+        delegated_by: Option<&str>,
+    ) -> Result<Option<Vec<JobRecord>>, StoreError> {
+        if self.request_id.len() != 32 || !self.request_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::InvalidValue("workflow request_id".into()));
+        }
+        let actor = audit_actor();
+        if let Some(user) = delegated_by {
+            if user != actor {
+                return Err(StoreError::Forbidden);
+            }
+            super::server_access::check_run_server(tx, run, user, None, false).await?;
+        } else if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND is_superadmin AND kind='human')",
+        )
+        .bind(&actor)
+        .fetch_one(&mut **tx)
+        .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
+        let previous: Option<(String,bool)> = sqlx::query_as("SELECT batch,run_id=? AND branch=? AND revision=? AND path=? FROM workflow_dispatches WHERE actor=? AND request_id=?")
+            .bind(run).bind(&self.branch).bind(&self.revision).bind(&self.path).bind(&actor).bind(&self.request_id).fetch_optional(&mut **tx).await?;
+        let Some((batch, same)) = previous else {
+            return Ok(None);
+        };
+        if !same {
+            return Err(StoreError::Conflict);
+        }
+        let items:Vec<JobRecord> = sqlx::query_as("SELECT j.* FROM dispatched_jobs a JOIN workflow_job_details j ON j.id=a.job_id
+            WHERE a.batch=? AND (? IS NULL OR j.delegated_by=? AND EXISTS(SELECT 1 FROM authorized_jobs v WHERE v.id=j.id)) ORDER BY a.rowid")
+            .bind(&batch).bind(delegated_by).bind(delegated_by).fetch_all(&mut **tx).await?;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM dispatched_jobs WHERE batch=?")
+            .bind(batch)
+            .fetch_one(&mut **tx)
+            .await?;
+        if items.is_empty() || items.len() as i64 != count {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(Some(items))
+    }
+
+    pub async fn receipt(
+        &self,
+        store: &Store,
+        run: &str,
+        member: Option<&str>,
+    ) -> Result<Option<Vec<JobRecord>>, StoreError> {
+        let mut tx = store.pool.begin().await?;
+        self.receipt_in(&mut tx, run, member).await
+    }
+
+    pub(super) async fn record(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        first: &CreateJobInput<'_>,
+        batch: &str,
+    ) -> Result<(), StoreError> {
+        if first.workflow_name != self.path
+            || first.trust_level != "presubmit"
+            || first.runner_server_id.is_some()
+        {
+            return Err(StoreError::Forbidden);
+        }
+        let actor = audit_actor();
+        let inserted = sqlx::query(
+            "INSERT INTO workflow_dispatches(actor,request_id,run_id,branch,revision,path,batch)
+            SELECT ?,?,r.id,p.default_branch,?,?,? FROM runs r JOIN tasks t ON t.id=r.task_id
+            JOIN repositories p ON p.id=t.repository_id WHERE r.id=? AND p.default_branch=?",
+        )
+        .bind(&actor)
+        .bind(&self.request_id)
+        .bind(&self.revision)
+        .bind(&self.path)
+        .bind(batch)
+        .bind(first.run_id)
+        .bind(&self.branch)
+        .execute(&mut **tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        let event = serde_json::json!({"event":"workflow.requested","trigger":"workflow_dispatch","actor":actor,"run_id":first.run_id,"batch":batch,"request":self});
+        sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
+            .bind(event.to_string())
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -35,6 +170,13 @@ pub struct PendingCheck {
     pub actor: String,
     pub delegated_by: Option<String>,
     pub failures: i64,
+    pub merge_oid: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct MergeCheck {
+    pub attempt: String,
+    pub oid: String,
 }
 
 #[derive(Serialize)]
@@ -46,6 +188,8 @@ pub struct CheckSource {
     pub batch: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge: Option<MergeCheck>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -66,7 +210,7 @@ impl CheckSource {
         first: &CreateJobInput<'_>,
         delegated_by: Option<&str>,
     ) -> Result<(), StoreError> {
-        if first.trust_level != "presubmit"
+        if self.path != first.workflow_name
             || Store::pr_run(tx, &self.pr_id)
                 .await?
                 .is_none_or(|r| r.id != first.run_id)
@@ -74,6 +218,48 @@ impl CheckSource {
             return Err(StoreError::Forbidden);
         }
         let actor = audit_actor();
+        if let Some(merge) = &self.merge {
+            if first.trust_level != "postsubmit"
+                || delegated_by.is_some()
+                || self.publication.is_some()
+                || first.runner_server_id.is_some()
+            {
+                return Err(StoreError::Forbidden);
+            }
+            let current: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM merge_check_subscriptions s
+                JOIN users u ON u.id=s.actor JOIN agent_dispatch a USING(run_id)
+                JOIN forge_pulls p ON p.id=s.pr_id JOIN merge_revisions m ON m.pr_id=p.id
+                WHERE s.run_id=? AND s.attempt=? AND s.pr_id=? AND s.actor=? AND u.is_superadmin AND u.kind='human'
+                AND s.due IS NOT NULL AND a.delegated_by IS NULL AND a.pr_id=p.id
+                AND p.imported_at IS NULL AND p.state='merged'
+                AND m.source_oid=? AND m.target_oid=? AND m.merge_oid=?)",
+            )
+            .bind(first.run_id)
+            .bind(&merge.attempt)
+            .bind(&self.pr_id)
+            .bind(&actor)
+            .bind(&self.source_oid)
+            .bind(&self.target_oid)
+            .bind(&merge.oid)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !current {
+                return Err(StoreError::Forbidden);
+            }
+            let duplicate: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM merge_check_jobs WHERE pr_id=? AND path=?)",
+            )
+            .bind(&self.pr_id)
+            .bind(&self.path)
+            .fetch_one(&mut **tx)
+            .await?;
+            if duplicate {
+                return Err(StoreError::Conflict);
+            }
+        } else if first.trust_level != "presubmit" {
+            return Err(StoreError::Forbidden);
+        }
         if let Some(attempt) = &self.publication {
             // A rework can supersede an event while the server reads Git. Never
             // accept a stale batch or let a member's dispatch become privileged.
@@ -101,22 +287,28 @@ impl CheckSource {
         }
         // Deduplicate by definition even when a newer parser expands a matrix
         // to a completely different set of instance names after a restart.
-        if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE
+        if self.merge.is_none()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE
             pr_id=? AND source_oid=? AND target_oid=? AND path=?)",
-        )
-        .bind(&self.pr_id)
-        .bind(&self.source_oid)
-        .bind(&self.target_oid)
-        .bind(&self.path)
-        .fetch_one(&mut **tx)
-        .await?
+            )
+            .bind(&self.pr_id)
+            .bind(&self.source_oid)
+            .bind(&self.target_oid)
+            .bind(&self.path)
+            .fetch_one(&mut **tx)
+            .await?
         {
             return Err(StoreError::Conflict);
         }
-        let event = serde_json::json!({"event":"workflow.requested","actor":actor,"run_id":first.run_id,"check":self});
-        let inserted=sqlx::query("INSERT INTO audit_log(event) SELECT ? FROM forge_pulls WHERE id=? AND state='open' AND imported_at IS NULL")
-            .bind(event.to_string()).bind(&self.pr_id).execute(&mut **tx).await?;
+        let (trigger, state) = if self.merge.is_some() {
+            ("jewel.merged", "merged")
+        } else {
+            ("pull_request", "open")
+        };
+        let event = serde_json::json!({"event":"workflow.requested","trigger":trigger,"actor":actor,"run_id":first.run_id,"check":self});
+        let inserted=sqlx::query("INSERT INTO audit_log(event) SELECT ? FROM forge_pulls WHERE id=? AND state=? AND imported_at IS NULL")
+            .bind(event.to_string()).bind(&self.pr_id).bind(state).execute(&mut **tx).await?;
         if inserted.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
@@ -133,8 +325,13 @@ impl CheckSource {
             .strip_prefix(&self.batch)
             .and_then(|k| k.strip_prefix(':'))
             .ok_or_else(|| StoreError::InvalidValue("workflow batch".into()))?;
-        let inserted=sqlx::query("INSERT INTO workflow_checks(job_id,pr_id,source_oid,target_oid,path,instance) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING")
-            .bind(id).bind(&self.pr_id).bind(&self.source_oid).bind(&self.target_oid).bind(&self.path).bind(instance).execute(&mut **tx).await?;
+        let inserted = if self.merge.is_some() {
+            sqlx::query("INSERT INTO merge_check_jobs(job_id,pr_id,path,instance) VALUES(?,?,?,?) ON CONFLICT DO NOTHING")
+                .bind(id).bind(&self.pr_id).bind(&self.path).bind(instance).execute(&mut **tx).await?
+        } else {
+            sqlx::query("INSERT INTO workflow_checks(job_id,pr_id,source_oid,target_oid,path,instance) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING")
+                .bind(id).bind(&self.pr_id).bind(&self.source_oid).bind(&self.target_oid).bind(&self.path).bind(instance).execute(&mut **tx).await?
+        };
         if inserted.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
@@ -145,9 +342,12 @@ impl CheckSource {
 impl Store {
     pub async fn pending_checks(&self) -> Result<Vec<PendingCheck>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT e.*,s.actor,a.delegated_by FROM pending_checks e
+            "SELECT e.attempt,e.run_id,e.pr_id,e.source_oid,e.target_oid,e.failures,e.due,s.actor,a.delegated_by,NULL AS merge_oid FROM pending_checks e
             JOIN check_subscriptions s USING(run_id) JOIN agent_dispatch a USING(run_id)
-            WHERE e.due<=CURRENT_TIMESTAMP ORDER BY e.due,e.rowid LIMIT 8",
+            WHERE e.due<=CURRENT_TIMESTAMP
+            UNION ALL SELECT s.attempt,s.run_id,s.pr_id,m.source_oid,m.target_oid,s.failures,s.due,s.actor,NULL,m.merge_oid
+            FROM merge_check_subscriptions s JOIN merge_revisions m USING(pr_id)
+            WHERE s.due<=CURRENT_TIMESTAMP ORDER BY due,attempt LIMIT 8",
         )
         .fetch_all(&self.pool)
         .await?)
@@ -161,22 +361,32 @@ impl Store {
         outcome: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let merged = event.merge_oid.is_some();
+        let backoff = if merged {
+            "UPDATE merge_check_subscriptions SET failures=failures+1,
+            due=datetime('now','+'||(1 << failures)||' seconds') WHERE attempt=? AND failures=? AND failures<5 AND due IS NOT NULL"
+        } else {
+            "UPDATE pending_checks SET failures=failures+1,
+            due=datetime('now','+'||(1 << failures)||' seconds') WHERE attempt=? AND failures=? AND failures<5"
+        };
         if outcome == "unavailable"
-            && sqlx::query(
-                "UPDATE pending_checks SET failures=failures+1,
-            due=datetime('now','+'||(1 << failures)||' seconds') WHERE attempt=? AND failures=? AND failures<5",
-            )
-            .bind(&event.attempt)
-            .bind(event.failures)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
+            && sqlx::query(backoff)
+                .bind(&event.attempt)
+                .bind(event.failures)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
                 == 1
         {
             tx.commit().await?;
             return Ok(());
         }
-        if sqlx::query("DELETE FROM pending_checks WHERE attempt=? AND failures=?")
+        let consume = if merged {
+            sqlx::query("UPDATE merge_check_subscriptions SET due=NULL,outcome=? WHERE due IS NOT NULL AND attempt=? AND failures=?").bind(outcome)
+        } else {
+            sqlx::query("DELETE FROM pending_checks WHERE attempt=? AND failures=?")
+        };
+        if consume
             .bind(&event.attempt)
             .bind(event.failures)
             .execute(&mut *tx)
@@ -184,9 +394,17 @@ impl Store {
             .rows_affected()
             == 1
         {
-            let receipt = serde_json::json!({"event":"workflow.discovery","actor":event.actor,
-                "run_id":event.run_id,"pr_id":event.pr_id,"publication":event.attempt,
+            let mut receipt = serde_json::json!({"event":"workflow.discovery","actor":event.actor,
+                "run_id":event.run_id,"pr_id":event.pr_id,
                 "source_oid":event.source_oid,"target_oid":event.target_oid,"outcome":outcome});
+            if let Some(oid) = &event.merge_oid {
+                receipt["trigger"] = "jewel.merged".into();
+                receipt["merge_attempt"] = event.attempt.clone().into();
+                receipt["merge_oid"] = oid.clone().into();
+            } else {
+                receipt["trigger"] = "pull_request".into();
+                receipt["publication"] = event.attempt.clone().into();
+            }
             sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
                 .bind(receipt.to_string())
                 .execute(&mut *tx)
@@ -241,7 +459,7 @@ impl Store {
 
     pub async fn is_workflow_check(&self, job: &str) -> Result<bool, StoreError> {
         Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE job_id=?)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE job_id=?1 UNION ALL SELECT 1 FROM merge_check_jobs WHERE job_id=?1 UNION ALL SELECT 1 FROM dispatched_jobs WHERE job_id=?1 UNION ALL SELECT 1 FROM jobs WHERE id=?1 AND (run_oid IS NOT NULL OR schedule_oid IS NOT NULL))")
                 .bind(job)
                 .fetch_one(&self.pool)
                 .await?,

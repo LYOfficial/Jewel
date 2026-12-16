@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Triggers {
     One(String),
     Many(Vec<String>),
-    Map(BTreeMap<String, Vec<String>>),
+    Map(BTreeMap<String, Vec<String>>, Option<String>),
 }
 
 // Omitting `on` is allowed for a directly submitted workflow. Explicit null is not.
@@ -39,10 +39,21 @@ impl<'de> Deserialize<'de> for Triggers {
             Value::Sequence(items) => Ok(Self::Many(strings(items)?)),
             Value::Mapping(events) => {
                 let mut map = BTreeMap::new();
+                let mut cron = None;
                 for (name, config) in events {
                     let Value::String(name) = name else {
                         return Err(D::Error::custom("expected a workflow event name"));
                     };
+                    if name == "schedule" {
+                        let text = config.as_sequence().filter(|v| v.len() == 1)
+                            .and_then(|v| v[0].as_mapping()).filter(|m| m.len() == 1)
+                            .and_then(|m| m.get("cron")).and_then(Value::as_str)
+                            .filter(|s| jewel_core::Schedule::parse(s).is_some())
+                            .ok_or_else(|| D::Error::custom("schedule requires one UTC cron: minute (* or */1–59 or 0–59), hour (* or 0–23), then * * *"))?;
+                        cron = Some(text.to_owned());
+                        map.insert(name, Vec::new());
+                        continue;
+                    }
                     let paths = match config {
                         Value::Null => Vec::new(),
                         Value::Mapping(fields) if fields.is_empty() => Vec::new(),
@@ -69,7 +80,7 @@ impl<'de> Deserialize<'de> for Triggers {
                     };
                     map.insert(name, paths);
                 }
-                Ok(Self::Map(map))
+                Ok(Self::Map(map, cron))
             }
             _ => Err(D::Error::custom("expected an event name, list or map")),
         }
@@ -77,11 +88,18 @@ impl<'de> Deserialize<'de> for Triggers {
 }
 
 impl Triggers {
+    pub fn cron(&self) -> Option<&str> {
+        match self {
+            Self::Map(_, cron) => cron.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), WorkflowError> {
         let names: Vec<_> = match self {
             Self::One(name) => vec![name],
             Self::Many(items) => items.iter().collect(),
-            Self::Map(entries) => entries.keys().collect(),
+            Self::Map(entries, _) => entries.keys().collect(),
         };
         if names.is_empty() || names.iter().collect::<BTreeSet<_>>().len() != names.len() {
             return Err(WorkflowError::InvalidYaml(
@@ -89,13 +107,16 @@ impl Triggers {
             ));
         }
         for name in names {
+            if name == "schedule" && self.cron().is_some() {
+                continue;
+            }
             if !matches!(
                 name.as_str(),
                 "push" | "pull_request" | "workflow_dispatch" | "jewel.merged" | "jewel.run"
             ) {
                 return Err(WorkflowError::UnsupportedTrigger(name.clone()));
             }
-            if let Self::Map(entries) = self {
+            if let Self::Map(entries, _) = self {
                 let paths = &entries[name];
                 if !paths.is_empty()
                     && (paths.len() > 64
@@ -115,13 +136,13 @@ impl Triggers {
         match self {
             Self::One(name) => name == event,
             Self::Many(entries) => entries.iter().any(|name| name == event),
-            Self::Map(entries) => entries.contains_key(event),
+            Self::Map(entries, _) => entries.contains_key(event),
         }
     }
 
     pub fn matches(&self, event: &str, paths: &[String]) -> bool {
         match self {
-            Self::Map(entries) => entries
+            Self::Map(entries, _) => entries
                 .get(event)
                 .is_some_and(|patterns| changed_paths_match(patterns, paths)),
             _ => self.contains(event),
@@ -244,6 +265,48 @@ mod tests {
         ));
         assert!(!segment("abc*bc", "abc"));
         assert!(segment("a*b*c", "azbc"));
+    }
+
+    #[test]
+    fn schedule_is_explicit_and_independent_of_path_filters() {
+        let parse = |on: &str| {
+            parse_workflow(&format!(
+                "on: {on}\njobs: {{a: {{steps: [{{run: echo ok}}]}}}}"
+            ))
+        };
+        let triggers =
+            parse("{schedule: [{cron: '*/15 4 * * *'}], pull_request: {paths: ['src/*']}}")
+                .unwrap()
+                .triggers
+                .unwrap();
+        assert_eq!(triggers.cron(), Some("*/15 4 * * *"));
+        assert!(!triggers.matches("pull_request", &["README".into()]));
+        for on in [
+            "schedule",
+            "[push, schedule]",
+            "{schedule: null}",
+            "{schedule: []}",
+            "{schedule: {cron: '* * * * *'}}",
+            "{schedule: [{cron: '* * * * *', zone: UTC}]}",
+            "{schedule: [{cron: '* * * * *'}, {cron: '2 * * * *'}]}",
+        ] {
+            assert!(parse(on).is_err(), "{on}");
+        }
+        for cron in [
+            "*/0 * * * *",
+            "*/60 * * * *",
+            "60 * * * *",
+            "0 24 * * *",
+            "* * * * 1",
+            "@daily",
+            "0 * * * * *",
+            "+1 * * * *",
+        ] {
+            assert!(
+                parse(&format!("{{schedule: [{{cron: '{cron}'}}]}}")).is_err(),
+                "{cron}"
+            );
+        }
     }
 
     #[test]

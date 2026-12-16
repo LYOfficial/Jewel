@@ -786,12 +786,15 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     api(permissions, grant(alice, can_use=True), admin)
     auto = api(f'tasks/{task}/runs', {}, user, 201)['id']
     dispatch = f'runs/{auto}/dispatch'
-    for invalid in [dict(auto_checks='true'), dict(auto_checks=True, actor=alice)]:
+    for invalid in [dict(auto_checks='true'), dict(auto_checks=True, actor=alice), dict(post_merge_checks=1)]:
         api(dispatch, invalid, user, 422)
+    api(dispatch, dict(auto_checks=True, post_merge_checks=True), user, 403)
+    api(dispatch, dict(post_merge_checks=True), fixture['STATIC'], 403)
     page.goto(base + '/#/run/' + auto)
     page.reload()
     toggle = page.get_by_role('checkbox', name=m['autoChecks'])
     expect(toggle).not_to_be_checked()
+    expect(page.get_by_role('checkbox', name=m['postMergeChecks'])).to_have_count(0)
     toggle.check()
     panels = page.locator('.j-run-panels')
     expect(panels).to_be_visible()
@@ -904,6 +907,360 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     print('Opt-in dispatch, stale publication, revoked grant, automatic matrix and discovery polling OK')
     print('Aggregate instance and byte budgets, invalid definitions and bounded Git retries OK')
     print('PR checks: current pair, retained review, trilingual matrix results, exact log link and revoked access OK')
+
+
+def check_post_merge(directory, base, admin_page, admin, user, task):
+    work = directory / 'seed'
+    repo = directory / 'repos/alice/demo.git'
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', work, '-c', 'user.name=Demo',
+                                        '-c', 'user.email=test@example.org', *args], text=True).strip()
+
+    # Replace the previous limit fixtures with one definition and prove a PR
+    # cannot select a different command for its own merge event.
+    git('fetch', '-q', repo, 'main')
+    git('checkout', '-q', '--detach', 'FETCH_HEAD')
+    git('rm', '-qr', '.github/workflows')
+    path = '.jewel/workflows/after.yml'
+    (work / path).parent.mkdir(exist_ok=True)
+    workflow = 'on: jewel.merged\njobs:\n  verify-merged:\n    steps:\n      - uses: actions/checkout@v7\n      - run: echo original\n'
+    (work / path).write_text(workflow, encoding='utf8')
+    git('add', path)
+    git('commit', '-qm', 'Check merges')
+    git('push', '-q', repo, 'HEAD:refs/heads/main')
+    target = git('rev-parse', 'HEAD')
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    endpoint = 'runs/' + run
+    page = admin_page.context.new_page()
+    page.goto(base + '/#/run/' + run)
+    toggle = page.get_by_role('checkbox', name=m['postMergeChecks'])
+    expect(toggle).not_to_be_checked()
+    toggle.check()
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_role('checkbox', name=messages['postMergeChecks'])).to_be_checked()
+        expect(page.get_by_role('checkbox', name=messages['autoChecks'])).not_to_be_checked()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with page.expect_response(base + '/api/v1/' + endpoint + '/dispatch') as accepted:
+        page.get_by_role('button', name=m['dispatchAgent']).click()
+    assert accepted.value.status == 202 and accepted.value.request.post_data_json == dict(auto_checks=False, post_merge_checks=True)
+    branch = 'agent/' + run
+    (work / path).write_text(workflow.replace('original', 'replacement'), encoding='utf8')
+    git('commit', '-qam', 'Update workflow')
+    git('push', '-q', repo, 'HEAD:refs/heads/' + branch)
+    source = git('rev-parse', 'HEAD')
+    pr = secrets.token_hex(16)
+    url = 'pull-requests/' + pr
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        # Only synthesize the absent worker's publication. Review, Git merge,
+        # version recording, discovery and job planning use the real server.
+        with db:
+            db.execute('''INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch)
+                          SELECT ?,repository_id,title,'',?,'main' FROM tasks WHERE id=?''', (pr, branch, task))
+            db.execute("UPDATE runs SET state='Reviewing' WHERE id=?", (run,))
+            db.execute("UPDATE agent_dispatch SET phase='review',pr_id=? WHERE run_id=?", (pr, run))
+            db.execute('''CREATE TRIGGER hold_discovery AFTER UPDATE OF attempt ON merge_check_subscriptions
+                          BEGIN UPDATE merge_check_subscriptions SET due='2099-01-01' WHERE run_id=NEW.run_id; END''')
+        api(url + '/reviews', dict(source_oid=source, target_oid=target, decision='approve'), admin, 201)
+        assert api(endpoint + '/jobs', token=admin) == dict(items=[])
+        api(url + '/merge', {}, admin)
+        assert api(endpoint + '/jobs', token=admin) == dict(items=[], post_merge_discovery='pending')
+        git('fetch', '-q', repo, 'main')
+        git('checkout', '-q', '--detach', 'FETCH_HEAD')
+        merge = git('rev-parse', 'HEAD')
+        assert git('show', '-s', '--format=%P', 'HEAD') == target + ' ' + source
+        git('commit', '--allow-empty', '-qm', 'Later version')
+        git('push', '-q', repo, 'HEAD:refs/heads/main', ':refs/heads/' + branch)
+        page.reload()
+        expect(page.get_by_text(m['discoveringChecks'], exact=True)).to_be_visible()
+        with db:
+            db.execute('DROP TRIGGER hold_discovery')
+            db.execute('UPDATE merge_check_subscriptions SET due=CURRENT_TIMESTAMP WHERE run_id=?', (run,))
+        check = page.get_by_role('button').filter(has_text='verify-merged')
+        expect(check).to_contain_text(merge[:8], timeout=20000)
+        check.click()
+        expect(page.locator('code').filter(has_text=merge)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        page.close()
+        result = api(endpoint + '/jobs', token=admin)
+        assert result['post_merge_discovery'] == 'matched'
+        job, = result['items']
+        assert job['merge_oid'] == merge and job['trust_level'] == 'postsubmit'
+        assert job['workflow_name'] == path and 'original' in job['commands'] and 'replacement' not in job['commands']
+        assert json.loads(job['commands'])[:2] == [['__jewel_checkout__', 'main', '', 'pinned'], ['git', 'checkout', '--detach', merge]]
+        assert api(endpoint + '/jobs', token=user) == dict(items=[])
+        assert not api(url + '/checks', token=admin)['items']
+        api('jobs/' + job['id'] + '/execute', dict(argv=['true']), admin, 409)
+        api('jobs/' + job['id'] + '/logs', token=user, status=403)
+    print('Post-merge workflow: admin opt-in, target definition, deleted source, advanced main, exact commit and mobile receipt OK')
+
+
+def check_manual_workflow(directory, base, member, admin, user, manager, task, permissions, grant, alice, admin_page):
+    work = directory / 'seed'
+    repo = directory / 'repos/alice/demo.git'
+    path = '.github/workflows/ci.yml'
+    run = api(f'tasks/{task}/runs', {}, user, 201)['id']
+    endpoint = 'runs/' + run + '/workflows'
+    url = base + '/api/v1/' + endpoint
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', work, '-c', 'user.name=Demo',
+                                        '-c', 'user.email=test@example.org', *args], text=True).strip()
+
+    def advance():
+        git('commit', '--allow-empty', '-qm', 'advance main')
+        git('push', '-q', repo, 'HEAD:refs/heads/main')
+        return git('rev-parse', 'HEAD')
+
+    assert api(endpoint, token=admin)['items'] == []  # jewel.merged only
+    no_match = api(endpoint + '?event=jewel.run', token=admin)
+    assert not no_match.pop('items')
+    assert api('runs/' + run + '/dispatch', dict(run_checks=no_match), admin, 422)['error'] == 'no_run_workflow'
+    (work / path).parent.mkdir(parents=True, exist_ok=True)
+    workflow = (ROOT / 'scripts/demo-service' / path).read_text(encoding='utf8')
+    (work / path).write_text(workflow, encoding='utf8')
+    invalid = '.github/workflows/override.yml'
+    (work / invalid).write_text(workflow.replace('checkout@v7', 'checkout@v7\n        with: {ref: other}'), encoding='utf8')
+    git('add', path, invalid)
+    original = advance()
+    body = dict(branch='main', revision=original, path=path, request_id=secrets.token_hex(16))
+    for token in (manager, fixture['STATIC'], user):
+        api(endpoint, token=token, status=403)
+        api(endpoint, body, token, 403)
+    api(permissions, grant(alice, can_use=True), admin)
+    preview = api(endpoint, token=user)
+    valid, broken = preview['items']
+    assert valid == dict(path=path, jobs=3) and 'override ref' in broken['reason'], preview
+    api(endpoint, dict(body, path=invalid), user, 400)
+    api(endpoint, dict(body, path='.jewel/workflows/after.yml'), user, 400)
+    api(endpoint, dict(body, path='../ci.yml'), user, 404)
+    api(endpoint, dict(body, request_id=''), user, 400)
+    api(endpoint, dict(body, trust_level='postsubmit'), user, 422)
+    page = member.context.new_page()
+    page.goto(base + '/#/run/' + run)
+    panel = page.locator('.j-manual-workflow')
+    panel.get_by_role('button', name=m['manualWorkflow']).click()
+    expect(panel).to_contain_text(original)
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(panel.get_by_role('button', name=messages['runWorkflowJobs'].replace('{0}', '3'))).to_be_enabled()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    start = panel.get_by_role('button', name=m['runWorkflowJobs'].replace('{0}', '3'))
+    revision = advance()
+    start.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['workflowChanged'])
+    expect(panel).to_contain_text(revision)
+    assert api('runs/' + run + '/jobs', token=admin)['items'] == []
+    receipts = []
+
+    def lose_receipt(route):
+        response = route.fetch()
+        receipts.append((route.request.post_data_json, response.json()))
+        route.abort()
+
+    page.route(url, lose_receipt, times=1)
+    start.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['workflowUncertain'])
+    expect(panel.get_by_role('button', name=m['refresh'])).to_be_disabled()
+    request, result = receipts[0]
+    rows = result['items']
+    assert len(rows) == 3 and all(j['dispatch_oid'] == revision and j['trust_level'] == 'presubmit' for j in rows)
+    assert all(json.loads(j['commands'])[1] == ['git', 'checkout', '--detach', revision] for j in rows[:2])
+    dependency, = json.loads(rows[2]['needs'])
+    assert dependency.endswith(':verify') and all(j['job_key'].startswith(dependency + '[') for j in rows[:2])
+    latest = advance()
+    retry = panel.get_by_role('button', name=m['retry'])
+    page.route(url, lambda route: route.fulfill(status=403, json={}), times=1)
+    retry.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['workflowUncertain'])
+    with page.expect_response(url) as received:
+        retry.click()
+    assert received.value.request.post_data_json == request
+    assert [j['id'] for j in received.value.json()['items']] == [j['id'] for j in rows]
+    expect(panel.get_by_role('status')).to_contain_text(path)
+    expect(page.get_by_role('button').filter(has_text=revision[:8])).to_have_count(3)
+    page.close()
+    api(endpoint, dict(request, revision=latest), user, 409)
+    api(endpoint, dict(request, request_id=secrets.token_hex(16)), user, 409)
+    api('jobs/' + rows[0]['id'] + '/execute', dict(argv=['true']), user, 409)
+    job = 'jobs/' + rows[0]['id']
+    cancelled = api(job + '/cancel', dict(expected_version=rows[0]['state_version']), user)
+    assert cancelled['state'] == 'cancelled' and cancelled['dispatch_oid'] == revision
+    retry = dict(expected_version=cancelled['state_version'])
+    api(job + '/retry', retry, manager, 403)
+    api(permissions, grant(alice), admin)
+    api(job + '/retry', retry, user, 403)
+    api(endpoint, request, user, 403)
+    assert not api('runs/' + run + '/jobs', token=user)['items']
+    assert len(api('runs/' + run + '/jobs', token=admin)['items']) == 3
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        events = db.execute("SELECT event FROM audit_log WHERE json_valid(event) AND json_extract(event,'$.trigger')='workflow_dispatch' AND json_extract(event,'$.run_id')=?", (run,)).fetchall()
+        assert len(events) == 1 and json.loads(events[0][0])['request'] == request
+    print('Manual workflow: access, stale branch, trilingual mobile, lost receipt, exact replay after advance and revocation OK')
+
+    # A dispatch is all-or-nothing across definitions and the agent itself.
+    initial = 'runs/' + api(f'tasks/{task}/runs', {}, user, 201)['id']
+    preview_url = initial + '/workflows?event=jewel.run'
+    dispatch = initial + '/dispatch'
+    target = dict(branch='main', revision=latest)
+    for token in (manager, fixture['STATIC'], user):
+        api(preview_url, token=token, status=403)
+        api(dispatch, dict(run_checks=target), token, 403)
+    api(permissions, grant(alice, can_use=True), admin)
+    api(initial + '/workflows?event=push', token=user, status=400)
+    api(dispatch, dict(run_checks=dict(target, path=path)), user, 422)
+    assert api(dispatch, dict(run_checks=target), user, 422)['error'] == 'invalid_run_workflow'
+    assert api(initial, token=user)['state'] == 'Created'
+    page = member.context.new_page()
+    page.goto(base + '/#/' + initial.replace('runs/', 'run/'))
+    toggle = page.get_by_role('checkbox', name=m['runChecks'])
+    expect(toggle).not_to_be_checked()
+    toggle.check()
+    panel = page.locator('.j-run-baseline')
+    start = page.get_by_role('button', name=m['dispatchAgent'])
+    expect(panel).to_contain_text(invalid)
+    expect(start).to_be_disabled()
+    git('rm', '-q', invalid)
+    extra = '.github/workflows/second.yml'
+    large = f'on: jewel.run\njobs:\n  large:\n    matrix: {{n: {list(range(254))}}}\n    steps: [{{run: echo ok}}]\n'
+    (work / extra).write_text(large, encoding='utf8')
+    git('add', extra)
+    target['revision'] = advance()
+    assert api(preview_url, token=user)['items'][-1]['reason'] == 'run_workflow_limit'
+    assert api(dispatch, dict(run_checks=target), user, 422)['error'] == 'run_workflow_limit'
+    (work / extra).write_text('on: jewel.run\njobs:\n  verify:\n    steps: [{run: echo second}]\n', encoding='utf8')
+    git('add', extra)
+    target['revision'] = advance()
+    assert api(initial + '/workflows', token=user)['items'] == [valid]
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel).to_contain_text(target['revision'])
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(page.get_by_role('checkbox', name=messages['runChecks'])).to_be_checked()
+        expect(panel).to_contain_text(messages['runWorkflowJobs'].format(3))
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    target['revision'] = advance()
+    with page.expect_response(base + '/api/v1/' + dispatch) as stale:
+        start.click()
+    assert stale.value.status == 409 and not api(initial + '/jobs', token=user)['items']
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel).to_contain_text(target['revision'])
+    with page.expect_response(base + '/api/v1/' + dispatch) as accepted:
+        start.click()
+    assert accepted.value.status == 202 and accepted.value.request.post_data_json == dict(auto_checks=False, run_checks=target)
+    expect(page.get_by_role('button').filter(has_text=m['runBaseline'])).to_have_count(4)
+    page.close()
+    api(dispatch, dict(run_checks=target), user, 409)
+    jobs = api(initial + '/jobs', token=user)['items']
+    assert len(jobs) == 4 and all(j['run_oid'] == target['revision'] and j['trust_level'] == 'presubmit' for j in jobs)
+    assert {j['workflow_name'] for j in jobs} == {path, extra}
+    assert len({j['job_key'].split(':')[0] for j in jobs}) == 2
+    for j in jobs:
+        commands = json.loads(j['commands'])
+        if j['workflow_name'] == path and not json.loads(j['needs']):
+            assert commands[1] == ['git', 'checkout', '--detach', target['revision']]
+        api('jobs/' + j['id'] + '/execute', dict(argv=['true']), user, 409)
+    api(permissions, grant(alice), admin)
+    assert not api(initial + '/jobs', token=user)['items']
+    # Unclaimed jobs wait for a current grant, just like the agent reservation.
+    assert api(initial + '/jobs', token=admin)['items'] == jobs
+    for j in jobs:
+        api('jobs/' + j['id'] + '/cancel', dict(expected_version=j['state_version']), user, 403)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        assert not db.execute('SELECT id FROM authorized_jobs WHERE run_id=?', (initial.split('/')[1],)).fetchall()
+    print('jewel.run: permission, invalid and oversized graphs, trilingual preview, stale dispatch, atomic graphs and revocation OK')
+
+    # Keep wall-clock timing out of this test; Compose separately waits for a real UTC boundary.
+    cron = '13 04 * * *'
+    text = workflow.replace("'* * * * *'", repr(cron))
+    (work / path).write_text(text, encoding='utf8')
+    git('add', path)
+    revision = advance()
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    schedules = f'runs/{run}/schedules'
+    body = dict(branch='main', revision=revision, path=path)
+    for token in (user, manager, fixture['STATIC']):
+        api(schedules, token=token, status=403)
+        api(schedules, body, token, 403)
+    api(schedules, dict(body, cron='* * * * *'), admin, 422)
+    api(schedules, dict(body, path=extra), admin, 400)
+    api(schedules, dict(body, path='../ci.yml'), admin, 404)
+    assert api(schedules, token=admin) == dict(branch='main', revision=revision, schedules=[], items=[dict(valid, cron=cron)])
+    page = admin_page.context.new_page()
+    page.goto(base + '/#/run/' + run)
+    panel = page.locator('.j-schedules')
+    panel.get_by_role('button', name=m['scheduleWorkflows']).click()
+    expect(panel).to_contain_text(revision)
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(panel.get_by_role('button', name=messages['enableSchedule'].format(3))).to_be_enabled()
+        expect(panel).to_contain_text(cron)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    start = panel.get_by_role('button', name=m['enableSchedule'].format(3))
+    page.once('dialog', lambda d: d.dismiss())
+    start.click()
+    assert not api(schedules, token=admin)['schedules']
+    body['revision'] = advance()
+    page.on('dialog', lambda d: d.accept())
+    start.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['scheduleConflict'])
+    expect(panel).to_contain_text(body['revision'])
+    start.click()
+    remove = panel.get_by_role('button', name=m['remove'])
+    expect(remove).to_be_visible()
+    entry, = api(schedules, token=admin)['schedules']
+    assert entry['due'] % 86400 == 4*3600 + 13*60
+    stop = '/' + entry['id'] + '/stop'
+    api(schedules + stop, {}, user, 403)
+    api(initial + '/schedules' + stop, {}, admin, 404)
+    api(initial + '/schedules', body, admin, 409)
+    latest = advance()
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        def fire(slot, outcome):
+            with db:
+                db.execute('UPDATE workflow_schedules SET due=? WHERE id=?', (slot, entry['id']))
+            deadline = time.monotonic() + 15
+            while True:
+                row = db.execute('SELECT last_at,outcome,due FROM workflow_schedules WHERE id=?', (entry['id'],)).fetchone()
+                if row[0] == slot:
+                    assert row[1] == outcome, row
+                    return row[2]
+                assert time.monotonic() < deadline, row
+                time.sleep(.1)
+        assert fire(60, 'queued') > time.time()
+        assert fire(120, 'busy') > time.time()
+        (work / path).write_text(text + '\n# changed\n', encoding='utf8')
+        git('add', path)
+        advance()
+        assert fire(180, 'changed') is None
+    rows = api(f'runs/{run}/jobs', token=admin)['items']
+    assert len(rows) == 3 and not api(f'runs/{run}/jobs', token=user)['items']
+    for j in rows:
+        assert j['trust_level'] == 'periodic' and j['scheduled_at'] == 60 and j['schedule_oid'] == latest
+        if not json.loads(j['needs']):
+            assert json.loads(j['commands'])[1] == ['git', 'checkout', '--detach', latest]
+        api('jobs/' + j['id'] + '/execute', dict(argv=['true']), admin, 409)
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel).to_contain_text(m['schedulePaused'])
+    remove.click()
+    expect(start).to_be_enabled()
+    api(schedules + stop, {}, admin, 404)
+    page.reload()
+    checks = page.get_by_role('button').filter(has_text=m['scheduledVersion'])
+    expect(checks).to_have_count(3)
+    checks.first.click()
+    expect(page.locator('code').filter(has_text=latest)).to_be_visible()
+    page.close()
+    print('Schedules: admin only, stale preview, UTC, unique path, pinned jobs, busy skip, changed definition and removal OK')
 
 
 def check_notifications(directory, base, member, admin, user, manager, run, extra, job):
@@ -1459,6 +1816,8 @@ def exercise(directory, admin, password, browser):
     api(deploy_permissions, grant(alice, deploy=True), admin)
     check_delivery_inbox(base, member, admin, user, manager, run, target, grant, alice, bob_id, page)
     check_repository_checks(directory, base, member, admin, user, manager, task, permissions, grant, alice)
+    check_post_merge(directory, base, page, admin, user, task)
+    check_manual_workflow(directory, base, member, admin, user, manager, task, permissions, grant, alice, page)
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.

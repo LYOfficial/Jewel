@@ -88,7 +88,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run. Optional JSON `{"tester_harness":"jewel-native@1"}` for a group Task with a bound coder. |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
-| POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Superadmin or personal repository owner with worker use rights. Optional `{"auto_checks":true}` subscribes this Run to advisory PR checks. Empty body or `{}` defaults to off. Returns 202. |
+| POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Superadmin or personal repository owner with worker use rights. Optional `run_checks: {branch,revision}` adds dispatch-time checks. `auto_checks` subscribes to advisory PR checks. A signed-in human superadmin may independently set `post_merge_checks` for `jewel.merged`. Both booleans default to false. Empty body or `{}` is accepted. Returns 202. |
 | POST | `/api/v1/runs/{id}/guidance` | Queue `{attempt, role, request_id, text}` for an active native role. Personal session only. Returns 202 `{sequence}`. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
@@ -327,7 +327,39 @@ Discovery rechecks both branch tips and queues matching `pull_request` definitio
 
 `POST` to the same endpoint with `{path,source_oid,target_oid,runner_server_id?}` manually schedules one matching target definition for an open `agent/<run>` PR targeting the repository default branch. The caller must have the corresponding Job permission. The entire graph, check bindings and `workflow.requested` audit commit together. A stale pair or duplicate dispatch returns 409. The response is the same as Job dispatch below. An active checkout must come first and cannot override `ref`: a narrow clone without checkout is followed by a detached checkout of the requested source commit. An unavailable commit fails the job. Retries reuse the plan; `/execute` cannot substitute another command. Only visible jobs for that PR and pair appear in `items` (`path`, `instance`, `job_id`, `run_id`, `state`, `attempts`, `finished_at`). These are advisory and cannot satisfy `Jewel required`.
 
-`pull_request.paths` considers the diff from the unique merge base to the source, including deletions and both sides of a rename. Patterns are anchored at the repository root and case sensitive: `*` stays within one component, `**` as a whole component matches zero or more components. The last matching rule wins separately per file; `!` excludes. At least one file must remain included. Supply 1–64 patterns, at least one positive, each up to 256 bytes after `!`. `push` accepts the same filter syntax. `workflow_dispatch`, `jewel.merged` and `jewel.run` accept no parameters. Only agent PR publication currently triggers discovery. Unknown options and `schedule` are rejected.
+`pull_request.paths` considers the diff from the unique merge base to the source, including deletions and both sides of a rename. Patterns are anchored at the repository root and case sensitive: `*` stays within one component, `**` as a whole component matches zero or more components. The last matching rule wins separately per file; `!` excludes. At least one file must remain included. Supply 1–64 patterns, at least one positive, each up to 256 bytes after `!`. `push` accepts the same filter syntax but is parsed only. `workflow_dispatch`, `jewel.merged` and `jewel.run` accept no parameters. Unknown options are rejected.
+
+### Dispatch-time checks
+
+Preview `GET /api/v1/runs/{id}/workflows?event=jewel.run` using the same credentials and response format as manual workflows below. Pass only the returned `branch` and `revision` in `run_checks` on the initial `POST /api/v1/runs/{id}/dispatch`. Omitting `run_checks` skips discovery. The server re-reads the default branch, builds all matching graphs and rechecks the tip before opening the write transaction. A stale preview or repeat dispatch returns 409. An unreadable or invalid definition, no match, or a combined plan above 256 jobs or 8 MiB prevents dispatch. Refresh the preview to see affected files.
+
+The agent reservation, subscriptions, graphs and one `workflow.requested` audit per definition commit together. `agent.queued` records `run_checks` and `run_oid`. Jobs carry `run_oid`, are secret-free `presubmit` jobs, and cannot use `/execute` overrides. Checkout uses the previewed commit even if the agent later starts on a newer tip. These checks are independent of PR and deployment gates. Rework, resuming and restarting do not trigger another batch. If the response is lost, inspect the Run and its jobs.
+
+### Manual repository workflows
+
+`GET /api/v1/runs/{id}/workflows` requires a signed-in human superadmin or the personal repository owner with worker use rights. It reads the Run repository's default branch, using the same three directories and file limits as PR discovery. Returns `{branch,revision,items}`. Entries with `on: workflow_dispatch` include `{path,jobs}` (expanded count including skipped jobs). Invalid definitions show `{path,reason}`; valid unrelated triggers are omitted.
+
+`POST` to that endpoint with `{branch,revision,path,request_id}`. Use the preview's exact values and a fresh 32-digit hexadecimal ID for each intentional launch. A changed branch tip returns 409; refresh before resubmitting. A missing file returns 404. The server reads the definition from that revision, pins any checkout to it and enqueues a separate `presubmit` graph. No caller-supplied inputs, secrets, runner selection or `/execute` overrides. The Run is the log container; its state and PR checks do not change.
+
+Returns 201 `{workflow,items}`. Jobs carry `dispatch_oid` here and on subsequent job detail and Run job list reads. After a lost response, repeat the same request as the same user. The stored receipt returns the original job IDs in submission order with current states, even after the branch moves. Access is rechecked. Reusing the ID for different fields or another Run returns 409. Job creation, the receipt and `workflow.requested` audit (`trigger: workflow_dispatch`) commit together.
+
+### Scheduled repository workflows
+
+All three operations require a signed-in human superadmin. A repository file or an import alone never starts a timer.
+
+- `GET /api/v1/runs/{id}/schedules` returns `{branch,revision,items,schedules}`. Default-branch candidates have `{path,cron,jobs}` or `{path,reason}`. If discovery fails, `unavailable:true` replaces the branch and revision, and existing timers for this Run remain removable.
+- `POST /api/v1/runs/{id}/schedules` with exactly `{branch,revision,path}` from the preview returns 201 with the timer. A stale preview or existing timer for the same repository and path (including a paused one on another Run) returns 409. The timer records the original actor, branch, revision and SHA-256 `digest` of the workflow file. `due` and `last_at` are UTC slot times in Unix seconds; null `due` means paused.
+- `POST /api/v1/runs/{id}/schedules/{schedule}/stop` removes that exact timer and returns `{stopped:true}`. A missing or mismatched ID returns 404. Previously queued jobs retain their normal lifecycle.
+
+`on.schedule` must be a list of exactly one `{cron: string}`. Specify five UTC fields: minute (`*`, 0–59 or `*/N` for N=1–59), hour (`*` or 0–23), then `* * *`. Steps restart on the hour. No timezone keys, ranges, day selectors, lists or extra fields.
+
+Each due slot rechecks the grant and definition. The scheduler pins any checkout to the sampled default-branch commit and queues secret-free `periodic` jobs with `schedule_oid` and `scheduled_at`; `/execute` overrides are denied. The graph, `schedule.tick` audit and next slot commit together. `outcome` is `queued`, `busy` (previous scheduled work still queued or running), `changed` (definition changed or unavailable) or `revoked` (authority lost). The last two pause the timer. A restart processes at most one overdue slot per timer and advances past the current time. The Run supplies job history even after it ends.
+
+### Post-merge checks
+
+Dispatch with `{"post_merge_checks":true}` or combine it with `"auto_checks":true`. A successful merge of this Run's agent PR into the default branch durably schedules discovery in the merge transaction, including recovery. Aborted merges, historical imports and existing Runs do not trigger it. The scheduler reads `on: jewel.merged` definitions from the **pre-merge target**. An active checkout must come first without a `ref` override. The worker clones the target branch and detaches at the exact recorded merge commit, failing if unavailable. The source branch is no longer needed.
+
+The same aggregate limits, retry policy and discovery outcomes apply. Each definition can enqueue once per merged PR, independently from its PR checks. The original actor must still be a human superadmin at enqueue. Jobs are secret-free `postsubmit` jobs, run independently from deployment and cannot be overridden via `/execute`. `GET /api/v1/runs/{id}/jobs` includes `post_merge_discovery` (`pending` or the final discovery outcome) once the merge is recorded. Each resulting job in the list and `GET /api/v1/jobs/{id}` carries `merge_oid`. Delegated members see neither these jobs nor this discovery receipt. PR `/checks` continues to show presubmits only. Audit records distinguish `trigger: jewel.merged` from `trigger: pull_request`.
 
 ### Job dispatch
 
@@ -356,6 +388,12 @@ jobs:
 ```
 
 The defaults are 360 minutes per graph and 30 minutes per attempt. Each command still has a separate 600-second cap. Job responses include `timeout_minutes`, `workflow_deadline` and `attempt_deadline` (UTC Unix seconds, nullable for historical data or no current attempt). The attempt deadline is the earlier of the two limits. `job timeout` fails that attempt without automatic retry; an explicit retry needs both attempts and workflow time left. `workflow timeout` fails all remaining queued and running jobs, including blocked dependencies, and prevents retry (409). Expiration records `job.timed_out` once per affected Job and prevents late results, logs or checkout grants. Neither heartbeats nor service restarts extend a deadline.
+
+### Cancelling and retrying jobs
+
+Job records carry an integer `state_version`. Send `{"expected_version": 0}` (using the version actually displayed) to `POST /api/v1/jobs/{id}/cancel` or `/retry`. The legacy `/state` endpoint accepts the same guard with `state:"cancelled"`. An intervening state change returns 409, even if the job was cancelled and queued again before its first attempt. Re-read the job before deciding whether to act again. Omitting the guard retains the legacy behavior of acting on the current state. Heartbeats do not invalidate the version.
+
+Cancellation applies to queued or running jobs. A retry requeues the saved plan without resetting the attempt count or extending the workflow deadline. `force:true` only labels the audit event; it does not override these limits or the `/retest` requirement for platform checks. A successful response contains the updated job, including any pinned dispatch or merge revision. The state change, checkout revocation and operator audit commit together.
 
 ### Review and conflict handling
 

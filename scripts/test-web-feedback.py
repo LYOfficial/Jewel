@@ -154,6 +154,65 @@ def check_legacy_job(page, directory, admin):
     assert api('jobs/legacy', token=admin)['state'] == 'failed'
     print('Legacy recovery, job and workflow timeouts, mobile budgets in all three languages OK')
     check_reconnect(page, directory, admin, run)
+    check_job_controls(page, admin, run)
+
+
+def check_job_controls(page, admin, run):
+    api = fixture['api']
+    root = api.__globals__['base']
+    jobs = f'runs/{run}/jobs'
+    for level, key in [('periodic', 'nightly'), ('postsubmit', 'publish')]:
+        job, = api(jobs, dict(trust_level=level, workflow=f'name: ci-{key}\njobs:\n  {key}:\n    steps:\n      - run: true-command'), admin, 201)['items']
+    endpoint = 'jobs/' + job['id']
+    page.goto(root + '/#/run/' + run + '?job=' + job['id'])
+    page.reload()
+    row = page.get_by_role('button').filter(has_text='publish')
+    expect(row).to_have_attribute('aria-expanded', 'true')
+    for lang, m in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        group = page.get_by_role('group', name=m['workflowJobs'], exact=True)
+        for level, count in [('periodic', 1), ('presubmit', 3), ('postsubmit', 1)]:
+            button = group.get_by_role('button', name=f"{m['terms'][level]} {count}", exact=True)
+            button.click()
+            expect(button).to_have_attribute('aria-pressed', 'true')
+            expect(row).to_have_count(int(level == 'postsubmit'))
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        expect(row).to_have_attribute('aria-expanded', 'false')
+        row.click()
+        expect(page.get_by_role('button', name=m['cancelJob'], exact=True)).to_be_enabled()
+    cancel = page.get_by_role('button', name=m['cancelJob'], exact=True)
+    retry = page.get_by_role('button', name=m['retryJob'], exact=True)
+    page.once('dialog', lambda dialog: dialog.dismiss())
+    cancel.click()
+    assert api(endpoint, token=admin)['state'] == 'queued'
+
+    # Another operator cancels and requeues before the guarded request arrives.
+    def supersede(route):
+        api(endpoint + '/cancel', {}, admin)
+        api(endpoint + '/retry', {}, admin)
+        route.continue_()
+
+    url = root + '/api/v1/' + endpoint
+    page.route(url + '/cancel', supersede, times=1)
+    page.once('dialog', lambda dialog: dialog.accept())
+    with page.expect_response(url + '/cancel') as stale, page.expect_response(root + '/api/v1/' + jobs) as latest:
+        cancel.click()
+    assert stale.value.status == 409 and stale.value.request.post_data_json == dict(expected_version=job['state_version'])
+    current = next(j for j in latest.value.json()['items'] if j['id'] == job['id'])
+    assert current['state'] == 'queued' and current['attempts'] == 0
+    expect(page.get_by_text(m['jobChanged'], exact=True)).to_be_visible()
+    page.once('dialog', lambda dialog: dialog.accept())
+    with page.expect_response(url + '/cancel') as stopped:
+        cancel.click()
+    assert stopped.value.request.post_data_json == dict(expected_version=current['state_version'])
+    expect(page.get_by_text(m['jobCancelled'], exact=True)).to_be_visible()
+    with page.expect_response(url + '/retry') as resumed:
+        retry.click()
+    assert resumed.value.request.post_data_json == dict(expected_version=stopped.value.json()['state_version'])
+    expect(cancel).to_be_enabled()
+    expect(page.get_by_text(m['jobRequeued'], exact=True)).to_be_visible()
+    assert resumed.value.json()['workflow_deadline'] == job['workflow_deadline']
+    print('Job deep link, trilingual filters, declined cancellation, stale queue cycle, cancel and retry OK')
 
 
 def check_reconnect(page, directory, admin, run):
@@ -263,8 +322,23 @@ def check_run_panels(page, directory, admin):
     end = seed([('Queued', 'queue'), ('Planning', 'plan')] + [('Working', f'log {i}') for i in range(5000)] +
                [('Working', msg) for msg in changes])
     page.set_viewport_size(dict(width=1440, height=900))
+    # The current document predates this Task. A deep link must not need a full reload.
+    task_url = base + '/api/v1/tasks/' + task
+    reads = []
+    page.on('request', lambda r: reads.append(r.url) if r.url in (task_url, base + '/api/v1/bootstrap') else None)
+    page.route(task_url, lambda route: route.abort(), times=1)
     page.goto(base + '/#/run/' + run)
+    alert = page.get_by_role('alert').filter(has=page.get_by_role('button', name=messages['zh-CN']['retry']))
+    expect(page.locator('.j-run-panels')).to_be_visible()
+    alert.get_by_role('button').click()
+    heading = page.get_by_role('heading', name='回放文件修改与测试结果', exact=True)
+    expect(heading).to_be_visible()
+    expect(page.get_by_text('检查服务状态及对应的单元测试。', exact=True)).to_be_visible()
+    assert reads == [task_url, task_url], reads
     page.reload()
+    expect(heading).to_be_visible()
+    assert reads == [task_url, task_url, base + '/api/v1/bootstrap'], reads
+    print('Deep link after external task creation: panels during failure, targeted retry, no redundant reads OK')
     panels = page.locator('.j-run-panels')
     grips = panels.get_by_role('separator')
     code = panels.locator('.j-run-code')

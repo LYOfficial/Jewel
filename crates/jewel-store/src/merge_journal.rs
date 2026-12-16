@@ -120,6 +120,14 @@ impl Store {
             .await?;
             sqlx::query("INSERT INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid) VALUES(?,?,?,?)")
                 .bind(&m.pr_id).bind(&m.source_oid).bind(&m.target_oid).bind(&m.merge_oid).execute(&mut *tx).await?;
+            if let Some(run) = &m.run_id {
+                sqlx::query("UPDATE merge_check_subscriptions SET attempt=?,pr_id=?,due=CURRENT_TIMESTAMP
+                    WHERE run_id=? AND attempt IS NULL AND EXISTS (
+                        SELECT 1 FROM forge_pulls p JOIN agent_dispatch a ON a.pr_id=p.id
+                        WHERE a.run_id=? AND p.id=? AND p.imported_at IS NULL AND p.state='merged')")
+                    .bind(attempt).bind(&m.pr_id).bind(run).bind(run).bind(&m.pr_id)
+                    .execute(&mut *tx).await?;
+            }
         }
         let event = if published {
             "pull_request.merged"

@@ -28,6 +28,7 @@ import {
 import { Icon, type IconName } from "./Icon";
 import { subscribe, type ReplayState } from "./replay";
 import { saveSession, sessionToken } from "./session";
+import { requestId } from "./requestId";
 import type { RunTab } from "./RunPanels";
 import "./run-panels.css";
 import { collectTools } from "./toolHistory";
@@ -153,6 +154,13 @@ type RunTakeover = {
 };
 type Job = {
   id: string;
+  merge_oid?: string;
+  dispatch_oid?: string;
+  run_oid?: string;
+  schedule_oid?: string;
+  scheduled_at?: number;
+  state_version: number;
+  max_attempts: number;
   attempts: number;
   timeout_minutes: number;
   attempt_deadline: number | null;
@@ -170,6 +178,7 @@ type Job = {
   started_at?: string | null;
   finished_at?: string | null;
 };
+type JobList = { items: Job[]; post_merge_discovery?: string };
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
 type JobArtifact = { digest: string; size: number; media_type: string; retention_until: string; created_at: string };
 type Server = {
@@ -281,6 +290,7 @@ type DetailState =
       events: RunEvent[];
       stream?: ReplayState;
       jobs: Job[];
+      postMergeDiscovery?: string;
       refreshError?: Error;
     })
   | null;
@@ -410,6 +420,10 @@ function jobMeta(job: Job, { tr, term }: Translator) {
       needs.length ? tr("dependsOn") + needs.map(jobInstance).join(tr("listSeparator")) : tr("noDependencies"),
     ];
     if (jobInstance(job.job_key) !== job.job_key) parts.unshift(job.workflow_name);
+    if (job.merge_oid) parts.unshift(`${tr("mergeCommit")} ${job.merge_oid.slice(0, 8)}`);
+    if (job.dispatch_oid) parts.unshift(`${tr("manualWorkflow")} · ${job.dispatch_oid.slice(0, 8)}`);
+    if (job.run_oid) parts.unshift(`${tr("runBaseline")} · ${job.run_oid.slice(0, 8)}`);
+    if (job.schedule_oid) parts.unshift(`${tr("scheduledVersion")} · ${job.schedule_oid.slice(0, 8)}`);
     const values = Object.entries(matrix).map(([key, value]) => key + "=" + value);
     if (values.length) parts.push(values.join(" · "));
     parts.push(term(job.trust_level));
@@ -1137,8 +1151,389 @@ function StreamNotice({ state }: { state?: ReplayState }) {
   );
 }
 
-function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: string }) {
+type WorkflowTarget = {
+  branch: string;
+  revision: string;
+};
+type WorkflowPreview = WorkflowTarget & {
+  items: { path: string; jobs?: number; reason?: string }[];
+};
+
+type SchedulePreview = WorkflowTarget & {
+  unavailable?: boolean;
+  items: { path: string; jobs?: number; reason?: string; cron?: string }[];
+  schedules: {
+    id: string;
+    path: string;
+    cron: string;
+    due: number | null;
+    last_at: number | null;
+    outcome: string | null;
+  }[];
+};
+
+function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
+  const { tr, time, diagnostic } = useLanguage();
+  const [open, setOpen] = useState(false);
+  const [version, reload] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useFeedback();
+  const url = `/api/v1/runs/${encodeURIComponent(run)}/schedules`;
+  const { value, error: readError } = useResource<SchedulePreview>(api, open ? url : undefined, version);
+  const date = (n: number) => time(new Date(n * 1000).toISOString());
+  const button = "j-btn j-btn-sm max-[820px]:min-h-11";
+  const next = value?.schedules.reduce((n, s) => Math.min(n, s.due ?? Infinity), Infinity);
+  useEffect(() => {
+    if (!next || !Number.isFinite(next) || busy) return;
+    const id = window.setTimeout(
+      () => reload((v) => v + 1),
+      Math.min(86400000, Math.max(10000, next * 1000 - Date.now() + 3000)),
+    );
+    return () => window.clearTimeout(id);
+  }, [next, busy, version]);
+  async function change(path: string, id?: string) {
+    if (!value || busy || !window.confirm(tr(id ? "confirmStopSchedule" : "confirmSchedule", path))) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
+        method: "POST",
+        body: id ? undefined : JSON.stringify({ branch: value.branch, revision: value.revision, path }),
+        signal: AbortSignal.timeout(30000),
+      });
+    } catch (e) {
+      setError(
+        e instanceof ApiError && e.status === 409
+          ? "scheduleConflict"
+          : e instanceof ApiError && e.status === 403
+            ? "checksForbidden"
+            : "scheduleUnconfirmed",
+      );
+    } finally {
+      setBusy(false);
+      reload((v) => v + 1);
+    }
+  }
+  return (
+    <section className="j-schedules j-divider border-b px-[18px] py-2 text-[13px] [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          className={button}
+          aria-expanded={open}
+          disabled={busy}
+          onClick={() => {
+            setOpen(!open);
+            reload((v) => v + 1);
+            setError(null);
+          }}
+        >
+          <Icon name="clock" size={15} />
+          {tr("scheduleWorkflows")}
+        </button>
+        {open && (
+          <button
+            className={`${button} max-[820px]:min-w-11`}
+            aria-label={tr("refresh")}
+            disabled={busy || (!value && !readError)}
+            onClick={() => {
+              reload((v) => v + 1);
+              setError(null);
+            }}
+          >
+            <Icon name="rotate" size={15} />
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="space-y-2 py-2" aria-busy={busy}>
+          {(error || readError) && (
+            <p role="alert" className="text-[var(--warn)]">
+              {error || readError}
+            </p>
+          )}
+          {!value && !readError && <p role="status">{tr("loadingDetails")}</p>}
+          {value && (
+            <>
+              <p className="j-muted text-xs leading-5">
+                {tr("scheduleHint")}{" "}
+                {value.unavailable ? (
+                  tr("workflowNoBranch")
+                ) : (
+                  <code>
+                    {value.branch} · {value.revision}
+                  </code>
+                )}
+              </p>
+              {value.schedules.map((s) => (
+                <div key={s.id} className="j-divider flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+                  <div className="min-w-0">
+                    <code>
+                      {s.path} · {s.cron} UTC
+                    </code>
+                    <p role="status">{s.due ? tr("scheduleNext", date(s.due)) : tr("schedulePaused")}</p>
+                    {s.last_at && s.due && (
+                      <p className="j-muted text-xs">
+                        {date(s.last_at)} · {s.outcome === "busy" ? tr("scheduleBusy") : tr("scheduleQueued")}
+                      </p>
+                    )}
+                  </div>
+                  <button className={button} disabled={busy} onClick={() => change(s.path, s.id)}>
+                    {tr("remove")}
+                  </button>
+                </div>
+              ))}
+              {!value.unavailable && !value.items.length && !value.schedules.length && <p>{tr("noSchedules")}</p>}
+              {value.items
+                .filter((f) => !value.schedules.some((s) => s.path === f.path))
+                .map((f) => (
+                  <div
+                    key={f.path}
+                    className="j-divider flex flex-wrap items-center justify-between gap-2 border-t pt-2"
+                  >
+                    <code className="min-w-0">
+                      {f.path}
+                      {f.cron && ` · ${f.cron} UTC`}
+                    </code>
+                    {f.reason ? (
+                      <span className="text-[var(--warn)]">{diagnostic(f.reason)}</span>
+                    ) : (
+                      <button className={button} disabled={busy} onClick={() => change(f.path)}>
+                        {tr("enableSchedule", f.jobs!)}
+                      </button>
+                    )}
+                  </div>
+                ))}
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function ManualWorkflows({ api, run, refresh }: { api: Api; run: string; refresh: () => Promise<void> }) {
+  const { tr, diagnostic } = useLanguage();
+  const [open, setOpen] = useState(false);
+  const [version, reload] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState<{ path: string; body: string }>();
+  const [error, setError] = useFeedback();
+  const [receipt, setReceipt] = useState<{ path: string; count: number }>();
+  const url = `/api/v1/runs/${encodeURIComponent(run)}/workflows`;
+  const { value, error: readError, status } = useResource<WorkflowPreview>(api, open ? url : undefined, version);
+  async function launch(path: string) {
+    if (!value || busy || (retry && retry.path !== path)) return;
+    const body =
+      retry?.body ?? JSON.stringify({ branch: value.branch, revision: value.revision, path, request_id: requestId() });
+    setBusy(true);
+    setError(null);
+    setReceipt(undefined);
+    try {
+      const result = await api<JobList>(url, { method: "POST", body, signal: AbortSignal.timeout(30000) });
+      if (
+        !result.items?.length ||
+        !result.items.every((j) => j.dispatch_oid === value.revision && j.workflow_name === path)
+      )
+        throw new Error();
+      setReceipt({ path, count: result.items.length });
+      setRetry(undefined);
+      void refresh();
+    } catch (e) {
+      if (!retry && e instanceof ApiError && [400, 403, 404, 409, 422].includes(e.status)) {
+        if (e.status === 409 || e.status === 404) {
+          setError("workflowChanged");
+          reload((v) => v + 1);
+        } else setError(e.status === 403 ? "checksForbidden" : e);
+      } else {
+        setRetry({ path, body });
+        setError("workflowUncertain");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="j-manual-workflow j-divider border-b px-[18px] py-2 text-[13px] [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          className="j-btn j-btn-sm max-[820px]:min-h-11"
+          aria-expanded={open}
+          disabled={busy || !!retry}
+          onClick={() => {
+            setOpen(!open);
+            reload((v) => v + 1);
+            setReceipt(undefined);
+            setError(null);
+          }}
+        >
+          <Icon name="play" size={15} />
+          {tr("manualWorkflow")}
+        </button>
+        {open && (
+          <button
+            aria-label={tr("refresh")}
+            className="j-btn j-btn-sm max-[820px]:min-h-11 max-[820px]:min-w-11"
+            disabled={busy || !!retry || (!value && !readError)}
+            onClick={() => {
+              reload((v) => v + 1);
+              setError(null);
+              setReceipt(undefined);
+            }}
+          >
+            <Icon name="rotate" size={15} />
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="space-y-2 py-2" aria-busy={busy}>
+          {error && (
+            <p role="alert" className="text-[var(--warn)]">
+              {error}
+            </p>
+          )}
+          {receipt && (
+            <p role="status" className="text-[var(--good)]">
+              {tr("workflowAccepted", receipt.path, receipt.count)}
+            </p>
+          )}
+          {readError ? (
+            <p role="alert">
+              {status === 403 ? tr("checksForbidden") : status === 404 ? tr("workflowNoBranch") : readError}
+            </p>
+          ) : !value ? (
+            <p role="status">{tr("loadingDetails")}</p>
+          ) : (
+            <>
+              <p className="j-muted text-xs leading-5">
+                {tr("manualWorkflowHint")}{" "}
+                <code>
+                  {value.branch} · {value.revision}
+                </code>
+              </p>
+              {!value.items.length && <p>{tr("noManualWorkflows")}</p>}
+              {value.items.map((f) => (
+                <div key={f.path} className="j-divider flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+                  <code className="min-w-0 text-xs">{f.path}</code>
+                  {f.reason ? (
+                    <details className="min-w-0">
+                      <summary className="cursor-pointer text-[var(--warn)]">{tr("checksInvalid")}</summary>
+                      {diagnostic(f.reason)}
+                    </details>
+                  ) : (
+                    <button
+                      className="j-btn j-btn-sm max-[820px]:min-h-11"
+                      disabled={busy || (!!retry && retry.path !== f.path)}
+                      onClick={() => void launch(f.path)}
+                    >
+                      {retry?.path === f.path ? tr("retry") : tr("runWorkflowJobs", f.jobs ?? 0)}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () => Promise<void> }) {
+  const { tr } = useLanguage();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useFeedback();
+  const [receipt, setReceipt] = useState<Job>();
+  const cancel = job.state === "queued" || job.state === "running";
+  const retry = job.state === "failed" || job.state === "cancelled";
+  const required = job.workflow_name === "Jewel required" && job.job_key === `required-${job.id}`;
+  const expired = job.workflow_deadline !== null && job.workflow_deadline * 1000 <= Date.now();
+  const pending = receipt && receipt.state_version > job.state_version;
+  async function act() {
+    if (busy || pending || !Number.isSafeInteger(job.state_version)) return;
+    if (cancel && !window.confirm(tr("confirmCancelJob", jobInstance(job.job_key)))) return;
+    setBusy(true);
+    setError(null);
+    setReceipt(undefined);
+    try {
+      const result = await api<Job>(`/api/v1/jobs/${encodeURIComponent(job.id)}/${cancel ? "cancel" : "retry"}`, {
+        method: "POST",
+        body: JSON.stringify({ expected_version: job.state_version }),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (result.id !== job.id || !(result.state_version > job.state_version)) throw new Error();
+      setReceipt(result);
+    } catch (e) {
+      setError(
+        e instanceof ApiError && e.status === 409
+          ? "jobChanged"
+          : e instanceof ApiError && e.status === 403
+            ? "checksForbidden"
+            : "jobUnconfirmed",
+      );
+    } finally {
+      setBusy(false);
+      void refresh();
+    }
+  }
+  if (!cancel && !retry && !error) return null;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs" aria-busy={busy}>
+      {retry && required ? (
+        <span className="j-muted">{tr("requiredJobRetry")}</span>
+      ) : retry && job.attempts >= job.max_attempts ? (
+        <span className="j-muted">{tr("attemptsExhausted")}</span>
+      ) : (cancel || retry) &&
+        !expired &&
+        job.error !== "job has no commands" &&
+        Number.isSafeInteger(job.state_version) ? (
+        <button
+          className={`j-btn j-btn-sm max-[820px]:min-h-11 ${cancel ? "j-btn-danger" : ""}`}
+          disabled={busy || pending}
+          onClick={() => void act()}
+        >
+          <Icon name={cancel ? "x" : "rotate"} size={14} />
+          {tr(cancel ? "cancelJob" : "retryJob")}
+        </button>
+      ) : null}
+      {error && (
+        <span role="alert" className="text-[var(--warn)]">
+          {error}
+        </span>
+      )}
+      {receipt && receipt.state_version >= job.state_version && (
+        <span role="status" className="j-muted">
+          {tr(receipt.state === "queued" ? "jobRequeued" : "jobCancelled")}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function WorkflowJobs({
+  jobs,
+  api,
+  refresh,
+  initial,
+  discovery,
+  children,
+}: {
+  jobs: Job[];
+  api: Api;
+  refresh: () => Promise<void>;
+  initial: string;
+  discovery?: string;
+  children?: ReactNode;
+}) {
   const { tr, term, time, diagnostic } = useLanguage();
+  const [filter, setFilter] = useState("");
+  const categories = ["presubmit", "postsubmit", "periodic"]
+    .map((level) => ({
+      level,
+      count: jobs.filter((job) => job.trust_level === level).length,
+    }))
+    .filter(({ count }) => count);
+  const active = categories.some(({ level }) => level === filter) ? filter : "";
+  const visible = active ? jobs.filter((job) => job.trust_level === active) : jobs;
   const [selected, setSelected] = useState<string | null>(() =>
     jobs.some((job) => job.id === initial) ? initial : null,
   );
@@ -1149,6 +1544,16 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [stream, setStream] = useState<ReplayState>();
   const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
+  function selectJob(id: string | null) {
+    setLogs([]);
+    setArtifacts([]);
+    setStream(undefined);
+    setSelected(id);
+  }
+  const viewed = visible.find((job) => job.id === selected);
+  useEffect(() => {
+    if (selected && !viewed) selectJob(null);
+  }, [selected, viewed]);
   useEffect(() => {
     if (!selected) return;
     const url = `/api/v1/jobs/${encodeURIComponent(selected)}`;
@@ -1172,6 +1577,32 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
   return (
     <div className="j-card mb-4">
       <CardHead icon="play" title={tr("workflowJobs")} link={jobs.length ? String(jobs.length) : undefined} />
+      {children}
+      {categories.length > 1 && (
+        <div className="j-group-filter flex-wrap" role="group" aria-label={tr("workflowJobs")}>
+          {[{ level: "", count: jobs.length }, ...categories].map(({ level, count }) => (
+            <button
+              key={level}
+              className="min-w-fit px-2"
+              aria-pressed={active === level}
+              onClick={() => setFilter(level)}
+            >
+              {level ? term(level) : tr("all")} <span className="ml-1 tabular-nums">{count}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {discovery && discovery !== "matched" && (
+        <p role="status" className="px-[18px] py-3 text-[13px] text-[var(--muted)]">
+          {discovery === "pending"
+            ? tr("discoveringChecks")
+            : discovery === "no_match"
+              ? tr("noPostMergeChecks")
+              : discovery === "invalid_definition"
+                ? tr("invalidPostMergeChecks")
+                : tr("postMergeChecksFailed")}
+        </p>
+      )}
       {initial && !jobs.some((job) => job.id === initial) && (
         <p role="status" className="p-4 text-sm">
           {tr("inboxExpired")}
@@ -1179,18 +1610,13 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
       )}
       <div className="divide-y" style={{ borderColor: "var(--line2)" }}>
         {jobs.length ? (
-          jobs.map((job) => (
+          visible.map((job) => (
             <div className="px-[18px] py-3" style={{ borderColor: "var(--line2)" }} key={job.id}>
               <button
                 ref={job.id === initial ? anchor : undefined}
                 aria-expanded={selected === job.id}
-                className="flex w-full items-center gap-3 text-left"
-                onClick={() => {
-                  setLogs([]);
-                  setArtifacts([]);
-                  setStream(undefined);
-                  setSelected(selected === job.id ? null : job.id);
-                }}
+                className="flex w-full items-center gap-3 text-left max-[820px]:min-h-11"
+                onClick={() => selectJob(selected === job.id ? null : job.id)}
               >
                 <IconBox kind={statusKind(job.state)}>
                   <Icon
@@ -1211,6 +1637,23 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
               )}
               {selected === job.id && (
                 <>
+                  {(job.merge_oid || job.dispatch_oid || job.run_oid || job.schedule_oid) && (
+                    <p className="mt-2 text-xs text-[var(--muted)]">
+                      {tr(
+                        job.merge_oid
+                          ? "mergeCommit"
+                          : job.run_oid
+                            ? "runBaseline"
+                            : job.schedule_oid
+                              ? "scheduledVersion"
+                              : "manualWorkflow",
+                      )}{" "}
+                      <code className="break-all">
+                        {job.merge_oid ?? job.dispatch_oid ?? job.run_oid ?? job.schedule_oid}
+                      </code>
+                      {job.scheduled_at && ` · ${time(new Date(job.scheduled_at * 1000).toISOString())}`}
+                    </p>
+                  )}
                   {job.workflow_deadline && job.state !== "skipped" && (
                     <p className="j-muted mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs">
                       <span>{tr("jobBudget", job.attempts, job.timeout_minutes)}</span>
@@ -1220,6 +1663,7 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
                       <span>{tr("workflowEnd", time(new Date(job.workflow_deadline * 1000).toISOString()))}</span>
                     </p>
                   )}
+                  <JobControls job={job} api={api} refresh={refresh} />
                   <StreamNotice state={stream} />
                   {logs.length ? (
                     <VirtualLog
@@ -1257,9 +1701,9 @@ function WorkflowJobs({ jobs, api, initial }: { jobs: Job[]; api: Api; initial: 
               )}
             </div>
           ))
-        ) : (
+        ) : !discovery ? (
           <Empty title={tr("noWorkflowJobsYet")} detail={tr("matrixJobsAndDependencyStatusAppearOnce")} />
-        )}
+        ) : null}
       </div>
     </div>
   );
@@ -1331,6 +1775,7 @@ function activityLabel(kind: string, state: string, { tr, term }: Translator) {
 }
 function RunActivity({
   activity,
+  task,
   worker,
   seek,
   initialCheckpoint,
@@ -1340,6 +1785,7 @@ function RunActivity({
   models,
 }: {
   activity: (RunEvent & { info: Activity })[];
+  task?: Task;
   worker?: string;
   seek?: { index: number };
   detail: NonNullable<DetailState>;
@@ -1350,7 +1796,6 @@ function RunActivity({
 }) {
   const { tr, term, time } = useLanguage();
   const { run } = detail;
-  const task = data.tasks.find((t) => t.id === run.task_id);
   const base = `/api/v1/runs/${encodeURIComponent(run.id)}`;
   const [tab, setTab] = useState<RunTab>(initialCheckpoint ? "checkpointsTab" : "live");
   const [follow, setFollow] = useState(true);
@@ -1909,12 +2354,18 @@ function RunDetailPage({
   detail: NonNullable<DetailState>;
   data: DataState;
   api: <T>(endpoint: string, options?: RequestInit) => Promise<T>;
-  onTransition: (id: string, state: string, autoChecks?: boolean) => Promise<void>;
+  onTransition: (
+    id: string,
+    state: string,
+    autoChecks?: boolean,
+    postMergeChecks?: boolean,
+    target?: WorkflowTarget,
+  ) => Promise<void>;
   refreshTakeover: () => Promise<void>;
   initialJob: string;
   initialCheckpoint: string;
 }) {
-  const { tr, term, time } = useLanguage();
+  const { tr, term, time, diagnostic } = useLanguage();
   const errorText = useErrorText();
   const { run, events, jobs, takeover } = detail;
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
@@ -1931,7 +2382,15 @@ function RunDetailPage({
   }
   const models = useResource<{ items: ModelSelection[] }>(api, `/api/v1/runs/${encodeURIComponent(run.id)}/models`);
   const coder = models.value?.items.some((m) => m.role === "coder");
-  const task = data.tasks.find((item) => item.id === run.task_id);
+  // A deep link can arrive after another tab created the task. Only fetch the missing row.
+  const knownTask = data.tasks.find((item) => item.id === run.task_id);
+  const [taskVersion, retryTask] = useState(0);
+  const linked = useResource<Task>(
+    api,
+    knownTask || !run.task_id ? undefined : `/api/v1/tasks/${encodeURIComponent(run.task_id)}`,
+    taskVersion,
+  );
+  const task = knownTask ?? (linked.value?.id === run.task_id ? linked.value : undefined);
   const current = phaseIndex(
     events.findLast((e) => !["Cancelled", "Paused", "NeedsHuman"].includes(e.state))?.state ?? run.state,
   );
@@ -1964,6 +2423,18 @@ function RunDetailPage({
   );
   const canDispatch = eligible && (!isAuto || !!config.value?.configuration);
   const [autoChecks, setAutoChecks] = useState(false);
+  const [runChecks, setRunChecks] = useState(false);
+  const [checkVersion, reloadChecks] = useState(0);
+  const baseline = useResource<WorkflowPreview>(
+    api,
+    canDispatch && runChecks ? `/api/v1/runs/${encodeURIComponent(run.id)}/workflows?event=jewel.run` : undefined,
+    checkVersion,
+  );
+  const target =
+    runChecks && baseline.value?.items.length && baseline.value.items.every((item) => item.jobs && !item.reason)
+      ? { branch: baseline.value.branch, revision: baseline.value.revision }
+      : undefined;
+  const [postMergeChecks, setPostMergeChecks] = useState(false);
   const canControl = run.can_control && !terminal && run.state !== "Merged";
   const canCancel = canControl && !takeoverActive;
   const canPause =
@@ -2012,10 +2483,22 @@ function RunDetailPage({
                   {task.repository_owner}/{task.repository_name}
                 </a>
               )}
-              <span className="j-chip">{task?.mode === "group" ? tr("group") : tr("singleAgent")}</span>
+              {task && <span className="j-chip">{task.mode === "group" ? tr("group") : tr("singleAgent")}</span>}
             </div>
             <h1 className="text-xl font-bold">{task?.title ?? `${tr("runLabel")} ${shortId(run.id)}`}</h1>
-            {!task && <p className="mt-1 text-sm text-[var(--muted)]">{tr("noLinkedTask")}</p>}
+            {!task &&
+              (linked.error || linked.value ? (
+                <p role="alert" className="mt-1 text-sm text-[var(--warn)]">
+                  {linked.error || tr("noLinkedTask")}{" "}
+                  <button className="j-btn j-btn-sm max-[820px]:min-h-11" onClick={() => retryTask((v) => v + 1)}>
+                    {tr("retry")}
+                  </button>
+                </p>
+              ) : (
+                <p role="status" className="mt-1 text-sm text-[var(--muted)]">
+                  {tr(run.task_id ? "loadingDetails" : "noLinkedTask")}
+                </p>
+              ))}
           </div>
           <div className="j-run-actions flex flex-wrap gap-2 self-center">
             {workspace && (
@@ -2026,20 +2509,49 @@ function RunDetailPage({
             )}
             {canDispatch && (
               <>
-                <label className="flex cursor-pointer items-center gap-2 text-[13px] max-[820px]:min-h-11 max-[820px]:w-full">
-                  <input
-                    type="checkbox"
-                    className="size-4 accent-[var(--brand)]"
-                    checked={autoChecks}
-                    disabled={busy}
-                    onChange={(e) => setAutoChecks(e.target.checked)}
-                  />
-                  {tr("autoChecks")}
-                </label>
+                <div className="grid min-w-0 gap-1 self-center text-[13px] max-[820px]:w-full">
+                  <label className="flex cursor-pointer items-center gap-2 max-[820px]:min-h-11">
+                    <input
+                      type="checkbox"
+                      className="size-4 shrink-0 accent-[var(--brand)]"
+                      checked={runChecks}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setRunChecks(e.target.checked);
+                        reloadChecks((v) => v + 1);
+                      }}
+                    />
+                    {tr("runChecks")}
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 max-[820px]:min-h-11">
+                    <input
+                      type="checkbox"
+                      className="size-4 shrink-0 accent-[var(--brand)]"
+                      checked={autoChecks}
+                      disabled={busy}
+                      onChange={(e) => setAutoChecks(e.target.checked)}
+                    />
+                    {tr("autoChecks")}
+                  </label>
+                  {admin && (
+                    <label className="flex cursor-pointer items-center gap-2 max-[820px]:min-h-11">
+                      <input
+                        type="checkbox"
+                        className="size-4 shrink-0 accent-[var(--brand)]"
+                        checked={postMergeChecks}
+                        disabled={busy}
+                        onChange={(e) => setPostMergeChecks(e.target.checked)}
+                      />
+                      {tr("postMergeChecks")}
+                    </label>
+                  )}
+                </div>
                 <button
                   className="j-btn j-btn-sm j-btn-primary"
-                  disabled={busy}
-                  onClick={() => act(() => onTransition(run.id, "dispatch", autoChecks))}
+                  disabled={busy || (runChecks && !target)}
+                  onClick={() =>
+                    act(() => onTransition(run.id, "dispatch", autoChecks, admin && postMergeChecks, target))
+                  }
                 >
                   {tr("dispatchAgent")}
                 </button>
@@ -2099,6 +2611,49 @@ function RunDetailPage({
             )}
           </div>
         </div>
+        {canDispatch && runChecks && (
+          <section
+            className="j-run-baseline j-divider mt-3 space-y-2 border-t pt-3 text-sm [overflow-wrap:anywhere]"
+            aria-label={tr("runBaseline")}
+            aria-live="polite"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="j-muted">{tr("runChecksHint")}</p>
+              <button
+                className="j-btn j-btn-sm shrink-0 max-[820px]:min-h-11"
+                disabled={busy || (!baseline.value && !baseline.error)}
+                onClick={() => reloadChecks((v) => v + 1)}
+              >
+                <Icon name="rotate" size={15} />
+                {tr("refresh")}
+              </button>
+            </div>
+            {baseline.error ? (
+              <p role="alert">{baseline.status === 404 ? tr("workflowNoBranch") : baseline.error}</p>
+            ) : !baseline.value ? (
+              <p>{tr("loadingDetails")}</p>
+            ) : (
+              <>
+                <code className="text-xs">
+                  {baseline.value.branch} · {baseline.value.revision}
+                </code>
+                {!baseline.value.items.length && <p role="alert">{diagnostic("no_run_workflow")}</p>}
+                {baseline.value.items.map((item) => (
+                  <div key={item.path} className="flex flex-wrap justify-between gap-2 text-xs">
+                    <code>{item.path}</code>
+                    {item.reason ? (
+                      <span role="alert" className="text-[var(--warn)]">
+                        {diagnostic(item.reason)}
+                      </span>
+                    ) : (
+                      <span>{tr("runWorkflowJobs", item.jobs!)}</span>
+                    )}
+                  </div>
+                ))}
+              </>
+            )}
+          </section>
+        )}
         <StreamNotice state={detail.stream} />
         {detail.refreshError && (
           <p role="alert" className="mt-3 text-sm text-[var(--warn)]">
@@ -2234,6 +2789,7 @@ function RunDetailPage({
       </div>
       <RunActivity
         activity={activity}
+        task={task}
         worker={worker}
         seek={seek}
         initialCheckpoint={initialCheckpoint}
@@ -2251,7 +2807,17 @@ function RunDetailPage({
             {tr("waitingForSandbox")}
           </p>
         )}
-      <WorkflowJobs key={initialJob} jobs={jobs} api={api} initial={initialJob} />
+      <WorkflowJobs
+        key={initialJob}
+        jobs={jobs}
+        api={api}
+        initial={initialJob}
+        discovery={detail.postMergeDiscovery}
+        refresh={refreshTakeover}
+      >
+        {(admin || workers.length > 0) && <ManualWorkflows api={api} run={run.id} refresh={refreshTakeover} />}
+        {admin && <WorkflowSchedules api={api} run={run.id} />}
+      </WorkflowJobs>
       {editing && (
         <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
           <WorkspaceEditor
@@ -5573,7 +6139,7 @@ function Application() {
       try {
         const [run, jobs, takeover] = await Promise.all([
           api<Run>(url, { signal }),
-          api<{ items: Job[] }>(`${url}/jobs`, { signal }),
+          api<JobList>(`${url}/jobs`, { signal }),
           api<LeaseState>(`${url}/takeover`, { signal }),
         ]);
         if (!signal?.aborted && runVersion.current === version) {
@@ -5584,6 +6150,7 @@ function Application() {
                   ...current,
                   run,
                   jobs: jobs.items,
+                  postMergeDiscovery: jobs.post_merge_discovery,
                   takeover: takeover.takeover,
                   workspace: takeover.workspace,
                   refreshError: undefined,
@@ -5695,7 +6262,7 @@ function Application() {
           const [{ items }, run, jobs, takeover] = await Promise.all([
             api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }),
             api<Run>(url, { signal: initial }),
-            api<{ items: Job[] }>(`${url}/jobs`, { signal: initial }),
+            api<JobList>(`${url}/jobs`, { signal: initial }),
             api<LeaseState>(`${url}/takeover`, { signal: initial }),
           ]);
           if (signal.aborted) return;
@@ -5712,6 +6279,7 @@ function Application() {
             run,
             events: items,
             jobs: jobs.items,
+            postMergeDiscovery: jobs.post_merge_discovery,
             takeover: takeover.takeover,
             workspace: takeover.workspace,
           });
@@ -5874,13 +6442,23 @@ function Application() {
       setSaving(false);
     }
   };
-  const transition = async (id: string, state: string, autoChecks = false) => {
+  const transition = async (
+    id: string,
+    state: string,
+    autoChecks = false,
+    postMergeChecks = false,
+    target?: WorkflowTarget,
+  ) => {
     try {
       if (state === "Cancelled" && !window.confirm(tr("cancelThisRunThisCannotBeUndone"))) return;
       if (state === "dispatch")
         await api(`/api/v1/runs/${encodeURIComponent(id)}/dispatch`, {
           method: "POST",
-          body: JSON.stringify({ auto_checks: autoChecks }),
+          body: JSON.stringify({
+            auto_checks: autoChecks,
+            post_merge_checks: postMergeChecks || undefined,
+            run_checks: target,
+          }),
         });
       else
         await api(`/api/v1/runs/${encodeURIComponent(id)}/transition`, {

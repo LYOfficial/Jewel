@@ -187,7 +187,12 @@ bind_release "$run_id"
 base=$(git -C "$demo_dir" rev-parse HEAD)
 dispatch() {
   run_api="$BASE_URL/api/v1/runs/$1"
-  if [ "${2:-}" = checks ]; then
+  if [ "${2:-}" = all ]; then
+    baseline=$(curl -fsS -H "Authorization: Bearer $session" "$run_api/workflows?event=jewel.run" | python3 -c 'import json,sys
+v=json.load(sys.stdin); assert v.pop("items")==[dict(path=".github/workflows/ci.yml",jobs=3)] and v==dict(branch="main",revision=sys.argv[1]),v
+print(json.dumps(dict(auto_checks=True,post_merge_checks=True,run_checks=v)))' "$base")
+    curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$baseline" "$run_api/dispatch"
+  elif [ "${2:-}" = checks ]; then
     curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d '{"auto_checks":true}' "$run_api/dispatch"
   else
     curl -fsS -H "Authorization: Bearer $session" -X POST "$run_api/dispatch"
@@ -248,7 +253,7 @@ test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: applicatio
 confirm_pool "$run_id"
 echo "[6/16] dispatch the Agent on the worker and verify branch and PR publication"
 python3 scripts/test-publication.py arm "$run_id"
-dispatch "$run_id" checks
+dispatch "$run_id" all
 guide coder
 echo "[7/16] wait for independent reviewer rejection, rework and approval"
 python3 scripts/test-publication.py recover "$run_id"
@@ -332,6 +337,19 @@ wait_job() {
 }
 wait_job
 api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
+jobs=$(api_curl -fsS "$run_api/jobs" | python3 -c 'import json,sys
+rows=[j for j in json.load(sys.stdin)["items"] if j.get("run_oid")]
+assert len(rows)==3 and all(j["run_oid"]==sys.argv[1] and j["trust_level"]=="presubmit" for j in rows),rows
+assert sum(bool(json.loads(j["needs"])) for j in rows)==1
+print(json.dumps(dict(items=sorted(rows,key=lambda j:bool(json.loads(j["needs"])) ))))' "$base")
+for index in 0 1 2; do
+  wait_job "$index"
+  test "$(printf '%s' "$job" | json_field '["run_oid"]')" = "$base"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$base" "$index"
+done
+echo "jewel.run: original default branch, isolated SSH matrix and one report across restart and rework OK"
 review comment /hold
 api_curl -fsS "$pr_api/merge-pool" | grep -q '"held":true'
 workflow=$(api_curl -fsS "$pr_api/checks" | python3 -c 'import json,sys
@@ -483,6 +501,77 @@ check_service() {
   docker compose exec -T sshd-deploy curl -fsS http://127.0.0.1:8080/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
 }
 check_service
+
+# The same definition ran before merge. Its second graph must be independent,
+# secret-free and pinned to the actual merge, not the reviewed source.
+jobs=$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/jobs" | python3 -c 'import json,sys
+v=json.load(sys.stdin); assert v.get("post_merge_discovery")=="matched",v
+rows=[j for j in v["items"] if j.get("merge_oid")]
+assert len(rows)==3 and all(j["merge_oid"]==sys.argv[1] and j["trust_level"]=="postsubmit" for j in rows)
+assert sum(bool(json.loads(j["needs"])) for j in rows)==1
+print(json.dumps(dict(items=sorted(rows,key=lambda j:bool(json.loads(j["needs"])) ))))' "$revision")
+for index in 0 1 2; do
+  wait_job "$index"
+  test "$(printf '%s' "$job" | json_field '["merge_oid"]')" = "$revision"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$revision" "$index"
+done
+check_matrix_results
+echo "jewel.merged: verified independent SSH matrix and dependent report on $revision"
+
+manual_api="$BASE_URL/api/v1/runs/$run_id/workflows"
+manual=$(curl -fsS -H "Authorization: Bearer $session" "$manual_api" | python3 -c 'import json,secrets,sys
+v=json.load(sys.stdin); f,=v["items"]
+assert v["branch"]=="main" and v["revision"]==sys.argv[1] and f==dict(path=".github/workflows/ci.yml", jobs=3),v
+print(json.dumps(dict(branch=v["branch"],revision=v["revision"],path=f["path"],request_id=secrets.token_hex(16))))' "$revision")
+run_manual() {
+  curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$manual" "$manual_api"
+}
+jobs=$(run_manual)
+for index in 0 1 2; do
+  wait_job "$index"
+  test "$(printf '%s' "$job" | json_field '["dispatch_oid"]')" = "$revision"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$revision" "$index"
+done
+run_manual | python3 -c 'import json,sys
+rows=json.load(sys.stdin)["items"]
+assert [j["id"] for j in rows]==[j["id"] for j in json.loads(sys.argv[1])["items"]]
+assert len(rows)==3 and all(j["state"]=="succeeded" and j["trust_level"]=="presubmit" for j in rows)' "$jobs"
+echo "workflow_dispatch: default branch, pinned SSH jobs, dependencies and idempotent receipt OK"
+
+schedule_api="$BASE_URL/api/v1/runs/$run_id/schedules"
+schedule=$(curl -fsS -H "Authorization: Bearer $session" "$schedule_api" | python3 -c 'import json,sys
+v=json.load(sys.stdin); f,=v["items"]
+assert v["branch"]=="main" and v["revision"]==sys.argv[1] and not v["schedules"]
+assert f==dict(path=".github/workflows/ci.yml", jobs=3, cron="* * * * *"),f
+print(json.dumps(dict(branch=v["branch"],revision=v["revision"],path=f["path"])))' "$revision")
+timer=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$schedule" "$schedule_api")
+timer_id=$(printf '%s' "$timer" | json_field '["id"]')
+slot=$(printf '%s' "$timer" | json_field '["due"]')
+echo "Waiting for the scheduled UTC minute ($slot)"
+i=0
+while :; do
+  jobs=$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/jobs" | python3 -c 'import json,sys
+rows=[j for j in json.load(sys.stdin)["items"] if j.get("schedule_oid")]
+if rows:
+    assert len(rows)==3 and all(j["trust_level"]=="periodic" and j["schedule_oid"]==sys.argv[1] and j["scheduled_at"]==int(sys.argv[2]) for j in rows)
+    assert sum(bool(json.loads(j["needs"])) for j in rows)==1
+    print(json.dumps(dict(items=sorted(rows,key=lambda j:bool(json.loads(j["needs"]))))))' "$revision" "$slot")
+  [ -z "$jobs" ] || break
+  i=$((i + 1)); [ "$i" -lt 85 ] || fail "${LINENO:-1}"
+  sleep 1
+done
+curl -fsS -X POST -H "Authorization: Bearer $session" "$schedule_api/$timer_id/stop" | grep -q '"stopped":true'
+for index in 0 1 2; do
+  wait_job "$index"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$revision" "$index"
+done
+echo "schedule: one UTC slot, pinned SSH matrix and dependent report after timer removal OK"
 
 postsubmit=$(python3 - "$revision" "$worker_id" <<'PY'
 import json, sys
@@ -712,7 +801,7 @@ PY
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
-assert values["jewel_jobs_total"]=="6" and values["jewel_deployments_total"]=="2", values
+assert values["jewel_jobs_total"]=="18" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values

@@ -11,6 +11,7 @@ pub(super) struct Dispatch {
     source_oid: String,
     target_oid: String,
     runner_server_id: Option<String>,
+    run_id: Option<String>,
 }
 
 struct Snapshot {
@@ -265,10 +266,15 @@ pub(super) async fn list(
         .map_err(store_error)?;
     let mut response = json!({"source_oid":snapshot.source,"target_oid":snapshot.target,"items":checks,"workflows":[],"dispatch":"closed","discovery_pending":pending && snapshot.pr.state == "open"});
     if snapshot.pr.state == "open" {
-        response["dispatch"] = json!(store
-            .workflow_check_access(&id, member)
+        let human = auth.as_ref().is_some_and(|a| a.user.kind == "human");
+        let (dispatch, runs) = store
+            .workflow_check_access(&id, member, human, options.results_only)
             .await
-            .map_err(store_error)?);
+            .map_err(store_error)?;
+        response["dispatch"] = json!(dispatch);
+        if !runs.is_empty() {
+            response["runs"] = json!(runs);
+        }
         if options.results_only {
             return Ok(Json(response));
         }
@@ -311,16 +317,19 @@ pub(super) async fn dispatch(
             "pull request revision changed".into(),
         )));
     }
-    let run = snapshot
-        .pr
-        .source_branch
-        .strip_prefix("agent/")
-        .ok_or_else(|| {
-            store_error(StoreError::InvalidTransition(
-                "pull request has no associated run".into(),
-            ))
-        })?
-        .to_owned();
+    let run = match (
+        snapshot.pr.source_branch.strip_prefix("agent/"),
+        input.run_id,
+    ) {
+        (Some(run), None) => run.to_owned(),
+        (None, Some(run)) if auth.as_ref().is_some_and(|a| a.user.kind == "human") => run,
+        (None, Some(_)) => return Err(store_error(StoreError::Forbidden)),
+        _ => {
+            return Err(store_error(StoreError::InvalidTransition(
+                "invalid check run selection".into(),
+            )))
+        }
+    };
     let path = input.path.clone();
     let (check, rows) = tokio::task::spawn_blocking(move || -> Result<_, GitError> {
         if !snapshot.files()?.contains(&path) {
@@ -328,7 +337,13 @@ pub(super) async fn dispatch(
         }
         let changes =
             jewel_git::pull_request_paths(&snapshot.repo, &snapshot.target, &snapshot.source)?;
-        Ok(snapshot.plan(&path, &changes))
+        let plan = snapshot.plan(&path, &changes);
+        if branch_head(&snapshot.repo, &snapshot.pr.source_branch)? != snapshot.source
+            || branch_head(&snapshot.repo, &snapshot.pr.target_branch)? != snapshot.target
+        {
+            return Err(GitError::CasRejected);
+        }
+        Ok(plan)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?

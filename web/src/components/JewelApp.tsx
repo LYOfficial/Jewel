@@ -160,6 +160,9 @@ type Job = {
   schedule_oid?: string;
   push_oid?: string;
   push_branch?: string;
+  check_pr_id?: string;
+  check_source_oid?: string;
+  check_target_oid?: string;
   scheduled_at?: number;
   state_version: number;
   max_attempts: number;
@@ -479,6 +482,7 @@ function jobMeta(job: Job, { tr, term }: Translator) {
     if (job.run_oid) parts.unshift(`${tr("runBaseline")} · ${job.run_oid.slice(0, 8)}`);
     if (job.schedule_oid) parts.unshift(`${tr("scheduledVersion")} · ${job.schedule_oid.slice(0, 8)}`);
     if (job.push_oid) parts.unshift(`${tr("pushVersion")} · ${job.push_branch} · ${job.push_oid.slice(0, 8)}`);
+    if (job.check_pr_id) parts.unshift(`${tr("repoChecks")} · ${shortId(job.check_source_oid ?? "")}`);
     const values = Object.entries(matrix).map(([key, value]) => key + "=" + value);
     if (values.length) parts.push(values.join(" · "));
     parts.push(term(job.trust_level));
@@ -1916,6 +1920,22 @@ function WorkflowJobs({
                 )}
                 {selected === job.id && (
                   <>
+                    {job.check_pr_id && (
+                      <div className="mt-2 grid gap-1 text-xs text-[var(--muted)]">
+                        <a
+                          className="w-fit text-[var(--brand)] hover:underline"
+                          href={`#/pr/${encodeURIComponent(job.check_pr_id)}`}
+                        >
+                          {tr("pullRequestsTab")} #{shortId(job.check_pr_id)}
+                        </a>
+                        <p>
+                          {tr("sourceBranch")} <code className="break-all">{job.check_source_oid}</code>
+                        </p>
+                        <p>
+                          {tr("targetBranch")} <code className="break-all">{job.check_target_oid}</code>
+                        </p>
+                      </div>
+                    )}
                     {(job.merge_oid || job.dispatch_oid || job.run_oid || job.schedule_oid || job.push_oid) && (
                       <p className="mt-2 text-xs text-[var(--muted)]">
                         {tr(

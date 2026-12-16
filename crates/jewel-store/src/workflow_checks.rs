@@ -193,6 +193,22 @@ pub struct CheckSource {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
+pub struct CheckRun {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+}
+
+// Ordinary PRs can attach job history to a Run without becoming managed PRs.
+// Never fall back to manual routing for an unrecognized agent branch.
+macro_rules! manual_runs {
+    ($suffix:literal) => { concat!("SELECT r.id,t.title,r.state FROM forge_pulls p
+    JOIN repositories repo ON repo.id=p.repository_id AND repo.default_branch=p.target_branch
+    JOIN tasks t ON t.repository_id=p.repository_id JOIN runs r ON r.task_id=t.id
+    WHERE p.id=?1 AND p.state='open' AND p.imported_at IS NULL AND p.source_branch NOT GLOB 'agent/*' ", $suffix) };
+}
+
+#[derive(Serialize, sqlx::FromRow)]
 pub struct WorkflowCheck {
     pub job_id: String,
     pub run_id: String,
@@ -210,14 +226,37 @@ impl CheckSource {
         first: &CreateJobInput<'_>,
         delegated_by: Option<&str>,
     ) -> Result<(), StoreError> {
-        if self.path != first.workflow_name
-            || Store::pr_run(tx, &self.pr_id)
-                .await?
-                .is_none_or(|r| r.id != first.run_id)
-        {
+        if self.path != first.workflow_name {
             return Err(StoreError::Forbidden);
         }
         let actor = audit_actor();
+        if let Some(run) = Store::pr_run(tx, &self.pr_id).await? {
+            if run.id != first.run_id {
+                return Err(StoreError::Forbidden);
+            }
+        } else {
+            // enqueue_workflow_in has already checked the member's exact worker
+            // grant. Recheck the actor and repository under the same write lock.
+            if self.merge.is_some()
+                || self.publication.is_some()
+                || delegated_by.is_some_and(|id| id != actor)
+            {
+                return Err(StoreError::Forbidden);
+            }
+            let eligible = sqlx::query(manual_runs!(
+                "AND r.id=?2 AND EXISTS(
+                SELECT 1 FROM users WHERE id=?3 AND kind='human' AND (is_superadmin OR id=?4))"
+            ))
+            .bind(&self.pr_id)
+            .bind(first.run_id)
+            .bind(&actor)
+            .bind(delegated_by)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if eligible.is_none() {
+                return Err(StoreError::Forbidden);
+            }
+        }
         if let Some(merge) = &self.merge {
             if first.trust_level != "postsubmit"
                 || delegated_by.is_some()
@@ -419,19 +458,47 @@ impl Store {
         &self,
         pr: &str,
         member: Option<&str>,
-    ) -> Result<&'static str, StoreError> {
+        human: bool,
+        results_only: bool,
+    ) -> Result<(&'static str, Vec<CheckRun>), StoreError> {
         let mut tx = self.pool.begin().await?;
         let Some(run) = Self::pr_run(&mut tx, pr).await? else {
-            return Ok("unlinked");
+            if !human {
+                return Ok(("unlinked", vec![]));
+            }
+            let mut runs: Vec<CheckRun> = sqlx::query_as(manual_runs!(
+                "ORDER BY r.created_at DESC,r.id DESC LIMIT ?2"
+            ))
+            .bind(pr)
+            .bind(if results_only { 1 } else { 50 })
+            .fetch_all(&mut *tx)
+            .await?;
+            let Some(first) = runs.first() else {
+                return Ok(("unlinked", vec![]));
+            };
+            // All options belong to the same repository; worker grants are
+            // per user/server, never per individual Run.
+            if let Some(user) = member {
+                match super::server_access::check_run_server(&mut tx, &first.id, user, None, false)
+                    .await
+                {
+                    Err(StoreError::Forbidden) => return Ok(("forbidden", vec![])),
+                    result => result?,
+                }
+            }
+            if results_only {
+                runs.clear();
+            }
+            return Ok(("select_run", runs));
         };
         if let Some(user) = member {
             match super::server_access::check_run_server(&mut tx, &run.id, user, None, false).await
             {
-                Err(StoreError::Forbidden) => return Ok("forbidden"),
+                Err(StoreError::Forbidden) => return Ok(("forbidden", vec![])),
                 result => result?,
             }
         }
-        Ok("available")
+        Ok(("available", vec![]))
     }
 
     pub async fn workflow_checks(

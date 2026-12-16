@@ -653,8 +653,9 @@ def check_path_approvals(directory, base, page, member, admin, user):
     member.locator(f'a[href="#/pr/{pr}"]').filter(has_text=m['inboxReview']).click()
     expect(member).to_have_url(url)
     expect(member.get_by_text(m['platformRule'], exact=True)).to_be_visible()
-    expect(member.get_by_text(m['checksUnlinked'], exact=True)).to_be_visible()
-    assert api(path + '/checks', token=user)['dispatch'] == 'unlinked'
+    expect(member.get_by_text(m['checksForbidden'], exact=True)).to_be_visible()
+    denied = api(path + '/checks', token=user)
+    assert denied['dispatch'] == 'forbidden' and 'runs' not in denied
     api(path + '/checks', dict(path='.github/workflows/ci.yml', source_oid=diff['source_oid'],
                                target_oid=diff['target_oid']), user, 409)
     with member.expect_response(base + '/api/v1/' + path + '/reviews') as review:
@@ -727,6 +728,7 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     api(permissions, grant(alice, can_use=True), admin)
     panel.get_by_role('button', name=m['refresh']).click()
     expect(start).to_be_enabled()
+    api(path, dict(body, run_id=run), user, 409)
     expect(page.locator('.j-new-task')).to_be_hidden()
     draft = page.get_by_label(m['reviews'], exact=True)
     draft.fill('Keep this review while the source changes')
@@ -779,6 +781,9 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     history = f'runs/{run}/jobs?limit=1&focus={job}'
     visible = api(history, token=user)
     assert visible['items'][0]['id'] == job and visible['counts'] == {'presubmit': 3} and visible['queued']
+    assert visible['items'][0]['check_pr_id'] == pr
+    assert visible['items'][0]['check_source_oid'] == body['source_oid']
+    assert visible['items'][0]['check_target_oid'] == target
     assert not visible['missing'] and 'post_merge_discovery' not in visible
     page.go_back()
     expect(links).to_have_count(3)
@@ -790,6 +795,69 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     assert hidden == api(f'runs/{run}/jobs?limit=1&focus=unknown', token=user)
     assert hidden == dict(items=[], counts={}, queued=False, workers=[], newer=False, older=False, missing=True)
     api(f'jobs/{job}/logs', token=user, status=403)
+    # A regular branch chooses a Run only for job history. It must never
+    # acquire agent publication, review or merge-pool associations.
+    git('push', '-q', repo, 'HEAD:refs/heads/feature/ordinary', target + ':refs/heads/release')
+    regular = dict(owner='alice', repository='demo', title='Ordinary check', source_branch='feature/ordinary')
+    ordinary = api('pull-requests', regular, user, 201)['id']
+    route = f'pull-requests/{ordinary}/checks'
+    alternate = api('pull-requests', dict(regular, target_branch='release'), user, 201)['id']
+    alternate_route = f'pull-requests/{alternate}/checks'
+    record = api(f'tasks/{task}/runs', {}, user, 201)['id']
+    foreign = api('tasks', dict(owner='bob', repository='demo', title='Private check'), manager, 201)['id']
+    other = api(f'tasks/{foreign}/runs', {}, manager, 201)['id']
+    request = dict(body, run_id=record)
+    api(route, body, user, 409)
+    for token in (manager, user, fixture['STATIC']):
+        api(route, request, token, 403)
+    api(route, dict(body, run_id=other), admin, 403)
+    api(alternate_route, request, admin, 403)
+    assert api(alternate_route, token=admin)['dispatch'] == 'unlinked'
+    assert 'runs' not in api(route, token=fixture['STATIC'])
+    api(permissions, grant(alice, can_use=True), admin)
+    api(route, dict(body, run_id=other), user, 403)
+    api(route, dict(request, runner_server_id='missing'), user, 403)
+    api(route, dict(request, source_oid=source), user, 409)
+    preview = api(route, token=user)
+    assert preview['dispatch'] == 'select_run' and not preview['items']
+    assert record in [r['id'] for r in preview['runs']] and other not in str(preview)
+    assert 'runs' not in api(route + '?results_only=true', token=user)
+    page.goto(base + '/#/pr/' + ordinary)
+    expect(start).to_be_disabled()
+    for lang, width in [('zh-TW', 360), ('en', 960), ('zh-CN', 375)]:
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=820))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(panel.get_by_text(messages['checkRunHint'])).to_be_visible()
+        chooser = panel.get_by_role('combobox', name=messages['checkRunLabel'])
+        expect(chooser).to_have_value('')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    chooser.select_option(record)
+    with page.expect_response(lambda r: r.url == base + '/api/v1/' + route and r.request.method == 'POST') as accepted:
+        start.click()
+    assert accepted.value.status == 201 and accepted.value.request.post_data_json == request
+    items = accepted.value.json()['items']
+    assert len(items) == 3 and all(j['trust_level'] == 'presubmit' and j['run_id'] == record for j in items)
+    assert json.loads(items[0]['commands'])[:2] == [['__jewel_checkout__', regular['source_branch'], '', 'pinned'],
+                                                  ['git', 'checkout', '--detach', request['source_oid']]]
+    expect(links).to_have_count(3)
+    expect(links.first).to_have_attribute('href', f'#/run/{record}?job={items[0]["id"]}')
+    expect(chooser).to_have_count(0)
+    assert api(f'pull-requests/{ordinary}/merge-pool', token=admin)['run_id'] is None
+    assert api(f'runs/{record}', token=user)['state'] == 'Created'
+    api(route, dict(body, run_id=run), user, 409)
+    links.first.click()
+    back = page.locator(f'a[href="#/pr/{ordinary}"]').filter(has_text=m['pullRequestsTab'])
+    expect(back).to_be_visible()
+    for oid in (request['source_oid'], target):
+        expect(back.locator('..').get_by_text(oid, exact=True)).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    back.click()
+    expect(links).to_have_count(3)
+    api(permissions, grant(alice), admin)
+    expect(panel.get_by_text(m['checksForbidden'])).to_be_visible(timeout=8000)
+    expect(links).to_have_count(0)
+    print('Ordinary PR: explicit same-repository Run, exact pins, no agent binding, trilingual UI and revocation OK')
     api(permissions, grant(alice, can_use=True), admin)
     auto = api(f'tasks/{task}/runs', {}, user, 201)['id']
     dispatch = f'runs/{auto}/dispatch'

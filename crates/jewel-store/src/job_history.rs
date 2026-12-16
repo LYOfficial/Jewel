@@ -58,6 +58,12 @@ pub struct JobSummary {
     push_oid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     push_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_pr_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_source_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_target_oid: Option<String>,
 }
 
 macro_rules! history {
@@ -134,10 +140,12 @@ impl Store {
             "SELECT j.id,j.run_id,j.workflow_name,j.job_key,j.needs,j.matrix,j.state,j.state_version,
                 j.trust_level,j.runner_server_id,j.error,j.attempts,j.max_attempts,j.timeout_minutes,
                 j.workflow_deadline,j.attempt_deadline,j.created_at,j.started_at,j.finished_at,
-                j.merge_oid,j.dispatch_oid,j.run_oid,j.schedule_oid,j.scheduled_at,j.push_oid,j.push_branch
+                j.merge_oid,j.dispatch_oid,j.run_oid,j.schedule_oid,j.scheduled_at,j.push_oid,j.push_branch,
+                c.pr_id AS check_pr_id,c.source_oid AS check_source_oid,c.target_oid AS check_target_oid
              FROM workflow_job_details j JOIN (
                 SELECT id FROM filtered ", $range, " LIMIT ?4
-             ) page ON page.id=j.id ORDER BY j.created_at DESC,j.id DESC"
+             ) page ON page.id=j.id LEFT JOIN workflow_checks c ON c.job_id=j.id
+             ORDER BY j.created_at DESC,j.id DESC"
             )};
         }
         let sql = if time.is_none() {

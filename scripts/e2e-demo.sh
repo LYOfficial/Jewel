@@ -601,6 +601,33 @@ assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out 
 done
 echo "push: authenticated branch creation, pinned SSH matrix and dependent report OK"
 
+# An ordinary PR can store its checks on an existing Run without changing
+# that Run's publication, review or deployment. Use an isolated Git index.
+pr_index="$demo_dir/.git/ordinary.index"
+GIT_INDEX_FILE="$pr_index" git -C "$demo_dir" read-tree "$push_oid"
+test_blob=$(git -C "$demo_dir" show "$push_oid:test_health.py" | { cat; echo '# Ordinary PR'; } | git -C "$demo_dir" hash-object -w --stdin)
+GIT_INDEX_FILE="$pr_index" git -C "$demo_dir" update-index --cacheinfo "100644,$test_blob,test_health.py"
+pr_tree=$(GIT_INDEX_FILE="$pr_index" git -C "$demo_dir" write-tree)
+ordinary_oid=$(git -C "$demo_dir" -c user.name=Demo -c user.email=demo@localhost commit-tree "$pr_tree" -p "$push_oid" -m 'Exercise ordinary PR checks')
+demo_git push -q "$git_url" "$ordinary_oid:refs/heads/ci/health"
+ordinary_pr=$(api_curl -fsS -H 'content-type: application/json' -d '{"owner":"acme","repository":"e2e-api","title":"Ordinary checks","source_branch":"ci/health"}' "$BASE_URL/api/v1/pull-requests" | json_field '["id"]')
+ordinary_api="$BASE_URL/api/v1/pull-requests/$ordinary_pr"
+ordinary_body=$(curl -fsS -H "Authorization: Bearer $session" "$ordinary_api/checks" | python3 -c 'import json,sys
+v=json.load(sys.stdin); assert v["dispatch"]=="select_run" and sys.argv[1] in [r["id"] for r in v["runs"]]
+assert not v["items"] and [v["source_oid"],v["target_oid"]]==sys.argv[2:] and v["workflows"][0]["matches"],v
+print(json.dumps(dict(run_id=sys.argv[1],source_oid=sys.argv[2],target_oid=sys.argv[3],path=v["workflows"][0]["path"])))' "$run_id" "$ordinary_oid" "$revision")
+jobs=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$ordinary_body" "$ordinary_api/checks")
+for index in 0 1 2; do
+  wait_job "$index"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$ordinary_oid" "$index"
+done
+api_curl -fsS "$ordinary_api/merge-pool" | python3 -c 'import json,sys; assert json.load(sys.stdin)["run_id"] is None'
+api_curl -fsS "$ordinary_api/checks?results_only=true" | python3 -c 'import json,sys
+rows=json.load(sys.stdin)["items"]; assert len(rows)==3 and all(j["state"]=="succeeded" and j["run_id"]==sys.argv[1] for j in rows)' "$run_id"
+echo 'Ordinary PR: pinned SSH checks, explicit Run history and no merge-pool binding OK'
+
 postsubmit=$(python3 - "$revision" "$worker_id" <<'PY'
 import json, sys
 workflow = '''name: Postsubmit
@@ -829,7 +856,7 @@ PY
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
-assert values["jewel_jobs_total"]=="21" and values["jewel_deployments_total"]=="2", values
+assert values["jewel_jobs_total"]=="24" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="2" and values["jewel_server_ready_ratio"]=="1", values

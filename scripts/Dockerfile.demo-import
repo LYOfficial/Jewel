@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 ARG JEWEL_IMAGE=jewel:e2e
-FROM ${JEWEL_IMAGE}
-USER root
-RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*
+FROM ${JEWEL_IMAGE} AS release
+# Step 3 already built this Debian image with Python, OpenSSL and SSH Git.
+# Changing the server binary must not require another package index download.
+FROM jewel:demo-node
+COPY --from=release /usr/local/bin/jewel /usr/local/bin/jewel
+COPY --from=release /usr/bin/tini /usr/bin/tini
 COPY scripts/test-import.py scripts/test-oauth.py /opt/fixture/
 USER jewel
 ENV JEWEL_TEST_BINARY=/usr/local/bin/jewel HOME=/tmp

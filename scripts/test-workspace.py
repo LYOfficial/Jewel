@@ -269,6 +269,7 @@ def browser_handoff(browser, account):
     original = root + directory + '/repo/test_health.py'
     assert compose('sshd-worker', 'cat', original) == pending
     button('takeOver').click()
+    expect(page.get_by_role('dialog')).to_contain_text(messages['takeoverDiscard'])
     with page.expect_response(lambda r: r.url == endpoint + '/takeover' and r.request.method == 'POST') as acquired:
         button('confirmTakeover').click()
     assert acquired.value.status == 201 and acquired.value.request.post_data_json['expected'] == preview

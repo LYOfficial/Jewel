@@ -2820,7 +2820,8 @@ function RunDetailPage({
   const { run, events, takeover } = detail;
   const history = useJobHistory(api, run, initialJob);
   const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
-  const worker = activity.findLast((e) => e.info.kind === "agent.assigned")?.info.worker;
+  const assignment = activity.findLast((e) => e.info.kind === "agent.assigned")?.info;
+  const worker = assignment?.worker;
   const [busy, setBusy] = useState(false);
   async function act(action: () => Promise<void>) {
     if (busy) return;
@@ -2915,6 +2916,11 @@ function RunDetailPage({
   const canPause =
     canCancel && (run.state === "Paused" ? run.can_resume : !["Created", "NeedsHuman"].includes(run.state));
   const canTakeover = canCancel && data.identity && preview && preview.previous_lease === (takeover?.id ?? null);
+  // SSE can show edits before the debounced detail request brings in the
+  // corresponding attempt. Never open a confirmation for the preceding one.
+  const previewPending =
+    preview?.state !== events.at(-1)?.state ||
+    (preview?.state === "Working" && !!assignment?.attempt && preview.attempt !== assignment.attempt);
   const [seek, setSeek] = useState<{ index: number }>();
   const phases = useMemo(() => {
     const positions = new Map<number, number>();
@@ -3081,7 +3087,7 @@ function RunDetailPage({
             {canTakeover && (
               <button
                 className="j-btn j-btn-sm j-btn-warn"
-                disabled={busy}
+                disabled={busy || previewPending}
                 onClick={() => setHandoff({ kind: "acquire", preview })}
               >
                 <Icon name="hand" size={15} />
@@ -3423,7 +3429,7 @@ function RunDetailPage({
           <TakeoverDialog
             action={handoff}
             active={takeoverActive ? takeover.id : undefined}
-            current={preview}
+            current={handoff.kind === "acquire" && previewPending ? undefined : preview}
             run={run.id}
             api={api}
             refresh={refreshTakeover}

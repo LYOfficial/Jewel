@@ -77,6 +77,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/external-identities` | Current user's verified links and alias counts. No user-supplied identity assertions. |
 | POST | `/api/v1/external-identities/{provider}/unlink` | Remove own link and aliases while preserving a login method |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
+| GET/POST | `/api/v1/admin/organizations/{id}/members` | Human superadmin session: read candidates or change one organization-wide role using the current roster revision. |
 | POST | `/api/v1/import-jobs/discover` | `{provider,pat}` → accessible sources, destination owners and organization diagnostics |
 | POST | `/api/v1/import-jobs/preview` | `{access:{provider,pat},repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources actually reported as read-only. |
 | GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
@@ -84,7 +85,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |
 | POST | `/api/v1/import-jobs/{id}/cancel` | Stop unpublished work and discard the job credential |
 | GET | `/api/v1/pull-requests/{id}/history` | Archived comments, inline notes and provider reviews, separate from Jewel review decisions |
-| GET | `/api/v1/repositories` | List repositories |
+| GET | `/api/v1/repositories` | `{items}` contains the same readable repositories and capability flags as `bootstrap.repositories`. Responses are `private, no-store`. |
 | POST | `/api/v1/repositories` | Create a repository record |
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
@@ -206,6 +207,11 @@ cleanup uses the final tar SHA-256 and a deployment-specific receipt. For
 
 ### Smart HTTP limits
 
+For HTTP sessions and scoped Git tokens, a failed access check after body
+staging returns 403. Later checks in `pre-receive` and the locked reference
+transaction report failures through Git. These checks also apply to SSH
+pushes and do not depend on a workflow being enabled.
+
 Git RPC accepts identity or gzip request bodies (including chunked HTTP).
 `git-receive-pack` allows 1 GiB per request, `git-upload-pack` 64 MiB for
 negotiation. Both limits apply before and after decoding. An unsupported
@@ -235,9 +241,19 @@ For subsequent changes POST `{"generation":"…","action":"disable"}` using the 
 
 While a deployment owns the target, approval and re-enabling return 409. Disabling and deletion remain available. Managed releases with enabled routes require `node.info.proxy_verify: 1`. After local health succeeds, `POST /api/v1/deployments/{id}/status` can show `node.pending_action: {"phase":"verify_proxy"}`. A successful check is recorded as `node.proxy_verified: true` with the terminal journal. The verdict is internal to the original SSH channel; the HTTP API cannot submit it. A negative verdict produces `failure_phase: "verify"` and starts the original rollback plan. A missing success receipt on a gated deployment requires inspection.
 
+### Organization membership
+
+`GET /api/v1/admin/organizations/{id}/members` returns `{revision,items:[{user_id,username,role}]}` for ordinary human login accounts. A null role means no membership. Use the organization **ID**, not the slug. Both methods require a human superadmin session after password setup and return `Cache-Control: no-store`.
+
+POST `{user_id,role,expected_revision}` to the same endpoint. `guest` and `reporter` permit code reads, `developer` and `maintainer` also permit pushes, and `owner` additionally permits imports. `none` removes the assignment. Older `read`, `write` and `admin` rows still work but are not accepted for new assignments. A successful change returns the updated roster and records `organization.role` atomically. Unknown roles return 400, missing organization or ineligible account 404, stale revisions or unchanged assignments 409 (`organization_members_changed`). Refresh after a conflict or lost response.
+
+If an older database contains a user and an organization with the same name, the organization owns that namespace. The matching username grants neither personal project access nor a personal import destination. Authorized organization imports remain available.
+
 ### Server permissions
 
-After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns personal repositories, tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
+After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns readable repositories, personal tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
+
+Repository discovery uses the Git read policy. Signed-in humans see their own repositories, authorized organization repositories, and `internal` and `public` code. Both visibility levels require authentication. `can_push` allows code writes subject to branch protection; `project_access` marks the personal or administrative project view. Neither flag replaces server-side checks. Organization roles alone do not grant Issue, pull request, task, Run, model or deployment access. The code-only view supports tree, blob, search, commits and branches. Read-only users can issue read-only personal Git tokens for these repositories.
 
 Notifications are a current view, not an audit history. Items contain `id,kind,resource,state,title,context,run_id,created_at,unread`. `resource` identifies a Run (`run`), PR (`review`, `signature`), Job (`job`), deployment (`deployment`) or server (`server`). An open local PR is not an assignment: only `signature` names a missing human approval from a checked automatic merge. Imported discussions and pending automated reviews are excluded. A host operator without repository access receives no Run link (`run_id: null`). Failed managed deliveries and rollbacks replace their corresponding Run alerts when the deployment is visible. Reads are personal and do not approve, retry or otherwise change the resource. Replacement occurrences have new IDs; the client must submit the IDs it displayed.
 

@@ -4,8 +4,62 @@ use jewel_store::{AuthUserRecord, ServerGrant};
 
 pub(super) type Session = Option<axum::Extension<AuthUserRecord>>;
 
+pub(super) fn admin<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a str, Response> {
+    bearer_token(headers)
+        .filter(|_| {
+            auth.as_ref().is_some_and(|a| {
+                a.is_superadmin && a.user.kind == "human" && !a.must_change_password
+            })
+        })
+        .ok_or_else(|| store_error(StoreError::Forbidden))
+}
+
+pub(super) async fn roster(
+    State(store): State<Store>,
+    Path(org): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+) -> Result<Json<jewel_store::Roster>, Response> {
+    store
+        .organization_members(admin(&auth, &headers)?, &org)
+        .await
+        .map(Json)
+        .map_err(store_error)
+}
+
+pub(super) async fn set_role(
+    State(store): State<Store>,
+    Path(org): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::RoleChange>,
+) -> Result<Json<jewel_store::Roster>, Response> {
+    store
+        .change_organization_role(admin(&auth, &headers)?, &org, &change)
+        .await
+        .map(Json)
+        .map_err(|e| match e {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"organization_members_changed"})),
+            )
+                .into_response(),
+            other => store_error(other),
+        })
+}
+
 pub(super) fn member(session: &Session) -> Option<&AuthUserRecord> {
     session.as_deref().filter(|u| !u.is_superadmin)
+}
+
+pub(super) async fn owns_namespace(store: &Store, session: &Session, owner: &str) -> bool {
+    let Some(user) = member(session) else {
+        return true;
+    };
+    store
+        .personal_namespace(&user.user.id, owner)
+        .await
+        .unwrap_or(false)
 }
 
 #[derive(Deserialize)]
@@ -107,30 +161,52 @@ pub(super) async fn authorize(
     if route.contains('%') {
         return Err(StoreError::Forbidden);
     }
-    let owner = &user.user.username;
+    let actor = &user.user.id;
     let authorized = match parts.as_slice() {
         ["jobs", id, ..] => return store.check_job_owner(id, &user.user.id).await,
-        ["repositories", namespace, _, "models"] => !write && *namespace == owner,
+        ["repositories", namespace, name, "models"] => {
+            !write && store.project_access(actor, namespace, name).await?
+        }
+        // Code visibility alone never grants access to project discussions.
+        ["repositories", namespace, name, "issues"] => {
+            store.project_access(actor, namespace, name).await?
+        }
         // The literal search text travels in a POST body, not in URL logs.
         ["repositories", namespace, name, "search"] => {
             store
                 .git_access(&user.user.id, namespace, name, false)
                 .await?
         }
-        ["repositories", namespace, name, ..] => {
+        ["repositories", namespace, name, "tree" | "blob" | "commits" | "branches" | "commit" | "new-file"] => {
             store
                 .git_access(&user.user.id, namespace, name, write)
                 .await?
         }
-        ["tasks", id, ..] => store.task(id).await?.repository_owner == *owner,
+        ["tasks", id, ..] => {
+            store
+                .personal_namespace(actor, &store.task(id).await?.repository_owner)
+                .await?
+        }
         ["task-runs"] => write,
         ["runs", _, "workflow" | "checkpoints" | "auto-merge"] if write => false,
         ["runs", id, "takeover" | "transition" | "guidance", ..] if write => {
             return store.check_dispatch_owner(id, &user.user.id).await;
         }
-        ["runs", id, ..] => store.task_for_run(id).await?.repository_owner == *owner,
-        ["issues", id, ..] => store.issue(id).await?.repository_owner == *owner,
-        ["pull-requests", id, ..] => store.pull_request(id).await?.repository_owner == *owner,
+        ["runs", id, ..] => {
+            store
+                .personal_namespace(actor, &store.task_for_run(id).await?.repository_owner)
+                .await?
+        }
+        ["issues", id, ..] => {
+            store
+                .personal_namespace(actor, &store.issue(id).await?.repository_owner)
+                .await?
+        }
+        ["pull-requests", id, ..] => {
+            store
+                .personal_namespace(actor, &store.pull_request(id).await?.repository_owner)
+                .await?
+        }
         ["notifications", "read"] => write,
         ["deployments", _] => !write,
         ["status" | "bootstrap" | "models" | "servers" | "deployments" | "runs"

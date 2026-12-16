@@ -332,6 +332,12 @@ comes online. The worker stores no repository data, API responses or
 application bundles in Cache Storage. It does not queue edits or handle
 OAuth callbacks, query URLs, or server-generated error responses.
 
+## Organization membership
+
+In **Administration → Organizations**, a signed-in human superadmin can create an organization, open **Manage members**, select an existing login and confirm a role change. The role covers **all** current and future repositories whose owner equals the organization slug. Guests and reporters can read code; developers and maintainers can also push to unprotected branches. Owners can also import repositories. Only instance superadmins manage membership. These roles do not grant access to personal tasks, discussions, models or servers.
+
+Select **Remove** to end membership. Signed-in users keep baseline read access to public and internal repositories. Existing Git tokens stay scoped to their repository and are checked against current permissions; restoring access can make an unexpired token usable again. Revoke the token separately if needed. After a conflict or a lost response, refresh the roster and check the current role before retrying.
+
 ## Personal Git tokens
 
 Sign in to **Personal settings → Personal Git tokens** over HTTPS or on
@@ -352,8 +358,8 @@ git -C demo config credential.useHttpPath true
 The token also works as a Bearer credential on the repository's Git Smart
 HTTP endpoints only. It grants no browser or REST API access. Pushes retain
 branch protections and use the owner's existing push workflow grants. Jewel
-checks current access at the request, after staging its body and again in
-`pre-receive` before accepting a push. Revocation does not interrupt an
+checks current access at the request, after staging its body, in `pre-receive`
+and when Git locks the refs for an update. Revocation does not interrupt an
 already streaming fetch or undo a push past the final check. Removing access
 blocks use while the permission is absent; revoke the token to retire it
 permanently. Signing out ends the browser session; changing the account
@@ -367,6 +373,11 @@ scope (1–40) and a lifetime of 1–30 days (default 7). Both names must start
 with a lowercase ASCII letter and contain only lowercase letters, digits and
 hyphens. Each repository and prefix pair can have one active token. The
 instance limit is 256. Copy the token once and store it in a credential helper.
+
+Agent usernames reserve a case-insensitive namespace, including after the last
+token expires. Do not use the name as a repository owner, organization slug or
+human login. Existing collisions block both issuance and Git access; resolve
+the naming conflict and revoke old tokens before issuing replacements.
 
 For username `build-bot` and scope `docs`, enter `build-bot` and the token
 at the HTTPS prompts, then push under the prefix shown in the form:
@@ -425,6 +436,13 @@ a PR. An SSH transfer is limited to ten minutes and a 1 GiB input pack. Run
 `python scripts/test-git-ssh.py` after a debug build to exercise both protocols.
 
 ## Git push storage and hooks
+
+For browser Bearer sessions, personal Git tokens and SSH keys, Jewel rechecks
+the original credential and current repository access both in quarantine and
+at the locked `prepared` phase, even without a workflow. Registering the same
+public key again does not authorize a push started under the old registration.
+A rejection after quarantine can leave unreachable Git objects. Revocation
+does not reverse an update past the last check or stop an active download.
 
 Smart HTTP and SSH pushes require space above `data.reserve_mib` on the
 data, bare repository and objects volumes. The smallest headroom, capped

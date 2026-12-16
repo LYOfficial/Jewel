@@ -24,6 +24,8 @@ export default function GitTokens({
   const heading = tr(agent ? "agentGitTokens" : "gitTokens");
   const [bot, setBot] = useState("");
   const [scope, setScope] = useState("");
+  const [repositoryId, setRepositoryId] = useState("");
+  const canPush = repositories.find((r) => r.id === repositoryId)?.can_push;
   const [items, setItems] = useState<Item[]>();
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -106,6 +108,7 @@ export default function GitTokens({
               setError("");
               setBot("");
               setScope("");
+              setRepositoryId("");
               setAdding(true);
             }}
           >
@@ -149,7 +152,13 @@ export default function GitTokens({
             )}
             <label className="min-w-0">
               {tr("repository")}
-              <select name="repository" className="j-input mt-1" required defaultValue="">
+              <select
+                name="repository"
+                className="j-input mt-1"
+                required
+                value={repositoryId}
+                onChange={(e) => setRepositoryId(e.target.value)}
+              >
                 <option disabled value="">
                   {tr("gitTokenChoose")}
                 </option>
@@ -179,9 +188,9 @@ export default function GitTokens({
             ) : (
               <label>
                 {tr("gitTokenScope")}
-                <select className="j-input mt-1" name="access">
+                <select key={repositoryId} className="j-input mt-1" name="access">
                   <option value="read">{tr("readOnly")}</option>
-                  <option value="write">{tr("gitTokenWrite")}</option>
+                  {canPush && <option value="write">{tr("gitTokenWrite")}</option>}
                 </select>
               </label>
             )}

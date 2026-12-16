@@ -32,7 +32,7 @@ mod agent_git;
 mod git_access;
 pub use agent_git::AgentGitToken;
 mod git_tokens;
-pub use git_tokens::{GitToken, GitTokenGrant};
+pub use git_tokens::{GitGrant, GitToken};
 mod guidance;
 mod handoff;
 pub use guidance::Guidance;
@@ -42,7 +42,7 @@ mod job_control;
 mod job_history;
 mod job_retention;
 pub use agents::{AgentClaim, PublicationIntent, PublicationSnapshot, RunChecks, TakeoverPreview};
-pub use git_access::GitKey;
+pub use git_access::{GitKey, VisibleRepository};
 pub use job_control::{JobAction, JobVersion, RetryGroup};
 pub use job_history::{JobHistory, JobQuery};
 mod merge_pool;
@@ -53,6 +53,8 @@ mod models;
 mod notifications;
 pub use notifications::{Inbox, Notification};
 mod oauth;
+mod organization_members;
+pub use organization_members::{RoleChange, Roster};
 mod path_approvals;
 pub mod pr_watches;
 pub use path_approvals::{MergePaths, PathApproval, PathPolicy};
@@ -950,6 +952,7 @@ impl Store {
                 .execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        organization_members::migrate(&pool).await?;
         git_access::migrate(&pool).await?;
         git_tokens::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
@@ -1185,7 +1188,10 @@ impl Store {
         if input.display_name.trim().is_empty() || input.kind.trim().is_empty() {
             return Err(StoreError::InvalidValue("user fields".into()));
         }
-        sqlx::query("INSERT INTO users (id, username, display_name, kind) VALUES (?, ?, ?, ?)")
+        let inserted = sqlx::query("INSERT INTO users (id, username, display_name, kind) SELECT ?1, ?2, ?3, ?4
+            WHERE NOT EXISTS(SELECT 1 FROM users WHERE username=?2 COLLATE NOCASE AND (kind='agent' OR ?4='agent'))
+            AND (?4<>'agent' OR (NOT EXISTS(SELECT 1 FROM organizations WHERE slug=?2 COLLATE NOCASE)
+                AND NOT EXISTS(SELECT 1 FROM repositories WHERE owner=?2 COLLATE NOCASE)))")
             .bind(id)
             .bind(input.username)
             .bind(input.display_name)
@@ -1200,6 +1206,9 @@ impl Store {
                 }
                 other => StoreError::Database(other),
             })?;
+        if inserted.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
         self.user(id).await
     }
 
@@ -1426,7 +1435,8 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         git_tokens::password_changed(&mut transaction, user_id).await?;
-        sqlx::query("UPDATE users SET username = ?, display_name = ? WHERE id = ?")
+        let updated = sqlx::query("UPDATE users SET username = ?1, display_name = ?2 WHERE id = ?3
+            AND (username=?1 OR NOT EXISTS(SELECT 1 FROM users WHERE username=?1 COLLATE NOCASE AND kind='agent'))")
             .bind(username)
             .bind(username)
             .bind(user_id)
@@ -1440,6 +1450,9 @@ impl Store {
                 }
                 other => StoreError::Database(other),
             })?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
         sqlx::query(
             "UPDATE auth_accounts SET password_hash = ?, must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
         )
@@ -1629,7 +1642,9 @@ impl Store {
         if input.name.trim().is_empty() {
             return Err(StoreError::InvalidValue("organization name".into()));
         }
-        let inserted=sqlx::query("INSERT INTO organizations (id, name, slug) SELECT ?, ?, ? WHERE NOT EXISTS(SELECT 1 FROM users u JOIN auth_accounts a ON a.user_id=u.id WHERE u.username=? COLLATE NOCASE AND NOT u.is_superadmin)")
+        let inserted=sqlx::query("INSERT INTO organizations (id, name, slug) SELECT ?, ?, ?
+            WHERE NOT EXISTS(SELECT 1 FROM users u LEFT JOIN auth_accounts a ON a.user_id=u.id
+                WHERE u.username=? COLLATE NOCASE AND (u.kind='agent' OR (a.user_id IS NOT NULL AND NOT u.is_superadmin)))")
             .bind(id)
             .bind(input.name)
             .bind(input.slug)
@@ -1682,10 +1697,12 @@ impl Store {
         if !matches!(visibility, "private" | "internal" | "public") {
             return Err(StoreError::InvalidValue("visibility".into()));
         }
-        let result = sqlx::query("INSERT INTO repositories (id, owner, name, default_branch, visibility) VALUES (?, ?, ?, ?, ?)")
+        let result = sqlx::query("INSERT INTO repositories (id, owner, name, default_branch, visibility) SELECT ?1, ?2, ?3, ?4, ?5
+            WHERE NOT EXISTS(SELECT 1 FROM users WHERE username=?2 COLLATE NOCASE AND kind='agent')")
             .bind(id).bind(owner).bind(name).bind(default_branch).bind(visibility)
             .execute(&self.pool).await;
         match result {
+            Ok(result) if result.rows_affected() != 1 => Err(StoreError::Conflict),
             Ok(_) => self.repository(id).await,
             Err(sqlx::Error::Database(error))
                 if error.message().to_ascii_lowercase().contains("unique") =>
@@ -1766,8 +1783,17 @@ impl Store {
     }
 
     pub async fn tasks(&self) -> Result<Vec<TaskRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT t.id, t.repository_id, r.owner AS repository_owner, r.name AS repository_name, t.title, t.description, t.mode, t.merge_policy, t.max_rework, t.created_at FROM tasks t JOIN repositories r ON r.id = t.repository_id ORDER BY t.created_at DESC")
-            .fetch_all(&self.pool).await?)
+        self.visible_tasks(None).await
+    }
+
+    pub async fn visible_tasks(
+        &self,
+        member: Option<&AuthUserRecord>,
+    ) -> Result<Vec<TaskRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT t.*, r.owner AS repository_owner, r.name AS repository_name
+            FROM tasks t JOIN repositories r ON r.id=t.repository_id WHERE ?1 IS NULL OR r.id IN
+            (SELECT id FROM repository_git_access WHERE user_id=?1 AND project_access) ORDER BY t.created_at DESC")
+            .bind(member.map(|u| &u.user.id)).fetch_all(&self.pool).await?)
     }
 
     pub async fn create_pull_request(
@@ -1830,11 +1856,16 @@ impl Store {
     }
 
     pub async fn pull_requests(&self) -> Result<Vec<PullRequestRecord>, StoreError> {
-        Ok(
-            sqlx::query_as("SELECT * FROM forge_pulls ORDER BY created_at DESC")
-                .fetch_all(&self.pool)
-                .await?,
-        )
+        self.visible_pull_requests(None).await
+    }
+
+    pub async fn visible_pull_requests(
+        &self,
+        member: Option<&AuthUserRecord>,
+    ) -> Result<Vec<PullRequestRecord>, StoreError> {
+        Ok(sqlx::query_as("SELECT * FROM forge_pulls WHERE ?1 IS NULL OR repository_id IN
+            (SELECT id FROM repository_git_access WHERE user_id=?1 AND project_access) ORDER BY created_at DESC")
+            .bind(member.map(|u| &u.user.id)).fetch_all(&self.pool).await?)
     }
 
     pub async fn create_issue(
@@ -4030,6 +4061,19 @@ fn verify_password(password_hash: &str, password: &str) -> Result<(), StoreError
     Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .map_err(|_| StoreError::InvalidValue("invalid credentials".into()))
+}
+
+async fn admin_session(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &str,
+) -> Result<String, StoreError> {
+    let actor = schedules::admin(tx).await?;
+    if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM auth_sessions s JOIN auth_accounts a USING(user_id)
+        WHERE s.user_id=? AND s.token_hash=? AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password)")
+        .bind(&actor).bind(hash_token(session)).fetch_one(&mut **tx).await? {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(actor)
 }
 
 fn hash_token(token: &str) -> String {

@@ -116,7 +116,7 @@ pub(super) async fn rpc(
     headers: HeaderMap,
     body: Body,
     hook: Option<pushes::Hook>,
-    token: Option<(&Store, &jewel_store::GitTokenGrant)>,
+    token: Option<(&Store, &jewel_store::GitGrant)>,
 ) -> Response {
     let (limit, slots) = if command == "receive-pack" {
         if data_disk::push_budget(&path).is_none() {

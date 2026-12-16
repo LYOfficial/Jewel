@@ -17,6 +17,15 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         issuer TEXT NOT NULL REFERENCES auth_accounts(user_id) ON DELETE CASCADE,
         prefix TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL,
         UNIQUE(repository_id,prefix));
+        CREATE INDEX IF NOT EXISTS repo_owner_nocase ON repositories(owner COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS user_name_nocase ON users(username COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS org_slug_nocase ON organizations(slug COLLATE NOCASE);
+        CREATE VIEW IF NOT EXISTS eligible_git_agents AS
+            SELECT u.id,u.username FROM users u WHERE u.kind='agent' AND NOT u.is_superadmin
+            AND u.id NOT LIKE 'system:%' AND NOT EXISTS(SELECT 1 FROM auth_accounts WHERE user_id=u.id)
+            AND NOT EXISTS(SELECT 1 FROM users WHERE username=u.username COLLATE NOCASE AND id<>u.id)
+            AND NOT EXISTS(SELECT 1 FROM organizations WHERE slug=u.username COLLATE NOCASE)
+            AND NOT EXISTS(SELECT 1 FROM repositories WHERE owner=u.username COLLATE NOCASE);
         CREATE TRIGGER IF NOT EXISTS invalidate_agent_issuer AFTER UPDATE OF is_superadmin,kind ON users
         WHEN NEW.kind<>'human' OR NOT NEW.is_superadmin BEGIN
             INSERT INTO audit_log(event) SELECT json_object('event','agent_git.invalidated','agent',user_id,'token_id',id,'issuer',issuer)
@@ -42,9 +51,20 @@ pub struct GitToken {
     expires_at: String,
 }
 
-// Non-secret pin carried from HTTP authentication to the Git subprocess.
+// Only the token queries use FromRow. Sessions and SSH keys pin the original
+// session digest or key registration ID, never a reusable credential.
+#[derive(Clone, Default, Serialize, Deserialize)]
+enum Credential {
+    #[default]
+    Token,
+    Session,
+    Ssh,
+}
+
 #[derive(Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct GitTokenGrant {
+pub struct GitGrant {
+    #[sqlx(skip)]
+    credential: Credential,
     id: String,
     pub user_id: String,
     pub owner: String,
@@ -52,17 +72,40 @@ pub struct GitTokenGrant {
     pub agent_prefix: Option<String>,
 }
 
-impl GitTokenGrant {
+impl GitGrant {
+    pub fn session(session: &str, user: &str, owner: &str, name: &str) -> Self {
+        Self {
+            credential: Credential::Session,
+            id: hash_token(session),
+            user_id: user.into(),
+            owner: owner.into(),
+            name: name.into(),
+            agent_prefix: None,
+        }
+    }
+
+    pub fn ssh(registration: &str, user: &str, owner: &str, name: &str) -> Self {
+        Self {
+            credential: Credential::Ssh,
+            id: registration.into(),
+            user_id: user.into(),
+            owner: owner.into(),
+            name: name.into(),
+            agent_prefix: None,
+        }
+    }
+
     async fn valid(&self, db: &mut SqliteConnection, write: bool) -> Result<bool, StoreError> {
         if let Some(prefix) = &self.agent_prefix {
+            if !matches!(self.credential, Credential::Token) {
+                return Ok(false);
+            }
             return Ok(sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM agent_git_tokens t
-                JOIN users u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id
+                JOIN eligible_git_agents u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id
                 JOIN users i ON i.id=t.issuer JOIN auth_accounts a ON a.user_id=t.issuer
                 WHERE t.id=? AND t.user_id=? AND r.owner=? AND r.name=? AND t.prefix=?
-                AND u.kind='agent' AND NOT u.is_superadmin AND i.kind='human' AND i.is_superadmin
-                AND NOT a.must_change_password AND t.expires_at>CURRENT_TIMESTAMP
-                AND NOT EXISTS(SELECT 1 FROM auth_accounts WHERE user_id=u.id))",
+                AND i.kind='human' AND i.is_superadmin AND NOT a.must_change_password AND t.expires_at>CURRENT_TIMESTAMP)",
             )
             .bind(&self.id)
             .bind(&self.user_id)
@@ -72,19 +115,23 @@ impl GitTokenGrant {
             .fetch_one(db)
             .await?);
         }
-        let current: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM git_tokens t
-            JOIN auth_accounts a ON a.user_id=t.user_id JOIN repositories r ON r.id=t.repository_id
-            WHERE t.id=? AND t.user_id=? AND r.owner=? AND r.name=? AND NOT a.must_change_password
-            AND expires_at>CURRENT_TIMESTAMP AND (NOT ? OR t.writable))",
-        )
-        .bind(&self.id)
-        .bind(&self.user_id)
-        .bind(&self.owner)
-        .bind(&self.name)
-        .bind(write)
-        .fetch_one(&mut *db)
-        .await?;
+        let current: bool = match self.credential {
+            Credential::Session => sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM auth_sessions s JOIN auth_accounts a ON a.user_id=s.user_id
+                 WHERE s.token_hash=? AND s.user_id=? AND NOT a.must_change_password AND s.expires_at>CURRENT_TIMESTAMP)",
+            ).bind(&self.id).bind(&self.user_id).fetch_one(&mut *db).await?,
+            Credential::Ssh => sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM git_keys k JOIN auth_accounts a ON a.user_id=k.user_id
+                 WHERE k.id=? AND k.user_id=? AND NOT a.must_change_password)",
+            ).bind(&self.id).bind(&self.user_id).fetch_one(&mut *db).await?,
+            Credential::Token => sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM git_tokens t
+                 JOIN auth_accounts a ON a.user_id=t.user_id JOIN repositories r ON r.id=t.repository_id
+                 WHERE t.id=? AND t.user_id=? AND r.owner=? AND r.name=? AND NOT a.must_change_password
+                 AND expires_at>CURRENT_TIMESTAMP AND (NOT ? OR t.writable))",
+            ).bind(&self.id).bind(&self.user_id).bind(&self.owner).bind(&self.name)
+                .bind(write).fetch_one(&mut *db).await?,
+        };
         Ok(current
             && Store::git_access_in(db, &self.user_id, &self.owner, &self.name, write).await?)
     }
@@ -217,7 +264,7 @@ impl Store {
         &self,
         secret: &str,
         username: Option<&str>,
-    ) -> Result<Option<GitTokenGrant>, StoreError> {
+    ) -> Result<Option<GitGrant>, StoreError> {
         if secret.starts_with("jewel_bot_") {
             return Ok(sqlx::query_as("SELECT t.id,t.user_id,r.owner,r.name,t.prefix AS agent_prefix
                 FROM agent_git_tokens t JOIN users u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{SqlitePool, Store, StoreError};
+use super::{RepositoryRecord, SqlitePool, Store, StoreError};
 use jewel_core::{allows, Permission, Role};
 use serde::Serialize;
 
@@ -9,6 +9,21 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
         title TEXT NOT NULL, fingerprint TEXT NOT NULL UNIQUE,
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    )
+    .execute(pool)
+    .await?;
+    // Filter on user_id in both callers. A repository role grants code access
+    // independently of personal Run ownership.
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS repository_git_access AS
+        SELECT u.id AS user_id, r.*, CASE
+        WHEN u.is_superadmin OR (o.id IS NULL AND u.username=r.owner) THEN 'owner'
+        WHEN m.role IS NOT NULL THEN m.role WHEN r.visibility IN ('public','internal') THEN 'guest'
+        ELSE 'none' END AS git_role,
+        (u.is_superadmin OR (o.id IS NULL AND u.username=r.owner)) AS project_access
+        FROM repositories r JOIN users u ON u.kind='human'
+        LEFT JOIN organizations o ON o.slug=r.owner
+        LEFT JOIN organization_memberships m ON m.organization_id=o.id AND m.user_id=u.id",
     )
     .execute(pool)
     .await?;
@@ -23,7 +38,57 @@ pub struct GitKey {
     created_at: String,
 }
 
+fn role(name: &str) -> Option<Role> {
+    Some(match name {
+        "owner" | "admin" => Role::Owner,
+        "maintainer" => Role::Maintainer,
+        "developer" | "write" => Role::Developer,
+        "reporter" | "read" => Role::Reporter,
+        "guest" => Role::Guest,
+        _ => return None,
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct AccessRow {
+    #[sqlx(flatten)]
+    repository: RepositoryRecord,
+    git_role: String,
+    project_access: bool,
+}
+
+#[derive(Serialize)]
+pub struct VisibleRepository {
+    #[serde(flatten)]
+    repository: RepositoryRecord,
+    can_push: bool,
+    project_access: bool,
+}
+
 impl Store {
+    pub async fn personal_namespace(&self, user: &str, owner: &str) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.username=?
+            AND u.kind='human' AND NOT EXISTS(SELECT 1 FROM organizations o WHERE o.slug=u.username))")
+            .bind(user).bind(owner).fetch_one(&self.pool).await?)
+    }
+
+    pub async fn project_access(
+        &self,
+        user: &str,
+        owner: &str,
+        name: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM repository_git_access
+            WHERE user_id=? AND owner=? AND name=? AND project_access)",
+        )
+        .bind(user)
+        .bind(owner)
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn git_keys(&self, user: &str) -> Result<Vec<GitKey>, StoreError> {
         Ok(sqlx::query_as("SELECT id,title,fingerprint,created_at FROM git_keys WHERE user_id=? ORDER BY rowid DESC")
             .bind(user).fetch_all(&self.pool).await?)
@@ -72,9 +137,48 @@ impl Store {
         Ok(())
     }
 
-    pub async fn git_key_owner(&self, fp: &str) -> Result<Option<String>, StoreError> {
-        Ok(sqlx::query_scalar("SELECT k.user_id FROM git_keys k JOIN auth_accounts a ON a.user_id=k.user_id JOIN users u ON u.id=k.user_id
+    pub async fn git_key_registration(
+        &self,
+        fp: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(sqlx::query_as("SELECT k.user_id,k.id FROM git_keys k JOIN auth_accounts a ON a.user_id=k.user_id JOIN users u ON u.id=k.user_id
             WHERE k.fingerprint=? AND a.must_change_password=0 AND u.kind='human'").bind(fp).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn visible_repositories(
+        &self,
+        user: Option<&str>,
+    ) -> Result<Vec<VisibleRepository>, StoreError> {
+        let Some(user) = user else {
+            // Static API automation has no user row.
+            return Ok(self
+                .repositories()
+                .await?
+                .into_iter()
+                .map(|repository| VisibleRepository {
+                    repository,
+                    can_push: true,
+                    project_access: true,
+                })
+                .collect());
+        };
+        let rows = sqlx::query_as::<_, AccessRow>(
+            "SELECT * FROM repository_git_access WHERE user_id=? AND git_role <> 'none' ORDER BY created_at DESC, id DESC"
+        )
+        .bind(user)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let role = role(&row.git_role)?;
+                allows(role, Permission::Read).then(|| VisibleRepository {
+                    repository: row.repository,
+                    can_push: allows(role, Permission::Push),
+                    project_access: row.project_access,
+                })
+            })
+            .collect())
     }
 
     pub async fn git_access(
@@ -95,36 +199,23 @@ impl Store {
         name: &str,
         write: bool,
     ) -> Result<bool, StoreError> {
-        let role: Option<String> = sqlx::query_scalar(
-            "SELECT CASE
-            WHEN u.is_superadmin OR (o.id IS NULL AND u.username=r.owner) THEN 'owner'
-            WHEN m.role IS NOT NULL THEN m.role WHEN r.visibility IN ('public','internal') THEN 'guest'
-            ELSE 'none' END FROM repositories r JOIN users u ON u.id=? AND u.kind='human'
-            LEFT JOIN organizations o ON o.slug=r.owner
-            LEFT JOIN organization_memberships m ON m.organization_id=o.id AND m.user_id=u.id
-            WHERE r.owner=? AND r.name=?",
+        let resolved: Option<String> = sqlx::query_scalar(
+            "SELECT git_role FROM repository_git_access WHERE user_id=? AND owner=? AND name=?",
         )
         .bind(user)
         .bind(owner)
         .bind(name)
         .fetch_optional(conn)
         .await?;
-        let role = match role.as_deref() {
-            Some("owner" | "admin") => Role::Owner,
-            Some("maintainer") => Role::Maintainer,
-            Some("developer" | "write") => Role::Developer,
-            Some("reporter" | "read") => Role::Reporter,
-            Some("guest") => Role::Guest,
-            _ => return Ok(false),
+        let permission = if write {
+            Permission::Push
+        } else {
+            Permission::Read
         };
-        Ok(allows(
-            role,
-            if write {
-                Permission::Push
-            } else {
-                Permission::Read
-            },
-        ))
+        Ok(resolved
+            .as_deref()
+            .and_then(role)
+            .is_some_and(|role| allows(role, permission)))
     }
 }
 
@@ -166,6 +257,41 @@ mod tests {
             .await
             .unwrap();
         assert!(store.git_access("a", "team", "site", true).await.unwrap());
+        assert!(store
+            .visible_repositories(Some("b"))
+            .await
+            .unwrap()
+            .is_empty());
+        for (name, read, write) in [
+            ("guest", true, false),
+            ("read", true, false),
+            ("reporter", true, false),
+            ("developer", true, true),
+            ("write", true, true),
+            ("maintainer", true, true),
+            ("admin", true, true),
+            ("owner", true, true),
+            ("invalid", false, false),
+        ] {
+            sqlx::query("UPDATE organization_memberships SET role=? WHERE user_id='a'")
+                .bind(name)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            let repos = store.visible_repositories(Some("a")).await.unwrap();
+            let team = repos.iter().find(|r| r.repository.id == "2");
+            assert_eq!(team.is_some(), read);
+            assert_eq!(team.is_some_and(|r| r.can_push), write);
+            assert!(!team.is_some_and(|r| r.project_access));
+            assert_eq!(
+                store.git_access("a", "team", "site", false).await.unwrap(),
+                read
+            );
+            assert_eq!(
+                store.git_access("a", "team", "site", true).await.unwrap(),
+                write
+            );
+        }
         store.pool.close().await;
         std::fs::remove_file(path).unwrap();
     }

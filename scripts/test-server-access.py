@@ -153,6 +153,196 @@ def check_task_dialog(base, page, member, admin, user, model):
     print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
 
 
+def check_repository_visibility(directory, base, member, admin, user, alice, page):
+    page.set_viewport_size(dict(width=375, height=812))
+    page.goto(base + '/#/admin')
+    page.locator('select:has(option[value="zh-TW"])').first.select_option('zh-CN')
+    panel = page.get_by_role('region', name=m['organizations'], exact=True)
+    panel.get_by_role('button', name=m['orgCreate']).click()
+    panel.locator('[name=name]').fill('Shared')
+    panel.locator('[name=slug]').fill('shared')
+    with page.expect_response(base + '/api/v1/organizations') as created:
+        panel.get_by_role('button', name=m['create'], exact=True).click()
+    assert created.value.status == 201
+    org = created.value.json()['id']
+    endpoint = f'admin/organizations/{org}/members'
+    url = base + '/api/v1/' + endpoint
+    form = page.locator('form:has(select[name=user])')
+    form.locator('select[name=user]').select_option(alice)
+    initial = api(endpoint, token=admin)
+    manager = api('auth/me', token=admin)['identity']['user']['id']
+    assert all(i['role'] is None and i['user_id'] != manager for i in initial['items'])
+    change = dict(user_id=alice, role='guest', expected_revision=initial['revision'])
+    for actor in (fixture['STATIC'], user):
+        api(endpoint, token=actor, status=403)
+        api(endpoint, change, actor, 403)
+    api(endpoint, dict(change, role='admin'), admin, 400)
+    api(endpoint, dict(change, user_id=manager), admin, 404)
+    assert api(endpoint, token=admin) == initial
+    # Include an ABA change by a second administrator's tab.
+    added = api(endpoint, change, admin)
+    removed = api(endpoint, dict(change, role='none', expected_revision=added['revision']), admin)
+    assert removed['items'] == initial['items'] and removed['revision'] != initial['revision']
+    form.locator('[name=role]').select_option('owner')
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(url) as conflict:
+        form.locator('[type=submit]').click()
+    assert conflict.value.status == 409
+    expect(panel.get_by_role('alert')).to_have_text(m['orgRefresh'])
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    assert api(endpoint, token=admin) == removed
+    ids = {}
+    for owner, name, visibility in [('shared', 'code', 'private'), ('bob', 'docs', 'public'), ('bob', 'team', 'internal')]:
+        ids[name] = api('repositories', dict(owner=owner, name=name, visibility=visibility), admin, 201)['repository']['id']
+    work = directory / 'shared-seed'
+    work.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', work, '-c', 'user.name=Demo', '-c', 'user.email=demo@example.org',
+                                        *args], text=True).strip()
+
+    git('init', '-q', '-b', 'main')
+    (work / 'shared.txt').write_text('shared text\n')
+    git('add', '.')
+    git('commit', '-qm', 'shared seed')
+    bare = directory / 'repos/shared/code.git'
+    git('push', '-q', bare, 'main')
+    head = git('rev-parse', 'HEAD')
+    path = 'repositories/shared/code/'
+    params = dict(owner='shared', repository='code', title='Private task')
+    task = api('tasks', params, admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    issue = api(path + 'issues', dict(title='Private issue', body='project only'), admin, 201)['id']
+
+    def role(value):
+        lang = {'reporter': 'en', 'developer': 'zh-TW', None: 'zh-CN'}[value]
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        form.locator('select[name=user]').select_option(alice)
+        form.locator('select[name=role]').select_option(value or 'none')
+        expect(form.get_by_text(messages['orgPolicy'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        dialogs = []
+        page.once('dialog', lambda d: (dialogs.append(d.message), d.dismiss()))
+        form.locator('[type=submit]').click()
+        assert '@alice' in dialogs[0] and 'shared' in dialogs[0]
+        page.once('dialog', lambda d: d.accept())
+        with page.expect_response(url) as updated:
+            form.locator('[type=submit]').click()
+        assert updated.value.status == 200 and 'no-store' in updated.value.headers['cache-control']
+        assert updated.value.json() == api(endpoint, token=admin)
+        expect(form.get_by_role('status')).to_have_text(messages['orgSaved'].format('alice'))
+        snapshot = api('bootstrap', token=user)
+        assert snapshot['repositories'] == api('repositories', token=user)['items']
+        seen = {r['id']: (r['can_push'], r['project_access']) for r in snapshot['repositories']}
+        assert seen.get(ids['code']) == ((value == 'developer', False) if value else None)
+        assert seen[ids['docs']] == seen[ids['team']] == (False, False)
+        assert not any(r['owner'] == 'bob' and r['name'] == 'demo' for r in snapshot['repositories'])
+        assert all(t['id'] != task for t in snapshot['tasks']) and all(r['id'] != run for r in snapshot['runs'])
+        for route in (path+'issues', 'issues/'+issue, 'tasks/'+task, 'runs/'+run, path+'models', path+'path-approvals'):
+            api(route, token=user, status=403)
+        api('tasks', params, user, 403)
+        api('pull-requests', dict(params, source_branch='topic'), user, 403)
+        api(path+'issues', dict(title='denied'), user, 403)
+
+    role('reporter')
+    assert api(path+'search', dict(branch='main', expected_head=head, query='shared'), user)['items']
+    edit = dict(branch='topic', create_from='main', expected_head=head, message='test',
+                changes=[dict(path='shared.txt', content='new')])
+    api(path+'commit', edit, user, 403)
+    api(path+'branches', dict(name='topic', from_branch='main'), user, 403)
+    spec = dict(title='shared', repository_id=ids['code'], writable=True, days=1)
+    api('git-tokens', spec, user, 403)
+    member.set_viewport_size(dict(width=375, height=812))
+    member.goto(base + '/#/repos')
+    member.reload()
+    member.locator('#view a[href="#/r/shared~code"]').click()
+    view = member.locator('#view')
+    view.get_by_text('shared.txt', exact=True).click()
+    file = view.locator('.j-repo-file')
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        member.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(file.get_by_text(messages['readOnly'], exact=True)).to_be_visible()
+        for label in ('newTask', 'newFile', 'edit', 'newPullRequest'):
+            expect(member.get_by_role('button', name=messages[label], exact=True)).to_have_count(0)
+        expect(view.get_by_role('button', name=messages['codeSearch'])).to_be_visible()
+        assert member.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    expect(view.locator('nav a')).to_have_count(3)
+    view.get_by_role('button', name=m['clone'], exact=True).click()
+    clone = member.get_by_role('dialog', name=m['cloneRepository'])
+    expect(clone.get_by_text(m['readOnly'], exact=True)).to_be_visible()
+    clone.get_by_role('button', name=m['done']).click()
+    for tab in ['issues', 'pulls', 'settings', 'runs']:
+        member.goto(base + '/#/r/shared~code/' + tab)
+        expect(view.get_by_text(m['accessDenied'], exact=True)).to_be_visible()
+    role('developer')
+    member.goto(base + '/#/r/shared~code')
+    member.reload()
+    view.get_by_text('shared.txt', exact=True).click()
+    file.get_by_role('button', name=m['edit'], exact=True).click()
+    expect(file.get_by_role('button', name=m['createBranchAndCommit'])).to_be_visible()
+    expect(file.get_by_label(m['editPropose'])).to_have_count(0)
+    member.goto(base + '/#/settings')
+    card = member.get_by_role('region', name=m['gitTokens'])
+    card.get_by_role('button', name=m['gitTokenAdd']).click()
+    card.locator('[name=repository]').select_option(ids['code'])
+    card.locator('[name=access]').select_option('write')
+    card.locator('[name=repository]').select_option(ids['team'])
+    expect(card.locator('[name=access]')).to_have_value('read')
+    expect(card.locator('[name=access] option')).to_have_count(1)
+    member.locator('.j-new-task').click()
+    choices = member.locator('dialog.j-task [name=repository] option')
+    choices.first.wait_for(state='attached')
+    assert set(choices.all_text_contents()) == {'alice/demo', 'alice/draft'}
+    member.keyboard.press('Escape')
+    commit = api(path+'commit', edit, user, 201)['commit_id']
+    assert git('-C', bare, 'show', '-s', '--format=%an', commit) == 'alice'
+    role(None)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        changes = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE event LIKE '%organization.role%' ORDER BY id")]
+        assert [(e['previous'], e['role']) for e in changes] == [
+            (None, 'guest'), ('guest', None), (None, 'reporter'), ('reporter', 'developer'), ('developer', None)]
+        assert all(e['actor'] == manager and e['user_id'] == alice and e['organization_id'] == org for e in changes)
+    print('Organization roles: three locales, superadmin session, cancelled changes, stale revision and audit OK')
+    api(path+'branches', token=user, status=403)
+    api(path+'commit', dict(edit, branch='late'), user, 403)
+    member.goto(base + '/#/r/shared~code')
+    member.reload()
+    expect(view.get_by_text(m['repositoryNotFound'], exact=True)).to_be_visible()
+    print('Repository discovery: org role changes, public/internal, code-only access, three locales and token scope OK')
+
+    # A restored database can predate the namespace collision checks. Even a
+    # matching organization owner role must not unlock personal project APIs.
+    personal = dict(owner='alice', repository='demo', title='personal only')
+    tid = api('tasks', personal, user, 201)['id']
+    rid = api(f'tasks/{tid}/runs', {}, user, 201)['id']
+    iid = api('repositories/alice/demo/issues', dict(title='personal issue'), user, 201)['id']
+    pr = dict(personal, source_branch='legacy-collision')
+    pid = api('pull-requests', pr, user, 201)['id']
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO organizations(id,name,slug) VALUES('legacy','Legacy','alice')")
+        db.execute("INSERT INTO organization_memberships VALUES('legacy',?,'owner')", (alice,))
+    try:
+        snapshot = api('bootstrap', token=user)
+        assert all(not row['project_access'] for row in snapshot['repositories'])
+        assert not any(snapshot[key] for key in ['tasks', 'pullRequests', 'runs', 'models'])
+        for key in ['tasks', 'pull-requests', 'runs', 'models']:
+            assert not api(key, token=user)['items']
+        for route in ('tasks/'+tid, 'runs/'+rid, 'issues/'+iid, 'pull-requests/'+pid,
+                      'repositories/alice/demo/issues', 'repositories/alice/demo/models'):
+            api(route, token=user, status=403)
+        api('repositories', dict(owner='alice', name='collision'), user, 403)
+        api('tasks', personal, user, 403)
+        api('pull-requests', dict(pr, source_branch='other'), user, 403)
+    finally:
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            db.execute("DELETE FROM organization_memberships WHERE organization_id='legacy'")
+            db.execute("DELETE FROM organizations WHERE id='legacy'")
+    assert api('tasks/'+tid, token=user)['id'] == tid
+    print('Legacy organization collision: personal listings, detail and mutations isolated OK')
+
+
 def check_account_change(member, base, password):
     # Keep a dirty task open while another tab signs out and changes user.
     member.set_viewport_size(dict(width=375, height=812))
@@ -2857,6 +3047,7 @@ def exercise(directory, admin, password, browser):
     assert not errors, errors
     print('Server-specific check history, 375px expansion and three localized failure states OK')
     check_task_dialog(base, page, member, admin, user, model)
+    check_repository_visibility(directory, base, member, admin, user, alice, page)
     check_account_change(member, base, password)
     assert not errors, errors
 

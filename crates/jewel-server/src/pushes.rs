@@ -37,11 +37,11 @@ pub(super) fn install() -> Result<tempfile::TempDir> {
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
         }
     }
-    fs::copy(
-        dir.path().join("pre-receive"),
-        dir.path().join("capacity-only/pre-receive"),
-    )?;
     for name in ["pre-receive", "reference-transaction"] {
+        fs::copy(
+            dir.path().join(name),
+            dir.path().join("capacity-only").join(name),
+        )?;
         fs::copy(dir.path().join(name), dir.path().join("agent").join(name))?;
     }
     HOOKS
@@ -69,9 +69,9 @@ impl Hook {
         name: &str,
         actor: &str,
         transport: &'static str,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Self> {
         let ids = store.push_ids(owner, name, actor).await?;
-        Ok((!ids.is_empty()).then_some(Self { ids, transport }))
+        Ok(Self { ids, transport })
     }
 
     pub(super) async fn attach(
@@ -109,17 +109,15 @@ impl Hook {
         let agent = grant.as_ref().is_some_and(|g| g.transport == "agent");
         if agent {
             path.push("agent");
-        } else if grant.is_none() {
+        } else if grant.as_ref().is_none_or(|g| g.ids.is_empty()) {
             path.push("capacity-only");
         }
         // Git silently ignores a hook without execute access, including on
         // a noexec mount. Reject the push before Git accepts any objects.
-        let required = if agent {
+        let required = if grant.as_ref().is_none_or(|g| g.ids.is_empty()) {
             &["pre-receive", "reference-transaction"][..]
-        } else if grant.is_some() {
-            &["pre-receive", "reference-transaction", "post-receive"][..]
         } else {
-            &["pre-receive"][..]
+            &["pre-receive", "reference-transaction", "post-receive"][..]
         };
         for name in required {
             let hook = path.join(name);
@@ -145,7 +143,7 @@ impl Hook {
                 (config::get().data.reserve_mib << 20).to_string(),
             )
             .env_remove("JEWEL_RECEIVE_TOKEN_PIN")
-            .env_remove("JEWEL_RECEIVE_TRANSPORT")
+            .env("JEWEL_RECEIVE_TRANSPORT", "static")
             .env_remove("JEWEL_RECEIVE_GRANTS");
         if let Some(grant) = grant {
             git.env("JEWEL_RECEIVE_GRANTS", grant.ids.join(","))
@@ -212,10 +210,26 @@ fn agent_refs(input: impl Read, prefix: &str, requested: bool) -> Result<String>
     Ok(updates)
 }
 
+async fn check_writer(db: &FsPath, transport: &str) -> Result<()> {
+    if transport == "static" {
+        return Ok(());
+    }
+    anyhow::ensure!(matches!(transport, "http" | "ssh"));
+    let raw = env::var("JEWEL_RECEIVE_TOKEN_PIN")?;
+    let grant: jewel_store::GitGrant = serde_json::from_str(&raw)?;
+    anyhow::ensure!(
+        grant.agent_prefix.is_none() && grant.check_receive(db).await?,
+        "Git access revoked"
+    );
+    Ok(())
+}
+
 pub(super) async fn receive() -> Result<()> {
     let phase_name = env::args().nth(2).context("missing phase")?;
-    let agent = env::var("JEWEL_RECEIVE_TRANSPORT").as_deref() == Ok("agent");
-    if agent && matches!(phase_name.as_str(), "aborted" | "committed" | "preparing") {
+    let transport = env::var("JEWEL_RECEIVE_TRANSPORT").unwrap_or_default();
+    let agent = transport == "agent";
+    let workflows = env::var_os("JEWEL_RECEIVE_GRANTS").is_some_and(|v| !v.is_empty());
+    if !workflows && matches!(phase_name.as_str(), "aborted" | "committed" | "preparing") {
         std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
         return Ok(());
     }
@@ -223,13 +237,11 @@ pub(super) async fn receive() -> Result<()> {
         // At this point Git has finished unpacking into quarantine and has
         // not published any objects or changed any refs. Let Git unwind a
         // rejection itself, including cleanup of the quarantine directory.
-        "capacity" | "prepared" if agent || phase_name == "capacity" => {
+        "capacity" | "prepared" if !workflows || phase_name == "capacity" => {
             let db = PathBuf::from(env::var_os("JEWEL_RECEIVE_DB").context("missing database")?);
-            let token: Option<jewel_store::GitTokenGrant> = env::var_os("JEWEL_RECEIVE_TOKEN_PIN")
-                .map(|raw| serde_json::from_slice(raw.as_encoded_bytes()))
-                .transpose()?;
             if agent {
-                let grant = token.as_ref().context("missing agent grant")?;
+                let grant: jewel_store::GitGrant =
+                    serde_json::from_str(&env::var("JEWEL_RECEIVE_TOKEN_PIN")?)?;
                 let prefix = grant.agent_prefix.as_deref().context("missing prefix")?;
                 let updates =
                     agent_refs(std::io::stdin().lock(), prefix, phase_name == "capacity")?;
@@ -238,15 +250,16 @@ pub(super) async fn receive() -> Result<()> {
                     grant.prepare_agent_push(&db, receipt, &updates).await?;
                     return Ok(());
                 }
-            } else {
-                anyhow::ensure!(token.as_ref().is_none_or(|t| t.agent_prefix.is_none()));
-                std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
-            }
-            if let Some(token) = token {
                 anyhow::ensure!(
-                    token.check_receive(&db).await?,
+                    grant.check_receive(&db).await?,
                     "Git token no longer authorized"
                 );
+            } else {
+                std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+                check_writer(&db, &transport).await?;
+                if phase_name == "prepared" {
+                    return Ok(());
+                }
             }
             let reserve = env::var("JEWEL_RECEIVE_RESERVE")?.parse()?;
             let root = db.parent().context("missing data root")?;
@@ -272,7 +285,6 @@ pub(super) async fn receive() -> Result<()> {
         .split(',')
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let transport = env::var("JEWEL_RECEIVE_TRANSPORT")?;
     let receipt = uuid::Uuid::parse_str(&env::var("JEWEL_RECEIPT")?)?;
     let repo = env::current_dir()?;
     let mut updates = HashMap::new();
@@ -301,6 +313,10 @@ pub(super) async fn receive() -> Result<()> {
             continue;
         }
         updates.insert(branch.to_owned(), (old.to_owned(), new.to_owned()));
+    }
+    // Even deletions, tags and unwatched branches require a live writer.
+    if phase == Phase::Prepared {
+        check_writer(&db, &transport).await?;
     }
     if updates.is_empty() {
         return Ok(());

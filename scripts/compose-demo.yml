@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Overlay for scripts/e2e-demo.sh. No host ports for the SSH servers.
 services:
+  mock-llm:
+    image: public.ecr.aws/docker/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
   jewel:
     networks:
       default:
@@ -63,7 +65,7 @@ services:
       - demo-engine:/var/run/jewel-engine
   bench-nginx:
     profiles: [demo]
-    image: nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    image: public.ecr.aws/docker/library/nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
     network_mode: service:sshd-deploy
     user: '101:101'
     read_only: true
@@ -80,7 +82,7 @@ services:
       retries: 10
   demo-engine:
     profiles: [demo]
-    image: docker:29-dind@sha256:ff6bd2b68a433ad63bb88db1db2087d0e6d1a5a913b3ca42dfe3cb3bd6475881
+    image: public.ecr.aws/docker/library/docker:29-dind@sha256:ff6bd2b68a433ad63bb88db1db2087d0e6d1a5a913b3ca42dfe3cb3bd6475881
     privileged: true
     network_mode: none
     # Enable nested cgroup v2 accounting before starting the socket-only daemon.

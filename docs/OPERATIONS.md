@@ -46,6 +46,12 @@ For the isolated 16-scenario acceptance suite use a disposable Linux Docker
 host with Compose, Buildx, `sch_netem`, `flock`, Git, curl and Python 3. Run
 `JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
 The suite uses a random project name and a private `docker-container` builder.
+The build uses BuildKit's bundled frontend. Docker Official Images for the
+build and the demo overlay come from ECR Public by digest. GitHub-hosted
+runners try Google's registry cache for the pinned BuildKit image, falling
+back to the same digest on Docker Hub. Pebble comes from GHCR. Helpers reuse
+the running model fixture's image ID; only the isolated nested Engine tags it
+as `python:3.11-slim`.
 Before building, it pulls missing external service images (including nginx only
 for the optional comparison), retrying after 10, 30 and 60 seconds. Compose
 starts the services with `--pull never`; the nested Engine starts in step 14.

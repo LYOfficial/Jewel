@@ -93,13 +93,23 @@ prepare_fixtures() {
 prepare_fixtures
 # Keep all layers and cache mounts out of the host's shared builder. Remove
 # the dedicated builder immediately after loading the two runtime images.
+# BuildKit v0.35.2 is not a library image. Google's cache may miss; only
+# accept the identical manifest from the upstream registry in that case.
+buildkit=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && docker pull "mirror.gcr.io/$buildkit"; then
+  buildkit=mirror.gcr.io/$buildkit
+fi
 builder=$COMPOSE_PROJECT_NAME
-docker buildx create --driver docker-container --name "$builder" >/dev/null
+docker buildx create --driver docker-container --driver-opt "image=$buildkit" --name "$builder" >/dev/null
 docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -t "$JEWEL_IMAGE" .
 docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -f scripts/Dockerfile.demo-node -t "$JEWEL_DEMO_NODE" .
 docker buildx rm "$builder"
 builder=
 docker compose up -d --no-build --pull never jewel mock-llm >/dev/null
+# Reuse the exact running fixture for volume helpers. Don't overwrite any
+# host tag, including a user's existing python:3.11-slim.
+JEWEL_DEMO_PYTHON=$(docker inspect --type container --format '{{.Image}}' "$(docker compose ps -q mock-llm)")
+export JEWEL_DEMO_PYTHON
 i=0
 until api_curl --fail --silent "$BASE_URL/healthz" >/dev/null; do
   i=$((i + 1))
@@ -1277,7 +1287,8 @@ check_service
 echo 'Managed executor interruption, restart, notification, inspection and stale receipt rejection OK'
 echo "[14/16] inspect and restart a managed container; preview and reclaim only old images"
 docker compose up -d --pull never --wait demo-engine >/dev/null
-docker save python:3.11-slim | docker compose exec -T demo-engine docker load >/dev/null
+docker save "$JEWEL_DEMO_PYTHON" | docker compose exec -T demo-engine docker load >/dev/null
+docker compose exec -T demo-engine docker tag "$JEWEL_DEMO_PYTHON" python:3.11-slim
 printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"
 python3 scripts/test-deploy-recovery.py compose "$revision"
 echo "[15/16] import signed personal and organization repositories via offline GitHub/Gitee"

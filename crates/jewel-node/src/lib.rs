@@ -203,6 +203,7 @@ async fn spawn_session(
     task: Option<Vec<u8>>,
     timeout_ms: u64,
 ) -> Result<ExecStartResponse, NodeRequestError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     command
         .stdin(if task.is_some() {
             std::process::Stdio::piped()
@@ -218,10 +219,13 @@ async fn spawn_session(
             .stdin
             .take()
             .ok_or_else(|| NodeRequestError::InvalidParams("missing task pipe".into()))?;
-        tokio::time::timeout(Duration::from_secs(5), pipe.write_all(&input))
-            .await
-            .map_err(|_| CommandExecutionError::Timeout)?
-            .map_err(CommandExecutionError::Spawn)?;
+        tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + Duration::from_secs(5)),
+            pipe.write_all(&input),
+        )
+        .await
+        .map_err(|_| CommandExecutionError::Timeout)?
+        .map_err(CommandExecutionError::Spawn)?;
     }
     let stdout_pipe = child
         .stdout
@@ -237,11 +241,10 @@ async fn spawn_session(
     let (finished, status) = watch::channel(None);
     let stdout_task = tokio::spawn(drain_exec_output(stdout_pipe, stdout.clone()));
     let stderr_task = tokio::spawn(drain_exec_output(stderr_pipe, stderr.clone()));
-    let timeout = Duration::from_millis(timeout_ms);
     tokio::spawn(async move {
         let exited = tokio::select! {
             result = child.wait() => Some(result),
-            _ = tokio::time::sleep(timeout) => None,
+            _ = tokio::time::sleep_until(deadline) => None,
             _ = &mut cancel_receiver => None,
         };
         // A closed watch without a final status means cleanup failed. Never
@@ -391,6 +394,8 @@ pub struct NodeInfo {
     pub job_sandbox: u8,
     #[serde(default)]
     pub job_deadline: u8,
+    #[serde(default)]
+    pub job_env_pipe: u8,
     pub docker: bool,
     pub docker_rootless: Option<bool>,
     #[serde(default)]
@@ -833,6 +838,7 @@ pub async fn node_info() -> NodeInfo {
         bubblewrap,
         job_sandbox: u8::from(sandbox),
         job_deadline: 1,
+        job_env_pipe: u8::from(sandbox),
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
@@ -1171,7 +1177,7 @@ impl NodeConnection {
                 RpcResponse {
                     id: request.id,
                     result: Some(if sandbox_deadline.is_some() {
-                        serde_json::json!({"path":path,"job_deadline":1})
+                        serde_json::json!({"path":path,"job_deadline":1,"job_env_pipe":1})
                     } else {
                         serde_json::json!({"agent_sandbox":1})
                     }),
@@ -2652,6 +2658,7 @@ mod tests {
         assert_eq!(node.deployment_policy, 0);
         assert_eq!(node.agent_runtime, None);
         assert_eq!(node.agent_sandbox, 0);
+        assert_eq!(node.job_env_pipe, 0);
         assert_eq!(
             (
                 node.memory_total_bytes,

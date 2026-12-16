@@ -493,6 +493,10 @@ merge checks. Use a compatible dedicated worker; the demo's outer container
 settings for nested namespaces are not a production host configuration.
 Steps cannot install dependencies from the network. Only the attempt directory
 persists across steps. No Docker socket, home directory or `/proc` is mounted.
+On updated nodes `job_env_pipe: 1` means the probe successfully passed a
+literal value over a private pipe to Bubblewrap. This keeps the environment
+out of the launcher's command line. Job scripts must also avoid passing
+credentials to child processes as command-line arguments.
 
 Queue time counts against the [workflow deadline](API.md#job-dispatch).
 On first upgrade, unfinished legacy jobs get a six-hour window and running

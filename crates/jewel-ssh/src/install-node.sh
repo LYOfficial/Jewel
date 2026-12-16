@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Sent as a fixed SSH command. Only digests, byte count and program use stdin.
+set -eu
+umask 077
+cd "$HOME"
+test "$(uname -s)" = Linux
+test ! -L .jewel && test ! -L .jewel/bin || exit 1
+mkdir -p .jewel/bin
+cd .jewel/bin
+IFS= read -r digest
+IFS= read -r expected
+IFS= read -r size
+test "$size" -gt 0 && test "$size" -le 67108864 || exit 74
+
+reserve() {
+    need=$((1073741824 + $1))
+    # Compare block counts to avoid multiplying the filesystem's full size.
+    space=$(stat -f -c '%a %S' .) || return 1
+    set -- $space
+    test "$#" -eq 2 && test "$2" -gt 0 && test "$2" -le 1073741824 &&
+        test "$1" -ge "$(((need + $2 - 1) / $2))"
+}
+
+matches() {
+    test ! -L "$1" && test -f "$1" && test -x "$1" &&
+        test "$(stat -c %s "$1")" -le 67108864 &&
+        printf '%s  %s\n' "$2" "$1" | sha256sum -c - >/dev/null
+}
+
+healthy() {
+    # Require a clean exit as well as a complete reply. Do not pass the lock
+    # to the program or any of its children.
+    reply=$(printf '%s\n' '{"id":1,"method":"node.health","params":{}}' |
+        timeout -k 2 10 "$1" 9>&-) || return 1
+    case "$reply" in *'
+'*) return 1 ;; esac
+    printf '%s\n' "$reply" | grep -Exq '\{"id":1,"result":\{("pid":[1-9][0-9]*,"status":"ok"|"status":"ok","pid":[1-9][0-9]*)\}\}'
+}
+
+exec 9<.
+flock -n 9 || exit 75
+reserve "$size" || exit 76
+dir=$(mktemp -d ./.jewel-node.XXXXXXXX)
+stage=$dir/candidate
+trap 'rm -f "$stage" "$stage.old" "$stage.new"; rmdir "$dir"' EXIT
+printf 'ready\n'
+timeout -k 2 130 head -c "$((size + 1))" >"$stage"
+test "$(stat -c %s "$stage")" = "$size" || exit 74
+chmod 700 "$stage"
+matches "$stage" "$digest" && healthy "$stage" && matches "$stage" "$digest" || exit 74
+reserve 0 || exit 76
+if test -z "$expected"; then
+    ln -T "$stage" jewel-node || exit 73
+else
+    ln -T jewel-node "$stage.old" || exit 75
+    matches "$stage.old" "$expected" || exit 75
+    backup="jewel-node.backup-$expected"
+    if ! ln -T "$stage.old" "$backup" 2>/dev/null; then
+        matches "$backup" "$expected" || exit 75
+    fi
+    ln -T "$stage" "$stage.new"
+    test ! -L jewel-node && test jewel-node -ef "$stage.old" && matches jewel-node "$expected" || exit 75
+    mv -fT "$stage.new" jewel-node
+    # Keep both inodes pinned until the final path itself passes health.
+    if ! healthy ./jewel-node; then
+        test ! -L jewel-node && test jewel-node -ef "$stage" &&
+            matches jewel-node "$digest" && matches "$stage.old" "$expected" || exit 78
+        mv -fT "$stage.old" jewel-node || exit 78
+        matches jewel-node "$expected" && healthy ./jewel-node || exit 78
+        exit 77
+    fi
+    test ! -L jewel-node && test jewel-node -ef "$stage" && matches jewel-node "$digest" || exit 78
+fi

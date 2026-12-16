@@ -35,6 +35,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
+      - run: python scripts/test-node-install.py crates/jewel-ssh/src/install-node.sh
       - run: cargo build --workspace --locked
       - run: cargo run --locked -p jewel-core --example run-state-machine -- --check
       - run: python scripts/test-agent-gateway.py

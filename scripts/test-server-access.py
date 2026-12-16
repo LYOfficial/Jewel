@@ -2553,13 +2553,14 @@ def exercise(directory, admin, password, browser):
     url = base + '/api/v1/servers/' + host + '/node-update'
     hashes = dict(installed_sha256='a' * 64, bundled_sha256='b' * 64)
     calls = []
+    refusal = (409, 'node_update_changed')
 
     def update_response(route):
         calls.append(route.request.post_data_json)
         if calls[-1]['action'] == 'check':
             route.fulfill(json=dict(arch='x86_64', **hashes))
         else:
-            route.fulfill(status=409, json=dict(error='node_update_changed'))
+            route.fulfill(status=refusal[0], json=dict(error=refusal[1]))
 
     page.route(url, update_response)
     card.get_by_role('button', name=m['checkNodeUpdate']).click()
@@ -2575,7 +2576,17 @@ def exercise(directory, admin, password, browser):
     expect(card.get_by_role('alert')).to_have_text(m['errors']['node_update_changed'])
     expect(apply).to_have_count(0)
     assert calls == [dict(action='check'), dict(action='apply', confirm=True, **hashes)]
-    print('Mobile node comparison, cancel, digest confirmation and stale result invalidation OK')
+    for refusal in ((507, 'node_storage_full'), (502, 'node_update_rolled_back'), (409, 'node_update_inspection')):
+        card.get_by_role('button', name=m['checkNodeUpdate']).click()
+        page.once('dialog', lambda dialog: dialog.accept())
+        apply.click()
+        for locale in ('en', 'zh-TW', 'zh-CN'):
+            page.locator('select:has(option[value="zh-TW"])').select_option(locale)
+            messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+            expect(card.get_by_role('alert')).to_have_text(messages['errors'][refusal[1]])
+            expect(apply).to_have_count(0)
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    print('Mobile node comparison, cancel, confirmation, stale state, storage, rollback and inspection OK')
     # Keep the last good sample visible through a failed check. Older samples
     # have no total; a missing cleanup response must not read as zero errors.
     gib = 2**30

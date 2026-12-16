@@ -679,21 +679,29 @@ wrong ELF architectures and files larger than 64 MiB before transfer.
 
 Installation runs as the SSH user and creates `~/.jewel/bin/jewel-node`.
 The host needs compatible runtime libraries, a writable,
-executable home, `mktemp`, `sha256sum`, `grep` and `ln -T`. The installer
-checks SHA-256 and runs `node.health` before publishing the file with mode
-0700. Initial installation never replaces existing files.
+executable home, `flock`, `grep` and GNU coreutils (`mktemp`, `stat`, `head`,
+`timeout`, `sha256sum`, `ln -T` and `mv -T`). Under the installation directory
+lock, the remote command checks that the upload would leave at least 1 GiB
+free before accepting the binary. It checks the byte count, SHA-256, a
+successful `node.health` exit and the remaining space before publication.
+Unknown space blocks installation. Initial installation uses mode 0700 and
+never replaces existing files.
 
 To update, open **Details → Check for node updates** as a manager or super
 administrator. Compare both SHA-256 values: the bundled program may be older
 if the forge was rolled back. **Install bundled version and check capabilities**
-requires confirmation. This operation also needs `flock`, GNU `stat` and
-`mv -T`. Jewel checks the current digest again under a directory lock, keeps
+requires confirmation. Jewel checks the current digest again under the lock, keeps
 the original inode as `~/.jewel/bin/jewel-node.backup-<old SHA-256>` and renames
-the checked upload into place. Existing sessions keep their running binary;
-new sessions use the replacement. Avoid simultaneous manual file changes.
+the checked upload into place. Existing sessions keep their running binary.
+Jewel runs `node.health` again at the final path. If it fails, the installer
+checks both digests and the installed inode before restoring the old inode
+and testing it. `node_update_rolled_back` means that check succeeded;
+`node_update_inspection` requires checking the installed and backup files
+before another update. Avoid simultaneous manual file changes.
 
-If the connection drops or the follow-up probe fails, check the digests and
-capabilities again. A failed probe does not undo a completed replacement.
+If the connection drops or the follow-up capability probe fails, check the
+digests and capabilities again. This separate probe does not undo a completed
+replacement. A forced kill may leave a private `.jewel-node.*` staging directory.
 To recover manually, verify the backup against the previous digest, copy it
 to a fresh file in the same directory with mode 0700, rename that file over
 `jewel-node`, and check capabilities. Backups are retained until manually removed.

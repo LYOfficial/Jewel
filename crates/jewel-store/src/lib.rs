@@ -341,6 +341,10 @@ pub struct ActivityCounts {
     pub succeeded: i64,
     pub servers: i64,
     pub ready: i64,
+    pub disk_unknown: i64,
+    pub disk_low: i64,
+    pub disk_critical: i64,
+    pub cleanup_errors: i64,
     pub requests: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -1073,7 +1077,18 @@ impl Store {
                          count(*) FILTER (WHERE state IN ('succeeded','failed','rolled_back')) finished FROM deployments)
              CROSS JOIN (SELECT count(*) retrying_releases, count(*) FILTER (WHERE alerted) stalled_releases FROM release_retries)
              CROSS JOIN (SELECT count(*) interrupted_releases FROM run_releases WHERE phase='inspection')
-             CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE status='ready') ready FROM servers)
+             CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE s.status='ready') ready,
+                         count(*) FILTER (WHERE s.status='ready' AND
+                            (h.disk_available_bytes IS NULL OR h.disk_available_bytes<0)) disk_unknown,
+                         count(*) FILTER (WHERE s.status='ready' AND h.disk_available_bytes>=0 AND
+                            (h.disk_available_bytes<2147483648 OR h.disk_available_bytes*10<h.disk_total_bytes)) disk_low,
+                         count(*) FILTER (WHERE s.status='ready' AND h.disk_available_bytes>=0 AND
+                            h.disk_available_bytes<1073741824) disk_critical,
+                         count(*) FILTER (WHERE s.status='ready' AND
+                            (json_extract(h.workspace_cleanup,'$.failed')=1 OR
+                             json_extract(h.workspace_cleanup,'$.errors')>0)) cleanup_errors
+                         FROM servers s LEFT JOIN probe_history h ON h.status='ready' AND h.id=(
+                            SELECT id FROM probe_history WHERE server_id=s.id ORDER BY id DESC LIMIT 1))
              CROSS JOIN (SELECT coalesce(sum(request_count),0) requests,
                          coalesce(sum(used_input),0) input_tokens, coalesce(sum(used_output),0) output_tokens
                          FROM gateway_tokens)",
@@ -4932,6 +4947,69 @@ mod tests {
             .await,
             Err(StoreError::InvalidTransition(_))
         ));
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disk_alerts_use_only_the_latest_ready_probe() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-disk-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        let gib = 1_i64 << 30;
+        for (id, free, total, cleanup) in [
+            ("critical", 0, None, serde_json::json!({"failed":true})),
+            ("warning", gib, None, serde_json::json!({"errors":3})),
+            (
+                "ratio",
+                2 * gib,
+                Some(20 * gib + 1),
+                serde_json::json!({"errors":0}),
+            ),
+            ("boundary", 2 * gib, Some(20 * gib), serde_json::Value::Null),
+        ] {
+            unprobed_worker(&store, id, 1).await;
+            let node = serde_json::json!({"disk_available_bytes":free,"disk_total_bytes":total,
+                "workspace_cleanup":cleanup});
+            store
+                .record_server_probe(
+                    &store.server(id).await?,
+                    None,
+                    Ok((&node, &serde_json::Value::Null)),
+                )
+                .await?;
+        }
+        unprobed_worker(&store, "missing", 1).await;
+        let s = store.activity_counts().await?;
+        assert_eq!(
+            (
+                s.ready,
+                s.disk_unknown,
+                s.disk_low,
+                s.disk_critical,
+                s.cleanup_errors
+            ),
+            (5, 1, 3, 1, 2)
+        );
+        store
+            .record_server_probe(
+                &store.server("critical").await?,
+                None,
+                Err(ProbeFailure::Timeout),
+            )
+            .await?;
+        isolated_worker(&store, "warning").await;
+        let s = store.activity_counts().await?;
+        assert_eq!(
+            (
+                s.ready,
+                s.disk_unknown,
+                s.disk_low,
+                s.disk_critical,
+                s.cleanup_errors
+            ),
+            (4, 2, 1, 0, 0)
+        );
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

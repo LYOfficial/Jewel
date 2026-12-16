@@ -984,6 +984,15 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   `jewel_server_ready_ratio` divides `jewel_servers_ready` by `jewel_servers`
   using the last recorded status, not a network probe at scrape time. Both
   report `NaN` without a denominator.
+- `jewel_servers_disk_low` counts ready nodes with less than 2 GiB or less
+  than 10% free on the node state filesystem. It includes all nodes counted
+  by `jewel_servers_disk_critical` (less than 1 GiB). Alert immediately on
+  `jewel_servers_disk_critical > 0`. `jewel_servers_disk_unknown` counts ready
+  nodes without a free-space measurement; missing total size only disables
+  the percentage check. `jewel_servers_workspace_cleanup_errors` counts nodes
+  reporting a failed cleanup request or one or more lease errors. These four
+  gauges use only the latest probe record for each ready node. Check readiness
+  separately and inspect probe times in the server pool if polling is disabled.
 - `jewel_releases_retrying` counts managed deployments awaiting recovery.
   `jewel_releases_stalled` counts those with an active five-minute alert,
   including alerts read by an operator. Both are gauges persisted across restarts.

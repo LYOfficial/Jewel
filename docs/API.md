@@ -30,7 +30,7 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 |---|---|---|
 | GET | `/healthz` | Process health JSON |
 | GET | `/readyz` | Reads the Run table via the SQLite pool. Returns `{"status":"ready"}` or HTTP 503 `{"status":"unavailable"}` on error or a two-second timeout. |
-| GET | `/metrics` | Public Prometheus text: [activity, queues, readiness, deployment outcomes and gateway latency and usage](OPERATIONS.md#diagnostics). Returns 503 if the SQLite snapshot fails. |
+| GET | `/metrics` | Public Prometheus text: [activity, queues, readiness, disk pressure, workspace cleanup errors, deployment outcomes and gateway latency and usage](OPERATIONS.md#diagnostics). Returns 503 if the SQLite snapshot fails. |
 | GET | `/api/v1/status` | Build status and `git_ssh`: `null` or `{port,fingerprint}` |
 | GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity, resource lists, the four newest visible `deployments` with full `deploymentCounts`, and `inbox` (first five items with counts, or `null` for automation). |
 | GET | `/api/v1/notifications?page=1&limit=12&unread=false` | Human session. Returns `{total,unread,items}` newest first. One-based page, limit 1–50. Counts cover all currently visible items before pagination and filtering. |

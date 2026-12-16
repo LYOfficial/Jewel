@@ -1028,6 +1028,8 @@ assert values["jewel_jobs_total"]=="27" and values["jewel_deployments_total"]=="
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="3" and values["jewel_server_ready_ratio"]=="1", values
+assert values["jewel_servers_disk_unknown"]==values["jewel_servers_workspace_cleanup_errors"]=="0", values
+assert 0 <= int(values["jewel_servers_disk_critical"]) <= int(values["jewel_servers_disk_low"]) <= 3, values
 assert int(values["jewel_gateway_requests_total"])>0 and int(values["jewel_gateway_input_tokens"])>0, values
 print("Persisted activity totals:",values)'
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'

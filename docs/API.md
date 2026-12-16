@@ -409,7 +409,7 @@ For a PR from `agent/<run_id>` into the same repository's default branch, a `req
 
 ### Event replay
 
-Run events and Job logs use their persisted `sequence` as the SSE `id`, starting at `0`. Use `?after=N` for an exclusive cursor. On reconnect a nonempty `Last-Event-ID` header takes precedence over `after` and must be a nonnegative integer. The server drains historical pages before waiting for new records.
+Run events and Job logs use their persisted `sequence` as the SSE `id`, starting at `0`. Use `?after=N` for an exclusive cursor. On reconnect a nonempty `Last-Event-ID` header takes precedence over `after` and must be a nonnegative integer. The server drains historical pages before waiting for new records. SSE responses send `X-Accel-Buffering: no` and `Cache-Control: private, no-store, no-transform`. Disable response buffering for these routes if your proxy ignores the upstream hint; otherwise the last frame may not arrive until a heartbeat.
 
 The web client advances only after delivering complete, contiguous records. It ignores repeated records, reconnects from the last delivered sequence on gaps, truncation or 45 seconds without data or keep-alives, and retries after 1–30 seconds or immediately when connectivity returns. HTTP 400/401/403/404 stop the subscription. Import progress uses snapshots numbered from 1, not a persisted history of intermediate states.
 

@@ -4675,9 +4675,18 @@ fn replay_stream(store: Store, log: ReplayLog, query: ReplayQuery, headers: Head
             }
         }
     });
-    Sse::new(ReceiverStream::new(receiver))
+    // A buffering reverse proxy can hold the last partial buffer until the
+    // next 15-second heartbeat even when the entire replay is already ready.
+    let mut response = Sse::new(ReceiverStream::new(receiver))
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store, no-transform"),
+    );
+    response
 }
 
 #[derive(Debug, Deserialize)]

@@ -96,6 +96,8 @@ def assert_replay(base, path, expected):
         start = (cursor if cursor is not None else after if after is not None else -1) + 1
         with urlopen(Request(url, headers=headers), timeout=4) as response:
             assert response.headers.get_content_type() == "text/event-stream"
+            assert response.headers['X-Accel-Buffering'] == 'no'
+            assert {'private', 'no-store', 'no-transform'} <= set(response.headers['Cache-Control'].split(', '))
             for item in expected[start:]:
                 fields = {}
                 while True:

@@ -258,16 +258,18 @@ fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
     };
     // A stale cookie can fail on seek, fail on the first read, or land at
     // EOF. Restart once, before charging any entries to this pass.
-    let first = cursor.filter(|&offset| offset != 0).and_then(|offset| {
+    let mut first = None;
+    if let Some(offset) = cursor.filter(|&offset| offset != 0) {
         if entries.seek(offset).is_ok() {
-            if let Some(Ok(entry)) = entries.next() {
-                return Some(Ok(entry));
-            }
+            first = entries.next().and_then(Result::ok);
         }
-        entries.rewind();
-        None
-    });
-    let mut entries = first.into_iter().chain(entries);
+        if first.is_none() {
+            // Some indexed directories still return EOF on the first read
+            // after rewind. Open a fresh stream on the locked inode instead.
+            entries = Dir::read_from(&guard)?;
+        }
+    }
+    let mut entries = first.into_iter().map(Ok).chain(entries);
     let mut scanned = 0;
     while let Some(entry) = entries.next().transpose()? {
         let name = entry.file_name().to_bytes();

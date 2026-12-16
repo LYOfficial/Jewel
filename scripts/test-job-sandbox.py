@@ -146,7 +146,7 @@ def crash_cleanup():
                     if cookie is not None:
                         os.setxattr(marker.parent, key, cookie)
                     result = collect({})['result']
-                    assert result['removed'] == 0 and result['errors'] == 256, result
+                    assert result['removed'] == 0 and result['errors'] == 256, (cookie, result)
                     assert key not in os.listxattr(marker.parent)
         for expected in (256, 14, 256):
             result = collect({})['result']

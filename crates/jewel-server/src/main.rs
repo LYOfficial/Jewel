@@ -314,6 +314,14 @@ async fn serve() -> Result<()> {
             get(workflow_checks::list).post(workflow_checks::dispatch),
         )
         .route(
+            "/api/v1/pull-requests/{id}/checks/watch",
+            get(workflow_checks::watch::get_watch).post(workflow_checks::watch::start),
+        )
+        .route(
+            "/api/v1/pull-requests/{id}/checks/watch/{watch}/stop",
+            post(workflow_checks::watch::stop),
+        )
+        .route(
             "/api/v1/pull-requests/{id}/reviews",
             get(list_reviews).post(create_review),
         )
@@ -525,6 +533,7 @@ async fn serve() -> Result<()> {
     let scheduler_store = store.clone();
     tokio::spawn(async move { job_scheduler(scheduler_store).await });
     tokio::spawn(workflow_checks::scheduler(store.clone()));
+    tokio::spawn(workflow_checks::watch::scheduler(store.clone()));
     tokio::spawn(schedules::scheduler(store.clone()));
     tokio::spawn(pushes::scheduler(store.clone()));
     tokio::spawn(releases::scheduler(store.clone(), relay_rate));

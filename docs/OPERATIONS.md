@@ -533,6 +533,16 @@ together and can start in either order. Expand **Default branch at dispatch**
 jobs to compare their exact checkout with later PR checks. To run without
 these checks, clear the checkbox before dispatching.
 
+On an ordinary PR, open **Repository checks**, select a target workflow in
+**Automatic checks on updates** and choose a Run for its logs. Select **Enable
+automatic checks**. The scheduler checks the latest source and target heads,
+even after a restart. A matching manual batch is reused. Check the PR again
+after refreshing a stale diff; the displayed jobs refer only to that pair.
+If the definition changes, inspect it before stopping and re-enabling the
+watch. For missing branches, use the [watch endpoint](API.md#ordinary-pr-watches)
+to inspect or stop it. Audit events `pr_watch.enabled`, `pr_watch.scan`,
+`pr_watch.stopped` and `pr_watch.removed` record its lifecycle.
+
 To check the merged result, commit a workflow with `on: jewel.merged` to
 the default branch **before** the change to test. As a superadmin, enable
 post-merge checks when dispatching the agent. Open the Run's workflow jobs

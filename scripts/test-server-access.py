@@ -808,9 +808,15 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     foreign = api('tasks', dict(owner='bob', repository='demo', title='Private check'), manager, 201)['id']
     other = api(f'tasks/{foreign}/runs', {}, manager, 201)['id']
     request = dict(body, run_id=record)
+    watch = route + '/watch'
     api(route, body, user, 409)
     for token in (manager, user, fixture['STATIC']):
         api(route, request, token, 403)
+        api(watch, request, token, 403)
+    api(watch, token=fixture['STATIC'], status=403)
+    api(watch, dict(request, run_id=other), admin, 403)
+    api(alternate_route + '/watch', request, admin, 403)
+    api(path + '/watch', request, admin, 409)
     api(route, dict(body, run_id=other), admin, 403)
     api(alternate_route, request, admin, 403)
     assert api(alternate_route, token=admin)['dispatch'] == 'unlinked'
@@ -819,6 +825,11 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     api(route, dict(body, run_id=other), user, 403)
     api(route, dict(request, runner_server_id='missing'), user, 403)
     api(route, dict(request, source_oid=source), user, 409)
+    api(watch, dict(request, source_oid=source), user, 409)
+    api(watch, dict(request, target_oid=source), user, 409)
+    api(watch, dict(request, runner_server_id='missing'), user, 422)
+    api(watch, dict(request, actor=alice), user, 422)
+    api(watch, dict(request, path='health.py'), user, 409)
     preview = api(route, token=user)
     assert preview['dispatch'] == 'select_run' and not preview['items']
     assert record in [r['id'] for r in preview['runs']] and other not in str(preview)
@@ -832,6 +843,16 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
         expect(panel.get_by_text(messages['checkRunHint'])).to_be_visible()
         chooser = panel.get_by_role('combobox', name=messages['checkRunLabel'])
         expect(chooser).to_have_value('')
+        subscription = panel.get_by_role('combobox', name=messages['prWatchLabel'])
+        expect(subscription).to_have_value('')
+        subscription.select_option(ci)
+        enable = panel.get_by_role('button', name=messages['prWatchStart'])
+        expect(enable).to_be_disabled()
+        if width <= 820:
+            for control in (enable, subscription, chooser, panel.get_by_role('button', name=messages['startCheck'])):
+                box = control.bounding_box()
+                assert box['height'] >= 44 and box['x'] >= 0 and box['x'] + box['width'] <= width, (lang, width, box)
+        subscription.select_option('')
         assert page.locator('.j-review-actions').evaluate('''bar => {
             const bounds = bar.getBoundingClientRect();
             return [...bar.querySelectorAll('button')].every(button => {
@@ -863,11 +884,96 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     back.click()
     expect(links).to_have_count(3)
+    subscription.select_option(ci)
+    chooser.select_option(record)
+    receipts = []
+
+    def lose_subscription(route):
+        response = route.fetch()
+        receipts.append((route.request.post_data_json, response.status, response.json()))
+        route.abort()
+
+    page.route(base + '/api/v1/' + watch, lose_subscription, times=1)
+    enable.click()
+    stop = panel.get_by_role('button', name=m['prWatchStop'])
+    expect(stop).to_be_enabled(timeout=10000)
+    assert len(receipts) == 1 and receipts[0][:2] == (request, 201), receipts
+    saved = receipts[0][2]
+    assert 'actor' not in saved and 'delegated_by' not in saved
+    assert saved['digest'] == hashlib.sha256(subprocess.check_output(['git', '-C', work, 'show', target + ':' + ci])).hexdigest()
+    assert stop.bounding_box()['height'] >= 44
+    api(watch, request, admin, 409)
+    stop_url = watch + '/' + saved['id'] + '/stop'
+    api(stop_url, {}, fixture['STATIC'], 403)
+    api(stop_url, {}, manager, 403)
+
+    def scanned(outcome, head=None, into=None):
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+            db.execute('UPDATE pr_watches SET due=0 WHERE pr_id=? AND due IS NOT NULL', (ordinary,))
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            value = api(watch, token=user)['watch']
+            if value and value['outcome'] == outcome and (not head or value['source_oid'] == head) and (
+                    not into or value['target_oid'] == into):
+                return value
+            time.sleep(.1)
+        raise TimeoutError((outcome, value))
+
+    scanned('existing', request['source_oid'], target)
+    assert len(api(route, token=user)['items']) == 3
+    git('commit', '--allow-empty', '-qm', 'ordinary source update')
+    head = git('rev-parse', 'HEAD')
+    git('push', '-q', repo, 'HEAD:refs/heads/feature/ordinary')
+    scanned('queued', head, target)
+    latest = api(route + '?results_only=true', token=user)
+    assert len(latest['items']) == 3 and latest['watch']['id'] == saved['id']
+    first = api('jobs/' + latest['items'][0]['job_id'], token=user)
+    assert first['trust_level'] == 'presubmit' and first['run_id'] == record
+    assert json.loads(first['commands'])[1] == ['git', 'checkout', '--detach', head]
+    api(route, dict(request, source_oid=head), user, 409)
+    git('checkout', '-q', '--detach', target)
+    git('commit', '--allow-empty', '-qm', 'ordinary target update')
+    into = git('rev-parse', 'HEAD')
+    git('push', '-q', repo, 'HEAD:refs/heads/main')
+    scanned('queued', head, into)
+    assert len(api(route, token=user)['items']) == 3
+    assert api(f'runs/{record}', token=user)['state'] == 'Created'
+    assert api(f'pull-requests/{ordinary}/merge-pool', token=admin)['run_id'] is None
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        assert db.execute('SELECT count(*),count(DISTINCT graph_id) FROM jobs WHERE run_id=? AND delegated_by=?',
+                          (record, alice)).fetchone() == (9, 3)
+    (work / ci).write_text(workflow + '\n# changed\n', encoding='utf8')
+    git('commit', '-qam', 'new definition needs explicit approval')
+    git('push', '-q', repo, 'HEAD:refs/heads/main')
+    assert scanned('changed')['due'] is None
+    assert not api(route, token=user)['items']
+    page.reload()
+    expect(panel.get_by_text(m['prWatchPaused'])).to_be_visible()
+    stop.click()
+    expect(subscription).to_be_enabled()
+    api(stop_url, {}, admin, 404)
+    git('revert', '--no-edit', 'HEAD')
+    git('push', '-q', repo, 'HEAD:refs/heads/main')
+    target = body['target_oid'] = git('rev-parse', 'HEAD')
+    git('checkout', '-q', '--detach', request['source_oid'])
+    filtered = api(watch, dict(request, source_oid=head, target_oid=target, path='.github/workflows/docs.yml'), user, 201)
+    assert filtered['id'] != saved['id']
+    api(stop_url, {}, admin, 404)
+    scanned('filtered', head, target)
+    page.reload()
+    expect(stop).to_be_enabled()
+    expect(links).to_have_count(0)
+    api(route, dict(request, source_oid=head, target_oid=target), user, 201)
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(links).to_have_count(3)
     api(permissions, grant(alice), admin)
+    assert api(watch, token=admin)['watch'] is None
     expect(panel.get_by_text(m['checksForbidden'])).to_be_visible(timeout=8000)
     expect(links).to_have_count(0)
     print('Ordinary PR: explicit same-repository Run, exact pins, no agent binding, trilingual UI and revocation OK')
     api(permissions, grant(alice, can_use=True), admin)
+    assert api(watch, token=user)['watch'] is None
+    print('Ordinary PR watch: lost receipt, deduplication, both heads, digest pause, mobile stop and final grant removal OK')
     auto = api(f'tasks/{task}/runs', {}, user, 201)['id']
     dispatch = f'runs/{auto}/dispatch'
     for invalid in [dict(auto_checks='true'), dict(auto_checks=True, actor=alice), dict(post_merge_checks=1)]:

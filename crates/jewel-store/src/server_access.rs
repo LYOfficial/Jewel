@@ -332,6 +332,9 @@ impl Store {
                 .await?;
         }
         if !grant.can_use {
+            sqlx::query("DELETE FROM pr_watches WHERE delegated_by=?1 AND NOT EXISTS(
+                SELECT 1 FROM authorized_run_servers a WHERE a.run_id=pr_watches.run_id AND a.user_id=?1 AND a.can_use)")
+                .bind(user).execute(&mut *tx).await?;
             // Invalidate the attempt in this transaction. A rapid re-grant must
             // never revive an old checkout token, lease or pending Git publish.
             sqlx::query(

@@ -342,6 +342,16 @@ The entire graph, check bindings and `workflow.requested` audit commit together.
 
 `pull_request.paths` considers the diff from the unique merge base to the source, including deletions and both sides of a rename. Patterns are anchored at the repository root and case sensitive: `*` stays within one component, `**` as a whole component matches zero or more components. The last matching rule wins separately per file; `!` excludes. At least one file must remain included. Supply 1–64 patterns, at least one positive, each up to 256 bytes after `!`. `push` accepts the same filter syntax. `workflow_dispatch`, `jewel.merged` and `jewel.run` accept no parameters. Unknown options are rejected.
 
+### Ordinary PR watches
+
+`POST /api/v1/pull-requests/{id}/checks/watch` takes exactly `{run_id,path,source_oid,target_oid}` and returns the new watch (201). Use the same human identity, same-repository history destination and current pair required for manual ordinary checks. The PR must be open, local, from a non-`agent/` branch and target the default branch. Select one valid target `pull_request` definition; an initially filtered path is allowed. No implicit subscriptions. Stale previews, duplicate watches and the 32-watch per actor limit return 409. Only one watch per PR, including paused watches.
+
+`GET` on the same URL returns `{watch}` without reading Git, even if a branch disappears. The watch is visible to its creator and human superadmins, otherwise null within the caller's namespace. `dispatch: select_run` includes this field in both full and results-only check responses. A watch contains `id,pr_id,run_id,path,digest,source_branch,target_branch,source_oid,target_oid,outcome,due,failures`. The digest pins the target definition (SHA-256). The nullable pair describes the last processed revision, not necessarily today's branch tips. On a lost POST response, reread before taking another action.
+
+The first scan is due immediately, subsequent ones about 15 seconds after processing. Only the latest observed pair is checked; intermediate updates can coalesce, including during downtime. `queued`, `existing` (including a manual batch) and `filtered` advance the cursor; the check graph, cursor and scan audit commit atomically. These are secret-free advisory checks. Read `items` for job outcomes. Moving tips during planning prompt a fresh scan; temporary Git failures retry at 1, 2, 4, 8 and 16 seconds. `due` is a Unix timestamp or null for a paused watch (`changed`, `limit_exceeded`, `ineligible` or `unavailable`).
+
+`POST /api/v1/pull-requests/{id}/checks/watch/{watch_id}/stop` by the creator or a human superadmin returns `{stopped:true}`; a stale ID returns 404. Stop and re-enable to approve a new definition. Closing the PR, changing the actor's role or removing their last worker grant removes the subscription. Stopping discards unfinished scans and preserves already queued jobs under their existing access controls.
+
 ### Push checks
 
 Only signed-in human superadmins can manage these subscriptions. They are disabled by default. A Run holds the results even after it ends.

@@ -5005,14 +5005,14 @@ function PullRequestPage({
               )}
             </div>
           </div>
-          {diff && (
+          {(diff || (diffError && open && !pr.source_branch.startsWith("agent/") && pullRequestId)) && (
             <Suspense fallback={<p className="j-muted p-4 text-sm">{tr("loadingDetails")}</p>}>
               <RepositoryChecks
-                key={`${pr.id}:${diff.source_oid}:${diff.target_oid}:${pr.state}`}
+                key={`${pr.id}:${diff?.source_oid}:${diff?.target_oid}:${pr.state}`}
                 api={api}
                 id={pr.id}
-                source={diff.source_oid}
-                target={diff.target_oid}
+                source={diff?.source_oid ?? ""}
+                target={diff?.target_oid ?? ""}
                 locked={busy || editing}
                 refreshDiff={() => {
                   void reload(pr.id);

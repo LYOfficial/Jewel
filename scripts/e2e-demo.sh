@@ -686,6 +686,40 @@ api_curl -fsS "$ordinary_api/checks?results_only=true" | python3 -c 'import json
 rows=json.load(sys.stdin)["items"]; assert len(rows)==3 and all(j["state"]=="succeeded" and j["run_id"]==sys.argv[1] for j in rows)' "$run_id"
 echo 'Ordinary PR: pinned SSH checks, explicit Run history and no merge-pool binding OK'
 
+# Watching the already checked pair must not duplicate it. Advance only the
+# source, then stop the subscription while its new graph is still runnable.
+watch_api="$ordinary_api/checks/watch"
+watch_id=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d "$ordinary_body" "$watch_api" | json_field '["id"]')
+i=0
+while :; do
+  outcome=$(curl -fsS -H "Authorization: Bearer $session" "$watch_api" | json_field '["watch"]["outcome"]')
+  [ "$outcome" != existing ] || break
+  i=$((i + 1)); [ "$i" -lt 30 ] || fail "${LINENO:-1}"
+  sleep 1
+done
+watched_oid=$(git -C "$demo_dir" -c user.name=Demo -c user.email=demo@localhost commit-tree "$pr_tree" -p "$ordinary_oid" -m 'Resample ordinary PR')
+demo_git push -q "$git_url" "$watched_oid:refs/heads/ci/health"
+i=0
+while :; do
+  jobs=$(curl -fsS -H "Authorization: Bearer $session" "$ordinary_api/checks?results_only=true" | python3 -c 'import json,sys
+v=json.load(sys.stdin); w=v["watch"]; rows=v["items"]
+if rows and w["outcome"]=="queued":
+    assert len(rows)==3 and all(j["run_id"]==sys.argv[1] for j in rows)
+    assert w["source_oid"]==v["source_oid"]==sys.argv[2] and w["target_oid"]==v["target_oid"]==sys.argv[3]
+    print(json.dumps(dict(items=[dict(id=j["job_id"]) for j in rows])))' "$run_id" "$watched_oid" "$revision")
+  [ -z "$jobs" ] || break
+  i=$((i + 1)); [ "$i" -lt 40 ] || fail "${LINENO:-1}"
+  sleep 1
+done
+curl -fsS -X POST -H "Authorization: Bearer $session" "$watch_api/$watch_id/stop" | grep -q '"stopped":true'
+for index in 0 1 2; do
+  wait_job "$index"
+  api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+out="".join(x["content"] for x in json.load(sys.stdin)["items"])
+assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out and "sandbox-verified" in out),out' "$watched_oid" "$index"
+done
+echo 'Ordinary PR watch: no duplicate, new head, pinned SSH matrix and dependent report after stop OK'
+
 postsubmit=$(python3 - "$revision" "$worker_id" <<'PY'
 import json, sys
 workflow = '''name: Postsubmit
@@ -919,7 +953,7 @@ PY
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
 assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
-assert values["jewel_jobs_total"]=="24" and values["jewel_deployments_total"]=="2", values
+assert values["jewel_jobs_total"]=="27" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
 assert values["jewel_servers_ready"]=="3" and values["jewel_server_ready_ratio"]=="1", values

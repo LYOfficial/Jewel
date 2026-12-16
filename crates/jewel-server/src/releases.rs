@@ -490,7 +490,8 @@ async fn transfer(
     deployment: &DeploymentRecord,
     binding: &ManagedRelease,
     rate: relay::Rate,
-) -> Result<DeployPlanRequest> {
+    control: &proxy::Control,
+) -> Result<(DeployPlanRequest, Option<proxy::ReleaseCheck>)> {
     let task = store.task_for_run(&binding.run_id).await?;
     let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
         .map_err(|_| anyhow::anyhow!("repository unavailable"))?;
@@ -504,6 +505,8 @@ async fn transfer(
         !config.require_approval || binding.require_approval,
         "repository requires approval; bind a new run"
     );
+    let verification =
+        proxy::ReleaseCheck::prepare(store, control, &deployment.server_id, &config).await?;
     let mut request = DeployPlanRequest {
         deployment_id: deployment.id.clone(),
         plan: DeploymentPlan {
@@ -523,7 +526,9 @@ async fn transfer(
     };
     jewel_node::validate_deployment_plan(&request).map_err(anyhow::Error::msg)?;
     let git_build = binding.transport == "git-build";
-    let retention = require_deployment_capabilities(session, &request.plan, git_build).await?;
+    let retention =
+        require_deployment_capabilities(session, &request.plan, git_build, verification.is_some())
+            .await?;
     let data = timeout(
         Duration::from_secs(30),
         archive(repo.clone(), &deployment.revision),
@@ -571,7 +576,7 @@ async fn transfer(
             deployment.rollback_revision.clone().unwrap_or_default(),
         );
     }
-    Ok(request)
+    Ok((request, verification))
 }
 
 fn checked(response: jewel_node::RpcResponse, failure: &'static str) -> Result<serde_json::Value> {
@@ -697,7 +702,27 @@ async fn send_missing(
     Ok(())
 }
 
-async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> Result<()> {
+fn checked_journal(
+    response: jewel_node::RpcResponse,
+    deployment: &DeploymentRecord,
+) -> Result<DeploymentJournal> {
+    let journal: DeploymentJournal =
+        serde_json::from_value(checked(response, "no deployment journal")?)?;
+    anyhow::ensure!(
+        journal.deployment_id == deployment.id
+            && journal.plan_id == format!("release-{}", deployment.id)
+            && journal.revision == deployment.revision,
+        "deployment journal identity mismatch"
+    );
+    Ok(journal)
+}
+
+async fn process(
+    store: &Store,
+    binding: &ManagedRelease,
+    rate: relay::Rate,
+    control: &proxy::Control,
+) -> Result<()> {
     let id = binding
         .deployment_id
         .as_deref()
@@ -718,6 +743,8 @@ async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> 
     let (deployment, _, mut session) = deployment_node_session(store, id)
         .await
         .map_err(|_| anyhow::anyhow!("SSH target unavailable"))?;
+    let mut verification = None;
+    let mut deadline = Duration::from_secs(30);
     let request = if binding.phase == "executing" {
         // A lost response is ambiguous. Never repeat a switch or a rollback.
         RpcRequest {
@@ -726,19 +753,24 @@ async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> 
             params: json!({"deployment_id":id,"plan_id":format!("release-{id}"),"revision":deployment.revision}),
         }
     } else {
-        let plan = match transfer(store, &mut session, &deployment, binding, rate).await {
-            Ok(plan) => plan,
-            Err(error) => {
-                if error.is::<jewel_ssh::SshClientError>() {
-                    return Err(error);
+        let (plan, check) =
+            match transfer(store, &mut session, &deployment, binding, rate, control).await {
+                Ok(plan) => plan,
+                Err(error) => {
+                    if error.is::<jewel_ssh::SshClientError>() {
+                        return Err(error);
+                    }
+                    store
+                        .finish_release(id, ReleaseOutcome::Failed, &error.to_string())
+                        .await?;
+                    return Ok(());
                 }
-                store
-                    .finish_release(id, ReleaseOutcome::Failed, &error.to_string())
-                    .await?;
-                return Ok(());
-            }
-        };
-        if let Err(error) = store.start_release_plan(id).await {
+            };
+        let pins = check
+            .as_ref()
+            .map(proxy::ReleaseCheck::generations)
+            .unwrap_or_default();
+        if let Err(error) = store.start_release_plan(id, &pins).await {
             if let StoreError::InvalidTransition(reason) = error {
                 store
                     .finish_release(id, ReleaseOutcome::Failed, &reason)
@@ -747,22 +779,64 @@ async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> 
             }
             return Err(error.into());
         }
+        verification = check;
+        if verification.is_some() {
+            deadline = Duration::from_secs(plan.plan.timeout_seconds.unwrap_or(1800) + 30);
+        }
         RpcRequest {
             id: 1000,
-            method: "deploy.plan".into(),
+            method: if verification.is_some() {
+                "deploy.proxy_plan"
+            } else {
+                "deploy.plan"
+            }
+            .into(),
             params: json!(plan),
         }
     };
-    let response = session.request(request).await?;
-    let journal: DeploymentJournal =
-        serde_json::from_value(response.result.context("no deployment journal")?)?;
-    anyhow::ensure!(
-        journal.deployment_id == id
-            && journal.plan_id == format!("release-{id}")
-            && journal.revision == deployment.revision,
-        "deployment journal identity mismatch"
-    );
-    if journal.needs_inspection() {
+    let proxy_required = binding.proxy_required || verification.is_some();
+    // Renew independently: opening a second SSH connection must not block a
+    // verdict that just arrived on the first one.
+    let renew = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            if store.release_authorized(id).await? {
+                let (_, _, mut other) = deployment_node_session(store, id)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("SSH target unavailable"))?;
+                let renewal = other
+                    .request(RpcRequest {
+                        id: 2,
+                        method: "deploy.renew".into(),
+                        params: json!({"deployment_id":id,"lease_seconds":300}),
+                    })
+                    .await?;
+                checked_journal(renewal, &deployment)?;
+                let _ = other.close().await;
+            }
+        }
+    };
+    let response = tokio::select! {
+        result = session.request_paced(request, deadline, None) => result?,
+        result = renew, if verification.is_some() => return result,
+    };
+    let mut journal = checked_journal(response, &deployment)?;
+    if let Some(check) = verification {
+        if journal.state == "running"
+            && journal.pending_action == Some(jewel_node::PendingAction::VerifyProxy)
+        {
+            let passed = check.verify(id).await;
+            let verdict = session.request(RpcRequest {
+                id: 1001,
+                method: "deploy.proxy_result".into(),
+                params: json!({"deployment_id":id,"plan_id":journal.plan_id,"revision":journal.revision,"passed":passed}),
+            }).await?;
+            journal = checked_journal(verdict, &deployment)?;
+        }
+    }
+    if journal.needs_inspection()
+        || (proxy_required && journal.state == "succeeded" && journal.proxy_verified != Some(true))
+    {
         let _ = session.close().await;
         store
             .hold_interrupted_release(
@@ -775,7 +849,7 @@ async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> 
     }
     // Reconnects use a new channel. Only renew a matching, still running plan;
     // an expired lease cannot be revived by a late response.
-    if journal.state == "running" {
+    if journal.state == "running" && store.release_authorized(id).await? {
         let response = session
             .request(RpcRequest {
                 id: 2,
@@ -783,7 +857,7 @@ async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> 
                 params: json!({"deployment_id":id,"lease_seconds":300}),
             })
             .await?;
-        anyhow::ensure!(response.error.is_none(), "deployment renewal rejected");
+        checked_journal(response, &deployment)?;
     }
     let _ = session.close().await;
     let outcome = match journal.state.as_str() {
@@ -819,10 +893,13 @@ async fn process(store: &Store, binding: &ManagedRelease, rate: relay::Rate) -> 
             journal.failure_phase.as_deref() == Some("deploy"),
         )
         .await?;
+    if outcome == ReleaseOutcome::Healthy {
+        proxy::notify_promotion(control);
+    }
     Ok(())
 }
 
-pub(super) async fn scheduler(store: Store, rate: relay::Rate) {
+pub(super) async fn scheduler(store: Store, rate: relay::Rate, control: proxy::Control) {
     let holder = uuid::Uuid::now_v7().to_string();
     let mut active = HashMap::<String, tokio::task::JoinHandle<()>>::new();
     let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -844,11 +921,12 @@ pub(super) async fn scheduler(store: Store, rate: relay::Rate) {
                 continue;
             }
             let store = store.clone();
+            let control = control.clone();
             active.insert(
                 binding.server_id.clone(),
                 tokio::spawn(async move {
                     let run = &binding.run_id;
-                    if let Err(error) = process(&store, &binding, rate).await {
+                    if let Err(error) = process(&store, &binding, rate, &control).await {
                         tracing::warn!(%run,%error,"release pending reconciliation");
                         if let Some(id) = &binding.deployment_id {
                             if let Err(error) = store.defer_release(id).await {

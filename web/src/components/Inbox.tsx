@@ -98,11 +98,19 @@ export function useInbox(api: Api, initial: Inbox | null, open: boolean) {
   };
 }
 
+const serverLabels = {
+  disk_low: "diskLow",
+  disk_critical: "diskCritical",
+  cleanup_error: "inboxCleanup",
+  artifact_low: "quotaLow",
+  artifact_full: "quotaFull",
+} as const;
+
 export function InboxLink({ item, onOpen }: { item: Item; onOpen: () => void }) {
   const { tr, term, time } = useLanguage();
   const label =
     item.kind === "server"
-      ? tr(item.state === "disk_low" ? "diskLow" : item.state === "disk_critical" ? "diskCritical" : "inboxCleanup")
+      ? tr(Object.hasOwn(serverLabels, item.state) ? serverLabels[item.state as keyof typeof serverLabels] : "nodeDisk")
       : item.kind === "review"
         ? tr("inboxReview")
         : item.kind === "signature"

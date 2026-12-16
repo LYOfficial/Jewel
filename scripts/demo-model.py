@@ -125,6 +125,13 @@ def respond(messages):
         if prompt.startswith("Failure task\n"):
             assert '"version": 1' in result and 'send_response(200)' in result
             return call("edit", path="health.py", old="send_response(200)", new="send_response(503)")
+        forwarded = 'send_response(503 if self.headers.get("X-Forwarded-Host") == "app.test" else 200)'
+        if prompt.startswith('Proxy failure\n'):
+            assert 'send_response(503)' in result
+            return call('edit', path='health.py', old='send_response(503)', new=forwarded)
+        if prompt.startswith('Proxy recovery\n'):
+            assert forwarded in result
+            return call('edit', path='health.py', old=forwarded, new='send_response(200)')
         if "add a version test" in prompt:
             assert '"version": 1' in result
             return call("write", path="test_health.py", content=(
@@ -204,7 +211,7 @@ class Provider(BaseHTTPRequestHandler):
                 output = 350
             else:
                 message = respond(messages)
-            if data['messages'][1]['content'].startswith(('Runtime harness\n', 'Role: tester.')):
+            if prompt.startswith(('Runtime harness\n', 'Role: tester.', 'Proxy failure\n', 'Proxy recovery\n')):
                 assert data['tools'] and 'Read before editing' in data['messages'][0]['content']
                 assert any(t['function']['name'] == 'edit' for t in data['tools'])
             else:

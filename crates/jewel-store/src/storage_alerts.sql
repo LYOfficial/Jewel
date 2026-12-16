@@ -34,3 +34,33 @@ END;
 INSERT INTO notification_items(kind,resource,created_at)
     SELECT kind,resource,checked_at FROM storage_alerts_v1 WHERE true
     ON CONFLICT(kind,resource) DO NOTHING;
+
+-- Upgrade independently of the existing disk triggers. A busy inventory is
+-- unknown, not a recovery: hide the occurrence but preserve its read receipts.
+CREATE VIEW IF NOT EXISTS artifact_pressure_v1 AS
+SELECT id,checked_at,
+    CASE WHEN typeof(cap)!='integer' OR cap<=0 OR typeof(used)!='integer' OR used<0 THEN 'unknown'
+         WHEN used>=cap THEN 'artifact_full'
+         WHEN used*10>=cap*9 THEN 'artifact_low'
+         ELSE 'ok' END AS level
+FROM (SELECT s.id,h.checked_at,json_extract(h.artifact_quota,'$.limit_bytes') AS cap,
+             json_extract(h.artifact_quota,'$.used_bytes') AS used
+      FROM servers s LEFT JOIN probe_history h ON h.status='ready' AND h.id=(
+          SELECT id FROM probe_history WHERE server_id=s.id ORDER BY id DESC LIMIT 1)
+      WHERE s.status='ready');
+
+CREATE TRIGGER IF NOT EXISTS notify_artifacts_v1 AFTER INSERT ON probe_history WHEN NEW.status='ready' BEGIN
+    DELETE FROM notification_items WHERE resource=NEW.server_id AND kind IN ('artifact_low','artifact_full')
+        AND EXISTS (SELECT 1 FROM artifact_pressure_v1 WHERE id=NEW.server_id AND level NOT IN ('unknown',kind));
+    INSERT INTO notification_items(kind,resource,created_at)
+        SELECT level,id,checked_at FROM artifact_pressure_v1 WHERE id=NEW.server_id AND level IN ('artifact_low','artifact_full')
+        ON CONFLICT(kind,resource) DO NOTHING;
+END;
+
+CREATE TRIGGER IF NOT EXISTS retire_artifacts_v1 AFTER DELETE ON servers BEGIN
+    DELETE FROM notification_items WHERE resource=OLD.id AND kind IN ('artifact_low','artifact_full');
+END;
+
+INSERT INTO notification_items(kind,resource,created_at)
+    SELECT level,id,checked_at FROM artifact_pressure_v1 WHERE level IN ('artifact_low','artifact_full')
+    ON CONFLICT(kind,resource) DO NOTHING;

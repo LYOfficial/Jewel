@@ -15,7 +15,7 @@ use std::{
 
 const INCOMING: u64 = 256 << 20;
 const CACHE: u64 = 512 << 20;
-const ARTIFACTS: u64 = 8 << 30;
+const DEFAULT_ARTIFACTS: u64 = 8 << 30;
 const RESERVE: u64 = 1 << 30;
 const EXPIRE: Duration = Duration::from_secs(24 * 3600);
 const MARKER: &[u8] = b"jewel-git-incoming-v1\n";
@@ -57,15 +57,84 @@ pub(super) fn validate(path: &Path, extensions: &[&str]) -> Result<()> {
     Ok(())
 }
 
+// The SSH node is started per connection. A local file, outside the sandbox
+// and artifact inventory, gives every session the same live policy. Only an
+// absent file selects the default; invalid overrides must never raise a limit.
+fn artifact_limit(root: &Path) -> Result<u64> {
+    let path = root.join("artifact-quota-mib");
+    let Some(meta) = regular(&path)? else {
+        return Ok(DEFAULT_ARTIFACTS);
+    };
+    ensure!(meta.len() <= 12);
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = options.read(true).open(path)?;
+    ensure!(file.metadata()?.is_file());
+    let mut text = String::new();
+    file.take(13).read_to_string(&mut text)?;
+    ensure!(text.len() <= 12);
+    let value = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
+    ensure!(value.bytes().all(|b| b.is_ascii_digit()));
+    let mib = value.parse::<std::num::NonZeroU32>()?;
+    Ok(u64::from(mib.get()) << 20)
+}
+
 fn usage(dir: &Path) -> Result<u64> {
+    inventory(dir, None)
+}
+
+fn inventory(dir: &Path, start: Option<std::time::Instant>) -> Result<u64> {
     let mut total = 0u64;
-    for entry in fs::read_dir(dir)? {
+    for (index, entry) in fs::read_dir(dir)?.enumerate() {
+        if let Some(start) = start {
+            ensure!(index < 16384 && start.elapsed() < Duration::from_millis(250));
+        }
         let path = entry?.path();
         if let Some(meta) = regular(&path)? {
-            total = total.saturating_add(meta.len());
+            total = total.checked_add(meta.len()).ok_or(Full)?;
         }
     }
     Ok(total)
+}
+
+// Never create files or wait on a transfer for an optional probe. Treat an
+// incomplete inventory as unknown, not as zero bytes or a partial sum.
+fn artifact_usage(dir: &Path) -> Result<u64> {
+    match dir.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        result => ensure!(result?.is_dir()),
+    }
+    let lock = dir.join("quota.lock");
+    let guard = if regular(&lock)?.is_some() {
+        let mut options = File::options();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        let file = options.read(true).open(&lock)?;
+        file.try_lock_shared()?;
+        Some(file)
+    } else {
+        None
+    };
+    let used = inventory(dir, Some(std::time::Instant::now()))?;
+    ensure!(guard.is_some() || regular(&lock)?.is_none());
+    Ok(used)
+}
+
+pub(super) fn report(root: &Path) -> crate::ArtifactQuota {
+    crate::ArtifactQuota {
+        limit_bytes: artifact_limit(root).ok(),
+        used_bytes: artifact_usage(&root.join("artifacts")).ok(),
+    }
 }
 
 fn fits(used: u64, growth: u64, limit: u64) -> bool {
@@ -224,7 +293,11 @@ pub(super) fn publish(file: &Path, size: u64) -> Result<File> {
     // replace an old tar but never consume or replace an in-flight .part.
     let replaced = regular(file)?.map_or(0, |meta| meta.len());
     ensure!(
-        fits(usage(dir)?, size.saturating_sub(replaced), ARTIFACTS),
+        fits(
+            usage(dir)?,
+            size.saturating_sub(replaced),
+            artifact_limit(dir.parent().unwrap()).map_err(|_| Full)?
+        ),
         Full
     );
     space(dir, 0)?;
@@ -233,10 +306,6 @@ pub(super) fn publish(file: &Path, size: u64) -> Result<File> {
 
 fn admit(file: &Path, total: u64, prepare: bool, area: Area) -> Result<()> {
     let marker = area.marker();
-    let limit = match area {
-        Area::Incoming => INCOMING,
-        Area::Artifacts | Area::Jobs => ARTIFACTS,
-    };
     let dir = file.parent().unwrap();
     let part = file.with_extension("part");
     let lock = file.with_extension("lock");
@@ -261,6 +330,12 @@ fn admit(file: &Path, total: u64, prepare: bool, area: Area) -> Result<()> {
         return Ok(());
     }
     if !complete {
+        let limit = match area {
+            Area::Incoming => INCOMING,
+            Area::Artifacts | Area::Jobs => {
+                artifact_limit(dir.parent().unwrap()).map_err(|_| Full)?
+            }
+        };
         let mut growth = total.saturating_sub(partial.map_or(0, |m| m.len()));
         if fresh {
             growth += marker.len() as u64;
@@ -358,6 +433,53 @@ pub(super) fn cache_fits(cache: &Path, size: u64) -> Result<bool> {
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[test]
+    fn live_artifact_quota_counts_sidecars_and_rejects_unverified_growth() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let dir = root.join("artifacts");
+        let policy = root.join("artifact-quota-mib");
+        let file = dir.join("a".repeat(64));
+        assert_eq!(report(root).limit_bytes, Some(8 << 30));
+        assert_eq!(report(root).used_bytes, Some(0));
+        assert!(!dir.exists());
+        fs::create_dir(&dir)?;
+        fs::write(&policy, b"1\r\n")?;
+        fs::write(dir.join("rollback"), b"keep")?;
+        File::create(dir.join("reserved"))?.set_len((1 << 20) - 4)?;
+        let sample = report(root);
+        assert_eq!(sample.limit_bytes, Some(1 << 20));
+        assert_eq!(sample.used_bytes, sample.limit_bytes);
+        let lock = artifact_lock(&file)?;
+        assert_eq!(report(root).used_bytes, None);
+        assert!(matches!(
+            admit_job(&file, 1),
+            Err(NodeRequestError::StorageFull)
+        ));
+        drop(lock);
+        for value in ["0", "-1", "4294967296", "1\n2", "", "+1", "1234567890123"] {
+            fs::write(&policy, value)?;
+            assert_eq!(report(root).limit_bytes, None);
+            assert!(matches!(
+                artifact(&file, 1, true),
+                Err(NodeRequestError::StorageFull)
+            ));
+        }
+        assert!(!file.with_extension("lock").exists());
+        assert_eq!(fs::read(dir.join("rollback"))?, b"keep");
+        fs::write(&policy, "4294967295\n")?;
+        assert_eq!(report(root).limit_bytes, Some(u64::from(u32::MAX) << 20));
+        fs::remove_file(&policy)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("rollback"), &policy)?;
+            assert_eq!(report(root).limit_bytes, None);
+            std::os::unix::fs::symlink(&policy, dir.join("foreign"))?;
+            assert_eq!(report(root).used_bytes, None);
+        }
+        Ok(())
+    }
 
     #[test]
     fn artifact_sweep_only_expires_marked_partials_never_published_bytes() -> Result<()> {

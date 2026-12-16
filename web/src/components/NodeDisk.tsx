@@ -5,10 +5,33 @@ export type DiskSample = {
   disk_available_bytes?: number | null;
   disk_total_bytes?: number | null;
   reserve_bytes?: number;
+  artifact_quota?: { used_bytes: number | null; limit_bytes: number | null } | null;
   workspace_cleanup?: { failed: true } | { removed: number; errors: number; pressure: boolean } | null;
 };
 
 const GiB = 2 ** 30;
+
+function ArtifactUsage({ quota }: { quota: NonNullable<DiskSample["artifact_quota"]> }) {
+  const { tr, locale } = useLanguage();
+  const { used_bytes: used, limit_bytes: limit } = quota;
+  if (limit == null || limit <= 0) return <p className="text-[var(--bad)]">{tr("quotaInvalid")}</p>;
+  if (used == null || used < 0) return <p className="text-[var(--muted)]">{tr("quotaUnknown")}</p>;
+  const format = (n: number) => {
+    const unit = n >= GiB ? GiB : n >= 2 ** 20 ? 2 ** 20 : 1024;
+    const value = (n / unit).toLocaleString(locale, { maximumFractionDigits: 2 });
+    return `${value} ${unit === GiB ? "GiB" : unit === 1024 ? "KiB" : "MiB"}`;
+  };
+  const full = used >= limit;
+  const low = used * 10 >= limit * 9;
+  return (
+    <div className="flex flex-wrap justify-between gap-x-2 text-[var(--muted)]">
+      <span>{tr("quotaUsed", format(used), format(limit))}</span>
+      {low && (
+        <b className={full ? "text-[var(--bad)]" : "text-[var(--warn)]"}>{tr(full ? "quotaFull" : "quotaLow")}</b>
+      )}
+    </div>
+  );
+}
 
 export function NodeDisk({ sample, history = false }: { sample: DiskSample; history?: boolean }) {
   const { tr, locale } = useLanguage();
@@ -22,7 +45,7 @@ export function NodeDisk({ sample, history = false }: { sample: DiskSample; hist
   const failed = cleanup && "failed" in cleanup;
   const pressure = cleanup && !failed && cleanup.pressure;
   const format = (n: number) => (n / GiB).toLocaleString(locale, { maximumFractionDigits: 2 });
-  if (!measured && !cleanup) return null;
+  if (!measured && !cleanup && !sample.artifact_quota) return null;
   return (
     <div className="space-y-1 text-xs tabular-nums">
       {measured && (
@@ -59,6 +82,7 @@ export function NodeDisk({ sample, history = false }: { sample: DiskSample; hist
           {tr(critical ? (controller ? "dataReserveLow" : "diskCritical") : low ? "diskLow" : "workspacePressure")}
         </p>
       )}
+      {sample.artifact_quota && <ArtifactUsage quota={sample.artifact_quota} />}
       {cleanup &&
         (failed ? (
           <p className="text-[var(--bad)]">{tr("cleanupFailed")}</p>

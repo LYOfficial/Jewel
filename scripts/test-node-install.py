@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the exact SSH installation command in a private Linux home."""
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def exercise(script, home):
+    env = dict(os.environ, HOME=str(home), PATH=str(home) + ':' + os.environ['PATH'])
+    folder = home / '.jewel/bin'
+    binary = folder / 'jewel-node'
+    old = b'''#!/bin/sh
+read -r request
+printf '%s\\n' '{"id":1,"result":{"pid":1,"status":"ok"}}'
+'''
+    backup = folder / ('jewel-node.backup-' + sha(old))
+    slot = folder / '.jewel-node.stage-v1'
+    stage = slot / 'candidate'
+    pin = folder / '.jewel-upload-v1'
+
+    def install(data, code, previous=old, *, admitted=True):
+        expected = sha(previous) if previous else ''
+        with subprocess.Popen(['sh', '-c', script], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+            p.stdin.write(f'{sha(data)}\n{expected}\n{len(data)}\n'.encode())
+            p.stdin.flush()
+            assert p.stdout.readline() == (b'ready\n' if admitted else b'')
+            assert p.communicate(data if admitted else None, timeout=40)[0] == b''
+            assert p.returncode == code, (p.returncode, code)
+        if admitted or code == 76:
+            assert not slot.exists() and not pin.exists()
+
+    # Inject filesystem readings without filling or mounting a volume.
+    stat = home / 'stat'
+    stat.write_text('''#!/bin/sh
+if test "$1" != -f; then exec /usr/bin/stat "$@"; fi
+if test -e "$HOME/low"; then echo '262144 4096'; exit; fi
+if test -e "$HOME/unknown"; then exit 1; fi
+if test -e "$HOME/drop"; then
+    for candidate in ./.jewel-node.*/candidate; do
+        if test -s "$candidate"; then echo '262143 4096'; exit; fi
+    done
+fi
+echo '262161 4096'
+''')
+    stat.chmod(0o700)
+    for condition in ('unknown', 'low', 'drop'):
+        flag = home / condition
+        flag.touch()
+        install(old, 76, None, admitted=condition == 'drop')
+        assert not binary.exists()
+        flag.unlink()
+    install(old, 0, None)
+    original = binary.stat().st_ino
+    # Kill the installer during a real upload. Its writer inherits the lock
+    # until the SSH input closes, even after the shell has been killed.
+    data = old + b'#' * 65536
+    with subprocess.Popen(['sh', '-c', script], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          start_new_session=True) as p:
+        try:
+            p.stdin.write(f'{sha(data)}\n{sha(old)}\n{len(data)}\n'.encode())
+            p.stdin.flush()
+            assert p.stdout.readline() == b'ready\n'
+            p.stdin.write(data[:32768])
+            p.stdin.flush()
+            deadline = time.monotonic() + 5
+            while stage.stat().st_size == 0:
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            install(data, 75, admitted=False)
+            assert pin.samefile(stage)
+        finally:
+            p.kill()
+            p.wait(timeout=5)
+            p.stdin.close()
+    subprocess.run(['flock', '-w', '5', str(folder), 'true'], check=True)
+    assert stage.samefile(pin) and 0 < stage.stat().st_size < len(data)
+    # Do not clean a replaced name, a symlink, or an unmarked legacy directory.
+    legacy = folder / '.jewel-node.12345678'
+    legacy.mkdir()
+    other = legacy / 'candidate'
+    other.write_bytes(b'unrelated')
+    stage.unlink()
+    stage.symlink_to(other)
+    install(data, 78, admitted=False)
+    assert stage.is_symlink() and other.read_bytes() == b'unrelated'
+    stage.unlink()
+    stage.write_bytes(pin.read_bytes())
+    install(data, 78, admitted=False)
+    assert not stage.samefile(pin)
+    stage.unlink()
+    os.link(pin, stage)
+    (home / 'low').touch()
+    install(data, 76, admitted=False)
+    (home / 'low').unlink()
+    assert other.read_bytes() == b'unrelated' and binary.stat().st_ino == original
+    print('Node install: SIGKILL cleanup before admission, live upload, symlink, inode and legacy protection OK')
+    lock = os.open(folder, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        install(old + b'# busy', 75, admitted=False)
+    finally:
+        os.close(lock)
+    install(old + b'exit 1\n', 74)
+    assert binary.stat().st_ino == original and not backup.exists()
+    broken = old + b'if test "$0" = ./jewel-node; then exit 1; fi\n'
+    install(broken, 77)
+    assert binary.stat().st_ino == original and binary.samefile(backup) and binary.read_bytes() == old
+    # A replacement by another writer, even a byte-identical copy, wins.
+    changed = old + b'''if test "$0" = ./jewel-node; then
+    cp "$0" replacement && mv replacement "$0"
+    exit 1
+fi
+'''
+    install(changed, 78)
+    assert binary.read_bytes() == changed and backup.read_bytes() == old
+    assert not binary.samefile(backup)
+    damaged = b'#!/bin/sh\nexit 1\n'
+    binary.write_bytes(damaged)
+    install(broken, 78, damaged)
+    assert binary.read_bytes() == damaged and backup.read_bytes() == old
+    print('Node install: reserve before and after upload, busy lock, unhealthy exit, rollback and inode drift OK')
+
+
+if __name__ == '__main__':
+    command = Path(sys.argv[1]).read_text() if len(sys.argv) > 1 else sys.stdin.read()
+    with tempfile.TemporaryDirectory() as root:
+        exercise(command, Path(root))

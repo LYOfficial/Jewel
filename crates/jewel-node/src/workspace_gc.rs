@@ -234,23 +234,37 @@ fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
 // The directory cookie is only a scheduling hint, never evidence of ownership.
 // Keep it on the lease directory itself, so replacement resets the position.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
-    use rustix::fs::{fgetxattr, fremovexattr, fsetxattr, Dir, XattrFlags};
-    use rustix::io::Errno;
+fn visit(dir: &Path, inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    const CURSOR: &str = "user.jewel.lease_scan_v1";
     let guard = File::options()
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
         .open(dir)?;
+    visit_file(guard, inspect)
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn visit_file(guard: File, inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
     match guard.try_lock() {
         Ok(()) => (),
         Err(TryLockError::WouldBlock) => return Ok(()),
         Err(TryLockError::Error(e)) => return Err(e),
     }
-    let mut entries = Dir::read_from(&guard)?;
+    // A concurrent fork can retain this open file description until exec.
+    // Unlock explicitly on every return, including early page stops and errors.
+    let result = visit_locked(&guard, inspect);
+    guard.unlock()?;
+    result
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn visit_locked(guard: &File, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
+    use rustix::fs::{fgetxattr, fremovexattr, fsetxattr, Dir, XattrFlags};
+    use rustix::io::Errno;
+    const CURSOR: &str = "user.jewel.lease_scan_v1";
+    let mut entries = Dir::read_from(guard)?;
     let mut buf = [0u8; 8];
-    let cursor = match fgetxattr(&guard, CURSOR, &mut buf) {
+    let cursor = match fgetxattr(guard, CURSOR, &mut buf) {
         Ok(8) => Some(i64::from_le_bytes(buf)),
         Ok(_) | Err(Errno::RANGE) => Some(0),
         Err(Errno::NODATA | Errno::NOTSUP) => None,
@@ -258,24 +272,22 @@ fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
     };
     // A stale cookie can fail on seek, fail on the first read, or land at
     // EOF. Restart once, before charging any entries to this pass.
+    let real_entry = |entry: &rustix::io::Result<rustix::fs::DirEntry>| !matches!(entry, Ok(e) if matches!(e.file_name().to_bytes(), b"." | b".."));
     let mut first = None;
-    if let Some(offset) = cursor.filter(|&offset| offset != 0) {
+    if let Some(offset) = cursor.filter(|&offset| offset > 0 && offset < i64::MAX) {
         if entries.seek(offset).is_ok() {
-            first = entries.next().and_then(Result::ok);
+            first = entries.find(real_entry).and_then(Result::ok);
         }
         if first.is_none() {
             // Some indexed directories still return EOF on the first read
             // after rewind. Open a fresh stream on the locked inode instead.
-            entries = Dir::read_from(&guard)?;
+            entries = Dir::read_from(guard)?;
         }
     }
-    let mut entries = first.into_iter().map(Ok).chain(entries);
+    let mut entries = first.into_iter().map(Ok).chain(entries.filter(real_entry));
     let mut scanned = 0;
     while let Some(entry) = entries.next().transpose()? {
         let name = entry.file_name().to_bytes();
-        if matches!(name, b"." | b"..") {
-            continue;
-        }
         scanned += 1;
         let more = std::str::from_utf8(name).map_or(true, &mut inspect);
         if scanned == SCAN || !more {
@@ -287,7 +299,7 @@ fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
             // Advance even after an early stop: a stream of new expired leases
             // at the front must not starve older entries at the back.
             return match fsetxattr(
-                &guard,
+                guard,
                 CURSOR,
                 &entry.offset().to_le_bytes(),
                 XattrFlags::empty(),
@@ -299,7 +311,7 @@ fn visit(dir: &Path, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
         }
     }
     if cursor.is_some() {
-        fremovexattr(&guard, CURSOR)?;
+        fremovexattr(guard, CURSOR)?;
     }
     Ok(())
 }
@@ -397,6 +409,31 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
+    fn inherited_descriptor_does_not_skip_the_next_sweep() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        File::create_new(dir.join("one"))?;
+        File::create_new(dir.join("two"))?;
+        let guard = File::open(dir)?;
+        // dup has the same flock lifetime as a descriptor inherited by fork.
+        let inherited = guard.try_clone()?;
+        let mut seen = Vec::new();
+        visit_file(guard, |name| {
+            seen.push(name.to_owned());
+            false
+        })?;
+        visit(dir, |name| {
+            seen.push(name.to_owned());
+            true
+        })?;
+        drop(inherited);
+        seen.sort();
+        assert_eq!(seen, ["one", "two"]);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
     fn paged_scan_resumes_across_processes_and_wraps_after_the_last_entry() -> io::Result<()> {
         use std::collections::HashSet;
         let tmp = tempfile::tempdir()?;
@@ -407,6 +444,7 @@ mod tests {
         let guard = File::open(dir)?;
         guard.lock()?;
         visit(dir, |_| panic!("overlapping sweep"))?;
+        guard.unlock()?;
         drop(guard);
         let mut seen = HashSet::new();
         for size in [SCAN, SCAN, 7] {
@@ -442,6 +480,7 @@ mod tests {
             &b"torn"[..],
             &[0; 32],
             &i64::MAX.to_le_bytes(),
+            &(i64::MAX - 1).to_le_bytes(),
             &(-1i64).to_le_bytes(),
         ] {
             fsetxattr(&guard, key, damaged, XattrFlags::empty())?;
@@ -451,7 +490,7 @@ mod tests {
                     count += 1;
                     true
                 })?;
-                assert_eq!(count, SCAN);
+                assert_eq!(count, SCAN, "cookie {damaged:?}");
                 assert_eq!(
                     rustix::fs::fgetxattr(&guard, key, &mut [0; 8]),
                     Err(rustix::io::Errno::NODATA)

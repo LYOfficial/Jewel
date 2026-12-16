@@ -122,59 +122,52 @@ sha256sum jewel-node"#;
     }
 
     /// An absent expected digest means create-only. Updates compare under a
-    /// directory lock after the upload; an open stdio session keeps its inode.
+    /// directory lock held through rollback; an open stdio session keeps its inode.
     pub async fn install(
         self,
         digest: &str,
         binary: Vec<u8>,
         expected: Option<&str>,
     ) -> Result<(), SshClientError> {
-        if !valid_sha256(digest) || expected.is_some_and(|s| !valid_sha256(s) || s == digest) {
+        if !valid_sha256(digest)
+            || expected.is_some_and(|s| !valid_sha256(s) || s == digest)
+            || !(1..=64 * 1024 * 1024).contains(&binary.len())
+        {
             return Err(SshClientError::ResponseMismatch);
         }
-        const INSTALL: &[u8] = br#"set -eu
-umask 077
-cd "$HOME"
-test "$(uname -s)" = Linux
-test ! -L .jewel && test ! -L .jewel/bin || exit 1
-mkdir -p .jewel/bin
-cd .jewel/bin
-IFS= read -r digest
-IFS= read -r expected
-stage=$(mktemp ./.jewel-node.XXXXXXXX)
-trap 'rm -f "$stage" "$stage.old"' EXIT
-cat >"$stage"
-printf '%s  %s\n' "$digest" "$stage" | sha256sum -c - >/dev/null
-chmod 700 "$stage"
-printf '%s\n' '{"id":1,"method":"node.health","params":{}}' | "$stage" | grep -Fq '"status":"ok"' || exit 74
-if test -z "$expected"; then
-    ln -T "$stage" jewel-node || exit 73
-else
-    exec 9<.
-    flock -n 9 || exit 75
-    test ! -L jewel-node && test -f jewel-node && test -x jewel-node || exit 75
-    test "$(stat -c %s jewel-node)" -le 67108864 || exit 75
-    ln -T jewel-node "$stage.old"
-    printf '%s  %s\n' "$expected" "$stage.old" | sha256sum -c - >/dev/null || exit 75
-    backup="jewel-node.backup-$expected"
-    if ! ln -T "$stage.old" "$backup"; then
-        test ! -L "$backup" && test -f "$backup" || exit 75
-        printf '%s  %s\n' "$expected" "$backup" | sha256sum -c - >/dev/null || exit 75
-    fi
-    test ! -L jewel-node && test jewel-node -ef "$stage.old" || exit 75
-    mv -fT "$stage" jewel-node
-fi"#;
+        const INSTALL: &[u8] = include_bytes!("install-node.sh");
         tokio::time::timeout(Duration::from_secs(180), async {
             let channel = self.session.channel_open_session().await?;
             channel.exec(true, INSTALL).await?;
             let (mut reader, writer) = channel.split();
+            writer
+                .data_bytes(Bytes::from(format!(
+                    "{digest}\n{}\n{}\n",
+                    expected.unwrap_or_default(),
+                    binary.len()
+                )))
+                .await?;
+            // Do not send the binary until the directory lock and capacity check
+            // succeed. Otherwise a closed upload channel can hide a remote refusal.
+            let mut ready = b"ready\n".as_slice();
+            while !ready.is_empty() {
+                match reader.wait().await {
+                    Some(ChannelMsg::Data { data }) => {
+                        ready = ready
+                            .strip_prefix(data.as_ref())
+                            .ok_or(SshClientError::ResponseMismatch)?;
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) if exit_status != 0 => {
+                        return Err(SshClientError::RemoteExit(exit_status));
+                    }
+                    Some(
+                        ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::ExitStatus { .. },
+                    )
+                    | None => return Err(SshClientError::ChannelClosed),
+                    _ => {}
+                }
+            }
             let send = async {
-                writer
-                    .data_bytes(Bytes::from(format!(
-                        "{digest}\n{}\n",
-                        expected.unwrap_or_default()
-                    )))
-                    .await?;
                 writer.data_bytes(Bytes::from(binary)).await?;
                 writer.eof().await?;
                 Ok::<(), SshClientError>(())

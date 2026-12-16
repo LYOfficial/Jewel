@@ -219,6 +219,9 @@ fn install_error(error: SshClientError) -> (StatusCode, &'static str) {
         SshClientError::RemoteExit(73) => (StatusCode::CONFLICT, "node_already_exists"),
         SshClientError::RemoteExit(74) => (StatusCode::UNPROCESSABLE_ENTITY, "node_incompatible"),
         SshClientError::RemoteExit(75) => (StatusCode::CONFLICT, "node_update_changed"),
+        SshClientError::RemoteExit(76) => (StatusCode::INSUFFICIENT_STORAGE, "node_storage_full"),
+        SshClientError::RemoteExit(77) => (StatusCode::BAD_GATEWAY, "node_update_rolled_back"),
+        SshClientError::RemoteExit(78) => (StatusCode::CONFLICT, "node_update_inspection"),
         _ => (StatusCode::BAD_GATEWAY, "node_install_failed"),
     }
 }

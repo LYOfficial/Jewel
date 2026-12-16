@@ -10,6 +10,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -1677,6 +1678,40 @@ def check_offline_app(page):
     print('Chrome installability, PNG icons, offline navigation, three locales, no private cache and automatic recovery OK')
 
 
+def check_deferred_login(page, admin, password):
+    api = fixture['api']
+    base = api.__globals__['base']
+    m = messages['zh-CN']
+    # A deployment can retire a deferred chunk while the shell is still open.
+    chunks = ROOT / 'web/dist/_next/static/chunks'
+    panel, = [file.name for file in chunks.glob('*.js') if b'/api/v1/admin/oauth' in file.read_bytes()]
+    url = base + '/_next/static/chunks/' + panel
+    page.route(url, lambda route: route.fulfill(status=404, body=''))
+    page.reload()
+    expect(page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])).to_be_visible(timeout=10000)
+    page.locator('[autocomplete=current-password]').fill(password)
+    page.get_by_role('button', name=m['signIn'], exact=True).click()
+    expect(page.locator('aside nav')).to_be_attached()
+    page.unroute(url)
+    check_logout(page, admin)
+
+    fixture['configure']('github', admin)
+    api('oauth/finish', fixture['begin']('github', admin), admin)
+
+    def redirect(route):
+        params = fixture['authorize'](route.request.url)
+        route.fulfill(status=302, headers={'location': base + '/oauth/github/callback?' + urlencode(params)})
+
+    page.route('https://github.com/login/oauth/authorize**', redirect)
+    page.reload()
+    with page.expect_response(base + '/api/v1/oauth/finish') as finish:
+        page.get_by_role('button', name=m['providerLogin'].format('GitHub')).click()
+    assert finish.value.status == 200
+    expect(page.locator('aside nav')).to_be_attached()
+    assert page.url == base + '/#/' and page.evaluate('sessionStorage.getItem("jewel_oauth_browser")') is None
+    print('Deferred OAuth: password login despite missing chunk, local TLS callback and tab secret removal OK')
+
+
 def check_logout(page, admin):
     api = fixture['api']
     base = api.__globals__['base']
@@ -1712,5 +1747,6 @@ if __name__ == '__main__':
             check_lazy_routes(page)
             check_offline_app(page)
             check_logout(page, admin)
+            check_deferred_login(page, admin, password)
         finally:
             browser.close()

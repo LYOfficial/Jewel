@@ -526,7 +526,7 @@ async fn serve() -> Result<()> {
             2 * 1024 * 1024,
         ))
         .route("/git/{*path}", any(git_dispatch))
-        .layer(axum::Extension(proxy))
+        .layer(axum::Extension(proxy.clone()))
         .layer(axum::Extension(oauth::Flows::default()))
         .layer(CorsLayer::new())
         .layer(axum::middleware::from_fn_with_state(
@@ -543,7 +543,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(workflow_checks::watch::scheduler(store.clone()));
     tokio::spawn(schedules::scheduler(store.clone()));
     tokio::spawn(pushes::scheduler(store.clone()));
-    tokio::spawn(releases::scheduler(store.clone(), relay_rate));
+    tokio::spawn(releases::scheduler(store.clone(), relay_rate, proxy));
     let retention = config::get().relay.archive_retention_days;
     if retention != 0 {
         tokio::spawn(releases::collect_archives(store.clone(), retention));
@@ -4505,13 +4505,15 @@ async fn deployment_node_session(
     let options = enrollment::options(store, &server)
         .await
         .map_err(store_error)?;
-    let session = NodeSession::connect(options).await.map_err(|error| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": error.to_string(), "status": "offline"})),
-        )
-            .into_response()
-    })?;
+    let session = NodeSession::connect_deployment(options)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": error.to_string(), "status": "offline"})),
+            )
+                .into_response()
+        })?;
     Ok((deployment, server, session))
 }
 
@@ -4633,6 +4635,7 @@ async fn require_deployment_capabilities(
     session: &mut NodeSession,
     plan: &DeploymentPlan,
     git_build: bool,
+    proxy_verify: bool,
 ) -> Result<bool> {
     let info = session
         .request(RpcRequest {
@@ -4646,6 +4649,10 @@ async fn require_deployment_capabilities(
         .filter(|_| info.error.is_none())
         .context("node.info failed")?;
     check_deployment_capabilities(plan, &capabilities)?;
+    anyhow::ensure!(
+        !proxy_verify || capabilities["proxy_verify"] == 1,
+        "upgrade jewel-node: proxy verification unavailable"
+    );
     anyhow::ensure!(
         !git_build || capabilities["git_build"] == 1,
         "upgrade jewel-node: git-build unavailable"
@@ -4725,7 +4732,9 @@ async fn execute_deployment(
         )
             .into_response();
     }
-    if let Err(error) = require_deployment_capabilities(&mut session, &request.plan, false).await {
+    if let Err(error) =
+        require_deployment_capabilities(&mut session, &request.plan, false, false).await
+    {
         let _ = session.close().await;
         return (
             StatusCode::CONFLICT,

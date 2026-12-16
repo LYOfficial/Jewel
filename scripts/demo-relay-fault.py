@@ -13,7 +13,7 @@ def main():
         for line in sys.stdin.buffer:
             request = json.loads(line)
             method = request['method']
-            if method in ('deploy.plan', 'deploy.reconcile'):
+            if method in ('deploy.plan', 'deploy.reconcile', 'deploy.proxy_plan', 'deploy.proxy_result'):
                 with (home / 'release-calls').open('a') as log:
                     print(method, file=log)
                 if method == 'deploy.reconcile' and not (home / 'allow-reconcile').exists():
@@ -22,6 +22,9 @@ def main():
             node.stdin.flush()
             reply = node.stdout.readline()
             if not reply:
+                break
+            if method == 'deploy.proxy_result' and (json.loads(reply).get('result') or {}).get('proxy_verified'):
+                (home / 'dropped-verdict').touch()
                 break
             if method == 'job_artifact.upload' and 'receipt' in (json.loads(reply).get('result') or {}):
                 (home / 'dropped-upload').touch()

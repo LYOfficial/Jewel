@@ -11,6 +11,7 @@ services:
       JEWEL_PROXY_ENABLED: '1'
       JEWEL_PROXY_HTTP: 0.0.0.0:5002
       JEWEL_PROXY_HTTPS: 0.0.0.0:8443
+      JEWEL_PROXY_HEALTH_ROOT: /data/demo-root.pem
       JEWEL_PROXY_SUFFIXES: app.test
       JEWEL__PROXY__HSTS_SECONDS: '300'
       JEWEL__PROXY__GLOBAL_RPS: '4000'

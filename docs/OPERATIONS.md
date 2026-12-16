@@ -679,21 +679,36 @@ wrong ELF architectures and files larger than 64 MiB before transfer.
 
 Installation runs as the SSH user and creates `~/.jewel/bin/jewel-node`.
 The host needs compatible runtime libraries, a writable,
-executable home, `mktemp`, `sha256sum`, `grep` and `ln -T`. The installer
-checks SHA-256 and runs `node.health` before publishing the file with mode
-0700. Initial installation never replaces existing files.
+executable home, `flock`, `grep` and GNU coreutils (`id`, `stat`, `head`,
+`timeout`, `sha256sum`, `ln -T` and `mv -T`). Under the installation directory
+lock, the remote command checks that the upload would leave at least 1 GiB
+free before accepting the binary. It checks the byte count, SHA-256, a
+successful `node.health` exit and the remaining space before publication.
+Unknown space blocks installation. Initial installation uses mode 0700 and
+never replaces existing files.
 
 To update, open **Details → Check for node updates** as a manager or super
 administrator. Compare both SHA-256 values: the bundled program may be older
 if the forge was rolled back. **Install bundled version and check capabilities**
-requires confirmation. This operation also needs `flock`, GNU `stat` and
-`mv -T`. Jewel checks the current digest again under a directory lock, keeps
+requires confirmation. Jewel checks the current digest again under the lock, keeps
 the original inode as `~/.jewel/bin/jewel-node.backup-<old SHA-256>` and renames
-the checked upload into place. Existing sessions keep their running binary;
-new sessions use the replacement. Avoid simultaneous manual file changes.
+the checked upload into place. Existing sessions keep their running binary.
+Jewel runs `node.health` again at the final path. If it fails, the installer
+checks both digests and the installed inode before restoring the old inode
+and testing it. `node_update_rolled_back` means that check succeeded;
+`node_update_inspection` requires checking the installed and backup files
+before another update. Avoid simultaneous manual file changes.
 
-If the connection drops or the follow-up probe fails, check the digests and
-capabilities again. A failed probe does not undo a completed replacement.
+If the connection drops or the follow-up capability probe fails, check the
+digests and capabilities again. This separate probe does not undo a completed
+replacement. On the next confirmed install or update the directory lock also
+protects cleanup of an interrupted upload. Before checking free space Jewel
+matches `.jewel-node.stage-v1/candidate` to the external hard link
+`.jewel-upload-v1` in `~/.jewel/bin`. It removes only the known staging names;
+an old executable must still be installed or have a verified backup. If the
+links are incomplete, replaced or unsafe, inspect them manually before retrying
+(`node_update_inspection`). Old random staging directories have no such evidence
+and require manual review. Checking a digest alone never starts cleanup.
 To recover manually, verify the backup against the previous digest, copy it
 to a fresh file in the same directory with mode 0700, rename that file over
 `jewel-node`, and check capabilities. Backups are retained until manually removed.
@@ -875,6 +890,10 @@ Replace the example suffix and address. Use comma-separated lists. A bare suffix
 Add `expose: [{host: api.apps.example.org, port: 8080, tls: true}]` under `deploy` in `.jewel/jewel.yml`. Start the application on `127.0.0.1:8080` on the target. Ports must be 1024–32767 and cannot overlap SSH, 2222, the proxy or forge ports. Complete a managed release, then approve the declaration in **服务器池 → 域名与证书**. The same repository and identical deployment config digest can advance on a successful release. Delete approvals before switching repositories, changing the config or executing a manual plan on that node. Disabling preserves the reservation.
 
 Use a matching PEM chain and private key over HTTPS, or enable HTTP-01 after accepting the CA terms (`JEWEL_ACME_AGREE_TOS=1`). The default `JEWEL_ACME_DIRECTORY` is Let's Encrypt **staging**; those certificates are not publicly trusted. Set the production directory explicitly for production issuance. Forward external TCP 80 and 443 to the ingress; only the demo uses Pebble and `JEWEL_ACME_ROOT`. Check DNS, port 80 and CA connectivity on failure. Renewals start 30 days before expiry, with backoff from five minutes to one day on failure. A still-valid certificate remains in use. Back up the database and master key separately.
+
+For later managed releases, upgrade the deployment node before enabling routes. Use a loopback HTTP health check with the same port as every enabled declaration and an expected 2xx status. After the local check, Jewel sends a GET with the reviewed path to each approved virtual host through the actual proxy listener and SSH backend. This checks Host, SNI and the application certificate, independently of public DNS and any external load balancer. Redirects are rejected. For a private issuer set `proxy.health_root` (`JEWEL_PROXY_HEALTH_ROOT`) to a PEM root certificate readable by Jewel. This trust setting is separate from `acme.root` for the ACME directory.
+
+Allow time and rate-limit capacity for up to 32 hosts, eight requests at a time, six seconds per request and 12 seconds total within the deployment deadline. These requests consume the normal traffic budget. Wait for certificates to be active before releasing. A failed check, changed approval during verification, lost channel before a verdict or expired deadline triggers rollback on the running node. If the executor itself disappears, inspect the target. Reconnection reads the journal without repeating the switch. An approved route still points at the live port during verification, so clients may briefly see the candidate before rollback.
 
 Requests are limited to 2 MiB and 16 concurrent requests per upstream. A 502 indicates an SSH or application connection failure; check the enrolled host key, SSH forwarding policy and application health. A 503 can indicate exhausted capacity; a 504 indicates response headers took over 30 seconds.
 
@@ -1082,6 +1101,12 @@ Except for the gateway histogram, proxy counters and data volume, samples come f
   reporting a failed cleanup request or one or more lease errors. These four
   gauges use only the latest probe record for each ready node. Check readiness
   separately and inspect probe times in the server pool if polling is disabled.
+- `jewel_servers_artifact_quota_low` counts ready nodes at or above 90% of
+  their artifact budget, including `jewel_servers_artifact_quota_full` (100%
+  or more). Investigate full nodes immediately. Check persistent
+  `jewel_servers_artifact_quota_unknown` for old nodes, invalid configuration,
+  busy transfers or incomplete directory scans. These gauges count nodes;
+  they do not expose byte totals or host labels.
 - `jewel_releases_retrying` counts managed deployments awaiting recovery.
   `jewel_releases_stalled` counts those with an active five-minute alert,
   including alerts read by an operator. Both are gauges persisted across restarts.
@@ -1154,7 +1179,7 @@ and lease locks. Preparation and materialization reclaim abandoned ones after
 one hour (one minute with less than 2 GiB free). Unmarked legacy directories
 need manual review.
 
-`~/.jewel/artifacts` has its own 8 GiB budget per upgraded node. Job uploads,
+`~/.jewel/artifacts` has a default 8 GiB budget per upgraded node. Job uploads,
 relay partials, verified archives from both transports and sidecars all count
 by logical size. Linux nodes also check the 1 GiB free-space reserve. A new
 transfer can reclaim up to 16 other marked, unlocked partials idle for at least
@@ -1163,6 +1188,27 @@ can still be reused when the budget is full. Check `du -ah --apparent-size
 ~/.jewel/artifacts` and reconcile active, interrupted and rollback revisions
 before archiving old deployment data. Job retention operates separately.
 Build commands and package managers need their own output and cache limits.
+
+To override the budget, atomically replace `~/.jewel/artifact-quota-mib`
+as the node account. Use a regular file containing one positive decimal MiB
+count (1–4294967295, optional LF or CRLF). For example, for a 4 GiB budget:
+
+```sh
+set -eu
+cd "$HOME/.jewel"
+tmp=$(mktemp .quota.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+printf '%s\n' 4096 > "$tmp"
+mv -T "$tmp" artifact-quota-mib
+```
+
+The next admission reads the new value. Removing the file restores the
+default. A malformed or unreadable file blocks new uploads and publication
+of new archives. Lowering a limit does not evict existing files. A verified
+archive remains reusable. Check the node again to refresh the UI. The probe
+tries a shared lock without waiting, and checks a 16,384-entry and 250 ms
+budget between entries. An incomplete or unsafe inventory is reported as
+unknown; write admission always checks the full inventory for growth.
 
 ### Deployment archive retention
 

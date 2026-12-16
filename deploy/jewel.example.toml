@@ -27,6 +27,8 @@ global_rps = 0
 domain_rps = 0
 # Omit to pass through upstream HSTS. Set 0 to expire it on HTTPS responses.
 # hsts_seconds = 300
+# Optional additional CA for release verification through the local HTTPS proxy.
+# health_root = "/etc/jewel/app-ca.pem"
 
 [acme]
 agree_tos = false

@@ -60,13 +60,14 @@ def exercise(job, verify=False):
         return
     upload = dict(digest=digest, name='report.txt', total_size=len(data), media_type='text/plain',
                   retention_days=7, data=base64.b64encode(data).decode(), complete=True)
-    worker('p.parent.mkdir(exist_ok=True)\nwith p.open("xb") as f: f.truncate(8 << 30)')
+    worker('p.parent.mkdir(exist_ok=True)\nwith p.open("xb") as f: f.truncate(1 << 20)\n'
+           'with (p.parent.parent / "artifact-quota-mib").open("x") as f: f.write("1\\n")')
     try:
         assert api(dict(upload, retention_days=3650), 507)['error'] == 'artifact_storage_full'
         assert not api()['items']
         metrics(0, 0)
     finally:
-        worker('p.unlink()')
+        worker('(p.parent.parent / "artifact-quota-mib").unlink()\np.unlink()')
     first = api(dict(upload, complete=False, data=base64.b64encode(data[:4]).decode()))
     assert first['transfer']['received'] == 4 and not api()['items']
     result = api(dict(upload, offset=4, data=base64.b64encode(data[4:]).decode()))

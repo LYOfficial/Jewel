@@ -294,7 +294,19 @@ pub struct NodeSession {
 
 impl NodeSession {
     pub async fn connect(options: SshConnectOptions) -> Result<Self, SshClientError> {
-        let (session, forward) = authenticate(options, false).await?;
+        Self::open(options, false).await
+    }
+
+    /// A deployment can remain silent for longer than the handshake timeout.
+    /// Keep the channel alive; the caller still bounds each RPC and the lease.
+    pub async fn connect_deployment(options: SshConnectOptions) -> Result<Self, SshClientError> {
+        tokio::time::timeout(options.connect_timeout, Self::open(options, true))
+            .await
+            .map_err(|_| SshClientError::Timeout)?
+    }
+
+    async fn open(options: SshConnectOptions, persistent: bool) -> Result<Self, SshClientError> {
+        let (session, forward) = authenticate(options, persistent).await?;
         let channel = session.channel_open_session().await?;
         channel.exec(true, b"~/.jewel/bin/jewel-node").await?;
         Ok(Self {

@@ -13,10 +13,6 @@ pub(super) enum Handoff {
 }
 
 impl Handoff {
-    pub(super) fn idle(&self) -> bool {
-        matches!(self, Self::Idle)
-    }
-
     pub(super) fn started(&mut self, session: String) {
         *self = Self::Running(session);
     }

@@ -2,13 +2,11 @@
 "use client";
 
 import { createContext, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
-import simplified from "./zh-CN.json";
-import traditional from "./zh-TW.json";
-import english from "./en.json";
+import messages from "./catalog.generated.json";
 
-const catalogs = { "zh-CN": simplified, "zh-TW": traditional, en: english } satisfies Record<string, typeof simplified>;
-type Locale = keyof typeof catalogs;
-export type Message = Exclude<keyof typeof simplified, "terms" | "errors">;
+const columns = { "zh-CN": 0, "zh-TW": 1, en: 2 };
+type Locale = keyof typeof columns;
+export type Message = Exclude<keyof typeof messages, "terms" | "errors">;
 export type Translator = {
   tr: (id: Message, ...values: (string | number | null | undefined)[]) => string;
   term: (code?: string | null) => string;
@@ -31,11 +29,6 @@ function current(): Locale {
 
 export function parseDate(value: string) {
   return new Date(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? value.replace(" ", "T") + "Z" : value);
-}
-
-function translateDiagnostic(locale: Locale, code: string) {
-  const { errors } = catalogs[locale];
-  return Object.hasOwn(errors, code) ? errors[code as keyof typeof errors] : code;
 }
 
 const Context = createContext<Language | null>(null);
@@ -61,7 +54,8 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<Language>(() => {
-    const messages = catalogs[locale];
+    const column = columns[locale];
+    const { errors, terms } = messages;
     const dates = new Intl.DateTimeFormat(locale, {
       month: "numeric",
       day: "numeric",
@@ -70,7 +64,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     });
     return {
       locale,
-      diagnostic: (code) => translateDiagnostic(locale, code),
+      diagnostic: (code) => (Object.hasOwn(errors, code) ? errors[code as keyof typeof errors][column] : code),
       change(next) {
         if (!valid(next)) return;
         document.documentElement.lang = next;
@@ -82,15 +76,15 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
         }
       },
       tr(id, ...values) {
-        return messages[id].replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? "—"));
+        return messages[id][column].replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? "—"));
       },
       term(code) {
         if (!code || typeof code !== "string") return "—";
         // Only translate known codes. Leave resource names, user text and logs intact.
         const [key, ...rest] = /^(repository|organization|personal):/.test(code) ? code.split(":") : [code];
         const normalized = key.toLowerCase();
-        if (!Object.hasOwn(messages.terms, normalized)) return code;
-        const label = messages.terms[normalized as keyof typeof messages.terms];
+        if (!Object.hasOwn(terms, normalized)) return code;
+        const label = terms[normalized as keyof typeof terms][column];
         return rest.length ? `${label} · ${rest.join(":")}` : label;
       },
       time(input) {

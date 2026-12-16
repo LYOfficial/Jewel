@@ -3,7 +3,9 @@
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
+import tempfile
 import time
 
 
@@ -66,7 +68,64 @@ def exercise(shared_budget=False):
     assert not Path(root).exists()
 
 
+def agent_channel(cancel):
+    home = Path.home()
+    node = home / '.jewel/bin/jewel-node'
+    job = 'agent-isolation-' + str(os.getpid())
+    with tempfile.TemporaryDirectory(dir='/tmp') as runtime, socket.socket() as listener, subprocess.Popen(
+            [node], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env=dict(os.environ, TMPDIR=runtime, JEWEL_FIXTURE_MARKER='host-only')) as process:
+        def call(method, reject=False, **params):
+            process.stdin.write(json.dumps(dict(id=1, method=method, params=params)) + '\n')
+            process.stdin.flush()
+            reply = json.loads(process.stdout.readline())
+            assert ('error' in reply) == reject, (method, reply.get('error'))
+            return reply.get('result')
+
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(8)
+        params = dict(job_id=job, attempt=1, gateway_port=listener.getsockname()[1])
+        call('agent.open', reject=True, **dict(params, gateway_port=0))
+        assert call('agent.open', **params) == {'agent_sandbox': 1}
+        roots = list((home / '.jewel/jobs').glob(job + '-1-*'))
+        assert len(roots) == 1
+        for method in ['agent.open', 'workspace.open', 'agent.start', 'exec.start', 'exec.spawn',
+                       'agent.run', 'agent.materialize', 'sandbox.open', 'agent.checkpoint']:
+            call(method, reject=True, argv=['true'], **params)
+        task = dict(run_id=job, gateway_token='fixture', model='fixture', profiles=['jewel-native@1'], repeats=1)
+        call('bench.run', reject=True, model_url='http://localhost', **task)
+        session = call('bench.run', **task)
+        with listener.accept()[0] as gateway:
+            private, = Path(runtime).glob('jewel-runtime-*')
+            assert private.stat().st_mode & 0o777 == 0o700 and (private / 'gateway.sock').is_socket()
+            gateway.settimeout(6)
+            request = b''
+            while b'\r\n\r\n' not in request:
+                chunk = gateway.recv(8192)
+                assert chunk and len(request) < 32768
+                request += chunk
+            assert request.startswith(b'POST /chat HTTP/1.1\r\n')
+            assert b'x-jewel-gateway-token: fixture\r\n' in request.lower()
+            call('exec.cancel', reject=True, session_id='other')
+            call('bench.run', reject=True, **task)
+            call('agent.checkout', reject=True, branch='main', token='unused', base='0'*40)
+            if cancel:
+                assert call('exec.cancel', **session)['stopped']
+                call('workspace.attach', reject=True, takeover_id='lease', **session)
+                call('bench.run', reject=True, **task)
+            process.stdin.close()
+            assert process.wait(timeout=7) == 0
+            while gateway.recv(8192):
+                pass
+        assert not roots[0].exists()
+        assert not private.exists()
+
+
 if __name__ == '__main__':
     exercise()
     exercise(shared_budget=True)
     print('Offline sandbox: clean environment, scoped session, step and shared deadlines, cancel, EOF and cleanup OK')
+    agent_channel(True)
+    agent_channel(False)
+    print('Agent sandbox: fixed gateway, isolated evaluation, channel restrictions, cancel, EOF and cleanup OK')

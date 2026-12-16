@@ -132,6 +132,7 @@
   .j-ed-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  .j-ed-files,
   .j-edit-tree {
     display: none;
   }

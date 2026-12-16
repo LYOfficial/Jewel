@@ -59,9 +59,18 @@ secrets. The offline OAuth and import fixtures check their own credentials.
   and repository visibility. The deployment credential remains instance-wide.
   Both transports hide `refs/jewel/` and block direct changes to an initialized
   default branch and `main`. Hidden refs are not an object confidentiality boundary.
-* Agent tool policy, prompt data filtering, checkpoint redaction and host-key
-  confirmation are separate from workflow job isolation. Treat Agent and
-  deployment commands as running with the SSH account's privileges.
+* Scheduled agents and Harness trials require a verified Linux Bubblewrap
+  sandbox. The dedicated SSH channel accepts one trial or one checkout and
+  agent attempt. Only a node-built `git clone --no-checkout` uses the temporary
+  Git grant. The forge disables it before the node checks the expected HEAD
+  and materializes files offline. Group worktrees share one sandbox, not one
+  sandbox per role. Child patch extraction also runs offline.
+* The Python package is mounted read-only at `/runtime`. A Unix socket there
+  relays to the single SSH loopback forward chosen for this attempt. It is a
+  byte relay, not a URL filter. The forge validates role tokens and Run IDs;
+  the sandbox has no direct external network. Keep the worker account, its
+  system binaries and the node trusted. General node RPC and deployment
+  commands on other channels still run with the SSH account's privileges.
 * All workflow jobs require a successful offline Bubblewrap probe and repeat it
   before setup. A dedicated SSH channel accepts one optional no-checkout clone
   into a fresh directory before any job step. Subsequent commands use separate
@@ -74,6 +83,12 @@ secrets. The offline OAuth and import fixtures check their own credentials.
   scheduling, not OS isolation. Only delegate to people trusted with that account and
   its files, network and socket privileges. Use separate hosts for different
   trust domains. A server manager can grant these rights to others.
+* The optional deployment approval is per Run. It is a separate action from
+  reviewing the PR, but does not require a different person. Only a human
+  superadmin session can decide for the exact target and merge commit. The
+  default branch can require the gate with `deploy.require_approval: true`;
+  a Run can add the gate but cannot remove it. Review changes to this file.
+  This policy applies to managed releases, not standalone administrator plans.
 * Keep deployment nodes separate from job workers. Only the deployment node
   needs access to a Docker socket. The node checks managed labels and container
   identity before changing a resource; trust administrators of that Engine.

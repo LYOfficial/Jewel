@@ -100,7 +100,7 @@ function marks(base: string, doc: Text) {
     removed += lines(original, chunk.fromA, chunk.toA);
     if (ranges.length >= 5000) continue;
     if (chunk.fromB === chunk.toB) ranges.push(deleted.range(doc.lineAt(Math.min(doc.length, chunk.fromB)).from));
-    for (let pos = chunk.fromB; pos < chunk.toB && pos <= doc.length && ranges.length < 5000;) {
+    for (let pos = chunk.fromB; pos < chunk.toB && pos <= doc.length && ranges.length < 5000; ) {
       ranges.push(mark.range(pos));
       pos = doc.lineAt(pos).to + 1;
     }
@@ -120,6 +120,7 @@ type Props = {
   label: string;
   base?: string;
   busy?: boolean;
+  autoFocus?: boolean;
   onChange?: (value: string) => void;
   compact?: boolean;
   preview?: boolean;
@@ -127,7 +128,19 @@ type Props = {
   onStats?: (stats: { added: number; removed: number; precise: boolean }) => void;
 };
 
-export function CodeEditor({ path, text, label, base, busy, onChange, compact, preview, onStats, location }: Props) {
+export function CodeEditor({
+  path,
+  text,
+  label,
+  base,
+  busy,
+  autoFocus,
+  onChange,
+  compact,
+  preview,
+  onStats,
+  location,
+}: Props) {
   const { tr } = useLanguage();
   const container = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView | null>(null);
@@ -165,6 +178,7 @@ export function CodeEditor({ path, text, label, base, busy, onChange, compact, p
       ],
     });
     editor.current = view;
+    if (autoFocus && editable) view.focus();
     void language(path)
       ?.then((extension) => {
         if (editor.current === view) view.dispatch({ effects: lang.reconfigure(extension) });

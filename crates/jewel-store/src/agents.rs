@@ -87,6 +87,15 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         sqlx::query("ALTER TABLE publication_intents ADD COLUMN check_target TEXT").execute(pool).await?;
     }
     sqlx::query(
+        "CREATE VIEW IF NOT EXISTS agent_workers_v1 AS
+         SELECT s.* FROM servers s JOIN server_probes p ON p.server_id=s.id
+         WHERE s.role='worker' AND s.status='ready' AND s.host_key_confirmed=1
+         AND json_type(p.last_probe,'$.node.agent_sandbox')='integer'
+         AND json_extract(p.last_probe,'$.node.agent_sandbox')=1",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
         "CREATE VIEW IF NOT EXISTS agent_slots AS
         SELECT a.worker, a.run_id, CASE t.mode WHEN 'group' THEN 2 ELSE 1 END AS slots
         FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
@@ -258,8 +267,8 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let pair:Option<(String,String)>=sqlx::query_as("WITH available AS (
             SELECT s.id,s.region,s.capacity-count(j.id)-coalesce((SELECT sum(slots) FROM worker_slots WHERE worker=s.id),0) AS free
-            FROM servers s LEFT JOIN jobs j ON j.runner_server_id=s.id AND j.state='running'
-            WHERE s.role='worker' AND s.status='ready' AND s.host_key_confirmed=1 GROUP BY s.id)
+            FROM agent_workers_v1 s LEFT JOIN jobs j ON j.runner_server_id=s.id AND j.state='running'
+            GROUP BY s.id)
             SELECT a.run_id,w.id FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
             JOIN available w ON w.free >= CASE t.mode WHEN 'group' THEN 2 ELSE 1 END
             LEFT JOIN run_releases b ON b.run_id=a.run_id

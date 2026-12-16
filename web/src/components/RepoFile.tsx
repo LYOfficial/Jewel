@@ -4,10 +4,17 @@ import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { CodeEditor, lineEnding } from "./CodeEditor";
 import { Icon } from "./Icon";
 import { EditorTree } from "./EditorTree";
+import NewFile from "./NewFile";
 
 type Snapshot = { oid: string; content: string };
-type SourceFile = Snapshot & { path: string; mode: string; location?: import("./CodeSearch").Location };
+export type SourceFile = Snapshot & {
+  path: string;
+  mode: string;
+  added?: boolean;
+  location?: import("./CodeSearch").Location;
+};
 type Draft = SourceFile & { draft: string };
+const modifiedFile = (file: Draft) => file.added || file.draft !== file.content;
 type Pair = { base: Draft; latest: SourceFile };
 type Conflict = { pairs: Pair[]; index: number; results: string[] };
 type Props = {
@@ -50,7 +57,7 @@ function Compare({
   const result = results[index];
   const setResult = (value: string) =>
     change({ ...conflict, results: results.map((s, i) => (i === index ? value : s)) });
-  const unchanged = pairs.every((pair, i) => pair.latest.content === results[i]);
+  const unchanged = pairs.every((pair, i) => !pair.latest.added && pair.latest.content === results[i]);
   const dismiss = () => {
     if (
       !busy &&
@@ -93,7 +100,7 @@ function Compare({
         </p>
         <details>
           <summary className="cursor-pointer font-mono text-xs break-all">
-            {tr("editBase")} · {base.oid.slice(0, 8)} · {path}
+            {tr("editBase")} · {base.oid.slice(0, 8)} · {path} {base.added && tr("editMissing")}
           </summary>
           <pre className="max-h-44 overflow-auto bg-[var(--code)] p-3 text-xs">{base.content}</pre>
         </details>
@@ -108,7 +115,11 @@ function Compare({
             <h3>
               {tr("editLatest")} <code>{latest.oid.slice(0, 8)}</code>
             </h3>
-            <CodeEditor compact path={path} text={latest.content} base={base.content} label={tr("editLatest")} />
+            {latest.added ? (
+              <p className="j-muted p-3 text-sm">{tr("editMissing")}</p>
+            ) : (
+              <CodeEditor compact path={path} text={latest.content} base={base.content} label={tr("editLatest")} />
+            )}
           </section>
           <section>
             <h3>{tr("editMerged")}</h3>
@@ -139,7 +150,7 @@ function Compare({
             {tr("editPrevFile")}
           </button>
         )}
-        <button className="j-btn j-btn-sm" disabled={busy} onClick={() => setResult(latest.content)}>
+        <button className="j-btn j-btn-sm" disabled={busy || latest.added} onClick={() => setResult(latest.content)}>
           {tr("useLatest")}
         </button>
         <button className="j-btn j-btn-sm" disabled={busy} onClick={() => setResult(mine)}>
@@ -213,12 +224,14 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   const [review, setReview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [opening, setOpening] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [collision, setCollision] = useState<{ path: string; head: string }>();
   const pending = useRef<AbortController | null>(null);
   const [conflict, setConflict] = useState<Conflict>();
   const [tabs, setTabs] = useState<Draft[]>([{ ...file, draft: file.content }]);
   const [selected, select] = useState(file.path);
   const current = tabs.find((t) => t.path === selected)!;
-  const changed = tabs.filter((t) => t.draft !== t.content);
+  const changed = tabs.filter(modifiedFile);
   const dirty = new Set(changed.map((t) => t.path));
   const [preview, setPreview] = useState(false);
   const activeTab = useRef<HTMLButtonElement>(null);
@@ -295,6 +308,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
       return;
     }
     if (dirty.has(tab.path) && !window.confirm(tr("discardUncommittedChanges"))) return;
+    if (tab.path === collision?.path) setCollision(undefined);
     if (tab.path === selected) activate(tabs[index + 1]?.path ?? tabs[index - 1].path);
     setTabs((prev) => prev.filter((t) => t.path !== tab.path));
     setStats((prev) => {
@@ -306,7 +320,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   async function save(batch: Draft[]) {
     if (busy || !message.trim()) return;
     setError("");
-    const edits = batch.filter((t) => t.draft !== t.content);
+    const edits = batch.filter(modifiedFile);
     const focus = edits.find((t) => t.path === selected) ?? edits[0] ?? batch[0];
     const view = { path: focus.path, mode: focus.mode, oid: focus.oid, content: focus.draft };
     if (!edits.length) {
@@ -325,7 +339,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
       message: message.trim() + (details.trim() ? "\n\n" + details.trim() : ""),
       author,
       author_email: author + "@users.noreply.jewel",
-      changes: edits.map(({ path, draft }) => ({ path, content: draft })),
+      changes: edits.map(({ path, draft, added }) => ({ path, content: draft, create_only: added })),
     });
     if (new Blob([body]).size > 2 * 1024 * 1024) {
       setError("editTooLarge");
@@ -349,11 +363,32 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
       if (e instanceof ApiError && e.status === 409 && e.code === "branch changed while editing") {
         const snapshot = e.details as {
           current_head?: string;
-          items?: { path: string; content: string | null; mode?: string }[];
+          items?: { path: string; content: string | null; mode?: string; missing?: boolean }[];
         };
         const pairs: Pair[] = [];
+        // Preserve manual resolutions even if a second push occupied a new path.
+        if (conflict) {
+          const resolved = new Map(batch.map((t) => [t.path, t.draft]));
+          setTabs((prev) => prev.map((t) => ({ ...t, draft: resolved.get(t.path) ?? t.draft })));
+        }
         for (const base of edits) {
           const item = snapshot.items?.find((i) => i.path === base.path);
+          if (base.added && snapshot.current_head && item?.missing === true && item.content === null) {
+            pairs.push({
+              base,
+              latest: { path: base.path, oid: snapshot.current_head, mode: "100644", content: "", added: true },
+            });
+            continue;
+          }
+          if (base.added) {
+            if (!snapshot.current_head || !item) {
+              setError("theBranchChangedSaveYourDraftAnd");
+              return;
+            }
+            setConflict(undefined);
+            setCollision({ path: base.path, head: snapshot.current_head });
+            return;
+          }
           if (
             !snapshot.current_head ||
             typeof item?.content !== "string" ||
@@ -373,14 +408,8 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
             },
           });
         }
-        // If the branch moves again, keep the previous manual resolution even
-        // when the new dialog is dismissed. Never retarget the original tree.
-        if (conflict) {
-          const resolved = new Map(batch.map((t) => [t.path, t.draft]));
-          setTabs((prev) => prev.map((t) => ({ ...t, draft: resolved.get(t.path) ?? t.draft })));
-        }
         setConflict({ pairs, index: 0, results: pairs.map((p) => p.base.draft) });
-      } else if (create && e instanceof ApiError && e.status === 409) {
+      } else if (create && e instanceof ApiError && e.status === 409 && e.code === "compare-and-swap update rejected") {
         setError("editChooseBranch");
       } else setError(asError(e));
     } finally {
@@ -391,6 +420,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
     <>
       <div className="j-ed-heading mb-3 flex flex-wrap items-center gap-3">
         <h2 className="mr-auto font-mono text-lg font-semibold break-all">{selected}</h2>
+        {current.added && <span className="j-chip j-chip-ok">{tr("newFile")}</span>}
         {!editable(current) && <span className="j-chip">{tr("readOnly")}</span>}
         <code className="j-muted text-xs break-all">
           {branch} · {file.oid.slice(0, 8)}
@@ -403,16 +433,61 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
         {tr("mobileEditNote")}
       </p>
       <div className="j-ed-grid">
-        <EditorTree
-          api={api}
-          url={url}
-          oid={file.oid}
-          initial={file.path}
-          selected={selected}
-          dirty={dirty}
-          open={open}
-          disabled={busy}
-        />
+        <div className="j-ed-files min-w-0">
+          <button
+            className="j-btn mb-2 w-full"
+            aria-haspopup="dialog"
+            disabled={busy || !!opening || !!collision || tabs.length >= 12}
+            onClick={() => setAdding(true)}
+          >
+            <Icon name="plus" size={15} />
+            {tr("newFile")}
+          </button>
+          <EditorTree
+            api={api}
+            url={url}
+            oid={file.oid}
+            initial={file.path}
+            selected={selected}
+            dirty={dirty}
+            overlay={tabs.some((t) => t.added)}
+            open={open}
+            disabled={busy}
+          />
+        </div>
+        {adding && (
+          <NewFile
+            api={api}
+            url={url}
+            branch={branch}
+            head={collision?.head ?? file.oid}
+            rename={collision?.path}
+            directory={selected.split("/").slice(0, -1).join("/")}
+            paths={tabs.filter((t) => t.path !== collision?.path).map((t) => t.path)}
+            close={() => setAdding(false)}
+            open={(path) => {
+              setAdding(false);
+              if (collision) {
+                // The latest head is for path validation only. Keep the original
+                // base for the whole batch so the next save still requests review.
+                setTabs((prev) => prev.map((t) => (t.path === collision.path ? { ...t, path } : t)));
+                setStats((prev) => {
+                  const next = new Map(prev);
+                  next.delete(collision.path);
+                  return next;
+                });
+                setCollision(undefined);
+                activate(path);
+                return;
+              }
+              setTabs((prev) => [
+                ...prev,
+                { path, oid: file.oid, mode: "100644", content: "", draft: "", added: true },
+              ]);
+              activate(path);
+            }}
+          />
+        )}
         <section className="j-card overflow-hidden">
           <div className="j-ed-tabs" role="tablist" aria-label={tr("editOpenFiles")}>
             {tabs.map((tab, i) => (
@@ -459,6 +534,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
             <div key={tab.path} role="tabpanel" aria-label={tab.path} hidden={selected !== tab.path || preview}>
               <CodeEditor
                 path={tab.path}
+                autoFocus={tab.added}
                 location={tab.location}
                 text={tab.draft}
                 base={tab.content}
@@ -574,9 +650,26 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
                 {error}
               </p>
             )}
+            {collision && (
+              <div className="space-y-2 rounded-lg bg-[var(--warn-soft)] p-3">
+                <p role="alert" className="break-all">
+                  {tr("draftCollision", collision.path)}
+                </p>
+                <button
+                  className="j-btn w-full"
+                  aria-haspopup="dialog"
+                  disabled={!!opening}
+                  onClick={() => setAdding(true)}
+                >
+                  {tr("renameDraft")}
+                </button>
+              </div>
+            )}
             <button
               className="j-btn j-btn-primary w-full"
-              disabled={!message.trim() || busy || !!opening || !changed.length || (create && !topic.trim())}
+              disabled={
+                !message.trim() || busy || !!collision || !!opening || !changed.length || (create && !topic.trim())
+              }
               onClick={() => void save(changed)}
             >
               {busy ? tr("committing") : create ? tr("createBranchAndCommit") : tr("commitToCurrentBranch")}

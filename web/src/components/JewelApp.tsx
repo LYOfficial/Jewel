@@ -61,6 +61,7 @@ const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default
 const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
 const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
 const RepoFile = lazy(() => import("./RepoFile"));
+const NewFile = lazy(() => import("./NewFile"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
@@ -100,6 +101,7 @@ type Probe = {
     user_namespace?: boolean | null;
     systemd_user?: boolean | null;
     agent_runtime?: boolean | null;
+    agent_sandbox?: number;
     git: boolean;
     docker: boolean;
     podman: boolean;
@@ -187,6 +189,8 @@ type Server = {
   last_probe?: Probe | null;
   probed_at?: string | null;
 };
+const agentWorker = (s: Server) =>
+  s.role === "worker" && s.status === "ready" && !!s.host_key_confirmed && s.last_probe?.node.agent_sandbox === 1;
 type Model = {
   id: string;
   name: string;
@@ -345,7 +349,7 @@ function statusKind(value: string) {
     ].includes(value)
   )
     return "ok";
-  if (["NeedsHuman", "Paused", "Review", "pending", "degraded"].includes(value)) return "warn";
+  if (["NeedsHuman", "Paused", "Review", "pending", "degraded", "awaiting_approval"].includes(value)) return "warn";
   if (
     [
       "Failed",
@@ -849,11 +853,9 @@ function Dashboard({
   const today = new Date().toDateString();
   const todayRuns = data.runs.filter((run) => parseDate(run.created_at).toDateString() === today).length;
   const mergedPrs = data.pullRequests.filter((pullRequest) => ["merged", "Merged"].includes(pullRequest.state)).length;
-  const successfulDeployments = data.deployments.filter((deployment) =>
-    ["succeeded", "success", "Succeeded"].includes(deployment.state),
-  ).length;
-  const deploymentRate = data.deployments.length
-    ? `${Math.round((successfulDeployments / data.deployments.length) * 100)}%`
+  const finished = data.deployments.filter(({ state }) => ["succeeded", "failed", "rolled_back"].includes(state));
+  const deploymentRate = finished.length
+    ? `${Math.round((finished.filter(({ state }) => state === "succeeded").length / finished.length) * 100)}%`
     : "—";
   return (
     <>
@@ -865,7 +867,7 @@ function Dashboard({
           icon="cloud"
           value={deploymentRate}
           label={tr("deploymentSuccessRate")}
-          delta={data.deployments.length ? tr("deploymentCount", data.deployments.length) : tr("noData")}
+          delta={finished.length ? tr("deploymentCount", finished.length) : tr("noData")}
           kind="ok"
         />
         <Metric
@@ -1320,7 +1322,10 @@ function parseActivity(event: RunEvent): Activity {
 }
 function activityLabel(kind: string, state: string, { tr, term }: Translator) {
   if (kind === "ui.transition") return tr("uiAction", term(state));
-  const merged = /^merged ([a-f0-9]{40}|[a-f0-9]{64})(?:; deployment ([a-f0-9-]+) queued)?$/.exec(kind);
+  const merged = /^merged ([a-f0-9]{40}|[a-f0-9]{64})(?:; deployment ([a-f0-9-]+) (queued|awaiting_approval))?$/.exec(
+    kind,
+  );
+  if (merged?.[3] === "awaiting_approval") return tr("mergedAndHeld", merged[1], merged[2]);
   if (merged) return merged[2] ? tr("mergedAndQueued", merged[1], merged[2]) : `${term("merged")} ${merged[1]}`;
   return term(kind);
 }
@@ -2114,11 +2119,6 @@ function RunDetailPage({
               />
             </Suspense>
           )}
-        {task?.mode === "group" &&
-          ["Created", "Queued"].includes(run.state) &&
-          !workers.some((s) => s.status === "ready" && s.capacity >= 2) && (
-            <p className="mt-3 text-sm text-[var(--warn)]">{tr("groupsNeedAReadyWorkerWithAt")}</p>
-          )}
         {eligible &&
           isAuto &&
           (!dual ? (
@@ -2158,14 +2158,15 @@ function RunDetailPage({
             {tr("linkAModelAndCreateANew")}
           </p>
         )}
-        {canDispatch && !workers.some((s) => s.status === "ready") && (
-          <p className="mt-3 text-sm text-[var(--warn)]">
-            {tr("waitingForWorker")}{" "}
-            <a href="#/servers" className="underline">
-              {tr("openServers")}
-            </a>
-          </p>
-        )}
+        {(canDispatch || run.state === "Queued" || run.state === "Rework") &&
+          !workers.some((s) => agentWorker(s) && s.capacity >= (task?.mode === "group" ? 2 : 1)) && (
+            <p className="mt-3 text-sm text-[var(--warn)]">
+              {tr(task?.mode === "group" ? "groupsNeedAReadyWorkerWithAt" : "waitingForWorker")}{" "}
+              <a href="#/servers" className="underline">
+                {tr("openServers")}
+              </a>
+            </p>
+          )}
         {takeoverActive && (
           <p
             role="status"
@@ -2604,13 +2605,8 @@ function RepoCode({
   const [currentPath, setCurrentPath] = useState("");
   const [entries, setEntries] = useState<TreeEntry[]>([]);
   const [branchItems, setBranchItems] = useState<BranchSummary[]>([]);
-  const [file, setFile] = useState<{
-    path: string;
-    content: string;
-    oid: string;
-    mode: string;
-    location?: import("./CodeSearch").Location;
-  } | null>(null);
+  const [file, setFile] = useState<import("./RepoFile").SourceFile | null>(null);
+  const [adding, setAdding] = useState(false);
   const [searching, setSearching] = useState(false);
   const [editing, setEditing] = useState(false);
   const [head, setHead] = useState("");
@@ -2730,6 +2726,39 @@ function RepoCode({
                   {tr("codeSearch")}
                 </button>
               )}
+              {head && (
+                <button
+                  className="j-btn j-btn-sm max-[820px]:min-h-11"
+                  aria-haspopup="dialog"
+                  onClick={() => {
+                    pendingFile.current?.abort();
+                    setAdding(true);
+                  }}
+                >
+                  <Icon name="plus" size={15} />
+                  {tr("newFile")}
+                </button>
+              )}
+              {adding && head && (
+                <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
+                  <NewFile
+                    key={head}
+                    api={api}
+                    url={repositoryUrl}
+                    branch={refName}
+                    head={head}
+                    directory={currentPath}
+                    close={() => setAdding(false)}
+                    open={(path) => {
+                      setAdding(false);
+                      setCommitted("");
+                      setError("");
+                      setFile({ path, oid: head, content: "", mode: "100644", added: true });
+                      setEditing(true);
+                    }}
+                  />
+                </Suspense>
+              )}
               {searching && head && (
                 <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
                   <CodeSearch
@@ -2776,7 +2805,7 @@ function RepoCode({
               {parts.map((part, index) => {
                 const path = parts.slice(0, index + 1).join("/");
                 return (
-                  <span key={path}>
+                  <span key={path} className="min-w-0 break-all">
                     {" "}
                     /{" "}
                     <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath(path)}>
@@ -2828,7 +2857,10 @@ function RepoCode({
               loading={loading}
               committed={committed}
               propose={propose}
-              toggle={() => setEditing(!editing)}
+              toggle={() => {
+                if (file.added) setFile(null);
+                setEditing(!editing);
+              }}
               saved={(branch, updated, created) => {
                 setRefName(branch);
                 setFile(updated);
@@ -4098,6 +4130,7 @@ function ServerCard({
                   [
                     ["Git", result.node.git],
                     [tr("nodeAgentRuntime"), result.node.agent_runtime],
+                    [tr("nodeAgentSandbox"), result.node.agent_sandbox === 1],
                     ["Docker", result.node.docker],
                     ["Podman", result.node.podman],
                     ["Bubblewrap", result.node.bubblewrap],
@@ -4328,7 +4361,7 @@ function ModelsPage({
                       setup={setup === model.id}
                       model={model}
                       admin={!!data.identity?.is_superadmin}
-                      available={data.servers.some((s) => s.role === "worker" && s.status === "ready")}
+                      available={data.servers.some(agentWorker)}
                       api={api}
                       reload={reload}
                       time={time}

@@ -111,6 +111,7 @@ def main(base, role, name, fingerprint):
                   file=sys.stderr)
         assert info['job_sandbox'] == 1, 'worker failed the offline sandbox probe'
         assert info['job_deadline'] == 1, 'worker cannot enforce job deadlines'
+        assert info['agent_sandbox'] == 1, 'worker failed the isolated runtime and gateway probe'
     compose(host, 'python3', '-I', '-c', 'import importlib.util; assert importlib.util.find_spec("jewel_agent") is None')
     assert info['parallelism'] >= 1 and info['memory_total_bytes'] > 0 and info['disk_available_bytes'] > 0
     assert all(isinstance(info[k], bool) for k in ('user_namespace', 'systemd_user', 'bubblewrap'))

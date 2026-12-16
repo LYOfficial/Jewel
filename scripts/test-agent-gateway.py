@@ -133,10 +133,13 @@ def exercise(directory, provider, node, base):
         else:
             raise AssertionError(f"expected HTTP {status} from {args[0]}")
 
-    def rpc(method, **params):
+    def rpc(method, unsupported=False, **params):
         node.stdin.write(json.dumps(dict(id=1, method=method, params=params)) + "\n")
         node.stdin.flush()
         result = json.loads(node.stdout.readline())
+        if unsupported:
+            assert result['error']['code'] == -32601
+            return
         assert "error" not in result, result.get("error")
         return result["result"]
 
@@ -276,7 +279,11 @@ def exercise(directory, provider, node, base):
         task_file.write_text(json.dumps(dict(run_id=run, workspace=str(work), checkpoint_dir=str(bundle),
             prompt="Write the version", allowed_tools=["write"], model_url=base + "/api/v1/" + path + "/chat",
             gateway_token=token)), encoding="utf-8")
-        session = rpc("agent.start", task_file=str(task_file), workspace=str(work), python="python")
+        # This cross-platform fixture controls both the Python package and the empty
+        # directory. Production agent.open and its isolated gateway run in Compose.
+        rpc("agent.start", unsupported=True, task_file=str(task_file), workspace=str(work), python="python")
+        session = rpc("exec.start", cwd=str(work), argv=[sys.executable, "-P", "-m", "jewel_agent.cli",
+                      "run", "--task-file", str(task_file)])
         offset = 0
         output = ""
         deadline = time.monotonic() + 20

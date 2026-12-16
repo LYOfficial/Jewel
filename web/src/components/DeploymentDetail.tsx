@@ -18,12 +18,77 @@ type Progress = {
   updated_at: string;
 };
 type Detail = Deployment & {
-  release_phase: "queued" | "transferring" | "executing" | "inspection" | "finished" | null;
+  release_phase: "awaiting_approval" | "queued" | "transferring" | "executing" | "inspection" | "finished" | null;
   transfer: Progress | null;
   retry: { failures: number; since: string; retry_at: string; alerted: boolean } | null;
 };
 
-function Inspection({ item, admin, api, reload }: { item: Detail; admin: boolean; api: Api; reload: () => void }) {
+type ActionProps = { item: Detail; admin: boolean; api: Api; reload: () => void };
+
+function Approval({ item, admin, api, reload }: ActionProps) {
+  const { tr } = useLanguage();
+  const errorText = useErrorText();
+  const [decision, choose] = useState<"approve" | "reject">();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error>();
+  async function submit() {
+    if (busy || !decision) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api(`/api/v1/deployments/${encodeURIComponent(item.id)}/decision`, {
+        method: "POST",
+        signal: AbortSignal.timeout(12000),
+        body: JSON.stringify({ server_id: item.server_id, revision: item.revision, decision, confirm: true }),
+      });
+    } catch (e) {
+      setError(asError(e));
+    } finally {
+      choose(undefined);
+      setBusy(false);
+      reload();
+    }
+  }
+  return (
+    <aside className="mx-4 mt-4 space-y-3 rounded-xl border-l-2 border-[var(--warn)] bg-[var(--warn-soft)] p-4 text-sm wrap-anywhere">
+      <p role="status">{tr("deploymentApprovalHold")}</p>
+      {admin && (
+        <>
+          <p className="font-mono text-xs">{item.revision}</p>
+          {error && (
+            <p role="alert">
+              {error instanceof ApiError && error.status === 409 ? tr("deploymentApprovalConflict") : errorText(error)}
+            </p>
+          )}
+          {decision && <p>{tr(decision === "approve" ? "approveDeploymentHint" : "rejectDeploymentHint")}</p>}
+          <div className="flex flex-wrap gap-2">
+            {decision ? (
+              <>
+                <button className="j-btn min-h-11" disabled={busy} onClick={() => choose(undefined)}>
+                  {tr("cancel")}
+                </button>
+                <button className="j-btn j-btn-primary min-h-11" disabled={busy} onClick={() => void submit()}>
+                  {tr(busy ? "working" : decision === "approve" ? "confirmDeploy" : "confirmRejectDeployment")}
+                </button>
+              </>
+            ) : (
+              <>
+                <button className="j-btn j-btn-primary min-h-11" onClick={() => choose("approve")}>
+                  {tr("approveDeployment")}
+                </button>
+                <button className="j-btn min-h-11" onClick={() => choose("reject")}>
+                  {tr("rejectDeployment")}
+                </button>
+              </>
+            )}
+          </div>
+        </>
+      )}
+    </aside>
+  );
+}
+
+function Inspection({ item, admin, api, reload }: ActionProps) {
   const { tr, term } = useLanguage();
   const errorText = useErrorText();
   const [reason, setReason] = useState("");
@@ -199,7 +264,7 @@ export default function DeploymentDetail({
         if (next.id !== id) throw new MessageError("operationFailed");
         setItem(next);
         setError(undefined);
-        active = ["queued", "deploying", "verifying"].includes(next.state);
+        active = ["awaiting_approval", "queued", "deploying", "verifying"].includes(next.state);
       } catch (e) {
         if (controller.signal.aborted) return;
         if (e instanceof MessageError || (e instanceof ApiError && [401, 403, 404].includes(e.status))) {
@@ -254,6 +319,15 @@ export default function DeploymentDetail({
                 <Chip value={item.release_phase === "inspection" ? "NeedsHuman" : item.state} />
               </span>
             </div>
+            {item.release_phase === "awaiting_approval" && (
+              <Approval
+                key={JSON.stringify([item.server_id, item.revision])}
+                api={api}
+                admin={admin && !error}
+                item={item}
+                reload={() => refresh((n) => n + 1)}
+              />
+            )}
             {item.release_phase === "inspection" && (
               <Inspection
                 key={JSON.stringify([item.server_id, item.revision])}
@@ -268,18 +342,21 @@ export default function DeploymentDetail({
               <Transfer progress={item.transfer} active={item.release_phase === "transferring" && !item.retry} />
             )}
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-4 p-5 text-sm [&_dd]:wrap-anywhere [&_dt]:text-[var(--muted)]">
-              {item.release_phase && item.release_phase !== "finished" && item.release_phase !== "inspection" && (
-                <>
-                  <dt>{tr("relayPhase")}</dt>
-                  <dd>
-                    {item.release_phase === "transferring"
-                      ? tr("relayTransferring")
-                      : item.release_phase === "executing"
-                        ? tr("relayExecuting")
-                        : term(item.release_phase)}
-                  </dd>
-                </>
-              )}
+              {item.release_phase &&
+                item.release_phase !== "finished" &&
+                item.release_phase !== "inspection" &&
+                item.release_phase !== "awaiting_approval" && (
+                  <>
+                    <dt>{tr("relayPhase")}</dt>
+                    <dd>
+                      {item.release_phase === "transferring"
+                        ? tr("relayTransferring")
+                        : item.release_phase === "executing"
+                          ? tr("relayExecuting")
+                          : term(item.release_phase)}
+                    </dd>
+                  </>
+                )}
               <dt>{tr("health")}</dt>
               <dd>
                 <Chip value={item.health} />

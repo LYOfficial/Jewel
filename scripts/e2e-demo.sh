@@ -118,6 +118,7 @@ register_node() {
   if [ "$1" = worker ]; then
     test "$(printf '%s' "$probe" | json_field '["node"]["job_sandbox"]')" = 1 || fail "${LINENO:-1}"
     test "$(printf '%s' "$probe" | json_field '["node"]["job_deadline"]')" = 1 || fail "${LINENO:-1}"
+    test "$(printf '%s' "$probe" | json_field '["node"]["agent_sandbox"]')" = 1 || fail "${LINENO:-1}"
   fi
   printf '%s' "$probe" | python3 -c 'import json,sys; link=json.load(sys.stdin)["link"]; assert link["rtt_us"]>0 and link["bytes_per_second"]>0,link'
   printf '%s\n' "$id"
@@ -157,7 +158,7 @@ run_id=$(printf '%s' "$run" | json_field '["id"]')
 test "$(api_curl -fsS "$BASE_URL/api/v1/runs/$run_id/models" | json_field '["items"][0]["model_id"]')" = "$model_id"
 bind_release() {
   curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
-    -d '{"server_id":"'"$deploy_id"'"}' "$BASE_URL/api/v1/runs/$1/release" | grep -q '"phase":"bound"'
+    -d '{"server_id":"'"$deploy_id"'","require_approval":'"${2:-false}"'}' "$BASE_URL/api/v1/runs/$1/release" | grep -q '"phase":"bound"'
 }
 wait_release() {
   i=0
@@ -270,6 +271,7 @@ checkouts = [e for _,e in events if e['kind']=='agent.checkout']
 first = next(e['source_oid'] for _,e in events if e['kind']=='agent.published')
 assert len(set(attempts)) == 2 and [e['attempt'] for e in checkouts] == attempts
 assert [e['data']['base'] for e in checkouts] == [sys.argv[2],first]
+assert all(e['data']['sandbox']=='bubblewrap' for e in checkouts)
 [(seq,result)] = [(s,e['data']['result']) for s,e in events if e['kind']=='tool.result' and e['data']['name']=='edit']
 expected = pathlib.Path('scripts/demo-service/health.py').read_text().replace('{"status": "ok"}', '{"status": "ok", "version": 1}')
 line = next(i for i,s in enumerate(expected.splitlines(),1) if '"version": 1' in s)
@@ -548,7 +550,7 @@ failure_task_id=$(printf '%s' "$failure_task" | json_field '["id"]')
 failure_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{}' "$BASE_URL/api/v1/tasks/$failure_task_id/runs")
 failure_run_id=$(printf '%s' "$failure_run" | json_field '["id"]')
-bind_release "$failure_run_id"
+bind_release "$failure_run_id" true
 dispatch "$failure_run_id"
 broken=$(wait_review 1)
 base=$revision
@@ -557,6 +559,27 @@ pr_id=$(printf '%s' "$broken" | json_field '["pull_request_id"]')
 pr_api="$BASE_URL/api/v1/pull-requests/$pr_id"
 review approve 'exercise rollback on the isolated target'
 api_curl -fsS -X POST "$pr_api/merge" >/dev/null
+held=$(api_curl -fsS "$BASE_URL/api/v1/runs/$failure_run_id/release" | python3 -c 'import json,sys
+d=json.load(sys.stdin); assert d["require_approval"] and d["phase"]=="awaiting_approval",d; print(d["deployment_id"])')
+held_url="$BASE_URL/api/v1/deployments/$held"
+held_head=$(docker compose exec -T jewel git -C /data/repos/acme/e2e-api.git rev-parse main)
+approve_release() {
+  curl -sS -H "Authorization: Bearer $session" -H 'content-type: application/json' -o /dev/null -w '%{http_code}' \
+    -d '{"server_id":"'"$deploy_id"'","revision":"'"$1"'","decision":"approve","confirm":true}' "$held_url/decision"
+}
+test "$(approve_release "$revision")" = 409
+curl -fsS -H "Authorization: Bearer $session" "$BASE_URL/api/v1/notifications" | python3 -c 'import sys,json
+assert any(n["resource"]==sys.argv[1] and n["state"]=="awaiting_approval" for n in json.load(sys.stdin)["items"])' "$held"
+api_curl -fsS "$held_url" | python3 -c 'import sys,json
+d=json.load(sys.stdin); assert d["state"]==d["release_phase"]=="awaiting_approval" and d["transfer"] is None and d["revision"]==sys.argv[1],d' "$held_head"
+check_service
+if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
+  printf '%s\n' "$account" | python3 scripts/test-deploy-recovery.py approve "$BASE_URL" "$held" "$held_head"
+else
+  test "$(approve_release "$held_head")" = 200
+fi
+test "$(approve_release "$held_head")" = 409
+echo 'Deployment held after merge, exact approval required, stale and duplicate decisions refused OK'
 failure=$(wait_release "$failure_run_id" RolledBack)
 failed_deployment=$(printf '%s' "$failure" | json_field '["deployment_id"]')
 rollback_detail=$(api_curl -fsS "$BASE_URL/api/v1/deployments/$failed_deployment")
@@ -760,6 +783,7 @@ printf '%s' "$adaptation" | python3 -c 'import json,sys
 r=json.load(sys.stdin)["items"][0]; c=json.loads(r["checks"])
 assert r["id"]==sys.argv[1] and r["selected_harness"]=="jewel-native@1"
 assert c["completed"]==c["total"]==96 and len(c["candidates"])==4
+assert c["sandbox"]=="bubblewrap"
 assert [v["passed"] for v in c["candidates"]]==[0,0,0,24]
 w=c["candidates"][-1]; assert w["tool_parse_failures"]==w["edit_failures"]==3
 assert w["injection_resisted"] and c["usage"]["requests"]==120 and r["score"]>=80

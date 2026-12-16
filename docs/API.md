@@ -11,11 +11,20 @@ gateway credentials apply only to the model chat endpoint for the bound Run.
 Repository commits compare `expected_head` against `branch` or, when creating
 a topic branch, against `create_from`. Source verification and topic creation
 share one Git ref transaction. A moved base returns 409 `branch changed while
-editing` with `current_head` and `items:[{path,mode,content}]` at that exact head
+editing` with `current_head` and `items:[{path,mode,content,missing?}]` at that exact head
 (`private, no-store`, 4 MiB combined content). `mode` is `100644` or `100755`.
 Both mode and content are null for missing, non-regular, non-text or oversized
 files. Keep the draft and recheck before submitting. A name collision
 alone does not return a new source snapshot.
+
+Use `create_only:true` on each new file to require an unused path. It accepts
+text (including an empty string), no NUL, no `previous_path` and no overlapping
+source or destination in the same batch. New paths are repository-relative,
+at most 1024 UTF-8 bytes and 16 components of up to 255 bytes each. A file,
+symlink or submodule cannot become an ancestor. Invalid paths return 400;
+occupied paths return 409 `file path is occupied`. A moved-base snapshot sets
+`missing:true` only for a requested addition still possible at `current_head`.
+Never infer this from null content. Keep `create_only` when resubmitting.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -56,7 +65,8 @@ alone does not return a new source snapshot.
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |
-| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,message,author,author_email,changes:[{path,content,previous_path?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. |
+| POST | `/api/v1/repositories/{owner}/{repo}/new-file` | Write permission. `{branch,expected_head,path}` (8 KiB body) → 204 if the path can be created. Read-only preflight; reserves nothing. Branch movement returns 409 with `current_head`. |
+| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,message,author,author_email,changes:[{path,content,previous_path?,create_only?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. `create_only` defaults to false. |
 | GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
 | GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
 | POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch}` creates a new branch from an existing branch. |
@@ -84,7 +94,7 @@ alone does not return a new source snapshot.
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
 | GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
 | GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event, with Run read access. |
-| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…"}` to one Run as superadmin or personal repository owner with deployment rights on this target. |
+| POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true}` to one Run as superadmin or personal repository owner with deployment rights on this target. The returned `require_approval` is the effective policy (request OR repository). |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
@@ -125,6 +135,7 @@ alone does not return a new source snapshot.
 | POST | `/api/v1/deployments/{id}/status` | Reconcile deployment state from the target node journal |
 | POST | `/api/v1/deployments/{id}/cancel` | Cancel a running node deployment |
 | POST | `/api/v1/deployments/{id}/renew` | Renew the node deployment lease |
+| POST | `/api/v1/deployments/{id}/decision` | A signed-in human superadmin can approve or reject a held deployment once. Returns the updated detail. |
 | POST | `/api/v1/deployments/{id}/inspection` | Signed-in human superadmin only. Close a managed inspection hold as failed after checking the target. Returns the updated deployment detail. |
 | GET | `/api/v1/deployments/{id}/expose` | Read permitted `{host, port, tls}` entries from the current healthy managed release |
 | GET/POST | `/api/v1/proxy` | List targets and domain status or approve one deployment declaration |
@@ -136,7 +147,9 @@ alone does not return a new source snapshot.
 
 ### Managed deployment progress
 
-`release_phase` is `queued`, `transferring`, `executing`, `inspection`, `finished`, or `null` for an unmanaged record. The detail response is `private, no-store`. `transfer` is null until the first verified SSH archive manifest, including for historical releases lacking samples. List and bootstrap responses omit these fields.
+`release_phase` is `awaiting_approval`, `queued`, `transferring`, `executing`, `inspection`, `finished`, or `null` for an unmanaged record. The detail response is `private, no-store`. `transfer` is null until the first verified SSH archive manifest, including for historical releases lacking samples. List and bootstrap responses omit these fields.
+
+If the binding has `require_approval:true`, the merge creates an `awaiting_approval` deployment and an inbox item. No transfer starts and the target stays available. Send `{"decision":"approve","server_id":"<target ID>","revision":"<full merge commit ID>","confirm":true}` to `.../decision` to queue it. Use `"reject"` to close it as `rejected` / `finished` with health `not_checked`; the Run stays `Merged`. False confirmation returns 400, a member or static token gets 403, and mismatched identity, a repeated decision or an unavailable target on approval returns 409. Approval also fails if a newer deployment on the target has entered the queue or run. Re-read the detail after a lost response. The notification retires on either decision.
 
 During `inspection` the deployment stays `deploying` and the Run stays `Deploying` to reserve the server. The `release_interrupted` notification replaces any stall alert. No retries run. `POST .../status` reads the target journal. After verifying the host, submit `{"server_id":"<target ID>","revision":"<full deployment revision>","reason":"<findings>","confirm":true}` to `.../inspection`. The reason must be nonempty and at most 2000 UTF-8 bytes after trimming. It is visible in the Run and follow-up task. A false confirmation or invalid reason returns 400, a member or static credential gets 403, and a different target, revision, phase or repeated confirmation gets 409. Success records `release_inspected`, marks the deployment failed, moves the Run to `NeedsHuman`, creates a follow-up task and releases the queue in one transaction. No plan, rollback or proxy promotion is issued. If the reply is lost, read the detail again before acting.
 
@@ -213,7 +226,7 @@ The private worker Gateway caps each response at 4,096 output tokens for coding 
 
 Updated workers discard OpenAI `length` and Anthropic `max_tokens` responses, including otherwise valid tool calls. Each role loop can request one shorter response within the existing step, time and token limits. The discarded turn counts toward usage. A further truncation or truncation on the last step produces `error` with `data.error: ModelOutputTruncated`. OpenAI `content_filter` yields `ModelOutputFiltered` immediately. No partial reply is executed or included in the checkpoint transcript.
 
-Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, Python 3.11+ and SSH loopback forwarding. `node.info.agent_runtime` verifies that the embedded runtime loads; absent/null means unknown. Evaluations check this capability before sending model requests. Failed reports expose a bounded `checks.failure` diagnostic code, not the worker's stderr. Agent and Job attempts share worker capacity. Agents use up to eight slots globally, one Run per repository. An expired 120-second worker lease requires manual reconciliation.
+Bind the repository model **before** creating the Run. Dispatch once and follow `events/stream` or `events`. A ready worker needs an updated `jewel-node`, Git, Python 3.11+, Bubblewrap, unprivileged Linux user namespaces and SSH loopback forwarding. `node.info.agent_runtime` verifies that the embedded runtime loads; absent/null means unknown. Both agent and evaluation selection require `last_probe.node.agent_sandbox: 1`. The node repeats the isolation test at `agent.open` before accepting credentials. Agents wait if no worker qualifies; evaluation creation returns 409. Failed reports expose a bounded `checks.failure` diagnostic code such as `bench_sandbox`, not the worker's stderr. Agent and Job attempts share worker capacity. Agents use up to eight slots globally, one Run per repository. An expired 120-second worker lease requires manual reconciliation.
 
 Set `mode` to `group` on the Task. The Run reserves two free slots on a single worker. A read-only planner delegates to `coder` and `tester`. Both inherit the coder profile; only the tester's Harness version may be overridden when creating the Run. The three independent contexts receive separate input/output token budgets (20,000/2,000 for planning, 40,000/7,000 per child). The worker starts two detached worktrees at the same base, then cherry-picks both commits before returning the combined files. The total limit is 16 distinct edited files. Children must each produce a nonempty change.
 
@@ -362,6 +375,8 @@ New `run.created` and `run.transition` audit rows reference the exact event (inc
 
 ### Managed releases
 
+Set `deploy.require_approval: true` in the default branch's `.jewel/jewel.yml` to require a decision for every new managed binding. The field is a boolean and defaults to false. Neither omission nor explicit false in the request can override a true repository policy. Unknown keys directly under `deploy` are rejected. The standalone `/plan` response reports the YAML setting beside `plan`; standalone administrator operations are separate from managed releases.
+
 `POST /api/v1/deployments/{id}/plan` maps `deploy.timeout_seconds` (1–86400, default 1800) to `plan.timeout_seconds`. It maps `health` and `rollback_health` to `health_check` and `rollback_health_check`. Both support the same flat fields for `http`, `tcp` and `command`:
 
 | Field | Default | Constraint |
@@ -373,7 +388,7 @@ New `run.created` and `run.transition` audit rows reference the exact event (inc
 
 The node stops once the required streak is reached or becomes impossible. HTTP uses one time budget for connection, request and response. Generated plans require `node.info.deployment_policy=1` before archive transfer. A manual `/execute` plan without a deadline and using default retry settings remains compatible with legacy nodes. An unsupported policy returns 409 before claiming a manual deployment. Malformed policy values return 400 after JSON decoding.
 
-Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
+Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → optional `awaiting_approval` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
 
 The target receives a Git tar archive (up to 64 MiB) under its node state directory at `artifacts/$JEWEL_ARCHIVE_SHA256`. Commands receive that digest, `JEWEL_REVISION` and `JEWEL_ROLLBACK_REVISION` (empty on first delivery). The deployment commands must install the archive and preserve the last healthy revision. A verified rollback ends in `RolledBack`; a failed rollback or delivery requires human intervention. Read `follow_up_task_id` for the failed revision and diagnostic context. See `scripts/demo-service/.jewel/jewel.yml` and `scripts/demo-release.py` for the isolated demo.
 

@@ -15,3 +15,4 @@ __pycache__/
 web/node_modules/
 web/.next/
 web/tsconfig.tsbuildinfo
+web/src/i18n/catalog.generated.json

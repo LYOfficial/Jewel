@@ -102,21 +102,6 @@ pub struct ExecCancelResponse {
     pub stopped: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentStartRequest {
-    pub task_file: String,
-    pub workspace: String,
-    #[serde(default)]
-    pub python: Option<String>,
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentStartResponse {
-    pub session_id: String,
-}
-
 struct ExecSession {
     cancel: Mutex<Option<oneshot::Sender<()>>>,
     stdout: Arc<Mutex<Vec<u8>>>,
@@ -181,12 +166,6 @@ fn validate_session_id(session_id: &str) -> Result<(), NodeRequestError> {
     Ok(())
 }
 
-async fn start_exec_session(
-    request: ExecSpawnRequest,
-) -> Result<ExecStartResponse, NodeRequestError> {
-    start_session(request, None).await
-}
-
 async fn drain_exec_output(
     mut pipe: impl tokio::io::AsyncRead + Unpin,
     output: Arc<Mutex<Vec<u8>>>,
@@ -207,9 +186,8 @@ async fn drain_exec_output(
     }
 }
 
-async fn start_session(
+async fn start_exec_session(
     request: ExecSpawnRequest,
-    task: Option<Vec<u8>>,
 ) -> Result<ExecStartResponse, NodeRequestError> {
     validate_exec_request(&request)?;
     let mut command = tokio::process::Command::new(&request.argv[0]);
@@ -217,7 +195,7 @@ async fn start_session(
     if let Some(cwd) = request.cwd.as_deref() {
         command.current_dir(cwd);
     }
-    spawn_session(command, task, request.timeout_ms.unwrap_or(30_000)).await
+    spawn_session(command, None, request.timeout_ms.unwrap_or(30_000)).await
 }
 
 async fn spawn_session(
@@ -405,6 +383,8 @@ pub struct NodeInfo {
     pub user_namespace: Option<bool>,
     pub systemd_user: Option<bool>,
     pub agent_runtime: Option<bool>,
+    #[serde(default)]
+    pub agent_sandbox: u8,
     pub git: bool,
     pub bubblewrap: bool,
     #[serde(default)]
@@ -625,31 +605,6 @@ pub fn validate_exec_request(request: &ExecSpawnRequest) -> Result<(), NodeReque
     Ok(())
 }
 
-fn validate_agent_start_request(request: &AgentStartRequest) -> Result<(), NodeRequestError> {
-    if request.task_file.trim().is_empty()
-        || request.workspace.trim().is_empty()
-        || !Path::new(&request.task_file).is_absolute()
-        || !Path::new(&request.workspace).is_absolute()
-        || request.task_file.contains('\0')
-        || request.workspace.contains('\0')
-    {
-        return Err(NodeRequestError::InvalidParams(
-            "agent task_file and workspace must be absolute paths".into(),
-        ));
-    }
-    if let Some(python) = request.python.as_deref() {
-        if !matches!(
-            python,
-            "python3" | "python" | "python3.11" | "python3.12" | "python3.13" | "python3.14"
-        ) {
-            return Err(NodeRequestError::InvalidParams(
-                "invalid agent python executable".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 async fn run_argv(
     argv: &[String],
     cwd: Option<&str>,
@@ -832,6 +787,7 @@ pub async fn node_info() -> NodeInfo {
         user_namespace,
         systemd_user,
         agent_runtime,
+        agent_sandbox,
         sandbox,
     ) = tokio::join!(
         engine::probe(),
@@ -856,6 +812,7 @@ pub async fn node_info() -> NodeInfo {
         probe_command(&["unshare", "--user", "--map-root-user", "/usr/bin/true"]),
         probe_command(&["systemctl", "--user", "show", "--property=Version"]),
         runtime::Runtime::available(),
+        runtime::Runtime::probe(),
         sandbox::probe(),
     );
     NodeInfo {
@@ -871,6 +828,7 @@ pub async fn node_info() -> NodeInfo {
         user_namespace: Some(user_namespace),
         systemd_user: Some(systemd_user),
         agent_runtime: Some(agent_runtime),
+        agent_sandbox: u8::from(agent_sandbox),
         git,
         bubblewrap,
         job_sandbox: u8::from(sandbox),
@@ -890,7 +848,7 @@ pub async fn node_info() -> NodeInfo {
 pub struct NodeConnection {
     workspace: Option<PathBuf>,
     sandbox: Option<sandbox::Attempt>,
-    runtime: Option<runtime::Runtime>,
+    agent: Option<runtime::Channel>,
     handoff: workspace::Handoff,
 }
 
@@ -898,6 +856,16 @@ impl NodeConnection {
     pub async fn shutdown(&mut self) {
         if let Some(attempt) = &mut self.sandbox {
             attempt.stop().await;
+        }
+        if let Some(runtime::Channel {
+            phase: runtime::Phase::Running { session, .. },
+            ..
+        }) = self.agent.take()
+        {
+            let _ = cancel_exec_session(ExecCancelRequest {
+                session_id: session,
+            })
+            .await;
         }
     }
 
@@ -971,19 +939,64 @@ impl NodeConnection {
     }
 
     pub async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
+        use runtime::{Phase, Purpose};
         if let Some(attempt) = &mut self.sandbox {
             return attempt.dispatch(request).await;
+        }
+        if let Some(agent) = &mut self.agent {
+            if !agent.allows(&request.method, &request.params) {
+                return invalid_params_response(request.id, "invalid agent operation".into());
+            }
+            match request.method.as_str() {
+                "agent.checkout" | "agent.materialize" => {
+                    let root = self.workspace.as_deref().expect("agent workspace");
+                    let result = if request.method == "agent.checkout" {
+                        agent.checkout(root, &request.params).await
+                    } else {
+                        agent.materialize(root).await
+                    };
+                    return if result.is_some() {
+                        RpcResponse {
+                            id: request.id,
+                            result: Some(serde_json::json!(true)),
+                            error: None,
+                        }
+                    } else {
+                        invalid_params_response(request.id, "agent checkout failed".into())
+                    };
+                }
+                "exec.poll" | "exec.cancel" => {
+                    let Phase::Running { purpose, .. } = agent.phase else {
+                        return invalid_params_response(request.id, "no active session".into());
+                    };
+                    let reply = dispatch_request(request).await;
+                    if let Some(value) = &reply.result {
+                        if value["stopped"] == true {
+                            agent.phase = if purpose == Purpose::Single {
+                                Phase::Handoff
+                            } else {
+                                Phase::Closed
+                            };
+                            self.handoff.stopped(&reply);
+                        } else if value["status"].is_i64() {
+                            // Failed groups can still have completed child patches in
+                            // this final chunk. They may not export a publishable tree.
+                            agent.phase = Phase::Finished {
+                                purpose,
+                                success: value["status"] == 0,
+                            };
+                        }
+                    }
+                    return reply;
+                }
+                _ => {}
+            }
         }
         if matches!(
             request.method.as_str(),
             "workspace.attach" | "workspace.file" | "workspace.list"
         ) {
             return self.handoff.dispatch(self.workspace.as_deref(), request);
-        }
-        if request.method == "exec.cancel" {
-            let reply = dispatch_request(request).await;
-            self.handoff.stopped(&reply);
-            return reply;
         }
         if request.method == "agent.child_diff" {
             let Some(repo) = self.workspace.as_ref().map(|path| path.join("repo")) else {
@@ -1022,10 +1035,7 @@ impl NodeConnection {
             };
         }
         if request.method == "agent.run" || request.method == "bench.run" {
-            if !self.handoff.idle() {
-                return invalid_params_response(request.id, "workspace already in use".into());
-            }
-            let Some(root) = &self.workspace else {
+            let (Some(root), Some(agent)) = (&self.workspace, &mut self.agent) else {
                 return invalid_params_response(request.id, "workspace required".into());
             };
             let bench = request.method == "bench.run";
@@ -1038,37 +1048,44 @@ impl NodeConnection {
                 return invalid_params_response(request.id, "missing checkout".into());
             }
             let mut task = request.params;
+            let purpose = match (bench, task["mode"].as_str()) {
+                (true, None) => Purpose::Evaluation,
+                (false, Some("single")) => Purpose::Single,
+                (false, Some("group")) => Purpose::Group,
+                _ => return invalid_params_response(request.id, "invalid agent mode".into()),
+            };
             if !task.is_object()
                 || task.get("mock_responses").is_some()
-                || !task["gateway_token"].is_string()
+                || task.get("model_url").is_some()
+                || task["gateway_token"].as_str().is_none_or(str::is_empty)
             {
                 return invalid_params_response(request.id, "invalid agent task".into());
             }
-            task["workspace"] = serde_json::json!(repo);
-            task["checkpoint_dir"] = serde_json::json!(root.join("checkpoint"));
+            task["model_url"] = serde_json::json!("jewel:gateway");
+            task["workspace"] = serde_json::json!(if bench { "/work" } else { "/work/repo" });
+            task["checkpoint_dir"] = serde_json::json!("/work/checkpoint");
             let input = task.to_string().into_bytes();
             if input.len() > 512 * 1024 {
                 return invalid_params_response(request.id, "task too large".into());
             }
-            if self.runtime.is_none() {
-                self.runtime = runtime::Runtime::unpack().ok();
-            }
-            let Some(runtime) = &self.runtime else {
+            let Ok(mut runtime) = runtime::Runtime::unpack() else {
                 return invalid_params_response(request.id, "agent runtime unavailable".into());
             };
-            let exec = ExecSpawnRequest {
-                argv: runtime.command(bench),
-                cwd: Some(repo.to_string_lossy().into_owned()),
-                env: if bench {
-                    BTreeMap::from([("TMPDIR".into(), repo.to_string_lossy().into_owned())])
-                } else {
-                    BTreeMap::new()
-                },
-                timeout_ms: Some(600_000),
+            if runtime.connect(agent.port).is_err() {
+                return invalid_params_response(request.id, "agent gateway unavailable".into());
+            }
+            let Some(cmd) = runtime.command(root, &repo, bench) else {
+                return invalid_params_response(request.id, "agent sandbox unavailable".into());
             };
-            return match start_session(exec, Some(input)).await {
+            agent.phase = Phase::Closed;
+            return match spawn_session(cmd, Some(input), 600_000).await {
                 Ok(session) => {
-                    if !bench && task["mode"] == "single" {
+                    agent.phase = Phase::Running {
+                        session: session.session_id.clone(),
+                        purpose,
+                        _runtime: runtime,
+                    };
+                    if purpose == Purpose::Single {
                         self.handoff.started(session.session_id.clone());
                     }
                     RpcResponse {
@@ -1113,6 +1130,7 @@ impl NodeConnection {
             };
         }
         let mut sandbox_deadline = None;
+        let mut agent_port = None;
         if request.method == "sandbox.open" {
             let limit = jewel_core::MAX_WORKFLOW_MINUTES as u64 * 60_000;
             let budget = match request.params.get("budget_ms") {
@@ -1126,7 +1144,15 @@ impl NodeConnection {
             if !sandbox::probe().await {
                 return invalid_params_response(request.id, "job sandbox unavailable".into());
             }
-        } else if request.method != "workspace.open" {
+        } else if request.method == "agent.open" {
+            agent_port = request.params["gateway_port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0);
+            if agent_port.is_none() || !runtime::Runtime::probe().await {
+                return invalid_params_response(request.id, "agent sandbox unavailable".into());
+            }
+        } else {
             return dispatch_request(request).await;
         }
         let job = request.params["job_id"].as_str().unwrap_or_default();
@@ -1136,12 +1162,18 @@ impl NodeConnection {
                 if let Some(deadline) = sandbox_deadline {
                     self.sandbox = Some(sandbox::Attempt::new(path.clone(), attempt, deadline));
                 }
+                if let Some(port) = agent_port {
+                    self.agent = Some(runtime::Channel {
+                        port,
+                        phase: Phase::Fresh,
+                    });
+                }
                 RpcResponse {
                     id: request.id,
                     result: Some(if sandbox_deadline.is_some() {
                         serde_json::json!({"path":path,"job_deadline":1})
                     } else {
-                        serde_json::json!({"path":path})
+                        serde_json::json!({"agent_sandbox":1})
                     }),
                     error: None,
                 }
@@ -1156,9 +1188,22 @@ impl NodeConnection {
 // patch. Never return a truncated diff, stderr or binary blob contents.
 pub const CHILD_DIFF_LIMIT: usize = 256 * 1024;
 async fn child_diff(repo: &Path, oid: &str) -> Option<String> {
+    let git = sandbox::command(
+        repo.parent()?,
+        &ExecSpawnRequest {
+            argv: vec!["git".into()],
+            cwd: Some(repo.to_str()?.into()),
+            env: Default::default(),
+            timeout_ms: None,
+        },
+    )
+    .ok()?;
+    read_child_diff(git, oid).await
+}
+
+async fn read_child_diff(mut git: tokio::process::Command, oid: &str) -> Option<String> {
     use std::process::Stdio;
-    let mut child = tokio::process::Command::new("git")
-        .current_dir(repo)
+    let mut child = git
         .args([
             "--no-replace-objects",
             "--no-pager",
@@ -1344,38 +1389,6 @@ pub async fn dispatch_request(
                 serde_json::to_value(result)
                     .map_err(|error| NodeRequestError::InvalidParams(error.to_string()))
             })
-        }
-        "agent.start" => {
-            let params: AgentStartRequest = match serde_json::from_value(request.params) {
-                Ok(params) => params,
-                Err(error) => return invalid_params_response(id, error.to_string()),
-            };
-            if let Err(error) = validate_agent_start_request(&params) {
-                Err(error)
-            } else {
-                let python = params.python.unwrap_or_else(|| "python3".into());
-                start_exec_session(ExecSpawnRequest {
-                    argv: vec![
-                        python,
-                        "-P".into(),
-                        "-m".into(),
-                        "jewel_agent.cli".into(),
-                        "run".into(),
-                        "--task-file".into(),
-                        params.task_file,
-                    ],
-                    cwd: Some(params.workspace),
-                    env: BTreeMap::new(),
-                    timeout_ms: params.timeout_ms,
-                })
-                .await
-                .and_then(|result| {
-                    serde_json::to_value(AgentStartResponse {
-                        session_id: result.session_id,
-                    })
-                    .map_err(|error| NodeRequestError::InvalidParams(error.to_string()))
-                })
-            }
         }
         "exec.poll" => {
             let params: ExecPollRequest = match serde_json::from_value(request.params) {
@@ -2638,6 +2651,7 @@ mod tests {
         assert_eq!((node.docker_rpc, node.compose_preflight), (0, 0));
         assert_eq!(node.deployment_policy, 0);
         assert_eq!(node.agent_runtime, None);
+        assert_eq!(node.agent_sandbox, 0);
         assert_eq!(
             (
                 node.memory_total_bytes,
@@ -2965,15 +2979,14 @@ mod tests {
         git(&["commit", "-am", "second"]);
         let second = git(&["rev-parse", "HEAD"]);
         assert!(node.dispatch(request("HEAD")).await.error.is_some());
-        let output = node.dispatch(request(&first)).await.result.unwrap();
-        let patch = output.as_str().unwrap();
+        let command = || {
+            let mut git = tokio::process::Command::new("git");
+            git.current_dir(&repo);
+            git
+        };
+        let patch = read_child_diff(command(), &first).await.unwrap();
         assert!(patch.starts_with(&format!("{first}\0{base}\0\n:")) && patch.ends_with("+first\n"));
-        assert!(node
-            .dispatch(request(&second))
-            .await
-            .result
-            .unwrap()
-            .is_null());
+        assert!(read_child_diff(command(), &second).await.is_none());
     }
 
     #[test]

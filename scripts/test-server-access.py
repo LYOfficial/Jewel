@@ -986,6 +986,9 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     detail = 'deployments/' + ids[-1]
     config = (ROOT / 'scripts/demo-service/.jewel/jewel.yml').read_text(encoding='utf8')
     plan = api(detail + '/plan', dict(config=config), admin)['plan']
+    required = config.replace('deploy:', 'deploy:\n  require_approval: true')
+    assert api(detail + '/plan', dict(config=required), admin)['require_approval'] is True
+    api(detail + '/plan', dict(config=required.replace('require_approval:', 'require_aproval:')), admin, 400)
     check = plan['health_check']
     assert plan['timeout_seconds'] == 30 and check == plan['rollback_health_check']
     assert (check['attempts'], check['consecutive_successes'], check['interval_ms']) == (6, 2, 200)
@@ -1000,6 +1003,23 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     page = member.context.new_page()
     page.set_viewport_size(dict(width=360, height=740))
     page.goto(base)
+    # Only completed attempts contribute to the success rate. Exercise the
+    # real dashboard with a mix of approval and execution states.
+    dashboard = admin_page.context.new_page()
+    data = api('bootstrap', token=admin)
+    states = ['awaiting_approval', 'rejected', 'queued', 'deploying']
+    data['deployments'] = [dict(row, state=state) for row, state in zip(data['deployments'], states, strict=False)]
+    dashboard.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=data))
+    dashboard.goto(base)
+    metric = dashboard.locator('.j-card').filter(has_text=m['deploymentSuccessRate'])
+    expect(metric).to_contain_text('—')
+    expect(metric).to_contain_text(m['noData'])
+    for state in ['succeeded', 'failed', 'rolled_back']:
+        data['deployments'].append(dict(original, id=state, state=state, run_id=run))
+    dashboard.reload()
+    expect(metric).to_contain_text('33%')
+    expect(metric).to_contain_text(m['deploymentCount'].format(3))
+    dashboard.close()
     for lang in ('en', 'zh-TW', 'zh-CN'):
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
@@ -1109,6 +1129,24 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     expect(form.get_by_role('alert')).to_be_visible()
     expect(submit).to_be_disabled()
     expect(notes).to_have_value('checked')
+    snapshot.update(state='awaiting_approval', release_phase='awaiting_approval', transfer=None)
+    expect(page.get_by_text(m['deploymentApprovalHold'])).to_be_visible(timeout=7000)
+    expect(page.get_by_role('button', name=m['approveDeployment'])).to_have_count(0)
+    decision = dict(server_id=target, revision=snapshot['revision'], decision='reject', confirm=True)
+    for actor in (user, manager, fixture['STATIC']):
+        api(detail + '/decision', decision, actor, 403)
+    api(detail + '/decision', dict(decision, confirm=False), admin, 400)
+    view.get_by_role('button', name=m['rejectDeployment'], exact=True).click(timeout=7000)
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        view.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(view.get_by_text(messages['rejectDeploymentHint'])).to_be_visible()
+        assert view.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with view.expect_response(url + '/decision') as response:
+        view.get_by_role('button', name=m['confirmRejectDeployment']).click()
+    assert response.value.status == 409 and response.value.request.post_data_json == decision
+    expect(view.get_by_text(m['deploymentApprovalConflict'])).to_be_visible()
+    expect(view.get_by_role('button', name=m['confirmRejectDeployment'])).to_have_count(0)
     view.close()
     api(permissions, grant(alice), admin)
     api(permissions, grant(bob), admin)
@@ -1192,6 +1230,7 @@ def exercise(directory, admin, password, browser):
     search = dict(branch='main', expected_head='0' * 40, query='demo')
     api('repositories/bob/demo/search', search, user, 403)
     api('repositories/alice/demo/search', search, user, 409)
+    api('repositories/bob/demo/new-file', dict(branch='main', expected_head='0' * 40, path='a.txt'), user, 403)
     model = api('models', dict(name='local', model='demo', base_url='https://fixture.invalid/v1',
                                api_key=secrets.token_hex(16)), admin, 201)['id']
     api('models/' + model + '/usage', token=user, status=403)
@@ -1256,6 +1295,33 @@ def exercise(directory, admin, password, browser):
     member.reload()
     expect(member.get_by_text(m['rightUse'], exact=True)).to_be_visible()
     expect(member.get_by_role('button', name=m['serverPermissions'])).to_have_count(0)
+    # Use the same granted worker with an old, malformed or verified probe.
+    view = member.context.new_page()
+    view.set_viewport_size(dict(width=360, height=760))
+    snapshot = api('bootstrap', token=user)
+    machine = next(s for s in snapshot['servers'] if s['id'] == worker)
+    info = dict(os='linux', arch='x86_64', git=True, agent_runtime=True, job_sandbox=1)
+    machine.update(status='ready', host_key_confirmed=1, last_probe=dict(node=info))
+    view.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=snapshot))
+    view.goto(base + '/#/run/' + run)
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        view.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        expect(view.get_by_text(messages['waitingForWorker'])).to_be_visible()
+        assert view.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    for value in ('1', 1):
+        info.update(agent_sandbox=value)
+        view.reload()
+        expect(view.locator('.j-run-steps')).to_be_visible()
+        expect(view.get_by_text(m['waitingForWorker'])).to_have_count(int(value != 1))
+        view.goto(base + '/#/servers')
+        machine_card = view.locator('.j-card').filter(has=view.get_by_role('heading', name='worker', exact=True))
+        machine_card.get_by_role('button', name=m['details'], exact=True).click()
+        badge = m['nodeDetected' if value == 1 else 'nodeNotDetected']
+        expect(machine_card.get_by_text(m['nodeAgentSandbox'] + ' · ' + badge, exact=True)).to_be_visible()
+        view.goto(base + '/#/run/' + run)
+    view.close()
+    print('Mobile agent queue and sandbox capability: old probe, string, integer and three locales OK')
     api('servers/' + worker + '/probe', {}, user, 403)
     api(history, token=user, status=403)
     workflow = dict(workflow='name: CI\njobs:\n  build:\n    steps:\n      - run: echo ok\n')
@@ -1342,9 +1408,11 @@ def exercise(directory, admin, password, browser):
     placement.keyboard.press('Escape')
     expect(menu).to_be_focused()
     expect(choice).to_have_value(target)
+    placement.get_by_role('checkbox', name=m['requireDeploymentApproval']).check()
     with placement.expect_response(base + '/api/v1/' + path + '/release') as bound:
         placement.get_by_role('button', name=m['bindDeployTarget']).click()
     assert bound.value.status == 200 and bound.value.json()['server_id'] == target
+    assert bound.value.json()['require_approval'] is True
     assert api(path + '/release', token=user)['phase'] == 'bound'
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute('UPDATE jobs SET runner_server_id=?,started_at=created_at WHERE id=?', (worker, job.split('/')[1]))
@@ -1363,14 +1431,25 @@ def exercise(directory, admin, password, browser):
         with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
             db.execute('UPDATE servers SET region=? WHERE id=?', (region, worker))
         placement.reload()
-        expect(placement.get_by_text(m['deployAfterMerge'].format('deploy · east'))).to_be_visible()
+        expect(placement.get_by_text(m['deployAfterApproval'].format('deploy · east'))).to_be_visible()
         expect(placement.get_by_text(m['crossRegionWorkers'].split('{')[0])).to_have_count(int(region == 'west'))
     api(permissions, grant(alice), admin)
     placement.reload()
-    expect(placement.get_by_text(m['deployAfterMerge'].format('deploy · east'))).to_be_visible()
+    expect(placement.get_by_text(m['deployAfterApproval'].format('deploy · east'))).to_be_visible()
     expect(placement.get_by_text(notice)).to_have_count(0)
     api(deploy_permissions, grant(alice), admin)
     api(path + '/release', token=admin, status=404)
+    # A new default-branch policy must win even when a client explicitly opts out.
+    policy = source / '.jewel/jewel.yml'
+    policy.write_bytes(policy.read_bytes().replace(b'deploy:', b'deploy:\n  require_approval: true'))
+    for args in [('-c', 'user.name=Demo', '-c', 'user.email=test@example.org', 'commit', '-qam', 'require approval'),
+                 ('push', '-q', directory / 'repos/alice/demo.git', 'main')]:
+        subprocess.run(['git', *args], cwd=source, check=True)
+    for body in (dict(server_id=target), dict(server_id=target, require_approval=False)):
+        api(deploy_permissions, grant(alice, deploy=True), admin)
+        assert api(path + '/release', body, user)['require_approval'] is True
+        api(deploy_permissions, grant(alice), admin)
+        api(path + '/release', token=admin, status=404)
     placement.reload()
     expect(placement.locator('.j-run-steps')).to_be_visible()
     expect(placement.get_by_text('deploy · east', exact=False)).to_have_count(0)

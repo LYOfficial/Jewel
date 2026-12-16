@@ -2416,7 +2416,7 @@ impl Store {
             FROM deployments d JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
             WHERE d.server_id=? AND d.state='succeeded')
             SELECT revision FROM recent WHERE pos<=? UNION SELECT rollback_revision FROM recent WHERE pos=1 AND rollback_revision IS NOT NULL
-            UNION SELECT revision FROM deployments WHERE server_id=? AND state IN ('queued','deploying','verifying')")
+            UNION SELECT revision FROM deployments WHERE server_id=? AND state IN ('awaiting_approval','queued','deploying','verifying')")
             .bind(server).bind(i64::from(keep.max(2))).bind(server).fetch_all(&self.pool).await?)
     }
 
@@ -2437,13 +2437,17 @@ impl Store {
         ) {
             return Err(StoreError::InvalidValue("deployment state".into()));
         }
-        sqlx::query(
-            "UPDATE deployments SET state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        let changed = sqlx::query(
+            "UPDATE deployments SET state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+             AND NOT EXISTS (SELECT 1 FROM run_releases WHERE deployment_id=deployments.id)",
         )
         .bind(state)
         .bind(id)
         .execute(&self.pool)
         .await?;
+        if changed.rows_affected() == 0 && self.is_managed_deployment(id).await? {
+            return Err(StoreError::Conflict);
+        }
         self.deployment(id).await
     }
 
@@ -4632,7 +4636,7 @@ mod tests {
     }
 
     async fn isolated_worker(store: &Store, name: &str) {
-        let node = serde_json::json!({"job_sandbox": 1, "job_deadline": 1});
+        let node = serde_json::json!({"job_sandbox": 1, "job_deadline": 1, "agent_sandbox": 1});
         store
             .record_server_probe(
                 &store.server(name).await.unwrap(),
@@ -5097,12 +5101,12 @@ mod tests {
             .await?;
         assert!(matches!(
             store
-                .bind_release_for("run", "target", "digest", "other", true)
+                .bind_release_for("run", "target", "digest", "other", true, false)
                 .await,
             Err(StoreError::Forbidden)
         ));
         store
-            .bind_release_for("run", "target", "digest", "acme", true)
+            .bind_release_for("run", "target", "digest", "acme", true, false)
             .await?;
         store.set_server_grant("target", &admin, &none).await?;
         assert!(matches!(
@@ -7371,6 +7375,28 @@ mod tests {
             .await?;
         store.create_run("before", "task").await?;
         store.enqueue_agent("before", "admin").await?;
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!(true),
+            serde_json::json!("1"),
+            serde_json::json!(0),
+        ] {
+            let node =
+                serde_json::json!({"job_sandbox":1,"agent_runtime":true,"agent_sandbox":invalid});
+            store
+                .record_server_probe(
+                    &store.server("worker").await?,
+                    None,
+                    Ok((&node, &serde_json::Value::Null)),
+                )
+                .await?;
+            assert!(store.claim_agent().await?.is_none());
+            assert!(matches!(
+                store.start_trial("model", "first", "admin", "{}").await,
+                Err(StoreError::InvalidTransition(_))
+            ));
+        }
+        isolated_worker(&store, "worker").await;
         store.start_trial("model", "first", "admin", "{}").await?;
         assert!(store.claim_agent().await?.is_none());
         assert!(store

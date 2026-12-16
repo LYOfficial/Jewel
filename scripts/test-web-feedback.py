@@ -894,6 +894,125 @@ def check_editor(page, directory, admin):
     page.set_viewport_size(dict(width=390, height=844))
     print('Editor workspace: pinned tree, tab undo, preview, per-file resolution, PR creation and atomic batch OK')
 
+    page.get_by_label(m['currentBranch'], exact=True).select_option('main')
+    add = page.get_by_role('button', name=m['newFile'], exact=True)
+    popup = page.get_by_role('dialog', name=m['newFile'], exact=True)
+    path = popup.get_by_label(m['workspacePath'])
+    workflow = '.jewel/workflows/单元 测试.yml'
+    for lang, width in [('en', 360), ('zh-TW', 390), ('zh-CN', 1440)]:
+        page.set_viewport_size(dict(width=width, height=850))
+        picker.select_option(lang)
+        translated = messages[lang]
+        trigger = page.get_by_role('button', name=translated['newFile'], exact=True)
+        trigger.click()
+        field_path = page.get_by_label(translated['workspacePath'])
+        expect(field_path).to_be_focused()
+        field_path.fill('docs/../outside')
+        field_path.press('Enter')
+        expect(page.get_by_role('dialog').get_by_role('alert')).to_have_text(
+            translated['errors']['invalid repository path'])
+        capture('new-file-' + lang)
+        page.keyboard.press('Escape')
+        expect(trigger).to_be_focused()
+    page.get_by_text('docs', exact=True).click()
+    add.click()
+    expect(path).to_have_value('docs/')
+    for occupied in [notes, 'docs', 'data.bin/sub']:
+        path.fill(occupied)
+        path.press('Enter')
+        expect(popup.get_by_role('alert')).to_have_text(m['errors']['file path is occupied'])
+    path.fill(workflow)
+    path.press('Enter')
+    expect(field).to_be_focused()
+    expect(tree.get_by_text('单元 测试.yml', exact=True)).to_be_visible()
+    expect(card.locator('input[name=editTo]').last).to_be_disabled()
+    page.keyboard.insert_text('name: Unit\njobs:\n  test:\n    steps: [{run: echo ok}]\n')
+    button('newFile').click()
+    expect(path).to_have_value('.jewel/workflows/')
+    path.fill(workflow + '/child')
+    path.press('Enter')
+    expect(popup.get_by_role('alert')).to_have_text(m['errors']['file path is occupied'])
+    path.fill('docs/empty.txt')
+    path.press('Enter')
+    expect(tree.get_by_text('empty.txt', exact=True)).to_be_visible()
+    message.fill('Add workflow and empty file')
+    card.get_by_role('textbox', name=m['editNewBranch']).fill('updates/checks')
+    capture('new-files-1440')
+    git('checkout', '-q', '--detach', newest)
+    moved = push(6)
+    with page.expect_response(url) as stale:
+        button('createBranchAndCommit').click()
+    assert stale.value.status == 409 and all(i.get('missing') for i in stale.value.json()['items'])
+    expect(dialog).to_contain_text(m['editMissing'])
+    expect(button('useLatest')).to_be_disabled()
+    button('editNextFile').click()
+    with page.expect_response(url) as added:
+        button('submitMerged').click()
+    assert added.value.status == 201 and all(i['create_only'] for i in added.value.request.post_data_json['changes'])
+    git('fetch', '-q', repo, 'updates/checks')
+    assert git('rev-parse', 'FETCH_HEAD^') == moved
+    assert git('show', 'FETCH_HEAD:' + workflow).startswith('name: Unit')
+    assert git('cat-file', '-s', 'FETCH_HEAD:docs/empty.txt') == '0'
+    direct = dict(branch='updates/checks', expected_head=git('rev-parse', 'FETCH_HEAD'), message='No replacement',
+                  author='Editor', author_email='editor@localhost',
+                  changes=[dict(path='docs/empty.txt', content='replaced', create_only=True)])
+    assert api('repositories/admin/editor/commit', direct, admin, 409)['error'] == 'file path is occupied'
+    expect(card).to_contain_text(m['committed'])
+    page.set_viewport_size(dict(width=360, height=850))
+    add.click()
+    path.fill('race.md')
+    path.press('Enter')
+    expect(field).to_be_focused()
+    page.keyboard.insert_text('my draft')
+    message.fill('Concurrent add')
+    git('checkout', '-q', '--detach', 'FETCH_HEAD')
+    (work / 'race.md').write_bytes(b'')
+    ahead = push(7, 'updates/checks')
+    with page.expect_response(url) as collision:
+        button('commitToCurrentBranch').click()
+    assert collision.value.status == 409 and collision.value.json()['items'][0]['content'] == ''
+    expect(card.get_by_role('alert')).to_have_text(m['draftCollision'].format('race.md'))
+    expect(button('commitToCurrentBranch')).to_be_disabled()
+    expect(field).to_contain_text('my draft')
+    capture('new-file-collision-360')
+    button('renameDraft').click()
+    rename = page.get_by_role('dialog', name=m['renameDraft'])
+    replacement = rename.get_by_label(m['workspacePath'])
+    expect(replacement).to_have_value('race.md')
+    replacement.fill('race.md/other')
+    replacement.press('Enter')
+    expect(rename.get_by_role('alert')).to_have_text(m['errors']['file path is occupied'])
+    replacement.fill('docs/mine.md')
+    ahead = push(8, 'updates/checks')
+    replacement.press('Enter')
+    expect(rename.get_by_role('alert')).to_have_text(m['recheckDraftPath'])
+    expect(rename).to_contain_text(ahead[:8])
+    expect(replacement).to_have_value('docs/mine.md')
+    replacement.press('Enter')
+    expect(field).to_contain_text('my draft')
+    expect(message).to_have_value('Concurrent add')
+    with page.expect_response(url) as check_again:
+        button('commitToCurrentBranch').click()
+    assert check_again.value.status == 409 and check_again.value.json()['current_head'] == ahead
+    expect(dialog).to_contain_text('docs/mine.md')
+    with page.expect_response(url) as renamed:
+        button('submitMerged').click()
+    assert renamed.value.status == 201 and renamed.value.json()['previous_head'] == ahead
+    expect(card).to_contain_text(m['committed'])
+    git('fetch', '-q', repo, 'updates/checks')
+    assert git('rev-parse', 'FETCH_HEAD^') == ahead and git('cat-file', '-s', 'FETCH_HEAD:race.md') == '0'
+    assert git('show', 'FETCH_HEAD:docs/mine.md') == 'my draft'
+    add.click()
+    path.fill('discarded.md')
+    path.press('Enter')
+    expect(field).to_be_focused()
+    page.once('dialog', lambda d: d.accept())
+    button('cancel').click()
+    expect(card).to_have_count(0)
+    assert git('ls-remote', repo, 'refs/heads/updates/checks').split()[0] == renamed.value.json()['commit_id']
+    assert not errors, errors
+    print('New files: trilingual paths, nested drafts, empty blobs, concurrent addition and atomic branch CAS OK')
+
 
 def check_code_search(page, directory, admin):
     api = fixture['api']

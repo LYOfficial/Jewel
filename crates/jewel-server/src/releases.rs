@@ -10,8 +10,55 @@ const CONFIG: &str = ".jewel/jewel.yml";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct BindRelease {
     server_id: String,
+    #[serde(default)]
+    require_approval: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Decision {
+    Approve,
+    Reject,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReleaseDecision {
+    server_id: String,
+    revision: String,
+    decision: Decision,
+    confirm: bool,
+}
+
+pub(super) async fn decide(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    Json(body): Json<ReleaseDecision>,
+) -> Response {
+    let Some(actor) = auth.filter(|a| a.is_superadmin) else {
+        return store_error(StoreError::Forbidden);
+    };
+    if !body.confirm {
+        return store_error(StoreError::InvalidValue("deployment confirmation".into()));
+    }
+    match store
+        .decide_release(
+            &id,
+            &actor.user.id,
+            &body.server_id,
+            &body.revision,
+            matches!(body.decision, Decision::Approve),
+        )
+        .await
+    {
+        Ok(()) => get_deployment(State(store), Some(actor), Path(id)).await,
+        Err(StoreError::Conflict) => StatusCode::CONFLICT.into_response(),
+        Err(e) => store_error(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -101,7 +148,7 @@ pub(super) async fn bind(
         Ok(head) => head,
         Err(error) => return git_edit_error(error),
     };
-    let (hash, _) = match config_at(&path, &head) {
+    let (hash, plan) = match config_at(&path, &head) {
         Ok(config) => config,
         Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
     };
@@ -112,6 +159,7 @@ pub(super) async fn bind(
             &hash,
             &actor.user.id,
             !actor.is_superadmin,
+            request.require_approval || plan.require_approval,
         )
         .await
     {
@@ -180,6 +228,11 @@ async fn transfer(
     anyhow::ensure!(
         config_digest == binding.config_digest,
         "deployment config changed since administrator binding"
+    );
+    // A binding created by a previous release could have ignored this field.
+    anyhow::ensure!(
+        !config.require_approval || binding.require_approval,
+        "repository requires approval; bind a new run"
     );
     let mut request = DeployPlanRequest {
         deployment_id: deployment.id.clone(),

@@ -365,8 +365,10 @@ must already define the health and rollback plan in `.jewel/jewel.yml`.
 
 Revoking worker use prevents new claims on that host and cancels running delegated
 jobs. Active Agents move to `NeedsHuman`. Revoking deployment removes unmerged
-bindings; an executing release continues through journal reconciliation. Revocation
-does not undo effects of already executed commands.
+bindings, closes held and queued delegated releases, and fails transfers before
+plan execution. Restoring the grant does not revive those releases. An executing
+release continues through journal reconciliation. Revocation does not undo
+effects of already executed commands.
 
 ## Enroll an SSH server
 
@@ -436,6 +438,16 @@ No pip installation is needed. Check **Agent runtime** in server details:
 a dash indicates an old probe or node, and a failed check means Python or
 temporary storage needs attention. A ready SSH connection alone does not
 establish that the worker can run the agent.
+
+**Agents and Harness evaluations** require Linux, `bubblewrap`, `util-linux`,
+unprivileged user namespaces and a non-root SSH account. Drain active attempts,
+update the forge, install its bundled node and probe again. Look for **Agent and
+evaluation sandbox** in addition to the Python check. The probe runs the embedded
+package with system Python in isolation, verifies Git, a workspace write and a
+round trip over a private Unix socket to a temporary loopback listener. This
+does not test provider access or SSH port forwarding. Without a qualifying
+worker, dispatched agents wait and evaluations cannot start. Older controllers
+using `workspace.open` require their matching older node on rollback.
 
 For **workflow jobs**, install `bubblewrap` and `util-linux` on a Linux worker
 with unprivileged user namespaces, `/usr/bin/git` and a non-root SSH account.
@@ -685,6 +697,17 @@ Except for the gateway histogram and proxy counters, samples come from a single 
   headers, excluding subsequent downloads and WebSocket traffic.
 
 ## SSH archive delivery
+
+Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
+branch to require approval for managed releases. Check the spelling of all
+`deploy` fields before upgrading: unknown keys now prevent binding and transfer.
+If an older automatic binding ignored a required gate, create a new Run and bind
+again. Otherwise you can opt in for just one Run by selecting **Require superadmin
+approval after merge** before binding the target. Both settings default to false.
+Open the resulting deployment from the inbox, check the target and full merge
+commit against the reviewed change, then approve or reject and confirm. A hold
+survives restarts without reserving the host. Reject an obsolete hold if a newer
+deployment has already queued or executed. Rejection preserves the Git merge.
 
 Use consistent `region` names when registering workers and deployment hosts.
 Bind the release target on the Run before dispatch to prefer workers in that

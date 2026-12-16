@@ -20,10 +20,27 @@ An open PR diff remains readable; `path_approvals` reports
 `{"invalid":true,"error":"git_storage_full"}` when the merge preview would
 need to write Git objects. Refresh the diff after restoring space.
 
+For `tree`, `blob` and `commits`, use a branch name, `refs/heads/<name>`,
+`refs/tags/<name>` pointing to a commit, or a full commit ID reachable from
+a direct branch or tag. Short names select branches, even if a tag has the
+same name. Use the full branch ref for names starting with `refs/` or looking
+like object IDs. Arbitrary revision expressions, symbolic aliases and private
+Run refs are rejected. Code reads and search recheck the human session and
+repository read permission before returning results. Up to 16 concurrent
+blocking browse requests are admitted; excess requests return 429.
+
 For editor commits, Jewel sets both Git author and committer from the session:
 `username <username@users.noreply.jewel>`, or `Jewel [API] <api@automation.jewel>`
 for the static automation token. Legacy `author` and `author_email` fields are
 ignored. This attribution does not authenticate authors in pushed Git objects.
+
+Editor commits and branch creation recheck the original human session, username
+and current push permission after reading the body and again with Git refs
+locked. Revocation before the final check returns 403 and no ref moves.
+`from_branch` is a branch name, not a Git revision expression. Creating a branch
+verifies its source and creates its destination in the same transaction.
+The new-file preflight checks authorization after body extraction. A stale
+commit rechecks it before returning the current file contents in a 409.
 
 Repository commits compare `expected_head` against `branch` or, when creating
 a topic branch, against `create_from`. Source verification and topic creation
@@ -249,11 +266,23 @@ POST `{user_id,role,expected_revision}` to the same endpoint. `guest` and `repor
 
 If an older database contains a user and an organization with the same name, the organization owns that namespace. The matching username grants neither personal project access nor a personal import destination. Authorized organization imports remain available.
 
+### Repository members
+
+`GET /api/v1/repositories/{id}/members` uses the repository ID and returns `{revision,visibility,can_assign_admin,items:[{username,role,inherited}]}`. Only direct assignments appear. `inherited` is the code access remaining without the grant (`none`, `read` or `write`). Both methods require a human session after password setup and return `Cache-Control: no-store`.
+
+POST `{username,role,expected_revision}` to the same endpoint. Use the exact login name. `read` permits browsing and cloning, `write` also permits pushes and web editing subject to branch protection. `admin` adds management of other users' read/write grants. Only personal owners and instance superadmins can assign, change or remove administrators. `none` removes a direct assignment. The result is the updated roster; mutation and `repository.role` audit commit together. Unknown roles return 400, unauthorized managers 403, ineligible or missing targets 404, stale or unchanged assignments 409 (`repository_members_changed`). Reload after conflicts or lost responses. Changes to organization membership also invalidate the revision.
+
+### Repository visibility
+
+Personal owners and instance superadmins can POST `{visibility,expected_revision}` to `/api/v1/repositories/{id}/visibility` using a human session. Use the revision from `GET /api/v1/repositories/{id}/members`. Success returns the updated roster with recalculated inherited access. The change and `repository.visibility` audit commit together. Invalid visibility returns 400, insufficient access 403, unchanged or stale settings 409 (`repository_visibility_changed`). Read the roster again before retrying. Visibility and membership share a revision, including changes reverted to their original values.
+
+`private` removes the baseline read grant. Both `internal` and `public` allow all signed-in human members to browse and clone code, including history. Neither allows anonymous access. Direct grants and organization roles continue to apply.
+
 ### Server permissions
 
 After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns readable repositories, personal tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
 
-Repository discovery uses the Git read policy. Signed-in humans see their own repositories, authorized organization repositories, and `internal` and `public` code. Both visibility levels require authentication. `can_push` allows code writes subject to branch protection; `project_access` marks the personal or administrative project view. Neither flag replaces server-side checks. Organization roles alone do not grant Issue, pull request, task, Run, model or deployment access. The code-only view supports tree, blob, search, commits and branches. Read-only users can issue read-only personal Git tokens for these repositories.
+Repository discovery uses the Git read policy. Signed-in humans see their own repositories, direct and organization grants, and `internal` and `public` code. Both visibility levels require authentication. `can_push` allows code writes subject to branch protection; `can_manage_members` allows roster access; `project_access` marks the personal or instance administrator project view. These flags never replace server-side checks. Organization and repository roles alone do not grant Issue, pull request, task, Run, model or deployment access. The code-only view supports tree, blob, search, commits and branches. Read-only users can issue read-only personal Git tokens for these repositories.
 
 Notifications are a current view, not an audit history. Items contain `id,kind,resource,state,title,context,run_id,created_at,unread`. `resource` identifies a Run (`run`), PR (`review`, `signature`), Job (`job`), deployment (`deployment`) or server (`server`). An open local PR is not an assignment: only `signature` names a missing human approval from a checked automatic merge. Imported discussions and pending automated reviews are excluded. A host operator without repository access receives no Run link (`run_id: null`). Failed managed deliveries and rollbacks replace their corresponding Run alerts when the deployment is visible. Reads are personal and do not approve, retry or otherwise change the resource. Replacement occurrences have new IDs; the client must submit the IDs it displayed.
 

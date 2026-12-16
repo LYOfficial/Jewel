@@ -338,6 +338,16 @@ In **Administration → Organizations**, a signed-in human superadmin can create
 
 Select **Remove** to end membership. Signed-in users keep baseline read access to public and internal repositories. Existing Git tokens stay scoped to their repository and are checked against current permissions; restoring access can make an unexpired token usable again. Revoke the token separately if needed. After a conflict or a lost response, refresh the roster and check the current role before retrying.
 
+## Repository members
+
+Open **Repository → Settings → Repository members**. Enter an existing member's exact username, select a role and confirm the repository and account. Personal owners and instance superadmins may grant administrator access. A repository administrator can manage other members' read and write access, but cannot change administrators, grant instance privileges, or access project models and deployments through this role.
+
+Select a member to edit or remove their direct grant. The list shows the access that would remain after removal. For example, a developer in the parent organization keeps write access even with a direct read-only grant. To stop access, check **both** sources and repository visibility. Removing an administrator leaves their previous grants to others in place. Refresh after a conflict or a lost response. Revoke personal tokens separately if they should stay disabled after regranting access.
+
+## Repository visibility
+
+Under **Repository → Settings → Visibility**, personal owners and instance superadmins can switch between private, internal and public. Check the repository name and audience before confirming. Internal and public both give all signed-in members read access to the full code history. Anonymous access is disabled. After switching to private, review remaining direct and organization grants. Previously downloaded copies cannot be recalled. If confirmation fails, refresh the member list to check both visibility and grants before retrying.
+
 ## Personal Git tokens
 
 Sign in to **Personal settings → Personal Git tokens** over HTTPS or on
@@ -443,6 +453,11 @@ at the locked `prepared` phase, even without a workflow. Registering the same
 public key again does not authorize a push started under the old registration.
 A rejection after quarantine can leave unreachable Git objects. Revocation
 does not reverse an update past the last check or stop an active download.
+
+Web edits and new branches also recheck the session and write permission while
+Git holds the reference locks. An expired session, changed login name, lost
+permission or unavailable final authorization aborts the transaction. The
+editor rejects symbolic destinations. Refresh access before retrying a 403.
 
 Smart HTTP and SSH pushes require space above `data.reserve_mib` on the
 data, bare repository and objects volumes. The smallest headroom, capped

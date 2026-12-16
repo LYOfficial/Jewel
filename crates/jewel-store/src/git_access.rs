@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{RepositoryRecord, SqlitePool, Store, StoreError};
-use jewel_core::{allows, Permission, Role};
+use jewel_core::policy::RepositoryAccess;
 use serde::Serialize;
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
@@ -38,22 +38,25 @@ pub struct GitKey {
     created_at: String,
 }
 
-fn role(name: &str) -> Option<Role> {
-    Some(match name {
-        "owner" | "admin" => Role::Owner,
-        "maintainer" => Role::Maintainer,
-        "developer" | "write" => Role::Developer,
-        "reporter" | "read" => Role::Reporter,
-        "guest" => Role::Guest,
-        _ => return None,
-    })
+#[derive(sqlx::FromRow)]
+struct CodeRoles {
+    git_role: String,
+    direct_role: Option<String>,
+}
+
+impl CodeRoles {
+    fn effective(&self) -> RepositoryAccess {
+        RepositoryAccess::inherited(&self.git_role)
+            .max(RepositoryAccess::direct(self.direct_role.as_deref()))
+    }
 }
 
 #[derive(sqlx::FromRow)]
 struct AccessRow {
     #[sqlx(flatten)]
     repository: RepositoryRecord,
-    git_role: String,
+    #[sqlx(flatten)]
+    roles: CodeRoles,
     project_access: bool,
 }
 
@@ -62,6 +65,7 @@ pub struct VisibleRepository {
     #[serde(flatten)]
     repository: RepositoryRecord,
     can_push: bool,
+    can_manage_members: bool,
     project_access: bool,
 }
 
@@ -158,12 +162,13 @@ impl Store {
                 .map(|repository| VisibleRepository {
                     repository,
                     can_push: true,
+                    can_manage_members: false,
                     project_access: true,
                 })
                 .collect());
         };
         let rows = sqlx::query_as::<_, AccessRow>(
-            "SELECT * FROM repository_git_access WHERE user_id=? AND git_role <> 'none' ORDER BY created_at DESC, id DESC"
+            "SELECT * FROM repository_code_access WHERE user_id=? AND (git_role <> 'none' OR direct_role IS NOT NULL) ORDER BY created_at DESC, id DESC"
         )
         .bind(user)
         .fetch_all(&self.pool)
@@ -171,10 +176,11 @@ impl Store {
         Ok(rows
             .into_iter()
             .filter_map(|row| {
-                let role = role(&row.git_role)?;
-                allows(role, Permission::Read).then(|| VisibleRepository {
+                let access = row.roles.effective();
+                (access >= RepositoryAccess::Read).then_some(VisibleRepository {
                     repository: row.repository,
-                    can_push: allows(role, Permission::Push),
+                    can_push: access >= RepositoryAccess::Write,
+                    can_manage_members: row.project_access || access == RepositoryAccess::Admin,
                     project_access: row.project_access,
                 })
             })
@@ -199,23 +205,20 @@ impl Store {
         name: &str,
         write: bool,
     ) -> Result<bool, StoreError> {
-        let resolved: Option<String> = sqlx::query_scalar(
-            "SELECT git_role FROM repository_git_access WHERE user_id=? AND owner=? AND name=?",
+        let resolved = sqlx::query_as::<_, CodeRoles>(
+            "SELECT git_role,direct_role FROM repository_code_access WHERE user_id=? AND owner=? AND name=?",
         )
         .bind(user)
         .bind(owner)
         .bind(name)
         .fetch_optional(conn)
         .await?;
-        let permission = if write {
-            Permission::Push
+        let required = if write {
+            RepositoryAccess::Write
         } else {
-            Permission::Read
+            RepositoryAccess::Read
         };
-        Ok(resolved
-            .as_deref()
-            .and_then(role)
-            .is_some_and(|role| allows(role, permission)))
+        Ok(resolved.is_some_and(|roles| roles.effective() >= required))
     }
 }
 

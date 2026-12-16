@@ -76,6 +76,17 @@ export function Empty({ title, detail, action }: { title: string; detail?: strin
   );
 }
 
+export function Field({ label, children, full = false }: { label: string; children: ReactNode; full?: boolean }) {
+  return (
+    <label
+      className={`${full ? "col-span-full max-[620px]:col-span-1" : ""} flex flex-col gap-1.5 text-xs font-semibold text-[var(--muted)]`}
+    >
+      {label}
+      {children}
+    </label>
+  );
+}
+
 export function CardHead({
   icon,
   title,

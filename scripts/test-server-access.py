@@ -246,6 +246,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         api(path+'issues', dict(title='denied'), user, 403)
 
     role('reporter')
+    check_code_refs(bare, git, path, user, head)
     assert api(path+'search', dict(branch='main', expected_head=head, query='shared'), user)['items']
     edit = dict(branch='topic', create_from='main', expected_head=head, message='test',
                 changes=[dict(path='shared.txt', content='new')])
@@ -311,6 +312,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
     member.reload()
     expect(view.get_by_text(m['repositoryNotFound'], exact=True)).to_be_visible()
     print('Repository discovery: org role changes, public/internal, code-only access, three locales and token scope OK')
+    check_collaborators(directory, base, page, member, admin, user, ids['code'], endpoint, alice)
 
     # A restored database can predate the namespace collision checks. Even a
     # matching organization owner role must not unlock personal project APIs.
@@ -341,6 +343,237 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
             db.execute("DELETE FROM organizations WHERE id='legacy'")
     assert api('tasks/'+tid, token=user)['id'] == tid
     print('Legacy organization collision: personal listings, detail and mutations isolated OK')
+
+
+def check_collaborators(directory, base, page, member, admin, user, repo, org, alice):
+    path = f'repositories/{repo}/members'
+    url = base + '/api/v1/' + path
+    settings = base + '/#/r/shared~code/settings'
+    initial = api(path, token=admin)
+    assert initial['items'] == [] and initial['can_assign_admin']
+    request = dict(username='alice', role='read', expected_revision=initial['revision'])
+    for actor in (user, fixture['STATIC']):
+        api(path, token=actor, status=403)
+        api(path, request, actor, 403)
+    api(path, dict(request, role='owner'), admin, 400)
+    for name in ('admin', 'missing', 'ALICE'):
+        api(path, dict(request, username=name), admin, 404)
+    page.goto(settings)
+    page.reload()
+    card = page.get_by_role('region', name=m['repoMembers'])
+    card.locator('[name=username]').fill('alice')
+    added = api(path, request, admin)
+    removed = api(path, dict(request, role='none', expected_revision=added['revision']), admin)
+    assert removed['items'] == [] and removed['revision'] != initial['revision']
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(url) as conflict:
+        card.locator('[type=submit]').click()
+    assert conflict.value.status == 409
+    expect(card.get_by_role('alert')).to_have_text(m['orgRefresh'])
+    card.get_by_role('button', name=m['refresh'], exact=True).click()
+
+    def grant(lang, role):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        catalog = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        form = page.get_by_role('region', name=catalog['repoMembers'])
+        expect(form.get_by_text(catalog['repoGrantInfo'])).to_be_visible()
+        if role == 'read':
+            form.locator('[name=username]').fill('alice')
+        else:
+            form.get_by_text('@alice', exact=True).click()
+        form.locator('[name=role]').select_option(role)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        dialogs = []
+        page.once('dialog', lambda d: (dialogs.append(d.message), d.dismiss()))
+        form.locator('[type=submit]').click()
+        assert '@alice' in dialogs[0] and 'shared/code' in dialogs[0]
+        page.once('dialog', lambda d: d.accept())
+        with page.expect_response(url) as changed:
+            form.locator('[type=submit]').click()
+        assert changed.value.status == 200 and 'no-store' in changed.value.headers['cache-control']
+        expect(form.get_by_role('status')).to_have_text(catalog['orgSaved'].format('alice'))
+        assert api(path, token=admin) == changed.value.json()
+        visible = [r for r in api('bootstrap', token=user)['repositories'] if r['id'] == repo]
+        if role == 'none':
+            assert visible == []
+        else:
+            current, = visible
+            assert not current['project_access'] and current['can_push'] == (role != 'read')
+            assert current['can_manage_members'] == (role == 'admin')
+
+    grant('en', 'read')
+    api('repositories/shared/code/branches', token=user)
+    api(path, token=user, status=403)
+    grant('zh-TW', 'admin')
+    member.goto(settings)
+    member.reload()
+    delegated = member.get_by_role('region', name=m['repoMembers'])
+    expect(delegated.get_by_role('button').filter(has_text='@alice')).to_be_disabled()
+    expect(member.get_by_text(m['agentModels'], exact=True)).to_have_count(0)
+    expect(delegated.locator('option[value=admin]')).to_have_count(0)
+    for route in ('models', 'issues', 'path-approvals'):
+        api('repositories/shared/code/' + route, token=user, status=403)
+    current = api(path, token=user)
+    assert not current['can_assign_admin'] and len(current['items']) == 1
+    expect(member.locator('#repo-access')).to_have_count(0)
+    api(f'repositories/{repo}/visibility', dict(visibility='public', expected_revision=current['revision']), user, 403)
+    change = dict(username='bob', role='write', expected_revision=current['revision'])
+    api(path, dict(change, username='alice'), user, 403)
+    api(path, dict(change, role='admin'), user, 403)
+    delegated.locator('[name=username]').fill('bob')
+    delegated.locator('[name=role]').select_option('write')
+    member.once('dialog', lambda d: d.accept())
+    with member.expect_response(url) as changed:
+        delegated.locator('[type=submit]').click()
+    assert changed.value.status == 200
+    stale = dict(change, role='none', expected_revision=changed.value.json()['revision'])
+    revision = api(org, token=admin)['revision']
+    org_role = api(org, dict(user_id=alice, role='developer', expected_revision=revision), admin)
+    api(path, stale, user, 409)
+    current = api(path, token=user)
+    assert current['items'][0] == dict(username='alice', role='admin', inherited='write')
+    api(path, dict(stale, expected_revision=current['revision']), user)
+    api(org, dict(user_id=alice, role='none', expected_revision=org_role['revision']), admin)
+    page.reload()
+    grant('zh-CN', 'none')
+    api(path, token=user, status=403)
+    api(path, change, user, 403)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        events = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE event LIKE '%repository.role%' ORDER BY id")]
+        assert [(e['previous'], e['role']) for e in events] == [('none', 'read'), ('read', 'none'), ('none', 'read'),
+                                                              ('read', 'admin'), ('none', 'write'), ('write', 'none'), ('admin', 'none')]
+        assert all(e['repository_id'] == repo for e in events) and events[4]['actor'] == alice
+    owned = next(r for r in api('repositories', token=user)['items'] if r['owner'] == 'alice' and r['name'] == 'demo')
+    own = f"repositories/{owned['id']}/members"
+    snapshot = api(own, token=user)
+    assert owned['can_manage_members'] and snapshot['can_assign_admin'] and snapshot['items'] == []
+    api(own, dict(request, expected_revision=snapshot['revision']), user, 404)
+    api(own, dict(change, role='admin', expected_revision=initial['revision']), user, 409)
+    appointed = api(own, dict(change, role='admin', expected_revision=snapshot['revision']), user)
+    assert appointed['items'] == [dict(username='bob', role='admin', inherited='none')]
+    assert api(own, dict(change, role='none', expected_revision=appointed['revision']), user)['items'] == []
+    public = next(r for r in api('repositories', token=user)['items'] if r['owner'] == 'bob' and r['name'] == 'docs')
+    public_path = f"repositories/{public['id']}/members"
+    state = api(public_path, token=admin)
+    public_change = dict(request, role='write', expected_revision=state['revision'])
+    state = api(public_path, public_change, admin)
+    assert state['items'] == [dict(username='alice', role='write', inherited='read')]
+    api(public_path, dict(request, role='none', expected_revision=state['revision']), admin)
+    assert public in api('repositories', token=user)['items']
+    print('Repository grants: trilingual mobile, direct and inherited access, delegation, stale revisions and audit OK')
+    check_visibility_changes(directory, base, page, admin, user, repo, owned['id'], alice)
+
+
+def check_visibility_changes(directory, base, page, admin, user, repo, personal, alice):
+    members = f'repositories/{repo}/members'
+    path = f'repositories/{repo}/visibility'
+    endpoint = base + '/api/v1/' + path
+    before = api(members, token=admin)
+    assert before['visibility'] == 'private' and not before['items']
+    request = dict(expected_revision=before['revision'], visibility='public')
+    for token, status in [(None, 401), (user, 403), (fixture['STATIC'], 403)]:
+        api(path, request, token, status)
+    api(path, dict(request, visibility='unlisted'), admin, 400)
+    api(path, dict(request, visibility='private'), admin, 409)
+    api(path, dict(request, owner='alice'), admin, 422)
+    yours = f'repositories/{personal}'
+    own = api(yours + '/members', token=user)
+    api(yours + '/visibility', request, user, 409)
+    for value in ('internal', 'private'):
+        own = api(yours + '/visibility', dict(visibility=value, expected_revision=own['revision']), user)
+        assert own['visibility'] == value
+
+    chunks = ROOT / 'web/dist/_next/static/chunks'
+    script, = [p.name for p in chunks.glob('*.js') if b'repo-policy' in p.read_bytes()]
+    assert script not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    chunk_url = base + '/_next/static/chunks/' + script + '*'
+    page.route(chunk_url, lambda r: r.fulfill(status=404, body=''))
+    page.reload()
+    alert = page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])
+    expect(alert).to_be_visible(timeout=10000)
+    page.unroute(chunk_url)
+    panel = page.locator('#repo-access')
+    expect(panel).to_be_visible()
+    page.route(base + '/api/v1/repositories/shared/code/models', lambda r: r.fulfill(status=503, json={}), times=1)
+    alert.get_by_role('button').click()
+    models = page.locator('#repo-models')
+    models.get_by_role('button', name=m['retry'], exact=True).click()
+    expect(models.locator('select').first).to_be_enabled()
+    nav = page.get_by_role('navigation', name=m['repositorySettings'])
+    nav.get_by_role('button', name=m['visibility'], exact=True).click()
+    expect(panel).to_be_focused()
+    assert panel.bounding_box()['y'] >= 55
+
+    # Returning to private must not revive stale visibility or member confirmations.
+    shared = api(path, request, admin)
+    hidden = api(path, dict(visibility='private', expected_revision=shared['revision']), admin)
+    assert hidden['revision'] != before['revision']
+    api(members, dict(username='alice', role='read', expected_revision=before['revision']), admin, 409)
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(endpoint) as stale:
+        panel.get_by_role('button', name=m['terms']['internal']).click()
+    assert stale.value.status == 409 and stale.value.json()['error'] == 'repository_visibility_changed'
+    card = page.locator('#repo-members')
+    expect(card.get_by_role('alert')).to_have_text(m['visibilityRefresh'])
+    expect(panel).to_have_count(0)
+    card.get_by_role('button', name=m['refresh'], exact=True).click()
+    for lang, value, width in [('en', 'internal', 360), ('zh-TW', 'public', 960), ('zh-CN', 'private', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        catalog = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        label = catalog['terms'][value]
+        switch = panel.get_by_role('button', name=label, exact=True)
+        dialogs = []
+        page.once('dialog', lambda d, log=dialogs: (log.append(d.message), d.dismiss()))
+        switch.click()
+        warning = catalog['visibilityPrivate' if value == 'private' else 'visibilityShared']
+        assert warning in dialogs[0] and 'shared/code' in dialogs[0]
+        expect(switch).to_have_attribute('aria-pressed', 'false')
+        page.once('dialog', lambda d: d.accept())
+        with page.expect_response(endpoint) as changed:
+            switch.click()
+        assert changed.value.status == 200 and changed.value.json() == api(members, token=admin)
+        expect(switch).to_have_attribute('aria-pressed', 'true')
+        expect(panel.get_by_role('status')).to_have_text(catalog['visibilitySaved'].format(label))
+        expect(page.locator('#view h1 + .j-chip')).to_have_text(label)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        api('repositories/shared/code/branches', token=user, status=403 if value == 'private' else 200)
+        api('repositories/shared/code/branches', status=401)
+        api('repositories/shared/code/issues', token=user, status=403)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        events = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE json_valid(event) AND json_extract(event,'$.event')='repository.visibility' ORDER BY id")]
+        assert [e['visibility'] for e in events] == ['internal', 'private', 'public', 'private', 'internal', 'public', 'private']
+        assert all(e['repository_id'] == personal and e['actor'] == alice for e in events[:2])
+        assert all(e['repository_id'] == repo for e in events[2:])
+        assert events[-1]['revision'] == changed.value.json()['revision']
+    print('Visibility: owner vs delegate, shared revision, audit, mobile locales, deferred settings and retry OK')
+
+
+def check_code_refs(bare, git, path, user, head):
+    # Keep the checkpoint disconnected from the branch graph, even by name.
+    def run(*args):
+        return git('-C', bare, *args)
+
+    private = run('commit-tree', head + '^{tree}', '-m', 'unpublished')
+    hidden = 'refs/jewel/runs/private'
+    run('update-ref', hidden, private)
+    run('symbolic-ref', 'refs/heads/alias', hidden)
+    run('symbolic-ref', 'refs/tags/alias', hidden)
+    run('update-ref', 'refs/replace/' + head, private)
+    assert [b['name'] for b in api(path+'branches', token=user)['items']] == ['main']
+    for ref in ('main', 'refs/heads/main', head):
+        item, = api(path+'commits?ref_name='+ref, token=user)['items']
+        assert item['id'] == head and item['subject'] == 'shared seed'
+        assert 'shared text' in api(path+'blob?path=shared.txt&ref_name='+ref, token=user)['content']
+    for ref in (hidden, private, private[:12], 'jewel/runs/private', 'alias', 'refs/tags/alias', 'main~0',
+                'refs/replace/'+head, run('rev-parse', head+'^{tree}'), run('rev-parse', head+':shared.txt')):
+        for route in ('tree?', 'blob?path=shared.txt&', 'commits?'):
+            api(path+route+'ref_name='+ref, token=user, status=400)
+    api(path+'search', dict(branch='alias', expected_head=private, query='shared'), user, 409)
+    run('update-ref', '-d', 'refs/replace/' + head)
+    run('symbolic-ref', '--delete', 'refs/tags/alias')
+    run('symbolic-ref', '--delete', 'refs/heads/alias')
+    print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
 
 
 def check_account_change(member, base, password):
@@ -816,7 +1049,7 @@ def check_path_approvals(directory, base, page, member, admin, user):
     page.reload()
     field = page.get_by_label(m['pathApprovals'], exact=True)
     field.fill('protected/ @bob')
-    save = page.get_by_role('button', name=m['saveChanges'], exact=True)
+    save = page.locator('form').filter(has=field).get_by_role('button', name=m['saveChanges'], exact=True)
     save.click()
     expect(page.get_by_text(m['errors']['invalid value: path approval rules'])).to_be_visible()
     field.fill('protected/ @admin')

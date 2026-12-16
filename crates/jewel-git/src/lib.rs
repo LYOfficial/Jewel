@@ -22,6 +22,8 @@ pub enum GitError {
     InvalidRef,
     #[error("protected branch cannot be updated directly")]
     ProtectedBranch,
+    #[error("repository write access revoked")]
+    AccessRevoked,
     #[error("agent token may only update the agent branch prefix")]
     AgentBranch,
     #[error("merge conflicts in {0:?}")]
@@ -388,7 +390,7 @@ pub fn commit_files_cas(
             branch,
             create_from: None,
             create_only: &[],
-            before_publish: |_| Ok(()),
+            before_publish: &|_| Ok(()),
         },
         expected_head,
         message,
@@ -402,7 +404,7 @@ pub struct EditTarget<'a> {
     pub branch: &'a str,
     pub create_from: Option<&'a str>,
     pub create_only: &'a [String],
-    pub before_publish: fn(&Path) -> Result<(), GitError>,
+    pub before_publish: &'a dyn Fn(&Path) -> Result<(), GitError>,
 }
 
 /// Check an immutable tree, including every ancestor. A missing leaf alone is
@@ -518,25 +520,14 @@ pub fn commit_edit_cas(
         author_email,
         changes,
     )?;
-    before_publish(repo)?;
-    if let Some(source) = create_from {
-        let commands = format!(
+    let commands = if let Some(source) = create_from {
+        format!(
             "verify refs/heads/{source} {expected_head}\ncreate refs/heads/{branch} {commit_id}\n"
-        );
-        if !git_with_input(repo, &["update-ref", "--stdin"], &commands)?
-            .status
-            .success()
-        {
-            return Err(GitError::CasRejected);
-        }
+        )
     } else {
-        update_ref_cas(
-            repo,
-            &format!("refs/heads/{branch}"),
-            &commit_id,
-            Some(expected_head),
-        )?;
-    }
+        format!("update refs/heads/{branch} {commit_id} {expected_head}\n")
+    };
+    publish_branch(repo, branch, &commands, before_publish)?;
     Ok(CommitResult {
         commit_id,
         branch: branch.to_owned(),
@@ -1258,7 +1249,13 @@ pub fn diff_revisions(
 
 fn rev_parse(repo: &Path, reference: &str) -> Result<String, GitError> {
     let output = Command::new("git")
-        .args(["rev-parse", "--verify", reference])
+        .args([
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            reference,
+        ])
         .current_dir(repo)
         .output()
         .map_err(|e| GitError::Operation(e.to_string()))?;
@@ -1315,6 +1312,14 @@ pub fn receive_pack(
 /// List the immediate entries of a committed tree without creating a worktree.
 pub fn list_tree(repo: &Path, reference: &str, path: &str) -> Result<Vec<TreeEntry>, GitError> {
     let treeish = treeish(reference, path)?;
+    // ls-tree accepts commits, including a gitlink that happens to point to
+    // another commit in this object store. Only descend into actual trees.
+    if !path.is_empty() {
+        let kind = git_output(repo, "cat-file", &["-t", &treeish])?;
+        if !kind.status.success() || kind.stdout != b"tree\n" {
+            return Err(GitError::NotFound);
+        }
+    }
     let output = git_output(repo, "ls-tree", &["-z", treeish.as_str()])?;
     if !output.status.success() {
         return Err(GitError::NotFound);
@@ -1404,11 +1409,17 @@ pub fn commit_history(
     let limit = limit.clamp(1, 100);
     let format_string = "--format=%H%x09%an%x09%ae%x09%aI%x09%s".to_owned();
     let limit_arg = format!("-n{limit}");
-    let mut args = vec![format_string.as_str(), limit_arg.as_str(), reference];
+    let mut args = vec![
+        "log",
+        format_string.as_str(),
+        limit_arg.as_str(),
+        reference,
+        "--",
+    ];
     if !path.is_empty() {
-        args.extend(["--", path]);
+        args.push(path);
     }
-    let output = git_output(repo, "log", &args)?;
+    let output = git_output(repo, "--literal-pathspecs", &args)?;
     if !output.status.success() {
         return Err(GitError::NotFound);
     }
@@ -1428,8 +1439,9 @@ pub fn commit_history(
 }
 
 pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
-    let format = "--format=%(refname:short) %(objectname) %(subject)";
-    let output = git_output(repo, "for-each-ref", &[format, "refs/heads"])?;
+    let format =
+        "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2) %(objectname) %(subject)%(end)";
+    let output = git_output(repo, "for-each-ref", &[format, "refs/heads/"])?;
     if !output.status.success() {
         return Err(GitError::Operation(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -1450,7 +1462,69 @@ pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
 
 pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
     validate_branch(branch)?;
-    rev_parse(repo, &format!("refs/heads/{branch}"))
+    direct_ref(repo, &format!("refs/heads/{branch}"))
+}
+
+// Resolve the name, object and symbolic target in one observation. A literal
+// for-each-ref pattern can also match descendants, so compare the full name.
+fn direct_ref(repo: &Path, name: &str) -> Result<String, GitError> {
+    let output = git_output(
+        repo,
+        "for-each-ref",
+        &[
+            "--count=1",
+            "--format=%(refname)%00%(objectname)%00%(symref)",
+            name,
+        ],
+    )?;
+    let line = std::str::from_utf8(&output.stdout).map_err(|_| GitError::InvalidRef)?;
+    let mut fields = line.trim_end_matches('\n').split('\0');
+    if !output.status.success() || fields.next() != Some(name) {
+        return Err(GitError::NotFound);
+    }
+    let oid = fields.next().ok_or(GitError::InvalidRef)?;
+    if fields.next() != Some("") {
+        return Err(GitError::ProtectedBranch);
+    }
+    check_oid(oid)?;
+    Ok(oid.into())
+}
+
+/// Resolve only code visible on a direct branch or tag. A known object ID
+/// alone grants no access to a Run's private checkpoint or a dangling commit.
+pub fn browse_commit(repo: &Path, reference: &str) -> Result<String, GitError> {
+    if let Some(tag) = reference.strip_prefix("refs/tags/") {
+        validate_branch(tag)?;
+        let oid = direct_ref(repo, reference)?;
+        return rev_parse(repo, &format!("{oid}^{{commit}}"));
+    }
+    if let Some(branch) = reference.strip_prefix("refs/heads/") {
+        return branch_head(repo, branch);
+    }
+    if reference.starts_with("refs/") {
+        return Err(GitError::InvalidRef);
+    }
+    if !full_oid(reference) {
+        return branch_head(repo, reference);
+    }
+    let oid = rev_parse(repo, &format!("{reference}^{{commit}}"))?;
+    if !oid.eq_ignore_ascii_case(reference) {
+        return Err(GitError::NotFound);
+    }
+    let visible = git_output(
+        repo,
+        "for-each-ref",
+        &[
+            &format!("--contains={oid}"),
+            "--format=%(if)%(symref)%(then)%(else)1%(end)",
+            "refs/heads/",
+            "refs/tags/",
+        ],
+    )?;
+    if !visible.status.success() || !visible.stdout.contains(&b'1') {
+        return Err(GitError::NotFound);
+    }
+    Ok(oid)
 }
 
 pub fn checkpoint_head(repo: &Path, run_id: &str) -> Result<String, GitError> {
@@ -1499,31 +1573,82 @@ fn validate_checkpoint_run_id(run_id: &str) -> Result<(), GitError> {
     Ok(())
 }
 
+fn reject_symbolic_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
+    let name = format!("refs/heads/{branch}");
+    let symbolic = git_output(repo, "symbolic-ref", &["-q", "--no-recurse", &name])?;
+    if symbolic.status.code() != Some(1) {
+        return Err(GitError::ProtectedBranch);
+    }
+    Ok(())
+}
+
+/// Keep the branch locks from verification through the final policy check.
+/// An explicit `start` makes EOF abort, including on callback error or panic.
+fn publish_branch(
+    repo: &Path,
+    branch: &str,
+    commands: &str,
+    before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .args(["update-ref", "--no-deref", "--stdin"])
+        .current_dir(repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut step = |command: &str, expected: &str| {
+            let mut line = String::new();
+            if writeln!(input, "{command}").is_err()
+                || output.read_line(&mut line).is_err()
+                || line.trim_end() != expected
+            {
+                return Err(GitError::CasRejected);
+            }
+            Ok(())
+        };
+        step("start", "start: ok")?;
+        // Some Git versions reject dangling aliases at prepare, others lock
+        // them for replacement. Classify both consistently; never skip the
+        // locked check when prepare succeeds.
+        let prepared = step(&format!("{commands}prepare"), "prepare: ok");
+        reject_symbolic_branch(repo, branch)?;
+        prepared?;
+        before_publish(repo)?;
+        step("commit", "commit: ok")
+    }));
+    let status = child.wait();
+    match result {
+        Ok(result) => result?,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+    if !status
+        .map_err(|e| GitError::Operation(e.to_string()))?
+        .success()
+    {
+        return Err(GitError::CasRejected);
+    }
+    Ok(())
+}
+
 pub fn create_branch_cas(
     repo: &Path,
     branch: &str,
     from_head: &str,
+    before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
 ) -> Result<BranchSummary, GitError> {
-    validate_branch(branch)?;
-    if branch == "main" {
-        return Err(GitError::ProtectedBranch);
-    }
-    let head = rev_parse(repo, from_head)?;
-    let ref_name = format!("refs/heads/{branch}");
-    let output = Command::new("git")
-        .args(["update-ref", &ref_name, &head, ""])
-        .current_dir(repo)
-        .output()
-        .map_err(|error| GitError::Operation(error.to_string()))?;
-    if !output.status.success() {
-        return Err(
-            if String::from_utf8_lossy(&output.stderr).contains("cannot lock ref") {
-                GitError::CasRejected
-            } else {
-                GitError::Operation(String::from_utf8_lossy(&output.stderr).trim().to_owned())
-            },
-        );
-    }
+    validate_push_ref(&format!("refs/heads/{branch}"), false, &["main"])?;
+    let head = branch_head(repo, from_head)?;
+    check_oid(&head)?;
+    let commands =
+        format!("verify refs/heads/{from_head} {head}\ncreate refs/heads/{branch} {head}\n");
+    publish_branch(repo, branch, &commands, before_publish)?;
     branches(repo)?
         .into_iter()
         .find(|item| item.name == branch)
@@ -1532,6 +1657,7 @@ pub fn create_branch_cas(
 
 fn git_output(repo: &Path, command: &str, args: &[&str]) -> Result<std::process::Output, GitError> {
     Command::new("git")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args([command])
         .args(args)
         .current_dir(repo)
@@ -1541,6 +1667,7 @@ fn git_output(repo: &Path, command: &str, args: &[&str]) -> Result<std::process:
 
 fn run_git(repo: &Path, args: &[&str], index: Option<(&str, &str)>) -> Result<String, GitError> {
     let mut command = Command::new("git");
+    command.env("GIT_NO_REPLACE_OBJECTS", "1");
     command.args(args).current_dir(repo);
     if let Some((index_path, _)) = index {
         command.env("GIT_INDEX_FILE", index_path);
@@ -1692,7 +1819,7 @@ mod tests {
         )
         .unwrap();
         let business = business.trim();
-        create_branch_cas(&repo, "agent/run-1", business).unwrap();
+        update_ref_cas(&repo, "refs/heads/agent/run-1", business, Some("")).unwrap();
         assert!(matches!(
             append_checkpoint_checked(
                 &repo,
@@ -1941,6 +2068,42 @@ mod tests {
     }
 
     #[test]
+    fn code_history_requires_a_live_direct_root_and_never_descends_into_gitlinks() {
+        let repo = std::env::temp_dir().join(format!("jewel-browse-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| run_git(&repo, args, None).unwrap().trim().to_owned();
+        git(&["init", "--bare"]);
+        git(&["config", "user.name", "Demo"]);
+        git(&["config", "user.email", "demo@example.org"]);
+        let tree = |input: &str| {
+            let output = git_with_input(&repo, &["mktree"], input).unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let empty = tree("");
+        let private = git(&["commit-tree", &empty, "-m", "checkpoint"]);
+        let link = tree(&format!("160000 commit {private}\tsubmodule\n"));
+        let base = git(&["commit-tree", &link, "-m", "base"]);
+        let tip = git(&["commit-tree", &link, "-p", &base, "-m", "tip"]);
+        git(&["update-ref", "refs/heads/topic/one", &tip]);
+        git(&["update-ref", "refs/jewel/runs/test", &private]);
+        assert!(list_tree(&repo, &base, "submodule").is_err());
+        assert!(browse_commit(&repo, &private).is_err());
+        assert!(browse_commit(&repo, "topic").is_err());
+        assert_eq!(browse_commit(&repo, &base).unwrap(), base);
+        git(&["tag", "-a", "topic/one", "-m", "release", &base]);
+        assert_eq!(branches(&repo).unwrap()[0].name, "topic/one");
+        assert_eq!(browse_commit(&repo, "topic/one").unwrap(), tip);
+        assert_eq!(browse_commit(&repo, "refs/tags/topic/one").unwrap(), base);
+        git(&["update-ref", "-d", "refs/heads/topic/one"]);
+        assert!(browse_commit(&repo, &tip).is_err());
+        assert_eq!(browse_commit(&repo, &base).unwrap(), base);
+        git(&["tag", "-d", "topic/one"]);
+        assert!(browse_commit(&repo, &base).is_err());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn browsing_rejects_unsafe_paths_and_refs() {
         assert!(list_tree(Path::new("/tmp/repo.git"), "main", "../secret").is_err());
         assert!(read_blob(Path::new("/tmp/repo.git"), "-c", "README.md", 1024).is_err());
@@ -2082,7 +2245,7 @@ mod tests {
             Err(GitError::CasRejected)
         ));
         assert_eq!(branch_head(&repo, "main").unwrap(), diff.target_oid);
-        create_branch_cas(&repo, "parallel", "refs/heads/main").unwrap();
+        create_branch_cas(&repo, "parallel", "main", |_| Ok(())).unwrap();
         let parallel = commit_files_cas(
             &repo,
             "parallel",
@@ -2198,10 +2361,12 @@ mod tests {
                     branch,
                     create_from: Some("main"),
                     create_only: &[],
-                    before_publish: if branch == "blocked" {
-                        |_| Err(GitError::StorageFull)
-                    } else {
-                        |_| Ok(())
+                    before_publish: &|_| {
+                        if branch == "blocked" {
+                            Err(GitError::StorageFull)
+                        } else {
+                            Ok(())
+                        }
                     },
                 },
                 base,
@@ -2259,7 +2424,7 @@ mod tests {
                     branch: "new-files",
                     create_from: Some("main"),
                     create_only: &[changes[0].path.clone()],
-                    before_publish: |_| Ok(()),
+                    before_publish: &|_| Ok(()),
                 },
                 base,
                 "add",
@@ -2347,7 +2512,15 @@ mod tests {
                 .success());
         }
         let head = branch_head(&repo, "main").unwrap();
-        create_branch_cas(&repo, "agent/editor", "refs/heads/main").unwrap();
+        let aborted = std::panic::catch_unwind(|| {
+            create_branch_cas(&repo, "agent/editor", "main", |_| {
+                panic!("policy check failed")
+            })
+        });
+        assert!(aborted.is_err());
+        assert!(!repo.join("refs/heads/agent/editor.lock").exists());
+        assert!(branch_head(&repo, "agent/editor").is_err());
+        create_branch_cas(&repo, "agent/editor", "main", |_| Ok(())).unwrap();
         let result = commit_files_cas(
             &repo,
             "agent/editor",
@@ -2366,6 +2539,13 @@ mod tests {
             read_blob(&repo, &result.commit_id, "README.md", 1024).unwrap(),
             "after\n"
         );
+        let stale =
+            format!("verify refs/heads/agent/editor {head}\ncreate refs/heads/topic {head}\n");
+        assert!(matches!(
+            publish_branch(&repo, "topic", &stale, |_| panic!("stale source locked")),
+            Err(GitError::CasRejected)
+        ));
+        assert!(branch_head(&repo, "topic").is_err());
         assert!(matches!(
             commit_files_cas(
                 &repo,

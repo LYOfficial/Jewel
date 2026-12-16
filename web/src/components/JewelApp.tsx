@@ -29,7 +29,7 @@ import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
 import { subscribe, type ReplayState } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
-import { CardHead, Chip, Empty, IconBox, shortId, statusKind, StreamNotice } from "./RunShared";
+import { CardHead, Chip, Empty, Field, IconBox, shortId, statusKind, StreamNotice } from "./RunShared";
 import { useResource, type Resource } from "./useResource";
 import type { RunTab } from "./RunPanels";
 import "./run-panels.css";
@@ -55,8 +55,11 @@ const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
 const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
 const PersonalKeys = lazy(loadKeys);
+const GitKeys = lazy(() => import("./GitKeys"));
 const GitTokens = lazy(() => import("./GitTokens"));
 const OrganizationMembers = lazy(() => import("./OrganizationMembers"));
+const RepositoryMembers = lazy(() => import("./RepositoryMembers"));
+const RepoSettings = lazy(() => import("./RepoSettings"));
 const OAuthAdmin = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthAdmin })));
 const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthButtons })));
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
@@ -88,6 +91,7 @@ const HistoricalPull = lazy(() => import("./ImportPage").then((m) => ({ default:
 export type Repository = {
   id: string;
   can_push: boolean;
+  can_manage_members: boolean;
   project_access: boolean;
   owner: string;
   name: string;
@@ -346,7 +350,7 @@ type AuthResult = { token: string; user: User; is_superadmin: boolean; must_chan
 type FormModalName = "repo" | "server" | "model";
 type ModalName = FormModalName | "task" | "token" | "clone" | "notifications";
 
-type DataState = {
+export type DataState = {
   inbox: Inbox | null;
   identity: Omit<AuthResult, "token"> | null;
   status: Status | null;
@@ -2455,6 +2459,7 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
 function RepositoryPage({
   slug,
   data,
+  onVisibility,
   onCreated,
   onNewTask,
   onModal,
@@ -2462,6 +2467,7 @@ function RepositoryPage({
 }: {
   slug: string;
   data: DataState;
+  onVisibility: (id: string, visibility: string) => void;
   onCreated: (pr: PullRequest) => void;
   onNewTask: () => void;
   onModal: (modal: ModalName) => void;
@@ -2487,7 +2493,11 @@ function RepositoryPage({
     ["branches", tr("branches")],
     ["settings", tr("settings")],
   ];
-  const visibleTabs = repo.project_access ? tabs : tabs.filter(([key]) => ["", "branches", "commits"].includes(key));
+  const visibleTabs = repo.project_access
+    ? tabs
+    : tabs.filter(
+        ([key]) => ["", "branches", "commits"].includes(key) || (key === "settings" && repo.can_manage_members),
+      );
   return (
     <>
       <div className="mb-2">
@@ -2542,7 +2552,20 @@ function RepositoryPage({
       ) : tab === "runs" ? (
         <RunsPage data={{ ...data, tasks, runs }} onNewTask={onNewTask} filter={filter} setFilter={setFilter} />
       ) : tab === "settings" ? (
-        <RepoSettings repo={repo} data={data} api={api} />
+        <div className="grid min-w-0 gap-4 min-[960px]:grid-cols-[200px_minmax(0,1fr)]">
+          {repo.project_access && (
+            <PageBoundary inline>
+              <RepoSettings key={repo.id} repo={repo} data={data} api={api} />
+            </PageBoundary>
+          )}
+          {repo.can_manage_members && (
+            <div className={repo.project_access ? "min-w-0 min-[960px]:col-start-2" : "col-span-full min-w-0"}>
+              <PageBoundary inline>
+                <RepositoryMembers key={repo.id} repo={repo} api={api} onVisibility={onVisibility} />
+              </PageBoundary>
+            </div>
+          )}
+        </div>
       ) : tab === "issues" ? (
         <IssuesPage api={api} owner={owner} name={name} />
       ) : tab === "commits" ? (
@@ -3459,216 +3482,6 @@ function IssuesPage({
     </>
   );
 }
-function PathPolicyEditor({ endpoint, api }: { endpoint: string; api: Api }) {
-  type Policy = { revision: number; rules: string };
-  const { tr } = useLanguage();
-  const [policy, setPolicy] = useState<Policy | null>(null);
-  const [rules, setRules] = useState("");
-  const [error, setError] = useFeedback();
-  const [busy, setBusy] = useState(false);
-  const [saved, setSaved] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    void api<Policy>(endpoint, { signal: controller.signal })
-      .then((value) => {
-        if (controller.signal.aborted) return;
-        setPolicy(value);
-        setRules(value.rules);
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) setError(asError(err));
-      });
-    return () => controller.abort();
-  }, [api, endpoint]);
-  async function save(event: FormEvent) {
-    event.preventDefault();
-    if (!policy || busy) return;
-    setBusy(true);
-    setError(null);
-    setSaved(false);
-    try {
-      const next = await api<Policy>(endpoint, {
-        method: "PUT",
-        body: JSON.stringify({ revision: policy.revision, rules }),
-      });
-      setPolicy(next);
-      setRules(next.rules);
-      setSaved(true);
-    } catch (err) {
-      setError(asError(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <form className="j-card min-w-0 min-[821px]:col-start-2" onSubmit={save}>
-      <CardHead title={tr("pathApprovals")} />
-      <div className="space-y-3 p-5 text-sm">
-        <p className="text-[var(--muted)] [overflow-wrap:anywhere]">{tr("pathApprovalHelp")}</p>
-        <textarea
-          className="j-input min-h-28 font-mono"
-          aria-label={tr("pathApprovals")}
-          spellCheck={false}
-          disabled={!policy || busy}
-          value={rules}
-          placeholder="src/ @admin"
-          onChange={(e) => {
-            setRules(e.target.value);
-            setSaved(false);
-          }}
-        />
-        {error && (
-          <p role="alert" className="text-[var(--bad)]">
-            {error}
-          </p>
-        )}
-        <button className="j-btn j-btn-primary" disabled={!policy || busy || rules === policy.rules}>
-          {tr("saveChanges")}
-        </button>
-        {saved && (
-          <span role="status" className="ml-3 text-[var(--ok)]">
-            {tr("pathPolicySaved")}
-          </span>
-        )}
-      </div>
-    </form>
-  );
-}
-function RepoSettings({ repo, data, api }: { repo: Repository; data: DataState; api: Api }) {
-  const { tr } = useLanguage();
-  const endpoint = `/api/v1/repositories/${repo.owner}/${repo.name}/models`;
-  const [coder, setCoder] = useState("");
-  const [reviewer, setReviewer] = useState("");
-  const [busy, setBusy] = useState(true);
-  const [saved, setSaved] = useState(false);
-  const [error, setError] = useFeedback();
-  const scopes = ["instance", `repository:${repo.owner}/${repo.name}`];
-  if (data.organizations.some((o) => o.slug === repo.owner)) scopes.push(`organization:${repo.owner}`);
-  const eligible = data.models.filter(
-    (m) => scopes.includes(m.scope) && ["openai_compatible", "anthropic"].includes(m.protocol),
-  );
-  useEffect(() => {
-    const controller = new AbortController();
-    void api<{ items: ModelSelection[] }>(endpoint, { signal: controller.signal })
-      .then(({ items }) => {
-        setCoder(items.find((m) => m.role === "coder")?.model_id ?? "");
-        setReviewer(items.find((m) => m.role === "reviewer")?.model_id ?? "");
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setError(asError(e));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setBusy(false);
-      });
-    return () => controller.abort();
-  }, [api, endpoint]);
-  async function save(e: FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    setSaved(false);
-    try {
-      await api(endpoint, { method: "PUT", body: JSON.stringify({ coder, reviewer: reviewer || null }) });
-      setSaved(true);
-    } catch (e) {
-      setError(asError(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  const options = eligible.map((m) => (
-    <option value={m.id} key={m.id}>
-      {m.name} · {m.model} · {m.harness}
-    </option>
-  ));
-  return (
-    <div className="grid grid-cols-[minmax(240px,1fr)_2fr] gap-4 items-start max-[820px]:grid-cols-1">
-      <div className="j-card">
-        <CardHead title={tr("repositorySettings")} />
-        <div className="space-y-5 p-[18px]">
-          <div>
-            <h3 className="font-semibold">{tr("defaultBranchLabel")}</h3>
-            <p className="mt-1 text-sm text-[var(--muted)]">
-              {tr("thisRepositorySDefaultBranchIs")} <b>{repo?.default_branch ?? "main"}</b>
-              {tr("period")}
-            </p>
-          </div>
-          <div>
-            <h3 className="font-semibold">{tr("mergePolicy")}</h3>
-            <p className="mt-1 text-sm text-[var(--muted)]">{tr("manualApprovalIsRequiredByDefaultFor")}</p>
-          </div>
-        </div>
-      </div>
-      <form className="j-card" onSubmit={save} onChange={() => setSaved(false)}>
-        <CardHead title={tr("agentModels")} icon="cpu" link={tr("manageModels")} href="#/models" />
-        <div className="space-y-4 p-5 text-sm">
-          <p className="text-[var(--muted)]">{tr("changesApplyOnlyToNewRunsExisting")}</p>
-          {error && (
-            <p role="alert" className="text-[var(--bad)]">
-              {error}
-            </p>
-          )}
-          {!eligible.length ? (
-            <Empty
-              title={tr("noModelsAvailable")}
-              action={
-                <a className="j-btn" href="#/models">
-                  {tr("addAModel")}
-                </a>
-              }
-            />
-          ) : (
-            <>
-              <Field label={tr("codingAgent")}>
-                <select
-                  required
-                  disabled={busy}
-                  className="j-input"
-                  value={coder}
-                  onChange={(e) => setCoder(e.target.value)}
-                >
-                  <option value="">{tr("selectModel")}</option>
-                  {options}
-                </select>
-              </Field>
-              <Field label={tr("independentReviewer")}>
-                <select
-                  disabled={busy}
-                  className="j-input"
-                  value={reviewer}
-                  onChange={(e) => setReviewer(e.target.value)}
-                >
-                  <option value="">{tr("manualReviewOnly")}</option>
-                  {options}
-                </select>
-              </Field>
-              {data.identity?.is_superadmin ? (
-                <button disabled={!coder || busy} className="j-btn j-btn-primary">
-                  {tr("saveAssignments")}
-                </button>
-              ) : (
-                <p>{tr("signInAsASuperAdministratorTo")}</p>
-              )}
-              {saved && (
-                <span role="status" className="ml-3 text-[var(--ok)]">
-                  {tr("assignmentsSaved")}
-                </span>
-              )}
-            </>
-          )}
-        </div>
-      </form>
-      {data.identity?.is_superadmin && (
-        <PathPolicyEditor
-          key={repo.id}
-          api={api}
-          endpoint={`/api/v1/repositories/${repo.owner}/${repo.name}/path-approvals`}
-        />
-      )}
-    </div>
-  );
-}
-
 function PullRequestPage({
   detail,
   admin,
@@ -4812,132 +4625,6 @@ function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh:
   );
 }
 
-type GitKey = { id: string; title: string; fingerprint: string; created_at: string };
-
-function GitKeys({ api, enabled }: { api: Api; enabled: boolean }) {
-  const { tr } = useLanguage();
-  const [keys, setKeys] = useState<GitKey[]>([]);
-  const [adding, setAdding] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useFeedback();
-  const endpoint = "/api/v1/git-keys";
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
-      const response = await api<{ items: GitKey[] }>(endpoint, { signal });
-      if (!signal?.aborted) setKeys(response.items);
-    },
-    [api],
-  );
-  useEffect(() => {
-    const controller = new AbortController();
-    load(controller.signal).catch((e) => {
-      if (!controller.signal.aborted) setError(asError(e));
-    });
-    return () => controller.abort();
-  }, [load]);
-  async function change(key?: GitKey, form?: FormData) {
-    if (key && !confirm(tr("removeKeyPrompt", key.title))) return;
-    const public_key = String(form?.get("public_key") ?? "").trim();
-    if (form && !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(public_key)) {
-      setError("pasteOnePublicKeyLineBeginningWith");
-      return;
-    }
-    setBusy(true);
-    setError("");
-    try {
-      await api(key ? `${endpoint}/${key.id}/remove` : endpoint, {
-        method: "POST",
-        body: form ? JSON.stringify({ title: form.get("title"), public_key }) : undefined,
-      });
-      setAdding(false);
-      await load();
-    } catch (e) {
-      setError(asError(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <section className="j-card min-w-0">
-      <CardHead title={tr("sshPublicKeys")} />
-      <div className="space-y-3 p-[18px] text-sm">
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="flex-1 text-[var(--muted)]">
-            {enabled ? tr("cloneAndPushRepositoriesWithEdPublic") : tr("gitSshIsDisabledOnThisInstance")}
-          </span>
-          {!adding && (
-            <button
-              className="j-btn j-btn-sm"
-              disabled={busy}
-              onClick={() => {
-                setError("");
-                setAdding(true);
-              }}
-            >
-              {tr("addPublicKey")}
-            </button>
-          )}
-        </div>
-        {keys.map((key) => (
-          <div className="flex items-center gap-3 border-t border-[var(--line2)] pt-3" key={key.id}>
-            <div className="min-w-0 flex-1 break-all">
-              <b>{key.title}</b>
-              <div className="mt-1 font-mono text-xs text-[var(--muted)]">{key.fingerprint}</div>
-            </div>
-            <button className="j-btn j-btn-sm" disabled={busy} onClick={() => void change(key)}>
-              {tr("remove")}
-            </button>
-          </div>
-        ))}
-        {adding && (
-          <form
-            className="space-y-3"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void change(undefined, new FormData(event.currentTarget));
-            }}
-          >
-            <Field label={tr("keyName")}>
-              <input name="title" className="j-input" required maxLength={80} placeholder={tr("exampleWorkComputer")} />
-            </Field>
-            <Field label={tr("edPublicKey")}>
-              <textarea
-                name="public_key"
-                className="j-input font-mono text-xs"
-                rows={3}
-                required
-                maxLength={4096}
-                placeholder="ssh-ed25519 AAAA…"
-              />
-            </Field>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                className="j-btn j-btn-sm"
-                disabled={busy}
-                onClick={() => {
-                  setAdding(false);
-                  setError("");
-                }}
-              >
-                {tr("cancel")}
-              </button>
-              <button className="j-btn j-btn-sm j-btn-primary" disabled={busy}>
-                {tr("savePublicKey")}
-              </button>
-            </div>
-          </form>
-        )}
-        {error && (
-          <p role="alert" className="text-[var(--bad)]">
-            {error}
-          </p>
-        )}
-      </div>
-    </section>
-  );
-}
-
 function SettingsPage({
   installation,
   repositories,
@@ -5053,8 +4740,16 @@ function SettingsPage({
               <GitTokens api={api} repositories={repositories} identity={{ username: account }} />
             </PageBoundary>
           )}
-          {api && !mustChangePassword && <PersonalKeys api={api} />}
-          {api && !mustChangePassword && <GitKeys api={api} enabled={sshEnabled} />}
+          {api && !mustChangePassword && (
+            <>
+              <PageBoundary inline>
+                <PersonalKeys api={api} />
+              </PageBoundary>
+              <PageBoundary inline>
+                <GitKeys api={api} enabled={sshEnabled} />
+              </PageBoundary>
+            </>
+          )}
           <InstallApp {...installation} />
           <div className="j-card">
             <CardHead title={tr("appearance")} />
@@ -5448,6 +5143,7 @@ function FormModal({
                   <option value="internal">{tr("internalVisibility")}</option>
                   <option value="public">{tr("publicVisibility")}</option>
                 </select>
+                {values.visibility && values.visibility !== "private" ? <span>{tr("visibilityShared")}</span> : null}
               </Field>
             </>
           )}
@@ -5706,16 +5402,6 @@ function FormModal({
     </div>
   );
 }
-function Field({ label, children, full = false }: { label: string; children: ReactNode; full?: boolean }) {
-  return (
-    <label
-      className={`${full ? "col-span-full max-[620px]:col-span-1" : ""} flex flex-col gap-1.5 text-xs font-semibold text-[var(--muted)]`}
-    >
-      {label}
-      {children}
-    </label>
-  );
-}
 
 export default function JewelApp() {
   return (
@@ -5812,6 +5498,12 @@ function Application() {
   }, []);
 
   const notifications = useInbox(api, data.inbox, modal === "notifications");
+  const updateVisibility = useCallback((id: string, visibility: string) => {
+    setData((current) => {
+      if (!current.repositories.some((r) => r.id === id && r.visibility !== visibility)) return current;
+      return { ...current, repositories: current.repositories.map((r) => (r.id === id ? { ...r, visibility } : r)) };
+    });
+  }, []);
   const load = useCallback(async () => {
     const version = ++loadVersion.current;
     const session = localStorage.getItem("jewel_token");
@@ -6336,6 +6028,7 @@ function Application() {
     content = (
       <RepositoryPage
         key={path.split("/")[2]}
+        onVisibility={updateVisibility}
         onCreated={(pr) => {
           setData((current) => ({ ...current, pullRequests: [pr, ...current.pullRequests] }));
           window.location.hash = `/pr/${encodeURIComponent(pr.id)}`;

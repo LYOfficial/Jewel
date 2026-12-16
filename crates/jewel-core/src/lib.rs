@@ -7,6 +7,7 @@ use std::fmt;
 use uuid::Uuid;
 
 mod health;
+pub mod policy;
 pub use health::{HealthCheck, HealthProbe};
 mod schedule;
 pub use schedule::Schedule;

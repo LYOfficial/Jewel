@@ -73,6 +73,7 @@ pub(super) async fn search(
 fn git(repo: &FsPath) -> TokioCommand {
     let mut cmd = TokioCommand::new("git");
     cmd.current_dir(repo)
+        .arg("--no-replace-objects")
         .arg("--literal-pathspecs")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -82,16 +83,11 @@ fn git(repo: &FsPath) -> TokioCommand {
 }
 
 async fn scan(repo: &FsPath, input: &Search) -> Result<Response> {
-    let head = git(repo)
-        .args([
-            "rev-parse",
-            "--verify",
-            &format!("refs/heads/{}", input.branch),
-        ])
-        .output()
-        .await?;
-    let oid = std::str::from_utf8(&head.stdout)?.trim();
-    if !head.status.success() || oid != input.expected_head {
+    let path = repo.to_owned();
+    let branch = input.branch.clone();
+    let head = tokio::task::spawn_blocking(move || branch_head(&path, &branch)).await?;
+    let oid = input.expected_head.as_str();
+    if !head.is_ok_and(|head| head == oid) {
         return Ok(failure(StatusCode::CONFLICT, "search_stale"));
     }
     anyhow::ensure!(matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| c.is_ascii_hexdigit()));

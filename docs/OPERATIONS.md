@@ -944,7 +944,17 @@ files have all been idle for 24 hours. Success retires the incoming bundle.
 Temporary bare repositories in `git-build/scratch` have separate directory
 and lease locks. Preparation and materialization reclaim abandoned ones after
 one hour (one minute with less than 2 GiB free). Unmarked legacy directories
-need manual review. These limits do not cover `artifacts` or local build output.
+need manual review.
+
+`~/.jewel/artifacts` has its own 8 GiB budget per upgraded node. Job uploads,
+relay partials, verified archives from both transports and sidecars all count
+by logical size. Linux nodes also check the 1 GiB free-space reserve. A new
+transfer can reclaim up to 16 other marked, unlocked partials idle for at least
+24 hours. It never removes a published archive to free space. A verified tar
+can still be reused when the budget is full. Check `du -ah --apparent-size
+~/.jewel/artifacts` and reconcile active, interrupted and rollback revisions
+before archiving old deployment data. Job retention operates separately.
+Build commands and package managers need their own output and cache limits.
 
 Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
 branch to require approval for managed releases. Check the spelling of all

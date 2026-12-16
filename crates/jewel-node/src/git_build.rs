@@ -5,9 +5,8 @@ use super::*;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{fs, process::Stdio};
-mod storage;
 
-const MAX: u64 = 64 << 20;
+pub(super) const MAX: u64 = 64 << 20;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,7 +31,7 @@ struct Archive {
     size: u64,
 }
 
-fn valid(s: &str, n: usize) -> bool {
+pub(super) fn valid(s: &str, n: usize) -> bool {
     s.len() == n
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -71,7 +70,8 @@ fn archive_present(root: &Path, digest: &str, size: u64) -> bool {
         return false;
     }
     let output = root.join("artifacts").join(digest);
-    output.is_file()
+    storage::validate(&output, &[""]).is_ok()
+        && output.is_file()
         && output.metadata().is_ok_and(|m| m.len() == size)
         && file_digest(&output).as_deref() == Ok(digest)
 }
@@ -240,6 +240,7 @@ async fn archive(root: &Path, a: Archive) -> Result<Value> {
     let mut out = tempfile::NamedTempFile::new_in(dir)?;
     out.write_all(&data)?;
     out.as_file().sync_all()?;
+    let _budget = storage::publish(&output, a.size)?;
     let _artifact = state_file_lock(&output).map_err(anyhow::Error::msg)?;
     let keep = storage::cache_fits(&cache, next.metadata()?.len())?;
     out.persist(output)?;
@@ -283,6 +284,7 @@ async fn run(method: &str, params: Value) -> Result<Value> {
                 params["archive_size"].as_u64().unwrap_or_default(),
             );
             let p: ArtifactPrepareRequest = serde_json::from_value(params)?;
+            p.validate().map_err(anyhow::Error::msg)?;
             let file = path(&root, "incoming", &p.digest)?;
             if ready && (1..=MAX).contains(&p.total_size) {
                 return Ok(json!(ArtifactPutChunkResponse {

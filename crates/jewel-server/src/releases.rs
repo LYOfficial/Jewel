@@ -549,6 +549,17 @@ async fn transfer(
     Ok(request)
 }
 
+fn checked(response: jewel_node::RpcResponse, failure: &'static str) -> Result<serde_json::Value> {
+    if let Some(err) = response.error {
+        anyhow::ensure!(
+            err.code != jewel_node::STORAGE_FULL,
+            "deployment staging quota or disk reserve exceeded"
+        );
+        anyhow::bail!(failure);
+    }
+    response.result.context(failure)
+}
+
 async fn relay_archive(
     store: &Store,
     session: &mut NodeSession,
@@ -566,11 +577,8 @@ async fn relay_archive(
             params: json!({"digest":hash,"total_size":total,"chunks":chunks}),
         })
         .await?;
-    let prepared: ArtifactPutChunkResponse = serde_json::from_value(
-        response
-            .result
-            .context("target rejected release manifest")?,
-    )?;
+    let prepared: ArtifactPutChunkResponse =
+        serde_json::from_value(checked(response, "target rejected release manifest")?)?;
     let offset = prepared.received;
     anyhow::ensure!(
         prepared.digest == hash
@@ -638,7 +646,7 @@ async fn send_missing(
         let response = session.request_paced(request, deadline, rate).await?;
         let actual = started.elapsed().as_millis();
         let ack: ArtifactPutChunkResponse =
-            serde_json::from_value(response.result.context("target rejected release chunk")?)?;
+            serde_json::from_value(checked(response, "target rejected release chunk")?)?;
         anyhow::ensure!(
             ack.digest == hash && ack.received == end && ack.complete == (end == total),
             "invalid transfer acknowledgement"

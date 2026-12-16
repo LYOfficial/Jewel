@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check the installed deployment node with a separate disposable cache."""
+import base64
 import hashlib
 import json
 import os
@@ -17,7 +18,8 @@ def exercise(root, node):
         return subprocess.check_output(['git', *args], cwd=root, timeout=10)
 
     def rpc(method, reject=False, **params):
-        request = json.dumps(dict(id=1, method='git.' + method, params=params)) + '\n'
+        method = method if method.startswith('artifact.') else 'git.' + method
+        request = json.dumps(dict(id=1, method=method, params=params)) + '\n'
         result = json.loads(subprocess.check_output([node], input=request, text=True, timeout=15,
                             env=dict(os.environ, JEWEL_NODE_STATE_DIR=str(state))))
         assert ('error' in result) == reject, result
@@ -68,6 +70,15 @@ def exercise(root, node):
         assert not list((state / 'git-build' / name).iterdir())
     assert not (state / 'artifacts' / bad).exists() and incoming.is_file()
     assert rpc('base', repository=repo)['base'] is None
+    artifacts = state / 'artifacts'
+    artifacts.mkdir(exist_ok=True)
+    reserved = artifacts / 'reserved'
+    with reserved.open('xb') as file:
+        file.truncate(8 << 30)
+    assert rpc('archive', reject=True, digest=digest(tar), **params)['code'] == -32011
+    assert incoming.is_file() and not (artifacts / digest(tar)).exists()
+    assert rpc('base', repository=repo)['base'] is None
+    reserved.unlink()
     assert rpc('archive', digest=digest(tar), **params) == digest(tar)
     assert not incoming.exists() and (state / 'artifacts' / digest(tar)).read_bytes() == tar
     assert not incoming.with_suffix('.lock').exists()
@@ -95,6 +106,28 @@ def exercise(root, node):
     assert rpc('base', repository=repo)['base'] is None
     assert (state / 'artifacts' / digest(tar)).read_bytes() == tar
     print('Git snapshot: torn data repaired, wrong digest denied, lost receipt replayed, damaged cache ignored OK')
+    data = b'job or relay'
+    target = artifacts / digest(data)
+    chunk = dict(digest=target.name, total_size=len(data), offset=0, data=base64.b64encode(data[:4]).decode())
+    relay = dict(digest=target.name, total_size=len(data), chunks=[target.name])
+    assert rpc('artifact.put_chunk', **chunk)['received'] == 4
+    with reserved.open('xb') as file:
+        file.truncate(8 << 30)
+    assert rpc('artifact.prepare', reject=True, **relay)['code'] == -32011
+    rest = dict(chunk, offset=4, data=base64.b64encode(data[4:]).decode(), complete=True)
+    assert rpc('artifact.put_chunk', reject=True, **rest)['code'] == -32011
+    assert target.with_suffix('.part').read_bytes() == data[:4]
+    assert rpc('artifact.prepare', digest=digest(tar), total_size=len(tar), chunks=[digest(tar)])['complete']
+    assert rpc('archive', digest=digest(tar), **params) == digest(tar)
+    reserved.unlink()
+    assert rpc('artifact.put_chunk', **rest)['complete'] and target.read_bytes() == data
+    target.with_suffix('.part').write_bytes(b'interrupted redundant upload')
+    for path in (target, target.with_suffix('.part'), target.with_suffix('.lock')):
+        os.utime(path, (1, 1))
+    assert rpc('artifact.prepare', **manifest)['received'] == 0
+    assert target.read_bytes() == data and not target.with_suffix('.part').exists()
+    assert (artifacts / digest(tar)).read_bytes() == tar
+    print('Artifacts: shared quota, partial resume, replay under pressure and published tar retention OK')
 
 
 if __name__ == '__main__':

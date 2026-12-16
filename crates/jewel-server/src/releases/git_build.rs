@@ -8,17 +8,6 @@ use std::collections::BTreeSet;
 const OBJECTS: u64 = 32_768;
 const MAX_SOURCE: u64 = 10 << 20;
 
-fn checked(response: jewel_node::RpcResponse, failure: &'static str) -> Result<serde_json::Value> {
-    if let Some(err) = response.error {
-        ensure!(
-            err.code != jewel_node::STORAGE_FULL,
-            "deployment staging quota or disk reserve exceeded"
-        );
-        anyhow::bail!(failure);
-    }
-    response.result.context(failure)
-}
-
 fn oid(s: &str) -> bool {
     s.len() == 40
         && s.bytes()

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Serialize Git cache mutations on the deployment node. A cached base may be
-//! pinned by a disconnected controller, so never evict it to admit a new repo.
-use super::{file_digest, valid, MAX};
-use crate::{disk_available, next_session_id, state_file_lock, workspace_gc};
+//! Serialize disk admission across SSH processes. Never expire a published
+//! artifact or evict a Git base pinned by a disconnected controller.
+use crate::{
+    disk_available, file_digest, git_build::MAX, next_session_id, state_file_lock, workspace_gc,
+    NodeRequestError,
+};
 use anyhow::{ensure, Result};
 use std::{
     fs::{self, File},
@@ -13,12 +15,14 @@ use std::{
 
 const INCOMING: u64 = 256 << 20;
 const CACHE: u64 = 512 << 20;
+const ARTIFACTS: u64 = 8 << 30;
 const RESERVE: u64 = 1 << 30;
 const EXPIRE: Duration = Duration::from_secs(24 * 3600);
 const MARKER: &[u8] = b"jewel-git-incoming-v1\n";
+const PARTIAL: &[u8] = b"jewel-artifact-part-v1\n";
 
 #[derive(Debug, thiserror::Error)]
-#[error("Git staging quota or disk reserve exceeded")]
+#[error("storage quota or disk reserve exceeded")]
 pub(super) struct Full;
 
 pub(super) fn lock(root: &Path) -> Result<File> {
@@ -75,13 +79,29 @@ fn space(dir: &Path, growth: u64) -> Result<()> {
     Ok(())
 }
 
-fn marked(lock: &Path) -> Result<bool> {
-    Ok(regular(lock)?.is_some_and(|m| m.len() == MARKER.len() as u64) && fs::read(lock)? == MARKER)
+fn marked(lock: &Path, marker: &[u8]) -> Result<bool> {
+    Ok(regular(lock)?.is_some_and(|m| m.len() == marker.len() as u64) && fs::read(lock)? == marker)
+}
+
+#[derive(Clone, Copy)]
+enum Area {
+    Incoming,
+    Artifacts,
+}
+
+impl Area {
+    fn marker(self) -> &'static [u8] {
+        match self {
+            Self::Incoming => MARKER,
+            Self::Artifacts => PARTIAL,
+        }
+    }
 }
 
 // Only a newly created transfer lock carries our marker. Legacy and unknown
 // files count against the quota but never qualify for automatic deletion.
-fn expire(dir: &Path, current: &Path) -> Result<()> {
+fn expire(dir: &Path, current: &Path, area: Area) -> Result<()> {
+    let expected = area.marker();
     let mut removed = 0;
     for entry in fs::read_dir(dir)? {
         let lock = entry?.path();
@@ -89,21 +109,33 @@ fn expire(dir: &Path, current: &Path) -> Result<()> {
             || !lock
                 .file_stem()
                 .and_then(|x| x.to_str())
-                .is_some_and(|s| valid(s, 64))
+                .is_some_and(|s| crate::git_build::valid(s, 64))
         {
             continue;
         }
         let file = lock.with_extension("");
-        if file == current || regular(&lock)?.is_none_or(|m| m.len() != MARKER.len() as u64) {
+        let Some(meta) = regular(&lock)? else {
             continue;
-        }
-        let mut handle = File::options().read(true).write(true).open(&lock)?;
-        let mut marker = [0; MARKER.len()];
-        if handle.try_lock().is_err() || handle.read_exact(&mut marker).is_err() || marker != MARKER
+        };
+        if file == current
+            || meta.len() != expected.len() as u64
+            || meta.modified()?.elapsed().unwrap_or_default() < EXPIRE
         {
             continue;
         }
-        let paths = [&file, &file.with_extension("part"), &lock];
+        let mut handle = File::options().read(true).write(true).open(&lock)?;
+        let mut marker = vec![0; expected.len()];
+        if handle.try_lock().is_err()
+            || handle.read_exact(&mut marker).is_err()
+            || marker != expected
+        {
+            continue;
+        }
+        let part = file.with_extension("part");
+        let paths: &[&Path] = match area {
+            Area::Incoming => &[&file, &part, &lock],
+            Area::Artifacts => &[&part, &lock],
+        };
         let mut stale = true;
         for path in paths {
             if let Some(meta) = regular(path)? {
@@ -127,29 +159,86 @@ fn expire(dir: &Path, current: &Path) -> Result<()> {
 
 pub(super) fn incoming(file: &Path, total: u64, prepare: bool) -> Result<()> {
     ensure!((1..=MAX).contains(&total));
+    admit(file, total, prepare, Area::Incoming)
+}
+
+// Lock order for Git materialization: Git quota, artifact quota, digest.
+// Relay and job uploads only need the latter two. Never acquire in reverse.
+pub(super) fn artifact_lock(file: &Path) -> Result<File> {
+    let dir = file.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    ensure!(dir.symlink_metadata()?.is_dir());
+    regular(&dir.join("quota.lock"))?;
+    let guard = state_file_lock(&dir.join("quota")).map_err(anyhow::Error::msg)?;
+    validate(file, &["", "part", "lock"])?;
+    Ok(guard)
+}
+
+pub(super) fn artifact(file: &Path, total: u64, prepare: bool) -> Result<File, NodeRequestError> {
+    let guard = artifact_lock(file)
+        .map_err(|_| NodeRequestError::Deployment("invalid artifact storage".into()))?;
+    admit(file, total, prepare, Area::Artifacts).map_err(|error| {
+        if error.is::<Full>() {
+            NodeRequestError::StorageFull
+        } else {
+            NodeRequestError::Deployment("artifact storage unavailable".into())
+        }
+    })?;
+    Ok(guard)
+}
+
+pub(super) fn publish(file: &Path, size: u64) -> Result<File> {
+    let guard = artifact_lock(file)?;
+    let dir = file.parent().unwrap();
+    expire(dir, file, Area::Artifacts)?;
+    // The completed tar is already on disk outside artifacts. Rename will
+    // replace an old tar but never consume or replace an in-flight .part.
+    let replaced = regular(file)?.map_or(0, |meta| meta.len());
+    ensure!(
+        fits(usage(dir)?, size.saturating_sub(replaced), ARTIFACTS),
+        Full
+    );
+    space(dir, 0)?;
+    Ok(guard)
+}
+
+fn admit(file: &Path, total: u64, prepare: bool, area: Area) -> Result<()> {
+    let marker = area.marker();
+    let limit = match area {
+        Area::Incoming => INCOMING,
+        Area::Artifacts => ARTIFACTS,
+    };
     let dir = file.parent().unwrap();
     let part = file.with_extension("part");
     let lock = file.with_extension("lock");
     let published = regular(file)?;
     let partial = regular(&part)?;
-    let fresh = regular(&lock)?.is_none() && published.is_none() && partial.is_none();
-    if prepare {
-        expire(dir, file)?;
+    let fresh = regular(&lock)?.is_none()
+        && partial.is_none()
+        && (published.is_none() || matches!(area, Area::Artifacts));
+    if prepare || fresh {
+        expire(dir, file, area)?;
     }
     let complete = prepare
         && published.is_some_and(|m| m.len() == total)
         && file_digest(file).ok().as_deref() == file.file_name().and_then(|s| s.to_str());
+    if complete && matches!(area, Area::Artifacts) {
+        return Ok(());
+    }
     if !complete {
         let mut growth = total.saturating_sub(partial.map_or(0, |m| m.len()));
         if fresh {
-            growth += MARKER.len() as u64;
+            growth += marker.len() as u64;
         }
-        ensure!(fits(usage(dir)?, growth, INCOMING), Full);
-        space(dir, growth)?;
+        ensure!(fits(usage(dir)?, growth, limit), Full);
+        if cfg!(unix) {
+            // Rewriting a sparse range may consume disk without changing length.
+            space(dir, growth.max(total.min(4 << 20)))?;
+        }
     }
     if fresh {
-        File::create_new(lock)?.write_all(MARKER)?;
-    } else if marked(&lock)? {
+        File::create_new(lock)?.write_all(marker)?;
+    } else if marked(&lock, marker)? {
         File::options()
             .write(true)
             .open(lock)?
@@ -164,7 +253,7 @@ pub(super) fn finish(file: &Path) -> Result<()> {
         fs::remove_file(file)?;
     }
     let lock = file.with_extension("lock");
-    if marked(&lock)? && regular(&file.with_extension("part"))?.is_none() {
+    if marked(&lock, MARKER)? && regular(&file.with_extension("part"))?.is_none() {
         fs::remove_file(lock)?;
     }
     Ok(())
@@ -236,6 +325,35 @@ mod tests {
     use std::time::SystemTime;
 
     #[test]
+    fn artifact_sweep_only_expires_marked_partials_never_published_bytes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let current = dir.join("a".repeat(64));
+        let stale = dir.join("b".repeat(64));
+        let foreign = dir.join("c".repeat(64));
+        for file in [&current, &stale, &foreign] {
+            let lock = file.with_extension("lock");
+            let part = file.with_extension("part");
+            fs::write(file, b"rollback")?;
+            fs::write(&part, b"partial")?;
+            fs::write(&lock, if file == &foreign { MARKER } else { PARTIAL })?;
+            for path in [file, &part, &lock] {
+                File::options()
+                    .write(true)
+                    .open(path)?
+                    .set_modified(SystemTime::now() - EXPIRE)?;
+            }
+        }
+        expire(dir, &current, Area::Artifacts)?;
+        for file in [&current, &stale, &foreign] {
+            assert_eq!(fs::read(file)?, b"rollback");
+            assert_eq!(file.with_extension("part").exists(), file != &stale);
+            assert_eq!(file.with_extension("lock").exists(), file != &stale);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn abandoned_scratch_requires_its_own_unlocked_lease() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
@@ -279,13 +397,13 @@ mod tests {
         }
         fs::write(&recent, b"data")?;
         let held = state_file_lock(&live).map_err(anyhow::Error::msg)?;
-        expire(dir, &current)?;
+        expire(dir, &current, Area::Incoming)?;
         assert!(!stale.with_extension("part").exists());
         for file in [&live, &current, &legacy, &recent] {
             assert!(file.with_extension("part").exists());
         }
         drop(held);
-        expire(dir, &current)?;
+        expire(dir, &current, Area::Incoming)?;
         assert!(!live.with_extension("lock").exists());
         assert!(recent.is_file());
         Ok(())

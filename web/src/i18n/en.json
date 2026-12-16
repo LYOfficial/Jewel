@@ -1,4 +1,9 @@
 {
+  "repoMembers": "Repository members",
+  "repoGrantInfo": "These grants apply only to code in this repository. Repository admins can also grant and revoke read and write access. Organization roles and repository visibility still apply after removal.",
+  "repoInherited": "After removal: {0}",
+  "repoGrantConfirm": "Change @{0}’s direct access to {1} from {2} to {3}?",
+  "repoGrantMissing": "Check the username. Only regular members with a login account are eligible.",
   "orgCreate": "New organization",
   "orgSlug": "Organization slug",
   "orgUnavailable": "Check the name and slug. The slug may already be in use.",

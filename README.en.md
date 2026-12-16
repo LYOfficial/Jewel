@@ -20,4 +20,6 @@ Signed-in members can browse their own repositories, authorized organization rep
 
 Superadmins can create organizations and [manage organization-wide Git roles](docs/OPERATIONS.md#organization-membership) in the administration page. Organization owners can also import repositories.
 
+Personal owners and superadmins can [grant access to one repository](docs/OPERATIONS.md#repository-members) by username. Repository admins can manage read and write access. The roster shows what access would remain after removing each direct grant.
+
 GitHub and Gitee sign-in requires an existing linked account. One-time imports use a separate read-scoped PAT and preserve branch and tag object IDs, signed commits and discussion attribution. The offline integration test uses local TLS fixtures for both providers. See [scope and exclusions](docs/OPERATIONS.md#one-time-repository-imports).

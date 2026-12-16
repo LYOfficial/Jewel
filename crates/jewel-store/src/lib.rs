@@ -69,6 +69,8 @@ mod release_archives;
 pub use release_archives::ReleaseArchive;
 mod releases;
 pub use releases::{ManagedRelease, PortReport, RelayUpdate, ReleaseOutcome, ReleasePolicy};
+mod repository_members;
+pub use repository_members::{RepositoryRoleChange, RepositoryRoster};
 mod reviewer;
 mod server_access;
 mod server_revocation;
@@ -954,6 +956,7 @@ impl Store {
         tx.commit().await?;
         organization_members::migrate(&pool).await?;
         git_access::migrate(&pool).await?;
+        repository_members::migrate(&pool).await?;
         git_tokens::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;

@@ -255,6 +255,12 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/admin/storage", get(data_disk::report))
         .route(
+            "/api/v1/repositories/{id}/members",
+            get(server_access::repository_members)
+                .post(server_access::set_repository_role)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/v1/admin/workflow-values/{scope}",
             get(workflow_values::list).post(workflow_values::write),
         )

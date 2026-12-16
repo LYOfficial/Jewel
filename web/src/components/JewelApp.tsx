@@ -58,6 +58,7 @@ const PersonalKeys = lazy(loadKeys);
 const GitKeys = lazy(() => import("./GitKeys"));
 const GitTokens = lazy(() => import("./GitTokens"));
 const OrganizationMembers = lazy(() => import("./OrganizationMembers"));
+const RepositoryMembers = lazy(() => import("./RepositoryMembers"));
 const OAuthAdmin = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthAdmin })));
 const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthButtons })));
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
@@ -89,6 +90,7 @@ const HistoricalPull = lazy(() => import("./ImportPage").then((m) => ({ default:
 export type Repository = {
   id: string;
   can_push: boolean;
+  can_manage_members: boolean;
   project_access: boolean;
   owner: string;
   name: string;
@@ -2488,7 +2490,11 @@ function RepositoryPage({
     ["branches", tr("branches")],
     ["settings", tr("settings")],
   ];
-  const visibleTabs = repo.project_access ? tabs : tabs.filter(([key]) => ["", "branches", "commits"].includes(key));
+  const visibleTabs = repo.project_access
+    ? tabs
+    : tabs.filter(
+        ([key]) => ["", "branches", "commits"].includes(key) || (key === "settings" && repo.can_manage_members),
+      );
   return (
     <>
       <div className="mb-2">
@@ -2543,7 +2549,14 @@ function RepositoryPage({
       ) : tab === "runs" ? (
         <RunsPage data={{ ...data, tasks, runs }} onNewTask={onNewTask} filter={filter} setFilter={setFilter} />
       ) : tab === "settings" ? (
-        <RepoSettings repo={repo} data={data} api={api} />
+        <>
+          {repo.project_access && <RepoSettings key={repo.id} repo={repo} data={data} api={api} />}
+          {repo.can_manage_members && (
+            <PageBoundary inline>
+              <RepositoryMembers key={repo.id} repo={repo} api={api} />
+            </PageBoundary>
+          )}
+        </>
       ) : tab === "issues" ? (
         <IssuesPage api={api} owner={owner} name={name} />
       ) : tab === "commits" ? (

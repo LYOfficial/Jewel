@@ -103,7 +103,7 @@ fi
     assert not list((bare / 'refs').rglob('*.lock'))
 
 
-def organization_push(data, admin, root, env, http, git):
+def organization_push(data, admin, root, env, http, remote, git):
     org = api('organizations', dict(name='Engineering', slug='engineering'), admin, 201)
     members = f"admin/organizations/{org['id']}/members"
     login = api('admin/members', dict(username='contributor'), admin, 201)
@@ -136,6 +136,52 @@ def organization_push(data, admin, root, env, http, git):
     assert subprocess.run(['git', 'ls-remote', url], cwd=root, env=connection, capture_output=True, timeout=20).returncode
     api('git-tokens/' + issued['item']['id'] + '/revoke', {}, session, 204)
     print('Organization Git: locked update and deletion rejected on downgrade and removal, read-only and regrant OK')
+    collaborators = f"repositories/{repo['id']}/members"
+
+    def direct(value):
+        revision = api(collaborators, token=admin)['revision']
+        return api(collaborators, dict(username='contributor', role=value, expected_revision=revision), admin)
+
+    sibling = api('repositories', dict(owner='engineering', name='sibling', visibility='private'), admin, 201)['repository']
+    direct('read')
+    api('repositories/engineering/demo/branches', token=session)
+    api('repositories/engineering/sibling/branches', token=session, status=403)
+    spec = dict(title='contributor', repository_id=repo['id'], writable=True, days=1)
+    api('git-tokens', spec, session, 403)
+    direct('write')
+    api('git-tokens', dict(spec, repository_id=sibling['id'], writable=False), session, 403)
+    grant = api('git-tokens', spec, session, 201)
+    connection = dict(env, GIT_CONFIG_VALUE_0='Authorization: Bearer ' + grant['token'])
+    key = data / 'contributor-key'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True)
+    api('git-keys', dict(title='contributor', public_key=key.with_suffix('.pub').read_text()), session, 201)
+    ssh = dict(env, GIT_SSH_COMMAND=env['GIT_SSH_COMMAND'].rsplit(' -i ', 1)[0] + f' -i "{key.as_posix()}"', GIT_CONFIG_COUNT='0')
+    ssh_url = remote.replace('/admin/', '/engineering/')
+    topic = 'refs/heads/collaborator'
+    with locked_push(hook, root, bare, connection, url, 'HEAD:' + topic):
+        direct('read')
+    git('-C', bare, 'show-ref', '--verify', '--quiet', topic, fail=True)
+    assert b'refs/heads/trunk' in subprocess.check_output(['git', 'ls-remote', ssh_url], cwd=root, env=ssh, timeout=20)
+    assert subprocess.run(['git', 'ls-remote', ssh_url.replace('demo.git', 'sibling.git')], cwd=root, env=ssh,
+                          capture_output=True, timeout=20).returncode
+    role('developer')
+    assert api(collaborators, token=admin)['items'][0]['inherited'] == 'write'
+    subprocess.run(['git', 'push', '-q', ssh_url, 'HEAD:' + topic], cwd=root, env=ssh, timeout=20, check=True)
+    role('none')
+    direct('write')
+    with locked_push(hook, root, bare, ssh, ssh_url, ':' + topic):
+        direct('none')
+    git('-C', bare, 'show-ref', '--verify', '--quiet', topic)
+    for transport, address in [(connection, url), (ssh, ssh_url)]:
+        assert subprocess.run(['git', 'ls-remote', address], cwd=root, env=transport, capture_output=True, timeout=20).returncode
+    direct('write')
+    locked_web_write(bare, 'repositories/engineering/demo/branches', dict(name='from-ui', from_branch='trunk'),
+                     session, lambda: direct('none'))
+    git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/from-ui', fail=True)
+    api('git-tokens/' + grant['item']['id'] + '/revoke', {}, session, 204)
+    registered, = api('git-keys', token=session)['items']
+    api(f"git-keys/{registered['id']}/remove", {}, session, 204)
+    print('Repository grants: sibling isolation, inherited push and locked HTTP, SSH and web revocation OK')
     role('developer')
     path = 'repositories/engineering/demo/'
     branch = dict(name='web-branch', from_branch='trunk')
@@ -448,7 +494,7 @@ jobs:
         git('push', remote, 'HEAD:' + target)
         git('push', remote, ':' + target)
         print('Live Git access: mid-upload sign-out and same-key re-registration after ref lock rejected OK')
-        organization_push(data, admin, root, env, http, git)
+        organization_push(data, admin, root, env, http, remote, git)
         personal_tokens(data, admin, repository['id'], root, http, sha, git)
         git('clone', '-q', remote, 'via-ssh')
         git('clone', '-q', http, 'via-http')
@@ -813,7 +859,12 @@ jobs:
         git('ls-remote', remote, fail=True)
         assert not api('git-keys', token=admin)['items']
         with closing(sqlite3.connect(data / 'jewel.db')) as db:
-            assert db.execute("SELECT count(*) FROM audit_log WHERE event LIKE '%git.key.%'").fetchone()[0] == 4
+            events = db.execute("""SELECT u.username,json_extract(a.event,'$.kind') FROM audit_log a
+                JOIN users u ON u.id=json_extract(a.event,'$.actor')
+                WHERE json_extract(a.event,'$.kind') LIKE 'git.key.%' ORDER BY a.id""").fetchall()
+            lifecycle = ['git.key.add', 'git.key.remove']
+            assert [kind for name, kind in events if name == 'admin'] == lifecycle * 2
+            assert [kind for name, kind in events if name == 'contributor'] == lifecycle
         print('Git SSH and HTTP: pinned host, key lifecycle, 3 MiB push, clones, protected branches and hidden refs OK')
 
 

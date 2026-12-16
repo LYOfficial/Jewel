@@ -1,4 +1,9 @@
 {
+  "repoMembers": "仓库成员",
+  "repoGrantInfo": "仅管理此仓库的代码权限。仓库管理员还可授予和移除读写权限。移除直接授权后，组织角色和仓库可见性仍然生效。",
+  "repoInherited": "移除后：{0}",
+  "repoGrantConfirm": "将 @{0} 在 {1} 的直接授权从“{2}”改为“{3}”？",
+  "repoGrantMissing": "请核对用户名。仅可添加已有登录账号的普通成员。",
   "orgCreate": "新建组织",
   "orgSlug": "组织标识",
   "orgUnavailable": "请检查组织名称和标识，标识可能已被占用。",

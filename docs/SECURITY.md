@@ -65,8 +65,11 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   It stores unique SHA-256 fingerprints, audits changes, and rechecks key ownership
   and repository access before starting a single Git command. Removal does not
   interrupt a transfer already in progress. No shell or forwarding is provided.
-  Git SSH and human Smart HTTP sessions use personal ownership, organization roles
-  and repository visibility. The deployment credential remains instance-wide.
+  Git SSH and human Smart HTTP sessions combine personal ownership, organization
+  roles, direct repository grants and repository visibility. Repository admins
+  can delegate read and write access but cannot appoint other admins. Their
+  grants do not confer access to project automation, secrets or deployment.
+  The deployment credential remains instance-wide.
   Both transports hide `refs/jewel/` and block direct changes to an initialized
   default branch and `main`. Hidden refs are not an object confidentiality boundary.
 * Scheduled agents and Harness trials require a verified Linux Bubblewrap

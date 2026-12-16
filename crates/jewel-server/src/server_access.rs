@@ -48,6 +48,49 @@ pub(super) async fn set_role(
         })
 }
 
+fn member_session<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a str, Response> {
+    bearer_token(headers)
+        .filter(|_| {
+            auth.as_ref()
+                .is_some_and(|a| a.user.kind == "human" && !a.must_change_password)
+        })
+        .ok_or_else(|| store_error(StoreError::Forbidden))
+}
+
+pub(super) async fn repository_members(
+    State(store): State<Store>,
+    Path(repo): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+) -> Result<Json<jewel_store::RepositoryRoster>, Response> {
+    store
+        .repository_members(member_session(&auth, &headers)?, &repo)
+        .await
+        .map(Json)
+        .map_err(store_error)
+}
+
+pub(super) async fn set_repository_role(
+    State(store): State<Store>,
+    Path(repo): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::RepositoryRoleChange>,
+) -> Result<Json<jewel_store::RepositoryRoster>, Response> {
+    store
+        .change_repository_role(member_session(&auth, &headers)?, &repo, &change)
+        .await
+        .map(Json)
+        .map_err(|e| match e {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"repository_members_changed"})),
+            )
+                .into_response(),
+            other => store_error(other),
+        })
+}
+
 pub(super) fn member(session: &Session) -> Option<&AuthUserRecord> {
     session.as_deref().filter(|u| !u.is_superadmin)
 }
@@ -163,6 +206,8 @@ pub(super) async fn authorize(
     }
     let actor = &user.user.id;
     let authorized = match parts.as_slice() {
+        // The store checks the exact session and repository in the roster transaction.
+        ["repositories", _, "members"] => true,
         ["jobs", id, ..] => return store.check_job_owner(id, &user.user.id).await,
         ["repositories", namespace, name, "models"] => {
             !write && store.project_access(actor, namespace, name).await?

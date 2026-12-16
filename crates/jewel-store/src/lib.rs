@@ -6051,6 +6051,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_evidence_only_counts_checks_for_the_current_patch() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store
+            .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+            .await?;
+        store.create_run("run", "task").await?;
+        store.enqueue_agent("run", "admin").await?;
+        let agent = store.claim_agent().await?.unwrap();
+        publish_fixture(&store, &agent, "one", "snap").await?;
+        let claim = store.claim_review().await?.unwrap();
+        sqlx::query("WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<1000)
+            INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,state)
+            SELECT n,'run','ci',n||hex(zeroblob(256)),CASE WHEN n<=6 THEN 'presubmit' ELSE 'periodic' END,
+            CASE WHEN n<=2 THEN 'failed' WHEN n=3 THEN 'queued' ELSE 'succeeded' END FROM ids")
+            .execute(store.pool()).await?;
+        assert!(store.review_check_counts(&claim, "base").await?.is_empty());
+        sqlx::query("INSERT INTO workflow_checks(job_id,pr_id,source_oid,target_oid,path,instance)
+            SELECT id,?,CASE WHEN id='4' THEN 'prior' ELSE 'one' END,
+                CASE WHEN id='5' THEN 'old' ELSE 'base' END,'ci.yml',job_key FROM jobs WHERE id IN ('1','2','3','4','5')")
+            .bind(&claim.pr_id).execute(store.pool()).await?;
+        let counts = store.review_check_counts(&claim, "base").await?;
+        assert_eq!(counts, [("failed".into(), 2), ("queued".into(), 1)].into());
+        assert!(store.review_check_counts(&claim, "new").await?.is_empty());
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn reviewer_fences_stale_attempts_and_respects_rework_budget() -> Result<(), StoreError> {
         use jewel_core::RunState;
         let (store, path) = dispatch_fixture().await?;

@@ -35,6 +35,27 @@ pub struct ReviewClaim {
 }
 
 impl Store {
+    // Never use unrelated Run history as test evidence. In particular the same
+    // Run can host timers, manual workflows, and checks for earlier revisions.
+    pub async fn review_check_counts(
+        &self,
+        claim: &ReviewClaim,
+        target: &str,
+    ) -> Result<std::collections::BTreeMap<String, i64>, StoreError> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT j.state,count(*) FROM workflow_checks c JOIN jobs j ON j.id=c.job_id
+             WHERE c.pr_id=? AND c.source_oid=? AND c.target_oid=? AND j.run_id=?
+             AND j.trust_level='presubmit' GROUP BY j.state",
+        )
+        .bind(&claim.pr_id)
+        .bind(&claim.source_oid)
+        .bind(target)
+        .bind(&claim.run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     // Called under the merge transaction. A new base invalidates the previous
     // verdict, even if the source still points to the published checkpoint.
     pub(super) async fn review_ready(

@@ -62,14 +62,23 @@ original user with the same Docker context and daemon. Only marked directories
 at least an hour old with a matching device and inode and an available lock
 qualify. Recovery checks the builder driver and endpoint, filters by exact
 Compose project labels, limits named volumes and networks to known names,
-and verifies the owner label on each temporary image. A failed cleanup retains
+and verifies the owner label on each temporary image. Standalone helpers
+must match both the `io.jewel.acceptance.helper` project label and the
+project-specific random name. They are removed by full container ID before
+releasing shared volumes or network namespaces. The nested demo Engine uses
+a project volume for `/var/lib/docker`. A failed cleanup retains
 the marker for retry. Explicitly retained debug runs, old unmarked resources
 and exported release tags require separate management. This is an on-demand
 sweep; there is no background service on the host.
 
 For a shared deployment host, build on the GitHub **Compose acceptance**
 runner. Successful main runs retain `jewel-linux-amd64-<full commit SHA>` for
-one day after checking a fresh install, a separate restore volume and cleanup.
+one day after checking a fresh install, a separate restore volume, cleanup and
+the exact exported image. The separate `jewel-runtime-scan-<full commit SHA>`
+artifact holds the Trivy JSON report for one day, including on scan rejection
+when available. For local verification, extract the image artifact and run
+`python3 scripts/scan-image.py /path/to/trivy /path/to/extracted /tmp/scan.json`
+with Trivy 0.77.0 and network access to the GHCR vulnerability database.
 Verify the artifact digest against the successful run for the intended commit,
 then load `image.tar.gz` with `docker load` and compare the full image ID of
 `jewel:verified-<full commit SHA>` with `image.id`. Use `--no-build --pull never`
@@ -501,6 +510,39 @@ include `docker`, `docker_rootless` and `docker_rpc`. Never share this socket
 with Jewel, build workers or Agents. The operator and anyone able to label
 resources on that engine must be trusted.
 
+### Check deployment ports
+
+Upgrade each deployment node and confirm `port_audit: 1` before starting a
+new plan. In the server pool, select **Containers and images → Port audit**
+as a host operator or superadmin. This view reads the Linux node's own network
+namespace. It works without Docker; when present, the local Engine adds
+published TCP and UDP bindings. Missing PIDs are normal when the SSH account
+cannot read another process's file descriptors. Sandbox IDs are hidden.
+
+Jewel samples before the first step and again after local health, before any
+proxy check. A new non-loopback listener, a replacement socket at the same
+address or a non-loopback TCP binding on a declared proxy port is a finding.
+Other existing services such as SSH are excluded from the comparison. A
+`deploy.expose` entry permits proxying only. Bind the application to loopback,
+for example `127.0.0.1:8080:80` in Compose. The Compose preflight still rejects
+unsafe mappings regardless of the runtime policy.
+
+By default findings and incomplete checks are warnings. To block, set
+`deploy.block_exposed_ports = true` in the controller configuration or
+`JEWEL_DEPLOY_BLOCK_EXPOSED_PORTS=1` and restart. Supply rollback steps even
+for manual plans. An incomplete baseline stops the plan before any command;
+a finding or incomplete second sample triggers rollback. Verify recovery if
+rollback fails. A deployment can be briefly reachable before rollback.
+
+Each sample has three seconds, at most 1024 entries and 4 MiB per `/proc/net`
+table. Check permissions and the Engine socket on incomplete results. Compose,
+an explicit socket path or a previously detected Engine requires a working
+Engine for the check. The inventory does not test external reachability, other
+namespaces or listeners that start later. Unrelated concurrent service changes
+may appear in the comparison; use a dedicated target for strict enforcement.
+
+### Inspect storage and retain images
+
 On the deployment host overview, **Docker storage usage** is an on-demand
 snapshot from the local Engine (`docker_df: 1`). Compare its layer, writable
 layer, volume and exclusive cache figures with `docker system df` on the same
@@ -638,9 +680,13 @@ never authorizes a deletion. Concurrent changes can delay a record until the
 next traversal.
 The same limits apply separately to Git scratch leases. Keep the node state
 directory private to the SSH account and use a filesystem with reliable file
-locks and user extended attributes. Without xattr support, a batch that has
-already removed 16 directories can progress by restarting; an incomplete scan
-of 256 entries without a full deletion batch reports a cleanup failure.
+locks. If user extended attributes are unsupported, a scan needing a second
+page creates a single 24-byte `.jewel-lease-scan-v1` file in the locked lease
+directory. The file remains at offset zero at the end of a traversal. A
+symlink, extra hard link, wrong owner, mode other than 0600, or invalid header
+stops this fallback and reports a cleanup error. Inspect the entry with the
+worker drained before moving it aside. This fallback is only for scan
+positions; it does not replace the ownership checks for release archives.
 
 Below 2 GiB free on the jobs filesystem, the minimum record age drops to
 one minute and opening a new attempt also triggers a sweep. If less than
@@ -679,7 +725,7 @@ wrong ELF architectures and files larger than 64 MiB before transfer.
 
 Installation runs as the SSH user and creates `~/.jewel/bin/jewel-node`.
 The host needs compatible runtime libraries, a writable,
-executable home, `flock`, `grep` and GNU coreutils (`id`, `stat`, `head`,
+executable home, `flock`, `grep`, GNU `find` and GNU coreutils (`id`, `stat`, `head`,
 `timeout`, `sha256sum`, `ln -T` and `mv -T`). Under the installation directory
 lock, the remote command checks that the upload would leave at least 1 GiB
 free before accepting the binary. It checks the byte count, SHA-256, a
@@ -704,7 +750,9 @@ digests and capabilities again. This separate probe does not undo a completed
 replacement. On the next confirmed install or update the directory lock also
 protects cleanup of an interrupted upload. Before checking free space Jewel
 matches `.jewel-node.stage-v1/candidate` to the external hard link
-`.jewel-upload-v1` in `~/.jewel/bin`. It removes only the known staging names;
+`.jewel-upload-v1` in `~/.jewel/bin`. Unknown entries, unexpected candidate
+links or unsafe candidate permissions stop cleanup before removing evidence.
+It removes only the known staging names;
 an old executable must still be installed or have a verified backup. If the
 links are incomplete, replaced or unsafe, inspect them manually before retrying
 (`node_update_inspection`). Old random staging directories have no such evidence

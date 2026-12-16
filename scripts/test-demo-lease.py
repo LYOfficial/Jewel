@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise actual Compose and Buildx crash recovery on a disposable runner."""
 import os
+import secrets
 import subprocess
 import sys
 
@@ -28,20 +29,45 @@ sys.stdin.read()
             ident = docker('ps', '-aq', '--filter', 'label=com.docker.compose.project=' + project)
             assert ident and '\n' not in ident
             docker('commit', '--change', 'LABEL ' + lease.LABEL + '=' + project, ident, tag)
+            volume = project + '_demo-docker'
+            docker('volume', 'create', '--label', 'com.docker.compose.project=' + project, volume)
+            args = ['-d', '--network', 'none', '--pull', 'never', '--read-only',
+                    '--entrypoint', 'sleep', os.environ['JEWEL_IMAGE'], '300']
+            helper = docker(*lease.helper(project)[1:], '-v', volume + ':/data', *args)
+            other = 'jewel-e2e-' + secrets.token_hex(10)
+            unrelated = docker(*lease.helper(other)[1:], '--tmpfs', '/data', *args)
             os.utime(path / 'owner', (1, 1))
             lease.sweep(daemon)
             assert path.is_dir() and docker('inspect', '--format', '{{.Id}}', ident).startswith(ident)
+            assert docker('inspect', '--format', '{{.State.Running}}', helper) == 'true'
         finally:
             holder.kill()
             holder.wait(timeout=5)
-    lease.sweep(('different-engine', daemon[1]))
-    assert path.is_dir()
-    lease.sweep(daemon)
+    try:
+        lease.sweep(('different-engine', daemon[1]))
+        assert path.is_dir()
+        original = docker('inspect', '--format', '{{.Name}}', helper).lstrip('/')
+        docker('rename', helper, original + '-changed')
+        try:
+            lease.sweep(daemon)
+        except RuntimeError as error:
+            assert str(error) == 'Unexpected helper for ' + project
+        else:
+            raise AssertionError('replaced helper was not detected')
+        assert (path / 'owner').is_file() and docker('inspect', '--format', '{{.State.Running}}', helper) == 'true'
+        docker('rename', helper, original)
+        lease.sweep(daemon)
+        assert docker('inspect', '--format', '{{.State.Running}}', unrelated) == 'true'
+        assert not docker('ps', '-aq', '--filter', 'label=' + lease.HELPER + '=' + project)
+        assert volume not in docker('volume', 'ls', '-q').splitlines()
+    finally:
+        docker('rm', '-fv', unrelated)
     assert not path.exists()
     assert not docker('ps', '-aq', '--filter', 'label=com.docker.compose.project=' + project)
     assert not docker('image', 'ls', '-q', tag)
     assert docker('image', 'inspect', '--format', '{{.Id}}', os.environ['JEWEL_IMAGE']).startswith('sha256:')
     print('Demo recovery: live lock, SIGKILL, engine mismatch, Buildx, Compose and exact image cleanup OK')
+    print('Demo helpers: replaced name rejected, retry released the volume, unrelated project preserved OK')
 
 
 if __name__ == '__main__':

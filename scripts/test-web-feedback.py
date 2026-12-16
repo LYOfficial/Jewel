@@ -219,10 +219,23 @@ def check_legacy_job(page, directory, admin):
         db.execute("INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,state,attempts,commands,error) "
                    "VALUES('quota',?,'CI','quota','presubmit','failed',1,'[[\"true\"]]','workspace limit')", (run,))
     page.set_viewport_size(dict(width=375, height=812))
-    page.goto(api.__globals__['base'] + '/#/run/' + run)
-    page.reload()
+    base = api.__globals__['base']
+    chunks = ROOT / 'web/dist/_next/static/chunks'
+    panel, = [file.name for file in chunks.glob('*.js') if b'j-manual-workflow' in file.read_bytes()]
+    assert panel not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    url = base + '/_next/static/chunks/' + panel
+    page.route(url, lambda route: route.fulfill(status=404, body=''))
+    page.goto(base + '/#/run/' + run)
+    m = messages['zh-CN']
+    alert = page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])
+    expect(alert).to_be_visible(timeout=10000)
+    expect(page.locator('.j-run-panels')).to_be_visible()
+    expect(page.get_by_role('heading', name='Recovery', exact=True)).to_be_visible()
+    page.unroute(url)
+    alert.get_by_role('button', name=m['refresh']).click()
     timer = page.get_by_role('button').filter(has_text='timer')
     timer.click()
+    print('Deferred jobs: missing script isolated to the job card; run panels and refresh recovery OK')
     for lang, m in messages.items():
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         expect(page.get_by_text(m['errors']['job has no commands'], exact=True)).to_be_visible(timeout=12000)

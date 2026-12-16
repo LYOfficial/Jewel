@@ -7,6 +7,8 @@ import time
 import traceback
 from uuid import UUID
 
+from demo_lease import helper
+
 
 def compose(*args):
     return subprocess.check_output(['docker', 'compose', *args], text=True, timeout=90).strip()
@@ -21,7 +23,7 @@ db = sqlite3.connect('file:/data/jewel.db?mode=rw', uri=True, timeout=10)
 '''
     try:
         return subprocess.check_output([
-            'docker', 'run', '--rm', '-i', '--pull', 'never', '--network', 'none', '--read-only',
+            *helper(os.environ['COMPOSE_PROJECT_NAME']), '-i', '--pull', 'never', '--network', 'none', '--read-only',
             '--user', '10001:10001', '--volumes-from', container, 'python:3.11-slim', 'python', '-', run,
         ], input=program + code, timeout=75, text=True).strip()
     except subprocess.SubprocessError:
@@ -96,7 +98,7 @@ while True:
     # Check the interrupted snapshot with no network or access to the original
     # database for writes. A mismatched receipt must prevent startup.
     subprocess.run([
-        'docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only',
+        *helper(os.environ['COMPOSE_PROJECT_NAME']), '--pull', 'never', '--network', 'none', '--read-only',
         '--tmpfs', '/tmp:rw,nosuid,size=128m', '--volumes-from', container + ':ro',
         '-e', 'JEWEL_MASTER_KEY', '--entrypoint', 'sh', os.environ['JEWEL_IMAGE'], '-ec', '''
         mkdir /tmp/source

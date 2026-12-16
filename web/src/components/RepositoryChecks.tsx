@@ -4,7 +4,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
-import { Chip, type Api } from "./JewelApp";
+import type { Api } from "./JewelApp";
+import { Chip } from "./RunShared";
 
 type Workflow = { path: string; matches: boolean; reason: string | null };
 type Check = { path: string; instance: string; state: string; attempts: number; job_id: string; run_id: string };

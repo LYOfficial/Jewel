@@ -16,10 +16,12 @@ def compose(service, *args, data=None, expected=0):
     return result.stdout
 
 
-def rpc(method, params, disconnect=False, interrupted=False):
+def rpc(method, params, disconnect=False, interrupted=False, broken_engine=False):
     command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
                '-o', 'UserKnownHostsFile=/data/demo_known_hosts', '-i', '/data/demo_ed25519',
                'jewel@sshd-deploy', '.jewel/bin/jewel-node']
+    if broken_engine:
+        command[-1] = 'JEWEL_DOCKER_SOCKET=/dev/null .jewel/bin/jewel-node'
     if disconnect:
         command = ['timeout', '2', *command]
     line = json.dumps(dict(id=1, method='deploy.' + method, params=params)) + '\n'
@@ -98,6 +100,63 @@ def main(good, broken):
         assert compose('sshd-deploy', 'cat', f'/home/jewel/.jewel/{case}-actions') == 'rollback\n'
     check_interrupted_rollback(good)
     check_health_policy(good)
+    check_ports(good)
+
+
+def check_ports(revision):
+    # Only inside the disposable SSH target (no host port mappings). The
+    # process exits on a marker or a short deadline, even on test failure.
+    assert os.environ['COMPOSE_PROJECT_NAME'].startswith('jewel-e2e-')
+    plan = dict(plan_id='release-ports-incomplete', revision=revision,
+                steps=[dict(id='switch', command=['touch', '.jewel/unexpected-switch'])],
+                rollback_steps=[dict(id='restore', command=['touch', '.jewel/unexpected-restore'])])
+    request = dict(deployment_id='ports-incomplete', plan=plan, lease_seconds=20, port_policy=dict(block=True, declared=[]))
+    failed = rpc('plan', request, broken_engine=True)
+    assert failed['state'] == 'failed' and failed['failure_phase'] == 'preflight', failed
+    assert failed['port_audit'] == dict(block=True, complete=False, port_exposed=[]), failed
+    assert rpc('plan', request) == failed
+    for action in ('switch', 'restore'):
+        compose('sshd-deploy', 'test', '!', '-e', '/home/jewel/.jewel/unexpected-' + action)
+    for case, block, host in [('local', True, '127.0.0.1'), ('warn', False, '0.0.0.0'), ('block', True, '0.0.0.0')]:
+        name = 'ports-' + case
+        marker = '.jewel/' + name
+        launch = '''import os, socket, time, pathlib, sys
+s = socket.socket()
+s.bind((sys.argv[1], 0))
+s.listen()
+with open(sys.argv[2]+'.actions', 'a') as f: print('switch', file=f)
+if os.fork(): os._exit(0)
+os.setsid()
+os.close(1)
+os.close(2)
+pathlib.Path(sys.argv[2]).write_text(str(s.getsockname()[1]))
+for _ in range(300):
+    if pathlib.Path(sys.argv[2]+'.stop').exists(): break
+    time.sleep(.1)'''
+        plan = dict(plan_id='release-' + name, revision=revision,
+                    steps=[dict(id='switch', command=['python3', '-I', '-c', launch, host, marker])],
+                    health_check=dict(kind='command', command=['test', '-s', marker], attempts=10, interval_ms=100),
+                    rollback_steps=[dict(id='restore', command=['sh', '-ec',
+                        f'echo restore >> {marker}.actions; touch {marker}.stop'])])
+        request = dict(deployment_id=name, plan=plan, lease_seconds=20, port_policy=dict(block=block, declared=[8080]))
+        try:
+            result = rpc('plan', request)
+            audit = result['port_audit']
+            assert audit['complete'] and audit['block'] == block, result
+            port = compose('sshd-deploy', 'cat', '/home/jewel/' + marker)
+            findings = audit['port_exposed']
+            assert [i['address'] for i in findings] == ([] if case == 'local' else ['0.0.0.0:' + port]), result
+            if case == 'block':
+                assert result['state'] == 'rolled_back' and result['last_error'] == 'port_exposed', result
+                assert result['completed_rollback_steps'] == ['restore'], result
+            else:
+                assert result['state'] == 'succeeded', result
+            assert rpc('reconcile', dict(deployment_id=name, plan_id=plan['plan_id'], revision=revision)) == result == rpc('plan', request)
+            expected = 'switch\nrestore\n' if case == 'block' else 'switch\n'
+            assert compose('sshd-deploy', 'cat', '/home/jewel/' + marker + '.actions') == expected
+        finally:
+            compose('sshd-deploy', 'touch', '/home/jewel/' + marker + '.stop')
+    print('Port audit: loopback accepted, new listener warned or rolled back, replay preserved the receipt')
 
 
 def check_health_policy(revision):
@@ -226,8 +285,10 @@ def check_compose(revision):
     compose('sshd-deploy', 'rm', project + '/compose.override.yaml')
     write('compose.yaml', base + '    network_mode: none\n    pull_policy: never\n    command: ["sleep", "60"]\n')
     plan['steps'][0] = dict(id='replace', command=['rm', project + '/compose.yaml'])
-    result = rpc('plan', dict(deployment_id='compose-safe', plan=plan, lease_seconds=20))
+    result = rpc('plan', dict(deployment_id='compose-safe', plan=plan, lease_seconds=20,
+                              port_policy=dict(block=True, declared=[])))
     assert result['state'] == 'succeeded', result
+    assert result['port_audit'] == dict(block=True, complete=True, port_exposed=[]), result
     network = compose('demo-engine', 'docker', 'inspect', '--format', '{{.HostConfig.NetworkMode}}', 'preflight-web-1')
     assert network.strip() == 'none', network
     compose('demo-engine', 'docker', 'rm', '-f', 'preflight-web-1')

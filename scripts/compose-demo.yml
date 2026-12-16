@@ -90,9 +90,11 @@ services:
     command: ["--host=unix:///engine/docker.sock", "--iptables=false", "--bridge=none", "--ip-forward=false", "--storage-driver=vfs"]
     volumes:
       - demo-engine:/engine
+      - demo-docker:/var/lib/docker
     healthcheck:
       test: ["CMD", "docker", "info"]
       interval: 2s
       retries: 25
 volumes:
   demo-engine:
+  demo-docker:

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useState } from "react";
 import { ApiError, type Message, useLanguage } from "../i18n";
-import { type Api, jobInstance } from "./JewelApp";
+import type { Api } from "./JewelApp";
+import { jobInstance } from "./WorkflowJobs";
 
 type Version = { id: string; state_version: number };
 type Preview = {

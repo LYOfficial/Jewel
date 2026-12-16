@@ -58,6 +58,7 @@ cleanup() {
     docker buildx rm "$builder" || failed=1
   fi
   if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
+    python3 scripts/demo_lease.py helpers "$COMPOSE_PROJECT_NAME" || failed=1
     docker compose --profile demo down --volumes --remove-orphans || failed=1
     python3 scripts/demo_lease.py images "$COMPOSE_PROJECT_NAME" || failed=1
   fi
@@ -504,7 +505,7 @@ parallel_change=$(wait_review 1)
 netem() {
   target=$(docker compose ps -q sshd-deploy)
   test -n "$target"
-  docker run --rm --network "container:$target" --cap-drop ALL --cap-add NET_ADMIN \
+  python3 scripts/demo_lease.py run --network "container:$target" --cap-drop ALL --cap-add NET_ADMIN \
     --entrypoint /usr/sbin/tc "$JEWEL_DEMO_NODE" "$@"
 }
 if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
@@ -593,6 +594,7 @@ test "$deployment_id" = "$(printf '%s' "$release" | json_field '["deployment_id"
 api_curl -fsS "$BASE_URL/api/v1/deployments/$deployment_id" | python3 -c 'import json,sys
 d=json.load(sys.stdin); p=d["transfer"]
 assert d["release_phase"]=="finished" and d["state"]=="succeeded" and d["retry"] is None, d
+assert d["port_audit"]==dict(block=False,complete=True,exposed=0),d
 assert p["manifests"]==3 and p["confirmed"]==p["total"]==p["resumed_at"]>524288, p
 assert p["pass_estimate_ms"] is None and p["pass_elapsed_ms"] is None and p["remaining_ms"] is None, p
 assert p["estimate_ms"] is None and p["elapsed_ms"] is None and 0<p["bytes_per_second"]<=131072, p
@@ -1271,7 +1273,7 @@ echo "[15/16] import signed personal and organization repositories via offline G
 docker compose cp jewel:/usr/local/bin/jewel "$demo_dir/jewel"
 chmod 755 "$demo_dir/jewel"
 tar -cf - -C "$demo_dir" jewel -C "$ROOT/scripts" test-import.py test-oauth.py |
-  docker run --rm -i --init --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=256m \
+  python3 scripts/demo_lease.py run -i --init --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=256m \
     --user jewel -e HOME=/tmp -e JEWEL_TEST_BINARY=/tmp/jewel -w /tmp --entrypoint sh "$JEWEL_DEMO_NODE" \
     -ec 'tar -xf - && exec python3 -I test-import.py'
 echo "[16/16] issue HTTPS via Pebble and proxy the loopback-only release over SSH"
@@ -1294,15 +1296,19 @@ proxy_release() {
   api_curl -fsS -X POST "$pr_api/merge" >/dev/null
   receipt=$(wait_release "$candidate" "$2")
   delivery=$(printf '%s' "$receipt" | json_field '["deployment_id"]')
+  api_curl -fsS "$BASE_URL/api/v1/deployments/$delivery" | python3 -c 'import json,sys
+d=json.load(sys.stdin); assert d["port_audit"]==dict(block=False,complete=True,exposed=0),d'
   if [ "$1" = failure ]; then
     follow_up=$(printf '%s' "$receipt" | json_field '["follow_up_task_id"]')
     api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys
 d=json.loads(json.load(sys.stdin)["description"])
-assert d["deployment_id"]==sys.argv[1] and d["result"]=="RolledBack" and d["reason"]=="proxy health check failed",d' "$delivery"
+assert d["deployment_id"]==sys.argv[1] and d["result"]=="RolledBack" and d["reason"]=="proxy health check failed",d
+assert d["rollback_revision"]==sys.argv[2],d' "$delivery" "$revision"
   fi
   curl -fsS -H "Authorization: Bearer $session" -X POST "$BASE_URL/api/v1/deployments/$delivery/status" | python3 -c 'import sys,json
 d=json.load(sys.stdin); n=d["node"]; assert n["completed_steps"]==["publish"] and "pending_action" not in n,n
 assert d["deployment"]["rollback_revision"]==sys.argv[2] and n["revision"]!=sys.argv[2],d
+assert n["port_audit"]==dict(block=False,complete=True,port_exposed=[]),n
 if sys.argv[1]=="failure":
     assert n["state"]=="rolled_back" and n["failure_phase"]=="verify" and n["last_error"]=="proxy health check failed",n
     assert n["completed_rollback_steps"]==["restore"] and "proxy_verified" not in n,n

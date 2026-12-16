@@ -263,8 +263,13 @@ impl Store {
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
+        let port_audit = sqlx::query_as("SELECT * FROM release_port_reports WHERE deployment_id=?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(super::releases::DeploymentDetail {
+            port_audit,
             record,
             release_phase,
             transport,

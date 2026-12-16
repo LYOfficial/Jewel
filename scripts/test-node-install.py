@@ -98,11 +98,32 @@ echo '262161 4096'
     assert not stage.samefile(pin)
     stage.unlink()
     os.link(pin, stage)
+    # Unexpected contents must not consume the ownership evidence. In
+    # particular a failed rmdir after unlinking the pin is too late.
+    for name in ('notes', '.hidden\nfile', 'candidate.old'):
+        extra = slot / name
+        extra.write_bytes(b'keep')
+        install(data, 78, admitted=False)
+        assert extra.read_bytes() == b'keep' and stage.samefile(pin)
+        extra.unlink()
+    for extra in (legacy / 'link', slot / 'candidate.new', slot / 'candidate.old'):
+        os.link(pin, extra)
+        install(data, 78, admitted=False)
+        assert stage.samefile(pin) and pin.samefile(extra)
+        extra.unlink()
+    stage.chmod(0o644)
+    install(data, 78, admitted=False)
+    assert stage.samefile(pin)
+    stage.chmod(0o700)
+    # An interrupted replacement may still have its two rename operands.
+    os.link(binary, slot / 'candidate.old')
+    os.link(pin, slot / 'candidate.new')
     (home / 'low').touch()
     install(data, 76, admitted=False)
     (home / 'low').unlink()
     assert other.read_bytes() == b'unrelated' and binary.stat().st_ino == original
     print('Node install: SIGKILL cleanup before admission, live upload, symlink, inode and legacy protection OK')
+    print('Node install: unknown entries, foreign hard links, unsafe modes and interrupted rename OK')
     lock = os.open(folder, os.O_RDONLY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)

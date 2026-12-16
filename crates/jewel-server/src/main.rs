@@ -1792,6 +1792,7 @@ fn normalize_docker_method(method: &str) -> Option<&'static str> {
     Some(match method {
         "info" => "docker.info",
         "df" => "docker.df",
+        "listeners" => "node.listeners",
         "ps" => "docker.ps",
         "inspect" => "docker.inspect",
         "logs" => "docker.logs",
@@ -1917,6 +1918,9 @@ async fn server_docker(
         .is_ok_and(|r| {
             r.error.is_none()
                 && r.result.is_some_and(|v| {
+                    if method == "node.listeners" {
+                        return v["port_audit"] == 1;
+                    }
                     v["docker_rpc"] == 2
                         && v["docker"] == true
                         && (method != "docker.df" || v["docker_df"] == 1)
@@ -1964,7 +1968,11 @@ async fn server_docker(
         .request(RpcRequest {
             id: 2,
             method: method.into(),
-            params: json!(params),
+            params: if method == "node.listeners" {
+                json!({})
+            } else {
+                json!(params)
+            },
         })
         .await;
     let _ = session.close().await;
@@ -2005,6 +2013,16 @@ async fn server_docker(
                 .into_response()
         }
     };
+    if method == "node.listeners" {
+        let Ok(inventory) = serde_json::from_value::<jewel_node::ListenerInventory>(result) else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        return (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"docker":inventory})),
+        )
+            .into_response();
+    }
     if method == "docker.logs" {
         let profiles = match store.model_profiles().await {
             Ok(rows) => rows,
@@ -4650,6 +4668,10 @@ async fn require_deployment_capabilities(
         .context("node.info failed")?;
     check_deployment_capabilities(plan, &capabilities)?;
     anyhow::ensure!(
+        capabilities["port_audit"] == 1,
+        "upgrade jewel-node: port audit unavailable"
+    );
+    anyhow::ensure!(
         !proxy_verify || capabilities["proxy_verify"] == 1,
         "upgrade jewel-node: proxy verification unavailable"
     );
@@ -4714,6 +4736,10 @@ async fn execute_deployment(
     }
     let request = DeployPlanRequest {
         deployment_id: id.clone(),
+        port_policy: Some(jewel_node::PortPolicy {
+            block: config::get().deploy.block_exposed_ports,
+            declared: vec![],
+        }),
         plan: request.plan,
         lease_seconds: request.lease_seconds,
     };

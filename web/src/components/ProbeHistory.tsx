@@ -2,7 +2,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { asError, useFeedback, useLanguage } from "../i18n";
 import { useRefresh } from "./Inbox";
-import { Chip, type Api, type Server } from "./JewelApp";
+import type { Api, Server } from "./JewelApp";
+import { Chip } from "./RunShared";
 import { NodeDisk, type DiskSample } from "./NodeDisk";
 
 type Sample = DiskSample & {

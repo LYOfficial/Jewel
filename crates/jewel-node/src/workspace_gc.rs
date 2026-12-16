@@ -258,21 +258,124 @@ fn visit_file(guard: File, inspect: impl FnMut(&str) -> bool) -> io::Result<()> 
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn visit_locked(guard: &File, mut inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
-    use rustix::fs::{fgetxattr, fremovexattr, fsetxattr, Dir, XattrFlags};
+fn visit_locked(guard: &File, inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
+    use rustix::fs::{fgetxattr, fremovexattr, fsetxattr, XattrFlags};
     use rustix::io::Errno;
     const CURSOR: &str = "user.jewel.lease_scan_v1";
-    let mut entries = Dir::read_from(guard)?;
     let mut buf = [0u8; 8];
     let cursor = match fgetxattr(guard, CURSOR, &mut buf) {
         Ok(8) => Some(i64::from_le_bytes(buf)),
         Ok(_) | Err(Errno::RANGE) => Some(0),
-        Err(Errno::NODATA | Errno::NOTSUP) => None,
+        // Some filesystems report NODATA on read but NOTSUP on write.
+        Err(Errno::NODATA) => {
+            if rustix::fs::statat(guard, HINT, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+                return visit_without_xattrs(guard, inspect);
+            }
+            None
+        }
+        Err(Errno::NOTSUP) => return visit_without_xattrs(guard, inspect),
         Err(e) => return Err(e.into()),
     };
+    match page(guard, cursor, inspect)? {
+        Some(next) => match fsetxattr(guard, CURSOR, &next.to_le_bytes(), XattrFlags::empty()) {
+            Err(Errno::NOTSUP) if cursor.is_none() => create_hint(guard, next)?,
+            result => result?,
+        },
+        None if cursor.is_some() => fremovexattr(guard, CURSOR)?,
+        None => (),
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const HINT: &str = ".jewel-lease-scan-v1";
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn create_hint(guard: &File, next: i64) -> io::Result<()> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let mut record = [0u8; 24];
+    record[..8].copy_from_slice(b"jewel-v1");
+    record[8..16].copy_from_slice(&guard.metadata()?.ino().to_le_bytes());
+    record[16..].copy_from_slice(&next.to_le_bytes());
+    let file = File::from(openat(
+        guard,
+        HINT,
+        OFlags::WRONLY | OFlags::CLOEXEC | OFlags::CREATE | OFlags::EXCL,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    file.write_all_at(&record, 0)
+}
+
+// On filesystems without user xattrs keep a single fixed-size hint in the
+// locked directory. Never truncate, replace or unlink an unfamiliar entry.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn visit_without_xattrs(guard: &File, inspect: impl FnMut(&str) -> bool) -> io::Result<()> {
+    use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let parent = guard.metadata()?;
+    let hint = match statat(guard, HINT, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => None,
+        Err(e) => return Err(e.into()),
+        Ok(st) => {
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let file = File::from(openat(guard, HINT, flags, Mode::empty())?);
+            let meta = file.metadata()?;
+            if meta.nlink() != 1
+                || meta.uid() != parent.uid()
+                || meta.mode() & 0o7777 != 0o600
+                || meta.len() != 24
+                || meta.ino() != st.st_ino
+                || meta.dev() != parent.dev()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut saved = [0; 24];
+            file.read_exact_at(&mut saved, 0)?;
+            if &saved[..8] != b"jewel-v1" || saved[8..16] != parent.ino().to_le_bytes() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Some((file, i64::from_le_bytes(saved[16..].try_into().unwrap())))
+        }
+    };
+    let cursor = hint.as_ref().map(|(_, offset)| *offset);
+    let next = page(guard, cursor, inspect)?.unwrap_or(0);
+    if let Some((file, previous)) = hint {
+        if previous != next {
+            let meta = file.metadata()?;
+            let named = statat(guard, HINT, AtFlags::SYMLINK_NOFOLLOW)?;
+            if meta.nlink() != 1 || meta.ino() != named.st_ino || meta.dev() != named.st_dev {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            file.write_all_at(&next.to_le_bytes(), 16)?;
+        }
+    } else if next != 0 {
+        create_hint(guard, next)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn page(
+    guard: &File,
+    cursor: Option<i64>,
+    mut inspect: impl FnMut(&str) -> bool,
+) -> io::Result<Option<i64>> {
+    use rustix::fs::Dir;
+    let mut entries = Dir::read_from(guard)?;
     // A stale cookie can fail on seek, fail on the first read, or land at
     // EOF. Restart once, before charging any entries to this pass.
-    let real_entry = |entry: &rustix::io::Result<rustix::fs::DirEntry>| !matches!(entry, Ok(e) if matches!(e.file_name().to_bytes(), b"." | b".."));
+    let real_entry = |entry: &rustix::io::Result<rustix::fs::DirEntry>| match entry {
+        Ok(e) => {
+            let name = e.file_name().to_bytes();
+            !matches!(name, b"." | b"..") && name != HINT.as_bytes()
+        }
+        Err(_) => true,
+    };
     let mut first = None;
     if let Some(offset) = cursor.filter(|&offset| offset > 0 && offset < i64::MAX) {
         if entries.seek(offset).is_ok() {
@@ -298,22 +401,10 @@ fn visit_locked(guard: &File, mut inspect: impl FnMut(&str) -> bool) -> io::Resu
             }
             // Advance even after an early stop: a stream of new expired leases
             // at the front must not starve older entries at the back.
-            return match fsetxattr(
-                guard,
-                CURSOR,
-                &entry.offset().to_le_bytes(),
-                XattrFlags::empty(),
-            ) {
-                Ok(()) => Ok(()),
-                Err(Errno::NOTSUP) if !more => Ok(()),
-                Err(e) => Err(e.into()),
-            };
+            return Ok(Some(entry.offset()));
         }
     }
-    if cursor.is_some() {
-        fremovexattr(guard, CURSOR)?;
-    }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn collect(root: &Path) -> io::Result<Value> {
@@ -405,6 +496,55 @@ mod tests {
         age(root, &path, 4000);
         assert_eq!(sweep(root, false).unwrap(), (0, 1));
         assert!(path.exists());
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn fallback_cursor_survives_reopen_and_refuses_replaced_hints() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let hint = dir.join(HINT);
+        let scan = |seen: &mut Vec<String>| {
+            let guard = File::open(dir)?;
+            guard.lock()?;
+            visit_without_xattrs(&guard, |name| {
+                seen.push(name.to_owned());
+                true
+            })
+        };
+        let mut seen = Vec::new();
+        for i in 0..SCAN {
+            File::create_new(dir.join(i.to_string()))?;
+        }
+        scan(&mut seen)?;
+        assert_eq!(seen.len(), SCAN);
+        assert!(!hint.exists());
+        seen.clear();
+        for i in SCAN..2 * SCAN + 7 {
+            File::create_new(dir.join(i.to_string()))?;
+        }
+        for size in [SCAN, SCAN, 7] {
+            let before = seen.len();
+            scan(&mut seen)?;
+            assert_eq!(seen.len() - before, size);
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 2 * SCAN + 7);
+        let original = std::fs::read(&hint)?;
+        assert_eq!(&original[16..], &[0; 8]);
+        let other = dir.join("keep");
+        std::fs::hard_link(&hint, &other)?;
+        assert!(scan(&mut seen).is_err());
+        std::fs::remove_file(&hint)?;
+        std::os::unix::fs::symlink(&other, &hint)?;
+        assert!(scan(&mut seen).is_err());
+        assert_eq!(std::fs::read(&other)?, original);
+        std::fs::remove_file(&hint)?;
+        std::fs::write(&hint, b"unrelated")?;
+        assert!(scan(&mut seen).is_err());
+        assert_eq!(std::fs::read(&hint)?, b"unrelated");
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]

@@ -62,7 +62,7 @@ pub use proxy::ProxyRoute;
 mod release_archives;
 pub use release_archives::ReleaseArchive;
 mod releases;
-pub use releases::{ManagedRelease, RelayUpdate, ReleaseOutcome, ReleasePolicy};
+pub use releases::{ManagedRelease, PortReport, RelayUpdate, ReleaseOutcome, ReleasePolicy};
 mod reviewer;
 mod server_access;
 pub use server_access::ServerGrant;

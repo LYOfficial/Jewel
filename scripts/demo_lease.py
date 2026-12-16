@@ -15,6 +15,7 @@ import time
 
 PROJECT = re.compile(r'jewel-(?:e2e-[0-9a-f]{20}|install-[0-9a-f]{16})')
 LABEL = 'io.jewel.acceptance'
+HELPER = LABEL + '.helper'
 ROOT = Path.home() / '.local/state/jewel/acceptance'
 
 
@@ -41,6 +42,35 @@ def record(path, daemon):
     return json.dumps(['jewel-acceptance-v1', path.name, *private(path), *daemon]) + '\n'
 
 
+def helper(name):
+    if not PROJECT.fullmatch(name) or not name.startswith('jewel-e2e-'):
+        raise ValueError('Invalid helper project')
+    return ['docker', 'run', '--rm', '--label', HELPER + '=' + name,
+            '--name', name + '-helper-' + secrets.token_hex(8)]
+
+
+def remove_helpers(name):
+    if not PROJECT.fullmatch(name) or not name.startswith('jewel-e2e-'):
+        raise ValueError('Invalid helper project')
+    # --rm runs on container exit, not on loss of the client. Stop helpers
+    # before releasing any volumes and network namespaces they may share.
+    def remaining():
+        return docker('ps', '-a', '--no-trunc', '--filter', 'label=' + HELPER + '=' + name,
+                      '--format', '{{.ID}} {{.Names}}').splitlines()
+
+    for row in remaining():
+        if not re.fullmatch(r'[0-9a-f]{64} ' + name + r'-helper-[0-9a-f]{16}', row):
+            raise RuntimeError('Unexpected helper for ' + name)
+        try:
+            docker('rm', '-fv', row.split()[0])
+        except subprocess.CalledProcessError:
+            # The helper may have exited and auto-removed itself since ps.
+            if row in remaining():
+                raise
+    if remaining():
+        raise RuntimeError('Helpers still active for ' + name)
+
+
 def remove_project(name):
     # Never use a checkout's current Compose overrides to remove an old volume.
     selector = 'label=com.docker.compose.project=' + name
@@ -49,7 +79,7 @@ def remove_project(name):
         if not re.fullmatch('[0-9a-f]{64}', ident):
             raise RuntimeError('Invalid container ID')
         docker('rm', '-fv', ident)
-    for kind, suffixes in [('network', ['default']), ('volume', ['jewel-data', 'demo-engine'])]:
+    for kind, suffixes in [('network', ['default']), ('volume', ['jewel-data', 'demo-engine', 'demo-docker'])]:
         for resource in docker(kind, 'ls', '--filter', selector, '--format', '{{.Name}}').splitlines():
             if resource not in [name + '_' + suffix for suffix in suffixes]:
                 raise RuntimeError('Unexpected Compose resource for ' + name)
@@ -72,6 +102,7 @@ def recover(name, daemon):
                     or nodes[0]['Endpoint'] not in (daemon[1], endpoint)):
                 raise RuntimeError('Unexpected builder endpoint for ' + name)
             docker('buildx', 'rm', name)
+    remove_helpers(name)
     remove_project(name)
     remove_images(name)
 
@@ -147,6 +178,10 @@ def begin(kind, keep=False):
 if __name__ == '__main__':
     if sys.argv[1:] == ['begin']:
         print(begin('e2e', os.getenv('KEEP_JEWEL_E2E') == '1'))
+    elif len(sys.argv) > 2 and sys.argv[1] == 'run':
+        os.execvp('docker', [*helper(os.environ['COMPOSE_PROJECT_NAME']), *sys.argv[2:]])
+    elif len(sys.argv) == 3 and sys.argv[1] == 'helpers':
+        remove_helpers(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == 'images':
         remove_images(sys.argv[2])
     elif sys.argv[1:] == ['recover']:
@@ -154,4 +189,4 @@ if __name__ == '__main__':
             private(ROOT)
             sweep(engine())
     else:
-        raise SystemExit('usage: demo_lease.py begin|recover')
+        raise SystemExit('usage: demo_lease.py begin|recover|run ARGS...|helpers PROJECT|images PROJECT')

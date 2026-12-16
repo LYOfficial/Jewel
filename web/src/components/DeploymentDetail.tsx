@@ -18,6 +18,7 @@ type Progress = {
   updated_at: string;
 };
 type Detail = Deployment & {
+  port_audit?: { block: boolean; complete: boolean; exposed: number } | null;
   transport: "relay" | "git-build" | null;
   release_phase: "awaiting_approval" | "queued" | "transferring" | "executing" | "inspection" | "finished" | null;
   transfer: Progress | null;
@@ -339,6 +340,13 @@ export default function DeploymentDetail({
               />
             )}
             {item.retry && <RetryNotice retry={item.retry} executing={item.release_phase === "executing"} />}
+            {item.port_audit && (!item.port_audit.complete || item.port_audit.exposed > 0) && (
+              <aside role="status" className="mx-4 mt-4 space-y-1 rounded-xl bg-[var(--warn-soft)] p-4 text-sm">
+                <h3 className="font-semibold">{tr(item.port_audit.block ? "portAuditBlocked" : "portAudit")}</h3>
+                {item.port_audit.exposed > 0 && <p>{tr("portExposed", item.port_audit.exposed)}</p>}
+                {!item.port_audit.complete && <p>{tr("portAuditIncomplete")}</p>}
+              </aside>
+            )}
             {item.transfer && (
               <Transfer
                 progress={item.transfer}

@@ -733,6 +733,23 @@ async fn require_api_token(
             {
                 return store_error(error);
             }
+            // A search body or a history walk can outlive the original grant.
+            // Recheck the same session before returning any code to the caller.
+            let read_pin = session_auth.as_ref().and_then(|auth| {
+                let route = request.uri().path().strip_prefix("/api/v1/repositories/")?;
+                let mut parts = route.split('/');
+                let (owner, name, action) = (parts.next()?, parts.next()?, parts.next()?);
+                if parts.next().is_some()
+                    || !(action == "search"
+                        || (request.method().is_safe()
+                            && matches!(action, "tree" | "blob" | "commits" | "branches" | "tags")))
+                {
+                    return None;
+                }
+                Some(jewel_store::GitGrant::session(
+                    supplied?, &auth.user, owner, name,
+                ))
+            });
             let actor = if let Some(auth) = session_auth {
                 let id = auth.user.id.clone();
                 request.extensions_mut().insert(auth);
@@ -742,7 +759,13 @@ async fn require_api_token(
             } else {
                 "service".to_owned()
             };
-            return jewel_store::with_request_actor(actor, next.run(request)).await;
+            let response = jewel_store::with_request_actor(actor, next.run(request)).await;
+            if let Some(pin) = read_pin {
+                if !pin.check(&store, false).await.unwrap_or(false) {
+                    return store_error(StoreError::Forbidden);
+                }
+            }
+            return response;
         }
     }
     next.run(request).await
@@ -1361,94 +1384,79 @@ fn browse_repository_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode
     }
 }
 
-async fn repository_tree(
-    Path((owner, repo)): Path<(String, String)>,
-    axum::extract::Query(query): axum::extract::Query<GitBrowseQuery>,
-) -> impl IntoResponse {
+async fn browse_code(
+    (owner, repo): (String, String),
+    read: impl FnOnce(&FsPath) -> Result<serde_json::Value, GitError> + Send + 'static,
+) -> Response {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
     let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
         Err(status) => {
             return (status, Json(json!({"error":"repository not found"}))).into_response()
         }
     };
-    match list_tree(&path, &query.ref_name, &query.path) {
-        Ok(items) => (
-            StatusCode::OK,
-            Json(json!({"items": items, "ref": query.ref_name, "path": query.path})),
-        )
-            .into_response(),
-        Err(GitError::NotFound) if query.path.is_empty() && branches(&path).is_ok_and(|items| items.is_empty()) => (
-            StatusCode::OK,
-            Json(json!({"items": [], "ref": query.ref_name, "path": query.path, "empty_repository": true})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
-    }
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        match read(&path) {
+            Ok(value) => {
+                ([(header::CACHE_CONTROL, "private, no-store")], Json(value)).into_response()
+            }
+            Err(error) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn repository_tree(
+    Path(repo): Path<(String, String)>,
+    Query(query): Query<GitBrowseQuery>,
+) -> Response {
+    browse_code(repo, move |path| {
+        let oid = match jewel_git::browse_commit(path, &query.ref_name) {
+            Err(GitError::NotFound) if query.path.is_empty() && branches(path)?.is_empty()
+                && git_ssh::default_ref(path).is_ok_and(|r| r == format!("refs/heads/{}", query.ref_name)) => {
+                return Ok(json!({"items": [], "ref": query.ref_name, "path": query.path, "empty_repository": true}));
+            }
+            result => result?,
+        };
+        let items = list_tree(path, &oid, &query.path)?;
+        Ok(json!({"items": items, "ref": query.ref_name, "path": query.path}))
+    }).await
 }
 
 async fn repository_blob(
-    Path((owner, repo)): Path<(String, String)>,
-    axum::extract::Query(query): axum::extract::Query<GitBrowseQuery>,
-) -> impl IntoResponse {
-    let path = match browse_repository_path(&owner, &repo) {
-        Ok(path) => path,
-        Err(status) => {
-            return (status, Json(json!({"error":"repository not found"}))).into_response()
-        }
-    };
-    match read_blob(&path, &query.ref_name, &query.path, 1024 * 1024) {
-        Ok(content) => (
-            StatusCode::OK,
-            Json(json!({"content": content, "ref": query.ref_name, "path": query.path})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
-    }
+    Path(repo): Path<(String, String)>,
+    Query(query): Query<GitBrowseQuery>,
+) -> Response {
+    browse_code(repo, move |path| {
+        let oid = jewel_git::browse_commit(path, &query.ref_name)?;
+        let content = read_blob(path, &oid, &query.path, 1024 * 1024)?;
+        Ok(json!({"content": content, "ref": query.ref_name, "path": query.path}))
+    })
+    .await
 }
 
 async fn repository_commits(
-    Path((owner, repo)): Path<(String, String)>,
-    axum::extract::Query(query): axum::extract::Query<GitBrowseQuery>,
-) -> impl IntoResponse {
-    let path = match browse_repository_path(&owner, &repo) {
-        Ok(path) => path,
-        Err(status) => {
-            return (status, Json(json!({"error":"repository not found"}))).into_response()
-        }
-    };
-    match commit_history(&path, &query.ref_name, &query.path, query.limit) {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
-    }
+    Path(repo): Path<(String, String)>,
+    Query(query): Query<GitBrowseQuery>,
+) -> Response {
+    browse_code(repo, move |path| {
+        let oid = jewel_git::browse_commit(path, &query.ref_name)?;
+        Ok(json!({"items": commit_history(path, &oid, &query.path, query.limit)?}))
+    })
+    .await
 }
 
-async fn repository_branches(Path((owner, repo)): Path<(String, String)>) -> impl IntoResponse {
-    let path = match browse_repository_path(&owner, &repo) {
-        Ok(path) => path,
-        Err(status) => {
-            return (status, Json(json!({"error":"repository not found"}))).into_response()
-        }
-    };
-    match branches(&path) {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
-    }
+async fn repository_branches(Path(repo): Path<(String, String)>) -> Response {
+    browse_code(repo, |path| Ok(json!({"items": branches(path)?}))).await
 }
 
 // Body extraction may have taken arbitrarily long since middleware authorization.

@@ -246,6 +246,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         api(path+'issues', dict(title='denied'), user, 403)
 
     role('reporter')
+    check_code_refs(bare, git, path, user, head)
     assert api(path+'search', dict(branch='main', expected_head=head, query='shared'), user)['items']
     edit = dict(branch='topic', create_from='main', expected_head=head, message='test',
                 changes=[dict(path='shared.txt', content='new')])
@@ -546,6 +547,33 @@ def check_visibility_changes(directory, base, page, admin, user, repo, personal,
         assert all(e['repository_id'] == repo for e in events[2:])
         assert events[-1]['revision'] == changed.value.json()['revision']
     print('Visibility: owner vs delegate, shared revision, audit, mobile locales, deferred settings and retry OK')
+
+
+def check_code_refs(bare, git, path, user, head):
+    # Keep the checkpoint disconnected from the branch graph, even by name.
+    def run(*args):
+        return git('-C', bare, *args)
+
+    private = run('commit-tree', head + '^{tree}', '-m', 'unpublished')
+    hidden = 'refs/jewel/runs/private'
+    run('update-ref', hidden, private)
+    run('symbolic-ref', 'refs/heads/alias', hidden)
+    run('symbolic-ref', 'refs/tags/alias', hidden)
+    run('update-ref', 'refs/replace/' + head, private)
+    assert [b['name'] for b in api(path+'branches', token=user)['items']] == ['main']
+    for ref in ('main', 'refs/heads/main', head):
+        item, = api(path+'commits?ref_name='+ref, token=user)['items']
+        assert item['id'] == head and item['subject'] == 'shared seed'
+        assert 'shared text' in api(path+'blob?path=shared.txt&ref_name='+ref, token=user)['content']
+    for ref in (hidden, private, private[:12], 'jewel/runs/private', 'alias', 'refs/tags/alias', 'main~0',
+                'refs/replace/'+head, run('rev-parse', head+'^{tree}'), run('rev-parse', head+':shared.txt')):
+        for route in ('tree?', 'blob?path=shared.txt&', 'commits?'):
+            api(path+route+'ref_name='+ref, token=user, status=400)
+    api(path+'search', dict(branch='alias', expected_head=private, query='shared'), user, 409)
+    run('update-ref', '-d', 'refs/replace/' + head)
+    run('symbolic-ref', '--delete', 'refs/tags/alias')
+    run('symbolic-ref', '--delete', 'refs/heads/alias')
+    print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
 
 
 def check_account_change(member, base, password):

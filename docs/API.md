@@ -20,6 +20,15 @@ An open PR diff remains readable; `path_approvals` reports
 `{"invalid":true,"error":"git_storage_full"}` when the merge preview would
 need to write Git objects. Refresh the diff after restoring space.
 
+For `tree`, `blob` and `commits`, use a branch name, `refs/heads/<name>`,
+`refs/tags/<name>` pointing to a commit, or a full commit ID reachable from
+a direct branch or tag. Short names select branches, even if a tag has the
+same name. Use the full branch ref for names starting with `refs/` or looking
+like object IDs. Arbitrary revision expressions, symbolic aliases and private
+Run refs are rejected. Code reads and search recheck the human session and
+repository read permission before returning results. Up to 16 concurrent
+blocking browse requests are admitted; excess requests return 429.
+
 For editor commits, Jewel sets both Git author and committer from the session:
 `username <username@users.noreply.jewel>`, or `Jewel [API] <api@automation.jewel>`
 for the static automation token. Legacy `author` and `author_email` fields are

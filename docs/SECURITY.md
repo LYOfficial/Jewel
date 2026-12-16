@@ -76,6 +76,11 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   The deployment credential remains instance-wide.
   Both transports hide `refs/jewel/` and block direct changes to an initialized
   default branch and `main`. Hidden refs are not an object confidentiality boundary.
+  The web tree, file and history handlers resolve a direct branch, a direct tag
+  that peels to a commit, or a full commit ID reachable from one of those roots.
+  They ignore replacement objects and do not traverse submodule commits. Code
+  reads and search recheck session and read access before returning results.
+  Publishing a commit on a branch or tag makes its history readable by code readers.
 * Scheduled agents and Harness trials require a verified Linux Bubblewrap
   sandbox. The dedicated SSH channel accepts one trial or one checkout and
   agent attempt. Only a node-built `git clone --no-checkout` uses the temporary

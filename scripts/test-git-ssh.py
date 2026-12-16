@@ -204,6 +204,9 @@ def organization_push(data, admin, root, env, http, remote, git):
     edit = dict(branch='contribution', expected_head=head, message='editor', changes=[dict(path='new', content='a')])
     before = git('-C', bare, 'show-ref')
     endpoint = api.__globals__['base'] + '/api/v1/' + path
+    revoke_upload(endpoint + 'search', session, lambda: role('none'),
+                  dict(branch='contribution', expected_head=head, query='trusted'))
+    role('developer')
     revoke_upload(endpoint + 'commit', session, lambda: role('guest'), edit)
     role('developer')
     revoke_upload(endpoint + 'branches', session, lambda: role('none'), branch)

@@ -1249,7 +1249,13 @@ pub fn diff_revisions(
 
 fn rev_parse(repo: &Path, reference: &str) -> Result<String, GitError> {
     let output = Command::new("git")
-        .args(["rev-parse", "--verify", reference])
+        .args([
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            reference,
+        ])
         .current_dir(repo)
         .output()
         .map_err(|e| GitError::Operation(e.to_string()))?;
@@ -1306,6 +1312,14 @@ pub fn receive_pack(
 /// List the immediate entries of a committed tree without creating a worktree.
 pub fn list_tree(repo: &Path, reference: &str, path: &str) -> Result<Vec<TreeEntry>, GitError> {
     let treeish = treeish(reference, path)?;
+    // ls-tree accepts commits, including a gitlink that happens to point to
+    // another commit in this object store. Only descend into actual trees.
+    if !path.is_empty() {
+        let kind = git_output(repo, "cat-file", &["-t", &treeish])?;
+        if !kind.status.success() || kind.stdout != b"tree\n" {
+            return Err(GitError::NotFound);
+        }
+    }
     let output = git_output(repo, "ls-tree", &["-z", treeish.as_str()])?;
     if !output.status.success() {
         return Err(GitError::NotFound);
@@ -1395,11 +1409,17 @@ pub fn commit_history(
     let limit = limit.clamp(1, 100);
     let format_string = "--format=%H%x09%an%x09%ae%x09%aI%x09%s".to_owned();
     let limit_arg = format!("-n{limit}");
-    let mut args = vec![format_string.as_str(), limit_arg.as_str(), reference];
+    let mut args = vec![
+        "log",
+        format_string.as_str(),
+        limit_arg.as_str(),
+        reference,
+        "--",
+    ];
     if !path.is_empty() {
-        args.extend(["--", path]);
+        args.push(path);
     }
-    let output = git_output(repo, "log", &args)?;
+    let output = git_output(repo, "--literal-pathspecs", &args)?;
     if !output.status.success() {
         return Err(GitError::NotFound);
     }
@@ -1419,8 +1439,9 @@ pub fn commit_history(
 }
 
 pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
-    let format = "--format=%(refname:short) %(objectname) %(subject)";
-    let output = git_output(repo, "for-each-ref", &[format, "refs/heads"])?;
+    let format =
+        "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2) %(objectname) %(subject)%(end)";
+    let output = git_output(repo, "for-each-ref", &[format, "refs/heads/"])?;
     if !output.status.success() {
         return Err(GitError::Operation(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -1441,7 +1462,69 @@ pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
 
 pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
     validate_branch(branch)?;
-    rev_parse(repo, &format!("refs/heads/{branch}"))
+    direct_ref(repo, &format!("refs/heads/{branch}"))
+}
+
+// Resolve the name, object and symbolic target in one observation. A literal
+// for-each-ref pattern can also match descendants, so compare the full name.
+fn direct_ref(repo: &Path, name: &str) -> Result<String, GitError> {
+    let output = git_output(
+        repo,
+        "for-each-ref",
+        &[
+            "--count=1",
+            "--format=%(refname)%00%(objectname)%00%(symref)",
+            name,
+        ],
+    )?;
+    let line = std::str::from_utf8(&output.stdout).map_err(|_| GitError::InvalidRef)?;
+    let mut fields = line.trim_end_matches('\n').split('\0');
+    if !output.status.success() || fields.next() != Some(name) {
+        return Err(GitError::NotFound);
+    }
+    let oid = fields.next().ok_or(GitError::InvalidRef)?;
+    if fields.next() != Some("") {
+        return Err(GitError::ProtectedBranch);
+    }
+    check_oid(oid)?;
+    Ok(oid.into())
+}
+
+/// Resolve only code visible on a direct branch or tag. A known object ID
+/// alone grants no access to a Run's private checkpoint or a dangling commit.
+pub fn browse_commit(repo: &Path, reference: &str) -> Result<String, GitError> {
+    if let Some(tag) = reference.strip_prefix("refs/tags/") {
+        validate_branch(tag)?;
+        let oid = direct_ref(repo, reference)?;
+        return rev_parse(repo, &format!("{oid}^{{commit}}"));
+    }
+    if let Some(branch) = reference.strip_prefix("refs/heads/") {
+        return branch_head(repo, branch);
+    }
+    if reference.starts_with("refs/") {
+        return Err(GitError::InvalidRef);
+    }
+    if !full_oid(reference) {
+        return branch_head(repo, reference);
+    }
+    let oid = rev_parse(repo, &format!("{reference}^{{commit}}"))?;
+    if !oid.eq_ignore_ascii_case(reference) {
+        return Err(GitError::NotFound);
+    }
+    let visible = git_output(
+        repo,
+        "for-each-ref",
+        &[
+            &format!("--contains={oid}"),
+            "--format=%(if)%(symref)%(then)%(else)1%(end)",
+            "refs/heads/",
+            "refs/tags/",
+        ],
+    )?;
+    if !visible.status.success() || !visible.stdout.contains(&b'1') {
+        return Err(GitError::NotFound);
+    }
+    Ok(oid)
 }
 
 pub fn checkpoint_head(repo: &Path, run_id: &str) -> Result<String, GitError> {
@@ -1574,6 +1657,7 @@ pub fn create_branch_cas(
 
 fn git_output(repo: &Path, command: &str, args: &[&str]) -> Result<std::process::Output, GitError> {
     Command::new("git")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args([command])
         .args(args)
         .current_dir(repo)
@@ -1583,6 +1667,7 @@ fn git_output(repo: &Path, command: &str, args: &[&str]) -> Result<std::process:
 
 fn run_git(repo: &Path, args: &[&str], index: Option<(&str, &str)>) -> Result<String, GitError> {
     let mut command = Command::new("git");
+    command.env("GIT_NO_REPLACE_OBJECTS", "1");
     command.args(args).current_dir(repo);
     if let Some((index_path, _)) = index {
         command.env("GIT_INDEX_FILE", index_path);
@@ -1980,6 +2065,42 @@ mod tests {
         assert_eq!(commit_history(&repo, "main", "", 10).unwrap().len(), 1);
         assert_eq!(branches(&repo).unwrap()[0].name, "main");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn code_history_requires_a_live_direct_root_and_never_descends_into_gitlinks() {
+        let repo = std::env::temp_dir().join(format!("jewel-browse-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| run_git(&repo, args, None).unwrap().trim().to_owned();
+        git(&["init", "--bare"]);
+        git(&["config", "user.name", "Demo"]);
+        git(&["config", "user.email", "demo@example.org"]);
+        let tree = |input: &str| {
+            let output = git_with_input(&repo, &["mktree"], input).unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let empty = tree("");
+        let private = git(&["commit-tree", &empty, "-m", "checkpoint"]);
+        let link = tree(&format!("160000 commit {private}\tsubmodule\n"));
+        let base = git(&["commit-tree", &link, "-m", "base"]);
+        let tip = git(&["commit-tree", &link, "-p", &base, "-m", "tip"]);
+        git(&["update-ref", "refs/heads/topic/one", &tip]);
+        git(&["update-ref", "refs/jewel/runs/test", &private]);
+        assert!(list_tree(&repo, &base, "submodule").is_err());
+        assert!(browse_commit(&repo, &private).is_err());
+        assert!(browse_commit(&repo, "topic").is_err());
+        assert_eq!(browse_commit(&repo, &base).unwrap(), base);
+        git(&["tag", "-a", "topic/one", "-m", "release", &base]);
+        assert_eq!(branches(&repo).unwrap()[0].name, "topic/one");
+        assert_eq!(browse_commit(&repo, "topic/one").unwrap(), tip);
+        assert_eq!(browse_commit(&repo, "refs/tags/topic/one").unwrap(), base);
+        git(&["update-ref", "-d", "refs/heads/topic/one"]);
+        assert!(browse_commit(&repo, &tip).is_err());
+        assert_eq!(browse_commit(&repo, &base).unwrap(), base);
+        git(&["tag", "-d", "topic/one"]);
+        assert!(browse_commit(&repo, &base).is_err());
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

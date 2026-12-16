@@ -99,8 +99,8 @@ fn endpoint(raw: &str, v6: bool) -> Option<SocketAddr> {
     };
     let ip = if v6 {
         let mut bytes = [0; 16];
-        for (index, dest) in bytes.chunks_exact_mut(4).enumerate() {
-            dest.copy_from_slice(&word(index * 8)?);
+        for (index, dest) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *dest = word(index * 8)?;
         }
         IpAddr::V6(Ipv6Addr::from(bytes)).to_canonical()
     } else {

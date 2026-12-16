@@ -41,7 +41,7 @@ impl Store {
         let permitted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM servers s JOIN users u ON u.id=? AND u.kind='human'
             JOIN auth_accounts a ON a.user_id=u.id AND a.must_change_password=0
             LEFT JOIN server_grants g ON g.server_id=s.id AND g.user_id=u.id
-            WHERE s.id=? AND s.host=? AND s.port=? AND s.user=? AND s.role=? AND s.host_key_confirmed=1
+            WHERE s.id=? AND s.host=? AND s.port=? AND s.user=? AND s.role=? AND s.host_key_confirmed=1 AND s.status NOT IN ('revoking','revoked')
             AND s.host_key_fingerprint=? AND s.host_key_fingerprint<>'' AND (u.is_superadmin OR (s.role!='trusted' AND g.manage)))")
             .bind(&actor).bind(&server.id).bind(&server.host).bind(server.port).bind(&server.user)
             .bind(&server.role).bind(&server.host_key_fingerprint).fetch_one(&mut *tx).await?;

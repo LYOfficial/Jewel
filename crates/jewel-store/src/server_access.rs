@@ -320,7 +320,7 @@ impl Store {
                 return Err(StoreError::Forbidden);
             }
         }
-        let role:String=sqlx::query_scalar("SELECT s.role FROM servers s JOIN users u ON u.id=? AND u.kind='human' AND NOT u.is_superadmin JOIN auth_accounts a ON a.user_id=u.id WHERE s.id=?")
+        let role:String=sqlx::query_scalar("SELECT s.role FROM servers s JOIN users u ON u.id=? AND u.kind='human' AND NOT u.is_superadmin JOIN auth_accounts a ON a.user_id=u.id WHERE s.id=? AND s.status NOT IN ('revoking','revoked')")
             .bind(user).bind(server).fetch_optional(&mut *tx).await?.ok_or(StoreError::NotFound)?;
         if role == "trusted" && (grant.manage || grant.operate || grant.can_use || grant.deploy) {
             return Err(StoreError::Forbidden);

@@ -662,6 +662,31 @@ confirmation returns 409. Monitor `jewel_servers_key_rotations_pending` and
 inspect `server.rotate_key` transitions and `server.key_edit` authorizations
 in the audit log. No automatic retry runs after an interruption.
 
+**Details → Check before removing server** is available to a signed-in human
+superadmin for a pinned server with a dedicated key. Finish any key rotation,
+revoke member grants, drain work and artifact uploads/copies, and resolve
+deployment bindings first. A cancelled run with no deployment retains its
+historical binding. Delete all domain bindings, including disabled ones, and
+let active proxy streams close. Check the host and key fingerprints and the
+number of archive receipts, then type the exact server name to confirm.
+
+`POST /api/v1/servers/{id}/revoke` with `{"action":"check"}` returns
+`host_key`, `key`, `pending` and `archives`. Send the complete response as
+`expected` with `action: "apply"` and `confirm: true`. The initial login must
+succeed. Before editing the exact dedicated public key line Jewel durably
+pauses the registration (`revoking`). Only explicit rejection of the key by a
+new SSH connection to the pinned host permits deletion of its encrypted key.
+If interrupted, restore connectivity, check alternate key sources and file
+permissions as for rotation, then **Resume server removal** with a fresh
+preview. Check `jewel_servers_revocations_pending` and `server.revoke` audit
+events. Do not restore an old database to resume scheduling on the host.
+
+Removal preserves the server name, host fingerprint, deployment history and
+archive receipts. Remote programs, services, files and archives remain on the
+host; plan their cleanup separately. Re-enroll under a new name. A formerly
+trusted host cannot become an ordinary worker or deployment host, or vice
+versa, by removing and re-adding its hostname or SSH host key.
+
 After the first successful check, Jewel automatically checks pinned servers
 with a dedicated key every five minutes. Legacy file-key registrations remain
 manual. Set `[probes] interval_seconds` in TOML or

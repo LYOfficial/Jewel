@@ -1,9 +1,17 @@
 # Jewel 状态
 
+## 2026-12-17 M2 · 撤销 SSH 纳管并保留历史
+
+- **已实现**：仅人类超级管理员可预览、核对双指纹和归档回执数并确认撤销。写入前复核身份、密文和依赖；持久化停止调度，移除精确公钥行，独立登录明确拒绝后才删除专用密文与受信登记。待处理可重新检查并继续，接入 `server.revoke` 审计和 `jewel_servers_revocations_pending`。每台机器独立保护 SSH 操作和代理长连接，阻止迟到回调、旧凭据回退和固定机重试。
+- **未实现与已知问题**：不支持旧式文件密钥、失联强制销账或远端数据清除。原名保留，重新纳管需新名称，历史主机名和指纹仍参与受信隔离。未完成的部署绑定、域名、授权和作业副本会阻止撤销。独立主机的真实 SSH 验收在 Compose 中执行，不对生产工作机做撤销试验。
+- **测试结果**：本机构建、223 项 Rust 测试、Clippy、fmt、Ruff、213 个源码头、备份恢复、Web 类型检查与构建、Prettier、Worker 语法通过。三语各 1618 条，首屏 9 个脚本 gzip 297097 字节。浏览器回归覆盖非管理员及静态令牌拒绝、375px 三语影响预览、名称校验、取消、中断、继续和成功刷新。真实 SSH 撤销、备用授权与重新纳管已加入隔离 Compose，待 Actions 验证。
+- **演示命令**：`cargo test --workspace --locked server_revocation`；`python scripts/test-server-access.py`；隔离环境 `bash --posix scripts/e2e-demo.sh`。
+
 ## 2026-12-17 M2/M9 · 监测 Docker 闲置构建缓存
 
 - **已实现**：手动和定时探测检测到 Docker 时，按能力调用 `node.build_cache`，只请求本机 Engine 的构建缓存。仅汇总非共享记录及其中闲置的字节数，接入最近 96 条历史、三语卡片、`cache_high` 通知和 `jewel_servers_build_cache_{high,unknown}`。闲置达到 8 GiB 提醒；未知、离线保留已读回执，实际低于阈值才结束本次提醒。仅超级管理员及该机管理、操作成员可读缓存用量，受信工作机仅超级管理员可读。
-- **未实现与已知问题**：不覆盖外部 Buildx 实例。未检测到 Docker 的节点不计入指标；检测到但缺少能力、请求超时、超过 2 MiB 或字段不完整时显示未知。闲置不代表资源归 Jewel 所有，不自动清理共享引擎。真实嵌套 Engine 的探测和历史比对待本次 Compose 运行。
+- **未实现与已知问题**：不覆盖外部 Buildx 实例。未检测到 Docker 的节点不计入指标；检测到但缺少能力、请求超时、超过 2 MiB 或字段不完整时显示未知。闲置不代表资源归 Jewel 所有，不自动清理共享引擎。
+- **Linux 与公网**：`64bc955` CI `49886204209`、Compose `49886204270` 成功，16/16、嵌套 Engine 空缓存与历史、跨卷恢复、中断回收和零残留通过。镜像与独立报告匹配，Alpine 3.25.1，45 个系统包，0 HIGH/CRITICAL。208 已发布，原生产卷、停机备份内 SQLite 文件头和 `6228634` 回滚镜像均复核，发布意图与传输暂存已清空。公网就绪 200，工作机按双摘要更新并独立复核新程序、旧版备份和暂存清空。历史 96 条，最新 `ready`，缓存总量及闲置量均为 0，缓存未知和过高指标均为 0。根分区 99G、已用 30G、剩余 65G，Docker 构建缓存 0B。发布预检加入撤销待处理状态后 23 项空闲检查通过。
 - **权限与界面**：`test-server-access.py` 通过，覆盖仅使用成员读取列表、启动快照与历史的隔离、操作权限变更、四类容量通知同屏、三语 375px 深链、撤权及离线。构建缓存用量、空缓存和未知样本分别验证。
 - **测试结果**：本机完整构建、220 项 Rust 测试、Clippy、fmt、Ruff、211 个源码头、离线备份恢复、类型检查、Web 构建、Worker 语法、Prettier、Web 交互回归通过。三语各 1598 条，首屏 9 个脚本 gzip 295465 字节。npm 官方源过期项与审计漏洞、GitHub 开放 PR 和 Dependabot 告警均为 0。208 只读复核根分区剩余 65G、使用率 32%，Docker 构建缓存 0B，线上实例健康。
 - **演示命令**：`cargo test -p jewel-node periodic_cache_query`；`cargo test -p jewel-store idle_cache_alerts`；`python scripts/test-server-access.py`；隔离验收机上 `bash --posix scripts/e2e-demo.sh`。

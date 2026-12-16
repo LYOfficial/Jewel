@@ -2222,6 +2222,9 @@ def exercise(directory, admin, password, browser):
     api('servers/' + worker + '/install-node', dict(confirm=True), user, 403)
     update = 'servers/' + worker + '/node-update'
     rotation = 'servers/' + worker + '/key-rotation'
+    for actor in (user, manager, static):
+        api('servers/' + worker + '/revoke', dict(action='check'), actor, 403)
+        api('servers/' + worker + '/revoke', dict(action='apply', confirm=True, expected={}), actor, 403)
     for actor in (user, static):
         api(rotation, dict(action='check'), actor, 403)
         api(rotation, dict(action='apply', confirm=True, previous='SHA256:test'), actor, 403)
@@ -2295,6 +2298,7 @@ def exercise(directory, admin, password, browser):
         view.goto(base + '/#/servers')
         machine_card = view.locator('.j-card').filter(has=view.get_by_role('heading', name='worker', exact=True))
         machine_card.get_by_role('button', name=m['details'], exact=True).click()
+        expect(machine_card.get_by_role('button', name=m['offboardCheck'])).to_have_count(0)
         badge = m['nodeDetected' if value == 1 else 'nodeNotDetected']
         expect(machine_card.get_by_text(m['nodeAgentSandbox'] + ' · ' + badge, exact=True)).to_be_visible()
         view.goto(base + '/#/run/' + run)
@@ -2659,6 +2663,67 @@ def exercise(directory, admin, password, browser):
     assert rotations[-1] == dict(action='apply', confirm=True, **fingerprints)
     page.unroute(key_url, key_response)
     print('Mobile dedicated SSH key: legacy refusal, cancel, pending, trilingual resume and fingerprints OK')
+    # Browser contract only. Real SSH removal and alternate key sources run in Compose.
+    revoke_url = base + '/api/v1/servers/' + host + '/revoke'
+    check = card.get_by_role('button', name=m['offboardCheck'])
+    check.click()
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['revoke_unavailable'])
+    preview = dict(host_key='SHA256:fixture', key='SHA256:' + 'C' * 43, pending=False, archives=2)
+    requests = []
+
+    def removal_response(route):
+        requests.append(route.request.post_data_json)
+        if requests[-1]['action'] == 'check':
+            route.fulfill(json=preview)
+        elif not preview['pending']:
+            route.fulfill(status=409, json=dict(error='revoke_inspect'))
+        else:
+            route.fulfill(json=dict(phase='revoked', key=preview['key']))
+
+    page.route(revoke_url, removal_response)
+    check.click()
+    confirm = card.get_by_role('button', name=m['offboardConfirm'])
+    field = card.get_by_label(m['offboardType'].format('legacy'))
+    field.fill('Legacy')
+    expect(confirm).to_be_disabled()
+    card.get_by_role('button', name=m['cancel'], exact=True).click()
+    assert requests == [dict(action='check')]
+    check.click()
+    expect(field).to_have_value('')
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        expect(card.get_by_text(messages['offboardImpact'].format(2))).to_be_visible()
+        expect(card.get_by_text(preview['key'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    field.fill('legacy')
+    with page.expect_response(base + '/api/v1/bootstrap'):
+        confirm.click()
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['revoke_inspect'])
+    assert requests[-1] == dict(action='apply', confirm=True, expected=preview)
+    snapshot = api('bootstrap', token=admin)
+    machine = next(s for s in snapshot['servers'] if s['id'] == host)
+    machine['status'] = 'revoking'
+    preview['pending'] = True
+
+    def offboarding_snapshot(route):
+        route.fulfill(json=snapshot)
+
+    page.route(base + '/api/v1/bootstrap', offboarding_snapshot)
+    page.reload()
+    expect(card.get_by_text(m['offboardPending'])).to_be_visible()
+    for button in ('checkNodeUpdate', 'checkServerKey', 'checkCapabilities', 'serverPermissions', 'installNode'):
+        expect(card.get_by_role('button', name=m[button])).to_have_count(0)
+    card.get_by_role('button', name=m['offboardResume']).click()
+    field.fill('legacy')
+    snapshot['servers'].remove(machine)
+    confirm.click()
+    expect(page.get_by_text(m['offboardDone'].format('legacy'))).to_be_visible()
+    expect(card).to_have_count(0)
+    assert requests[-1] == dict(action='apply', confirm=True, expected=preview)
+    page.unroute(base + '/api/v1/bootstrap', offboarding_snapshot)
+    page.unroute(revoke_url, removal_response)
+    print('Mobile SSH offboarding: admin restriction, exact name, trilingual impact, interrupted and resumed OK')
     # Keep the last good sample visible through a failed check. Older samples
     # have no total; a missing cleanup response must not read as zero errors.
     gib = 2**30

@@ -65,8 +65,10 @@ mod releases;
 pub use releases::{ManagedRelease, PortReport, RelayUpdate, ReleaseOutcome, ReleasePolicy};
 mod reviewer;
 mod server_access;
+mod server_revocation;
 mod server_rotation;
 pub use server_access::ServerGrant;
+pub use server_revocation::Revocation;
 pub use server_rotation::ServerRotation;
 mod schedules;
 mod ssh_keys;
@@ -346,6 +348,7 @@ pub struct ActivityCounts {
     pub succeeded: i64,
     pub servers: i64,
     pub pending_key_rotations: i64,
+    pub pending_revocations: i64,
     pub ready: i64,
     pub disk_unknown: i64,
     pub disk_low: i64,
@@ -1094,7 +1097,9 @@ impl Store {
              CROSS JOIN (SELECT count(*) retrying_releases, count(*) FILTER (WHERE alerted) stalled_releases FROM release_retries)
              CROSS JOIN (SELECT count(*) interrupted_releases FROM run_releases WHERE phase='inspection')
              CROSS JOIN (SELECT count(*) pending_key_rotations FROM server_rotations)
-             CROSS JOIN (SELECT count(*) servers, count(*) FILTER (WHERE status='ready') ready,
+             CROSS JOIN (SELECT count(*) FILTER (WHERE status!='revoked') servers,
+                          count(*) FILTER (WHERE status='revoking') pending_revocations,
+                          count(*) FILTER (WHERE status='ready') ready,
                          count(*) FILTER (WHERE status='ready' AND disk='unknown') disk_unknown,
                          count(*) FILTER (WHERE status='ready' AND disk IN ('disk_low','disk_critical')) disk_low,
                          count(*) FILTER (WHERE status='ready' AND disk='disk_critical') disk_critical,
@@ -2338,12 +2343,16 @@ impl Store {
     }
 
     pub async fn server_key(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(
-            sqlx::query_scalar("SELECT ciphertext FROM server_keys WHERE server_id=?")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?,
+        // Only a live legacy registration may return None. A stale caller must
+        // never switch to the environment key after the managed key is erased.
+        sqlx::query_scalar(
+            "SELECT k.ciphertext FROM servers s LEFT JOIN server_keys k ON k.server_id=s.id
+            WHERE s.id=? AND s.status NOT IN ('revoking','revoked')",
         )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::Conflict)
     }
 
     pub fn validate_server(input: &CreateServerInput<'_>) -> Result<(), StoreError> {
@@ -2375,7 +2384,10 @@ impl Store {
         db: &mut sqlx::SqliteConnection,
         input: &CreateServerInput<'_>,
     ) -> Result<(), StoreError> {
+        // Offboarding does not erase remote workspaces or change trust domains.
+        // Allow a dedicated host to re-enroll only in its original trust domain.
         let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM servers WHERE (role='trusted' OR ?1='trusted')
+            AND NOT (status='revoked' AND role='trusted' AND ?1='trusted')
             AND (rtrim(trim(host),'.')=rtrim(trim(?2),'.') COLLATE NOCASE OR (host_key_fingerprint<>'' AND host_key_fingerprint=?3)))")
             .bind(input.role).bind(input.host).bind(input.host_key_fingerprint).fetch_one(db).await?;
         if conflict {
@@ -2465,7 +2477,7 @@ impl Store {
     }
 
     pub async fn servers(&self) -> Result<Vec<ServerRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s LEFT JOIN server_probes p ON p.server_id=s.id ORDER BY s.name")
+        Ok(sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s LEFT JOIN server_probes p ON p.server_id=s.id WHERE s.status!='revoked' ORDER BY s.name")
             .fetch_all(&self.pool)
             .await?)
     }
@@ -2476,7 +2488,7 @@ impl Store {
         status: &str,
     ) -> Result<ServerRecord, StoreError> {
         validate_name(status, "server status")?;
-        let result = sqlx::query("UPDATE servers SET status = ? WHERE id = ?")
+        let result = sqlx::query("UPDATE servers SET status = ?1 WHERE id = ?2 AND status NOT IN ('revoking','revoked') AND ?1 NOT IN ('revoking','revoked')")
             .bind(status)
             .bind(id)
             .execute(&self.pool)
@@ -2587,7 +2599,8 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("deployment fields".into()));
         }
-        sqlx::query("INSERT INTO deployments (id, run_id, server_id, revision, state, health, rollback_revision) VALUES (?, ?, ?, ?, 'queued', ?, ?)")
+        let created = sqlx::query("INSERT INTO deployments (id, run_id, server_id, revision, state, health, rollback_revision)
+            SELECT ?1, ?2, id, ?4, 'queued', ?5, ?6 FROM servers WHERE id=?3 AND role='deploy' AND status NOT IN ('revoking','revoked')")
             .bind(id)
             .bind(input.run_id)
             .bind(input.server_id)
@@ -2596,6 +2609,9 @@ impl Store {
             .bind(input.rollback_revision)
             .execute(&self.pool)
             .await?;
+        if created.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
         self.deployment(id).await
     }
 
@@ -2663,13 +2679,15 @@ impl Store {
         }
         let changed = sqlx::query(
             "UPDATE deployments SET state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+             AND EXISTS (SELECT 1 FROM servers WHERE id=deployments.server_id AND status NOT IN ('revoking','revoked'))
              AND NOT EXISTS (SELECT 1 FROM run_releases WHERE deployment_id=deployments.id)",
         )
         .bind(state)
         .bind(id)
         .execute(&self.pool)
         .await?;
-        if changed.rows_affected() == 0 && self.is_managed_deployment(id).await? {
+        if changed.rows_affected() == 0 {
+            self.deployment(id).await?;
             return Err(StoreError::Conflict);
         }
         self.deployment(id).await
@@ -2887,7 +2905,7 @@ impl Store {
         if let Some(WorkflowSource::Check(check)) = source {
             check.validate(tx, first, delegated_by).await?;
         }
-        if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM servers WHERE id=? AND role='worker'))")
+        if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM servers WHERE id=? AND role='worker' AND status NOT IN ('revoking','revoked')))")
             .bind(first.run_id).bind(first.runner_server_id).bind(first.runner_server_id).fetch_one(&mut **tx).await? {
             return Err(StoreError::NotFound);
         }

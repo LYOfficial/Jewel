@@ -27,7 +27,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, OwnedRwLockReadGuard, Semaphore},
     time::timeout,
 };
 use tokio_rustls::{
@@ -70,12 +70,14 @@ pub struct Site {
     pub hostname: String,
     pub generation: String,
     pub ssh: SshConnectOptions,
+    pub access: OwnedRwLockReadGuard<()>,
     pub port: u16,
     pub certificate: Option<Certificate>,
 }
 
 struct Backend {
     ssh: SshConnectOptions,
+    access: Arc<OwnedRwLockReadGuard<()>>,
     port: u16,
     session: Mutex<Option<Arc<LoopbackSession>>>,
     permits: Arc<Semaphore>,
@@ -167,6 +169,7 @@ impl Engine {
                 .unwrap_or_else(|| {
                     Arc::new(Backend {
                         ssh: site.ssh,
+                        access: Arc::new(site.access),
                         port: site.port,
                         session: Mutex::new(None),
                         permits: Arc::new(Semaphore::new(16)),
@@ -422,7 +425,9 @@ impl Engine {
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let permit = Arc::new(permit);
+        // A removed route can still have live SSE or upgraded WebSocket traffic.
+        // Keep the SSH registration leased until both forwarding tasks exit.
+        let permit = Arc::new((permit, backend.access.clone()));
         let guard = (permit.clone(), session.clone());
         tokio::spawn(async move {
             let _guard = guard;

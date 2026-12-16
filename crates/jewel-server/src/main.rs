@@ -78,6 +78,7 @@ mod releases;
 mod reviewer;
 mod schedules;
 mod server_access;
+mod server_revocation;
 mod server_rotation;
 mod workflow_checks;
 mod workflow_dispatch;
@@ -450,6 +451,10 @@ async fn serve() -> Result<()> {
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/identity", post(enrollment::identity))
         .route("/api/v1/servers/{id}/probe", post(probes::manual))
+        .route(
+            "/api/v1/servers/{id}/revoke",
+            post(server_revocation::handle),
+        )
         .route(
             "/api/v1/servers/{id}/key-rotation",
             post(server_rotation::handle),
@@ -1885,6 +1890,9 @@ async fn server_docker(
             )
                 .into_response()
         }
+    };
+    let Some(_access) = server_revocation::access(&id) else {
+        return store_error(StoreError::Conflict);
     };
     let server = match store.server(&id).await {
         Ok(server) => server,
@@ -3562,6 +3570,7 @@ async fn relay_artifact_chunk(
 ) -> Result<(jewel_node::ArtifactPutChunkResponse, String), (StatusCode, &'static str)> {
     let failed = (StatusCode::BAD_GATEWAY, "artifact relay failed");
     let server_id = job.runner_server_id.as_deref().ok_or(failed)?;
+    let _access = server_revocation::access(server_id).ok_or(failed)?;
     let mut session = node_session_for_server(store, server_id)
         .await
         .map_err(|_| failed)?;
@@ -3626,6 +3635,7 @@ async fn relay_artifact_get_chunk(
     tracked: bool,
     request: ArtifactGetChunkRequest,
 ) -> Result<serde_json::Value, String> {
+    let _access = server_revocation::access(server_id).ok_or("worker unavailable")?;
     let mut session = node_session_for_server(store, server_id).await?;
     let response = session
         .request(RpcRequest {
@@ -3652,6 +3662,7 @@ async fn relay_artifact_remove(
     store: &Store,
     item: &jewel_store::ArtifactCleanup,
 ) -> Result<(), String> {
+    let _access = server_revocation::access(&item.server_id).ok_or("worker unavailable")?;
     let mut session = node_session_for_server(store, &item.server_id).await?;
     let method = if item.pending {
         "job_artifact.abandon"
@@ -4084,6 +4095,8 @@ async fn execute_job_claimed(
     let _heartbeat_guard = AbortOnDrop(heartbeat_task);
     let result = async {
         let server = job.runner_server_id.as_deref().ok_or("missing worker")?;
+        // A cancellation can release the database slot before SSH has closed.
+        let _access = server_revocation::access(server).ok_or("worker unavailable")?;
         let trusted = store
             .trusted_attempt(&job.id, attempt, server)
             .await
@@ -4507,10 +4520,13 @@ async fn deployment_node_session(
         jewel_store::DeploymentRecord,
         jewel_store::ServerRecord,
         NodeSession,
+        tokio::sync::OwnedRwLockReadGuard<()>,
     ),
     Response,
 > {
     let deployment = store.deployment(deployment_id).await.map_err(store_error)?;
+    let access = server_revocation::access(&deployment.server_id)
+        .ok_or_else(|| store_error(StoreError::Conflict))?;
     let server = store
         .server(&deployment.server_id)
         .await
@@ -4541,7 +4557,7 @@ async fn deployment_node_session(
             )
                 .into_response()
         })?;
-    Ok((deployment, server, session))
+    Ok((deployment, server, session, access))
 }
 
 #[derive(Debug, Deserialize)]
@@ -4755,10 +4771,11 @@ async fn execute_deployment(
     if let Err(error) = jewel_node::validate_deployment_plan(&request) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
     }
-    let (deployment, _server, mut session) = match deployment_node_session(&store, &id).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
+    let (deployment, _server, mut session, _access) =
+        match deployment_node_session(&store, &id).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
     if request.plan.revision != deployment.revision {
         let _ = session.close().await;
         return (
@@ -4890,7 +4907,8 @@ async fn deployment_node_control<T: Serialize>(
     if managed && method != "deploy.status" {
         return StatusCode::CONFLICT.into_response();
     }
-    let (deployment, _server, mut session) = match deployment_node_session(store, id).await {
+    let (deployment, _server, mut session, _access) = match deployment_node_session(store, id).await
+    {
         Ok(value) => value,
         Err(response) => return response,
     };

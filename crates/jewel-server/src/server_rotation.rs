@@ -67,7 +67,10 @@ async fn rotate(
     let row = store.server(id).await.map_err(store_error)?;
     let changed = || error(StatusCode::CONFLICT, "rotation_changed");
     let unavailable = || error(StatusCode::CONFLICT, "rotation_unavailable");
-    if row.host_key_confirmed != 1 || row.host_key_fingerprint.trim().is_empty() {
+    if row.host_key_confirmed != 1
+        || row.host_key_fingerprint.trim().is_empty()
+        || row.status == "revoking"
+    {
         return Err(unavailable());
     }
     let db_error = |e| match e {

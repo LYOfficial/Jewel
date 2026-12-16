@@ -139,7 +139,7 @@ impl Store {
             Err(e) => (e.status(), Some(e.code()), &Value::Null, &Value::Null),
         };
         let mut tx = self.pool.begin().await?;
-        let updated = sqlx::query("UPDATE servers SET status=? WHERE id=? AND host_key_confirmed=1
+        let updated = sqlx::query("UPDATE servers SET status=? WHERE id=? AND host_key_confirmed=1 AND status NOT IN ('revoking','revoked')
             AND host_key_fingerprint<>'' AND host_key_fingerprint=? AND host=? AND port=? AND user=? AND status=?")
             .bind(status).bind(id).bind(&server.host_key_fingerprint).bind(&server.host)
             .bind(server.port).bind(&server.user).bind(&server.status).execute(&mut *tx).await?;

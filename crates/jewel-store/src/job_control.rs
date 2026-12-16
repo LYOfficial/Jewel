@@ -50,7 +50,9 @@ async fn group_in(
             (EXISTS(SELECT 1 FROM authorized_jobs a WHERE a.id=j.id) AND
                 (?2 IS NULL OR EXISTS(SELECT 1 FROM users WHERE id=?2 AND is_superadmin AND ?3)
                  OR j.delegated_by IS ?2)) AS allowed,
-            (j.workflow_deadline>unixepoch() AND (x.job_id IS NULL OR EXISTS(
+            (j.workflow_deadline>unixepoch() AND (j.auto_assign OR NOT EXISTS(
+                SELECT 1 FROM servers WHERE id=j.runner_server_id AND status IN ('revoking','revoked')))
+             AND (x.job_id IS NULL OR EXISTS(
                 SELECT 1 FROM live_trusted_jobs l WHERE l.job_id=j.id))) AS live
          FROM jobs j LEFT JOIN trusted_jobs x ON x.job_id=j.id
          WHERE j.graph_id=(SELECT graph_id FROM jobs WHERE id=?1) ORDER BY j.id LIMIT 257",
@@ -238,7 +240,8 @@ impl Store {
                 let changed = sqlx::query(
                     "UPDATE jobs SET state='queued',error=NULL,finished_at=NULL,heartbeat_at=NULL,attempt_deadline=NULL,
                      workflow_deadline=coalesce(workflow_deadline,unixepoch()+?)
-                     WHERE id=? AND (workflow_deadline IS NULL OR workflow_deadline>unixepoch())",
+                      WHERE id=? AND (workflow_deadline IS NULL OR workflow_deadline>unixepoch())
+                      AND (auto_assign OR NOT EXISTS(SELECT 1 FROM servers WHERE id=jobs.runner_server_id AND status IN ('revoking','revoked')))",
                 ).bind(jewel_core::MAX_WORKFLOW_MINUTES * 60).bind(id).execute(&mut **tx).await?;
                 (if force { "job.retry.force" } else { "job.retry" }, changed)
             }

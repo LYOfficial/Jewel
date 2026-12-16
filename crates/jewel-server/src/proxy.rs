@@ -203,6 +203,9 @@ impl Manager {
             let Ok(certificate) = self.certificate(&r) else {
                 continue;
             };
+            let Some(access) = server_revocation::access(&r.server_id) else {
+                continue;
+            };
             let s = self.store.server(&r.server_id).await?;
             if s.status != "ready"
                 || s.host_key_confirmed != 1
@@ -217,6 +220,7 @@ impl Manager {
                 generation: r.generation,
                 port,
                 ssh,
+                access,
                 certificate,
             });
         }

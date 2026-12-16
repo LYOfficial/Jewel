@@ -552,6 +552,7 @@ async fn execute(
     progress: &mut Value,
 ) -> Result<Option<(String, i64)>> {
     progress["stage"] = json!("bench_ssh");
+    let _access = crate::server_revocation::access(worker).context("worker unavailable")?;
     let mut worker = agents::Worker {
         session: node_session_for_server(&e.store, worker)
             .await

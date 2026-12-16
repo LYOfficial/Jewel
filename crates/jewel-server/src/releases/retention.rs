@@ -27,6 +27,9 @@ pub(crate) async fn collect_archives(store: Store, days: u32) {
 }
 
 async fn collect(store: &Store, item: &ReleaseArchive, days: u32) -> Result<()> {
+    let Some(_access) = crate::server_revocation::access(&item.server_id) else {
+        return Ok(());
+    };
     if !store.check_release_archive(item, days).await? {
         return Ok(());
     }

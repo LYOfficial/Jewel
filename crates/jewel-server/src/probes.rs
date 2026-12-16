@@ -29,6 +29,9 @@ pub(super) async fn history(State(store): State<Store>, Path(id): Path<String>) 
     };
     let managed = match store.server_key(&id).await {
         Ok(key) => key.is_some(),
+        Err(StoreError::Conflict) if matches!(server.status.as_str(), "revoking" | "revoked") => {
+            false
+        }
         Err(e) => return store_error(e),
     };
     let interval = if managed
@@ -201,7 +204,10 @@ pub(super) async fn run(
     actor: Option<&str>,
 ) -> Result<Response, StoreError> {
     let server = store.server(&guard.0).await?;
-    if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
+    if server.host_key_confirmed == 0
+        || server.host_key_fingerprint.trim().is_empty()
+        || server.status == "revoking"
+    {
         return Ok((
             StatusCode::CONFLICT,
             Json(json!({"error":"probe_unconfirmed"})),

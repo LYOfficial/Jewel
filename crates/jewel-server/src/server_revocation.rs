@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Admin-only offboarding. An interrupted remote edit remains fenced until a
+//! fresh SSH connection to the pinned host explicitly rejects the old key.
+use super::*;
+use jewel_ssh::{Enrollment, Login, SshClientError};
+use jewel_store::Revocation;
+use russh::keys::{HashAlg, PrivateKey};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use tokio::sync::RwLock;
+
+// Keep SSH operations fenced even if cancellation frees a slot before the
+// session closes. Durable scheduling checks still run inside BEGIN IMMEDIATE.
+fn gate(id: &str) -> Arc<RwLock<()>> {
+    static GATES: LazyLock<Mutex<HashMap<String, Weak<RwLock<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let mut gates = GATES.lock().unwrap();
+    if let Some(gate) = gates.get(id).and_then(Weak::upgrade) {
+        return gate;
+    }
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    let gate = Arc::new(RwLock::new(()));
+    gates.insert(id.to_owned(), Arc::downgrade(&gate));
+    gate
+}
+
+pub(super) fn access(id: &str) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    gate(id).try_read_owned().ok()
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Action {
+    Check {},
+    Apply { confirm: bool, expected: Preview },
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Preview {
+    host_key: String,
+    key: String,
+    pending: bool,
+    archives: i64,
+}
+
+fn conflict(code: &str) -> Response {
+    (StatusCode::CONFLICT, Json(json!({"error":code}))).into_response()
+}
+
+fn db_error(e: StoreError) -> Response {
+    match e {
+        StoreError::InvalidTransition(code) => conflict(&code),
+        StoreError::Conflict => conflict("revoke_changed"),
+        StoreError::NotFound => conflict("revoke_unavailable"),
+        _ => store_error(e),
+    }
+}
+
+fn remote(e: SshClientError) -> Response {
+    match e {
+        SshClientError::RemoteExit(79) | SshClientError::PublicKeyRejected => {
+            conflict("revoke_inspect")
+        }
+        SshClientError::FingerprintMismatch { .. } => {
+            conflict("服务器身份已变化，已中止登录，请重新核对。")
+        }
+        _ => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error":"revoke_connection"})),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn handle(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    Json(action): Json<Action>,
+) -> Response {
+    let mut response =
+        if auth.is_superadmin && auth.user.kind == "human" && !auth.must_change_password {
+            revoke(&store, &id, action).await.unwrap_or_else(|e| e)
+        } else {
+            store_error(StoreError::Forbidden)
+        };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
+async fn revoke(store: &Store, id: &str, action: Action) -> Result<Response, Response> {
+    let busy = || {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":"revoke_busy"})),
+        )
+            .into_response()
+    };
+    let _guard = probes::Guard::acquire(id).ok_or_else(busy)?;
+    let row = store.server(id).await.map_err(db_error)?;
+    if row.host_key_confirmed != 1 || row.host_key_fingerprint.is_empty() {
+        return Err(conflict("revoke_unavailable"));
+    }
+    let state = store.server_rotation(id).await.map_err(db_error)?;
+    if state.other.is_some() {
+        return Err(conflict("revoke_rotation"));
+    }
+    let master = configured_master_key().map_err(store_error)?;
+    let mut bytes = master
+        .open(&state.current, format!("server-key:{id}").as_bytes())
+        .map_err(store_error)?;
+    let key = PrivateKey::from_openssh(&bytes);
+    bytes.fill(0);
+    let key = Arc::new(key.map_err(|_| store_error(StoreError::Encryption))?);
+    let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let transition = |step| store.revoke_server(&row, &state.current, &fingerprint, step);
+    let pending = row.status == "revoking";
+    let archives = transition(Revocation::Check).await.map_err(db_error)?;
+    let preview = Preview {
+        host_key: row.host_key_fingerprint.clone(),
+        key: fingerprint.clone(),
+        pending,
+        archives,
+    };
+    match action {
+        Action::Check {} => return Ok(Json(preview).into_response()),
+        Action::Apply {
+            confirm: true,
+            expected,
+        } if expected == preview => (),
+        _ => return Err(conflict("revoke_changed")),
+    }
+    let server = SshServer {
+        id: id.into(),
+        host: row.host.clone(),
+        port: u16::try_from(row.port).map_err(|_| conflict("revoke_unavailable"))?,
+        user: row.user.clone(),
+        host_key_fingerprint: row.host_key_fingerprint.clone(),
+    };
+    let login = || Enrollment::connect(server.clone(), Login::PrivateKey(key.clone()), &key);
+    let session = login().await;
+    let _exclusive = gate(id).try_write_owned().map_err(|_| busy())?;
+    match session {
+        Ok(session) => {
+            // Commit the fence after authenticating and before the first edit.
+            transition(if pending {
+                Revocation::Retry
+            } else {
+                Revocation::Start { archives }
+            })
+            .await
+            .map_err(db_error)?;
+            session.undo().await.map_err(remote)?;
+        }
+        Err(SshClientError::PublicKeyRejected) if pending => (),
+        Err(e) => return Err(remote(e)),
+    }
+    match login().await {
+        Err(SshClientError::PublicKeyRejected) => (),
+        Ok(_) => return Err(conflict("revoke_inspect")),
+        Err(e) => return Err(remote(e)),
+    }
+    transition(Revocation::Finish).await.map_err(db_error)?;
+    Ok(Json(json!({"phase":"revoked","key":fingerprint})).into_response())
+}
+
+#[test]
+fn ssh_session_excludes_only_its_own_host_until_the_last_reader_closes() {
+    let first = access("machine").unwrap();
+    let second = access("machine").unwrap();
+    drop(first);
+    assert!(gate("machine").try_write_owned().is_err());
+    drop(second);
+    let writer = gate("machine").try_write_owned().unwrap();
+    assert!(access("machine").is_none());
+    assert!(access("other").is_some());
+    drop(writer);
+    assert!(access("machine").is_some());
+}

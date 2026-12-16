@@ -122,6 +122,11 @@ pub(super) async fn scrape(
         ("servers", "gauge", s.servers),
         ("servers_ready", "gauge", s.ready),
         (
+            "servers_revocations_pending",
+            "gauge",
+            s.pending_revocations,
+        ),
+        (
             "servers_key_rotations_pending",
             "gauge",
             s.pending_key_rotations,

@@ -63,6 +63,7 @@ const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
 const NodeDisk = lazy(() => import("./NodeDisk").then((m) => ({ default: m.NodeDisk })));
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
+const OffboardServer = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.OffboardServer })));
 const ServerStorage = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ServerStorage })));
 const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
 const DataDisk = lazy(() => import("./ServerAccess").then((m) => ({ default: m.DataDisk })));
@@ -1789,8 +1790,12 @@ function RunDetailPage({
       : undefined;
   const isAuto = task?.merge_policy === "auto";
   const admin = !!data.identity?.is_superadmin;
-  const workers = data.servers.filter((s) => s.role === "worker" && (admin || s.permissions?.can_use));
-  const targets = data.servers.filter((s) => s.role === "deploy" && (admin || s.permissions?.deploy));
+  const workers = data.servers.filter(
+    (s) => s.status !== "revoking" && s.role === "worker" && (admin || s.permissions?.can_use),
+  );
+  const targets = data.servers.filter(
+    (s) => s.status !== "revoking" && s.role === "deploy" && (admin || s.permissions?.deploy),
+  );
   const bindable = ["Created", "Queued", "Planning", "Working", "Reviewing"].includes(run.state);
   const assigned = new Set([worker, ...(history.page?.workers ?? [])]);
   const eligible = run.state === "Created" && task && coder && (admin || (!isAuto && workers.length > 0));
@@ -4024,13 +4029,16 @@ function ServersPage({
   data,
   onAdd,
   onProbe,
+  refresh,
 }: {
   api: Api;
   data: DataState;
   onAdd: () => void;
   onProbe: (id: string, action: ProbeAction) => Promise<Probe>;
+  refresh: () => Promise<void>;
 }) {
   const { tr } = useLanguage();
+  const [removed, setRemoved] = useState("");
   return (
     <>
       <PageHead
@@ -4050,6 +4058,11 @@ function ServersPage({
           )
         }
       />
+      {removed && (
+        <p className="mb-3 text-sm text-[var(--ok)]" role="status">
+          {tr("offboardDone", removed)}
+        </p>
+      )}
       <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
         {data.servers.length ? (
           data.servers.map((server) => (
@@ -4058,6 +4071,10 @@ function ServersPage({
               server={server}
               admin={!!data.identity?.is_superadmin}
               onProbe={(action) => onProbe(server.id, action)}
+              onOffboard={(done) => {
+                if (done) setRemoved(server.name);
+                void refresh();
+              }}
               key={server.id}
             />
           ))
@@ -4087,23 +4104,26 @@ function ServerCard({
   api,
   server,
   onProbe,
+  onOffboard,
   admin,
 }: {
   api: Api;
   server: Server;
   onProbe: (action: ProbeAction) => Promise<Probe>;
+  onOffboard: (done: boolean) => void;
   admin: boolean;
 }) {
   const { tr, term, time, locale } = useLanguage();
-  const manage = admin || server.permissions?.manage;
-  const operate = admin || server.permissions?.operate;
+  const pending = server.status === "revoking";
+  const manage = !pending && (admin || server.permissions?.manage);
+  const operate = !pending && (admin || server.permissions?.operate);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(pending);
   const [latest, setLatest] = useState<Probe | null>(null);
   const result = server.last_probe ?? latest;
   const gib = (value?: number | null) =>
     value == null ? "—" : `${(value / 2 ** 30).toLocaleString(locale, { maximumFractionDigits: 2 })} GiB`;
-  const [busy, setBusy] = useState<"probe" | "install" | "check" | "apply" | "key" | null>(null);
+  const [busy, setBusy] = useState<"probe" | "install" | "check" | "apply" | "key" | "offboard" | null>(null);
   const [update, setUpdate] = useState<NodeUpdate>();
   const [error, setError] = useFeedback();
   async function probe(action: ProbeAction | "check" = "probe") {
@@ -4273,7 +4293,23 @@ function ServerCard({
               />
             </PageBoundary>
           )}
-          {(manage || operate) && (!busy || busy === "key") && <ProbeHistory api={api} server={server} />}
+          {(admin || manage || operate) && (!busy || busy === "key" || busy === "offboard") && (
+            <ProbeHistory api={api} server={server} />
+          )}
+          {admin && !!server.host_key_confirmed && (
+            <PageBoundary inline>
+              <OffboardServer
+                api={api}
+                server={server}
+                disabled={!!busy}
+                onBusy={(active) => {
+                  if (active) setError("");
+                  setBusy(active ? "offboard" : null);
+                }}
+                onResult={onOffboard}
+              />
+            </PageBoundary>
+          )}
           {error && (
             <p role="alert" className="text-[var(--bad)]">
               {error}
@@ -4282,7 +4318,12 @@ function ServerCard({
         </div>
       )}
       <div className="grid grid-cols-2 gap-2">
-        <button className="j-btn j-btn-sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <button
+          className="j-btn j-btn-sm"
+          disabled={busy === "offboard"}
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
           {expanded ? tr("collapse") : tr("details")}
         </button>
         {(manage || operate) && (
@@ -6279,7 +6320,9 @@ function Application() {
         />
       );
   else if (path === "/servers")
-    content = <ServersPage api={api} data={data} onAdd={() => setModal("server")} onProbe={probeServer} />;
+    content = (
+      <ServersPage api={api} data={data} onAdd={() => setModal("server")} onProbe={probeServer} refresh={load} />
+    );
   else if (/^\/servers\/[^/]+\/storage$/.test(path))
     content = (
       <ServerStorage

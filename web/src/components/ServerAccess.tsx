@@ -216,10 +216,18 @@ export function ServerAccess({ api, id, role, admin }: { api: Api; id: string; r
   );
 }
 
-type Target = { id: string; name: string; status: string; region: string };
-type Binding = { server_id: string; deployment_id?: string | null; require_approval: boolean };
+type Target = {
+  id: string;
+  name: string;
+  status: string;
+  region: string;
+  last_probe?: { node?: { git_build?: number } } | null;
+};
+type Transport = "relay" | "git-build";
+type Binding = { server_id: string; deployment_id?: string | null; require_approval: boolean; transport: Transport };
 type ReleasePreview = {
-  expected: { server_id: string; branch: string; revision: string; config_digest: string };
+  expected: { server_id: string; branch: string; revision: string; config_digest: string; transport?: Transport };
+  transport: Transport;
   strategy: "script" | "compose" | "systemd";
   steps: number;
   rollback_steps: number;
@@ -254,7 +262,7 @@ function ReleaseSummary({ plan }: { plan: ReleasePreview }) {
         </code>
       </div>
       <p>{tr("releasePlanCounts", plan.steps, plan.rollback_steps, format(plan.timeout_seconds))}</p>
-      <p>{tr("releaseArchive", format(plan.archive_bytes))}</p>
+      <p>{tr(plan.transport === "git-build" ? "gitArchive" : "releaseArchive", format(plan.archive_bytes))}</p>
       {estimate ? (
         <>
           <p className="font-semibold text-[var(--text)]">
@@ -278,12 +286,14 @@ const regionKey = (host: Target) => region(host).replace(/[A-Z]/g, (c) => c.toLo
 const hostLabel = (host: Target) => (region(host) ? `${host.name} · ${region(host)}` : host.name);
 export function ReleaseTarget({
   api,
+  admin,
   run,
   targets,
   bindable,
   workers,
 }: {
   api: Api;
+  admin: boolean;
   run: string;
   targets: Target[];
   bindable: boolean;
@@ -293,10 +303,12 @@ export function ReleaseTarget({
   const url = `/api/v1/runs/${encodeURIComponent(run)}/release`;
   const [bound, setBound] = useState<Binding | null>();
   const [target, setTarget] = useState("");
+  const [transport, setTransport] = useState<Transport>("relay");
   const [approval, setApproval] = useState(false);
   const [preview, setPreview] = useState<ReleasePreview>();
   const [refresh, setRefresh] = useState(0);
   const selected = targets.find((t) => t.id === (bound?.server_id ?? target));
+  const canGit = admin && selected?.last_probe?.node?.git_build === 1;
   const cross =
     selected && region(selected) ? workers.filter((w) => region(w) && regionKey(w) !== regionKey(selected)) : [];
   const [busy, setBusy] = useState(false);
@@ -322,12 +334,18 @@ export function ReleaseTarget({
     const controller = new AbortController();
     api<ReleasePreview>(`${url}/preview`, {
       method: "POST",
-      body: JSON.stringify({ server_id: target }),
+      body: JSON.stringify({ server_id: target, transport }),
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(35000)]),
     })
       .then((data) => {
         if (controller.signal.aborted) return;
-        if (data.expected?.server_id !== target || !data.expected.revision || !data.expected.config_digest) {
+        if (
+          data.expected?.server_id !== target ||
+          !data.expected.revision ||
+          !data.expected.config_digest ||
+          data.transport !== transport ||
+          (data.expected.transport ?? "relay") !== transport
+        ) {
           setError("releaseEstimateFailed");
           return;
         }
@@ -336,12 +354,13 @@ export function ReleaseTarget({
       .catch((e) => {
         if (controller.signal.aborted) return;
         if (e instanceof ApiError && e.status === 400) setError("releaseConfigRequired");
-        else if (e instanceof ApiError && e.status === 413) setError("releaseArchiveLimit");
+        else if (e instanceof ApiError && e.status === 413)
+          setError(transport === "git-build" ? "gitSnapshotLimit" : "releaseArchiveLimit");
         else if (e instanceof ApiError && [403, 409].includes(e.status)) setError(asError(e));
         else setError("releaseEstimateFailed");
       });
     return () => controller.abort();
-  }, [api, url, ready, target, refresh, setError]);
+  }, [api, url, ready, target, transport, refresh, setError]);
   function reset(next: string) {
     setError("");
     setPreview(undefined);
@@ -349,7 +368,8 @@ export function ReleaseTarget({
     setRefresh((n) => n + 1);
   }
   async function bind() {
-    if (!ready || !preview || preview.expected.server_id !== target || busy) return;
+    if (!ready || !preview || preview.expected.server_id !== target || busy || (transport === "git-build" && !canGit))
+      return;
     setBusy(true);
     setError("");
     try {
@@ -386,6 +406,9 @@ export function ReleaseTarget({
           ) : (
             <p role="status">
               {tr(bound.require_approval ? "deployAfterApproval" : "deployAfterMerge", hostLabel(selected))}
+              {bound.transport === "git-build" && (
+                <span className="block text-xs text-[var(--muted)]">{tr("gitTransport")}</span>
+              )}
             </p>
           ))
         : bound === null &&
@@ -396,7 +419,10 @@ export function ReleaseTarget({
                 aria-label={tr("selectDeployTarget")}
                 value={target}
                 disabled={busy}
-                onChange={(e) => reset(e.target.value)}
+                onChange={(e) => {
+                  setTransport("relay");
+                  reset(e.target.value);
+                }}
               >
                 <option value="">{tr("selectDeployTarget")}</option>
                 {targets.map((t) => (
@@ -405,6 +431,23 @@ export function ReleaseTarget({
                   </option>
                 ))}
               </select>
+              {ready && admin && (
+                <select
+                  aria-label={tr("releaseTransport")}
+                  className="j-input min-h-11 min-w-0 max-w-full"
+                  value={transport}
+                  disabled={busy}
+                  onChange={(e) => {
+                    setTransport(e.target.value as Transport);
+                    reset(target);
+                  }}
+                >
+                  <option value="relay">{tr("relayTransport")}</option>
+                  <option value="git-build" disabled={!canGit}>
+                    {tr("gitTransport")}
+                  </option>
+                </select>
+              )}
               {ready &&
                 (preview ? <ReleaseSummary plan={preview} /> : !error && <p role="status">{tr("loadingDetails")}</p>)}
               <label className="flex min-h-11 items-center gap-2">
@@ -417,7 +460,11 @@ export function ReleaseTarget({
                 />
                 {tr("requireDeploymentApproval")}
               </label>
-              <button className="j-btn j-btn-sm" disabled={!ready || !preview || busy} onClick={() => void bind()}>
+              <button
+                className="j-btn j-btn-sm"
+                disabled={!ready || !preview || busy || (transport === "git-build" && !canGit)}
+                onClick={() => void bind()}
+              >
                 {tr("bindDeployTarget")}
               </button>
               {ready && (preview || error) && (

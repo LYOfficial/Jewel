@@ -20,6 +20,15 @@ pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
     .execute(pool)
     .await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_releases') WHERE name='transport')",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        sqlx::query("ALTER TABLE run_releases ADD COLUMN transport TEXT NOT NULL DEFAULT 'relay' CHECK(transport IN ('relay','git-build'))")
+            .execute(&mut *tx).await?;
+    }
     if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_releases') WHERE name='require_approval')")
         .fetch_one(&mut *tx).await? {
         sqlx::query("ALTER TABLE run_releases ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0 CHECK(require_approval IN (0,1))")
@@ -38,6 +47,20 @@ pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
             ALTER TABLE release_transfers ADD COLUMN remaining_ms INTEGER;")
             .execute(&mut *tx).await?;
     }
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS release_git_sources (
+        deployment_id TEXT PRIMARY KEY REFERENCES deployments(id) ON DELETE CASCADE, base TEXT,
+        archive_digest TEXT CHECK(length(archive_digest)=64));
+        CREATE TABLE IF NOT EXISTS release_git_grants (
+        run_id TEXT PRIMARY KEY REFERENCES run_releases(run_id) ON DELETE CASCADE,
+        actor TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE);
+        CREATE TRIGGER IF NOT EXISTS revoke_git_delivery AFTER UPDATE OF is_superadmin,kind ON users
+        WHEN NEW.is_superadmin=0 OR NEW.kind!='human' BEGIN
+            DELETE FROM release_git_grants WHERE actor=NEW.id;
+        END;",
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS release_retries (
@@ -79,6 +102,7 @@ pub struct DeploymentDetail {
     #[serde(flatten)]
     pub record: super::DeploymentRecord<Option<String>>,
     pub release_phase: Option<String>,
+    pub transport: Option<String>,
     pub transfer: Option<TransferProgress>,
     pub retry: Option<ReleaseRetry>,
 }
@@ -111,6 +135,14 @@ pub struct ManagedRelease {
     pub follow_up_task_id: Option<String>,
     pub phase: String,
     pub require_approval: bool,
+    pub transport: String,
+}
+
+#[derive(Default)]
+pub struct ReleasePolicy {
+    pub delegated: bool,
+    pub require_approval: bool,
+    pub git_build: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,6 +316,9 @@ impl Store {
         message: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !Self::release_allowed(&mut tx, id).await? {
+            return Err(StoreError::Forbidden);
+        }
         let run: String = sqlx::query_scalar(
             "SELECT run_id FROM run_releases WHERE deployment_id=? AND phase='transferring'",
         )
@@ -365,23 +400,66 @@ impl Store {
         delegated: bool,
         require_approval: bool,
     ) -> Result<(), StoreError> {
+        self.bind_release_policy(
+            run,
+            server,
+            digest,
+            actor,
+            ReleasePolicy {
+                delegated,
+                require_approval,
+                git_build: false,
+            },
+        )
+        .await
+    }
+
+    pub async fn bind_release_policy(
+        &self,
+        run: &str,
+        server: &str,
+        digest: &str,
+        actor: &str,
+        policy: ReleasePolicy,
+    ) -> Result<(), StoreError> {
+        let ReleasePolicy {
+            delegated,
+            require_approval,
+            git_build,
+        } = policy;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let transport = if git_build {
+            if delegated || !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)")
+                .bind(actor).fetch_one(&mut *tx).await? { return Err(StoreError::Forbidden); }
+            if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM server_probes WHERE server_id=? AND json_type(last_probe,'$.node.git_build')='integer' AND json_extract(last_probe,'$.node.git_build')=1)")
+                .bind(server).fetch_one(&mut *tx).await? { return Err(StoreError::InvalidTransition("git_build_unavailable".into())); }
+            "git-build"
+        } else {
+            "relay"
+        };
         if delegated && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM authorized_run_servers WHERE run_id=? AND user_id=? AND server_id=? AND deploy)")
             .bind(run).bind(actor).bind(server).fetch_one(&mut *tx).await? {return Err(StoreError::Forbidden);}
         super::proxy::check_release(&mut tx, server, run, Some(digest)).await?;
-        let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest, delegated_by, require_approval)
-            SELECT r.id, s.id, ?, ?, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
+        let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest, delegated_by, require_approval,transport)
+            SELECT r.id, s.id, ?, ?, ?, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
             AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=r.id)
             AND NOT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=r.id)
             AND s.id = ? AND s.role = 'deploy' AND s.status = 'ready' AND s.host_key_confirmed = 1")
-            .bind(digest).bind(delegated.then_some(actor)).bind(require_approval).bind(run).bind(server).execute(&mut *tx).await?;
+            .bind(digest).bind(delegated.then_some(actor)).bind(require_approval).bind(transport).bind(run).bind(server).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(StoreError::InvalidTransition(
                 "release already bound or target not ready".into(),
             ));
         }
+        if git_build {
+            sqlx::query("INSERT INTO release_git_grants(run_id,actor) VALUES(?,?)")
+                .bind(run)
+                .bind(actor)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
-            .bind(serde_json::json!({"event":"release.bound","actor":actor,"run_id":run,"server_id":server,"config_digest":digest,"require_approval":require_approval}).to_string())
+            .bind(serde_json::json!({"event":"release.bound","actor":actor,"run_id":run,"server_id":server,"config_digest":digest,"require_approval":require_approval,"transport":transport}).to_string())
             .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -393,6 +471,58 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?
             .ok_or(StoreError::NotFound)
+    }
+
+    /// Only reuse an earlier confirmed snapshot from this target and repository.
+    /// Freeze even a cold start: changing the base invalidates resume offsets.
+    pub async fn pin_git_base(
+        &self,
+        id: &str,
+        candidate: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !Self::release_allowed(&mut tx, id).await? {
+            return Err(StoreError::Forbidden);
+        }
+        sqlx::query("INSERT INTO release_git_sources(deployment_id,base)
+            SELECT d.id,(SELECT prev.revision FROM deployments prev JOIN run_releases p ON p.deployment_id=prev.id
+                JOIN runs r ON r.id=prev.run_id JOIN tasks t ON t.id=r.task_id JOIN release_transfers x ON x.deployment_id=prev.id
+                JOIN release_git_sources src ON src.deployment_id=prev.id AND src.archive_digest IS NOT NULL
+                WHERE prev.server_id=d.server_id AND t.repository_id=current_task.repository_id AND prev.revision=?
+                AND prev.id<>d.id AND p.transport='git-build' AND p.phase='finished' AND x.confirmed=x.total LIMIT 1)
+            FROM deployments d JOIN run_releases b ON b.deployment_id=d.id JOIN runs current_run ON current_run.id=d.run_id
+            JOIN tasks current_task ON current_task.id=current_run.task_id
+            WHERE d.id=? AND b.transport='git-build' AND b.phase='transferring' ON CONFLICT DO NOTHING")
+            .bind(candidate).bind(id).execute(&mut *tx).await?;
+        let base=sqlx::query_scalar("SELECT s.base FROM release_git_sources s JOIN run_releases b ON b.deployment_id=s.deployment_id
+            WHERE b.deployment_id=? AND b.phase='transferring' AND b.transport='git-build'")
+            .bind(id).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+        tx.commit().await?;
+        Ok(base)
+    }
+
+    /// A complete bundle is not a receipt for the archive built from it.
+    pub async fn confirm_git_archive(
+        &self,
+        id: &str,
+        bundle: &str,
+        archive: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !Self::release_allowed(&mut tx, id).await? {
+            return Err(StoreError::Forbidden);
+        }
+        let changed=sqlx::query("UPDATE release_git_sources SET archive_digest=?1
+            WHERE deployment_id=?2 AND (archive_digest IS NULL OR archive_digest=?1)
+            AND EXISTS(SELECT 1 FROM release_transfers t JOIN run_releases b ON b.deployment_id=t.deployment_id
+              WHERE t.deployment_id=?2 AND b.phase='transferring' AND b.transport='git-build'
+              AND t.digest=?3 AND t.total=t.confirmed)")
+            .bind(archive).bind(id).bind(bundle).execute(&mut *tx).await?;
+        if changed.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn is_managed_deployment(&self, id: &str) -> Result<bool, StoreError> {
@@ -583,6 +713,12 @@ impl Store {
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
+        if binding.transport == "git-build" && !sqlx::query_scalar::<_,bool>(
+            "SELECT EXISTS(SELECT 1 FROM release_git_sources s JOIN release_transfers t USING(deployment_id)
+             WHERE s.deployment_id=? AND s.archive_digest IS NOT NULL AND t.confirmed=t.total)"
+        ).bind(id).fetch_one(&mut *tx).await? {
+            return Err(StoreError::InvalidTransition("missing verified Git archive".into()));
+        }
         super::proxy::check_release(
             &mut tx,
             &binding.server_id,
@@ -604,8 +740,11 @@ impl Store {
         tx: &mut Transaction<'_, Sqlite>,
         id: &str,
     ) -> Result<bool, StoreError> {
-        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases b WHERE b.deployment_id=? AND b.delegated_by IS NOT NULL
-            AND NOT EXISTS(SELECT 1 FROM authorized_run_servers a WHERE a.user_id=b.delegated_by AND a.run_id=b.run_id AND a.server_id=b.server_id AND a.deploy))")
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases b WHERE b.deployment_id=? AND (
+            (b.transport='git-build' AND NOT EXISTS(SELECT 1 FROM release_git_grants g JOIN users u ON u.id=g.actor
+                WHERE g.run_id=b.run_id AND u.is_superadmin=1 AND u.kind='human')) OR
+            (b.delegated_by IS NOT NULL AND NOT EXISTS(SELECT 1 FROM authorized_run_servers a
+                WHERE a.user_id=b.delegated_by AND a.run_id=b.run_id AND a.server_id=b.server_id AND a.deploy))))")
             .bind(id).fetch_one(&mut **tx).await?)
     }
 
@@ -867,6 +1006,167 @@ mod tests {
                 ('one','s','d1','digest','transferring'),('two','s','d2','digest','queued');")
             .execute(store.pool()).await?;
         Ok(store)
+    }
+
+    #[tokio::test]
+    async fn legacy_bindings_stay_on_relay_and_git_bases_are_scoped() -> Result<(), StoreError> {
+        let path =
+            std::env::temp_dir().join(format!("jewel-release-scope-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        sqlx::raw_sql(
+            "DROP TRIGGER revoke_git_delivery; DROP TABLE release_git_grants;
+            DROP TABLE release_git_sources; ALTER TABLE run_releases DROP COLUMN transport;",
+        )
+        .execute(store.pool())
+        .await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.release("one").await?.transport, "relay");
+        assert_eq!(store.release("two").await?.transport, "relay");
+        sqlx::raw_sql("INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES('other','admin','other','main','private');
+            INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework)
+                VALUES('other','other','Other','','single','human_required',2);
+            INSERT INTO servers(id,name,host,port,user,role,region) VALUES('alt','alternate','alternate',22,'user','deploy','local');
+            UPDATE run_releases SET transport='git-build';
+            INSERT INTO release_git_grants(run_id,actor) VALUES('one','admin');
+            UPDATE deployments SET state='succeeded' WHERE id='d2';
+            UPDATE run_releases SET phase='finished' WHERE deployment_id='d2';
+            INSERT INTO release_transfers(deployment_id,digest,total,confirmed,resumed_at,manifests) VALUES('d2','other',42,42,0,1);
+            INSERT INTO release_git_sources(deployment_id) VALUES('d2');")
+            .execute(store.pool()).await?;
+        // A completed transfer alone, a different server, and a different
+        // repository on the same host are all ineligible, even for the same oid.
+        for change in [
+            "SELECT 1",
+            "UPDATE release_git_sources SET archive_digest=lower(hex(randomblob(32))) WHERE deployment_id='d2';
+             UPDATE deployments SET server_id='alt' WHERE id='d2'; UPDATE run_releases SET server_id='alt' WHERE run_id='two'",
+            "UPDATE deployments SET server_id='s' WHERE id='d2'; UPDATE run_releases SET server_id='s' WHERE run_id='two';
+             UPDATE runs SET task_id='other' WHERE id='two'",
+        ] {
+            sqlx::query("DELETE FROM release_git_sources WHERE deployment_id='d1'").execute(store.pool()).await?;
+            sqlx::raw_sql(change).execute(store.pool()).await?;
+            assert_eq!(store.pin_git_base("d1",Some("b")).await?,None);
+        }
+        sqlx::query("UPDATE runs SET task_id='task' WHERE id='two'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(store.pin_git_base("d1", Some("b")).await?, None);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn git_delivery_requires_live_authority_and_freezes_the_confirmed_base(
+    ) -> Result<(), StoreError> {
+        let path =
+            std::env::temp_dir().join(format!("jewel-git-release-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        assert_eq!(store.release("one").await?.transport, "relay");
+        sqlx::raw_sql("UPDATE servers SET host_key_confirmed=1,status='ready';
+            INSERT INTO runs(id,task_id,state) VALUES('next','task','Created');
+            INSERT INTO server_probes(server_id,last_probe) VALUES('s','{\"node\":{\"git_build\":true}}');")
+            .execute(store.pool()).await?;
+        let bind = |actor| {
+            store.bind_release_policy(
+                "next",
+                "s",
+                "digest",
+                actor,
+                ReleasePolicy {
+                    git_build: true,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(matches!(bind("op").await, Err(StoreError::Forbidden)));
+        assert!(matches!(
+            bind("admin").await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        sqlx::query("UPDATE server_probes SET last_probe='{\"node\":{\"git_build\":1}}'")
+            .execute(store.pool())
+            .await?;
+        bind("admin").await?;
+        let mut tx = store.pool.begin().await?;
+        sqlx::raw_sql("UPDATE runs SET state='Merging' WHERE id='next';
+            UPDATE deployments SET state='succeeded' WHERE id='d1';
+            UPDATE run_releases SET phase='finished',transport='git-build' WHERE deployment_id='d1';
+            INSERT INTO release_git_sources(deployment_id,archive_digest) VALUES('d1',lower(hex(randomblob(32))));
+            INSERT INTO release_transfers(deployment_id,digest,total,confirmed,resumed_at,manifests) VALUES('d1','first',42,42,0,1);")
+            .execute(&mut *tx).await?;
+        Store::record_merge(&mut tx, "next", "c").await?;
+        tx.commit().await?;
+        let id = store.release("next").await?.deployment_id.unwrap();
+        store.claim_deployment(&id).await?;
+        assert_eq!(
+            store.pin_git_base(&id, Some("a")).await?.as_deref(),
+            Some("a")
+        );
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.pin_git_base(&id, None).await?.as_deref(), Some("a"));
+        assert_eq!(
+            store
+                .visible_deployment(&id, None)
+                .await?
+                .transport
+                .as_deref(),
+            Some("git-build")
+        );
+        let manifest = || {
+            store.record_transfer(
+                &id,
+                "bundle",
+                RelayUpdate::Manifest {
+                    total: 10,
+                    received: 0,
+                },
+                "begin",
+            )
+        };
+        manifest().await?;
+        let archive = "f".repeat(64);
+        assert!(matches!(
+            store.confirm_git_archive(&id, "bundle", &archive).await,
+            Err(StoreError::Conflict)
+        ));
+        store
+            .record_transfer(
+                &id,
+                "bundle",
+                RelayUpdate::Manifest {
+                    total: 10,
+                    received: 10,
+                },
+                "reused",
+            )
+            .await?;
+        assert!(matches!(
+            store.start_release_plan(&id).await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            store.confirm_git_archive(&id, "different", &archive).await,
+            Err(StoreError::Conflict)
+        ));
+        store.confirm_git_archive(&id, "bundle", &archive).await?;
+        assert!(matches!(
+            store
+                .confirm_git_archive(&id, "bundle", &"e".repeat(64))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        sqlx::raw_sql("UPDATE users SET is_superadmin=0 WHERE id='admin';UPDATE users SET is_superadmin=1 WHERE id='admin';").execute(store.pool()).await?;
+        assert!(!store.release_authorized(&id).await?);
+        assert!(matches!(manifest().await, Err(StoreError::Forbidden)));
+        assert!(matches!(
+            store.start_release_plan(&id).await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[tokio::test]

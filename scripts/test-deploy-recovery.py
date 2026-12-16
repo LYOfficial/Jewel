@@ -166,6 +166,7 @@ def inspect_in_browser(base, deployment, revision=None):
             page.locator('aside nav').wait_for(state='attached')
             page.goto(base + '/#/deploys/' + deployment)
             detail = page.locator('.j-deployment-detail')
+            expect(detail.get_by_text(messages['gitTransport'])).to_be_visible()
             if revision:
                 expect(detail.get_by_text(messages['deploymentApprovalHold'])).to_be_visible()
                 expect(detail.locator('aside')).to_contain_text(revision)
@@ -179,6 +180,7 @@ def inspect_in_browser(base, deployment, revision=None):
                 print('Chromium: mobile administrator approved the exact merged revision')
                 return
             expect(detail.get_by_text(messages['inspectionHold'])).to_be_visible()
+            expect(detail.get_by_role('progressbar', name=messages['gitConfirmed'])).to_be_visible()
             detail.get_by_role('textbox').fill('Checked previous revision and live HTTP service')
             detail.get_by_role('checkbox').check()
             with page.expect_response(base + '/api/v1/deployments/' + deployment + '/inspection') as receipt:

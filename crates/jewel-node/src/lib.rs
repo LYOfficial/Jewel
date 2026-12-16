@@ -19,6 +19,7 @@ use tokio::sync::{oneshot, watch, Mutex};
 
 mod compose;
 mod engine;
+mod git_build;
 mod runtime;
 mod sandbox;
 mod workspace;
@@ -389,6 +390,8 @@ pub struct NodeInfo {
     #[serde(default)]
     pub agent_sandbox: u8,
     pub git: bool,
+    #[serde(default)]
+    pub git_build: u8,
     pub bubblewrap: bool,
     #[serde(default)]
     pub job_sandbox: u8,
@@ -835,6 +838,7 @@ pub async fn node_info() -> NodeInfo {
         agent_runtime: Some(agent_runtime),
         agent_sandbox: u8::from(agent_sandbox),
         git,
+        git_build: u8::from(git && cfg!(target_os = "linux")),
         bubblewrap,
         job_sandbox: u8::from(sandbox),
         job_deadline: 1,
@@ -1302,6 +1306,9 @@ pub async fn dispatch_request(
                         .map_err(|error| NodeRequestError::Deployment(error.to_string()))
                 })
         }
+        "git.base" | "git.prepare" | "git.pull" | "git.archive" => {
+            git_build::dispatch(&request.method, request.params).await
+        }
         "artifact.prepare" => {
             let params = match serde_json::from_value(request.params) {
                 Ok(params) => params,
@@ -1763,9 +1770,16 @@ fn file_digest(path: &Path) -> Result<String, String> {
 // A file length alone cannot distinguish a verified prefix from a torn write.
 // Repair only the temporary copy; replace the published file after full verification.
 fn artifact_prepare(request: ArtifactPrepareRequest) -> Result<ArtifactPutChunkResponse, String> {
+    let path = artifact_path(&request.digest)?;
+    prepare_at(path, request)
+}
+
+fn prepare_at(
+    path: PathBuf,
+    request: ArtifactPrepareRequest,
+) -> Result<ArtifactPutChunkResponse, String> {
     use std::io::Read;
     let digest = request.digest.to_ascii_lowercase();
-    let path = artifact_path(&digest)?;
     let total = request.total_size;
     if !(1..=64 * 1024 * 1024).contains(&total)
         || request.chunks.len() != total.div_ceil(RELAY_CHUNK as u64) as usize
@@ -1855,6 +1869,24 @@ fn artifact_put_chunk(
     if end > request.total_size {
         return Err("artifact chunk exceeds total_size".into());
     }
+    write_chunk(
+        final_path,
+        &request.digest,
+        request.offset,
+        request.total_size,
+        request.complete,
+        &data,
+    )
+}
+
+fn write_chunk(
+    final_path: PathBuf,
+    digest: &str,
+    offset: u64,
+    total: u64,
+    complete: bool,
+    data: &[u8],
+) -> Result<ArtifactPutChunkResponse, String> {
     let _lock = state_file_lock(&final_path)?;
     let part_path = final_path.with_extension("part");
     let mut file = std::fs::OpenOptions::new()
@@ -1864,29 +1896,29 @@ fn artifact_put_chunk(
         .open(&part_path)
         .map_err(|error| error.to_string())?;
     use std::io::{Seek, SeekFrom};
-    file.seek(SeekFrom::Start(request.offset))
+    file.seek(SeekFrom::Start(offset))
         .map_err(|error| error.to_string())?;
-    std::io::Write::write_all(&mut file, &data).map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut file, data).map_err(|error| error.to_string())?;
     file.sync_data().map_err(|error| error.to_string())?;
     let received = file.metadata().map_err(|error| error.to_string())?.len();
-    if request.complete {
-        if received != request.total_size {
+    if complete {
+        if received != total {
             return Err(format!(
                 "artifact is incomplete: received {received} bytes, expected {}",
-                request.total_size
+                total
             ));
         }
         drop(file);
         let actual = file_digest(&part_path)?;
-        if actual != request.digest.to_ascii_lowercase() {
+        if actual != digest.to_ascii_lowercase() {
             return Err("artifact digest does not match content".into());
         }
         std::fs::rename(&part_path, &final_path).map_err(|error| error.to_string())?;
     }
     Ok(ArtifactPutChunkResponse {
-        digest: request.digest.to_ascii_lowercase(),
+        digest: digest.to_ascii_lowercase(),
         received,
-        complete: request.complete,
+        complete,
     })
 }
 
@@ -2659,6 +2691,7 @@ mod tests {
         assert_eq!(node.agent_runtime, None);
         assert_eq!(node.agent_sandbox, 0);
         assert_eq!(node.job_env_pipe, 0);
+        assert_eq!(node.git_build, 0);
         assert_eq!(
             (
                 node.memory_total_bytes,

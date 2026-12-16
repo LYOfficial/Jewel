@@ -2257,6 +2257,10 @@ def exercise(directory, admin, password, browser):
     api(preview_path, dict(server_id=worker), user, 403)
     api(preview_path, dict(server_id=worker), admin, 409)
     api(preview_path, dict(server_id=target, revision='main'), user, 422)
+    git_request = dict(server_id=target, transport='git-build')
+    api(preview_path, git_request, user, 403)
+    api(preview_path, git_request, admin, 409)
+    api(preview_path, dict(server_id=target, transport='other'), admin, 422)
     plan = api(preview_path, dict(server_id=target), user)
     pin = plan['expected']
     assert pin == dict(branch='main', server_id=target,
@@ -2281,7 +2285,29 @@ def exercise(directory, admin, password, browser):
     expect(placement.get_by_text(m['releaseNoProbe'])).to_be_visible()
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute('INSERT INTO server_probes(server_id,last_probe) VALUES(?,?)',
-                   (target, json.dumps(dict(link=dict(rtt_us=200000, bytes_per_second=10000)))))
+                   (target, json.dumps(dict(node=dict(git=True, git_build=1), link=dict(rtt_us=200000, bytes_per_second=10000)))))
+    git_preview = api(preview_path, git_request, admin)
+    assert git_preview['expected'] == dict(pin, transport='git-build') and git_preview['archive_bytes'] == plan['archive_bytes']
+    git_estimate = git_preview['estimate']
+    assert git_estimate['estimate_ms'] == 800 + (git_estimate['wire_bytes']+9)//10
+    api(path + '/release', dict(server_id=target, expected=git_preview['expected']), user, 403)
+    expect(placement.get_by_label(m['releaseTransport'])).to_have_count(0)
+    git_page = page.context.new_page()
+    git_page.set_viewport_size(dict(width=360, height=760))
+    git_page.goto(base + '/#/run/' + run)
+    git_page.get_by_label(m['selectDeployTarget']).select_option(target)
+    selector = git_page.locator('select:has(option[value="git-build"])')
+    selector.select_option('git-build')
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        git_page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(git_page.get_by_role('region', name=labels['releasePreview'])).to_contain_text(labels['gitArchive'].split('{0}')[0])
+        expect(git_page.get_by_label(labels['releaseTransport'])).to_have_value('git-build')
+        assert git_page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    selector.select_option('relay')
+    expect(git_page.get_by_role('region', name=m['releasePreview'])).to_contain_text(m['releaseArchive'].split('{0}')[0])
+    git_page.close()
+    print('Git snapshot preview: administrator only, node capability, wire budget and mobile language switching OK')
     with placement.expect_response(base + '/api/v1/' + preview_path) as refreshed:
         placement.get_by_role('button', name=m['refreshReleasePreview']).click()
     assert 'no-store' in refreshed.value.headers['cache-control']

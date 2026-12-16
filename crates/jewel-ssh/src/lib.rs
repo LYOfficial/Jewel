@@ -220,8 +220,14 @@ struct ClientHandler {
     forward: Forward,
 }
 
-// A worker can reach only its per-attempt loopback HTTP router.
-type Forward = Arc<Mutex<Option<(u32, u16)>>>;
+// A session forwards to one local listener for a bounded time per channel.
+#[derive(Clone, Copy)]
+struct ForwardTarget {
+    remote: u32,
+    local: u16,
+    lifetime: Duration,
+}
+type Forward = Arc<Mutex<Option<ForwardTarget>>>;
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
@@ -251,7 +257,12 @@ impl client::Handler for ClientHandler {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let forward = self.forward.lock().ok().and_then(|guard| *guard);
-        if let Some((remote, local)) = forward {
+        if let Some(ForwardTarget {
+            remote,
+            local,
+            lifetime,
+        }) = forward
+        {
             if connected_address == "127.0.0.1"
                 && originator_address == "127.0.0.1"
                 && connected_port == remote
@@ -263,7 +274,7 @@ impl client::Handler for ClientHandler {
                     {
                         let mut channel = channel.into_stream();
                         let _ = tokio::time::timeout(
-                            Duration::from_secs(135),
+                            lifetime,
                             tokio::io::copy_bidirectional(&mut channel, &mut stream),
                         )
                         .await;
@@ -442,6 +453,21 @@ pub use enrollment::{host_identity, Enrollment, Login, NodeArch, NodeInstaller};
 
 impl NodeSession {
     pub async fn forward_loopback(&mut self, local: u16) -> Result<u16, SshClientError> {
+        self.forward_with_lifetime(local, Duration::from_secs(135))
+            .await
+    }
+
+    pub async fn forward_git_chunks(&mut self, local: u16) -> Result<u16, SshClientError> {
+        // A slow 512 KiB transfer can exceed the model gateway's timeout.
+        self.forward_with_lifetime(local, Duration::from_secs(900))
+            .await
+    }
+
+    async fn forward_with_lifetime(
+        &mut self,
+        local: u16,
+        lifetime: Duration,
+    ) -> Result<u16, SshClientError> {
         if local == 0
             || self
                 .forward
@@ -463,7 +489,11 @@ impl NodeSession {
         *self
             .forward
             .lock()
-            .map_err(|_| SshClientError::ChannelClosed)? = Some((remote, local));
+            .map_err(|_| SshClientError::ChannelClosed)? = Some(ForwardTarget {
+            remote,
+            local,
+            lifetime,
+        });
         Ok(remote as u16)
     }
 
@@ -541,15 +571,19 @@ impl NodeSession {
         }
     }
 
-    pub async fn close(&self) -> Result<(), SshClientError> {
+    pub async fn stop_forwarding(&self) {
         let forward = self.forward.lock().ok().and_then(|mut guard| guard.take());
-        if let Some((port, _)) = forward {
+        if let Some(ForwardTarget { remote: port, .. }) = forward {
             let _ = tokio::time::timeout(
                 Duration::from_secs(3),
                 self.session.cancel_tcpip_forward("127.0.0.1", port),
             )
             .await;
         }
+    }
+
+    pub async fn close(&self) -> Result<(), SshClientError> {
+        self.stop_forwarding().await;
         self.channel.close().await.map_err(SshClientError::Ssh)
     }
 }

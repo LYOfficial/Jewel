@@ -872,6 +872,25 @@ missing or old. A missing estimate does not prevent binding. The preview sends
 nothing to the host. Delivery measures the actual link and checks the merged
 archive and remote cache again, so the transfer can be smaller or larger.
 
+For a small source tree, a human superadmin may select **Git** before binding.
+Upgrade and probe the Linux deployment node first (`node.git_build=1`), install
+Git in `/usr/bin` or `/bin` and allow SSH remote forwarding on loopback only.
+Use a trusted deployment account: Git sends the complete commit snapshot,
+**including files marked `export-ignore`**. Keep SSH relay for tar-only hosts.
+The snapshot limit is 10 MiB of uncompressed objects and 32,768 objects; the
+resulting tar must still fit 64 MiB. Both transports supply the same verified
+tar to the configured commands. The commands are responsible for local builds.
+
+The node keeps one shallow bundle and checksum per repository under
+`~/.jewel/git-build/cache`. Don't remove these or `git-build/incoming` during
+transfers. A damaged cache is ignored on the next new deployment. If a pinned
+base goes missing during an incremental transfer, or Git versions/attributes
+produce different tar bytes, the plan stops before execution. Check node Git
+and use a fresh Run to select relay. `git-build.manifest` records the actual
+base (null on a cold start), revision and byte counts. `git-build.sending` and
+`git-build.confirmed` report raw bundle bytes, four estimated round trips per
+chunk and actual elapsed time. SSH and control overhead are excluded.
+
 Set `require_approval: true` under `deploy` in `.jewel/jewel.yml` on the default
 branch to require approval for managed releases. Check the spelling of all
 `deploy` fields before upgrading: unknown keys now prevent binding and transfer.

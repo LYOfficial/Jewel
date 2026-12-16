@@ -5,6 +5,21 @@ use jewel_node::{ArtifactPutChunkResponse, DeploymentJournal, RELAY_CHUNK};
 use jewel_store::{DeploymentRecord, ManagedRelease, RelayUpdate, ReleaseOutcome};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
+mod git_build;
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum Transport {
+    #[default]
+    Relay,
+    GitBuild,
+}
+
+impl Transport {
+    fn legacy(&self) -> bool {
+        *self == Self::Relay
+    }
+}
 
 const CONFIG: &str = ".jewel/jewel.yml";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
@@ -22,6 +37,8 @@ pub(super) struct BindRelease {
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct ReleasePin {
+    #[serde(default, skip_serializing_if = "Transport::legacy")]
+    transport: Transport,
     server_id: String,
     branch: String,
     revision: String,
@@ -37,6 +54,8 @@ fn expected_pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Release
 #[serde(deny_unknown_fields)]
 pub(super) struct Preview {
     server_id: String,
+    #[serde(default)]
+    transport: Transport,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +181,7 @@ async fn source(
     run: &str,
     server_id: String,
     expected: Option<ReleasePin>,
+    transport: Transport,
 ) -> Result<Source, Response> {
     let task = store.task_for_run(run).await.map_err(store_error)?;
     let repository = store
@@ -188,6 +208,7 @@ async fn source(
         let (config_digest, plan) = config_at(&repo, &revision)
             .map_err(|_| store_error(StoreError::InvalidValue("deployment config".into())))?;
         let pin = ReleasePin {
+            transport,
             server_id,
             branch,
             revision,
@@ -217,6 +238,20 @@ pub(super) async fn preview(
         .server(&request.server_id)
         .await
         .map_err(store_error)?;
+    if request.transport == Transport::GitBuild {
+        if !actor.is_superadmin || actor.user.kind != "human" {
+            return Err(store_error(StoreError::Forbidden));
+        }
+        if !target
+            .last_probe
+            .as_ref()
+            .is_some_and(|p| p["node"]["git_build"] == 1)
+        {
+            return Err(store_error(StoreError::InvalidTransition(
+                "git_build_unavailable".into(),
+            )));
+        }
+    }
     if target.status != "ready" || target.role != "deploy" || target.host_key_confirmed != 1 {
         return Err(store_error(StoreError::InvalidTransition(
             "release already bound or target not ready".into(),
@@ -225,18 +260,28 @@ pub(super) async fn preview(
     let slot = SLOTS
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS.into_response())?;
-    let Source { repo, pin, plan } = source(&store, &run, request.server_id, None).await?;
-    let data = timeout(Duration::from_secs(30), archive(repo, &pin.revision))
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT.into_response())?
-        .map_err(|err| {
-            if err.is::<ArchiveTooLarge>() {
-                StatusCode::PAYLOAD_TOO_LARGE.into_response()
-            } else {
-                StatusCode::BAD_GATEWAY.into_response()
-            }
-        })?;
-    let archive_bytes = data.len();
+    let Source { repo, pin, plan } =
+        source(&store, &run, request.server_id, None, request.transport).await?;
+    let (archive_bytes, data) = timeout(Duration::from_secs(30), async {
+        let data = archive(repo.clone(), &pin.revision).await?;
+        let size = data.len();
+        let wire = if request.transport == Transport::GitBuild {
+            drop(data);
+            git_build::bundle(&repo, &pin.revision, None).await?
+        } else {
+            data
+        };
+        Ok::<_, anyhow::Error>((size, wire))
+    })
+    .await
+    .map_err(|_| StatusCode::GATEWAY_TIMEOUT.into_response())?
+    .map_err(|err| {
+        if err.is::<ArchiveTooLarge>() {
+            StatusCode::PAYLOAD_TOO_LARGE.into_response()
+        } else {
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    })?;
     let link = target
         .last_probe
         .as_ref()
@@ -247,6 +292,9 @@ pub(super) async fn preview(
         Some(
             tokio::task::spawn_blocking(move || {
                 let _slot = slot;
+                if request.transport==Transport::GitBuild {
+                    return Ok(json!({"link":link,"probed_at":target.probed_at,"wire_bytes":data.len(),"estimate_ms":git_build::estimate_ms(&link,&data)}));
+                }
                 let mut data = data;
                 let hash = digest(&data);
                 let chunks = relay::prepare_chunks(&mut data, &hash, 0, &link)?;
@@ -267,7 +315,7 @@ pub(super) async fn preview(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(json!({
         "expected":pin, "strategy":plan.strategy, "require_approval":plan.require_approval,
         "timeout_seconds":plan.timeout_seconds, "steps":plan.steps.len(), "rollback_steps":plan.rollback_steps.len(),
-        "transport":"relay", "archive_bytes":archive_bytes, "estimate":estimate
+        "transport":request.transport, "archive_bytes":archive_bytes, "estimate":estimate
     }))).into_response())
 }
 
@@ -283,19 +331,30 @@ pub(super) async fn bind(
     if let Err(e) = authorize(&store, &run, &request.server_id, actor).await {
         return store_error(e);
     }
+    let transport = request
+        .expected
+        .as_ref()
+        .map(|p| p.transport)
+        .unwrap_or_default();
+    if transport == Transport::GitBuild && (!actor.is_superadmin || actor.user.kind != "human") {
+        return store_error(StoreError::Forbidden);
+    }
     let Source { pin, plan, .. } =
-        match source(&store, &run, request.server_id, request.expected).await {
+        match source(&store, &run, request.server_id, request.expected, transport).await {
             Ok(source) => source,
             Err(response) => return response,
         };
     if let Err(error) = store
-        .bind_release_for(
+        .bind_release_policy(
             &run,
             &pin.server_id,
             &pin.config_digest,
             &actor.user.id,
-            !actor.is_superadmin,
-            request.require_approval || plan.require_approval,
+            jewel_store::ReleasePolicy {
+                delegated: !actor.is_superadmin,
+                require_approval: request.require_approval || plan.require_approval,
+                git_build: transport == Transport::GitBuild,
+            },
         )
         .await
     {
@@ -399,9 +458,54 @@ async fn transfer(
         lease_seconds: default_deployment_lease(),
     };
     jewel_node::validate_deployment_plan(&request).map_err(anyhow::Error::msg)?;
-    require_deployment_capabilities(session, &request.plan).await?;
-    let data = timeout(Duration::from_secs(30), archive(repo, &deployment.revision)).await??;
+    let git_build = binding.transport == "git-build";
+    require_deployment_capabilities(session, &request.plan, git_build).await?;
+    let data = timeout(
+        Duration::from_secs(30),
+        archive(repo.clone(), &deployment.revision),
+    )
+    .await??;
     let hash = digest(&data);
+    if git_build {
+        git_build::deliver(
+            store,
+            session,
+            deployment,
+            &repo,
+            &task.repository_id,
+            &data,
+            rate,
+        )
+        .await?;
+    } else {
+        relay_archive(store, session, deployment, data, &hash, rate).await?;
+    }
+    for step in request
+        .plan
+        .steps
+        .iter_mut()
+        .chain(&mut request.plan.rollback_steps)
+    {
+        step.environment
+            .insert("JEWEL_ARCHIVE_SHA256".into(), hash.clone());
+        step.environment
+            .insert("JEWEL_REVISION".into(), deployment.revision.clone());
+        step.environment.insert(
+            "JEWEL_ROLLBACK_REVISION".into(),
+            deployment.rollback_revision.clone().unwrap_or_default(),
+        );
+    }
+    Ok(request)
+}
+
+async fn relay_archive(
+    store: &Store,
+    session: &mut NodeSession,
+    deployment: &DeploymentRecord,
+    data: Vec<u8>,
+    hash: &str,
+    rate: relay::Rate,
+) -> Result<()> {
     let total = data.len() as u64;
     let chunks: Vec<_> = data.chunks(RELAY_CHUNK).map(digest).collect();
     let response = session
@@ -427,7 +531,7 @@ async fn transfer(
     store
         .record_transfer(
             &deployment.id,
-            &hash,
+            hash,
             RelayUpdate::Manifest {
                 total,
                 received: offset,
@@ -436,24 +540,9 @@ async fn transfer(
         )
         .await?;
     if !prepared.complete {
-        send_missing(store, session, &deployment.id, data, &hash, offset, rate).await?;
+        send_missing(store, session, &deployment.id, data, hash, offset, rate).await?;
     }
-    for step in request
-        .plan
-        .steps
-        .iter_mut()
-        .chain(&mut request.plan.rollback_steps)
-    {
-        step.environment
-            .insert("JEWEL_ARCHIVE_SHA256".into(), hash.clone());
-        step.environment
-            .insert("JEWEL_REVISION".into(), deployment.revision.clone());
-        step.environment.insert(
-            "JEWEL_ROLLBACK_REVISION".into(),
-            deployment.rollback_revision.clone().unwrap_or_default(),
-        );
-    }
-    Ok(request)
+    Ok(())
 }
 
 async fn send_missing(

@@ -4506,8 +4506,9 @@ fn node_deployment_state(state: &str) -> Option<&'static str> {
 async fn require_deployment_capabilities(
     session: &mut NodeSession,
     plan: &DeploymentPlan,
+    git_build: bool,
 ) -> Result<()> {
-    if plan.uses_compose() || plan.requires_policy() {
+    if git_build || plan.uses_compose() || plan.requires_policy() {
         let info = session
             .request(RpcRequest {
                 id: 999,
@@ -4520,6 +4521,10 @@ async fn require_deployment_capabilities(
             .filter(|_| info.error.is_none())
             .context("node.info failed")?;
         check_deployment_capabilities(plan, &capabilities)?;
+        anyhow::ensure!(
+            !git_build || capabilities["git_build"] == 1,
+            "upgrade jewel-node: git-build unavailable"
+        );
     }
     Ok(())
 }
@@ -4596,7 +4601,7 @@ async fn execute_deployment(
         )
             .into_response();
     }
-    if let Err(error) = require_deployment_capabilities(&mut session, &request.plan).await {
+    if let Err(error) = require_deployment_capabilities(&mut session, &request.plan, false).await {
         let _ = session.close().await;
         return (
             StatusCode::CONFLICT,

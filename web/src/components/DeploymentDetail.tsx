@@ -18,6 +18,7 @@ type Progress = {
   updated_at: string;
 };
 type Detail = Deployment & {
+  transport: "relay" | "git-build" | null;
   release_phase: "awaiting_approval" | "queued" | "transferring" | "executing" | "inspection" | "finished" | null;
   transfer: Progress | null;
   retry: { failures: number; since: string; retry_at: string; alerted: boolean } | null;
@@ -185,7 +186,7 @@ function RetryNotice({ retry, executing }: { retry: NonNullable<Detail["retry"]>
   );
 }
 
-function Transfer({ progress: p, active }: { progress: Progress; active: boolean }) {
+function Transfer({ progress: p, active, git }: { progress: Progress; active: boolean; git: boolean }) {
   const { tr, locale, time } = useLanguage();
   const format = (n: number) => n.toLocaleString(locale, { maximumFractionDigits: 2 });
   const percent = Math.floor((100 * p.confirmed) / p.total);
@@ -193,12 +194,12 @@ function Transfer({ progress: p, active }: { progress: Progress; active: boolean
   return (
     <section className="mx-4 mt-4 space-y-2 rounded-xl bg-[var(--bg2)] p-4 text-xs text-[var(--muted)] tabular-nums">
       <div className="flex justify-between gap-2 text-sm font-semibold text-[var(--text)]">
-        <h3>{tr("relayConfirmed")}</h3>
+        <h3>{tr(git ? "gitConfirmed" : "relayConfirmed")}</h3>
         <span className="shrink-0 whitespace-nowrap">{percent}%</span>
       </div>
       <progress
         className="j-relay-progress block h-2 w-full overflow-hidden rounded-full"
-        aria-label={tr("relayConfirmed")}
+        aria-label={tr(git ? "gitConfirmed" : "relayConfirmed")}
         max={p.total}
         value={p.confirmed}
       />
@@ -207,7 +208,7 @@ function Transfer({ progress: p, active }: { progress: Progress; active: boolean
         <time>{time(p.updated_at)}</time>
       </div>
       {p.resumed_at === p.total ? (
-        <p className="font-semibold text-[var(--text)]">{tr("relayReused")}</p>
+        <p className="font-semibold text-[var(--text)]">{tr(git ? "gitReused" : "relayReused")}</p>
       ) : p.pass_estimate_ms != null ? (
         <div className="flex flex-wrap justify-between gap-x-4 gap-y-1 text-[var(--text)]">
           <span>{tr("relayPassEstimate", duration(p.pass_estimate_ms))}</span>
@@ -339,9 +340,19 @@ export default function DeploymentDetail({
             )}
             {item.retry && <RetryNotice retry={item.retry} executing={item.release_phase === "executing"} />}
             {item.transfer && (
-              <Transfer progress={item.transfer} active={item.release_phase === "transferring" && !item.retry} />
+              <Transfer
+                progress={item.transfer}
+                git={item.transport === "git-build"}
+                active={item.release_phase === "transferring" && !item.retry}
+              />
             )}
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-4 p-5 text-sm [&_dd]:wrap-anywhere [&_dt]:text-[var(--muted)]">
+              {item.transport && (
+                <>
+                  <dt>{tr("releaseTransport")}</dt>
+                  <dd>{tr(item.transport === "git-build" ? "gitTransport" : "relayTransport")}</dd>
+                </>
+              )}
               {item.release_phase &&
                 item.release_phase !== "finished" &&
                 item.release_phase !== "inspection" &&

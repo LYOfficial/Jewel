@@ -152,8 +152,23 @@ def crash_cleanup():
             result = collect({})['result']
             assert result['removed'] == 0 and result['errors'] == expected, result
         assert len(list(path.parent.iterdir())) == len(list(marker.parent.iterdir())) == 270
+        # Reopen an existing fallback hint in separate node processes, as on
+        # mounts where getxattr reports ENODATA but setxattr is unsupported.
+        os.removexattr(marker.parent, key)
+        hint = marker.parent / '.jewel-lease-scan-v1'
+        header = b'jewel-v1' + marker.parent.stat().st_ino.to_bytes(8, 'little')
+        hint.write_bytes(header + (2**63 - 1).to_bytes(8, 'little'))
+        hint.chmod(0o600)
+        for expected in (256, 14, 256):
+            result = collect({})['result']
+            assert result['removed'] == 0 and result['errors'] == expected, result
+            saved = hint.read_bytes()
+            assert len(saved) == 24 and saved[:16] == header and (saved[16:] == bytes(8)) == (expected == 14)
+            assert key not in os.listxattr(marker.parent)
+        assert len(list(path.parent.iterdir())) == 270
     print('Workspace GC: live cross-process lock, SIGKILL, symlink isolation and repeat sweep OK')
     print('Workspace GC: exact 256-entry page, damaged cursor, cross-process resume and wraparound OK')
+    print('Workspace GC: file-backed fallback, stale offset and cross-process wraparound OK')
 
 
 def agent_channel(cancel):

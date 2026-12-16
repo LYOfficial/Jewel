@@ -676,9 +676,13 @@ never authorizes a deletion. Concurrent changes can delay a record until the
 next traversal.
 The same limits apply separately to Git scratch leases. Keep the node state
 directory private to the SSH account and use a filesystem with reliable file
-locks and user extended attributes. Without xattr support, a batch that has
-already removed 16 directories can progress by restarting; an incomplete scan
-of 256 entries without a full deletion batch reports a cleanup failure.
+locks. If user extended attributes are unsupported, a scan needing a second
+page creates a single 24-byte `.jewel-lease-scan-v1` file in the locked lease
+directory. The file remains at offset zero at the end of a traversal. A
+symlink, extra hard link, wrong owner, mode other than 0600, or invalid header
+stops this fallback and reports a cleanup error. Inspect the entry with the
+worker drained before moving it aside. This fallback is only for scan
+positions; it does not replace the ownership checks for release archives.
 
 Below 2 GiB free on the jobs filesystem, the minimum record age drops to
 one minute and opening a new attempt also triggers a sweep. If less than

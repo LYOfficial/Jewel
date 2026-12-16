@@ -102,6 +102,84 @@ def exercise(page, base, password):
     print('Immediate private key selector, generation, selection and personal vault removal OK')
 
 
+def check_engine(page, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    host = api('servers', dict(name='engine-test', role='deploy', host='localhost', user='demo'), admin, 201)['id']
+    url = base + '/api/v1/servers/' + host + '/docker'
+    owner = dict(repo='admin/engine', env='production', deployment='a' * 40)
+    old = dict(id='sha256:' + '1' * 64, tags=['registry.example/app:' + '2' * 40], owner=owner,
+               pinned=False, reclaimable=True, size=2**30, used_by=None)
+    requests = []
+
+    def respond(route):
+        data = route.request.post_data_json
+        requests.append(data)
+        method = data['method']
+        if method == 'info':
+            result = dict(rootless=True, version='29', images=4, containers=2)
+        elif method == 'df':
+            if requests.count(data) == 1:
+                return route.fulfill(status=409, json=dict(error='请升级部署机 jewel-node 并检查本地 Docker Engine 套接字权限'))
+            result = dict(image_bytes=3*2**30, writable_bytes=0, volume_bytes=None, unreferenced_images=2,
+                          build_cache=dict(bytes=2**30, idle_bytes=2**29))
+        elif method == 'images.ls':
+            result = dict(keep=5, items=[dict(old, reclaimable=False)], preview='e'*64)
+        elif method == 'images.prune' and 'confirmation' not in data:
+            result = dict(keep=1, items=[old], preview='f'*64)
+        else:
+            return route.fulfill(status=409, json=dict(error='镜像清单已变化，请重新预览'))
+        route.fulfill(json=dict(docker=result))
+
+    page.route(url, respond)
+    page.set_viewport_size(dict(width=390, height=844))
+    page.reload()
+    page.locator('aside nav').wait_for(state='attached')
+    page.goto(base + '/#/servers/' + host + '/engine')
+    cn = messages['zh-CN']
+    expect(page.get_by_text(cn['errors']['请升级部署机 jewel-node 并检查本地 Docker Engine 套接字权限'])).to_be_visible()
+    page.get_by_role('button', name=cn['refreshInventory']).click()
+    picker = page.locator('select:has(option[value="zh-TW"])')
+    for lang, m in messages.items():
+        picker.select_option(lang)
+        expect(page.get_by_text(m['idleCache'].format('512.0 MiB'))).to_be_visible()
+        expect(page.get_by_text(m['unreferencedImages'].format(2))).to_be_visible()
+        expect(page.locator('dd', has_text='—')).to_have_count(1)
+        expect(page.locator('dd', has_text='0 B')).to_have_count(1)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(folder) / f'engine-390-{lang}.png')
+            page.set_viewport_size(dict(width=1440, height=900))
+            page.screenshot(path=Path(folder) / f'engine-1440-{lang}.png')
+            page.set_viewport_size(dict(width=390, height=844))
+    assert requests.count(dict(method='df')) == 2
+    page.get_by_role('button', name=cn['images'], exact=True).click()
+    keep = page.get_by_role('spinbutton')
+    keep.fill('1')
+    preview = page.get_by_role('button', name=cn['previewCleanup'])
+    preview.click()
+    confirm = page.get_by_role('button', name=cn['confirmCleanup'])
+    expect(page.get_by_role('status').filter(has_text=old['id'])).to_be_visible()
+    expect(page.get_by_text(cn['desktopCleanup'])).to_be_visible()
+    expect(confirm).to_be_hidden()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.set_viewport_size(dict(width=1440, height=900))
+    expect(page.get_by_role('status').filter(has_text=old['id'])).to_have_count(0)
+    expect(confirm).to_have_count(0)
+    preview.click()
+    expect(confirm).to_be_visible()
+    keep.fill('2')
+    expect(confirm).to_be_hidden()
+    keep.fill('1')
+    preview.click()
+    confirm.click()
+    expect(page.locator('main').get_by_role('alert')).to_have_text(cn['errors']['镜像清单已变化，请重新预览'])
+    expect(confirm).to_have_count(0)
+    assert [r for r in requests if 'confirmation' in r] == [dict(method='images.prune', keep=1, confirmation='f'*64)]
+    page.unroute(url)
+    print('Docker storage: old node, zero vs unknown, three locales, mobile preview and stale confirmation OK')
+
+
 def check_lazy_routes(page):
     base = fixture['api'].__globals__['base']
     m = messages['zh-CN']
@@ -517,6 +595,8 @@ def check_run_panels(page, directory, admin):
             page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'run-{label}.png')
 
     expect(grips).to_have_count(2)
+    expect(page.get_by_label(messages['zh-CN']['selectDeployTarget'])).to_be_visible()
+    expect(page.get_by_role('checkbox', name=messages['zh-CN']['requireDeploymentApproval'])).to_have_count(0)
     expect(code).to_contain_text('def health():')
     expect(logs.locator(f'[data-sequence="{end}"]')).to_be_in_viewport()
     assert logs.locator('[data-index]').count() < 50 and code.locator('[data-change]').count() < 50
@@ -1605,6 +1685,7 @@ if __name__ == '__main__':
         try:
             page = browser.pages[0] if browser.pages else browser.new_page()
             exercise(page, fixture['api'].__globals__['base'], password)
+            check_engine(page, admin)
             check_legacy_job(page, directory, admin)
             check_run_panels(page, directory, admin)
             check_worktree(page, directory, admin)

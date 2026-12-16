@@ -430,6 +430,16 @@ include `docker`, `docker_rootless` and `docker_rpc`. Never share this socket
 with Jewel, build workers or Agents. The operator and anyone able to label
 resources on that engine must be trusted.
 
+On the deployment host overview, **Docker storage usage** is an on-demand
+snapshot from the local Engine (`docker_df: 1`). Compare its layer, writable
+layer, volume and exclusive cache figures with `docker system df` on the same
+socket. The Engine reports its own builder, not every external Buildx builder.
+An em dash means unavailable. The overview can still show Engine information
+if the storage read times out or the node needs an upgrade. Idle cache and
+unreferenced images are diagnostic counts, not a cleanup plan. The mobile
+image view supports a dry run; review and confirm on desktop. Shared layers
+mean the bytes freed may be less than the sum of the listed image sizes.
+
 Upgrade the deployment node to `image_retention: 1` before listing or pruning
 images. The node counts distinct full Git revisions per repository and
 environment. Rebuilds do not displace older revisions. The controller also

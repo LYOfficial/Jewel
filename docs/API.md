@@ -208,7 +208,9 @@ Only a superadmin may appoint or edit managers. Managers cannot change their own
 
 ### Container operations
 
-`POST /api/v1/servers/{id}/docker` accepts `{"method":"ps"}` on a ready, pinned `deploy` host. `info`, `ps`, `images.ls`, `volumes.ls` and `networks.ls` read the deployment Engine. Specifying a caller-controlled `managed` flag or `pins` is invalid.
+`POST /api/v1/servers/{id}/docker` accepts `{"method":"ps"}` on a ready, pinned `deploy` host. `info`, `df`, `ps`, `images.ls`, `volumes.ls` and `networks.ls` read the deployment Engine. Specifying a caller-controlled `managed` flag or `pins` is invalid.
+
+`{"method":"df"}` requires `docker_df: 1` (otherwise 409). It returns Engine-wide `image_bytes` (layer total), `unreferenced_images` (count), `writable_bytes` (container writable layers), `volume_bytes` (reported local volumes) and `build_cache: {bytes, idle_bytes}` (non-shared records only). A missing measurement is `null`. This read does not produce a deletion preview or grant permission to prune anything.
 
 Use `resource` with the full 64-character lowercase container ID for `inspect`, `stats` or `logs` (`tail` defaults to 100, max 500; `since` is Unix seconds). Inspect returns environment names only. For `start`, `stop`, `restart`, `kill` and `rm`, also provide `confirmation` equal to the current container name without a leading slash. Only resources with complete Jewel management labels can be changed. Removal never forces deletion or removes volumes.
 

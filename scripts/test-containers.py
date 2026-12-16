@@ -2,10 +2,12 @@
 """Exercise a separate, networkless Docker Engine over deployment SSH."""
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -15,6 +17,44 @@ def compose(*args, data=None):
 
 def docker(*args):
     return compose('exec', '-T', 'demo-engine', 'docker', *args)
+
+
+def preview_in_browser(base, deploy, session, old):
+    from playwright.sync_api import expect, sync_playwright
+
+    assert urlsplit(base).hostname in ('127.0.0.1', 'localhost', '::1')
+    m = json.loads((Path(__file__).resolve().parents[1] / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel=os.getenv('JEWEL_E2E_BROWSER_CHANNEL'))
+        try:
+            page = browser.new_page(locale='zh-CN', viewport=dict(width=390, height=844))
+            page.goto(base)
+            page.locator('[autocomplete=current-password]').wait_for()
+            page.evaluate("token => localStorage.setItem('jewel_token',token)", session)
+            page.reload()
+            page.locator('aside nav').wait_for(state='attached')
+            page.goto(base + '/#/servers/' + deploy + '/engine')
+            expect(page.get_by_text(m['engineStorageScope'], exact=True)).to_be_visible(timeout=25000)
+            page.get_by_role('button', name=m['images'], exact=True).click()
+            page.get_by_role('spinbutton').fill('1')
+            preview = page.get_by_role('button', name=m['previewCleanup'], exact=True)
+            preview.click()
+            expect(page.get_by_text(m['desktopCleanup'])).to_be_visible(timeout=20000)
+            expect(page.get_by_role('status').filter(has_text=old)).to_be_visible()
+            confirm = page.get_by_role('button', name=m['confirmCleanup'])
+            expect(confirm).to_be_hidden()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            page.set_viewport_size(dict(width=1440, height=900))
+            page.get_by_role('spinbutton').fill('2')
+            expect(confirm).to_be_hidden()
+            page.get_by_role('spinbutton').fill('1')
+            preview.click()
+            expect(confirm).to_be_visible(timeout=20000)
+            confirm.click()
+            expect(page.get_by_text(m['removedImages'].format(1), exact=True)).to_be_visible(timeout=20000)
+            print('Chromium: real Docker storage, mobile dry run and desktop cleanup OK')
+        finally:
+            browser.close()
 
 
 def main(base, deploy, worker, revision):
@@ -33,6 +73,8 @@ def main(base, deploy, worker, revision):
     for service in ('jewel', 'sshd-worker'):
         compose('exec', '-T', service, 'test', '!', '-S', '/var/run/docker.sock')
     api('ps', token=os.environ['JEWEL_API_TOKEN'], expected=403)
+    api('df', token=os.environ['JEWEL_API_TOKEN'], expected=403)
+    api('df', server=worker, expected=409)
     api('ps', server=worker, expected=409)
     assert api('info')['rootless'] is False
     source = 'python:3.11-slim'
@@ -58,6 +100,13 @@ def main(base, deploy, worker, revision):
     app = docker('run', '-d', '--name', 'health', '--network=none', '-e', 'DEMO_KEY=private-value', live,
                  'python', '-u', '-c', 'print("service started\\ndemo-secret\\npassword=hidden"); import runpy; runpy.run_path("/health.py",run_name="__main__")')
     hidden = docker('create', '--network=none', '--label', 'io.jewel.sandbox=true', source)
+    volume = docker('volume', 'create')
+    usage = api('df')
+    assert set(usage) == {'image_bytes', 'unreferenced_images', 'volume_bytes', 'writable_bytes', 'build_cache'}
+    assert usage['image_bytes'] > 0 and usage['unreferenced_images'] >= 3
+    assert usage['volume_bytes'] == 0 and usage['writable_bytes'] >= 0
+    assert usage['build_cache'] == dict(bytes=0, idle_bytes=0)
+    print('Engine: aggregate disk usage and empty build cache OK')
     items = {c['id']: c for c in api('ps')['items']}
     assert set(items) == {app, original} and not items[original]['owner']
     assert items[app]['owner']['repo'] == 'acme/e2e-api'
@@ -83,8 +132,13 @@ def main(base, deploy, worker, revision):
     assert {i['id'] for i in plan['items'] if i['pinned']} == {protected, pinned}
     api('images.prune', keep=2, confirmation=plan['preview'], expected=409)
     assert docker('image', 'inspect', '--format', '{{.Id}}', old) == old
-    result = api('images.prune', keep=1, confirmation=plan['preview'])
-    assert result['removed'] == [old]
+    if os.getenv('JEWEL_E2E_BROWSER') == '1':
+        preview_in_browser(base, deploy, session, old)
+    else:
+        result = api('images.prune', keep=1, confirmation=plan['preview'])
+        assert result['removed'] == [old]
+    assert docker('volume', 'inspect', '--format', '{{.Name}}', volume) == volume
+    docker('volume', 'rm', volume)
     ids = {i['id'] for i in api('images.ls')['items']}
     assert old not in ids and {live, rebuilt, pinned, protected} <= ids
     assert docker('inspect', '--format', '{{.Id}}', original) == original

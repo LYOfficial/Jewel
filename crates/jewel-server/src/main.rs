@@ -1773,6 +1773,7 @@ struct DockerActionRequest {
 fn normalize_docker_method(method: &str) -> Option<&'static str> {
     Some(match method {
         "info" => "docker.info",
+        "df" => "docker.df",
         "ps" => "docker.ps",
         "inspect" => "docker.inspect",
         "logs" => "docker.logs",
@@ -1900,6 +1901,7 @@ async fn server_docker(
                 && r.result.is_some_and(|v| {
                     v["docker_rpc"] == 2
                         && v["docker"] == true
+                        && (method != "docker.df" || v["docker_df"] == 1)
                         && (!matches!(method, "docker.images.ls" | "docker.images.prune")
                             || v["image_retention"] == 1)
                 })

@@ -23,6 +23,13 @@ type Image = {
   size: number;
 };
 type Plan = { items: Image[]; keep: number; preview: string };
+type Usage = {
+  image_bytes: number | null;
+  unreferenced_images: number | null;
+  writable_bytes: number | null;
+  volume_bytes: number | null;
+  build_cache: { bytes: number; idle_bytes: number } | null;
+};
 type Resource = { name: string; driver: string; scope: string; owner: Owner | null };
 type Stats = {
   cpu: number | null;
@@ -50,6 +57,52 @@ function bytes(value: number | null) {
   const index = Math.min(4, Math.floor(Math.log2(Math.max(1, value)) / 10));
   return `${(value / 1024 ** index).toFixed(index ? 1 : 0)} ${["B", "KiB", "MiB", "GiB", "TiB"][index]}`;
 }
+function EngineStorage({ query }: { query: Query }) {
+  const { tr } = useLanguage();
+  const [usage, setUsage] = useState<Usage>();
+  const [error, setError] = useFeedback();
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    query<Usage>("df", {}, signal).then(
+      (data) => !signal.aborted && setUsage(data),
+      (e) => !signal.aborted && setError(asError(e)),
+    );
+    return () => controller.abort();
+  }, [query]);
+  const cache = usage?.build_cache;
+  return (
+    <section className="j-card" aria-busy={!error && !usage}>
+      <h2 className="j-card-head font-bold">{tr("engineStorage")}</h2>
+      {!usage ? (
+        <p role="status" className="p-4 text-[var(--muted)]">
+          {error || tr("loadingMetrics")}
+        </p>
+      ) : (
+        <>
+          <dl className="grid grid-cols-2 gap-3 p-4 xl:grid-cols-4">
+            {(
+              [
+                ["images", usage.image_bytes, tr("unreferencedImages", usage.unreferenced_images)],
+                ["engineBuildCache", cache?.bytes ?? null, tr("idleCache", bytes(cache?.idle_bytes ?? null))],
+                ["engineWritableLayers", usage.writable_bytes],
+                ["volumes", usage.volume_bytes],
+              ] as const
+            ).map(([label, size, hint]) => (
+              <div key={label} className="rounded-lg bg-[var(--bg2)] p-3 text-xs text-[var(--muted)]">
+                <dt>{tr(label)}</dt>
+                <dd className="mt-1 text-lg font-bold text-[var(--text)] tabular-nums">{bytes(size)}</dd>
+                {hint && <dd>{hint}</dd>}
+              </div>
+            ))}
+          </dl>
+          <p className="px-4 pb-4 text-xs text-[var(--muted)]">{tr("engineStorageScope")}</p>
+        </>
+      )}
+    </section>
+  );
+}
+
 function Ownership({ owner }: { owner: Owner | null }) {
   const { tr } = useLanguage();
   return owner ? (
@@ -306,6 +359,16 @@ export function EnginePanel({
   const [notice, setNotice] = useNotice();
   const [keep, setKeep] = useState("5");
   const [preview, setPreview] = useState<Plan>();
+  const [desktop, setDesktop] = useState(() => matchMedia("(width >= 820px)").matches);
+  useEffect(() => {
+    const media = matchMedia("(width >= 820px)");
+    const change = () => {
+      setDesktop(media.matches);
+      setPreview(undefined);
+    };
+    media.addEventListener("change", change);
+    return () => media.removeEventListener("change", change);
+  }, []);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const query: Query = useCallback(
@@ -324,6 +387,7 @@ export function EnginePanel({
     const signal = controller.signal;
     async function load() {
       setError("");
+      setSnapshot(undefined);
       setLoading(true);
       setPreview(undefined);
       try {
@@ -357,7 +421,7 @@ export function EnginePanel({
     setRefresh((n) => n + 1);
   }
   async function prune(confirm: boolean) {
-    if (busy || loading) return;
+    if (busy || loading || (confirm && !desktop)) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -379,7 +443,7 @@ export function EnginePanel({
   const containers = current?.containers ?? [];
   const groups = tab === "projects" ? [...new Set(containers.map((c) => c.owner?.repo).filter(Boolean))] : [""];
   return (
-    <div className="grid min-w-0 gap-4 text-sm">
+    <div className="grid min-w-0 grid-cols-1 gap-4 text-sm [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center gap-3">
         <a className="text-[var(--brand)]" href="#/servers">
           {tr("serverPool")}
@@ -439,6 +503,7 @@ export function EnginePanel({
           </p>
         </section>
       )}
+      {info && <EngineStorage query={query} />}
       {current?.containers && (!containers.length || !groups.length) && (
         <p>
           {tr("nothingToShow")}
@@ -482,7 +547,7 @@ export function EnginePanel({
         ))}
       {images && (
         <>
-          <div className="j-card flex flex-wrap items-center gap-3 p-4 max-sm:hidden">
+          <div className="j-card flex flex-wrap items-center gap-3 p-4">
             <label>
               {tr("forEachRepositoryAndEnvironmentKeepThe")}{" "}
               <input
@@ -491,7 +556,7 @@ export function EnginePanel({
                 min={1}
                 max={100}
                 value={keep}
-                disabled={busy}
+                disabled={busy || loading}
                 onChange={(e) => {
                   setKeep(e.target.value);
                   setPreview(undefined);
@@ -507,23 +572,30 @@ export function EnginePanel({
               {tr("previewCleanup")}
             </button>
             {preview && (
-              <div className="w-full space-y-2">
+              <div className="w-full space-y-2" role="status">
                 <p>
                   {tr("previewRemove")} {candidates.length} {tr("imagesInUseAndPinnedVersionsWill")}
                 </p>
                 {candidates.map((i) => (
                   <p className="font-mono text-xs" key={i.id}>
-                    {i.tags?.join(", ")} · {bytes(i.size)}
+                    {i.tags?.join(", ")} · {bytes(i.size)} · {i.id}
                   </p>
                 ))}
                 {!!candidates.length && (
-                  <button
-                    className="j-btn j-btn-sm j-btn-danger"
-                    disabled={busy || loading}
-                    onClick={() => prune(true)}
-                  >
-                    {tr("confirmCleanup")} {candidates.length} {tr("imagesLabel")}
-                  </button>
+                  <>
+                    <p className="text-xs text-[var(--muted)]">{tr("imageLayerSizes")}</p>
+                    {desktop ? (
+                      <button
+                        className="j-btn j-btn-sm j-btn-danger"
+                        disabled={busy || loading}
+                        onClick={() => prune(true)}
+                      >
+                        {tr("confirmCleanup")} {candidates.length} {tr("imagesLabel")}
+                      </button>
+                    ) : (
+                      <p className="text-xs">{tr("desktopCleanup")}</p>
+                    )}
+                  </>
                 )}
               </div>
             )}

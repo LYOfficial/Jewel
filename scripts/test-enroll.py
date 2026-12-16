@@ -14,8 +14,9 @@ def main(base, role, name, fingerprint):
     token = sys.stdin.readline().strip()
     host = 'sshd-' + role
 
-    def compose(service, *args, data=None):
-        return subprocess.check_output(['docker', 'compose', 'exec', '-T', service, *args],
+    def compose(service, *args, data=None, user=None):
+        flags = ['--user', user] if user else []
+        return subprocess.check_output(['docker', 'compose', 'exec', '-T', *flags, service, *args],
                                        input=data, text=True, timeout=20)
 
     def post(path, body, expected, auth=token):
@@ -112,6 +113,8 @@ def main(base, role, name, fingerprint):
     assert info['job_artifacts'] == 1
     assert info['artifact_recovery'] == 1
     assert info['archive_retention'] == 1
+    assert info['artifact_quota']['limit_bytes'] == 8 << 30
+    assert info['artifact_quota']['used_bytes'] == 0
     assert info['image_retention'] == 1
     assert info['docker_df'] == 1
     if role == 'deploy':
@@ -174,6 +177,42 @@ def main(base, role, name, fingerprint):
     assert post(update, dict(action='check'), 200) == current
     compose(host, 'unlink', backup)
     print(role, 'node update: digest checks, backup conflict, atomic replacement and replay refusal OK', file=sys.stderr)
+    if role == 'deploy':
+        # Use the real SSH probe before any deployment or transfer is active.
+        server = '/' + result['id']
+
+        def quota_check(full):
+            report = post(server + '/probe', {}, 200)['node']['artifact_quota']
+            assert report == dict(limit_bytes=1 << 20 if full else 8 << 30, used_bytes=1 << 20 if full else 0)
+            headers = {'Authorization': 'Bearer ' + token}
+            for path in ('/servers' + server + '/probe-history', '/notifications?limit=50'):
+                with urlopen(Request(base + '/api/v1' + path, headers=headers), timeout=10) as response:
+                    items = json.load(response)['items']
+                if path.endswith('probe-history'):
+                    assert items[0]['artifact_quota'] == report
+                else:
+                    alerts = [i['state'] for i in items if i['resource'] == result['id'] and i['state'].startswith('artifact_')]
+                    assert alerts == (['artifact_full'] if full else [])
+            with urlopen(base + '/metrics', timeout=10) as response:
+                values = dict(s.split() for s in response.read().decode().splitlines() if not s.startswith('#'))
+            for level in ('full', 'low'):
+                assert int(values['jewel_servers_artifact_quota_' + level]) == int(full)
+
+        root = '/home/jewel/.jewel/'
+        compose(host, 'python3', '-I', '-c', '''
+from pathlib import Path
+root = Path('/home/jewel/.jewel')
+(root / 'artifacts').mkdir(exist_ok=True)
+with (root / 'artifacts/quota-test').open('xb') as f: f.truncate(1 << 20)
+with (root / 'artifact-quota-mib').open('x') as f: f.write('1')
+''', user='jewel')
+        try:
+            quota_check(True)
+        finally:
+            compose(host, 'unlink', root + 'artifact-quota-mib')
+            compose(host, 'unlink', root + 'artifacts/quota-test')
+        quota_check(False)
+        print('Artifact quota: SSH, history, alerts, metrics and recovery OK', file=sys.stderr)
     if role == 'worker':
         # Interrupt the node only in the disposable container; retain the
         # successful snapshot until the manual check in e2e-demo recovers it.

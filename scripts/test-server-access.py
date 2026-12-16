@@ -1735,8 +1735,9 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute("UPDATE servers SET status='ready' WHERE id=?", (host,))
         db.execute('''INSERT INTO probe_history(server_id,automatic,status,disk_available_bytes,
-                      disk_total_bytes,workspace_cleanup) VALUES(?,1,'ready',0,?,?)''',
-                   (host, sample['disk_total_bytes'], json.dumps(sample['workspace_cleanup'])))
+                      disk_total_bytes,workspace_cleanup,artifact_quota) VALUES(?,1,'ready',0,?,?,?)''',
+                   (host, sample['disk_total_bytes'], json.dumps(sample['workspace_cleanup']),
+                    json.dumps(sample['artifact_quota'])))
 
     def alerts(token):
         return [n for n in api('notifications?limit=50', token=token)['items'] if n['resource'] == host]
@@ -1745,7 +1746,7 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
     assert not alerts(user)
     api(path + '/permissions', grant(alice, operate=True), admin)
     items = alerts(user)
-    assert {n['state'] for n in items} == {'disk_critical', 'cleanup_error'}
+    assert {n['state'] for n in items} == {'disk_critical', 'cleanup_error', 'artifact_full'}
     assert all(n['kind'] == 'server' and n['context'] == 'worker' and n['unread'] and
                n['title'] == 'legacy' and n['run_id'] is None for n in items)
     for locale in ('en', 'zh-TW', 'zh-CN'):
@@ -1755,7 +1756,8 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
         page.get_by_role('button', name=messages['notifications']).click()
         dialog = page.get_by_role('dialog', name=messages['notificationsLabel'])
         links = dialog.locator(f'a[href="{href}"]')
-        expect(links).to_have_count(2)
+        expect(links).to_have_count(3)
+        expect(links.get_by_text(messages['quotaFull'], exact=True)).to_be_visible()
         expect(links.get_by_text(messages['inboxCleanup'], exact=True)).to_be_visible()
         critical = links.filter(has_text=messages['diskCritical'])
         expect(critical).to_contain_text(messages['worker'])
@@ -1769,7 +1771,7 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
     expect(page.get_by_role('meter')).to_have_attribute('aria-valuenow', '0')
     expect(page.get_by_role('heading', name=m['probeHistory'])).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    assert [n['state'] for n in alerts(user) if n['unread']] == ['cleanup_error']
+    assert {n['state'] for n in alerts(user) if n['unread']} == {'cleanup_error', 'artifact_full'}
     assert all(n['unread'] for n in alerts(admin))
     page.set_viewport_size(dict(width=1440, height=900))
     page.get_by_role('main').get_by_role('link', name=m['serverPool'], exact=True).click()
@@ -2578,15 +2580,17 @@ def exercise(directory, admin, password, browser):
     # have no total; a missing cleanup response must not read as zero errors.
     gib = 2**30
     sample = dict(os='linux', arch='x86_64', git=True, disk_available_bytes=0, disk_total_bytes=100*gib,
+                  artifact_quota=dict(limit_bytes=8*gib, used_bytes=9*gib),
                   workspace_cleanup=dict(removed=3, errors=1, pressure=True))
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute('INSERT INTO server_probes(server_id,last_probe) VALUES(?,?)',
                    (host, json.dumps(dict(node=sample))))
         db.executemany('''INSERT INTO probe_history(server_id,automatic,status,disk_available_bytes,
-                       disk_total_bytes,workspace_cleanup) VALUES(?,1,'ready',?,?,?)''', [
-            (host, 4*gib, None, None),
-            (host, 5*gib, 100*gib, json.dumps(dict(failed=True))),
-            (host, 65*gib, 100*gib, json.dumps(dict(removed=0, errors=0, pressure=True))),
+                       disk_total_bytes,workspace_cleanup,artifact_quota) VALUES(?,1,'ready',?,?,?,?)''', [
+            (host, 4*gib, None, None, json.dumps(dict(limit_bytes=None, used_bytes=0))),
+            (host, 5*gib, 100*gib, json.dumps(dict(failed=True)), json.dumps(dict(limit_bytes=gib, used_bytes=None))),
+            (host, 65*gib, 100*gib, json.dumps(dict(removed=0, errors=0, pressure=True)),
+             json.dumps(dict(limit_bytes=10*gib, used_bytes=9*gib))),
         ])
     assert api('servers/' + host + '/probe', {}, admin, 502)['error'] == 'probe_credentials'
     page.reload()
@@ -2599,8 +2603,10 @@ def exercise(directory, admin, password, browser):
         meter = card.get_by_role('meter', name=messages['nodeDisk'])
         expect(meter).to_have_attribute('aria-valuemax', str(100*gib))
         expect(card.get_by_text(messages['diskCritical'], exact=True)).to_be_visible()
+        expect(card.get_by_text(messages['quotaUsed'].format('9 GiB', '8 GiB'), exact=True)).to_be_visible()
+        expect(card.get_by_text(messages['quotaFull'], exact=True)).to_be_visible()
         expect(card.get_by_text(messages['cleanupResult'].format(3, 1))).to_be_visible()
-        for key in ('diskLow', 'workspacePressure', 'cleanupFailed'):
+        for key in ('diskLow', 'workspacePressure', 'cleanupFailed', 'quotaLow', 'quotaUnknown', 'quotaInvalid'):
             expect(region.get_by_text(messages[key], exact=True)).to_have_count(1)
         expect(region.get_by_text(messages['probeFreeDisk'].format(4), exact=True)).to_have_count(1)
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')

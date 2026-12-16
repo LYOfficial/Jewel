@@ -84,7 +84,9 @@ visible AS (
     UNION ALL
     SELECT n.seq,n.id,'server',n.resource,n.created_at,n.kind,s.name,s.role,NULL
     FROM notification_items n JOIN servers s ON s.id=n.resource JOIN viewer u
-    WHERE n.kind IN ('disk_low','disk_critical','cleanup_error') AND s.status='ready'
+    WHERE s.status='ready' AND (n.kind IN ('disk_low','disk_critical','cleanup_error') OR
+        (n.kind IN ('artifact_low','artifact_full') AND EXISTS (
+            SELECT 1 FROM artifact_pressure_v1 WHERE id=s.id AND level=n.kind)))
       AND (u.is_superadmin OR (s.role!='trusted' AND EXISTS (SELECT 1 FROM server_grants g
           WHERE g.server_id=s.id AND g.user_id=u.id AND (g.manage OR g.operate))))
 ), inbox AS (SELECT v.*,b.item IS NULL AS unread FROM visible v

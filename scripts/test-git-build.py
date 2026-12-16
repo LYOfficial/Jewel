@@ -193,8 +193,11 @@ def exercise(root, node):
     artifacts = state / 'artifacts'
     artifacts.mkdir(exist_ok=True)
     reserved = artifacts / 'reserved'
+    policy = state / 'artifact-quota-mib'
+    policy.write_text('1\n')
     with reserved.open('xb') as file:
-        file.truncate(8 << 30)
+        file.truncate(1 << 20)
+    assert rpc('node.info')['artifact_quota'] == dict(limit_bytes=1 << 20, used_bytes=1 << 20)
     assert rpc('archive', reject=True, digest=digest(tar), **params)['code'] == -32011
     assert incoming.is_file() and not (artifacts / digest(tar)).exists()
     assert rpc('base', repository=repo)['base'] is None
@@ -243,6 +246,13 @@ def exercise(root, node):
     assert rpc('artifact.prepare', digest=digest(tar), total_size=len(tar), chunks=[digest(tar)])['complete']
     assert rpc('archive', digest=digest(tar), **params) == digest(tar)
     reserved.unlink()
+    policy.write_text('0')
+    assert rpc('artifact.put_chunk', reject=True, **rest)['code'] == -32011
+    assert rpc('artifact.prepare', digest=digest(tar), total_size=len(tar), chunks=[digest(tar)])['complete']
+    assert target.with_suffix('.part').read_bytes() == data[:4]
+    policy.unlink()
+    assert rpc('node.info')['artifact_quota'] == dict(limit_bytes=8 << 30,
+                                                       used_bytes=sum(f.stat().st_size for f in artifacts.iterdir()))
     assert rpc('artifact.put_chunk', **rest)['complete'] and target.read_bytes() == data
     target.with_suffix('.part').write_bytes(b'interrupted redundant upload')
     for path in (target, target.with_suffix('.part'), target.with_suffix('.lock')):

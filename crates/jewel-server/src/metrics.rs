@@ -125,6 +125,13 @@ pub(super) async fn scrape(
         ("servers_disk_low", "gauge", s.disk_low),
         ("servers_disk_critical", "gauge", s.disk_critical),
         (
+            "servers_artifact_quota_unknown",
+            "gauge",
+            s.artifact_unknown,
+        ),
+        ("servers_artifact_quota_low", "gauge", s.artifact_low),
+        ("servers_artifact_quota_full", "gauge", s.artifact_full),
+        (
             "servers_workspace_cleanup_errors",
             "gauge",
             s.cleanup_errors,

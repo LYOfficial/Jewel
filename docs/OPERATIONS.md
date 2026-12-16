@@ -1082,6 +1082,12 @@ Except for the gateway histogram, proxy counters and data volume, samples come f
   reporting a failed cleanup request or one or more lease errors. These four
   gauges use only the latest probe record for each ready node. Check readiness
   separately and inspect probe times in the server pool if polling is disabled.
+- `jewel_servers_artifact_quota_low` counts ready nodes at or above 90% of
+  their artifact budget, including `jewel_servers_artifact_quota_full` (100%
+  or more). Investigate full nodes immediately. Check persistent
+  `jewel_servers_artifact_quota_unknown` for old nodes, invalid configuration,
+  busy transfers or incomplete directory scans. These gauges count nodes;
+  they do not expose byte totals or host labels.
 - `jewel_releases_retrying` counts managed deployments awaiting recovery.
   `jewel_releases_stalled` counts those with an active five-minute alert,
   including alerts read by an operator. Both are gauges persisted across restarts.
@@ -1154,7 +1160,7 @@ and lease locks. Preparation and materialization reclaim abandoned ones after
 one hour (one minute with less than 2 GiB free). Unmarked legacy directories
 need manual review.
 
-`~/.jewel/artifacts` has its own 8 GiB budget per upgraded node. Job uploads,
+`~/.jewel/artifacts` has a default 8 GiB budget per upgraded node. Job uploads,
 relay partials, verified archives from both transports and sidecars all count
 by logical size. Linux nodes also check the 1 GiB free-space reserve. A new
 transfer can reclaim up to 16 other marked, unlocked partials idle for at least
@@ -1163,6 +1169,27 @@ can still be reused when the budget is full. Check `du -ah --apparent-size
 ~/.jewel/artifacts` and reconcile active, interrupted and rollback revisions
 before archiving old deployment data. Job retention operates separately.
 Build commands and package managers need their own output and cache limits.
+
+To override the budget, atomically replace `~/.jewel/artifact-quota-mib`
+as the node account. Use a regular file containing one positive decimal MiB
+count (1–4294967295, optional LF or CRLF). For example, for a 4 GiB budget:
+
+```sh
+set -eu
+cd "$HOME/.jewel"
+tmp=$(mktemp .quota.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+printf '%s\n' 4096 > "$tmp"
+mv -T "$tmp" artifact-quota-mib
+```
+
+The next admission reads the new value. Removing the file restores the
+default. A malformed or unreadable file blocks new uploads and publication
+of new archives. Lowering a limit does not evict existing files. A verified
+archive remains reusable. Check the node again to refresh the UI. The probe
+tries a shared lock without waiting, and checks a 16,384-entry and 250 ms
+budget between entries. An incomplete or unsafe inventory is reported as
+unknown; write admission always checks the full inventory for growth.
 
 ### Deployment archive retention
 

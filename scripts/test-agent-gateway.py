@@ -157,7 +157,8 @@ def exercise(directory, provider, node, base):
         assert int(values['jewel_jobs_queued']) == jobs and int(values['jewel_jobs_running']) == 0
         assert int(values['jewel_runs_queued']) == int(runs > 0), values
         assert values['jewel_deployment_success_ratio'] == values['jewel_server_ready_ratio'] == 'NaN'
-        for name in ('disk_unknown', 'disk_low', 'disk_critical', 'workspace_cleanup_errors'):
+        for name in ('disk_unknown', 'disk_low', 'disk_critical', 'workspace_cleanup_errors',
+                     'artifact_quota_unknown', 'artifact_quota_low', 'artifact_quota_full'):
             assert values['jewel_servers_' + name] == '0', values
         assert int(values['jewel_gateway_requests_total']) == calls
         assert int(values['jewel_gateway_input_tokens']) == 11 * calls

@@ -400,6 +400,12 @@ async fn cancel_exec_session(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactQuota {
+    pub limit_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeInfo {
     #[serde(default)]
     pub version: String,
@@ -410,6 +416,8 @@ pub struct NodeInfo {
     pub memory_total_bytes: Option<u64>,
     pub disk_available_bytes: Option<u64>,
     pub disk_total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_quota: Option<ArtifactQuota>,
     pub user_namespace: Option<bool>,
     pub systemd_user: Option<bool>,
     pub agent_runtime: Option<bool>,
@@ -849,6 +857,7 @@ pub async fn node_info() -> NodeInfo {
         agent_runtime,
         agent_sandbox,
         sandbox,
+        quota,
     ) = tokio::join!(
         engine::probe(),
         probe_command(&["git", "--version"]),
@@ -874,6 +883,7 @@ pub async fn node_info() -> NodeInfo {
         runtime::Runtime::available(),
         runtime::Runtime::probe(),
         sandbox::probe(),
+        tokio::task::spawn_blocking(|| storage::report(&node_state_root())),
     );
     let disk = disk_space(&node_state_root());
     NodeInfo {
@@ -887,6 +897,7 @@ pub async fn node_info() -> NodeInfo {
             .and_then(|s| memory_total(&s)),
         disk_available_bytes: disk.map(|(available, _)| available),
         disk_total_bytes: disk.map(|(_, total)| total),
+        artifact_quota: quota.ok(),
         user_namespace: Some(user_namespace),
         systemd_user: Some(systemd_user),
         agent_runtime: Some(agent_runtime),
@@ -2902,6 +2913,7 @@ mod tests {
         assert_eq!(node.workspace_budget, 0);
         assert_eq!(node.job_artifacts, 0);
         assert_eq!(node.artifact_recovery, 0);
+        assert_eq!(node.artifact_quota, None);
         assert_eq!(node.disk_total_bytes, None);
         assert_eq!(node.git_build, 0);
         assert_eq!(

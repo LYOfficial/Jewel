@@ -192,6 +192,10 @@ docker compose exec -T --user jewel -e HOME=/home/jewel sshd-deploy python3 -I -
 trusted_id=$(register_node trusted trusted-c)
 test "$worker_id" != "$deploy_id"
 test "$trusted_id" != "$worker_id" && test "$trusted_id" != "$deploy_id"
+api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
+values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
+assert values["jewel_servers_ready"]=="3", values
+assert all(values["jewel_servers_artifact_quota_"+level]=="0" for level in ("unknown","low","full")), values'
 
 echo "[4/16] register and bind a repository-scoped model profile"
 model=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \

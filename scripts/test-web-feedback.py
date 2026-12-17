@@ -1080,7 +1080,11 @@ def check_artifact_download(page, files, panel, item):
         else:
             route.fulfill(json=tail)
 
-    page.on('download', downloads.append)
+    # Playwright caches its wrapper on the callable; built-ins cannot store it.
+    def record_download(download):
+        downloads.append(download)
+
+    page.on('download', record_download)
     page.route(first, receive)
     page.route(second, receive)
     start = panel.get_by_role('button', name=m['artifactDownload'], exact=True)
@@ -1108,7 +1112,7 @@ def check_artifact_download(page, files, panel, item):
     assert download.value.suggested_filename == 'jewel-' + digest + '.bin'
     assert download.value.path().read_bytes() == data
     download.value.delete()
-    page.remove_listener('download', downloads.append)
+    page.remove_listener('download', record_download)
     page.unroute(first, receive)
     page.unroute(second, receive)
     print('Artifact download: cancel, offset, SHA-256, trilingual resume without duplicate bytes and binary save OK')

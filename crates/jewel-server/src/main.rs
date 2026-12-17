@@ -322,7 +322,9 @@ async fn serve() -> Result<()> {
         )
         .route(
             "/api/v1/repositories/{owner}/{repo}/tags",
-            get(repository_tags),
+            get(repository_tags)
+                .post(repository_tag_edit)
+                .layer(axum::extract::DefaultBodyLimit::max(32768)),
         )
         .route(
             "/api/v1/repositories/{owner}/{repo}/commit",
@@ -1516,6 +1518,102 @@ async fn repository_tags(
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum TagRequest {
+    Create {
+        name: String,
+        branch: String,
+        expected_head: String,
+        message: Option<String>,
+    },
+    Delete {
+        name: String,
+        expected_object: String,
+    },
+}
+
+async fn repository_tag_edit(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(request): Json<TagRequest>,
+) -> Response {
+    let Some(actor) = auth.as_ref().filter(|u| u.user.kind == "human") else {
+        return store_error(StoreError::Forbidden);
+    };
+    let writer = match WebWriter::authorize(store, &auth, &headers, &owner, &repo).await {
+        Ok(writer) => writer,
+        Err(response) => return response,
+    };
+    let author = actor.user.username.clone();
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        use jewel_git::TagEdit;
+        if let Err(error) = data_disk::publish(&path) {
+            return git_edit_error(error);
+        }
+        let email = format!("{author}@users.noreply.jewel");
+        let (name, edit, source) = match &request {
+            TagRequest::Create {
+                name,
+                branch,
+                expected_head,
+                message,
+            } => (
+                name,
+                TagEdit::Create {
+                    branch,
+                    expected_head,
+                    annotation: message
+                        .as_deref()
+                        .map(|m| (m, author.as_str(), email.as_str())),
+                },
+                Some((branch.as_str(), expected_head.as_str())),
+            ),
+            TagRequest::Delete {
+                name,
+                expected_object,
+            } => (name, TagEdit::Delete { expected_object }, None),
+        };
+        let result = jewel_git::edit_tag(&path, name, edit, |path, object| {
+            data_disk::publish(path)?;
+            let pin = writer.pin.as_ref().ok_or(GitError::AccessRevoked)?;
+            match tokio::runtime::Handle::current().block_on(timeout(
+                Duration::from_secs(2),
+                pin.prepare_web_tag(&writer.store, name, object, source),
+            )) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(StoreError::Forbidden)) => Err(GitError::AccessRevoked),
+                _ => Err(GitError::TagAuthorizationUnavailable),
+            }
+        });
+        match result {
+            Ok(oid) => (
+                if source.is_some() {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                },
+                Json(json!({"name":name,"object_id":oid})),
+            )
+                .into_response(),
+            Err(GitError::CasRejected | GitError::NotFound) => {
+                (StatusCode::CONFLICT, Json(json!({"error":"tag_changed"}))).into_response()
+            }
+            Err(error) => git_edit_error(error),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 // Body extraction may have taken arbitrarily long since middleware authorization.
 // Keep only a scoped pin through the blocking Git work, never the bearer token.
 struct WebWriter {
@@ -1829,6 +1927,7 @@ fn commit_response(
 
 fn git_edit_error(error: GitError) -> Response {
     let status = match error {
+        GitError::TagAuthorizationUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         GitError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
         GitError::ProtectedBranch | GitError::AgentBranch | GitError::AccessRevoked => {
             StatusCode::FORBIDDEN

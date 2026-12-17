@@ -23,6 +23,7 @@ Writers can [create the first commit in the browser](docs/OPERATIONS.md#first-co
 The editor lets writers [rename, move and delete text files](docs/OPERATIONS.md#moving-and-deleting-files-in-the-browser) in one commit. Undo changes before committing or review the latest contents if someone pushes first.
 
 The [Branches page](docs/OPERATIONS.md#branches-and-tags) lets readers filter branches, search lightweight and annotated tags across pages, copy object IDs and page through a fixed commit's history by file or directory.
+Writers can create tags at a reviewed branch tip and delete them after confirming the exact tag name and object ID.
 
 Personal repository owners and superadmins can [edit, close or reopen ordinary pull requests](docs/OPERATIONS.md#ordinary-pull-request-changes). Changes require fresh approvals and preserve the review history.
 

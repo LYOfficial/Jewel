@@ -8,9 +8,11 @@ use thiserror::Error;
 mod handoff;
 mod linear;
 mod review_diff;
+mod tag_edit;
 pub use handoff::{handoff_base, handoff_checkout, prepare_handoff, HandoffCommit};
 pub use linear::prepare_linear;
 pub use review_diff::{child_diff, DiffFile};
+pub use tag_edit::{edit_tag, TagEdit};
 #[derive(Debug, Error)]
 pub enum GitError {
     #[error("git_storage_full")]
@@ -27,6 +29,8 @@ pub enum GitError {
     ProtectedBranch,
     #[error("repository write access revoked")]
     AccessRevoked,
+    #[error("tag_authorization_unavailable")]
+    TagAuthorizationUnavailable,
     #[error("agent token may only update the agent branch prefix")]
     AgentBranch,
     #[error("merge conflicts in {0:?}")]

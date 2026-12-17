@@ -376,6 +376,19 @@ tag has no creation timestamp; the date shown is its target's commit date.
 Refresh after a branch or tag is moved or deleted. History is available only
 while a direct branch or tag still reaches that commit.
 
+With code write permission, choose **Tags → Create tag**. Check the source
+branch and full commit ID, then leave the annotation blank for a lightweight
+tag or enter release notes for an annotated tag. Jewel uses your signed-in
+username and its no-reply address. If the branch moved, refresh the dialog to
+review the new tip without losing the draft. An existing tag cannot be replaced.
+
+To delete a tag, check its full **object** ID and type its exact name. A new
+annotation is a different object even if the commit is unchanged. A stale
+confirmation cannot remove it. If the response is lost, refresh and verify the
+actual ref. The `web_tag.prepared` audit entry records permission under Git's
+locks, not the final outcome. It omits the annotation. Git can leave an
+unreferenced tag object after an aborted operation.
+
 In **Commits** or an expanded history, enter a repository-relative file or
 directory path, then select **Search**. The path is literal: `*` is not a
 wildcard. **All commits** clears the filter. The list follows Git's path

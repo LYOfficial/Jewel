@@ -92,7 +92,10 @@ fi
                         raise AssertionError('write stopped before Git locked the ref')
                     assert time.monotonic() < deadline
                     time.sleep(.05)
-                assert (bare / 'refs/heads' / (body.get('branch', body.get('name')) + '.lock')).exists()
+                if endpoint.endswith('/tags'):
+                    assert (bare / 'refs/tags' / (body['name'] + '.lock')).exists()
+                if 'branch' in body or not endpoint.endswith('/tags'):
+                    assert (bare / 'refs/heads' / (body.get('branch', body.get('name')) + '.lock')).exists()
                 revoke()
             finally:
                 marker.unlink(missing_ok=True)
@@ -177,6 +180,59 @@ def web_seed(data, admin, session, role, http, remote, git):
     assert git('-C', bare, 'rev-parse', 'reorganize').strip() == moved.encode()
     assert not (bare / 'index').exists()
     print('Web bare index: rename and deletion, missing source, occupied target and atomic batch OK')
+
+
+def web_tags(data, bare, git, session, role, actor):
+    path = 'repositories/engineering/demo/tags'
+    tip = git('-C', bare, 'rev-parse', 'refs/heads/trunk').strip().decode()
+    spec = dict(action='create', name='releases/v1', branch='trunk', expected_head=tip)
+    role('reporter')
+    api(path, spec, session, 403)
+    role('developer')
+    api(path, spec, fixture['STATIC'], 403)
+    api(path, dict(spec, tagger='imposter'), session, 422)
+    for invalid in ('-a', 'a..b', 'refs/jewel/test', 'q\ncreate refs/heads/a', 'x'*129):
+        api(path, dict(spec, name=invalid), session, 400)
+    for invalid in ('  ', 'x'*4097, 'bad\0message'):
+        api(path, dict(spec, message=invalid), session, 422)
+    api(path, dict(spec, expected_head='a'*40), session, 409)
+    api(path, dict(spec, expected_head=tip[:10]), session, 400)
+    locked_web_write(bare, path, spec, session, lambda: role('reporter'))
+    git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/tags/releases/v1', fail=True)
+    role('developer')
+    with closing(sqlite3.connect(data / 'jewel.db')) as db:
+        db.executescript("""CREATE TRIGGER stop_tag BEFORE INSERT ON audit_log
+            WHEN NEW.event LIKE '%web_tag.prepared%' BEGIN SELECT RAISE(ABORT,'unavailable'); END;""")
+        assert api(path, spec, session, 503)['error'] == 'tag_authorization_unavailable'
+        db.executescript('DROP TRIGGER stop_tag;')
+    assert api(path, spec, session, 201)['object_id'] == tip
+    api(path, spec, session, 409)
+    tag = api(path, dict(spec, name='trunk', message='first line\n\nrelease notes'), session, 201)
+    oid = tag['object_id']
+    assert oid != tip and git('-C', bare, 'rev-parse', 'refs/tags/trunk^{}').strip().decode() == tip
+    info = git('-C', bare, 'cat-file', 'tag', oid).decode()
+    assert 'tagger contributor <contributor@users.noreply.jewel>' in info and info.endswith('release notes\n')
+    remove = dict(action='delete', name='trunk', expected_object=oid)
+    api(path, dict(remove, expected_object=tip), session, 409)
+    git('-C', bare, 'symbolic-ref', 'refs/tags/alias', 'refs/heads/trunk')
+    api(path, dict(remove, name='alias', expected_object=tip), session, 403)
+    git('-C', bare, 'symbolic-ref', '--delete', 'refs/tags/alias')
+    locked_web_write(bare, path, remove, session, lambda: role('guest'))
+    role('developer')
+    assert api(path, remove, session) == tag
+    api(path, remove, session, 409)
+    api(path, dict(remove, name=spec['name'], expected_object=tip), session)
+    git('-C', bare, 'symbolic-ref', 'refs/tags/dangling', 'refs/heads/missing')
+    api(path, dict(spec, name='dangling'), session, 403)
+    assert git('-C', bare, 'symbolic-ref', 'refs/tags/dangling').strip() == b'refs/heads/missing'
+    git('-C', bare, 'symbolic-ref', '--delete', 'refs/tags/dangling')
+    assert git('-C', bare, 'rev-parse', 'refs/heads/trunk').strip().decode() == tip
+    with closing(sqlite3.connect(data / 'jewel.db')) as db:
+        events = [json.loads(row[0]) for row in db.execute("SELECT event FROM audit_log WHERE event LIKE '%web_tag.prepared%' ORDER BY id")]
+    assert [(e['action'], e['object_id']) for e in events if e['actor'] == actor] == [
+        ('create', tip), ('create', oid), ('delete', oid), ('delete', tip)]
+    assert 'release notes' not in str(events)
+    print('Web tags: reviewed tip, authenticated tagger, exact deletion, alias, locked revocation and audit failure OK')
 
 
 def organization_push(data, admin, root, env, http, remote, git):
@@ -275,6 +331,7 @@ def organization_push(data, admin, root, env, http, remote, git):
     print('Repository grants: sibling isolation, inherited push and locked HTTP, SSH and web revocation OK')
     role('developer')
     web_seed(data, admin, session, role, http, remote, git)
+    web_tags(data, bare, git, session, role, login['user']['id'])
     path = 'repositories/engineering/demo/'
     branch = dict(name='web-branch', from_branch='trunk')
     head = git('-C', bare, 'rev-parse', target).strip().decode()
@@ -668,6 +725,8 @@ jobs:
         before = git('-C', bare, 'show-ref'), git('-C', bare, 'count-objects', '-v')
         # Raise only the isolated fixture's floor, never fill the host disk.
         remote = restart(4294967295)
+        tag = dict(action='create', name='blocked', branch='review-topic', expected_head=source, message='pressure')
+        assert api(repo+'tags', tag, admin, 507)['error'] == 'git_storage_full'
         for route, request in blocked:
             assert api(route, request, admin, 507)['error'] == 'git_storage_full', route
         diff = api(pr + '/diff', token=admin)
@@ -696,7 +755,7 @@ jobs:
         assert api(checkpoint + '/history', token=admin)['head']
         assert 'items' in api(pr + '/diff', token=admin)['path_approvals']
         assert api(pr + '/merge', {}, admin)['state'] == 'merged'
-        print('Internal Git: seven HTTP 507 refusals, readable diff, untouched refs/objects, resumed writes and merge OK')
+        print('Internal Git: eight HTTP 507 refusals, readable diff, untouched refs/objects, resumed writes and merge OK')
         git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '--allow-empty', '-qm', 'change')
         # Inject pressure *after* unpacking. The ungranted case still needs
         # a capacity check and Git must discard the new object on rejection.

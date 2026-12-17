@@ -6,6 +6,7 @@ import { useLanguage } from "../i18n";
 import { Icon } from "./Icon";
 import type { Api, CommitSummary, DataState, Repository } from "./JewelApp";
 import { Empty } from "./RunShared";
+import TagDialog from "./TagDialog";
 import { useResource } from "./useResource";
 
 type Branch = { name: string; object_id: string; subject: string; author: string; committed_at: string };
@@ -168,7 +169,14 @@ function History({ api, base, oid }: { api: Api; base: string; oid: string }) {
   );
 }
 
-function RefRow({ item, repo, pulls, api, base }: Omit<Props, "history"> & { item: Branch | Tag; base: string }) {
+function RefRow({
+  item,
+  repo,
+  pulls,
+  api,
+  base,
+  remove,
+}: Omit<Props, "history"> & { item: Branch | Tag; base: string; remove: (item: Tag) => void }) {
   const { tr, time } = useLanguage();
   const [open, setOpen] = useState(false);
   const tag = "annotated" in item;
@@ -211,6 +219,11 @@ function RefRow({ item, repo, pulls, api, base }: Omit<Props, "history"> & { ite
             {tr("commitsLabel")}
           </button>
         )}
+        {tag && repo.can_push && (
+          <button className="j-btn j-btn-sm min-h-11 text-[var(--bad)]" onClick={() => remove(item)}>
+            {tr("deleteTag")}
+          </button>
+        )}
       </div>
       {open && oid && (
         <div className="border-t border-[var(--line2)] bg-[var(--bg2)]">
@@ -224,6 +237,8 @@ function RefRow({ item, repo, pulls, api, base }: Omit<Props, "history"> & { ite
 export default function RepoRefs({ api, repo, pulls, history }: Props) {
   const { tr } = useLanguage();
   const [tags, setTags] = useState(false);
+  const [edit, setEdit] = useState<{ target?: Tag }>();
+  const [receipt, setReceipt] = useState<{ name: string; object_id: string; deleted: boolean }>();
   const [branch, setBranch] = useState(repo.default_branch);
   const [page, setPage] = useState(0);
   const [filter, setFilter] = useState("");
@@ -271,6 +286,7 @@ export default function RepoRefs({ api, repo, pulls, history }: Props) {
                   className="min-h-11 rounded-lg px-4 text-[13px] font-semibold aria-pressed:bg-[var(--card)] aria-pressed:text-[var(--brand)] aria-pressed:shadow-sm"
                   onClick={() => {
                     setTags(value);
+                    setReceipt(undefined);
                     setPage(0);
                     setFilter("");
                     setComposing(false);
@@ -298,6 +314,12 @@ export default function RepoRefs({ api, repo, pulls, history }: Props) {
             />
           </>
         )}
+        {tags && repo.can_push && (
+          <button className="j-btn j-btn-primary min-h-11" onClick={() => setEdit({})}>
+            <Icon name="plus" size={15} />
+            {tr("createTag")}
+          </button>
+        )}
         <button
           className="j-btn j-btn-sm ml-auto"
           onClick={() => {
@@ -309,6 +331,31 @@ export default function RepoRefs({ api, repo, pulls, history }: Props) {
           {tr("refresh")}
         </button>
       </div>
+      {edit && repo.can_push && (
+        <TagDialog
+          api={api}
+          base={base}
+          repo={repo}
+          target={edit.target}
+          close={(result) => {
+            setEdit(undefined);
+            if (result) {
+              setReceipt({ ...result, deleted: !!edit.target });
+              setPage(0);
+              if (!edit.target) {
+                setFilter(result.name);
+                setQuery(result.name);
+              }
+              refresh(revision + 1);
+            }
+          }}
+        />
+      )}
+      {receipt && (
+        <p className="mb-3 text-sm [overflow-wrap:anywhere]" role="status">
+          {tr(receipt.deleted ? "tagDeleted" : "tagCreated", receipt.name)} · <code>{receipt.object_id}</code>
+        </p>
+      )}
       <div className="j-card">
         {result.error ? (
           <Retry message={result.error} retry={() => refresh(revision + 1)} />
@@ -341,6 +388,7 @@ export default function RepoRefs({ api, repo, pulls, history }: Props) {
                 base={base}
                 repo={repo}
                 pulls={pulls}
+                remove={(target) => setEdit({ target })}
               />
             ))}
           </ul>

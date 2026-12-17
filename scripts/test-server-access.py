@@ -279,6 +279,8 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         member.goto(base + '/#/r/shared~code/' + tab)
         expect(view.get_by_text(m['accessDenied'], exact=True)).to_be_visible()
     role('developer')
+    member.reload()
+    check_tag_editor(member, base, path, bare, git, head)
     member.goto(base + '/#/r/shared~code')
     member.reload()
     view.get_by_text('shared.txt', exact=True).click()
@@ -593,6 +595,7 @@ def check_tag_browser(page, base, path, bare, git, user, head):
     expect(panel).to_contain_text(m['noMatches'])
     panel.get_by_role('button', name=m['tags'], exact=True).click()
     expect(panel).to_contain_text(m['noTags'])
+    expect(panel.get_by_role('button', name=m['createTag'])).to_have_count(0)
     release = run('commit-tree', head + '^{tree}', '-m', 'tagged release')
     run('tag', '-a', 'main', release, '-m', 'release note')
     run('tag', 'v1', head)
@@ -630,6 +633,7 @@ def check_tag_browser(page, base, path, bare, git, user, head):
         panel.get_by_role('button', name=m['retry'], exact=True).click()
     assert retry.value.status == 200 and 'no-store' in retry.value.headers['cache-control']
     main = panel.locator('li').filter(has=page.get_by_text('main', exact=True))
+    expect(panel.get_by_role('button', name=m['deleteTag'])).to_have_count(0)
     main.get_by_role('button', name=m['commitsLabel'], exact=True).click()
     expect(main).to_contain_text('tagged release')
     for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
@@ -723,6 +727,83 @@ def check_tag_browser(page, base, path, bare, git, user, head):
     run('update-ref', '-d', 'refs/heads/history', next_tip)
     api(commits+tip+'&offset=20', token=user, status=400)
     print('History: pinned 20+3 across branch advance, literal paths, retry, focus, refresh and root removal OK')
+
+
+def check_tag_editor(page, base, path, bare, git, head):
+    def run(*args):
+        return git('-C', bare, *args)
+
+    def button(scope, key):
+        return scope.get_by_role('button', name=m[key], exact=True)
+
+    page.goto(base + '/#/r/shared~code/branches')
+    panel = page.locator('#repo-refs')
+    button(panel, 'tags').click()
+    endpoint = base + '/api/v1/' + path
+    name = 'releases/v1'
+    branch = 'topic/release'
+    run('update-ref', 'refs/heads/'+branch, head)
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        launcher = panel.get_by_role('button', name=labels['createTag'], exact=True)
+        launcher.click()
+        form = panel.get_by_role('dialog', name=labels['createTag'])
+        expect(form).to_contain_text(head)
+        expect(form.get_by_label(labels['tagName'])).to_be_focused()
+        form.locator('input').fill('版'*43)
+        expect(form.get_by_role('button', name=labels['createTag'])).to_be_disabled()
+        expect(form).to_contain_text(labels['lightweightTag'])
+        assert form.evaluate('el=>el.scrollWidth<=el.clientWidth')
+        page.keyboard.press('Escape')
+        expect(launcher).to_be_focused()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.route(endpoint+'branches', lambda r: r.fulfill(status=503, json={}), times=1)
+    launcher.click()
+    expect(form.get_by_role('alert')).to_be_visible()
+    form.locator('input').fill(name)
+    button(form, 'refresh').click()
+    form.locator('select').select_option(branch)
+    form.locator('textarea').fill('第一版')
+    expect(form).to_contain_text(m['annotatedTag'])
+    changed = run('commit-tree', head+'^{tree}', '-p', head, '-m', 'new release tip')
+    run('update-ref', 'refs/heads/'+branch, changed, head)
+    button(form, 'createTag').click()
+    expect(form.get_by_role('alert')).to_have_text(m['tagCreateConflict'])
+    expect(button(form, 'createTag')).to_be_disabled()
+    button(form, 'refresh').click()
+    expect(form).to_contain_text(changed)
+    expect(form.locator('textarea')).to_have_value('第一版')
+    with page.expect_response(endpoint+'tags') as created:
+        button(form, 'createTag').click()
+    assert created.value.status == 201
+    oid = created.value.json()['object_id']
+    assert oid != changed and run('rev-parse', 'refs/tags/'+name+'^{}') == changed
+    expect(panel.locator('li')).to_contain_text(name)
+    expect(panel.get_by_role('status')).to_contain_text(oid)
+    button(panel, 'deleteTag').click()
+    delete = panel.get_by_role('dialog', name=m['deleteTag'])
+    expect(delete).to_contain_text(oid)
+    delete.locator('input').fill(name.upper())
+    expect(button(delete, 'deleteTag')).to_be_disabled()
+    run('update-ref', 'refs/tags/'+name, changed, oid)
+    delete.locator('input').fill(name)
+    button(delete, 'deleteTag').click()
+    expect(delete.get_by_role('alert')).to_have_text(m['tagDeleteConflict'])
+    expect(button(delete, 'deleteTag')).to_be_disabled()
+    button(delete, 'cancel').click()
+    button(panel, 'refresh').click()
+    expect(panel.locator('li')).to_contain_text(m['lightweightTag'])
+    button(panel, 'deleteTag').click()
+    expect(delete).to_contain_text(changed)
+    delete.locator('input').fill(name)
+    button(delete, 'deleteTag').click()
+    expect(panel).to_contain_text(m['noMatches'])
+    expect(panel.get_by_role('status')).to_contain_text(m['tagDeleted'].format(name))
+    assert not run('tag', '--list', name)
+    run('update-ref', '-d', 'refs/heads/'+branch, changed)
+    print('Tag editor: trilingual focus, byte limits, retry, pinned tip, stale deletion and exact confirmation OK')
 
 
 def check_account_change(member, base, password):

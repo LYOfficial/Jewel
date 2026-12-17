@@ -1342,6 +1342,8 @@ struct GitBrowseQuery {
     path: String,
     #[serde(default = "default_history_limit")]
     limit: usize,
+    #[serde(default)]
+    offset: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1469,7 +1471,9 @@ async fn repository_commits(
 ) -> Response {
     browse_code(repo, move |path| {
         let oid = jewel_git::browse_commit(path, &query.ref_name)?;
-        Ok(json!({"items": commit_history(path, &oid, &query.path, query.limit)?}))
+        let (items, more) =
+            jewel_git::commit_page(path, &oid, &query.path, query.offset, query.limit)?;
+        Ok(json!({"items":items,"more":more,"head":oid}))
     })
     .await
 }

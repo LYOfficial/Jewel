@@ -1539,38 +1539,99 @@ pub fn commit_history(
     path: &str,
     limit: usize,
 ) -> Result<Vec<CommitSummary>, GitError> {
+    read_history(repo, reference, path, 0, limit.clamp(1, 100))
+}
+
+/// Keep the original tip for every page: resuming from the last displayed
+/// commit would silently drop parallel parents of a merge.
+pub fn commit_page(
+    repo: &Path,
+    tip: &str,
+    path: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<CommitSummary>, bool), GitError> {
+    check_oid(tip)?;
+    let limit = limit.clamp(1, 100);
+    let mut items = read_history(repo, tip, path, offset, limit + 1)?;
+    let more = items.len() > limit;
+    items.truncate(limit);
+    Ok((items, more))
+}
+
+fn read_history(
+    repo: &Path,
+    reference: &str,
+    path: &str,
+    offset: usize,
+    count: usize,
+) -> Result<Vec<CommitSummary>, GitError> {
+    use std::io::Read;
+    use std::process::Stdio;
     validate_reference(reference)?;
     validate_relative_path(path)?;
-    let limit = limit.clamp(1, 100);
-    let format_string = "--format=%H%x09%an%x09%ae%x09%aI%x09%s".to_owned();
-    let limit_arg = format!("-n{limit}");
-    let mut args = vec![
-        "log",
-        format_string.as_str(),
-        limit_arg.as_str(),
-        reference,
-        "--",
-    ];
-    if !path.is_empty() {
-        args.push(path);
+    // Git parses --skip as a signed integer. Never allow a wrapped offset
+    // to restart the history at page one.
+    if offset > i32::MAX as usize {
+        return Err(GitError::InvalidRef);
     }
-    let output = git_output(repo, "--literal-pathspecs", &args)?;
-    if !output.status.success() {
+    let mut command = Command::new("git");
+    command
+        .current_dir(repo)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args([
+            "--literal-pathspecs",
+            "log",
+            "--no-show-signature",
+            "-z",
+            "--format=%H%x00%an%x00%ae%x00%aI%x00%s",
+            &format!("-n{count}"),
+            &format!("--skip={offset}"),
+            reference,
+            "--",
+        ]);
+    if !path.is_empty() {
+        command.arg(path);
+    }
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes);
+    let status = child
+        .wait()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(GitError::Operation("commit history too large".into()));
+    }
+    if read.is_err() || !status.success() {
         return Err(GitError::NotFound);
     }
-    parse_lines(&output.stdout, |line| {
-        let fields: Vec<_> = line.splitn(5, '\t').collect();
-        if fields.len() != 5 {
-            return Err(GitError::Operation("invalid git log output".into()));
+    let invalid = || GitError::Operation("invalid git log output".into());
+    let text = String::from_utf8_lossy(&bytes);
+    let mut fields = text.split_terminator('\0');
+    let mut items = Vec::with_capacity(count);
+    while let Some(id) = fields.next() {
+        if !full_oid(id) || items.len() >= count {
+            return Err(invalid());
         }
-        Ok(CommitSummary {
-            id: fields[0].into(),
-            author_name: fields[1].into(),
-            author_email: fields[2].into(),
-            authored_at: fields[3].into(),
-            subject: fields[4].into(),
-        })
-    })
+        items.push(CommitSummary {
+            id: id.into(),
+            author_name: fields.next().ok_or_else(invalid)?.into(),
+            author_email: fields.next().ok_or_else(invalid)?.into(),
+            authored_at: fields.next().ok_or_else(invalid)?.into(),
+            subject: fields.next().ok_or_else(invalid)?.into(),
+        });
+    }
+    Ok(items)
 }
 
 pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
@@ -2364,6 +2425,56 @@ mod tests {
         );
         assert_eq!(commit_history(&repo, "main", "", 10).unwrap().len(), 1);
         assert_eq!(branches(&repo).unwrap()[0].name, "main");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_pages_keep_merge_parents_and_filter_before_skipping() {
+        let root = std::env::temp_dir().join(format!("jewel-log-{}", uuid::Uuid::now_v7()));
+        let repo = init_bare(&root, "alice", "demo").unwrap();
+        let git = |args: &[&str]| run_git(&repo, args, None).unwrap().trim().to_owned();
+        git(&["config", "user.name", "History Test"]);
+        git(&["config", "user.email", "history@example.org"]);
+        let tree = |text: &str| {
+            let blob = hash_blob(&repo, text).unwrap();
+            let record = format!("100644 blob {blob}\tfile[1]\n");
+            let out = git_with_input(&repo, &["mktree"], &record).unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let a = tree("one");
+        let b = tree("two");
+        let base = git(&["commit-tree", &a, "-m", "base"]);
+        let left = git(&["commit-tree", &b, "-p", &base, "-m", "left\tside"]);
+        let right = git(&["commit-tree", &a, "-p", &base, "-m", "right"]);
+        let tip = git(&["commit-tree", &b, "-p", &left, "-p", &right, "-m", "merge"]);
+        let (mut first, more) = commit_page(&repo, &tip, "", 0, 2).unwrap();
+        assert!(more);
+        let (last, more) = commit_page(&repo, &tip, "", 2, 2).unwrap();
+        assert!(!more);
+        first.extend(last);
+        assert_eq!(first, commit_history(&repo, &tip, "", 100).unwrap());
+        assert_eq!(first.len(), 4);
+        assert_eq!(first[0].id, tip);
+        assert!(first
+            .iter()
+            .any(|c| c.id == left && c.subject == "left\tside"));
+        assert!(first.iter().any(|c| c.id == right));
+        let (items, more) = commit_page(&repo, &tip, "file[1]", 1, 1).unwrap();
+        assert_eq!(items[0].id, base);
+        assert!(!more);
+        assert_eq!(
+            commit_page(&repo, &tip, "file1", 0, 1).unwrap(),
+            (vec![], false)
+        );
+        assert!(commit_page(&repo, &tip, "", usize::MAX, 5).is_err());
+        let huge =
+            git_with_input(&repo, &["commit-tree", &a], &"x".repeat(2 * 1024 * 1024)).unwrap();
+        assert!(huge.status.success());
+        let huge = String::from_utf8(huge.stdout).unwrap();
+        assert!(
+            matches!(commit_page(&repo, huge.trim(), "", 0, 1), Err(GitError::Operation(reason)) if reason == "commit history too large")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

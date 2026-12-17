@@ -666,6 +666,64 @@ def check_tag_browser(page, base, path, bare, git, user, head):
     api(path+'commits?ref_name='+release, token=user, status=400)
     print('Tags: read-only member, same-name branch, aliases, literal search, page reset, retry and locales OK')
 
+    history = [head]
+    for index in range(22):
+        history.append(run('commit-tree', head+'^{tree}', '-p', history[-1], '-m', f'entry {index:02}'))
+    tip = history[-1]
+    run('update-ref', 'refs/heads/history', tip)
+    commits = path+'commits?ref_name='
+    first = api(commits+'history', token=user)
+    assert first['head'] == tip and first['more'] and [i['id'] for i in first['items']] == history[::-1][:20]
+    assert api(commits+tip+'&offset=23', token=user) == dict(items=[], more=False, head=tip)
+    api(commits+tip+'&offset=2147483648', token=user, status=400)
+    api(commits+tip+'&path=../shared.txt', token=user, status=400)
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    branch = panel.get_by_role('combobox', name=m['viewCommitHistoryByBranch'])
+    branch.select_option('history')
+    region = panel.get_by_role('region', name=m['commitsLabel'], exact=True)
+    expect(region.locator('small')).to_have_count(20)
+    expect(region).to_contain_text('entry 21')
+    next_tip = run('commit-tree', head+'^{tree}', '-p', tip, '-m', 'updated history tip')
+    run('update-ref', 'refs/heads/history', next_tip, tip)
+    url = base+'/api/v1/'+commits+tip+'&offset=20&limit=20'
+    page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
+    region.get_by_role('button', name=m['inboxNext']).click()
+    expect(region.get_by_role('alert')).to_be_visible()
+    expect(region.get_by_role('heading')).to_be_focused()
+    with page.expect_response(url) as retry:
+        region.get_by_role('button', name=m['retry']).click()
+    last = retry.value.json()
+    assert last['head'] == tip and not last['more'] and [i['id'] for i in last['items']] == history[::-1][20:]
+    expect(region.locator('small')).to_have_count(3)
+    expect(region.get_by_role('button', name=m['inboxNext'])).to_be_disabled()
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        region = panel.get_by_role('region', name=labels['commitsLabel'], exact=True)
+        expect(region.get_by_role('heading')).to_contain_text(labels['historyPage'].replace('{0}', '2'))
+        expect(region.get_by_role('searchbox', name=labels['historyPath'])).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    search = region.get_by_role('searchbox')
+    search.fill('shared.*')
+    search.press('Enter')
+    expect(region).to_contain_text(m['noMatches'])
+    search.fill('shared.txt')
+    region.get_by_role('button', name=m['search'], exact=True).click()
+    expect(region.locator('small')).to_have_count(1)
+    expect(region).to_contain_text('shared seed')
+    expect(region.get_by_role('heading')).to_contain_text(m['historyPage'].replace('{0}', '1'))
+    region.get_by_role('button', name=m['allCommits']).click()
+    expect(region).to_contain_text('entry 21')
+    expect(region).not_to_contain_text('updated history tip')
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(region).to_contain_text('updated history tip')
+    branch.select_option('main')
+    expect(region.locator('small')).to_have_count(1)
+    run('update-ref', '-d', 'refs/heads/history', next_tip)
+    api(commits+tip+'&offset=20', token=user, status=400)
+    print('History: pinned 20+3 across branch advance, literal paths, retry, focus, refresh and root removal OK')
+
 
 def check_account_change(member, base, password):
     # Keep a dirty task open while another tab signs out and changes user.

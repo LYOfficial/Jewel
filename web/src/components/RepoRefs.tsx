@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLanguage } from "../i18n";
 import { Icon } from "./Icon";
 import type { Api, CommitSummary, DataState, Repository } from "./JewelApp";
@@ -24,31 +24,153 @@ function Retry({ message, retry }: { message: string; retry: () => void }) {
   );
 }
 
+function ObjectId({ id, name }: { id: string; name: string }) {
+  const { tr } = useLanguage();
+  const [copy, setCopy] = useState<"copied" | "manual">();
+  return (
+    <div className="min-w-0 text-xs text-[var(--muted)]">
+      <button
+        className="min-h-11 font-mono hover:text-[var(--brand)]"
+        title={id}
+        aria-label={tr("copyObjectId", name)}
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(id);
+            setCopy("copied");
+          } catch {
+            setCopy("manual");
+          }
+        }}
+      >
+        {id.slice(0, 12)} <Icon name={copy === "copied" ? "check" : "file"} size={14} />
+      </button>
+      {copy && (
+        <div className="break-all" role="status">
+          {copy === "copied" ? (
+            tr("copied")
+          ) : (
+            <>
+              {tr("yourBrowserCannotAccessTheClipboardCopy")} <code className="select-all">{id}</code>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const historyLimit = 20;
 function History({ api, base, oid }: { api: Api; base: string; oid: string }) {
   const { tr, time } = useLanguage();
   const [revision, refresh] = useState(0);
-  const result = useResource<{ items: CommitSummary[] }>(api, `${base}/commits?ref_name=${oid}`, revision);
-  if (result.error) return <Retry message={result.error} retry={() => refresh(revision + 1)} />;
-  if (!result.value)
-    return (
-      <p className="p-4 text-sm" role="status">
-        {tr("loadingHistory")}
-      </p>
-    );
-  return result.value.items.map((item) => (
-    <div className="border-b border-[var(--line2)] px-[18px] py-3 [overflow-wrap:anywhere] last:border-0" key={item.id}>
-      <b className="block text-sm">{item.subject}</b>
-      <small className="font-mono text-xs text-[var(--muted)]">
-        {item.id.slice(0, 12)} · {item.author_name} &lt;{item.author_email}&gt; · {time(item.authored_at)}
-      </small>
-    </div>
-  ));
+  const [page, setPage] = useState(0);
+  const [path, setPath] = useState("");
+  const [draft, setDraft] = useState("");
+  const heading = useRef<HTMLHeadingElement>(null);
+  const params = new URLSearchParams({
+    ref_name: oid,
+    offset: String(page * historyLimit),
+    limit: String(historyLimit),
+  });
+  if (path) params.set("path", path);
+  const { value, error } = useResource<{ items: CommitSummary[]; more: boolean }>(
+    api,
+    `${base}/commits?${params}`,
+    revision,
+  );
+  function move(to: number) {
+    setPage(to);
+    heading.current?.focus({ preventScroll: true });
+    heading.current?.scrollIntoView({ block: "start" });
+  }
+  return (
+    <section aria-label={tr("commitsLabel")}>
+      <form
+        className="flex flex-wrap items-center gap-2 p-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setPath(draft);
+          move(0);
+        }}
+      >
+        <input
+          type="search"
+          className="j-input min-h-11 min-w-0 flex-1"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          spellCheck={false}
+          aria-label={tr("historyPath")}
+          placeholder={tr("historyPath")}
+        />
+        <button className="j-btn min-h-11" disabled={draft === path}>
+          {tr("search")}
+        </button>
+      </form>
+      <h3
+        ref={heading}
+        tabIndex={-1}
+        aria-live="polite"
+        className="scroll-mt-24 border-b border-[var(--line2)] px-4 pb-3 text-xs text-[var(--muted)] [overflow-wrap:anywhere]"
+      >
+        {tr("historyPage", page + 1)} · <code>{oid.slice(0, 12)}</code>
+        {path && (
+          <>
+            {" "}
+            · <code>{path}</code>{" "}
+            <button
+              className="j-btn j-btn-sm"
+              onClick={() => {
+                setDraft("");
+                setPath("");
+                move(0);
+              }}
+            >
+              {tr("allCommits")}
+            </button>
+          </>
+        )}
+      </h3>
+      {error ? (
+        <Retry message={error} retry={() => refresh(revision + 1)} />
+      ) : !value ? (
+        <p className="p-4 text-sm" role="status">
+          {tr("loadingHistory")}
+        </p>
+      ) : !value.items.length ? (
+        <Empty title={tr("noMatches")} />
+      ) : (
+        value.items.map((item) => (
+          <div
+            className="flex flex-wrap items-center gap-x-3 border-b border-[var(--line2)] px-4 py-3 [overflow-wrap:anywhere] last:border-0"
+            key={item.id}
+          >
+            <div className="min-w-0 basis-full min-[720px]:flex-1">
+              <b className="block text-sm">{item.subject || tr("emptySubject")}</b>
+              <small className="text-xs text-[var(--muted)]">
+                {item.author_name} &lt;{item.author_email}&gt; · {time(item.authored_at)}
+              </small>
+            </div>
+            <ObjectId id={item.id} name={item.id.slice(0, 12)} />
+          </div>
+        ))
+      )}
+      {(page > 0 || value?.more) && (
+        <div className="flex flex-wrap items-center justify-center gap-3 p-3">
+          <button className="j-btn min-h-11" disabled={!page} onClick={() => move(page - 1)}>
+            {tr("inboxPrevious")}
+          </button>
+          <button className="j-btn min-h-11" disabled={!value?.more} onClick={() => move(page + 1)}>
+            {tr("inboxNext")}
+          </button>
+        </div>
+      )}
+    </section>
+  );
 }
 
 function RefRow({ item, repo, pulls, api, base }: Omit<Props, "history"> & { item: Branch | Tag; base: string }) {
   const { tr, time } = useLanguage();
   const [open, setOpen] = useState(false);
-  const [copy, setCopy] = useState<"copied" | "manual">();
   const tag = "annotated" in item;
   const oid = tag ? item.commit_id : item.object_id;
   const date = tag ? item.created_at : item.committed_at;
@@ -83,36 +205,11 @@ function RefRow({ item, repo, pulls, api, base }: Omit<Props, "history"> & { ite
             {tag && !oid && <span className="ml-1">{tr("nonCommitTag")}</span>}
           </p>
         </div>
-        <button
-          className="min-h-11 font-mono text-xs text-[var(--muted)] hover:text-[var(--brand)]"
-          title={item.object_id}
-          aria-label={tr("copyObjectId", item.name)}
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(item.object_id);
-              setCopy("copied");
-            } catch {
-              setCopy("manual");
-            }
-          }}
-        >
-          {item.object_id.slice(0, 12)} <Icon name={copy === "copied" ? "check" : "file"} size={14} />
-        </button>
+        <ObjectId id={item.object_id} name={item.name} />
         {oid && (
           <button className="j-btn j-btn-sm ml-auto" aria-expanded={open} onClick={() => setOpen(!open)}>
             {tr("commitsLabel")}
           </button>
-        )}
-        {copy && (
-          <div className="basis-full text-xs break-all" role="status">
-            {copy === "copied" ? (
-              tr("copied")
-            ) : (
-              <>
-                {tr("yourBrowserCannotAccessTheClipboardCopy")} <code className="select-all">{item.object_id}</code>
-              </>
-            )}
-          </div>
         )}
       </div>
       {open && oid && (
@@ -231,7 +328,7 @@ export default function RepoRefs({ api, repo, pulls, history }: Props) {
             }
           />
         ) : history ? (
-          <History key={selected.object_id} api={api} base={base} oid={selected.object_id} />
+          <History key={`${selected.name}:${selected.object_id}`} api={api} base={base} oid={selected.object_id} />
         ) : !rows.length ? (
           <Empty title={tr("noMatches")} />
         ) : (

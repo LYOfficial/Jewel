@@ -376,6 +376,14 @@ tag has no creation timestamp; the date shown is its target's commit date.
 Refresh after a branch or tag is moved or deleted. History is available only
 while a direct branch or tag still reaches that commit.
 
+In **Commits** or an expanded history, enter a repository-relative file or
+directory path, then select **Search**. The path is literal: `*` is not a
+wildcard. **All commits** clears the filter. The list follows Git's path
+history without following renames. Each page of 20 starts from the same tip,
+including after a new push. Use **Refresh** to pick up the latest tip. If a
+force push or deletion makes the old tip unreachable, refresh before retrying.
+The short ID on each row copies that commit's full ID.
+
 ## Repository members
 
 Open **Repository → Settings → Repository members**. Enter an existing member's exact username, select a role and confirm the repository and account. Personal owners and instance superadmins may grant administrator access. A repository administrator can manage other members' read and write access, but cannot change administrators, grant instance privileges, or access project models and deployments through this role.

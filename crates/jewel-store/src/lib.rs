@@ -9456,9 +9456,12 @@ mod tests {
             store.model_profile("model").await?.adaptation_status,
             "needs_retest"
         );
-        store
-            .override_harness("model", "jewel-native@1", "admin")
-            .await?;
+        let session = trigger_admin(&store).await?;
+        with_request_actor(
+            "admin".into(),
+            store.override_harness("model", "jewel-native@1", &session, None),
+        )
+        .await?;
         assert_eq!(reports().await?.health.samples, 0);
         assert_eq!(store.model_usage("model", None).await?.harness.len(), 3);
         store.pool().close().await;
@@ -12486,7 +12489,11 @@ mod tests {
         };
         let seq = store.guide_agent("active", &admin, &guide).await?;
         let working = store.takeover_preview("active").await?.unwrap();
-        store.start_trial("model", "bench", "owner", "{}").await?;
+        with_request_actor(
+            "owner".into(),
+            store.start_trial("model", "bench", &session, "{}", None),
+        )
+        .await?;
         let token = issue_gateway_token_for_test(&store, "model", "active").await;
         let usage = store
             .reserve_gateway_request(&token, "active", "model", 4, 1)
@@ -12593,13 +12600,21 @@ mod tests {
             Err(StoreError::Forbidden)
         ));
         assert!(matches!(
-            store.start_trial("model", "late", "owner", "{}").await,
+            with_request_actor(
+                "owner".into(),
+                store.start_trial("model", "late", &session, "{}", None)
+            )
+            .await,
             Err(StoreError::Forbidden)
         ));
-        assert!(store
-            .override_harness("model", "jewel-native@1", "owner")
-            .await
-            .is_err());
+        assert!(matches!(
+            with_request_actor(
+                "owner".into(),
+                store.override_harness("model", "jewel-native@1", &session, None)
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
         assert!(matches!(
             store
                 .issue_gateway_token(
@@ -13456,9 +13471,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn harness_changes_recheck_session_privilege_and_audit_under_lock(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = trigger_admin(&store).await?;
+        let other = store.issue_password_session("admin", "unused").await?;
+        ready_worker(&store, "worker", 3).await;
+        with_request_actor("admin".into(), async {
+            store.start_trial("model", "first", &session, "{}", None).await?;
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?").bind(hash_token(&session)).execute(&mut *lock).await?;
+            let changes = async {tokio::join!(
+                store.start_trial("critic", "second", &session, "{}", None),
+                store.override_harness("critic", "jewel-native@1", &session, None),
+                store.cancel_trial("model", "first", &session)
+            )};
+            tokio::pin!(changes);
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut changes).await.is_err());
+            lock.commit().await?;
+            assert!(matches!(changes.await, (Err(StoreError::Forbidden),Err(StoreError::Forbidden),Err(StoreError::Forbidden))));
+            assert!(matches!(store.harness_profile("model", &session).await, Err(StoreError::Forbidden)));
+            assert!(store.harness_profile("model", &other).await.is_ok());
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'").execute(store.pool()).await?;
+            assert!(matches!(store.harness_profile("model", &other).await, Err(StoreError::Forbidden)));
+            assert!(matches!(store.cancel_trial("model", "first", &other).await, Err(StoreError::Forbidden)));
+            sqlx::raw_sql("UPDATE users SET is_superadmin=1 WHERE id='admin';
+                CREATE TRIGGER reject_trial BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event' LIKE 'harness.%'
+                BEGIN SELECT RAISE(ABORT,'interrupt'); END;").execute(store.pool()).await?;
+            assert!(matches!(store.cancel_trial("model", "first", &other).await, Err(StoreError::Database(_))));
+            assert!(matches!(store.start_trial("critic", "second", &other, "{}", None).await, Err(StoreError::Database(_))));
+            assert!(store.trial_active("first").await?);
+            assert!(!store.trial_active("second").await?);
+            assert!(store.harness_adaptation_reports("critic", Some(&other)).await?.items.is_empty());
+            sqlx::query("DROP TRIGGER reject_trial").execute(store.pool()).await?;
+            store.cancel_trial("model", "first", &other).await
+        }).await?;
+        store.finish_trial("first", "failed", None, 0, "{}").await?;
+        assert_eq!(
+            store.harness_adaptation_report("first").await?.status,
+            "cancelled"
+        );
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn trials_reserve_capacity_and_cancel_before_late_publication() -> Result<(), StoreError>
     {
         let (store, path) = dispatch_fixture().await?;
+        let session = trigger_admin(&store).await?;
+        with_request_actor("admin".into(), async {
         ready_worker(&store, "worker", 1).await;
         store
             .set_repository_models("acme", "api", "model", None, "admin")
@@ -13482,26 +13544,27 @@ mod tests {
                 .await?;
             assert!(store.claim_agent().await?.is_none());
             assert!(matches!(
-                store.start_trial("model", "first", "admin", "{}").await,
+                store.start_trial("model", "first", &session, "{}", None).await,
                 Err(StoreError::InvalidTransition(_))
             ));
         }
         isolated_worker(&store, "worker").await;
-        store.start_trial("model", "first", "admin", "{}").await?;
+        let (_, revision) = store.harness_profile("model", &session).await?;
+        store.start_trial("model", "first", &session, "{}", Some(&revision)).await?;
         assert!(store.claim_agent().await?.is_none());
         assert!(store
-            .start_trial("critic", "second", "admin", "{}")
+            .start_trial("critic", "second", &session, "{}", None)
             .await
             .is_err());
         assert!(store
-            .override_harness("model", "jewel-native@1", "admin")
+            .override_harness("model", "jewel-native@1", &session, None)
             .await
             .is_err());
         assert!(store
-            .cancel_trial("critic", "first", "admin")
+            .cancel_trial("critic", "first", &session)
             .await
             .is_err());
-        store.cancel_trial("model", "first", "admin").await?;
+        store.cancel_trial("model", "first", &session).await?;
         assert!(!store.trial_active("first").await?);
         store
             .finish_trial("first", "adapted", Some("jewel-native@1"), 95, "{}")
@@ -13511,7 +13574,12 @@ mod tests {
             "cancelled"
         );
         assert_eq!(store.model_profile("model").await?.harness, "minimal@1");
-        store.start_trial("model", "next", "admin", "{}").await?;
+        assert!(matches!(store.start_trial("model", "stale", &session, "{}", Some(&revision)).await, Err(StoreError::InvalidTransition(_))));
+        let (_, fresh) = store.harness_profile("model", &session).await?;
+        assert_ne!(revision, fresh);
+        store.start_trial("model", "next", &session, "{}", Some(&fresh)).await?;
+        Ok::<_, StoreError>(())
+        }).await?;
         store
             .finish_trial("next", "adapted", Some("jewel-native@1"), 95, "{}")
             .await?;
@@ -13532,16 +13600,29 @@ mod tests {
     ) -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         ready_worker(&store, "worker", 2).await;
-        store.start_trial("model", "old", "admin", "{}").await?;
-        assert!(store
-            .start_trial("model", "duplicate", "admin", "{}")
-            .await
-            .is_err());
-        store.trial_progress("old", r#"{"completed":2}"#).await?;
-        sqlx::query("UPDATE harness_trials SET expires=CURRENT_TIMESTAMP")
-            .execute(store.pool())
-            .await?;
-        store.start_trial("model", "new", "admin", "{}").await?;
+        let session = trigger_admin(&store).await?;
+        with_request_actor("admin".into(), async {
+            store
+                .start_trial("model", "old", &session, "{}", None)
+                .await?;
+            assert!(store
+                .start_trial("model", "duplicate", &session, "{}", None)
+                .await
+                .is_err());
+            store.trial_progress("old", r#"{"completed":2}"#).await?;
+            sqlx::query("UPDATE harness_trials SET expires=CURRENT_TIMESTAMP")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(
+                store.cancel_trial("model", "old", &session).await,
+                Err(StoreError::InvalidTransition(_))
+            ));
+            store
+                .start_trial("model", "new", &session, "{}", None)
+                .await?;
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         let old = store.harness_adaptation_report("old").await?;
         assert_eq!(old.status, "interrupted");
         assert_eq!(old.checks, r#"{"completed":2}"#);

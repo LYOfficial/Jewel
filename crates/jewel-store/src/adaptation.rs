@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A benchmark holds one worker slot, never a repository or a business Run.
-use super::{validate_harness_name, Store, StoreError};
+use super::{admin_session, validate_harness_name, ModelProfileRecord, Store, StoreError};
 use serde_json::json;
 use sqlx::SqlitePool;
 
@@ -45,6 +45,18 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     .await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS harness_baselines(model_id TEXT PRIMARY KEY REFERENCES model_profiles(id),
         after_id INTEGER NOT NULL)").execute(pool).await?;
+    // An old plan must not authorize another paid trial after a cancellation,
+    // a same-value reset or an A -> B -> A selection by another administrator.
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS harness_versions(
+        model_id TEXT PRIMARY KEY REFERENCES model_profiles(id) ON DELETE CASCADE, generation TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS harness_selection_version AFTER UPDATE OF harness ON model_profiles BEGIN
+            INSERT INTO harness_versions VALUES(NEW.id,hex(randomblob(16)))
+            ON CONFLICT(model_id) DO UPDATE SET generation=excluded.generation;
+        END;
+        CREATE TRIGGER IF NOT EXISTS harness_trial_version AFTER INSERT ON harness_adaptation_reports BEGIN
+            INSERT INTO harness_versions VALUES(NEW.model_id,hex(randomblob(16)))
+            ON CONFLICT(model_id) DO UPDATE SET generation=excluded.generation;
+        END;").execute(pool).await?;
     sqlx::query("CREATE TRIGGER IF NOT EXISTS reset_harness_baseline AFTER UPDATE OF harness ON model_profiles BEGIN
         INSERT INTO harness_baselines VALUES(NEW.id, (SELECT coalesce(max(id),0) FROM harness_metrics))
         ON CONFLICT(model_id) DO UPDATE SET after_id=excluded.after_id; END").execute(pool).await?;
@@ -112,14 +124,63 @@ impl Store {
         Ok(AdaptationReports { items, health })
     }
 
+    async fn harness_admin(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        model: &str,
+        session: &str,
+    ) -> Result<(String, ModelProfileRecord, String), StoreError> {
+        let actor = admin_session(tx, session).await?;
+        let profile: ModelProfileRecord =
+            sqlx::query_as("SELECT * FROM model_profile_details WHERE id=?")
+                .bind(model)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if profile.revoked_at.is_some() {
+            return Err(StoreError::Forbidden);
+        }
+        let generation: Option<String> =
+            sqlx::query_scalar("SELECT generation FROM harness_versions WHERE model_id=?")
+                .bind(model)
+                .fetch_optional(&mut **tx)
+                .await?;
+        let revision = super::hash_token(
+            &serde_json::to_string(&(model, &profile.harness, generation))
+                .expect("serializable Harness selection"),
+        );
+        Ok((actor, profile, revision))
+    }
+
+    pub async fn harness_profile(
+        &self,
+        model: &str,
+        session: &str,
+    ) -> Result<(ModelProfileRecord, String), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let (_, profile, revision) = Self::harness_admin(&mut tx, model, session).await?;
+        Ok((profile, revision))
+    }
+
+    async fn expire_trials_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ) -> Result<(), StoreError> {
+        // Both statements must see the same deadline, even across a second boundary.
+        let now: String = sqlx::query_scalar("SELECT CURRENT_TIMESTAMP")
+            .fetch_one(&mut **tx)
+            .await?;
+        sqlx::query("UPDATE harness_adaptation_reports SET status=CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'interrupted' END
+            WHERE id IN (SELECT report FROM harness_trials WHERE expires<=?)")
+            .bind(&now).execute(&mut **tx).await?;
+        sqlx::query("DELETE FROM harness_trials WHERE expires<=?")
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
     pub async fn expire_trials(&self) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("UPDATE harness_adaptation_reports SET status=CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'interrupted' END
-            WHERE id IN (SELECT report FROM harness_trials WHERE expires<=CURRENT_TIMESTAMP)")
-            .execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM harness_trials WHERE expires<=CURRENT_TIMESTAMP")
-            .execute(&mut *tx)
-            .await?;
+        Self::expire_trials_in(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -128,20 +189,16 @@ impl Store {
         &self,
         model: &str,
         id: &str,
-        actor: &str,
+        session: &str,
         checks: &str,
+        expected_revision: Option<&str>,
     ) -> Result<String, StoreError> {
-        self.expire_trials().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM personal_model_revocations WHERE model_id=?)",
-        )
-        .bind(model)
-        .fetch_one(&mut *tx)
-        .await?
-        {
-            return Err(StoreError::Forbidden);
+        let (actor, _, revision) = Self::harness_admin(&mut tx, model, session).await?;
+        if expected_revision.is_some_and(|expected| expected != revision) {
+            return Err(StoreError::InvalidTransition("Harness 已更改".into()));
         }
+        Self::expire_trials_in(&mut tx).await?;
         let worker:String=sqlx::query_scalar("SELECT s.id FROM agent_workers_v1 s
             WHERE NOT EXISTS(SELECT 1 FROM harness_trials WHERE model_id=?)
             AND (SELECT coalesce(sum(slots),0) FROM worker_slots)<8
@@ -174,9 +231,16 @@ impl Store {
         Ok(())
     }
 
-    pub async fn cancel_trial(&self, model: &str, id: &str, actor: &str) -> Result<(), StoreError> {
+    pub async fn cancel_trial(
+        &self,
+        model: &str,
+        id: &str,
+        session: &str,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if sqlx::query("UPDATE harness_adaptation_reports SET status='cancelling' WHERE model_id=? AND id=? AND status='running'")
+        let (actor, _, _) = Self::harness_admin(&mut tx, model, session).await?;
+        if sqlx::query("UPDATE harness_adaptation_reports SET status='cancelling' WHERE model_id=? AND id=? AND status='running'
+            AND EXISTS(SELECT 1 FROM harness_trials WHERE report=harness_adaptation_reports.id AND expires>CURRENT_TIMESTAMP)")
             .bind(model).bind(id).execute(&mut *tx).await?.rows_affected()!=1{return Err(StoreError::InvalidTransition("评测已经结束".into()));}
         sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
             .bind(json!({"event":"harness.cancel","actor":actor,"report":id}).to_string())
@@ -231,10 +295,15 @@ impl Store {
         &self,
         model: &str,
         harness: &str,
-        actor: &str,
+        session: &str,
+        expected_revision: Option<&str>,
     ) -> Result<(), StoreError> {
         validate_harness_name(harness)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (actor, _, revision) = Self::harness_admin(&mut tx, model, session).await?;
+        if expected_revision.is_some_and(|expected| expected != revision) {
+            return Err(StoreError::InvalidTransition("Harness 已更改".into()));
+        }
         if sqlx::query("UPDATE model_profiles SET harness=?, adaptation_status='unadapted' WHERE id=?
             AND NOT EXISTS(SELECT 1 FROM personal_model_revocations WHERE model_id=model_profiles.id)
             AND NOT EXISTS(SELECT 1 FROM harness_trials WHERE model_id=? AND expires>CURRENT_TIMESTAMP)")

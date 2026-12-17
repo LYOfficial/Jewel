@@ -142,52 +142,106 @@ fn ceiling() -> u64 {
     config::get().bench.max_cents
 }
 
-pub(super) async fn plan(
-    State(store): State<Store>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, Response> {
-    superadmin_id(&store, &headers).await?;
-    let model = store.active_model_profile(&id).await.map_err(store_error)?;
-    let refs =
-        profiles(&model.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-    Ok(Json(
-        json!({"available":refs,"profiles":refs.iter().take(4).collect::<Vec<_>>(),"cases":CASES,"steps":STEP_LIMIT,"tokens":TOKENS,"max_cents":ceiling()}),
-    ))
+#[derive(Serialize, utoipa::ToSchema)]
+struct HarnessPlan {
+    model_id: String,
+    harness: String,
+    revision: String,
+    available: Vec<String>,
+    profiles: Vec<String>,
+    cases: usize,
+    steps: usize,
+    tokens: u64,
+    max_cents: u64,
 }
 
-#[derive(Deserialize)]
+#[utoipa::path(get, path = "/api/v1/models/{id}/adapt", operation_id = "harness_plan", tag = "Models",
+    responses((status = 200, body = HarnessPlan), (status = 404, description = "Unknown model")))]
+pub(super) async fn plan(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let (model, revision) = store
+        .harness_profile(&id, server_access::admin(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    let refs =
+        profiles(&model.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    Ok(private_json(HarnessPlan {
+        model_id: id,
+        harness: model.harness,
+        revision,
+        profiles: refs.iter().take(4).cloned().collect(),
+        available: refs,
+        cases: CASES,
+        steps: STEP_LIMIT,
+        tokens: TOKENS,
+        max_cents: ceiling(),
+    }))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = HarnessSelection)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Selection {
     harness: String,
+    expected_revision: Option<String>,
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct HarnessSelected {
+    harness: String,
+}
+
+#[utoipa::path(put, path = "/api/v1/models/{id}/harness", operation_id = "select_harness", tag = "Models", request_body = Selection,
+    responses((status = 200, body = HarnessSelected), (status = 400, description = "Unsupported Harness"),
+        (status = 404, description = "Unknown model"), (status = 409, description = "Evaluation active or selection changed"),
+        (status = 413, description = "Body exceeds 4 KiB"), (status = 422, description = "Invalid request")))]
 pub(super) async fn choose(
     State(store): State<Store>,
+    auth: server_access::Session,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(input): Json<Selection>,
-) -> Result<Json<Value>, Response> {
-    let actor = superadmin_id(&store, &headers).await?;
-    let model = store.active_model_profile(&id).await.map_err(store_error)?;
+) -> Result<Response, Response> {
+    let session = server_access::admin(&auth, &headers)?;
+    let (model, revision) = store
+        .harness_profile(&id, session)
+        .await
+        .map_err(store_error)?;
     if !available(&model.model, &input.harness) {
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
     store
-        .override_harness(&id, &input.harness, &actor)
+        .override_harness(
+            &id,
+            &input.harness,
+            session,
+            Some(input.expected_revision.as_deref().unwrap_or(&revision)),
+        )
         .await
         .map_err(store_error)?;
-    Ok(Json(json!({"harness":input.harness})))
+    Ok(private_json(HarnessSelected {
+        harness: input.harness,
+    }))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[schema(as = HarnessOptions)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Options {
     confirm: bool,
+    #[schema(min_items = 1, max_items = 4)]
     profiles: Vec<String>,
+    #[schema(minimum = 1, maximum = 3)]
     repeats: usize,
+    #[schema(maximum = 10000000)]
     cents_per_million: u64,
     max_cents: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_revision: Option<String>,
 }
 
 impl Options {
@@ -217,14 +271,27 @@ impl Options {
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct HarnessStarted {
+    id: String,
+}
+
+#[utoipa::path(post, path = "/api/v1/models/{id}/adapt", operation_id = "start_harness_trial", tag = "Models", request_body = Options,
+    responses((status = 202, body = HarnessStarted), (status = 400, description = "Invalid options or budget"),
+        (status = 404, description = "Unknown model"), (status = 409, description = "Evaluation active, selection changed or no worker"),
+        (status = 413, description = "Body exceeds 4 KiB"), (status = 422, description = "Invalid request")))]
 pub(super) async fn start(
     State(store): State<Store>,
+    auth: server_access::Session,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(options): Json<Options>,
 ) -> Result<Response, Response> {
-    let actor = superadmin_id(&store, &headers).await?;
-    let model = store.active_model_profile(&id).await.map_err(store_error)?;
+    let session = server_access::admin(&auth, &headers)?;
+    let (model, revision) = store
+        .harness_profile(&id, session)
+        .await
+        .map_err(store_error)?;
     if !matches!(model.protocol.as_str(), "openai_compatible" | "anthropic") {
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
@@ -235,10 +302,16 @@ pub(super) async fn start(
     let key = model_key(&store, &id).await.map_err(store_error)?;
     let mut progress = json!({"suite":"jewel-bench@1","model":model.model,"options":options,"estimated_max_cents":estimate,"total":options.total(),"completed":0,"candidates":[]});
     let worker = store
-        .start_trial(&id, &report, &actor, &progress.to_string())
+        .start_trial(
+            &id,
+            &report,
+            session,
+            &progress.to_string(),
+            Some(options.expected_revision.as_deref().unwrap_or(&revision)),
+        )
         .await
         .map_err(store_error)?;
-    let response = Json(json!({"id":report}));
+    let response = private_json(HarnessStarted { id: report.clone() });
     tokio::spawn(async move {
         let token = jewel_gateway::GatewayToken::issue(
             &report,
@@ -306,17 +379,28 @@ pub(super) async fn start(
     Ok((StatusCode::ACCEPTED, response).into_response())
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct HarnessCancelling {
+    status: &'static str,
+}
+
+#[utoipa::path(post, path = "/api/v1/models/{id}/adapt/{report}/cancel", operation_id = "cancel_harness_trial", tag = "Models",
+    responses((status = 200, body = HarnessCancelling), (status = 404, description = "Unknown model"),
+        (status = 409, description = "Trial not active on this model")))]
 pub(super) async fn cancel(
     State(store): State<Store>,
+    auth: server_access::Session,
     Path((id, report)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Response> {
-    let actor = superadmin_id(&store, &headers).await?;
+) -> Result<Response, Response> {
+    let session = server_access::admin(&auth, &headers)?;
     store
-        .cancel_trial(&id, &report, &actor)
+        .cancel_trial(&id, &report, session)
         .await
         .map_err(store_error)?;
-    Ok(Json(json!({"status":"cancelling"})))
+    Ok(private_json(HarnessCancelling {
+        status: "cancelling",
+    }))
 }
 
 pub(super) async fn cleanup(store: Store) {
@@ -555,6 +639,7 @@ async fn execute(
     progress: &mut Value,
 ) -> Result<Option<(String, i64)>> {
     progress["stage"] = json!("bench_ssh");
+    ensure!(e.store.trial_active(&e.report).await?, "trial ended");
     let _access = crate::server_revocation::access(worker).context("worker unavailable")?;
     let mut worker = agents::Worker {
         session: node_session_for_server(&e.store, worker)
@@ -572,6 +657,7 @@ async fn execute(
     );
     progress["stage"] = json!("bench_sandbox");
     ensure!(info.agent_sandbox == 1, "agent sandbox unavailable");
+    ensure!(e.store.trial_active(&e.report).await?, "trial ended");
     progress["stage"] = json!("bench_tunnel");
     let listener = TokioListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let port = worker
@@ -587,6 +673,7 @@ async fn execute(
     }));
     progress["stage"] = json!("bench_sandbox");
     worker.open_agent(&e.report, port, false).await?;
+    ensure!(e.store.trial_active(&e.report).await?, "trial ended");
     progress["sandbox"] = json!("bubblewrap");
     progress["stage"] = json!("bench_setup");
     let launched: ExecStartResponse = worker

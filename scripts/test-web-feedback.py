@@ -691,6 +691,127 @@ def check_administration(page, directory, admin):
     expect(form).to_have_count(0)
     expect(page.get_by_role('alert').filter(has_text=m['superAdministratorAccessRequired'])).to_be_visible()
     print('Gateway limit: three locales, validation, stale edit, lost receipt, zero cap, disable and denial OK')
+    check_harness_panel(page, admin, model)
+
+
+def check_harness_panel(page, admin, model):
+    api = fixture['api']
+    base = api.__globals__['base'] + '/api/v1/'
+    path = f'models/{model}'
+    plan_url, reports = base + path + '/adapt', base + path + '/adaptation-reports'
+    plan = api(path+'/adapt', token=admin)
+    current = plan['harness']
+    other = next(v for v in plan['available'] if v != current)
+    m = messages['zh-CN']
+    picker = page.locator('select:has(option[value="zh-TW"])')
+    card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='usage-fixture', exact=True))
+    opener = card.get_by_role('button', name=m['evaluateOrSwitchHarness'])
+    form = card.get_by_role('form', name=m['evaluateOrSwitchHarness'])
+    for status, value in [(200, dict(plan, model_id='other')), (200, dict(plan, revision='stale')),
+                          (200, dict(plan, profiles=['bad'])), (202, plan)]:
+        page.route(plan_url, lambda r, *, code=status, body=value: r.fulfill(status=code, json=body), times=1)
+        with page.expect_response(plan_url):
+            opener.click()
+        expect(form).to_have_count(0)
+        expect(opener).to_be_enabled()
+    opener.click()
+    choice = form.get_by_role('combobox').last
+    choice.select_option(other)
+    switch = form.get_by_role('button', name=m['switchAndMarkAsUnevaluated'])
+    url = base + path + '/harness'
+    page.route(url, lambda r: r.fulfill(response=r.fetch(), json={'harness': current}), times=1)
+    with page.expect_response(url) as response:
+        switch.click()
+    assert response.value.status == 200
+    assert response.value.request.post_data_json == dict(harness=other, expected_revision=plan['revision'])
+    expect(card.get_by_text(m['harnessRefresh'], exact=True)).to_be_visible()
+    expect(switch).to_be_disabled()
+    assert api(path+'/adapt', token=admin)['harness'] == other
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        picker.select_option(locale)
+        expect(card.get_by_text(messages[locale]['harnessRefresh'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    refresh = card.get_by_role('button', name=m['refresh'], exact=True)
+    bad = api(path+'/adaptation-reports', token=admin)
+    page.route(reports, lambda r: r.fulfill(json=dict(bad, health=None)), times=1)
+    with page.expect_response(reports):
+        refresh.click()
+    expect(refresh).to_be_enabled()
+    expect(choice).to_be_disabled()
+    refresh.click()
+    expect(refresh).to_have_count(0)
+    expect(choice).to_have_value(other)
+    expect(switch).to_be_disabled()
+    choice.select_option(current)
+    with page.expect_response(url) as result:
+        switch.click()
+    assert result.value.status == 200
+    expect(form).to_have_count(0)
+    assert api(path+'/adapt', token=admin)['harness'] == current
+
+    # Inject broken report envelopes and damaged nested JSON, not external provider calls.
+    checks = dict(suite='jewel-bench@1', model='demo', total=8, completed=0, candidates=[])
+    row = dict(id=str(uuid4()), model_id=model, selected_harness=current, status='failed', score=0,
+               created_at='2026-01-01 00:00:00', checks=json.dumps(checks))
+    # The previous override also refreshes history. Keep this response active
+    # through navigation so that a late read cannot consume a one-shot route.
+    def wrong_model(route):
+        route.fulfill(json=dict(bad, items=[dict(row, model_id='other')]))
+    page.route(reports, wrong_model)
+    page.reload()
+    retry = card.get_by_role('button', name=m['couldNotLoadReportsRetry'])
+    expect(retry).to_be_visible()
+    expect(opener).to_be_disabled()
+    page.unroute(reports, wrong_model)
+    page.route(reports, lambda r: r.fulfill(status=202, json=bad), times=1)
+    with page.expect_response(reports):
+        retry.click()
+    broken = dict(row, checks=json.dumps(dict(checks, candidates=[None])))
+    page.route(reports, lambda r: r.fulfill(json=dict(bad, items=[broken])), times=1)
+    retry.click()
+    expect(card.get_by_text(m['cannotReadReport'], exact=True)).to_be_visible()
+    expect(card.get_by_role('button', name=m['retestOrSwitchHarness'])).to_be_enabled()
+    page.route(reports, lambda r: r.fulfill(json=dict(bad, items=[dict(row, status='running')])))
+    page.reload()
+    cancel = card.get_by_role('button', name=m['cancelEvaluation'])
+    cancel_url = plan_url+'/'+row['id']+'/cancel'
+    page.route(cancel_url, lambda r: r.fulfill(json={'status': 'cancelled'}), times=1)
+    cancel.click()
+    expect(card.get_by_text(m['harnessRefresh'])).to_be_visible()
+    expect(cancel).to_be_disabled()
+    page.unroute(reports)
+    refresh.click()
+    expect(cancel).to_have_count(0)
+    expect(choice).to_be_enabled()
+
+    # Only expose the start button in this browser; no trial reaches the provider.
+    bootstrap = base + 'bootstrap'
+    def worker_preview(route):
+        data = route.fetch().json()
+        data['servers'].append(dict(id=str(uuid4()), name='harness-preview', host='fixture.invalid', port=22,
+                                    role='worker', user='runner', region='', status='ready', host_key_confirmed=1,
+                                    labels='[]', capacity=1, host_key_fingerprint='fixture',
+                                    last_probe=dict(node=dict(os='linux', arch='x86_64', agent_sandbox=1))))
+        route.fulfill(json=data)
+    page.route(bootstrap, worker_preview)
+    page.reload()
+    opener.click()
+    start = form.get_by_role('button', name=m['confirmCostAndStart'])
+    latest = api(path+'/adapt', token=admin)
+    assert latest['harness'] == current and latest['revision'] != plan['revision']
+    for status, reply in [(200, dict(id=str(uuid4()))), (202, dict(id='invalid'))]:
+        form.get_by_role('spinbutton').first.fill('0')
+        page.route(plan_url, lambda r, *, code=status, body=reply: r.fulfill(status=code, json=body), times=1)
+        with page.expect_response(plan_url) as result:
+            start.click()
+        assert result.value.request.post_data_json['expected_revision'] == latest['revision']
+        expect(card.get_by_text(m['harnessRefresh'])).to_be_visible()
+        expect(start).to_be_disabled()
+        refresh.click()
+        expect(refresh).to_have_count(0)
+    page.unroute(bootstrap, worker_preview)
+    assert not api(path+'/adaptation-reports', token=admin)['items']
+    print('Harness: three locales, model binding, stale plan, lost override, report isolation and start/cancel recovery OK')
 
 
 def check_quick_search(page, admin):

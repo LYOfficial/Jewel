@@ -279,6 +279,7 @@
   "toolParsingFailuresExceedConsiderRetesting": "Tool parsing failures exceed 10%. Consider retesting.",
   "retestAndCheckTheModelAndProfile": "Retest and check the model and profile versions.",
   "couldNotLoadReportsRetry": "Could not load reports. Retry",
+  "harnessRefresh": "The change could not be confirmed. Refresh to check the latest report and current Harness.",
   "pastReports": "Past reports ·",
   "cancellingLabel": "Cancelling…",
   "cancelEvaluation": "Cancel evaluation",

@@ -341,8 +341,8 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     call(url, dict(coder_choice=private), 409, token=alice)
     for capability in ('tools', 'streaming', 'vision', 'parallel', 'reasoning', 'context'):
         call(f'models/{private}/probe', dict(capability=capability), 403)
-    api(f'models/{private}/adapt', token=admin, status=403)
-    api(f'models/{private}/harness', dict(harness='minimal@1'), admin, 403, method='PUT')
+    call(f'models/{private}/adapt', status=403)
+    call(f'models/{private}/harness', dict(harness='minimal@1'), status=403, method='PUT')
     assert call(f'models/{private}/adaptation-reports')['items'] == []
     assert call(f'models/{private}/usage') == dict(items=[], harness=[])
     for token in (static, alice):
@@ -360,6 +360,49 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     team = call('repositories/team/choice/coding-options')['items']
     assert [m['name'] for m in team] == ['repo', 'org', 'local']
     print('Models: personal isolation, scope order, privileged binding, stale preview and pinned roles OK')
+
+
+def check_harness(call, directory, admin, alice, model):
+    base = f'models/{model}'
+    plan, switch, cancel = base+'/adapt', base+'/harness', base+'/adapt/missing/cancel'
+    current = call(plan)
+    assert current['model_id'] == model and current['profiles'] == current['available'][:4]
+    assert (current['cases'], current['steps'], current['tokens']) == (8, 6, 20000)
+    old = current['harness']
+    new = next(h for h in current['available'] if h != old)
+    assert re.fullmatch('[a-f0-9]{64}', current['revision'])
+    options = dict(confirm=True, profiles=[new], repeats=1, cents_per_million=0, max_cents=0, expected_revision=current['revision'])
+    selection = dict(harness=new, expected_revision=current['revision'])
+    for token, status in [(None, 401), (alice, 403), (fixture['STATIC'], 403)]:
+        call(plan, status=status, token=token)
+        call(plan, options, status, token=token)
+        call(switch, selection, status, token=token, method='PUT')
+        call(cancel, status=status, token=token, method='POST')
+    call('models/missing/adapt', status=404)
+    for path, data, method in [(plan, options, 'POST'), (switch, selection, 'PUT')]:
+        api(path, dict(data, expected_revision='x'*4096), admin, 413, method=method)
+        api(path, dict(data, extra=False), admin, 422, method=method)
+    call(plan, dict(options, confirm=False), 400)
+    call(plan, dict(options, cents_per_million=1), 400)
+    call(plan, options, 409)  # no ready SSH worker in this fixture
+    call(cancel, status=409, method='POST')
+    call(switch, dict(selection, harness='unknown@1'), 400, method='PUT')
+    with closing(sqlite3.connect(directory/'jewel.db')) as db, db:
+        db.execute("""CREATE TRIGGER reject_selection BEFORE INSERT ON audit_log
+                    WHEN NEW.event->>'$.event'='harness.override' BEGIN SELECT RAISE(ABORT,'interrupt'); END""")
+        api(switch, selection, admin, 500, method='PUT')
+        assert call(plan) == current
+        db.execute('DROP TRIGGER reject_selection')
+    assert call(switch, selection, method='PUT') == dict(harness=new)
+    assert call(plan)['harness'] == new
+    call(switch, selection, 409, method='PUT')
+    call(plan, options, 409)
+    assert call(switch, dict(harness=old), method='PUT') == dict(harness=old)
+    restored = call(plan)
+    assert restored['harness'] == old and restored['revision'] != current['revision']
+    call(switch, selection, 409, method='PUT')
+    assert call(plan) == restored
+    print('Harness: admin-only plan, no-worker denial, ABA, limits and audit rollback OK')
 
 
 def check_budget(call, directory, admin, alice, model, run, extra_secrets):
@@ -1776,6 +1819,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
         assert report['result'] == 'unavailable' and report['capability'] == 'tools'
         call(probe, dict(capability='streaming'), 429)
         call(probe, dict(capability='context'), 429)
+    check_harness(call, directory, admin, fresh, model)
     call(code + 'models', dict(coder=model), method='PUT')
     models = call(code + 'models')['items']
     task = call('tasks', project, 201)

@@ -1133,6 +1133,7 @@ timed=$(api_curl -fsS -H 'content-type: application/json' \
 clock_api="$BASE_URL/api/v1/jobs/$(printf '%s' "$timed" | json_field '["items"][0]["id"]')"
 blocked_api="$BASE_URL/api/v1/jobs/$(printf '%s' "$timed" | json_field '["items"][1]["id"]')"
 bench_api="$BASE_URL/api/v1/models/$model_id"
+printf '%s\n' "$session" | python3 scripts/test-harness-control.py "$BASE_URL" "$model_id"
 bench_plan=$(curl -fsS -H "Authorization: Bearer $session" "$bench_api/adapt")
 bench_request=$(printf '%s' "$bench_plan" | python3 -c 'import json,sys
 profiles=json.load(sys.stdin)["profiles"]

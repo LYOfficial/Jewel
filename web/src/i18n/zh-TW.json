@@ -279,6 +279,7 @@
   "toolParsingFailuresExceedConsiderRetesting": "工具解析失敗率超過 10%，建議複測。",
   "retestAndCheckTheModelAndProfile": "建議重新評測並核對模型和檔案版本。",
   "couldNotLoadReportsRetry": "報告讀取失敗，重試",
+  "harnessRefresh": "評測或切換結果尚未確認。請重新整理以核對最新報告與目前的 Harness。",
   "pastReports": "歷史報告 ·",
   "cancellingLabel": "正在取消…",
   "cancelEvaluation": "取消評測",

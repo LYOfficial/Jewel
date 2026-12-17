@@ -15,7 +15,9 @@ ARTIFACTS = {'upload': ('/api/v1/jobs/{id}/artifacts', 'post'),
              'download': ('/api/v1/jobs/{id}/artifacts/{digest}', 'get')}
 EXECUTION = {'execute': ('/api/v1/jobs/{id}/execute', 'post')}
 WORKSPACE = {name: ('/api/v1/runs/{id}/takeover/' + name, 'post') for name in ('list', 'file', 'commit')}
-ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS | EXECUTION | WORKSPACE
+HARNESS = {'adapt': ('/api/v1/models/{id}/adapt', 'post'),
+           'cancel-trial': ('/api/v1/models/{id}/adapt/{report}/cancel', 'post')}
+ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS | EXECUTION | WORKSPACE | HARNESS
 
 
 class RemoteContract:
@@ -42,16 +44,17 @@ class RemoteContract:
             if issue:
                 raise AssertionError((name, status, list(issue.path), list(issue.schema_path)))
 
-        if name not in ('probe', 'download'):
+        if name not in ('probe', 'download', 'cancel-trial'):
             validate(op['requestBody'], body)
         response = op['responses'][str(status)]
         if status in (200, 202):
             validate(response, result)
-            if status == 200 or result['status'] == 200:
+            if status == 200 or name == 'adapt' or result['status'] == 200:
                 self.successes.add((name, status))
 
     def require(self, names, streamed=False):
         if self.enabled:
-            required = {(name, 202 if streamed and name in ('install-node', 'node-update') else 200) for name in names}
+            accepted = {'adapt'} | ({'install-node', 'node-update'} if streamed else set())
+            required = {(name, 202 if name in accepted else 200) for name in names}
             assert required <= self.successes, required - self.successes
             print('OpenAPI live receipts:', sorted(self.successes), file=sys.stderr)

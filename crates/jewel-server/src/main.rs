@@ -269,18 +269,6 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/checkpoints/history",
             get(list_run_checkpoints),
         )
-        .route(
-            "/api/v1/models/{id}/adapt",
-            get(adaptation::plan).post(adaptation::start),
-        )
-        .route(
-            "/api/v1/models/{id}/adapt/{report}/cancel",
-            post(adaptation::cancel),
-        )
-        .route(
-            "/api/v1/models/{id}/harness",
-            axum::routing::put(adaptation::choose),
-        )
         .route("/api/v1/models/{id}/chat", post(model_chat))
         .route("/api/v1/deployments", post(create_deployment))
         .route(

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useCallback, useEffect, useState } from "react";
-import { asError, useFeedback, useLanguage } from "../i18n";
+import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { useRefresh } from "./Inbox";
 import type { Api, Server } from "./JewelApp";
 import { Chip } from "./RunShared";
 import { NodeDisk, type DiskSample } from "./NodeDisk";
+import { sshFingerprint } from "./sshFingerprint";
 
 type Sample = DiskSample & {
   id: number;
@@ -18,6 +19,32 @@ type Sample = DiskSample & {
 type History = { items: Sample[]; interval_seconds: number };
 
 type Rotation = { phase: "ready" | "staging" | "retiring" | "completed"; previous: string; next: string | null };
+
+function matchesRotation(result: Rotation, expected?: Rotation) {
+  if (!sshFingerprint(result?.previous)) return false;
+  if (!expected && result.phase === "ready") return result.next === null;
+  if (!sshFingerprint(result.next) || result.previous === result.next) return false;
+  return expected
+    ? result.phase === "completed" &&
+        result.previous === expected.previous &&
+        (expected.next === null || result.next === expected.next)
+    : result.phase === "staging" || result.phase === "retiring";
+}
+
+// A lost response can follow a committed remote edit. Only a fresh check may
+// provide the fingerprints for another attempt.
+function keyError(reason: unknown, applying: boolean) {
+  if (reason instanceof ApiError && typeof reason.code === "string" && reason.code) {
+    if (reason.status === 403 && applying) return new Error("key_receipt_denied");
+    if (
+      (reason.status >= 400 && reason.status < 500 && reason.status !== 408) ||
+      reason.code === "rotation_pending" ||
+      reason.code === "revoke_connection"
+    )
+      return reason;
+  }
+  return new Error(applying ? "key_receipt_unknown" : "key_check_invalid");
+}
 
 export function KeyRotation({
   api,
@@ -35,6 +62,7 @@ export function KeyRotation({
   const [action, setAction] = useState<"check" | "apply">();
   const [error, setError] = useFeedback();
   async function request(expected?: Rotation) {
+    if (disabled || action) return;
     const host = `${server.user}@${server.host}:${server.port}`;
     if (expected && !window.confirm(tr("confirmRotation", host, expected.previous))) return;
     const data = expected
@@ -45,14 +73,15 @@ export function KeyRotation({
     setError("");
     setState(undefined);
     try {
-      setState(
-        await api<Rotation>(`/api/v1/servers/${encodeURIComponent(server.id)}/key-rotation`, {
-          method: "POST",
-          body: JSON.stringify(data),
-        }),
-      );
+      const result = await api<Rotation>(`/api/v1/servers/${encodeURIComponent(server.id)}/key-rotation`, {
+        method: "POST",
+        body: JSON.stringify(data),
+        signal: AbortSignal.timeout(expected ? 150000 : 15000),
+      });
+      if (!matchesRotation(result, expected)) throw new Error();
+      setState(result);
     } catch (e) {
-      setError(asError(e));
+      setError(keyError(e, !!expected));
     } finally {
       setAction(undefined);
       onBusy(false);
@@ -128,29 +157,44 @@ export function OffboardServer({
     setError("");
   }
   async function request(expected?: OffboardPreview) {
-    if (disabled || (expected && name !== server.name)) return;
+    if (disabled || action || (expected && name !== server.name)) return;
     onBusy(true);
     clear();
     setAction(expected ? "apply" : "check");
     const path = `/api/v1/servers/${encodeURIComponent(server.id)}/revoke`;
     try {
       if (!expected) {
-        const next = await api<OffboardPreview>(path, { method: "POST", body: JSON.stringify({ action: "check" }) });
+        const next = await api<OffboardPreview>(path, {
+          method: "POST",
+          body: JSON.stringify({ action: "check" }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (
+          !sshFingerprint(next?.host_key) ||
+          !sshFingerprint(next.key) ||
+          next.host_key === next.key ||
+          typeof next.pending !== "boolean" ||
+          !Number.isSafeInteger(next.archives) ||
+          next.archives < 0
+        )
+          throw new Error();
         if (next.host_key !== server.host_key_fingerprint || next.pending !== pending) {
           onResult(false);
-          throw new Error("revoke_changed");
+          throw new ApiError("revoke_changed", 409);
         }
-        setPreview(next);
+        const { host_key, key, pending: resuming, archives } = next;
+        setPreview({ host_key, key, pending: resuming, archives });
       } else {
         const result = await api<{ phase: string; key: string }>(path, {
           method: "POST",
           body: JSON.stringify({ action: "apply", confirm: true, expected }),
+          signal: AbortSignal.timeout(60000),
         });
-        if (result.phase !== "revoked" || result.key !== expected.key) throw new Error("revoke_changed");
+        if (result?.phase !== "revoked" || result.key !== expected.key) throw new Error();
         onResult(true);
       }
     } catch (e) {
-      setError(asError(e));
+      setError(keyError(e, !!expected));
       if (expected) onResult(false);
     } finally {
       setAction(undefined);

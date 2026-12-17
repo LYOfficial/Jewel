@@ -6,6 +6,7 @@ import { ApiError, asError, MessageError, useErrorText, useLanguage } from "../i
 import type { Api, DataState, FormModalName, FormPayload } from "./JewelApp";
 import { PageBoundary } from "./PageBoundary";
 import { Field } from "./RunShared";
+import { sshFingerprint } from "./sshFingerprint";
 import { useResource } from "./useResource";
 
 const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
@@ -119,7 +120,7 @@ export default function FormModal({
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
           body: JSON.stringify({ name: values.name, host: values.host, port: values.port }),
         });
-        if (typeof response?.fingerprint !== "string" || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(response.fingerprint)) {
+        if (!sshFingerprint(response?.fingerprint)) {
           setIdentityError(new MessageError("cannotReadServerIdentity"));
           return;
         }

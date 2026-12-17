@@ -3,6 +3,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
+import { sshFingerprint } from "./sshFingerprint";
 
 type Key = { id: string; title: string; fingerprint: string; public_key: string };
 type Props = {
@@ -16,8 +17,7 @@ function validKey(key: Key) {
     /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(key.id) &&
     typeof key.title === "string" &&
     key.title.length > 0 &&
-    typeof key.fingerprint === "string" &&
-    /^SHA256:[A-Za-z0-9+/]{43}$/.test(key.fingerprint) &&
+    sshFingerprint(key.fingerprint) &&
     typeof key.public_key === "string" &&
     key.public_key.length > 0
   );

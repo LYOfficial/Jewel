@@ -993,6 +993,12 @@ confirmation returns 409. Monitor `jewel_servers_key_rotations_pending` and
 inspect `server.rotate_key` transitions and `server.key_edit` authorizations
 in the audit log. No automatic retry runs after an interruption.
 
+The browser waits up to 15 seconds for a key preview, 150 seconds for rotation
+and 60 seconds for removal. A preview with invalid fingerprints, an inconsistent
+phase or an invalid archive count cannot be confirmed. If the write times out
+or the returned fingerprints do not match, refresh the server pool and request
+a new preview. A missing response does not establish that the old key still works.
+
 If sign-out, session expiry or an access change interrupts rotation or removal,
 sign in again with sufficient rights and repeat the preview. The last committed
 phase is retained. A 403 alone cannot tell you whether an earlier remote edit

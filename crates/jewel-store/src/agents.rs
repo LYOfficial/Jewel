@@ -48,12 +48,25 @@ impl RunChecks<'_> {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TakeoverPreview {
     pub state: String,
+    /// Always returned. Pre-version clients may omit this on confirmation.
+    #[serde(default, deserialize_with = "preview_version")]
+    #[schema(value_type = i64, required = false, minimum = 0)]
+    pub state_version: Option<i64>,
     pub return_state: RunState,
     pub rework_count: i64,
     pub attempt: Option<String>,
     pub previous_lease: Option<String>,
+}
+
+fn preview_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    let version: i64 = serde::Deserialize::deserialize(d)?;
+    if version < 0 {
+        return Err(serde::de::Error::custom("negative run version"));
+    }
+    Ok(Some(version))
 }
 
 // Project the same outcome before and after the pause_agent trigger runs.
@@ -68,6 +81,25 @@ fn return_target(phase: Option<&str>) -> Result<(RunState, Option<&'static str>)
 }
 
 impl TakeoverPreview {
+    pub fn provided<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        serde::Deserialize::deserialize(d).map(Some)
+    }
+
+    pub(super) async fn verify(
+        &self,
+        db: &mut SqliteConnection,
+        run: &str,
+    ) -> Result<(), StoreError> {
+        let mut current = Self::read(db, run).await?.ok_or(StoreError::Conflict)?;
+        if self.state_version.is_none() {
+            current.state_version = None;
+        }
+        if &current != self {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
     pub(super) async fn read(
         db: &mut SqliteConnection,
         run: &str,
@@ -75,12 +107,13 @@ impl TakeoverPreview {
         #[derive(sqlx::FromRow)]
         struct Row {
             state: String,
+            state_version: i64,
             phase: Option<String>,
             rework_count: i64,
             attempt: Option<String>,
             previous_lease: Option<String>,
         }
-        let row = sqlx::query_as::<_, Row>("SELECT r.state,r.rework_count,a.phase,
+        let row = sqlx::query_as::<_, Row>("SELECT r.state,r.state_version,r.rework_count,a.phase,
             CASE WHEN a.phase='running' THEN a.attempt END AS attempt,
             (SELECT id FROM run_takeovers WHERE run_id=r.id ORDER BY rowid DESC LIMIT 1) AS previous_lease
             FROM runs r LEFT JOIN agent_return_phases a ON a.run_id=r.id WHERE r.id=?")
@@ -90,6 +123,7 @@ impl TakeoverPreview {
         };
         Ok(Some(Self {
             state: row.state,
+            state_version: Some(row.state_version),
             return_state,
             rework_count: row.rework_count,
             attempt: row.attempt,
@@ -216,7 +250,10 @@ pub struct PublicationSnapshot<'a> {
 impl Store {
     /// Only trust the dispatch binding and the two events written together by
     /// resolve_publication. A branch name or a user-supplied PR body is not evidence.
-    pub async fn pull_publication(&self, pr: &str) -> Result<Option<PullPublication>, StoreError> {
+    pub(super) async fn pull_publication_in(
+        db: &mut SqliteConnection,
+        pr: &str,
+    ) -> Result<Option<PullPublication>, StoreError> {
         let pair: Option<(String, String, String)> = sqlx::query_as(
             "SELECT d.run_id,e.message,c.message FROM agent_dispatch d
              JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
@@ -227,7 +264,7 @@ impl Store {
              WHERE d.pr_id=? ORDER BY e.sequence DESC LIMIT 1",
         )
         .bind(pr)
-        .fetch_optional(&self.pool)
+        .fetch_optional(db)
         .await?;
         let Some((run, published, checkpoint)) = pair else {
             return Ok(None);
@@ -257,6 +294,14 @@ impl Store {
             source_oid: source_oid.into(),
             checkpoint: checkpoint.into(),
         }))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn pull_publication(
+        &self,
+        pr: &str,
+    ) -> Result<Option<PullPublication>, StoreError> {
+        Self::pull_publication_in(&mut *self.pool.acquire().await?, pr).await
     }
 
     #[cfg(test)]
@@ -896,11 +941,19 @@ impl Store {
         Ok(())
     }
 
-    pub async fn can_resume_run(&self, run: &str) -> Result<bool, StoreError> {
+    #[cfg(test)]
+    pub(super) async fn can_resume_run(&self, run: &str) -> Result<bool, StoreError> {
+        Self::can_resume_in(&mut *self.pool.acquire().await?, run).await
+    }
+
+    pub(super) async fn can_resume_in(
+        db: &mut SqliteConnection,
+        run: &str,
+    ) -> Result<bool, StoreError> {
         Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs r LEFT JOIN agent_return_phases a ON a.run_id=r.id
             WHERE r.id=? AND r.state='Paused' AND (a.phase IS NULL OR a.phase IN ('paused','paused_review'))
             AND NOT EXISTS(SELECT 1 FROM run_takeovers WHERE run_id=r.id AND status='active' AND expires_at>CURRENT_TIMESTAMP))")
-            .bind(run).fetch_one(&self.pool).await?)
+            .bind(run).fetch_one(db).await?)
     }
 
     /// A previous worker may still be draining its pipes. Invalidate its phase

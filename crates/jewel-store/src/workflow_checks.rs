@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Advisory PR checks and independently subscribed post-merge workflow runs.
-use super::{audit_actor, CreateJobInput, JobRecord, Store, StoreError};
+use super::{audit_actor, job_control::Operator, CreateJobInput, JobRecord, Store, StoreError};
 use serde::Serialize;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
@@ -224,7 +224,7 @@ pub struct CheckSource {
     pub merge: Option<MergeCheck>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct CheckRun {
     pub id: String,
     pub title: String,
@@ -240,7 +240,7 @@ macro_rules! manual_runs {
     WHERE p.id=?1 AND p.state='open' AND p.imported_at IS NULL AND p.source_branch NOT GLOB 'agent/*' ", $suffix) };
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct WorkflowCheck {
     pub job_id: String,
     pub run_id: String,
@@ -249,6 +249,18 @@ pub struct WorkflowCheck {
     pub state: String,
     pub attempts: i64,
     pub finished_at: Option<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct CheckSnapshot {
+    pub dispatch: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<CheckRun>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<super::pr_watches::Watch>)]
+    pub watch: Option<Option<super::pr_watches::Watch>>,
+    pub discovery_pending: bool,
+    pub items: Vec<WorkflowCheck>,
 }
 
 impl CheckSource {
@@ -509,16 +521,35 @@ impl Store {
         Ok(())
     }
 
+    pub(super) async fn check_pr_reader(
+        tx: &mut Transaction<'_, Sqlite>,
+        pr: &str,
+        session: Option<&str>,
+    ) -> Result<Operator, StoreError> {
+        let operator = Operator::resolve(tx, session).await?;
+        if let Some(user) = operator.member() {
+            sqlx::query("SELECT 1 FROM forge_pulls p JOIN users u ON u.username=p.repository_owner
+                WHERE p.id=? AND u.id=? AND NOT EXISTS(SELECT 1 FROM organizations WHERE slug=u.username)")
+                .bind(pr).bind(user).fetch_optional(&mut **tx).await?.ok_or(StoreError::Forbidden)?;
+        } else {
+            sqlx::query("SELECT 1 FROM pull_requests WHERE id=?")
+                .bind(pr)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        }
+        Ok(operator)
+    }
+
     /// Advisory only. Enqueue repeats both checks under its write lock.
-    pub async fn workflow_check_access(
-        &self,
+    async fn workflow_check_access(
+        tx: &mut Transaction<'_, Sqlite>,
         pr: &str,
         member: Option<&str>,
         human: bool,
         results_only: bool,
     ) -> Result<(&'static str, Vec<CheckRun>), StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let Some(run) = Self::pr_run(&mut tx, pr).await? else {
+        let Some(run) = Self::pr_run(tx, pr).await? else {
             if !human {
                 return Ok(("unlinked", vec![]));
             }
@@ -527,7 +558,7 @@ impl Store {
             ))
             .bind(pr)
             .bind(if results_only { 1 } else { 50 })
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await?;
             let Some(first) = runs.first() else {
                 return Ok(("unlinked", vec![]));
@@ -535,8 +566,7 @@ impl Store {
             // All options belong to the same repository; worker grants are
             // per user/server, never per individual Run.
             if let Some(user) = member {
-                match super::server_access::check_run_server(&mut tx, &first.id, user, None, false)
-                    .await
+                match super::server_access::check_run_server(tx, &first.id, user, None, false).await
                 {
                     Err(StoreError::Forbidden) => return Ok(("forbidden", vec![])),
                     result => result?,
@@ -548,8 +578,7 @@ impl Store {
             return Ok(("select_run", runs));
         };
         if let Some(user) = member {
-            match super::server_access::check_run_server(&mut tx, &run.id, user, None, false).await
-            {
+            match super::server_access::check_run_server(tx, &run.id, user, None, false).await {
                 Err(StoreError::Forbidden) => return Ok(("forbidden", vec![])),
                 result => result?,
             }
@@ -559,15 +588,45 @@ impl Store {
 
     pub async fn workflow_checks(
         &self,
-        pr: &str,
+        snapshot: &super::PullRequestRecord,
         source: &str,
         target: &str,
-        member: Option<&str>,
-    ) -> Result<(Vec<WorkflowCheck>, bool), StoreError> {
+        session: Option<&str>,
+        results_only: bool,
+    ) -> Result<CheckSnapshot, StoreError> {
         // Read both sides of the handoff from one snapshot. A poll must not
         // see the old empty job list and then miss the just-consumed event.
         let mut tx = self.pool.begin().await?;
-        let pending = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_checks e
+        let pr = &snapshot.id;
+        let operator = Self::check_pr_reader(&mut tx, pr, session).await?;
+        let member = operator.member();
+        // Git discovery can take time. Never attach its results to an edited or closed PR.
+        sqlx::query(
+            "SELECT 1 FROM pull_requests WHERE id=? AND repository_id=? AND edit_revision=?
+            AND state=? AND source_branch=? AND target_branch=?",
+        )
+        .bind(pr)
+        .bind(&snapshot.repository_id)
+        .bind(snapshot.edit_revision)
+        .bind(&snapshot.state)
+        .bind(&snapshot.source_branch)
+        .bind(&snapshot.target_branch)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::PullRequestChanged)?;
+        let open = snapshot.state == "open";
+        let (dispatch, runs) = if open {
+            Self::workflow_check_access(&mut tx, pr, member, session.is_some(), results_only)
+                .await?
+        } else {
+            ("closed", vec![])
+        };
+        let watch = if dispatch == "select_run" {
+            Some(Self::pr_watch_in(&mut tx, pr).await?)
+        } else {
+            None
+        };
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_checks e
             JOIN agent_dispatch a USING(run_id) WHERE e.pr_id=? AND e.source_oid=? AND e.target_oid=?
             AND (? IS NULL OR (a.delegated_by=? AND EXISTS(SELECT 1 FROM authorized_run_servers g
                 WHERE g.run_id=e.run_id AND g.user_id=a.delegated_by AND g.can_use))))")
@@ -577,7 +636,13 @@ impl Store {
             AND (? IS NULL OR EXISTS(SELECT 1 FROM authorized_jobs a WHERE a.id=j.id AND a.delegated_by=?))
             ORDER BY c.path,c.rowid").bind(pr).bind(source).bind(target).bind(member).bind(member).fetch_all(&mut *tx).await?;
         tx.commit().await?;
-        Ok((checks, pending))
+        Ok(CheckSnapshot {
+            dispatch,
+            runs,
+            watch,
+            discovery_pending: open && pending,
+            items: checks,
+        })
     }
 
     pub(super) async fn is_workflow_check_in(

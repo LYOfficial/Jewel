@@ -1,29 +1,71 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { asError, useFeedback, useLanguage } from "../i18n";
 import { type Origin, attribution } from "./attribution";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { subscribe, type ReplayState } from "./replay";
+import type { Api, PullRequest } from "./JewelApp";
+import { useResource } from "./useResource";
+import { unique, uuid } from "./workflowTriggers";
 
-type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
-type Note = Origin & { kind: string; body: string; created_at: string; detail: string };
-type Pull = Origin & {
+type Note = Origin & {
   id: string;
-  title: string;
+  pull_request_id: string;
+  kind: string;
   body: string;
   created_at: string;
-  state: string;
-  source_branch: string;
-  target_branch: string;
+  detail: string;
 };
-export function HistoricalPull({ api, pr }: { api: Api; pr: Pull }) {
+type History = { pr_id: string; items: Note[] };
+
+function noteDetail(note: Note) {
+  try {
+    const d = JSON.parse(note.detail);
+    if (
+      d &&
+      typeof d === "object" &&
+      !Array.isArray(d) &&
+      (d.state == null || typeof d.state === "string") &&
+      (d.path == null || typeof d.path === "string") &&
+      (d.line == null || Number.isSafeInteger(d.line))
+    )
+      return d as { state?: string; path?: string; line?: number };
+  } catch {
+    // Corrupt provider metadata must not break the route.
+  }
+}
+
+export function HistoricalPull({ api, pr }: { api: Api; pr: PullRequest }) {
   const { tr, term, time } = useLanguage();
-  const [notes, setNotes] = useState<Note[]>();
-  const [error, setError] = useFeedback();
-  useEffect(() => {
-    void api<{ items: Note[] }>(`/api/v1/pull-requests/${pr.id}/history`)
-      .then((r) => setNotes(r.items))
-      .catch((e) => setError(asError(e)));
-  }, [api, pr.id]);
+  const [attempt, retry] = useState(0);
+  const validate = useCallback(
+    (history: History) =>
+      history?.pr_id === pr.id &&
+      Array.isArray(history.items) &&
+      history.items.every(
+        (note) =>
+          uuid(note?.id) &&
+          note.pull_request_id === pr.id &&
+          note.source_provider === pr.source_provider &&
+          note.original_number === pr.original_number &&
+          ["comment", "inline", "review"].includes(note.kind) &&
+          typeof note.body === "string" &&
+          typeof note.created_at === "string" &&
+          typeof note.original_login === "string" &&
+          (note.local_author == null || typeof note.local_author === "string") &&
+          typeof note.detail === "string" &&
+          !!noteDetail(note),
+      ) &&
+      unique(history.items.map((n) => n.id)),
+    [pr.id, pr.source_provider, pr.original_number],
+  );
+  const { value, error } = useResource<History>(
+    api,
+    `/api/v1/pull-requests/${encodeURIComponent(pr.id)}/history`,
+    attempt,
+    15000,
+    validate,
+  );
+  const notes = value?.items;
   return (
     <div className="grid min-w-0 gap-4 break-words text-sm">
       <h1 className="text-2xl font-bold">
@@ -47,12 +89,21 @@ export function HistoricalPull({ api, pr }: { api: Api; pr: Pull }) {
       <section className="j-card grid gap-3 p-[18px]">
         <h2 className="font-bold">{tr("importedCommentsAndReviews")}</h2>
         <p className="text-[var(--muted)]">{tr("forReferenceOnlyTheseReviewsDoNot")}</p>
-        {error && <p role="alert">{error}</p>}
+        {error ? (
+          <div role="alert" className="flex flex-wrap items-center gap-3 text-[var(--bad)]">
+            {error}
+            <button type="button" className="j-btn max-[821px]:min-h-11" onClick={() => retry((n) => n + 1)}>
+              {tr("retry")}
+            </button>
+          </div>
+        ) : (
+          !notes && <p role="status">{tr("loadingHistory")}</p>
+        )}
         {notes?.length === 0 && <p>{tr("noImportedComments")}</p>}
-        {notes?.map((n, i) => {
-          const d = JSON.parse(n.detail);
+        {notes?.map((n) => {
+          const d = noteDetail(n)!;
           return (
-            <div key={i} className="rounded-lg bg-[var(--bg2)] p-3">
+            <div key={n.id} className="min-w-0 rounded-lg bg-[var(--bg2)] p-3 [overflow-wrap:anywhere]">
               <b>{attribution(n, tr)}</b> · {time(n.created_at)}
               <p className="text-xs text-[var(--muted)]">
                 {[term(n.kind), d.state && term(d.state), d.path, d.line].filter(Boolean).join(" · ")}

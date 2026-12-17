@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
-import type { Api } from "./JewelApp";
+import type { Api, JobList, PullRequest } from "./JewelApp";
+import { count, file, oid, slot, text, unique, uuid } from "./workflowTriggers";
 import { Chip } from "./RunShared";
 
-type Workflow = { path: string; matches: boolean; reason: string | null };
+type Workflow = { path: string; matches: boolean; reason: string | null; jobs?: number; digest?: string };
 type Check = { path: string; instance: string; state: string; attempts: number; job_id: string; run_id: string };
 type Watch = {
   id: string;
+  pr_id: string;
+  source_branch: string;
+  target_branch: string;
+  digest: string;
   run_id: string;
   path: string;
   due: number | null;
@@ -20,6 +25,7 @@ type Watch = {
   target_oid: string | null;
 };
 type Preview = {
+  pr_id: string;
   edit_revision: number;
   watch?: Watch | null;
   source_oid: string;
@@ -33,8 +39,7 @@ type Preview = {
 };
 type Props = {
   api: Api;
-  id: string;
-  editRevision: number;
+  pr: PullRequest;
   source: string;
   target: string;
   locked: boolean;
@@ -42,18 +47,133 @@ type Props = {
 };
 
 const active = (job: Check) => job.state === "queued" || job.state === "running";
+const digest = (value?: string) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
+type Branches = Pick<PullRequest, "id" | "source_branch" | "target_branch">;
+
+function validWatch(value: Watch, pr: Branches) {
+  if (value?.pr_id !== pr.id || value.source_branch !== pr.source_branch || value.target_branch !== pr.target_branch)
+    return false;
+  const { id, run_id, path, due, failures, outcome, source_oid, target_oid } = value;
+  return (
+    uuid(id) &&
+    text(run_id) &&
+    file(path) &&
+    digest(value.digest) &&
+    slot(due) &&
+    count(failures) &&
+    failures <= 5 &&
+    ((source_oid === null && target_oid === null) || (oid(source_oid!) && oid(target_oid!))) &&
+    (due === null
+      ? ["changed", "ineligible", "limit_exceeded", "unavailable"].includes(outcome!)
+      : outcome === null
+        ? source_oid === null
+        : source_oid !== null && ["filtered", "queued", "existing"].includes(outcome))
+  );
+}
+
+function validPreview(v: Preview, pr: Branches, polling: boolean) {
+  if (
+    v?.pr_id !== pr.id ||
+    !count(v.edit_revision) ||
+    !oid(v.source_oid) ||
+    !oid(v.target_oid) ||
+    !["closed", "unlinked", "forbidden", "available", "select_run"].includes(v.dispatch) ||
+    typeof v.discovery_pending !== "boolean" ||
+    !Array.isArray(v.items) ||
+    !Array.isArray(v.workflows)
+  )
+    return false;
+  const manual = v.dispatch === "select_run";
+  const agent = pr.source_branch.startsWith("agent/");
+  if (manual ? agent || (v.watch !== null && !validWatch(v.watch!, pr)) : v.watch !== undefined) return false;
+  if (v.dispatch === "available" && !agent) return false;
+  if (manual && !polling) {
+    if (
+      !Array.isArray(v.runs) ||
+      !v.runs.length ||
+      v.runs.length > 50 ||
+      !v.runs.every((r) => text(r?.id) && text(r.title) && text(r.state)) ||
+      !unique(v.runs.map((r) => r.id))
+    )
+      return false;
+  } else if (v.runs !== undefined) return false;
+  if (polling || v.dispatch === "closed") {
+    if (v.workflow_changed !== undefined || v.workflows.length) return false;
+  } else if (
+    typeof v.workflow_changed !== "boolean" ||
+    v.workflows.length > 32 ||
+    !v.workflows.every(
+      (f) =>
+        file(f?.path) &&
+        (f.matches === true
+          ? f.reason === null && digest(f.digest) && count(f.jobs!) && f.jobs! > 0 && f.jobs! <= 256
+          : f.matches === false &&
+            text(f.reason!) &&
+            f.jobs === undefined &&
+            (f.reason === "paths_mismatch" ? digest(f.digest) : f.digest === undefined)),
+    ) ||
+    !unique(v.workflows.map((f) => f.path))
+  )
+    return false;
+  return (
+    v.items.every(
+      (j) =>
+        uuid(j?.job_id) &&
+        text(j.run_id) &&
+        (!agent || `agent/${j.run_id}` === pr.source_branch) &&
+        file(j.path) &&
+        text(j.instance) &&
+        count(j.attempts) &&
+        ["queued", "running", "succeeded", "failed", "cancelled", "skipped"].includes(j.state),
+    ) && unique(v.items.map((j) => j.job_id))
+  );
+}
+
+type Batch = Pick<Preview, "pr_id" | "edit_revision" | "source_oid" | "target_oid"> & JobList & { workflow: string };
+
+function matchesBatch(result: Batch, preview: Preview, definition: Workflow, run: string) {
+  return (
+    result?.pr_id === preview.pr_id &&
+    result.edit_revision === preview.edit_revision &&
+    result.source_oid === preview.source_oid &&
+    result.target_oid === preview.target_oid &&
+    result.workflow === definition.path &&
+    Array.isArray(result.items) &&
+    result.items.length === definition.jobs &&
+    result.items.every(
+      (j) =>
+        uuid(j?.id) &&
+        j.run_id === run &&
+        text(j.job_key) &&
+        j.workflow_name === definition.path &&
+        j.trust_level === "presubmit" &&
+        (j.state === "queued" || j.state === "skipped"),
+    ) &&
+    unique(result.items.map((j) => j.id)) &&
+    unique(result.items.map((j) => j.job_key))
+  );
+}
 
 function Instance({ name }: { name: string }) {
   const start = name.indexOf("[");
   if (start < 0 || !name.endsWith("]")) return name;
   // Reserved punctuation in values is percent-escaped in the instance key.
-  const parameters = name.slice(start + 1, -1).split(",");
+  let parameters: string[];
+  try {
+    parameters = name
+      .slice(start + 1, -1)
+      .split(",")
+      .map(decodeURIComponent);
+  } catch {
+    return name;
+  }
   return (
     <>
       {name.slice(0, start)}
       <span className="j-muted flex flex-wrap gap-x-2 text-xs font-normal leading-5">
         {parameters.map((pair) => (
-          <span key={pair}>{decodeURIComponent(pair)}</span>
+          <span key={pair}>{pair}</span>
         ))}
       </span>
     </>
@@ -62,7 +182,9 @@ function Instance({ name }: { name: string }) {
 
 // The parent remounts this card for every new revision pair. Refresh checks
 // independently so a long-running job cannot discard a review draft.
-export default function RepositoryChecks({ api, id, editRevision, source, target, locked, refreshDiff }: Props) {
+export default function RepositoryChecks({ api, pr, source, target, locked, refreshDiff }: Props) {
+  const { id, edit_revision: editRevision, source_branch, target_branch } = pr;
+  const branches = useMemo(() => ({ id, source_branch, target_branch }), [id, source_branch, target_branch]);
   const { tr, term } = useLanguage();
   const url = `/api/v1/pull-requests/${encodeURIComponent(id)}/checks`;
   const [preview, setPreview] = useState<Preview>();
@@ -89,9 +211,14 @@ export default function RepositoryChecks({ api, id, editRevision, source, target
     let timer: number | undefined;
     let current: Preview | undefined;
     async function readWatch() {
-      const data = await api<{ watch: Watch | null }>(`${url}/watch`, {
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
-      });
+      const data = await api<{ watch: Watch | null }>(
+        `${url}/watch`,
+        {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+        },
+        200,
+      );
+      if (data?.watch !== null && !validWatch(data?.watch, branches)) throw new ApiError("Failed to fetch", 0);
       if (!controller.signal.aborted) {
         setFallback(data.watch);
         if (!source) setError(null);
@@ -103,10 +230,15 @@ export default function RepositoryChecks({ api, id, editRevision, source, target
           await readWatch();
           return;
         }
-        const result = await api<Preview>(current ? `${url}?results_only=true` : url, {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-        });
+        const result = await api<Preview>(
+          current ? `${url}?results_only=true` : url,
+          {
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+          },
+          200,
+        );
         if (controller.signal.aborted) return;
+        if (!validPreview(result, branches, !!current)) throw new ApiError("Failed to fetch", 0);
         const same =
           result.source_oid === source && result.target_oid === target && result.edit_revision === editRevision;
         current =
@@ -155,7 +287,7 @@ export default function RepositoryChecks({ api, id, editRevision, source, target
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [api, url, revision, pending, source, target, editRevision]);
+  }, [api, url, revision, pending, source, target, branches, editRevision]);
 
   async function start(path: string, subscribe = false) {
     if (
@@ -168,11 +300,13 @@ export default function RepositoryChecks({ api, id, editRevision, source, target
       preview.discovery_pending
     )
       return;
+    const definition = preview.workflows.find((f) => f.path === path);
+    if (!definition || (subscribe ? !run || watch || !definition.digest : !definition.matches)) return;
     reading.current?.abort();
     setPending(path);
     setNotice(null);
     try {
-      await api(subscribe ? `${url}/watch` : url, {
+      const options = {
         method: "POST",
         body: JSON.stringify({
           path,
@@ -182,10 +316,29 @@ export default function RepositoryChecks({ api, id, editRevision, source, target
           expected_revision: editRevision || undefined,
         }),
         signal: AbortSignal.timeout(30000),
-      });
+      };
+      if (subscribe) {
+        const saved = await api<Watch>(`${url}/watch`, options, 201);
+        if (
+          !validWatch(saved, pr) ||
+          saved.run_id !== run?.id ||
+          saved.path !== path ||
+          saved.digest !== definition.digest ||
+          saved.due === null ||
+          saved.outcome !== null ||
+          saved.failures !== 0
+        )
+          setNotice("checksUnconfirmed");
+      } else {
+        const batch = await api<Batch>(url, options, 201);
+        if (!matchesBatch(batch, preview, definition, run?.id ?? pr.source_branch.slice(6)))
+          setNotice("checksUnconfirmed");
+      }
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) setNotice("checksConflict");
       else if (e instanceof ApiError && e.status === 403) setNotice("checksForbidden");
+      else if (e instanceof ApiError && (e.status < 400 || e.status === 408 || e.status >= 500))
+        setNotice("checksUnconfirmed");
       else setNotice(asError(e));
     } finally {
       // A lost receipt can still represent a committed batch. Read it back
@@ -202,13 +355,23 @@ export default function RepositoryChecks({ api, id, editRevision, source, target
     setPending(active.id);
     setNotice(null);
     try {
-      await api(`${url}/watch/${encodeURIComponent(active.id)}/stop`, {
-        method: "POST",
-        signal: AbortSignal.timeout(15000),
-      });
+      const result = await api<{ stopped: boolean; pr_id: string; watch_id: string }>(
+        `${url}/watch/${encodeURIComponent(active.id)}/stop`,
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(15000),
+        },
+        200,
+      );
+      if (result?.stopped !== true || result.pr_id !== id || result.watch_id !== active.id)
+        setNotice("checksUnconfirmed");
       setFallback(undefined);
     } catch (e) {
-      setNotice(asError(e));
+      setNotice(
+        e instanceof ApiError && (e.status < 400 || e.status === 408 || e.status >= 500)
+          ? "checksUnconfirmed"
+          : asError(e),
+      );
     } finally {
       setLoading(true);
       setPending("");
@@ -225,7 +388,7 @@ export default function RepositoryChecks({ api, id, editRevision, source, target
       jobs.get(row.path)!.push(row);
     }
   }
-  if (!source && !watch && !notice) return null;
+  if (!source && !watch && !notice && !error) return null;
   const canWatch =
     manual && !watch && !stale && preview.workflows.some((f) => f.matches || f.reason === "paths_mismatch");
   const canStart = manual && preview.workflows.some((f) => f.matches && !jobs.has(f.path));

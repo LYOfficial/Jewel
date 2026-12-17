@@ -283,9 +283,31 @@ pub(super) async fn cancel(
     store.finish_import(&id, true).await.map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
-pub(super) async fn history(State(store): State<Store>, Path(id): Path<String>) -> ApiResult {
-    let notes = store.import_notes(&id).await.map_err(store_error)?;
-    Ok(Json(json!({"items":notes})).into_response())
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct PullHistory {
+    pr_id: String,
+    items: Vec<jewel_store::imports::HistoricalNote>,
+}
+
+/// Read archived discussion in chronological order. Imported reviews do not grant approval.
+#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/history", operation_id = "pull_history", tag = "Pull requests",
+    responses((status = 200, body = PullHistory), (status = 404)))]
+pub(super) async fn history(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> ApiResult {
+    let items = store
+        .import_notes(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(PullHistory { pr_id: id, items }),
+    )
+        .into_response())
 }
 pub(super) async fn events(
     State(store): State<Store>,

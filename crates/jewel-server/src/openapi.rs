@@ -113,7 +113,42 @@ fn gateway_and_tasks(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(create_run))
         .routes(routes!(list_runs))
         .routes(routes!(get_run))
+        .routes(routes!(transition_run).layer(DefaultBodyLimit::max(16384)))
+        .routes(routes!(run_workflow).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(run_models))
+}
+
+fn handoffs(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
+        .routes(routes!(agents::guide).layer(DefaultBodyLimit::max(8192)))
+        .routes(routes!(get_run_takeover, acquire_run_takeover).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(return_run_takeover).layer(DefaultBodyLimit::max(256 * 1024)))
+        .routes(routes!(release_run_takeover).layer(DefaultBodyLimit::max(16384)))
+        .routes(routes!(agents::workspace::list).layer(DefaultBodyLimit::max(16384)))
+        .routes(routes!(agents::workspace::file).layer(DefaultBodyLimit::max(1024 * 1024)))
+        .routes(routes!(agents::workspace::commit).layer(DefaultBodyLimit::max(256 * 1024)))
+}
+
+fn pull_checks(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
+        .routes(
+            routes!(workflow_checks::list, workflow_checks::dispatch)
+                .layer(DefaultBodyLimit::max(16384)),
+        )
+        .routes(
+            routes!(
+                workflow_checks::watch::get_watch,
+                workflow_checks::watch::start
+            )
+            .layer(DefaultBodyLimit::max(16384)),
+        )
+        .routes(routes!(workflow_checks::watch::stop))
+        .routes(routes!(merge_pool::status))
+        .routes(routes!(imports::history))
+        .routes(
+            routes!(merge_pool::configuration, merge_pool::confirm)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
 }
 
 fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
@@ -144,12 +179,15 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(repository_tags, repository_tag_edit).layer(DefaultBodyLimit::max(32768)))
         .routes(routes!(repository_commit))
         .routes(routes!(repository_new_file).layer(DefaultBodyLimit::max(8192)))
-        .routes(routes!(repository_models, set_repository_models))
+        .routes(
+            routes!(repository_models, set_repository_models)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .routes(routes!(coding_options))
-        .routes(routes!(
-            path_approvals::get_policy,
-            path_approvals::set_policy
-        ))
+        .routes(
+            routes!(path_approvals::get_policy, path_approvals::set_policy)
+                .layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .routes(routes!(list_issues, create_issue))
         .routes(routes!(get_issue, update_issue))
         .routes(routes!(change_issue_link))
@@ -167,6 +205,8 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let router = accounts_and_servers(OpenApiRouter::default());
     let router = workflows(router);
     let router = gateway_and_tasks(router);
+    let router = handoffs(router);
+    let router = pull_checks(router);
     let (router, mut api) = repositories(router).split_for_parts();
     api.info = utoipa::openapi::Info::new("Jewel Forge", env!("CARGO_PKG_VERSION"));
     api.info.description = Some("Forge API subset. Use a human session after the initial password change. Git tokens do not authorize API requests. See docs/API.md for additional routes and authorization rules.".into());
@@ -176,6 +216,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
     for name in [
         "TagRequest",
         "PullRequestChange",
+        "RepositoryModels",
         "LinkTarget",
         "KeyInput",
         "EnrollmentLogin",
@@ -414,6 +455,8 @@ pub(super) struct PullDetail {
 
 #[derive(Serialize, ToSchema)]
 pub(super) struct PullDiff {
+    pub pr_id: String,
+    pub edit_revision: i64,
     #[serde(flatten)]
     pub diff: jewel_git::DiffSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -423,23 +466,4 @@ pub(super) struct PullDiff {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<MergeMethod>)]
     pub merge_method: Option<String>,
-}
-
-#[derive(Serialize, ToSchema)]
-pub(super) struct RunDetail {
-    #[serde(flatten)]
-    pub run: jewel_store::RunRecord,
-    pub can_control: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub can_resume: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub takeover_preview: Option<jewel_store::TakeoverPreview>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guidance: Option<GuidanceTargets>,
-}
-
-#[derive(Serialize, ToSchema)]
-pub(super) struct GuidanceTargets {
-    pub attempt: String,
-    pub roles: Vec<String>,
 }

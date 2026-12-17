@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type Bindings, validBindings, validProfile } from "./modelBindings";
 import { ApiError, asError, LanguagePicker, MessageError, useFeedback, useLanguage } from "../i18n";
 import type { Api, ModelSelection, Repository } from "./JewelApp";
 import { Icon } from "./Icon";
@@ -24,11 +25,6 @@ const roleChoices = {
 type Role = keyof typeof roleChoices;
 const bytes = (text: string) => new TextEncoder().encode(text).length;
 type CodingOption = Omit<ModelSelection, "role"> & { name: string; scope: string };
-function validProfile(profile: Omit<ModelSelection, "role">) {
-  return [profile?.model_id, profile?.model, profile?.protocol, profile?.harness].every(
-    (value) => typeof value === "string" && value.length > 0,
-  );
-}
 type Props = {
   api: Api;
   repositories: Repository[];
@@ -76,13 +72,13 @@ export default function TaskDialog({
   const [policy, setPolicy] = useState("human_required");
   const [limit, setLimit] = useState("2");
   const [revision, reload] = useState(0);
-  const [bindings, setBindings] = useState<{ key: string; items?: ModelSelection[] }>();
   const [error, setError] = useFeedback();
   const [busy, setBusy] = useState(false);
   const [retryBody, setRetryBody] = useState("");
   const key = JSON.stringify([repo?.id, repo?.default_branch, revision]);
   const url = repo && `/api/v1/repositories/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/models`;
-  const current = bindings?.key === key ? bindings : undefined;
+  const validate = useCallback((value: Bindings) => !!repoId && validBindings(value, repoId), [repoId]);
+  const bindings = useResource(api, url, key, 12000, validate);
   const options = useResource<{ items: CodingOption[] }>(
     api,
     signedIn && url ? url.replace(/\/models$/, "/coding-options") : undefined,
@@ -98,7 +94,7 @@ export default function TaskDialog({
   const candidates = validOptions ? items : [];
   const optionError = options.error || (options.value && !validOptions ? tr("couldNotLoadDataTryAgain") : "");
   const selected = choice === "priority" ? candidates[0] : candidates.find((m) => m.model_id === choice);
-  const bound = current?.items;
+  const bound = bindings.value?.items;
   const models =
     choice && selected && bound
       ? [
@@ -162,27 +158,6 @@ export default function TaskDialog({
     el.querySelector<HTMLInputElement>("input[name=title]")?.focus();
     return () => el.close();
   }, []);
-
-  useEffect(() => {
-    if (!url) return;
-    const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
-    void api<{ items: ModelSelection[] }>(url, { signal })
-      .then(({ items }) => {
-        signal.throwIfAborted();
-        if (
-          !Array.isArray(items) ||
-          items.length > 2 ||
-          !items.every((m, i) => validProfile(m) && m.role === (i ? "reviewer" : "coder"))
-        )
-          throw new Error();
-        setBindings({ key, items });
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setBindings({ key });
-      });
-    return () => controller.abort();
-  }, [api, key, url]);
 
   useEffect(() => {
     if (!dirty && !locked) return;
@@ -476,7 +451,7 @@ export default function TaskDialog({
             )}
             {repo && (
               <section aria-live="polite" className="rounded-xl bg-[var(--bg)] p-3 text-xs">
-                {!current ? (
+                {!bound && !bindings.error ? (
                   tr("loadingDetails")
                 ) : !bound ? (
                   <button className="j-btn" type="button" onClick={() => reload((n) => n + 1)}>

@@ -258,31 +258,6 @@ async fn serve() -> Result<()> {
         .route("/api/v1/import-jobs/{id}", get(imports::report))
         .route("/api/v1/import-jobs/{id}/cancel", post(imports::cancel))
         .route("/api/v1/import-jobs/{id}/events", get(imports::events))
-        .route("/api/v1/pull-requests/{id}/history", get(imports::history))
-        .route(
-            "/api/v1/pull-requests/{id}/checks",
-            get(workflow_checks::list).post(workflow_checks::dispatch),
-        )
-        .route(
-            "/api/v1/pull-requests/{id}/checks/watch",
-            get(workflow_checks::watch::get_watch).post(workflow_checks::watch::start),
-        )
-        .route(
-            "/api/v1/pull-requests/{id}/checks/watch/{watch}/stop",
-            post(workflow_checks::watch::stop),
-        )
-        .route(
-            "/api/v1/pull-requests/{id}/merge-pool",
-            get(merge_pool::status),
-        )
-        .route(
-            "/api/v1/runs/{id}/auto-merge",
-            get(merge_pool::configuration).post(merge_pool::confirm),
-        )
-        .route(
-            "/api/v1/runs/{id}/guidance",
-            post(agents::guide).layer(axum::extract::DefaultBodyLimit::max(8192)),
-        )
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/edits/{sequence}", get(run_edit_snapshot))
         .route(
@@ -303,32 +278,6 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/checkpoints/history",
             get(list_run_checkpoints),
         )
-        .route("/api/v1/runs/{id}/transition", post(transition_run))
-        .route(
-            "/api/v1/runs/{id}/takeover",
-            get(get_run_takeover).post(acquire_run_takeover),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover/return",
-            post(return_run_takeover),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover/file",
-            post(agents::workspace::file),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover/list",
-            post(agents::workspace::list),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover/commit",
-            post(agents::workspace::commit),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover/release",
-            post(release_run_takeover),
-        )
-        .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route(
             "/api/v1/models/{id}/adapt",
             get(adaptation::plan).post(adaptation::start),
@@ -739,7 +688,12 @@ async fn bootstrap(
     State(store): State<Store>,
     axum::Extension(status): axum::Extension<serde_json::Value>,
     identity: Option<axum::Extension<jewel_store::AuthUserRecord>>,
+    headers: HeaderMap,
 ) -> Response {
+    let session = match server_access::optional_session(&identity, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     let member = server_access::member(&identity);
     let recent = jewel_store::DeploymentQuery {
         limit: Some(4),
@@ -750,9 +704,9 @@ async fn bootstrap(
         store.visible_tasks(member),
         store.visible_runs(member),
         store.visible_servers(identity.as_deref()),
-        store.visible_models(identity.as_deref()),
+        store.visible_models(session),
         store.deployment_history(identity.as_deref(), &recent),
-        store.visible_pull_requests(member),
+        store.list_pulls(session),
         async {
             match identity.as_deref() {
                 Some(user) => store
@@ -2562,13 +2516,6 @@ fn default_adaptation_status() -> String {
     "unadapted".into()
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-struct RepositoryModels {
-    coder: String,
-    reviewer: Option<String>,
-}
-
 async fn superadmin_id(store: &Store, headers: &HeaderMap) -> Result<String, Response> {
     match store
         .session_auth_user(bearer_token(headers).unwrap_or_default())
@@ -2581,53 +2528,83 @@ async fn superadmin_id(store: &Store, headers: &HeaderMap) -> Result<String, Res
 }
 
 /// Replace the project's model bindings as a superadmin.
-#[utoipa::path(put, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", request_body = RepositoryModels,
-    responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>), (status = 400, description = "Ineligible binding")))]
+#[utoipa::path(put, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", request_body = jewel_store::RepositoryModels,
+    responses((status = 200, body = jewel_store::ModelBindings), (status = 400, description = "Invalid roles or ineligible binding"),
+        (status = 404), (status = 409, description = "Binding revision or selected profile changed"),
+        (status = 413, description = "Body exceeds 32 KiB"), (status = 422)))]
 async fn set_repository_models(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
     auth: server_access::Session,
     headers: HeaderMap,
-    Json(input): Json<RepositoryModels>,
-) -> Response {
-    let session = match server_access::admin(&auth, &headers) {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    match store
+    Json(input): Json<jewel_store::RepositoryModels>,
+) -> Result<impl IntoResponse, Response> {
+    let saved = store
         .bind_repository_models(
             &owner,
             &repo,
-            &input.coder,
-            input.reviewer.as_deref(),
-            session,
+            &input,
+            server_access::admin(&auth, &headers)?,
         )
         .await
-    {
-        Ok(items) => Json(json!({"items":items})).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map_err(|error| match error {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"model_bindings_changed"})),
+            )
+                .into_response(),
+            other => store_error(other),
+        })?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(saved)))
 }
 
 /// Read the ordered model bindings for a task preview.
-#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>)))]
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", responses((status = 200, body = jewel_store::ModelBindings), (status = 404)))]
 async fn repository_models(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
-) -> Response {
-    match store.repository_models(&owner, &repo).await {
-        Ok(items) => Json(json!({"items":items})).into_response(),
-        Err(error) => store_error(error),
-    }
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let bindings = store
+        .repository_models(
+            &owner,
+            &repo,
+            server_access::optional_session(&auth, &headers)?,
+        )
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(bindings),
+    ))
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct RunModelSnapshot {
+    run_id: String,
+    items: Vec<jewel_store::ModelSelection>,
 }
 
 /// Read the model snapshot retained for a run.
-#[utoipa::path(get, path = "/api/v1/runs/{id}/models", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>)))]
-async fn run_models(State(store): State<Store>, Path(id): Path<String>) -> Response {
-    match store.run_models(&id).await {
-        Ok(items) => Json(json!({"items":items})).into_response(),
-        Err(error) => store_error(error),
-    }
+#[utoipa::path(get, path = "/api/v1/runs/{id}/models", tag = "Tasks", responses((status = 200, body = RunModelSnapshot), (status = 404)))]
+async fn run_models(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let reader =
+        jewel_store::ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+            .map_err(store_error)?;
+    let items = store
+        .read_run_models(&id, &reader)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(RunModelSnapshot { run_id: id, items }),
+    ))
 }
 
 /// Human accounts eligible for a personal allocation. Administrator session only.
@@ -2678,15 +2655,16 @@ async fn coding_options(
 async fn list_models(
     State(store): State<Store>,
     auth: server_access::Session,
-) -> impl IntoResponse {
-    match store.visible_models(auth.as_deref()).await {
-        Ok(items) => (
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"items": items})),
-        )
-            .into_response(),
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let items = store
+        .visible_models(server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    ))
 }
 
 /// Register a model. Personal profiles require a human administrator session.
@@ -3185,14 +3163,16 @@ struct CreatePullRequestRequest {
 async fn list_pull_requests(
     State(store): State<Store>,
     auth: server_access::Session,
-) -> impl IntoResponse {
-    match store
-        .visible_pull_requests(server_access::member(&auth))
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let items = store
+        .list_pulls(server_access::optional_session(&auth, &headers)?)
         .await
-    {
-        Ok(items) => Json(json!({"items":items})).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    ))
 }
 
 /// Open a pull request between branches of the same repository.
@@ -3235,7 +3215,12 @@ async fn create_pull_request(
         )
         .await
     {
-        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Ok(item) => (
+            StatusCode::CREATED,
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(item),
+        )
+            .into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -3245,11 +3230,17 @@ async fn create_pull_request(
 async fn get_pull_request(
     State(store): State<Store>,
     Path(id): Path<String>,
-) -> Result<Json<openapi::PullDetail>, Response> {
-    Ok(Json(openapi::PullDetail {
-        pull: store.pull_request(&id).await.map_err(store_error)?,
-        publication: store.pull_publication(&id).await.map_err(store_error)?,
-    }))
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let (pull, publication) = store
+        .pull_detail(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::PullDetail { pull, publication }),
+    ))
 }
 
 fn pr_change_error(error: StoreError) -> Response {
@@ -3272,38 +3263,52 @@ async fn update_pull_request(
     auth: server_access::Session,
     headers: HeaderMap,
     Json(change): Json<jewel_store::PullRequestChange>,
-) -> Result<Json<jewel_store::PullRequestRecord>, Response> {
-    store
+) -> Result<impl IntoResponse, Response> {
+    let updated = store
         .change_pull_request(server_access::member_session(&auth, &headers)?, &id, change)
         .await
-        .map(Json)
-        .map_err(pr_change_error)
+        .map_err(pr_change_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(updated),
+    ))
 }
 
 /// List review history including decisions on previous revisions.
 #[utoipa::path(get, path = "/api/v1/pull-requests/{id}/reviews", tag = "Pull requests", responses((status = 200, body = openapi::Items<reviewer::ReviewDetail>)))]
-async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.reviews(&id).await {
-        Ok(items) => Json(openapi::Items {
-            items: items
-                .into_iter()
-                .map(reviewer::ReviewDetail::from)
-                .collect(),
-        })
-        .into_response(),
-        Err(error) => store_error(error),
-    }
+async fn list_reviews(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let rows = store
+        .read_reviews(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items {
+            items: rows.into_iter().map(reviewer::ReviewDetail::from).collect(),
+        }),
+    ))
 }
 
 const PR_DIFF_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Read the patch with its exact source and target IDs. Merged requests retain the reviewed pair.
-#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/diff", tag = "Pull requests", responses((status = 200, body = openapi::PullDiff)))]
+#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/diff", tag = "Pull requests", responses((status = 200, body = openapi::PullDiff), (status = 404), (status = 409, description = "Pull request changed during Git inspection")))]
 async fn pull_request_diff(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    let pull_request = match store.pull_request(&id).await {
+    let session = match server_access::optional_session(&auth, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let pull_request = match store.read_pull(&id, session).await {
         Ok(item) => item,
         Err(error) => return store_error(error),
     };
@@ -3329,9 +3334,11 @@ async fn pull_request_diff(
     } else {
         None
     };
+    let source_branch = pull_request.source_branch.clone();
+    let target_branch = pull_request.target_branch.clone();
     match tokio::task::spawn_blocking(move || {
-        let source = &pull_request.source_branch;
-        let target = &pull_request.target_branch;
+        let source = &source_branch;
+        let target = &target_branch;
         if let Some((before, base, merged, method)) = revisions {
             let diff = jewel_git::diff_revisions(
                 &repository_path,
@@ -3359,13 +3366,23 @@ async fn pull_request_diff(
                 None
             };
             let (merge_oid, merge_method) = merged.unzip();
-            Json(openapi::PullDiff {
-                diff,
-                path_approvals,
-                merge_oid,
-                merge_method,
-            })
-            .into_response()
+            match store.read_pull(&id, session).await {
+                Ok(current) if current == pull_request => (),
+                Ok(_) => return store_error(StoreError::PullRequestChanged),
+                Err(error) => return store_error(error),
+            }
+            (
+                [(header::CACHE_CONTROL, "private, no-store")],
+                Json(openapi::PullDiff {
+                    pr_id: id,
+                    edit_revision: pull_request.edit_revision,
+                    diff,
+                    path_approvals,
+                    merge_oid,
+                    merge_method,
+                }),
+            )
+                .into_response()
         }
         Ok(Err(error)) => git_edit_error(error),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -3394,24 +3411,21 @@ struct CreateReviewRequest {
 async fn create_review(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Json(request): Json<CreateReviewRequest>,
 ) -> impl IntoResponse {
-    let user = match store
-        .session_auth_user(bearer_token(&headers).unwrap_or_default())
-        .await
-    {
-        Ok(Some(auth)) if !auth.must_change_password => auth.user,
-        Ok(_) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error":"sign in and change the initial password before reviewing"})),
-            )
-                .into_response()
-        }
-        Err(error) => return store_error(error),
+    let (Some(user), Ok(session)) = (
+        auth.as_ref(),
+        server_access::member_session(&auth, &headers),
+    ) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"sign in and change the initial password before reviewing"})),
+        )
+            .into_response();
     };
-    let (pr, repo, source, target) = match pull_request_heads(&store, &id).await {
+    let (pr, repo, source, target) = match pull_request_heads(&store, &id, Some(session)).await {
         Ok(heads) => heads,
         Err(response) => return response,
     };
@@ -3462,7 +3476,7 @@ async fn create_review(
             &review_id,
             &CreateReviewInput {
                 pull_request_id: &id,
-                reviewer_id: &user.id,
+                reviewer_id: &user.user.id,
                 source_oid: &source,
                 target_oid: &target,
                 decision: &request.decision,
@@ -3476,12 +3490,13 @@ async fn create_review(
                     annotation: request.annotation.as_ref(),
                 }),
             request.expected_revision,
-            bearer_token(&headers).unwrap_or_default(),
+            session,
         )
         .await
     {
         Ok(item) => (
             StatusCode::CREATED,
+            [(header::CACHE_CONTROL, "private, no-store")],
             Json(reviewer::ReviewDetail::from(item)),
         )
             .into_response(),
@@ -3492,16 +3507,27 @@ async fn create_review(
 async fn pull_request_heads(
     store: &Store,
     id: &str,
+    session: Option<&str>,
 ) -> Result<(jewel_store::PullRequestRecord, PathBuf, String, String), Response> {
-    let pr = store.pull_request(id).await.map_err(store_error)?;
+    let pr = store.read_pull(id, session).await.map_err(store_error)?;
+    inspect_pull_heads(pr).await
+}
+
+async fn inspect_pull_heads(
+    pr: jewel_store::PullRequestRecord,
+) -> Result<(jewel_store::PullRequestRecord, PathBuf, String, String), Response> {
     if pr.origin.imported_at.is_some() {
         return Err(StatusCode::CONFLICT.into_response());
     }
-    let path = browse_repository_path(&pr.repository_owner, &pr.repository_name)
-        .map_err(IntoResponse::into_response)?;
-    let source = branch_head(&path, &pr.source_branch).map_err(git_edit_error)?;
-    let target = branch_head(&path, &pr.target_branch).map_err(git_edit_error)?;
-    Ok((pr, path, source, target))
+    tokio::task::spawn_blocking(move || {
+        let path = browse_repository_path(&pr.repository_owner, &pr.repository_name)
+            .map_err(IntoResponse::into_response)?;
+        let source = branch_head(&path, &pr.source_branch).map_err(git_edit_error)?;
+        let target = branch_head(&path, &pr.target_branch).map_err(git_edit_error)?;
+        Ok((pr, path, source, target))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
 }
 
 #[derive(Deserialize, Default, utoipa::ToSchema)]
@@ -3534,7 +3560,11 @@ async fn merge_pull_request(
             Err(error) => return error.into_response(),
         }
     };
-    let (pr, path, source, target) = match pull_request_heads(&store, &id).await {
+    let session = match server_access::optional_session(&auth, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let (pr, path, source, target) = match pull_request_heads(&store, &id, session).await {
         Ok(heads) => heads,
         Err(response) => return response,
     };
@@ -3546,7 +3576,6 @@ async fn merge_pull_request(
     if pr.edit_revision != request.expected_revision || !pinned {
         return pr_change_error(StoreError::Conflict);
     }
-    let session = auth.map(|_| bearer_token(&headers).unwrap_or_default());
     if request.method != MergeMethod::Merge
         && (session.is_none() || pr.source_branch.starts_with("agent/"))
     {
@@ -3556,7 +3585,7 @@ async fn merge_pull_request(
         return pr_change_error(StoreError::Conflict);
     }
     match path_approvals::merge(&store, pr, path, source, target, session, request.method).await {
-        Ok(item) => (StatusCode::OK, Json(item)).into_response(),
+        Ok(item) => ([(header::CACHE_CONTROL, "private, no-store")], Json(item)).into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -3635,58 +3664,18 @@ async fn list_runs(State(store): State<Store>, auth: server_access::Session) -> 
 }
 
 /// Read a run with state-dependent controls for the caller.
-#[utoipa::path(get, path = "/api/v1/runs/{id}", tag = "Tasks", responses((status = 200, body = openapi::RunDetail)))]
+#[utoipa::path(get, path = "/api/v1/runs/{id}", tag = "Tasks", responses((status = 200, body = jewel_store::RunDetail)))]
 async fn get_run(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
-) -> impl IntoResponse {
-    match store.run(&id).await {
-        Ok(run) => {
-            let allowed = match server_access::member(&auth) {
-                Some(user) => store.check_dispatch_owner(&id, &user.user.id).await.is_ok(),
-                None => true,
-            };
-            let control = allowed && store.run_allows_control(&run).await.unwrap_or(false);
-            let mut takeover_preview = None;
-            let mut guidance = None;
-            if control && auth.is_some() && run.state != "Created" {
-                match store.takeover_preview(&id).await {
-                    Ok(Some(preview)) if preview.state == run.state => {
-                        takeover_preview = Some(preview)
-                    }
-                    Ok(_) => (),
-                    Err(error) => return store_error(error),
-                }
-            }
-            if control && auth.is_some() && run.state == "Working" {
-                match store.guidance_targets(&id).await {
-                    Ok(targets) if !targets.is_empty() => {
-                        guidance = Some(openapi::GuidanceTargets {
-                            attempt: targets[0].0.clone(),
-                            roles: targets.into_iter().map(|(_, role)| role).collect(),
-                        });
-                    }
-                    Ok(_) => (),
-                    Err(error) => return store_error(error),
-                }
-            }
-            let can_resume = if run.state == "Paused" {
-                Some(control && store.can_resume_run(&id).await.unwrap_or(false))
-            } else {
-                None
-            };
-            Json(openapi::RunDetail {
-                run,
-                can_control: control,
-                can_resume,
-                takeover_preview,
-                guidance,
-            })
-            .into_response()
-        }
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let detail = store
+        .run_detail(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(detail)))
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -3974,15 +3963,31 @@ impl WorkflowBatch<'_> {
 
     async fn enqueue(self, store: &Store, run_id: &str, delegated_by: Option<&str>) -> Response {
         match self.persist(store, run_id, delegated_by).await {
-            Ok(created) => (
-                StatusCode::CREATED,
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(workflow_dispatch::WorkflowReceipt {
+            Ok(created) => {
+                let batch = workflow_dispatch::WorkflowReceipt {
                     workflow: self.name.to_owned(),
                     items: created,
-                }),
-            )
-                .into_response(),
+                };
+                let body = match self.source {
+                    jewel_store::WorkflowSource::RequestedCheck { check, .. } => {
+                        Json(workflow_checks::CheckReceipt {
+                            pr_id: &check.pr_id,
+                            edit_revision: check.edit_revision,
+                            source_oid: &check.source_oid,
+                            target_oid: &check.target_oid,
+                            batch,
+                        })
+                        .into_response()
+                    }
+                    _ => Json(batch).into_response(),
+                };
+                (
+                    StatusCode::CREATED,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    body,
+                )
+                    .into_response()
+            }
             Err(StoreError::Conflict) => (
                 StatusCode::CONFLICT,
                 Json(json!({"error":"workflow_job_conflict"})),
@@ -6027,11 +6032,27 @@ async fn replay_stream(
     Ok(response)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct TransitionRequest {
     state: RunState,
     #[serde(default)]
     message: String,
+    /// Ignored legacy field. The authenticated identity supplies the audit actor.
+    #[serde(rename = "actor")]
+    _actor: Option<String>,
+    /// Version shown to the caller. Legacy clients may omit it.
+    #[serde(default, deserialize_with = "provided_run_version")]
+    #[schema(value_type = i64, required = false, minimum = 0)]
+    expected_version: Option<i64>,
+}
+
+fn provided_run_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    let version = i64::deserialize(d)?;
+    if version < 0 {
+        return Err(serde::de::Error::custom("negative run version"));
+    }
+    Ok(Some(version))
 }
 
 async fn list_run_checkpoints(
@@ -6060,29 +6081,36 @@ async fn list_run_checkpoints(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct AcquireTakeoverRequest {
     holder: Option<String>,
+    #[serde(default, deserialize_with = "jewel_store::TakeoverPreview::provided")]
+    #[schema(value_type = jewel_store::TakeoverPreview, required = false)]
     expected: Option<jewel_store::TakeoverPreview>,
     #[serde(default = "default_takeover_lease")]
+    #[schema(default = 1800, minimum = 1, maximum = 86400)]
     lease_seconds: u64,
 }
 
-#[derive(Debug, Deserialize)]
-struct ReturnTakeoverRequest {
-    takeover_id: String,
-    holder: Option<String>,
-    #[serde(default)]
-    note: String,
-    #[serde(default)]
-    commit_id: Option<String>,
-    #[serde(default)]
-    diff_summary: String,
+#[derive(Serialize, utoipa::ToSchema)]
+struct TakeoverDetail {
+    #[schema(required = true)]
+    takeover: Option<jewel_store::RunTakeoverRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<agents::workspace::WorkspaceInfo>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+struct TakeoverReceipt {
+    takeover: jewel_store::RunTakeoverRecord,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct ReleaseTakeoverRequest {
     takeover_id: String,
+    /// 1–2000 bytes after trimming. Visible in the Run timeline.
     reason: String,
 }
 
@@ -6097,22 +6125,22 @@ fn takeover_error(error: StoreError) -> Response {
     store_error(error)
 }
 
+/// Release this exact active lease without resuming. Human superadmin only.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/takeover/release", tag = "Tasks", request_body = ReleaseTakeoverRequest,
+    responses((status = 200, body = TakeoverReceipt), (status = 400), (status = 409), (status = 413)))]
 async fn release_run_takeover(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<ReleaseTakeoverRequest>,
-) -> Response {
-    let Some(user) = auth else {
-        return store_error(StoreError::Forbidden);
-    };
-    match store
-        .force_release_takeover(&id, &request.takeover_id, &request.reason, &user)
+) -> Result<Json<TakeoverReceipt>, Response> {
+    let session = server_access::member_session(&auth, &headers)?;
+    let takeover = store
+        .force_release_takeover(&id, &request.takeover_id, &request.reason, session)
         .await
-    {
-        Ok(takeover) => Json(json!({"takeover":takeover})).into_response(),
-        Err(error) => takeover_error(error),
-    }
+        .map_err(takeover_error)?;
+    Ok(Json(TakeoverReceipt { takeover }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -6124,228 +6152,132 @@ fn default_takeover_lease() -> u64 {
     1800
 }
 
+/// Latest lease and, for its active holder only, the attached workspace.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/takeover", tag = "Tasks", responses((status = 200, body = TakeoverDetail), (status = 404)))]
 async fn get_run_takeover(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
-) -> impl IntoResponse {
-    match store.run_takeover(&id).await {
-        Ok(takeover) => {
-            let mut body = json!({"takeover": takeover});
-            if let (Some(user), Some(lease)) = (auth, takeover.filter(|l| l.status == "active")) {
-                if let Some(info) =
-                    agents::workspace::info(&store, &id, &lease.id, &user.user.id).await
-                {
-                    body["workspace"] = info;
-                }
-            }
-            ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
-        }
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let (takeover, attempt) = store
+        .takeover_detail(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    let workspace =
+        attempt.and_then(|attempt| agents::workspace::info(&takeover.as_ref()?.id, attempt));
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(TakeoverDetail {
+            takeover,
+            workspace,
+        }),
+    ))
 }
 
+/// Pause and acquire a human lease. Echo takeover_preview to bind a live checkout.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/takeover", tag = "Tasks", request_body = AcquireTakeoverRequest,
+    responses((status = 201, body = TakeoverReceipt), (status = 400), (status = 409), (status = 413)))]
 async fn acquire_run_takeover(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<AcquireTakeoverRequest>,
-) -> impl IntoResponse {
-    let Some(user) = auth else {
-        return store_error(StoreError::Forbidden);
-    };
-    if request
-        .holder
-        .is_some_and(|name| name != user.user.username)
-    {
-        return store_error(StoreError::Forbidden);
-    }
-    match store
-        .acquire_checked_takeover(
-            &uuid::Uuid::now_v7().to_string(),
+) -> Result<impl IntoResponse, Response> {
+    let takeover = store
+        .request_takeover(
             &id,
-            &user.user.username,
+            server_access::member_session(&auth, &headers)?,
+            request.holder.as_deref(),
             request.lease_seconds,
             request.expected.as_ref(),
         )
         .await
-    {
-        Ok(takeover) => (StatusCode::CREATED, Json(json!({"takeover": takeover}))).into_response(),
-        Err(error) => takeover_error(error),
-    }
+        .map_err(takeover_error)?;
+    Ok((StatusCode::CREATED, Json(TakeoverReceipt { takeover })))
 }
 
+/// Return this exact lease as the original holder. A supplied commit_id is not a Git pin.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/takeover/return", tag = "Tasks", request_body = jewel_store::TakeoverReturn,
+    responses((status = 200, body = TakeoverReceipt), (status = 400), (status = 409), (status = 413)))]
 async fn return_run_takeover(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
-    Json(request): Json<ReturnTakeoverRequest>,
-) -> impl IntoResponse {
-    let Some(user) = auth else {
-        return store_error(StoreError::Forbidden);
-    };
-    if request
-        .holder
-        .is_some_and(|name| name != user.user.username)
-    {
-        return store_error(StoreError::Forbidden);
-    }
-    match store
-        .return_run_takeover(
+    headers: HeaderMap,
+    Json(request): Json<jewel_store::TakeoverReturn>,
+) -> Result<Json<TakeoverReceipt>, Response> {
+    let takeover = store
+        .request_return(
             &id,
-            &request.takeover_id,
-            &user.user.username,
-            &request.note,
-            request.commit_id.as_deref(),
-            &request.diff_summary,
+            server_access::member_session(&auth, &headers)?,
+            &request,
         )
         .await
-    {
-        Ok(takeover) => (StatusCode::OK, Json(json!({"takeover": takeover}))).into_response(),
-        Err(error) => takeover_error(error),
-    }
+        .map_err(takeover_error)?;
+    Ok(Json(TakeoverReceipt { takeover }))
 }
 
+/// Change the run state. Resuming a paused review returns Reviewing.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/transition", tag = "Tasks", request_body = TransitionRequest,
+    responses((status = 200, body = jewel_store::RunRecord), (status = 400), (status = 403), (status = 409), (status = 413)))]
 async fn transition_run(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<TransitionRequest>,
-) -> impl IntoResponse {
-    if server_access::member(&auth).is_some()
-        && !matches!(
+) -> Result<Json<jewel_store::RunRecord>, Response> {
+    store
+        .request_transition(
+            &id,
             request.state,
-            RunState::Paused | RunState::Queued | RunState::Cancelled
+            &request.message,
+            request.expected_version,
+            server_access::optional_session(&auth, &headers)?,
         )
-    {
-        return store_error(StoreError::Forbidden);
-    }
-    match store
-        .transition_run(&id, request.state, &request.message)
         .await
-    {
-        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map(Json)
+        .map_err(store_error)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct WorkflowRequest {
-    #[serde(default = "default_workflow_action")]
-    action: String,
+    #[serde(default)]
+    action: jewel_store::WorkflowAction,
     #[serde(default)]
     human_approved: bool,
     #[serde(default)]
     healthy: bool,
+    #[serde(default, deserialize_with = "provided_run_version")]
+    #[schema(value_type = i64, required = false, minimum = 0)]
+    expected_version: Option<i64>,
 }
 
-fn default_workflow_action() -> String {
-    "advance".into()
-}
-
+/// Advance an unmanaged workflow by one step. Rollback completion includes the follow-up task.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/workflow", tag = "Tasks", request_body = WorkflowRequest,
+    responses((status = 200, body = jewel_store::RunWorkflowReceipt), (status = 400), (status = 403), (status = 409), (status = 413)))]
 async fn run_workflow(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<WorkflowRequest>,
-) -> impl IntoResponse {
-    let run = match store.run(&id).await {
-        Ok(run) => run,
-        Err(error) => return store_error(error),
-    };
-    let task = match store.task_for_run(&id).await {
-        Ok(task) => task,
-        Err(error) => return store_error(error),
-    };
-    let (next, message) = match request.action.as_str() {
-        "advance" => match run.state.as_str() {
-            "Created" => (RunState::Queued, "workflow queued"),
-            "Queued" => (RunState::Planning, "workflow planning"),
-            "Planning" => (RunState::Working, "agent started"),
-            "Working" => (RunState::PrCreated, "pull request created"),
-            "PrCreated" => (RunState::Reviewing, "review started"),
-            "Rework" => (RunState::Working, "agent resumed rework"),
-            "Reviewing" => {
-                return store_error(StoreError::InvalidValue(
-                    "review approval requires the approve action".into(),
-                ))
-            }
-            "Approved"
-                if matches!(
-                    task.merge_policy.as_str(),
-                    "human_required" | "agent_plus_human"
-                ) && !request.human_approved =>
-            {
-                return store_error(StoreError::InvalidValue(
-                    "human approval is required before merge".into(),
-                ));
-            }
-            "Approved" | "Merging" => {
-                if run.state == "Approved" {
-                    (RunState::Merging, "merge started")
-                } else {
-                    (RunState::Merged, "merged atomically")
-                }
-            }
-            "Merged" => (RunState::Deploying, "deployment started"),
-            "Deploying" => (RunState::Verifying, "health check started"),
-            "Verifying" if request.healthy => (RunState::Succeeded, "health check passed"),
-            "Verifying" => (RunState::VerifyFailed, "health check failed"),
-            "VerifyFailed" => (RunState::RollingBack, "rollback started"),
-            "RollingBack" => (RunState::RolledBack, "rollback completed"),
-            _ => {
-                return store_error(StoreError::InvalidTransition(format!(
-                    "no workflow advance from {}",
-                    run.state
-                )))
-            }
-        },
-        "approve" if run.state == "Reviewing" => (RunState::Approved, "review approved"),
-        "request-changes" if run.state == "Reviewing" => {
-            (RunState::Rework, "review requested changes")
-        }
-        "resolve-conflict" if run.state == "MergeConflict" => {
-            (RunState::Rework, "conflict resolution requested")
-        }
-        "fail-health" if run.state == "Verifying" => {
-            (RunState::VerifyFailed, "health check failed")
-        }
-        "rollback" if run.state == "VerifyFailed" => (RunState::RollingBack, "rollback started"),
-        _ => {
-            return store_error(StoreError::InvalidValue(
-                "workflow action or current state".into(),
-            ))
-        }
-    };
-    match store.transition_run(&id, next, message).await {
-        Ok(updated) if updated.state == "RolledBack" => {
-            let follow_up_id = uuid::Uuid::now_v7().to_string();
-            let follow_up = store
-                .create_task(
-                    &follow_up_id,
-                    &CreateTaskInput {
-                        owner: &task.repository_owner,
-                        repository: &task.repository_name,
-                        title: "Investigate failed deployment",
-                        description:
-                            "Automatically generated from a failed health check and rollback.",
-                        mode: "single",
-                        merge_policy: &task.merge_policy,
-                        max_rework: task.max_rework as u8,
-                    },
-                )
-                .await;
-            match follow_up {
-                Ok(follow_up) => (
-                    StatusCode::OK,
-                    Json(json!({"run": updated, "follow_up_task": follow_up})),
-                )
-                    .into_response(),
-                Err(error) => store_error(error),
-            }
-        }
-        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
-        Err(error) => store_error(error),
-    }
+) -> Result<Json<jewel_store::RunWorkflowReceipt>, Response> {
+    store
+        .request_workflow(
+            &id,
+            request.action,
+            request.human_approved,
+            request.healthy,
+            request.expected_version,
+            server_access::optional_session(&auth, &headers)?,
+        )
+        .await
+        .map(Json)
+        .map_err(store_error)
 }
 
 fn store_error(error: StoreError) -> Response {
@@ -6360,6 +6292,7 @@ fn store_error(error: StoreError) -> Response {
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
         StoreError::InvalidTransition(_)
+        | StoreError::RunChanged
         | StoreError::ServerNameTaken
         | StoreError::RebaseUnavailable
         | StoreError::PathApprovalRequired

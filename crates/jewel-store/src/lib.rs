@@ -54,7 +54,7 @@ pub use git_access::{GitKey, VisibleRepository};
 pub use job_control::{JobAction, JobVersion, ReplayReader, RetryGroup};
 pub use job_history::{FullJobs, JobHistory, JobQuery};
 mod merge_pool;
-pub use merge_pool::Candidate;
+pub use merge_pool::{AutoMergeConfig, Candidate, MergePoolStatus};
 mod merge_journal;
 pub use merge_journal::{MergeIntent, PreparedMerge};
 mod models;
@@ -73,7 +73,7 @@ pub use oauth::{OAuthClient, ProviderProfile};
 pub use probes::{ProbeFailure, ProbeSample};
 mod proxy;
 pub mod pushes;
-pub use models::{CodingOption, ModelSelection};
+pub use models::{CodingOption, ModelBindings, ModelSelection, RepositoryModels};
 pub use proxy::ProxyRoute;
 mod release_archives;
 pub use release_archives::ReleaseArchive;
@@ -84,6 +84,8 @@ pub use repository_creation::RepositoryCreation;
 mod repository_members;
 pub use repository_members::{RepositoryRoleChange, RepositoryRoster, VisibilityChange};
 mod reviewer;
+mod run_control;
+pub use run_control::{RunDetail, RunWorkflowReceipt, WorkflowAction};
 mod server_access;
 mod server_revocation;
 mod server_rotation;
@@ -105,7 +107,8 @@ pub use schedules::{WorkflowPin, WorkflowSchedule};
 pub use ssh_keys::PersonalKey;
 pub use task_runs::{RoleHarnesses, RunOptions, TaskPreview};
 pub use workflow_checks::{
-    CheckSource, ManualWorkflow, MergeCheck, PendingCheck, WorkflowCheck, WorkflowSource,
+    CheckSnapshot, CheckSource, ManualWorkflow, MergeCheck, PendingCheck, WorkflowCheck,
+    WorkflowSource,
 };
 
 #[derive(Debug, Error)]
@@ -132,6 +135,8 @@ pub enum StoreError {
     ServerNameTaken,
     #[error("job_version_required")]
     JobVersionRequired,
+    #[error("run_changed")]
+    RunChanged,
     #[error("invalid value: {0}")]
     InvalidValue(String),
     #[error("invalid run transition: {0}")]
@@ -200,6 +205,7 @@ pub struct RunRecord {
     pub task_id: String,
     #[schema(value_type = jewel_core::RunState)]
     pub state: String,
+    pub state_version: i64,
     pub rework_count: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -213,7 +219,7 @@ pub struct RunEventRecord {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct RunTakeoverRecord {
     pub id: String,
     pub run_id: String,
@@ -227,6 +233,21 @@ pub struct RunTakeoverRecord {
     pub diff_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_attempt: Option<String>,
+}
+
+#[derive(Default, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TakeoverReturn {
+    pub takeover_id: String,
+    pub holder: Option<String>,
+    #[serde(default, deserialize_with = "TakeoverPreview::provided")]
+    #[schema(value_type = TakeoverPreview, required = false)]
+    pub expected: Option<TakeoverPreview>,
+    #[serde(default)]
+    pub note: String,
+    pub commit_id: Option<String>,
+    #[serde(default)]
+    pub diff_summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
@@ -837,6 +858,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS repositories (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, default_branch TEXT NOT NULL, visibility TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(owner, name))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, description TEXT NOT NULL, mode TEXT NOT NULL, merge_policy TEXT NOT NULL, max_rework INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), state TEXT NOT NULL, rework_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        run_control::migrate(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_events (run_id TEXT NOT NULL REFERENCES runs(id), sequence INTEGER NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(run_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_takeovers (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), holder TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', expires_at TEXT NOT NULL, acquired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, returned_at TEXT, note TEXT, commit_id TEXT, diff_summary TEXT)").execute(&pool).await?;
         sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_run_takeovers_active ON run_takeovers(run_id) WHERE status = 'active'").execute(&pool).await?;
@@ -1950,24 +1972,61 @@ impl Store {
     }
 
     pub async fn pull_request(&self, id: &str) -> Result<PullRequestRecord, StoreError> {
+        Self::pull_in(&mut *self.pool.acquire().await?, id).await
+    }
+
+    async fn pull_in(
+        db: &mut sqlx::SqliteConnection,
+        id: &str,
+    ) -> Result<PullRequestRecord, StoreError> {
         sqlx::query_as("SELECT * FROM forge_pulls WHERE id = ?")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(db)
             .await?
             .ok_or(StoreError::NotFound)
     }
 
-    pub async fn pull_requests(&self) -> Result<Vec<PullRequestRecord>, StoreError> {
-        self.visible_pull_requests(None).await
+    pub async fn pull_detail(
+        &self,
+        id: &str,
+        session: Option<&str>,
+    ) -> Result<(PullRequestRecord, Option<PullPublication>), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::check_pr_reader(&mut tx, id, session).await?;
+        let pull = Self::pull_in(&mut tx, id).await?;
+        let publication = Self::pull_publication_in(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok((pull, publication))
     }
 
-    pub async fn visible_pull_requests(
+    pub async fn read_pull(
         &self,
-        member: Option<&AuthUserRecord>,
+        id: &str,
+        session: Option<&str>,
+    ) -> Result<PullRequestRecord, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::check_pr_reader(&mut tx, id, session).await?;
+        let pull = Self::pull_in(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(pull)
+    }
+
+    #[cfg(test)]
+    async fn pull_requests(&self) -> Result<Vec<PullRequestRecord>, StoreError> {
+        self.list_pulls(None).await
+    }
+
+    pub async fn list_pulls(
+        &self,
+        session: Option<&str>,
     ) -> Result<Vec<PullRequestRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT * FROM forge_pulls WHERE ?1 IS NULL OR repository_id IN
+        let mut tx = self.pool.begin().await?;
+        let operator = job_control::Operator::resolve(&mut tx, session).await?;
+        let rows = sqlx::query_as("SELECT * FROM forge_pulls WHERE ?1 IS NULL OR repository_id IN
             (SELECT id FROM repository_git_access WHERE user_id=?1 AND project_access) ORDER BY created_at DESC")
-            .bind(member.map(|u| &u.user.id)).fetch_all(&self.pool).await?)
+            .bind(operator.member()).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(rows)
     }
 
     pub async fn issue(&self, id: &str) -> Result<IssueRecord, StoreError> {
@@ -2142,25 +2201,40 @@ impl Store {
             )
             .await?;
         }
-        transaction.commit().await?;
-        self.review(id).await
-    }
-
-    pub async fn review(&self, id: &str) -> Result<ReviewRecord, StoreError> {
-        sqlx::query_as(review_select!("WHERE r.id = ?"))
+        let receipt = sqlx::query_as(review_select!("WHERE r.id = ?"))
             .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(StoreError::NotFound)
+            .fetch_one(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(receipt)
     }
 
     pub async fn reviews(&self, pull_request_id: &str) -> Result<Vec<ReviewRecord>, StoreError> {
         self.pull_request(pull_request_id).await?;
+        Self::reviews_in(&mut *self.pool.acquire().await?, pull_request_id).await
+    }
+
+    pub async fn read_reviews(
+        &self,
+        id: &str,
+        session: Option<&str>,
+    ) -> Result<Vec<ReviewRecord>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::check_pr_reader(&mut tx, id, session).await?;
+        let rows = Self::reviews_in(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    async fn reviews_in(
+        db: &mut sqlx::SqliteConnection,
+        pull_request_id: &str,
+    ) -> Result<Vec<ReviewRecord>, StoreError> {
         Ok(sqlx::query_as(review_select!(
             "WHERE r.pull_request_id = ? ORDER BY r.rowid"
         ))
         .bind(pull_request_id)
-        .fetch_all(&self.pool)
+        .fetch_all(db)
         .await?)
     }
 
@@ -3863,23 +3937,40 @@ impl Store {
     }
 
     pub async fn run(&self, id: &str) -> Result<RunRecord, StoreError> {
-        sqlx::query_as("SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?")
-            .bind(id).fetch_optional(&self.pool).await?.ok_or(StoreError::NotFound)
+        Self::run_in(&mut *self.pool.acquire().await?, id).await
+    }
+
+    async fn run_in(db: &mut sqlx::SqliteConnection, id: &str) -> Result<RunRecord, StoreError> {
+        sqlx::query_as("SELECT * FROM runs WHERE id=?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?
+            .ok_or(StoreError::NotFound)
     }
 
     pub async fn task_for_run(&self, id: &str) -> Result<TaskRecord, StoreError> {
+        Self::task_for_run_in(&mut *self.pool.acquire().await?, id).await
+    }
+
+    async fn task_for_run_in(
+        db: &mut sqlx::SqliteConnection,
+        id: &str,
+    ) -> Result<TaskRecord, StoreError> {
         sqlx::query_as(
             "SELECT t.id, t.repository_id, r.owner AS repository_owner, r.name AS repository_name, t.title, t.description, t.mode, t.merge_policy, t.max_rework, t.created_at FROM tasks t JOIN repositories r ON r.id = t.repository_id JOIN runs run ON run.task_id = t.id WHERE run.id = ?",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(db)
         .await?
         .ok_or(StoreError::NotFound)
     }
 
     pub async fn runs(&self) -> Result<Vec<RunRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs ORDER BY created_at DESC")
-            .fetch_all(&self.pool).await?)
+        Ok(
+            sqlx::query_as("SELECT * FROM runs ORDER BY created_at DESC")
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     #[cfg(test)]
@@ -3903,7 +3994,15 @@ impl Store {
         Ok(events)
     }
 
-    pub async fn run_allows_control(&self, run: &RunRecord) -> Result<bool, StoreError> {
+    #[cfg(test)]
+    async fn run_allows_control(&self, run: &RunRecord) -> Result<bool, StoreError> {
+        Self::allows_control_in(&mut *self.pool.acquire().await?, run).await
+    }
+
+    async fn allows_control_in(
+        db: &mut sqlx::SqliteConnection,
+        run: &RunRecord,
+    ) -> Result<bool, StoreError> {
         if jewel_core::transition(
             parse_run_state(&run.state)?,
             jewel_core::RunState::Cancelled,
@@ -3913,7 +4012,7 @@ impl Store {
             return Ok(false);
         }
         Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases WHERE run_id=?1 AND deployment_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=?1) AND NOT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=?1)")
-            .bind(&run.id).fetch_one(&self.pool).await?)
+            .bind(&run.id).fetch_one(db).await?)
     }
 
     pub async fn run_takeover(
@@ -3921,13 +4020,39 @@ impl Store {
         run_id: &str,
     ) -> Result<Option<RunTakeoverRecord>, StoreError> {
         self.run(run_id).await?;
+        Self::takeover_in(&mut *self.pool.acquire().await?, run_id).await
+    }
+
+    async fn takeover_in(
+        db: &mut sqlx::SqliteConnection,
+        run_id: &str,
+    ) -> Result<Option<RunTakeoverRecord>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT id, run_id, holder, CASE WHEN status='active' AND expires_at<=CURRENT_TIMESTAMP THEN 'expired' ELSE status END status,
              expires_at, acquired_at, returned_at, note, commit_id, diff_summary, workspace_attempt FROM run_takeovers WHERE run_id = ? ORDER BY rowid DESC LIMIT 1",
         )
         .bind(run_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(db)
         .await?)
+    }
+
+    pub async fn takeover_detail(
+        &self,
+        run: &str,
+        session: Option<&str>,
+    ) -> Result<(Option<RunTakeoverRecord>, Option<String>), StoreError> {
+        let reader = ReplayReader::capture(session)?;
+        let mut tx = self.pool.begin().await?;
+        reader.check_run(&mut tx, run).await?;
+        let lease = Self::takeover_in(&mut tx, run).await?;
+        let attempt = match &lease {
+            Some(l) if session.is_some() && l.status == "active" => {
+                Self::workspace_attempt_in(&mut tx, run, &l.id, reader.actor()).await?
+            }
+            _ => None,
+        };
+        tx.commit().await?;
+        Ok((lease, attempt))
     }
 
     // Lease changes on an already paused Run are events, not Paused → Paused
@@ -3973,16 +4098,15 @@ impl Store {
         run: &str,
         id: &str,
         reason: &str,
-        user: &AuthUserRecord,
+        session: &str,
     ) -> Result<RunTakeoverRecord, StoreError> {
-        if !user.is_superadmin || user.must_change_password {
-            return Err(StoreError::Forbidden);
-        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = admin_session(&mut tx, session).await?;
+        let username = Self::username_in(&mut tx, &actor).await?;
         let reason = reason.trim();
         if reason.is_empty() || reason.len() > 2000 {
             return Err(StoreError::InvalidValue("takeover reason".into()));
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let lease: RunTakeoverRecord = sqlx::query_as(
             "UPDATE run_takeovers SET status='released',returned_at=CURRENT_TIMESTAMP
             WHERE run_id=? AND id=? AND status='active' AND expires_at>CURRENT_TIMESTAMP
@@ -3994,13 +4118,61 @@ impl Store {
         .await?
         .ok_or(StoreError::Conflict)?;
         let message = serde_json::json!({"kind":"takeover.released","takeover_id":id,"holder":lease.holder,
-            "reason":reason,"by":user.user.username});
-        Self::lease_event(&mut tx, run, &message, &user.user.id).await?;
+            "reason":reason,"by":username});
+        Self::lease_event(&mut tx, run, &message, &actor).await?;
         tx.commit().await?;
         Ok(lease)
     }
 
-    pub async fn acquire_run_takeover(
+    async fn username_in(
+        db: &mut sqlx::SqliteConnection,
+        actor: &str,
+    ) -> Result<String, StoreError> {
+        sqlx::query_scalar("SELECT username FROM users WHERE id=?")
+            .bind(actor)
+            .fetch_optional(db)
+            .await?
+            .ok_or(StoreError::Forbidden)
+    }
+
+    async fn takeover_holder(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run: &str,
+        session: &str,
+        supplied: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let reader = ReplayReader::capture(Some(session))?;
+        reader.controller(tx, run).await?;
+        let holder = Self::username_in(tx, reader.actor()).await?;
+        if supplied.is_some_and(|name| name != holder) {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(holder)
+    }
+
+    pub async fn request_takeover(
+        &self,
+        run: &str,
+        session: &str,
+        supplied: Option<&str>,
+        seconds: u64,
+        expected: Option<&TakeoverPreview>,
+    ) -> Result<RunTakeoverRecord, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let holder = Self::takeover_holder(&mut tx, run, session, supplied).await?;
+        Self::acquire_in(
+            tx,
+            &uuid::Uuid::now_v7().to_string(),
+            run,
+            &holder,
+            seconds,
+            expected,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn acquire_run_takeover(
         &self,
         takeover_id: &str,
         run_id: &str,
@@ -4011,13 +4183,27 @@ impl Store {
             .await
     }
 
-    pub async fn takeover_preview(&self, run: &str) -> Result<Option<TakeoverPreview>, StoreError> {
+    #[cfg(test)]
+    async fn takeover_preview(&self, run: &str) -> Result<Option<TakeoverPreview>, StoreError> {
         let mut db = self.pool.acquire().await?;
         TakeoverPreview::read(&mut db, run).await
     }
 
-    pub async fn acquire_checked_takeover(
+    #[cfg(test)]
+    async fn acquire_checked_takeover(
         &self,
+        takeover_id: &str,
+        run_id: &str,
+        holder: &str,
+        lease_seconds: u64,
+        expected: Option<&TakeoverPreview>,
+    ) -> Result<RunTakeoverRecord, StoreError> {
+        let tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::acquire_in(tx, takeover_id, run_id, holder, lease_seconds, expected).await
+    }
+
+    async fn acquire_in(
+        mut transaction: sqlx::Transaction<'_, sqlx::Sqlite>,
         takeover_id: &str,
         run_id: &str,
         holder: &str,
@@ -4031,24 +4217,11 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("takeover lease or holder".into()));
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::expire_takeover(&mut transaction, run_id).await?;
         if let Some(expected) = expected {
-            if TakeoverPreview::read(&mut transaction, run_id)
-                .await?
-                .as_ref()
-                != Some(expected)
-            {
-                return Err(StoreError::Conflict);
-            }
+            expected.verify(&mut transaction, run_id).await?;
         }
-        let current: RunRecord = sqlx::query_as(
-            "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
-        )
-        .bind(run_id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(StoreError::NotFound)?;
+        let current = Self::run_in(&mut transaction, run_id).await?;
         if parse_run_state(&current.state)?.is_terminal() {
             return Err(StoreError::InvalidTransition(
                 "terminal run cannot be taken over".into(),
@@ -4099,7 +4272,34 @@ impl Store {
         Ok(lease)
     }
 
-    pub async fn return_run_takeover(
+    pub async fn request_return(
+        &self,
+        run: &str,
+        session: &str,
+        request: &TakeoverReturn,
+    ) -> Result<RunTakeoverRecord, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let holder =
+            Self::takeover_holder(&mut tx, run, session, request.holder.as_deref()).await?;
+        if let Some(expected) = &request.expected {
+            expected.verify(&mut tx, run).await?;
+        }
+        let receipt = Self::return_in(
+            &mut tx,
+            run,
+            &request.takeover_id,
+            &holder,
+            &request.note,
+            request.commit_id.as_deref(),
+            &request.diff_summary,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    #[cfg(test)]
+    async fn return_run_takeover(
         &self,
         run_id: &str,
         takeover_id: &str,
@@ -4108,9 +4308,6 @@ impl Store {
         commit_id: Option<&str>,
         diff_summary: &str,
     ) -> Result<RunTakeoverRecord, StoreError> {
-        if holder.trim().is_empty() || note.len() > 20_000 || diff_summary.len() > 20_000 {
-            return Err(StoreError::InvalidValue("takeover return fields".into()));
-        }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let takeover = Self::return_in(
             &mut transaction,
@@ -4135,6 +4332,9 @@ impl Store {
         commit_id: Option<&str>,
         diff_summary: &str,
     ) -> Result<RunTakeoverRecord, StoreError> {
+        if holder.trim().is_empty() || note.len() > 20_000 || diff_summary.len() > 20_000 {
+            return Err(StoreError::InvalidValue("takeover return fields".into()));
+        }
         let takeover: RunTakeoverRecord = sqlx::query_as("UPDATE run_takeovers SET status = 'returned', returned_at = CURRENT_TIMESTAMP, note = ?, commit_id = ?, diff_summary = ?
             WHERE id=? AND run_id=? AND holder=? AND actor=? AND status='active' AND expires_at>CURRENT_TIMESTAMP
             AND EXISTS(SELECT 1 FROM runs WHERE id=run_id AND state='Paused') RETURNING *")
@@ -4151,18 +4351,26 @@ impl Store {
         Ok(takeover)
     }
 
-    pub async fn transition_run(
+    #[cfg(test)]
+    async fn transition_run(
         &self,
         id: &str,
         next: jewel_core::RunState,
         message: &str,
     ) -> Result<RunRecord, StoreError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.request_transition(id, next, message, None, None).await
+    }
+
+    async fn apply_transition(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+        next: jewel_core::RunState,
+        message: &str,
+    ) -> Result<RunRecord, StoreError> {
         if next == jewel_core::RunState::Queued
-            && Self::resume_agent(&mut transaction, id, message, false).await?
+            && Self::resume_agent(transaction, id, message, false).await?
         {
-            transaction.commit().await?;
-            return self.run(id).await;
+            return Self::run_in(transaction, id).await;
         }
         if !matches!(
             next,
@@ -4173,19 +4381,18 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM agent_dispatch WHERE run_id=?)",
         )
         .bind(id)
-        .fetch_one(&mut *transaction)
+        .fetch_one(&mut **transaction)
         .await?
         {
             return Err(StoreError::Conflict);
         }
         if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM run_releases WHERE run_id = ? AND (deployment_id IS NOT NULL OR ?))")
             .bind(id).bind(matches!(next, jewel_core::RunState::Approved | jewel_core::RunState::Merging | jewel_core::RunState::Merged))
-            .fetch_one(&mut *transaction).await? {
+            .fetch_one(&mut **transaction).await? {
             return Err(StoreError::InvalidTransition("managed release requires PR merge and node verification".into()));
         }
-        Self::transition_in(&mut transaction, id, next, message).await?;
-        transaction.commit().await?;
-        self.run(id).await
+        Self::transition_in(transaction, id, next, message).await?;
+        Self::run_in(transaction, id).await
     }
 
     async fn transition_in(
@@ -4206,13 +4413,7 @@ impl Store {
         }
         Self::expire_takeover(tx, id).await?;
         let transaction = &mut **tx;
-        let current: RunRecord = sqlx::query_as(
-            "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(StoreError::NotFound)?;
+        let current = Self::run_in(transaction, id).await?;
         let takeover_active: Option<String> = sqlx::query_scalar(
             "SELECT id FROM run_takeovers WHERE run_id = ? AND status = 'active' AND expires_at > CURRENT_TIMESTAMP LIMIT 1",
         )
@@ -6373,6 +6574,246 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_controls_recheck_identity_and_delegation_after_waiting() -> Result<(), StoreError>
+    {
+        use jewel_core::RunState::*;
+        let (store, path) = dispatch_fixture().await?;
+        let old = trigger_admin(&store).await?;
+        let live = store.issue_password_session("admin", "unused").await?;
+        let owner = issue_owner(&store).await;
+        let before = store.create_run("r", "task").await?;
+        with_request_actor("admin".into(), async {
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&old))
+                .execute(&mut *lock)
+                .await?;
+            let pending = store.request_transition("r", Queued, "", Some(0), Some(&old));
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store.run_detail("r", Some(&old)).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .request_workflow("r", WorkflowAction::Advance, false, false, None, Some(&old))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.request_transition("r", Queued, "", None, None).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(store.run_detail("r", Some(&live)).await?.can_control);
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(
+                store
+                    .request_workflow(
+                        "r",
+                        WorkflowAction::Advance,
+                        false,
+                        false,
+                        None,
+                        Some(&live)
+                    )
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .request_transition("r", Queued, "", None, Some(&live))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        assert_eq!(store.run("r").await?, before);
+        store.transition_run("r", Queued, "queue").await?;
+        with_request_actor("owner".into(), async {
+            let change = |state, version| store.request_transition("r", state, "", Some(version), Some(&owner));
+            assert!(!store.run_detail("r", Some(&owner)).await?.can_control);
+            assert!(matches!(change(Paused,1).await, Err(StoreError::Forbidden)));
+            sqlx::query("INSERT INTO agent_dispatch(run_id,phase,delegated_by) VALUES('r','queued','owner')").execute(store.pool()).await?;
+            assert!(matches!(change(NeedsHuman,1).await, Err(StoreError::Forbidden)));
+            assert_eq!(change(Paused,1).await?.state_version,2);
+            assert_eq!(store.run_detail("r", Some(&owner)).await?.can_resume, Some(true));
+            sqlx::query("CREATE TRIGGER no_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+            assert!(matches!(change(Queued,2).await, Err(StoreError::Database(_))));
+            assert_eq!(store.run_detail("r", Some(&owner)).await?.can_resume, Some(true));
+            sqlx::query("DROP TRIGGER no_audit").execute(store.pool()).await?;
+            assert_eq!(change(Queued,2).await?.state_version,3);
+            assert!(matches!(change(Paused,1).await, Err(StoreError::RunChanged)));
+            sqlx::query("INSERT INTO organizations(id,name,slug) VALUES('org','Shadow','acme')").execute(store.pool()).await?;
+            assert!(matches!(store.run_detail("r", Some(&owner)).await, Err(StoreError::Forbidden)));
+            assert!(matches!(change(Cancelled,3).await, Err(StoreError::Forbidden)));
+            Ok::<_,StoreError>(())
+        }).await?;
+        assert_eq!(store.run_events("r").await?.len(), 4);
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn takeover_mutations_require_live_authority_and_the_confirmed_lease(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let admin = trigger_admin(&store).await?;
+        let old = issue_owner(&store).await;
+        let live = store.issue_password_session("owner", "fixture").await?;
+        store.create_run("r", "task").await?;
+        store
+            .transition_run("r", jewel_core::RunState::Queued, "queue")
+            .await?;
+        sqlx::query(
+            "INSERT INTO agent_dispatch(run_id,phase,delegated_by) VALUES('r','queued','owner')",
+        )
+        .execute(store.pool())
+        .await?;
+        let request = with_request_actor("owner".into(), async {
+            let preview = store.takeover_preview("r").await?.unwrap();
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&old))
+                .execute(&mut *lock)
+                .await?;
+            let pending = store.request_takeover("r", &old, None, 60, Some(&preview));
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store.takeover_detail("r", Some(&old)).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.request_takeover("r", &admin, None, 60, None).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert_eq!(store.takeover_detail("r", Some(&live)).await?, (None, None));
+            let take = || store.request_takeover("r", &live, None, 60, Some(&preview));
+            let (a, b) = tokio::join!(take(), take());
+            let lease = match (a, b) {
+                (Ok(l), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(l)) => l,
+                _ => panic!("expected exactly one lease"),
+            };
+            assert_eq!(lease.holder, "acme");
+            let request = TakeoverReturn {
+                takeover_id: lease.id.clone(),
+                expected: store.takeover_preview("r").await?,
+                ..Default::default()
+            };
+            assert!(matches!(
+                store.request_return("r", &old, &request).await,
+                Err(StoreError::Forbidden)
+            ));
+            sqlx::query("UPDATE agent_dispatch SET delegated_by=NULL WHERE run_id='r'")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(
+                store.request_return("r", &live, &request).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.request_takeover("r", &live, None, 60, None).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert_eq!(
+                store.takeover_detail("r", Some(&live)).await?,
+                (Some(lease), None)
+            );
+            Ok::<_, StoreError>(request)
+        })
+        .await?;
+        with_request_actor("admin".into(), async {
+            let release = || store.force_release_takeover("r", &request.takeover_id,"reason", &admin);
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'").execute(store.pool()).await?;
+            assert!(matches!(release().await, Err(StoreError::Forbidden)));
+            sqlx::raw_sql("UPDATE users SET is_superadmin=1 WHERE id='admin'; CREATE TRIGGER deny_release BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+            assert!(matches!(release().await, Err(StoreError::Database(_))));
+            assert_eq!(store.run_takeover("r").await?.unwrap().status, "active");
+            sqlx::query("DROP TRIGGER deny_release").execute(store.pool()).await?;
+            assert_eq!(release().await?.status,"released");
+            assert_eq!(store.run("r").await?.state_version,2);
+            Ok::<_, StoreError>(())
+        }).await?;
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workflow_advance_is_versioned_and_rollback_creates_exactly_one_task(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("r", "task").await?;
+        let advance = |version| {
+            store.request_workflow(
+                "r",
+                WorkflowAction::Advance,
+                false,
+                false,
+                Some(version),
+                None,
+            )
+        };
+        let (a, b) = tokio::join!(advance(0), advance(0));
+        assert!(matches!(
+            (a, b),
+            (
+                Ok(RunWorkflowReceipt::Advanced(_)),
+                Err(StoreError::RunChanged)
+            ) | (
+                Err(StoreError::RunChanged),
+                Ok(RunWorkflowReceipt::Advanced(_))
+            )
+        ));
+        assert_eq!(store.run("r").await?.state, "Queued");
+        sqlx::raw_sql("UPDATE runs SET state='RollingBack' WHERE id='r';
+           CREATE TRIGGER reject_task BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT,'interrupted'); END;").execute(store.pool()).await?;
+        assert!(matches!(advance(2).await, Err(StoreError::Database(_))));
+        assert_eq!(store.run("r").await?.state, "RollingBack");
+        assert_eq!(store.run_events("r").await?.len(), 2);
+        sqlx::query("DROP TRIGGER reject_task")
+            .execute(store.pool())
+            .await?;
+        let RunWorkflowReceipt::RolledBack {
+            run,
+            follow_up_task,
+        } = advance(2).await?
+        else {
+            panic!("missing rollback receipt")
+        };
+        assert_eq!(run.state_version, 3);
+        assert_eq!(run.state, "RolledBack");
+        assert_eq!(*follow_up_task, store.task(&follow_up_task.id).await?);
+        assert!(matches!(advance(2).await, Err(StoreError::RunChanged)));
+        assert_eq!(store.tasks().await?.len(), 2);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE event->>'$.event'='run.transition'"
+            )
+            .fetch_one(store.pool())
+            .await?,
+            2
+        );
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn webhook_receives_are_bounded_and_consume_only_accepted_updates(
     ) -> Result<(), StoreError> {
         use webhooks::{Event, PushBatch};
@@ -6756,6 +7197,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_bindings_recheck_actor_generation_and_pinned_roles() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let admin = trigger_admin(&store).await?;
+        let revoked = store.issue_password_session("admin", "unused").await?;
+        let owner = issue_owner(&store).await;
+        let items = store
+            .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+            .await?;
+        store.create_run("run", "task").await?;
+        with_request_actor("admin".into(), async {
+            let read = || store.repository_models("acme", "api", Some(&admin));
+            let before = read().await?;
+            let update = RepositoryModels::Reviewed {
+                expected_revision: before.revision.clone(),
+                items: vec![items[0].clone()],
+            };
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&revoked))
+                .execute(&mut *lock)
+                .await?;
+            let pending = store.bind_repository_models("acme", "api", &update, &revoked);
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+            for bad in [Some(revoked.as_str()), Some(owner.as_str()), None] {
+                assert!(matches!(
+                    store.visible_models(bad).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
+                    store.repository_models("acme", "api", bad).await,
+                    Err(StoreError::Forbidden)
+                ));
+                if let Ok(reader) = ReplayReader::capture(bad) {
+                    assert!(matches!(
+                        store.read_run_models("run", &reader).await,
+                        Err(StoreError::Forbidden)
+                    ));
+                }
+            }
+            assert_eq!(read().await?.revision, before.revision);
+            let (first, second) = tokio::join!(
+                store.bind_repository_models("acme", "api", &update, &admin),
+                store.bind_repository_models("acme", "api", &update, &admin)
+            );
+            assert!(matches!(
+                (first, second),
+                (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))
+            ));
+            store
+                .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+                .await?;
+            let restored = read().await?;
+            assert_eq!(restored.items, items);
+            assert_ne!(restored.revision, before.revision);
+            assert!(matches!(
+                store
+                    .bind_repository_models("acme", "api", &update, &admin)
+                    .await,
+                Err(StoreError::Conflict)
+            ));
+            sqlx::query("UPDATE model_profiles SET harness='text-tools@1' WHERE id='critic'")
+                .execute(store.pool())
+                .await?;
+            assert_ne!(read().await?.revision, restored.revision);
+            let reader = ReplayReader::capture(Some(&admin))?;
+            assert_eq!(store.read_run_models("run", &reader).await?, items);
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+                .execute(store.pool())
+                .await?;
+            assert!(store.visible_models(Some(&admin)).await?.is_empty());
+            assert!(matches!(read().await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store.read_run_models("run", &reader).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .bind_repository_models("acme", "api", &update, &admin)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        with_request_actor("owner".into(), async {
+            let reader = ReplayReader::capture(Some(&owner))?;
+            assert_eq!(store.read_run_models("run", &reader).await?, items);
+            let read = || store.repository_models("acme", "api", Some(&owner));
+            assert_eq!(read().await?.items[1].harness, "text-tools@1");
+            sqlx::query("INSERT INTO organizations(id,name,slug) VALUES('shadow','Shadow','acme')")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(read().await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store.read_run_models("run", &reader).await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn task_run_rejects_stale_previews_and_replays_after_rebinding() -> Result<(), StoreError>
     {
         let (store, path) = dispatch_fixture().await?;
@@ -6854,11 +7407,12 @@ mod tests {
     ) -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         ready_worker(&store, "worker", 1).await;
-        store.ensure_bootstrap_admin().await?;
-        let actor: String =
-            sqlx::query_scalar("UPDATE auth_accounts SET must_change_password=0 RETURNING user_id")
-                .fetch_one(store.pool())
-                .await?;
+        let session = trigger_admin(&store).await?;
+        let actor = String::from("admin");
+        let reader = with_request_actor(actor.clone(), async {
+            ReplayReader::capture(Some(&session))
+        })
+        .await?;
         store
             .set_repository_models("acme", "api", "model", None, &actor)
             .await?;
@@ -6880,22 +7434,54 @@ mod tests {
                 revision,
                 summary: "file +1 -1",
             };
+            let other = store.issue_password_session(&actor, "unused").await?;
+            let queued =
+                with_request_actor(actor.clone(), async { ReplayReader::capture(Some(&other)) })
+                    .await?;
+            store
+                .check_workspace("live", lease, &claim.attempt, &queued)
+                .await?;
+            assert_eq!(
+                with_request_actor(actor.clone(), store.takeover_detail("live", Some(&other)))
+                    .await?
+                    .1
+                    .as_ref(),
+                Some(&claim.attempt)
+            );
+            store.revoke_session(&other).await?;
+            assert!(matches!(
+                store
+                    .check_workspace("live", lease, &claim.attempt, &queued)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                with_request_actor(
+                    actor.clone(),
+                    store.return_workspace(&claim, &queued, input(), |_, _| panic!("expired pin"))
+                )
+                .await,
+                Err(StoreError::Forbidden)
+            ));
+            store
+                .check_workspace("live", lease, &claim.attempt, &reader)
+                .await?;
             assert!(with_request_actor(
                 "other".into(),
-                store.return_workspace(&claim, input(), |_, _| panic!())
+                store.return_workspace(&claim, &reader, input(), |_, _| panic!())
             )
             .await
             .is_err());
             assert!(with_request_actor(
                 actor.clone(),
-                store.return_workspace(&claim, input(), |_, _| Err(StoreError::Conflict))
+                store.return_workspace(&claim, &reader, input(), |_, _| Err(StoreError::Conflict))
             )
             .await
             .is_err());
             assert_eq!(store.run_takeover("live").await?.unwrap().status, "active");
             let result = with_request_actor(
                 actor.clone(),
-                store.return_workspace(&claim, input(), |branch, original| {
+                store.return_workspace(&claim, &reader, input(), |branch, original| {
                     assert_eq!((branch, original), ("main", "start"));
                     Ok(())
                 }),
@@ -6903,10 +7489,19 @@ mod tests {
             .await?;
             assert_eq!(result.commit_id.as_deref(), Some(revision));
             assert_eq!(result.workspace_attempt.as_ref(), Some(&claim.attempt));
+            store.check_handoff_receipt(&claim, &reader, lease).await?;
+            assert!(matches!(
+                store.check_handoff_receipt(&claim, &queued, lease).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.check_handoff_receipt(&claim, &reader, "other").await,
+                Err(StoreError::Conflict)
+            ));
             assert_eq!(store.run_takeover("live").await?.unwrap(), result);
             assert!(with_request_actor(
                 actor.clone(),
-                store.return_workspace(&claim, input(), |_, _| panic!())
+                store.return_workspace(&claim, &reader, input(), |_, _| panic!())
             )
             .await
             .is_err());
@@ -6987,7 +7582,6 @@ mod tests {
             .execute(store.pool())
             .await?;
         let session = store.issue_password_session("admin", "unused").await?;
-        let admin = store.session_auth_user(&session).await?.unwrap();
         let assign = async |store: &Store, id: &str, grant: &ServerGrant| {
             with_request_actor(
                 "admin".into(),
@@ -7197,12 +7791,12 @@ mod tests {
             request_id: uuid::Uuid::now_v7().to_string(),
             text: "Check the boundary".into(),
         };
-        assert!(store.guide_agent("run", &member, &guide).await.is_err());
+        assert!(store.guide_agent("run", &reader, &guide).await.is_err());
         guide.role = "coder".into();
-        store.guide_agent("run", &member, &guide).await?;
+        store.guide_agent("run", &reader, &guide).await?;
         assign(&store, "b", &none).await?;
         guide.request_id = uuid::Uuid::now_v7().to_string();
-        assert!(store.guide_agent("run", &member, &guide).await.is_err());
+        assert!(store.guide_agent("run", &reader, &guide).await.is_err());
         assert!(store
             .model_guidance("run", &claim.attempt, "coder")
             .await?
@@ -7290,9 +7884,11 @@ mod tests {
             .workspace_event(&live, "held", None, &event)
             .await
             .is_err());
-        store
-            .force_release_takeover("live", "held", "changed worker rights", &admin)
-            .await?;
+        with_request_actor(
+            "admin".into(),
+            store.force_release_takeover("live", "held", "changed worker rights", &session),
+        )
+        .await?;
         let paused = store.takeover_preview("live").await?.unwrap();
         with_request_actor(
             "acme".into(),
@@ -7354,10 +7950,9 @@ mod tests {
     async fn merge_pool_rechecks_the_queue_job_and_base_at_publication() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         ready_worker(&store, "worker", 1).await;
-        store.ensure_bootstrap_admin().await?;
-        let admin: String = sqlx::query_scalar("SELECT id FROM users WHERE is_superadmin=1")
-            .fetch_one(store.pool())
-            .await?;
+        let admin = String::from("admin");
+        let session = trigger_admin(&store).await?;
+        let expired = store.issue_password_session(&admin, "unused").await?;
         sqlx::query("UPDATE tasks SET merge_policy='auto' WHERE id='task'")
             .execute(store.pool())
             .await?;
@@ -7370,15 +7965,55 @@ mod tests {
         for id in ["one", "two"] {
             store.create_run(id, "task").await?;
             assert!(store.enqueue_agent(id, &admin).await.is_err());
-            assert!(store
-                .confirm_auto_merge(id, "other", &check, false)
-                .await
-                .is_err());
-            store.confirm_auto_merge(id, &admin, &check, false).await?;
-            assert!(store
-                .confirm_auto_merge(id, &admin, &["true".into()], false)
-                .await
-                .is_err());
+            with_request_actor(admin.clone(), async {
+                if id == "one" {
+                    let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+                    sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                        .bind(hash_token(&expired))
+                        .execute(&mut *lock)
+                        .await?;
+                    let confirmation = store.confirm_auto_merge(id, &expired, &check, false);
+                    tokio::pin!(confirmation);
+                    assert!(tokio::time::timeout(
+                        std::time::Duration::from_millis(50),
+                        &mut confirmation
+                    )
+                    .await
+                    .is_err());
+                    lock.commit().await?;
+                    assert!(matches!(confirmation.await, Err(StoreError::Forbidden)));
+                    sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+                        .execute(store.pool())
+                        .await?;
+                    assert!(matches!(
+                        store.confirm_auto_merge(id, &session, &check, false).await,
+                        Err(StoreError::Forbidden)
+                    ));
+                    sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+                        .execute(store.pool())
+                        .await?;
+                }
+                assert!(store
+                    .auto_merge_configuration(id, &session)
+                    .await?
+                    .is_none());
+                let cfg = store
+                    .confirm_auto_merge(id, &session, &check, false)
+                    .await?;
+                assert_eq!(cfg.command, check);
+                assert!(matches!(
+                    store.auto_merge_configuration(id, &expired).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
+                    store
+                        .confirm_auto_merge(id, &session, &["true".into()], false)
+                        .await,
+                    Err(StoreError::InvalidTransition(_))
+                ));
+                Ok::<_, StoreError>(())
+            })
+            .await?;
             store.enqueue_agent(id, &admin).await?;
             let agent = store.claim_agent().await?.unwrap();
             publish_fixture(&store, &agent, id, "snapshot").await?;
@@ -7388,7 +8023,19 @@ mod tests {
                 .await?;
             prs.push(claim.pr_id);
         }
-        let first = store.merge_candidate(&prs[0]).await?;
+        let first = with_request_actor(admin.clone(), async {
+            assert!(matches!(
+                store.merge_pool_status(&prs[0], Some(&expired)).await,
+                Err(StoreError::Forbidden)
+            ));
+            let status = store.merge_pool_status(&prs[0], Some(&session)).await?;
+            assert_eq!(status.run_id.as_deref(), Some("one"));
+            assert_eq!(status.held, Some(false));
+            assert_eq!(status.state.as_deref(), Some("Reviewing"));
+            assert!(!serde_json::to_string(&status).unwrap().contains("command"));
+            Ok::<_, StoreError>(status.candidate.unwrap())
+        })
+        .await?;
         let second = store.merge_candidate(&prs[1]).await?;
         assert_eq!(second.position, Some(2));
         assert!(store.schedule_presubmit(&second, "tree2").await.is_err());
@@ -7804,9 +8451,15 @@ mod tests {
             Some("merged")
         );
         assert!(store
-            .workflow_checks(&pr, "source", "base", None)
+            .workflow_checks(
+                &store.pull_request(&pr).await?,
+                "source",
+                "base",
+                None,
+                false
+            )
             .await?
-            .0
+            .items
             .is_empty());
         store.finish_check_event(event, "unavailable").await?;
         store.finish_check_event(event, "matched").await?;
@@ -8461,20 +9114,11 @@ mod tests {
     #[tokio::test]
     async fn guidance_fences_roles_attempts_and_inflight_responses() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
-        let admin = AuthUserRecord {
-            user: store
-                .create_user(
-                    "admin",
-                    &CreateUserInput {
-                        username: "admin",
-                        display_name: "Admin",
-                        kind: "human",
-                    },
-                )
-                .await?,
-            is_superadmin: true,
-            must_change_password: false,
-        };
+        let session = trigger_admin(&store).await?;
+        let admin = with_request_actor("admin".into(), async {
+            ReplayReader::capture(Some(&session))
+        })
+        .await?;
         store
             .set_repository_models("acme", "api", "model", None, "admin")
             .await?;
@@ -8501,6 +9145,27 @@ mod tests {
             store.guide_agent("g", &admin, &input)
         )?;
         assert_eq!(first, retry);
+        let expired = store.issue_password_session("admin", "unused").await?;
+        let other = with_request_actor("admin".into(), async {
+            ReplayReader::capture(Some(&expired))
+        })
+        .await?;
+        assert_eq!(store.guide_agent("g", &other, &input).await?, first);
+        store.revoke_session(&expired).await?;
+        assert!(matches!(
+            store.guide_agent("g", &other, &input).await,
+            Err(StoreError::Forbidden)
+        ));
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store.guide_agent("g", &admin, &input).await,
+            Err(StoreError::Forbidden)
+        ));
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
         input.text = "Check negatives".into();
         assert!(store.guide_agent("g", &admin, &input).await.is_err());
         input.request_id = uuid::Uuid::now_v7().to_string();
@@ -9480,7 +10145,7 @@ mod tests {
         Ok(())
     }
 
-    async fn trigger_admin(store: &Store) -> Result<String, StoreError> {
+    pub(super) async fn trigger_admin(store: &Store) -> Result<String, StoreError> {
         sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1);
             INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','unused',0);")
             .execute(store.pool()).await?;
@@ -9946,14 +10611,15 @@ mod tests {
                 },
             )
             .await?;
-        let subscribe = |store: Store, pr: PullRequestRecord| async move {
+        let live = store.issue_password_session("admin", "unused").await?;
+        let subscribe = |store: Store, pr: PullRequestRecord, session: String| async move {
             with_request_actor(
                 "admin".into(),
-                store.watch_pr(&pr, "run", "ci.yml", &"a".repeat(64), false),
+                store.watch_pr(&pr, "run", "ci.yml", &"a".repeat(64), &session, false),
             )
             .await
         };
-        let initial = subscribe(store.clone(), pr.clone()).await?;
+        let initial = subscribe(store.clone(), pr.clone(), expired.clone()).await?;
         let check = CheckSource {
             pr_id: pr.id.clone(),
             edit_revision: pr.edit_revision,
@@ -9984,7 +10650,55 @@ mod tests {
                 workflow_timeout_minutes: 360,
             },
         )];
-        store.revoke_session(&expired).await?;
+        let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(hash_token(&expired))
+            .execute(&mut *lock)
+            .await?;
+        {
+            let stop = with_request_actor(
+                "admin".into(),
+                store.stop_pr_watch("pr", &initial.id, &expired),
+            );
+            tokio::pin!(stop);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut stop)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(stop.await, Err(StoreError::Forbidden)));
+        }
+        with_request_actor("admin".into(), async {
+            assert!(matches!(
+                store.pr_watch("pr", &expired).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.stop_pr_watch("pr", &initial.id, &expired).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .workflow_checks(&pr, "source", "target", Some(&expired), false)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            let view = store
+                .workflow_checks(&pr, "source", "target", Some(&live), false)
+                .await?;
+            assert_eq!(view.watch.flatten().as_ref(), Some(&initial));
+            let mut stale = pr.clone();
+            stale.edit_revision += 1;
+            assert!(matches!(
+                store
+                    .workflow_checks(&stale, "source", "target", Some(&live), false)
+                    .await,
+                Err(StoreError::PullRequestChanged)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         for source in [
             WorkflowSource::RequestedCheck {
                 check: &check,
@@ -10025,25 +10739,78 @@ mod tests {
             .await?,
             1
         );
-        let current = with_request_actor("admin".into(), store.pr_watch("pr"))
+        let current = with_request_actor("admin".into(), store.pr_watch("pr", &live))
             .await?
             .unwrap();
         assert_eq!(current.source_oid.as_deref(), Some("source"));
         assert_eq!(current.outcome.as_deref(), Some("queued"));
-        with_request_actor("admin".into(), store.stop_pr_watch("pr", &current.id)).await?;
-        let next = subscribe(store.clone(), pr.clone()).await?;
+        with_request_actor(
+            "admin".into(),
+            store.stop_pr_watch("pr", &current.id, &live),
+        )
+        .await?;
+        assert!(matches!(
+            subscribe(store.clone(), pr.clone(), expired).await,
+            Err(StoreError::Forbidden)
+        ));
+        let next = subscribe(store.clone(), pr.clone(), live.clone()).await?;
         store.finish_pr_scan(&cursor, Scan::Changed).await?;
         store
             .finish_pr_scan(&next, Scan::Matched(&check, &jobs))
             .await?;
-        let existing = with_request_actor("admin".into(), store.pr_watch("pr"))
+        let existing = with_request_actor("admin".into(), store.pr_watch("pr", &live))
             .await?
             .unwrap();
         assert_eq!(existing.outcome.as_deref(), Some("existing"));
-        sqlx::raw_sql("UPDATE users SET is_superadmin=0; UPDATE users SET is_superadmin=1;")
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
             .execute(store.pool())
             .await?;
-        let new = subscribe(store.clone(), pr).await?;
+        assert!(matches!(
+            subscribe(store.clone(), pr.clone(), live.clone()).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            with_request_actor(
+                "admin".into(),
+                store.workflow_checks(&pr, "source", "target", Some(&live), false)
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
+        let owner = issue_owner(&store).await;
+        with_request_actor("owner".into(), async {
+            assert_eq!(
+                store
+                    .workflow_checks(&pr, "source", "target", Some(&owner), false)
+                    .await?
+                    .dispatch,
+                "forbidden"
+            );
+            assert!(store.pr_watch("pr", &owner).await?.is_none());
+            sqlx::query("INSERT INTO organizations(id,name,slug) VALUES('org','Shadow','acme')")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(
+                store
+                    .workflow_checks(&pr, "source", "target", Some(&owner), true)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.pr_watch("pr", &owner).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.stop_pr_watch("pr", &existing.id, &owner).await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        let new = subscribe(store.clone(), pr, live.clone()).await?;
         store.finish_pr_scan(&new, Scan::Superseded).await?;
         for count in 0..=5 {
             sqlx::query("UPDATE pr_watches SET due=0")
@@ -10053,7 +10820,7 @@ mod tests {
             assert_eq!(due.failures, count);
             store.finish_pr_scan(&due, Scan::Unavailable).await?;
         }
-        let paused = with_request_actor("admin".into(), store.pr_watch("pr"))
+        let paused = with_request_actor("admin".into(), store.pr_watch("pr", &live))
             .await?
             .unwrap();
         assert_eq!(paused.outcome.as_deref(), Some("unavailable"));
@@ -10061,9 +10828,11 @@ mod tests {
         sqlx::query("UPDATE pull_requests SET state='merged'")
             .execute(store.pool())
             .await?;
-        assert!(with_request_actor("admin".into(), store.pr_watch("pr"))
-            .await?
-            .is_none());
+        assert!(
+            with_request_actor("admin".into(), store.pr_watch("pr", &live))
+                .await?
+                .is_none()
+        );
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
@@ -11277,10 +12046,14 @@ mod tests {
             revision: "human",
             summary: "updated",
         };
+        let reader = with_request_actor("owner".into(), async {
+            ReplayReader::capture(Some(&session))
+        })
+        .await?;
         assert!(matches!(
             with_request_actor(
                 "owner".into(),
-                store.return_workspace(&claim, handoff, |_, _| panic!("unexpected pin"))
+                store.return_workspace(&claim, &reader, handoff, |_, _| panic!("unexpected pin"))
             )
             .await,
             Err(StoreError::Conflict)
@@ -11340,7 +12113,10 @@ mod tests {
         store.enqueue_agent("active", "owner").await?;
         let claim = store.claim_agent().await?.unwrap();
         store.enqueue_agent("queued", "owner").await?;
-        let admin = store.session_auth_user(&session).await?.unwrap();
+        let admin = with_request_actor("owner".into(), async {
+            ReplayReader::capture(Some(&session))
+        })
+        .await?;
         let mut guide = Guidance {
             attempt: claim.attempt.clone(),
             role: "coder".into(),

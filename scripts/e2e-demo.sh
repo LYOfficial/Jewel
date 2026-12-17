@@ -383,7 +383,8 @@ print(json.dumps(dict(**published[-1], checkpoint=checkpoint["checkpoint"])))' "
 }
 confirm_pool() {
   curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
-    -d '{"confirm":true,"held":true,"command":["python3","test_health.py"]}' "$BASE_URL/api/v1/runs/$1/auto-merge"
+    -d '{"confirm":true,"held":true,"command":["python3","test_health.py"]}' "$BASE_URL/api/v1/runs/$1/auto-merge" | python3 -c 'import json,sys
+assert json.load(sys.stdin)==dict(run_id=sys.argv[1],configuration=dict(command=["python3","test_health.py"],held=True))' "$1"
 }
 test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"confirm":true,"command":["true"]}' "$BASE_URL/api/v1/runs/$run_id/auto-merge")" = 403
 confirm_pool "$run_id"
@@ -490,10 +491,13 @@ assert ("both-checks-passed" in out if sys.argv[2]=="2" else sys.argv[1] in out 
 done
 echo "jewel.run: original default branch, isolated SSH matrix and one report across restart and rework OK"
 review comment /hold
-api_curl -fsS "$pr_api/merge-pool" | grep -q '"held":true'
+api_curl -fsS "$pr_api/merge-pool" | python3 -c 'import json,sys
+p=json.load(sys.stdin); assert p["held"] and [p["pr_id"],p["run_id"]]==sys.argv[1:]
+c=p["candidate"]; assert c is None or (c["held"] and c["pr_id"]==p["pr_id"] and c["run_id"]==p["run_id"] and "command" not in c)' "$pr_id" "$run_id"
 workflow=$(api_curl -fsS "$pr_api/checks" | python3 -c 'import json,sys
 v=json.load(sys.stdin); path=".github/workflows/ci.yml"
-assert not v["workflow_changed"] and v["workflows"]==[dict(path=path,matches=True,reason=None)],v
+ci,=v["workflows"]
+assert not v["workflow_changed"] and ci==dict(path=path,matches=True,reason=None,jobs=3,digest=ci["digest"]) and len(ci["digest"])==64,v
 assert [v["source_oid"],v["target_oid"]]==sys.argv[1:]
 print(json.dumps(dict(path=path,source_oid=sys.argv[1],target_oid=sys.argv[2])))' "$source" "$base")
 jobs=$(api_curl -fsS "$pr_api/checks?results_only=true" | python3 -c 'import json,sys

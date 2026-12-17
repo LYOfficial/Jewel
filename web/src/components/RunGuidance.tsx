@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { asError, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
 import { requestId } from "./requestId";
+import type { Api } from "./JewelApp";
 
 type Target = { attempt: string; roles: string[] };
 type Row = {
@@ -10,7 +11,7 @@ type Row = {
   info: { kind: string; attempt?: string; author?: string; data?: { role?: string; text?: string; sequence?: number } };
 };
 type Props = {
-  api: <T>(path: string, init: RequestInit) => Promise<T>;
+  api: Api;
   url: string;
   target?: Target;
   group: boolean;
@@ -53,12 +54,16 @@ export default function RunGuidance({ target, api, url, events, group, filter }:
     setBusy(true);
     setError("");
     try {
-      const { sequence } = await api<{ sequence: number }>(url, {
-        method: "POST",
-        body: JSON.stringify(draft),
-        signal: AbortSignal.timeout(12000),
-      });
-      if (!Number.isSafeInteger(sequence)) throw new Error("Failed to fetch");
+      const { sequence } = await api<{ sequence: number }>(
+        url,
+        {
+          method: "POST",
+          body: JSON.stringify(draft),
+          signal: AbortSignal.timeout(12000),
+        },
+        202,
+      );
+      if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error("Failed to fetch");
       setSent(sequence);
       setDraft(undefined);
     } catch (e) {

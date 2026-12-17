@@ -48,31 +48,55 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(sqlx::FromRow, Serialize)]
+#[derive(sqlx::FromRow, Serialize, utoipa::ToSchema)]
+#[schema(as = MergeCandidate)]
 pub struct Candidate {
     pub run_id: String,
     pub pr_id: String,
     pub review_id: String,
     pub source_oid: String,
     pub target_oid: String,
+    #[schema(required = true)]
     pub job_id: Option<String>,
+    #[schema(required = true)]
     pub job_state: Option<String>,
+    #[schema(required = true)]
     pub tree_oid: Option<String>,
     pub held: bool,
     pub awaiting_signatures: bool,
+    #[schema(required = true)]
     pub position: Option<i64>,
     #[serde(skip)]
     command: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct AutoMergeConfig {
+    pub command: Vec<String>,
+    pub held: bool,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct MergePoolStatus {
+    pub pr_id: String,
+    #[schema(required = true)]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[schema(required = true)]
+    pub candidate: Option<Candidate>,
 }
 
 impl Store {
     pub async fn confirm_auto_merge(
         &self,
         run: &str,
-        actor: &str,
+        session: &str,
         command: &[String],
         held: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<AutoMergeConfig, StoreError> {
         if command.is_empty()
             || command.len() > 64
             || command[0].trim().is_empty()
@@ -84,18 +108,17 @@ impl Store {
             ));
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = super::admin_session(&mut tx, session).await?;
         let result = sqlx::query(
             "INSERT OR IGNORE INTO merge_pool(run_id,command,held)
             SELECT r.id,?,? FROM runs r JOIN tasks t ON t.id=r.task_id
             JOIN run_models c ON c.run_id=r.id AND c.role='coder'
             JOIN run_models v ON v.run_id=r.id AND v.role='reviewer' AND v.model_id!=c.model_id
-            WHERE r.id=? AND r.state='Created' AND t.mode IN ('single','group') AND t.merge_policy='auto'
-            AND EXISTS (SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)",
+            WHERE r.id=? AND r.state='Created' AND t.mode IN ('single','group') AND t.merge_policy='auto'",
         )
         .bind(json!(command).to_string())
         .bind(held)
         .bind(run)
-        .bind(actor)
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() != 1 {
@@ -111,7 +134,10 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(AutoMergeConfig {
+            command: command.to_vec(),
+            held,
+        })
     }
 
     pub async fn merge_candidates(&self) -> Result<Vec<Candidate>, StoreError> {
@@ -120,10 +146,19 @@ impl Store {
             .fetch_all(&self.pool).await?)
     }
 
-    pub async fn merge_candidate(&self, pr: &str) -> Result<Candidate, StoreError> {
-        sqlx::query_as("SELECT c.*,q.position,EXISTS(SELECT 1 FROM merge_signature_wait w WHERE w.pr_id=c.pr_id AND w.job_id=c.job_id) awaiting_signatures FROM merge_candidates c LEFT JOIN merge_ready_queue q USING(run_id) WHERE pr_id=?")
+    async fn candidate_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        pr: &str,
+    ) -> Result<Option<Candidate>, StoreError> {
+        Ok(sqlx::query_as("SELECT c.*,q.position,EXISTS(SELECT 1 FROM merge_signature_wait w WHERE w.pr_id=c.pr_id AND w.job_id=c.job_id) awaiting_signatures FROM merge_candidates c LEFT JOIN merge_ready_queue q USING(run_id) WHERE pr_id=?")
             .bind(pr)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut **tx).await?)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn merge_candidate(&self, pr: &str) -> Result<Candidate, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::candidate_in(&mut tx, pr)
             .await?
             .ok_or(StoreError::NotFound)
     }
@@ -131,23 +166,58 @@ impl Store {
     pub async fn auto_merge_configuration(
         &self,
         run: &str,
-    ) -> Result<Option<serde_json::Value>, StoreError> {
+        session: &str,
+    ) -> Result<Option<AutoMergeConfig>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        super::admin_session(&mut tx, session).await?;
+        sqlx::query("SELECT 1 FROM runs WHERE id=?")
+            .bind(run)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::NotFound)?;
         let row: Option<(String, bool)> =
             sqlx::query_as("SELECT command,held FROM merge_pool WHERE run_id=?")
                 .bind(run)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?;
+        tx.commit().await?;
         row.map(|(command, held)| {
             let args: Vec<String> = serde_json::from_str(&command)
                 .map_err(|_| StoreError::InvalidValue("presubmit".into()))?;
-            Ok(json!({"command":args,"held":held}))
+            Ok(AutoMergeConfig {
+                command: args,
+                held,
+            })
         })
         .transpose()
     }
 
-    pub async fn pool_run(&self, pr: &str) -> Result<Option<(String, bool, String)>, StoreError> {
-        Ok(sqlx::query_as("SELECT q.run_id,q.held,r.state FROM merge_pool q JOIN runs r ON r.id=q.run_id JOIN agent_dispatch a ON a.run_id=q.run_id WHERE a.pr_id=?")
-            .bind(pr).fetch_optional(&self.pool).await?)
+    pub async fn merge_pool_status(
+        &self,
+        pr: &str,
+        session: Option<&str>,
+    ) -> Result<MergePoolStatus, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::check_pr_reader(&mut tx, pr, session).await?;
+        let binding: Option<(String, bool, String)> = sqlx::query_as("SELECT q.run_id,q.held,r.state FROM merge_pool q JOIN runs r ON r.id=q.run_id JOIN agent_dispatch a ON a.run_id=q.run_id WHERE a.pr_id=?")
+            .bind(pr).fetch_optional(&mut *tx).await?;
+        let (run_id, held, state, candidate) = match binding {
+            Some((run, held, state)) => (
+                Some(run),
+                Some(held),
+                Some(state),
+                Self::candidate_in(&mut tx, pr).await?,
+            ),
+            None => (None, None, None, None),
+        };
+        tx.commit().await?;
+        Ok(MergePoolStatus {
+            pr_id: pr.into(),
+            run_id,
+            held,
+            state,
+            candidate,
+        })
     }
 
     pub async fn schedule_presubmit(&self, c: &Candidate, tree: &str) -> Result<(), StoreError> {

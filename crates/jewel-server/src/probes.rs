@@ -5,6 +5,7 @@ use jewel_ssh::SshClientError;
 use jewel_store::ProbeFailure;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Mutex, time::Instant};
+use tokio::time::{timeout_at, Instant as Clock};
 
 struct Upload {
     updating: bool,
@@ -277,38 +278,98 @@ pub(super) async fn manual(
     }
 }
 
+// Only connection and node.info can fail readiness. All subsequent exchanges
+// share the original deadline, with two seconds reserved for returning the result.
+#[derive(Clone, Copy)]
+struct ProbeBudget(Clock);
+
+impl ProbeBudget {
+    fn start() -> Self {
+        Self(Clock::now() + Duration::from_secs(45))
+    }
+
+    async fn required<T>(
+        self,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<T, ProbeFailure> {
+        if Clock::now() >= self.0 {
+            return Err(ProbeFailure::Timeout);
+        }
+        timeout_at(self.0, work)
+            .await
+            .map_err(|_| ProbeFailure::Timeout)
+    }
+
+    async fn optional<T>(
+        self,
+        seconds: u64,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let end = self.0 - Duration::from_secs(2);
+        let now = Clock::now();
+        // timeout_at may poll the future even if the deadline has already passed.
+        if now >= end {
+            return None;
+        }
+        timeout_at(end.min(now + Duration::from_secs(seconds)), work)
+            .await
+            .ok()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_probe_keeps_capabilities_without_starting_late_requests() {
+    use tokio::time::sleep;
+    let budget = ProbeBudget::start();
+    let secs = Duration::from_secs;
+    assert!(budget.required(sleep(secs(14))).await.is_ok());
+    assert!(budget.required(sleep(secs(26))).await.is_ok());
+    assert_eq!(budget.optional(8, sleep(secs(7))).await, None);
+    assert_eq!(Clock::now(), budget.0 - secs(2));
+    assert_eq!(
+        budget.optional(5, async { panic!("late RPC") }).await,
+        None::<()>
+    );
+
+    // A slow required reply still gets the full deadline. Short optional
+    // limits must also work when the total budget is not close to exhaustion.
+    let budget = ProbeBudget::start();
+    assert!(budget.optional(5, sleep(secs(6))).await.is_none());
+    assert_eq!(Clock::now(), budget.0 - secs(40));
+    assert!(budget.required(sleep(secs(39))).await.is_ok());
+    assert!(matches!(
+        budget.required(sleep(secs(2))).await,
+        Err(ProbeFailure::Timeout)
+    ));
+}
+
 async fn measure(options: SshConnectOptions, role: &str) -> Result<(Value, Value), ProbeFailure> {
-    let started = Instant::now();
-    let mut session = NodeSession::connect(options).await.map_err(|e| match e {
-        SshClientError::FingerprintMismatch { .. } => ProbeFailure::Identity,
-        SshClientError::Key(_)
-        | SshClientError::Authentication
-        | SshClientError::PublicKeyRejected
-        | SshClientError::Decryption => ProbeFailure::Credentials,
-        SshClientError::Timeout => ProbeFailure::Timeout,
-        _ => ProbeFailure::Connection,
-    })?;
+    let budget = ProbeBudget::start();
+    let mut session = budget
+        .required(NodeSession::connect(options))
+        .await?
+        .map_err(|e| match e {
+            SshClientError::FingerprintMismatch { .. } => ProbeFailure::Identity,
+            SshClientError::Key(_)
+            | SshClientError::Authentication
+            | SshClientError::PublicKeyRejected
+            | SshClientError::Decryption => ProbeFailure::Credentials,
+            SshClientError::Timeout => ProbeFailure::Timeout,
+            _ => ProbeFailure::Connection,
+        })?;
     let worker = matches!(role, "worker" | "trusted");
-    let mut result = capabilities(&mut session, worker).await;
-    let _ = timeout(Duration::from_secs(1), session.close()).await;
+    let result = capabilities(&mut session, worker, budget).await;
+    let _ = budget.optional(1, session.close()).await;
+    let (mut node, link) = result?;
     // Preserve successful node.info even when a restricted account cannot open
     // another channel. Never promote a failed sandbox based on file presence.
-    if let Ok((node, _)) = &mut result {
-        if worker
-            && node.info.os == "linux"
-            && (node.info.job_sandbox != 1 || (role == "worker" && node.info.agent_sandbox != 1))
-        {
-            let budget = Duration::from_secs(43)
-                .saturating_sub(started.elapsed())
-                .min(Duration::from_secs(5));
-            if !budget.is_zero() {
-                if let Ok(Some(checks)) = timeout(budget, session.worker_checks()).await {
-                    node.worker_checks = Some(checks);
-                }
-            }
-        }
+    if worker
+        && node.info.os == "linux"
+        && (node.info.job_sandbox != 1 || (role == "worker" && node.info.agent_sandbox != 1))
+    {
+        node.worker_checks = budget.optional(5, session.worker_checks()).await.flatten();
     }
-    result.map(|(node, link)| (json!(node), json!(link)))
+    Ok((json!(node), json!(link)))
 }
 
 // Admit only consistent integer totals. A timeout or incomplete response must
@@ -327,14 +388,15 @@ fn cache_sample(report: &Value) -> Option<BuildCacheSample> {
 async fn capabilities(
     session: &mut NodeSession,
     worker: bool,
+    budget: ProbeBudget,
 ) -> Result<(NodeSnapshot, Option<relay::Link>), ProbeFailure> {
-    let response = session
-        .request(RpcRequest {
+    let response = budget
+        .required(session.request(RpcRequest {
             id: 1,
             method: "node.info".into(),
             params: json!({}),
-        })
-        .await
+        }))
+        .await?
         .map_err(|e| match e {
             SshClientError::RemoteExit(127) => ProbeFailure::Missing,
             SshClientError::Timeout => ProbeFailure::Timeout,
@@ -368,9 +430,9 @@ async fn capabilities(
             method: "workspace.gc".into(),
             params: json!({}),
         });
-        let report = timeout(Duration::from_secs(8), request)
+        let report = budget
+            .optional(8, request)
             .await
-            .ok()
             .and_then(Result::ok)
             .filter(|r| r.error.is_none())
             .and_then(|r| r.result)
@@ -389,9 +451,9 @@ async fn capabilities(
         snapshot.workspace_cleanup = Some(report);
     }
     // A slow optional link sample must not invalidate a successful capability check.
-    let link = timeout(Duration::from_secs(5), relay::measure(session, None))
+    let link = budget
+        .optional(5, relay::measure(session, None))
         .await
-        .ok()
         .and_then(Result::ok);
     // This is the last request: a timed-out channel cannot be reused. Never
     // issue a full docker.df on a worker or make the optional read a ready gate.
@@ -401,9 +463,9 @@ async fn capabilities(
             method: "node.build_cache".into(),
             params: json!({}),
         });
-        if let Some(report) = timeout(Duration::from_secs(5), request)
+        if let Some(report) = budget
+            .optional(5, request)
             .await
-            .ok()
             .and_then(Result::ok)
             .filter(|r| r.error.is_none())
             .and_then(|r| r.result)
@@ -456,9 +518,7 @@ pub(super) async fn run(
         enrollment::managed_options(store, &server).await
     };
     let measured = match options {
-        Ok(options) => timeout(Duration::from_secs(45), measure(options, &server.role))
-            .await
-            .unwrap_or(Err(ProbeFailure::Timeout)),
+        Ok(options) => measure(options, &server.role).await,
         Err(StoreError::InvalidMasterKey | StoreError::InvalidValue(_)) => {
             Err(ProbeFailure::Credentials)
         }

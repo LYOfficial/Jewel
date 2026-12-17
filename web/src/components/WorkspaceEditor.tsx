@@ -3,6 +3,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { CodeEditor, lineEnding } from "./CodeEditor";
 import { Icon } from "./Icon";
+import type { Api, LeaseState } from "./JewelApp";
+import { validLease } from "./replay";
 import "./workspace-editor.css";
 
 export type Workspace = { attempt: string; takeover_id: string; base: string };
@@ -11,11 +13,12 @@ type Directory = { path: string; truncated: boolean; items: { name: string; dire
 type Props = {
   run: string;
   session: Workspace;
+  holder?: string;
   current?: Workspace;
   stopped: boolean;
   receipt?: string;
   events: { message: string }[];
-  api: <T>(path: string, options: RequestInit) => Promise<T>;
+  api: Api;
   close: () => void;
   refresh: () => Promise<void>;
 };
@@ -46,8 +49,29 @@ function recentFiles(events: Props["events"], session: Workspace) {
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 
+function text(value: string) {
+  return typeof value === "string" && !value.includes("\0") && bytes(value) <= 128 * 1024;
+}
+
+async function verifyFile(file: Pick<FileSnapshot, "path" | "content" | "sha256">, path: string) {
+  if (
+    file?.path !== path ||
+    !text(file.content) ||
+    typeof file.sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(file.sha256)
+  )
+    return false;
+  // Plain HTTP installations lack Web Crypto. The worker and server also check the exact bytes.
+  if (!crypto.subtle) return true;
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(file.content));
+  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("") === file.sha256;
+}
+
+type ChangedFile = { path: string; binary: boolean; additions: number; deletions: number };
+
 export default function WorkspaceEditor({
   session,
+  holder,
   current,
   stopped,
   receipt,
@@ -114,11 +138,15 @@ export default function WorkspaceEditor({
     bytes(note) <= 20000;
   const request = useCallback(
     <T,>(method: string, params: object, signal?: AbortSignal) =>
-      api<T>(`/api/v1/runs/${encodeURIComponent(run)}/takeover/${method}`, {
-        method: "POST",
-        body: JSON.stringify({ takeover_id: session.takeover_id, attempt: session.attempt, ...params }),
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
-      }),
+      api<T>(
+        `/api/v1/runs/${encodeURIComponent(run)}/takeover/${method}`,
+        {
+          method: "POST",
+          body: JSON.stringify({ takeover_id: session.takeover_id, attempt: session.attempt, ...params }),
+          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
+        },
+        200,
+      ),
     [run, api, session],
   );
 
@@ -174,6 +202,22 @@ export default function WorkspaceEditor({
       setError(null);
       try {
         const page = await request<Directory>("list", { path }, signal);
+        if (
+          page?.path !== path ||
+          typeof page.truncated !== "boolean" ||
+          !Array.isArray(page.items) ||
+          page.items.length > 2048 ||
+          page.items.some(
+            (item) =>
+              typeof item?.directory !== "boolean" ||
+              typeof item.name !== "string" ||
+              !item.name ||
+              [".", ".."].includes(item.name) ||
+              /[\\/\p{Cc}]/u.test(item.name),
+          ) ||
+          new Set(page.items.map((item) => item.name)).size !== page.items.length
+        )
+          throw new Error("Failed to fetch");
         if (!signal?.aborted && active.current) {
           setDir(page);
           setLimit(100);
@@ -216,8 +260,13 @@ export default function WorkspaceEditor({
     if (!name || (dirty && !window.confirm(tr("discardUncommittedChanges")))) return;
     void act(async () => {
       const next = await request<FileSnapshot>("file", { path: name, compare: true });
+      if (
+        next?.base !== session.base ||
+        (next.original !== null && !text(next.original)) ||
+        !(await verifyFile(next, name))
+      )
+        throw new ApiError("workspace_changed", 409);
       if (!active.current) return;
-      if (next.base !== session.base || next.path !== name) throw new ApiError("workspace_changed", 409);
       // A newer worker copy must be selected explicitly. Never silently change a reviewed digest.
       setReselect(selected.some((s) => s.path === name && s.sha256 !== next.sha256));
       setSelected((items) => items.filter((s) => s.path !== name || s.sha256 === next.sha256));
@@ -238,10 +287,9 @@ export default function WorkspaceEditor({
         expected_sha256: file.sha256,
         content: draft,
       });
+      if (next?.content !== draft || !(await verifyFile(next, file.path))) throw new ApiError("workspace_changed", 409);
       if (!active.current) return;
-      if (next.path !== file.path || next.content !== draft || !next.sha256)
-        throw new ApiError("workspace_changed", 409);
-      setFile({ ...file, ...next });
+      setFile({ ...file, content: draft, sha256: next.sha256 });
       setSaved(true);
       setReselect(included);
       setSelected((items) => items.filter((s) => s.path !== file.path));
@@ -252,23 +300,35 @@ export default function WorkspaceEditor({
     if (!reviewing || !ready) return;
     void act(async () => {
       try {
-        const { takeover } = await request<{
-          takeover?: { id: string; status: string; workspace_attempt: string; commit_id: string };
-        }>("commit", {
+        const result = await request<LeaseState & { files: ChangedFile[] }>("commit", {
           base: session.base,
           files: Object.fromEntries(selected.map((s) => [s.path, s.sha256])),
           message,
           note,
         });
+        const { takeover, files } = result;
         if (
+          !validLease(result, run) ||
           takeover?.id !== session.takeover_id ||
+          takeover.holder !== holder ||
+          takeover.note !== note ||
           takeover.workspace_attempt !== session.attempt ||
           takeover.status !== "returned" ||
-          !takeover.commit_id
+          !takeover.commit_id ||
+          takeover.commit_id === session.base ||
+          !Array.isArray(files) ||
+          files.length !== selected.length ||
+          files.some(
+            (file) =>
+              file?.binary !== false ||
+              ![file.additions, file.deletions].every((n) => Number.isSafeInteger(n) && n >= 0),
+          ) ||
+          !selected.every((s) => files.some((file) => file.path === s.path)) ||
+          takeover.diff_summary !== files.map((f) => `${f.path} +${f.additions} -${f.deletions}`).join("\n")
         )
           throw new Error();
       } catch (e) {
-        if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) setUncertain(true);
+        if (!(e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408)) setUncertain(true);
         throw e;
       }
       close();

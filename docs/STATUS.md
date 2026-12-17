@@ -1,9 +1,67 @@
 # Jewel 状态
 
+## 2026-12-18 M4/M6/M7 · 仓库模型绑定与运行快照
+
+- **已实现**：目录、仓库绑定和运行快照在读取事务中复核会话与可见性。新格式写入复核原管理员、绑定版本和有序角色配置，替换与审计同时提交。新旧写入均更新持久世代，防止改回原值后旧页面覆盖。网页核对仓库、角色、协议、Harness 和回执版本；失联或冲突后保留草稿，重读绑定与目录。任务预览和运行快照核对归属，错误时阻止提交或派发。
+- **未实现与已知问题**：旧格式仍可无版本替换；草稿仅在当前页面保留。真实跨提供方组合待验收。前序 `7bf6765` 的 CI 50141540944 已通过，Dependabot 开放告警和开放 PR 均为 0。
+- **测试结果**：构建、Rust 268/268、格式、Clippy、Ruff、264 项 SPDX、TypeScript、Next.js、Worker 通过。三语各 1863 项，首屏脚本 gzip 299508 字节。OpenAPI 108 路径、133 项本机成功、12 项远端拒绝、277 个模型。网关回归及 Chrome 反馈、权限套件通过；专项验证错误成功码、错误归属、异常版本、重读失败锁定、360px 三语冲突、实际写入后断线与恢复。
+- **前序发布**：`44dd54c` CI 50142924039、Compose 50142923998 成功，16/16，扫描 0 HIGH/CRITICAL。208 发布后容器健康，保留 `f1bea6e` 回滚，备份 821 项，根分区可用 65G、构建缓存 0B。公网强制刷新后 108 条接口路径，四台服务器在线，普通拉取请求详情、审校、差异、合并池、历史、路径审批及运行自动合并配置均返回 200。
+- **演示命令**：`cargo test -p jewel-store model_bindings_recheck_actor_generation_and_pinned_roles`、`python scripts/test-openapi.py`、`python scripts/test-agent-gateway.py`、`python scripts/test-server-access.py`。
+
+## 2026-12-18 M5/M6/M7 · 路径审批版本与草稿保护
+
+- **已实现**：平台规则读写在事务内核对原管理员会话，限制 JSON 为 256 KiB、规则文本为 32 KiB，按版本替换并审计。网页限时 15 秒，核对状态码、递增版本及规范化条目；冲突或回执不明时锁定草稿并读取生效版本，支持局部重试和人工比对。
+- **未实现与已知问题**：待接入团队审批；草稿只保留在当前编辑页面。服务器系统依赖需另行配置。208 最新复查根分区可用 65G、构建缓存 0B。
+- **测试结果**：工作区构建、Rust 267/267、Clippy、格式、Ruff、TypeScript、Next.js、Worker 通过。三语各 1858 项，首屏脚本 gzip 299191 字节。OpenAPI 108 路径、133 项本机成功、12 项远端拒绝、276 个模型；覆盖写锁期间注销、降权、请求边界、版本失效、审计回滚和禁止缓存。Chrome 定向覆盖错误回执、重读失败、360px 三语并发冲突与已提交后断线。
+- **演示命令**：`cargo test -p jewel-store platform_and_tree_rules`、`python scripts/test-openapi.py`、`python scripts/test-server-access.py`。
+
+## 2026-12-18 M6/M7/M11 · 迁入审阅历史与浏览器回执
+
+- **已实现**：归档评论、行内批注及审阅在读取事务内复核原会话和项目权限，返回拉取请求及逐条记录标识，禁用缓存并纳入 OpenAPI。网页校验归属、来源、重复项及扩展信息，15 秒超时后可局部重试，历史审阅仅供查阅。修复 CI 50139383527 中密钥选择器测试在写入回执抵达前读取空列表的竞态。
+- **未实现与已知问题**：真实提供方的授权升级和刷新尚未验收。前序 `21e4a40` CI 50137359364、Compose 50137359539 均成功（16/16），包括新合并池断言；后续变更待新一轮远端验收。
+- **测试结果**：构建、Rust 267/267、Clippy、格式、Ruff、TypeScript、Next.js、Worker 与完整 Chrome 反馈回归通过，首屏 gzip 299009 字节。GitHub/Gitee 本地 TLS 迁入覆盖开放和已合并历史、空审校和空合并池；360px 三语四类错误回执均可恢复。OpenAPI 108 条路径、133 项本机成功、12 项远端拒绝、276 个模型。Dependabot 开放告警 0，npm 审计和过期依赖均为 0。
+- **演示命令**：`python scripts/test-import.py`、`python scripts/test-openapi.py`、`python scripts/test-web-feedback.py`。
+
+## 2026-12-18 M2/M7 · 慢速节点探测预算
+
+- **已实现**：登录与 `node.info` 共用 45 秒期限。工作区清理、链路测速、缓存、通道关闭和依赖检查共用第 43 秒截止的剩余时间；可选测量超时保留已验证的节点信息，未确认的清理标为失败，测速缺失返回 null，缓存未测记为未知。真实身份、认证、连接和必需能力错误仍按原分类记录。
+- **未实现与已知问题**：历史记录无法区分 JDCloud 那次超时发生在哪一步。此调整不解决链路丢包或沙箱依赖缺失。真实 SSH 阻塞清理及恢复断言已加入隔离 Compose，待远端验证。
+- **测试结果**：构建、Rust 267/267、Clippy、格式和 Ruff 通过。虚拟时钟覆盖必需步骤已用 40 秒、清理用尽剩余 3 秒、逾期请求不启动及必需步骤超时。
+- **演示命令**：`cargo test -p jewel-server slow_probe`、`JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`。
+
+## 2026-12-18 M0/M3/M5/M6/M7 · 自动合并确认与审校回执
+
+- **已实现**：自动合并命令由原管理员会话在写事务中一次确认并审计，按同一快照查询队列和候选。列表、详情、审校、检查、订阅及人工合并复核原会话；差异携带拉取请求标识及编辑版本，生成前后核对权限和快照。网页校验差异、路径审批、命令及写入回执，审批后读回同一审校记录才可继续合并；读取异常保留草稿，禁止自动重发。
+- **未实现与已知问题**：公网只有一个已验证的模型配置，未验收跨模型自动合并。JDCloud 曾有一次定时探测超时，随后两次检查恢复在线；可选测量与必需步骤的总预算待改进。四台节点分别完成双摘要检查，已装版本与随附版本不同；目前仅 JIANYUELAB 通过普通工作机隔离检查。
+- **测试结果**：工作区构建、Rust 266/266、Clippy、格式、Ruff、SPDX、Bash 语法、TypeScript、Next.js、Worker 和两套完整 Chrome 回归通过，含 200 文件差异、错误版本与索引、失联审批、手机三语和账号切换。OpenAPI 107 条路径、132 项本机成功、12 项远端拒绝、274 个模型。三语各 1855 项，首屏脚本 gzip 299011 字节。新合并池断言待 Compose 验证。
+- **发布复核**：前序 `f1bea6e` CI 50129698743、Compose 50129698856 成功（16/16），镜像扫描零 HIGH/CRITICAL。208 发布后健康，已核验备份 809 项和 `5220bff` 回滚镜像。公网 OpenAPI 105 条路径，普通拉取请求详情、检查及订阅均返回 200。208 根分区可用 65G，构建缓存 0B。Dependabot 开放告警及开放 PR 均为 0。
+- **演示命令**：`cargo test -p jewel-store --lib merge_pool_rechecks`、`python scripts/test-openapi.py`、`python scripts/test-server-access.py`、`python scripts/test-web-feedback.py`、`JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`。
+
+## 2026-12-18 M0/M3/M6/M7 · 拉取请求检查与订阅
+
+- **已实现**：Git 发现后按同一数据库快照复核原会话、个人命名空间、拉取请求版本和派发资格，读取作业及可见订阅。创建和停止订阅在写锁内复核身份。五项操作接入 OpenAPI，网页核对提交对、作业批次、运行归属、订阅分支和摘要，回执不明时只重读，不重放写请求。
+- **未实现与已知问题**：订阅仍按间隔采样双分支，无法保证捕获两次采样间的每个中间提交。四台公网节点均在线且可编辑，最新双摘要检查均返回 200，已装摘要与随附版本不同；仅 JIANYUELAB 通过普通工作机隔离检查。
+- **测试结果**：工作区构建、Rust 266/266、Clippy、格式、Ruff、SPDX、Gateway 双协议、Bash 语法、TypeScript、Next.js、Worker 和 Chrome 权限回归通过。OpenAPI 105 条路径、129 项本机成功、12 项远端拒绝、269 个模型。三语各 1853 项，首屏脚本 gzip 299329 字节。上一批 `5220bff` CI 50123739137、Compose 50123739558（16/16）通过，真实 SSH 工作区列举、文件及提交契约均返回 200，镜像零 HIGH/CRITICAL。208 发布后容器健康，核验备份 797 项和 `f371b09` 回滚镜像，根分区可用 65G，构建缓存 0B。公网 OpenAPI 102 条路径、运行、接管、服务器池均返回 200。Dependabot 开放告警 0。
+- **演示命令**：`cargo test -p jewel-store --lib pr_watch`、`python scripts/test-openapi.py`、`python scripts/test-server-access.py`、`JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`。
+
+## 2026-12-18 M0/M5/M6/M7 · 接管、原工作区与指导消息
+
+- **已实现**：获取和归还按预览版本确认，释放复核当前管理员身份。指导消息在回放幂等回执前复核会话和委派。工作区操作携带原会话摘要，入队、出队、逐文件读取、固定 Git 引用和回执均复核；注销不会使其他合法登录丢失工作区。三语网页校验状态码、租约、持有人、文件内容和提交清单，回执不明时保留交接草稿。新增 7 条 OpenAPI 路径。
+- **未实现与已知问题**：已发往工作机的保存可能生效，断线后需重新读取。无 Web Crypto 的普通 HTTP 页面只能核对摘要格式和服务器回读。工作区三项真实 SSH 成功契约待本批 Compose 验证。
+- **测试结果**：工作区构建、Rust 266/266（Store 104）、Clippy、格式、Ruff、SPDX、TypeScript、Next.js、Worker 语法、Chrome 反馈及权限套件通过。OpenAPI 102 条路径、124 项本机成功、12 项远端拒绝、258 个模型。三语各 1852 条，首屏脚本 gzip 299266 字节。上一批 `f371b09` 已通过 CI 50118323866、Compose 50118323694（16/16），镜像零 HIGH/CRITICAL。208 已发布并核验备份及 `71dfa27` 回滚镜像；公网 OpenAPI 95 条路径、运行版本及四台在线节点读取通过。
+- **演示命令**：`cargo test -p jewel-store --lib takeover`、`python scripts/test-openapi.py`、`python scripts/test-server-access.py`、`JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`。
+
+## 2026-12-18 M0/M5/M6/M7 · 运行控制版本和弱网回执
+
+- **已实现**：运行详情以同一快照读取身份、控制权、恢复目标、接管预览和指导角色。状态变化统一递增 `state_version`，控制和工作流操作在写锁内复核原会话、委派和可选版本。回滚完成和后续任务同事务提交。网页核对返回码、运行、任务、版本、目标与返工次数；冲突或丢失回执只刷新，读取失败时锁定操作并提供局部重试。
+- **未实现与已知问题**：旧客户端省略版本时没有跨状态往返保护。
+- **测试结果**：本机工作区构建、Rust 265/265（Store 103）、Clippy、格式、Ruff、SPDX、Gateway 双协议、备份恢复、类型检查、构建、Chrome 反馈及权限套件通过。扩展的刷新失败、取消和审校恢复场景单独通过。OpenAPI 95 条路径、119 项本机成功、9 项远端拒绝、242 个模型。三语各 1852 条，首屏脚本 gzip 299219 字节。300 ms 延迟、200 kB/s 下骨架 1181 ms、运行面板 3560 ms，一次 bootstrap；静默流 46.34 秒恢复，无重复事件。上一批 `71dfa27` CI 50112232084、Compose 50112232004 通过 16/16，真实 SSH 手动执行返回 200，覆盖环境覆盖拒绝、旧版本、执行中注销、断开后收尾，镜像零 HIGH/CRITICAL。
+- **演示命令**：`cargo test -p jewel-store --lib run_controls`、`python scripts/test-openapi.py`、`python scripts/test-web-feedback.py`、`python scripts/test-server-access.py`。
+
 ## 2026-12-18 M0/M3/M7 · 手动作业认领与输出授权
 
 - **已实现**：`POST /api/v1/jobs/{id}/execute` 接入 OpenAPI，限制 32 KiB 和 256 个参数。写锁内核对原会话、有效委派、计划来源和 `expected_version`，与调度共享依赖、选机及截止时间判断。认领和 `job.execute` 元数据审计同事务。独立任务负责认领至收尾，返回输出前重新核对权限与尝试版本。
-- **未实现与已知问题**：手动命令只用于本次尝试；断开后需核查详情和日志，自动重试使用原计划。新增真实 SSH 命令、注销及断开用例待 Linux Compose 验证。
+- **未实现与已知问题**：手动命令只用于本次尝试；断开后需核查详情和日志，自动重试使用原计划。
 - **测试结果**：本机工作区构建、Rust 263/263（Store 101）、Clippy、格式、Ruff、Bash 语法、Gateway 双协议通过。OpenAPI 93 条路径、117 项本机成功、9 项远端拒绝、238 个模型。覆盖等待写锁时注销、独立会话、降权、委派失效、审计回滚、并发认领、过期版本及受保护计划拒绝。上一批 `9e2e815` 的 Compose 50107809945 已通过 16/16，含上传下载成功契约、失权、损坏回执、孤儿回收和指标归零。
 - **演示命令**：`cargo test -p jewel-store --lib manual_job_claim`、`python scripts/test-openapi.py`、`JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`。
 

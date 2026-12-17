@@ -2,7 +2,8 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
-import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
+import { asError, useFeedback, useLanguage } from "../i18n";
+import { samePull, writePull, type ReloadPull } from "./pullRequests";
 import type { Api, PullRequest } from "./JewelApp";
 import { Field } from "./RunShared";
 
@@ -18,7 +19,7 @@ export default function PullRequestActions({
 }: {
   api: Api;
   pr: PullRequest;
-  reload: (id: string) => Promise<void>;
+  reload: ReloadPull;
   locked: boolean;
   setBusy: (busy: boolean) => void;
   setChanging: (changing: boolean) => void;
@@ -45,15 +46,22 @@ export default function PullRequestActions({
     setError(null);
     try {
       const { action, title, body, revision } = draft;
-      await api(`/api/v1/pull-requests/${encodeURIComponent(pr.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ action, expected_revision: revision, ...(action === "edit" ? { title, body } : {}) }),
-      });
+      await writePull<PullRequest>(
+        api,
+        reload,
+        pr,
+        "",
+        { action, expected_revision: revision, ...(action === "edit" ? { title, body } : {}) },
+        (result) =>
+          samePull(result, pr) &&
+          result.edit_revision === revision + 1 &&
+          result.state === (action === "close" ? "closed" : "open") &&
+          result.title === title &&
+          result.body === body,
+      );
       cancel();
-      await reload(pr.id);
     } catch (reason) {
       setError(asError(reason));
-      if (reason instanceof ApiError && reason.status === 409) await reload(pr.id);
     } finally {
       setSaving(false);
       setBusy(false);

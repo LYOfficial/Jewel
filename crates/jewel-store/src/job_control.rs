@@ -48,13 +48,30 @@ pub(super) enum Operator {
     Member(String),
 }
 
-/// SSE outlives the request task. Pin its identity, never a bearer or a role.
+/// Streams and queued operations outlive the request task. Pin the identity,
+/// never a bearer or a role.
 pub struct ReplayReader {
     actor: String,
     token_hash: Option<String>,
 }
 
 impl ReplayReader {
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+
+    pub(super) async fn controller(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        run: &str,
+    ) -> Result<(), StoreError> {
+        match self.operator(tx).await? {
+            Operator::Admin => Ok(()),
+            Operator::Member(id) if Store::dispatch_owner_in(tx, run, &id).await? => Ok(()),
+            _ => Err(StoreError::Forbidden),
+        }
+    }
+
     pub fn capture(session: Option<&str>) -> Result<Self, StoreError> {
         let actor = audit_actor();
         if session.is_none() && actor != "api-token" && !(cfg!(test) && actor == "system") {
@@ -101,7 +118,7 @@ impl ReplayReader {
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         id: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Operator, StoreError> {
         let operator = self.operator(tx).await?;
         if let Some(user) = operator.member() {
             sqlx::query("SELECT 1 FROM personal_runs WHERE run_id=? AND user_id=?")
@@ -117,7 +134,7 @@ impl ReplayReader {
                 .await?
                 .ok_or(StoreError::NotFound)?;
         }
-        Ok(())
+        Ok(operator)
     }
 }
 

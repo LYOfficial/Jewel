@@ -14,7 +14,8 @@ REMOTE = SSH | ENGINE
 ARTIFACTS = {'upload': ('/api/v1/jobs/{id}/artifacts', 'post'),
              'download': ('/api/v1/jobs/{id}/artifacts/{digest}', 'get')}
 EXECUTION = {'execute': ('/api/v1/jobs/{id}/execute', 'post')}
-ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS | EXECUTION
+WORKSPACE = {name: ('/api/v1/runs/{id}/takeover/' + name, 'post') for name in ('list', 'file', 'commit')}
+ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS | EXECUTION | WORKSPACE
 
 
 class RemoteContract:

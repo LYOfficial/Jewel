@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -206,14 +207,22 @@ def check_vault_receipts(page, dialog, method, select, url):
     add.click()
     dialog.get_by_label(m['addPersonalKey'], exact=True).select_option('generate')
     dialog.get_by_label(m['privateKeyTitle']).fill('delayed-key')
-    page.route(url, lambda r: pending.append((r, r.fetch())), times=1)
-    with page.expect_request(url):
+    # The request event precedes route.fetch(). Signal after the real write
+    # completes; unmounting the picker aborts the browser side of this POST.
+    def hold_receipt(route):
+        assert route.request.method == 'POST'
+        pending.append((route, route.fetch(timeout=15000)))
+        page.evaluate("console.debug('vault-receipt-held')")
+
+    page.route(url, hold_receipt, times=1)
+    with page.expect_console_message(lambda msg: msg.text == 'vault-receipt-held'):
         save.click()
+    expect(save).to_be_disabled()
+    route, response = pending.pop()
+    assert response.status == 201
     method.select_option('password')
     method.select_option('private_key')
     select.select_option(saved['id'])
-    route, response = pending.pop()
-    assert response.status == 201
     route.fulfill(response=response)
     expect(select).to_have_value(saved['id'])
     for row in (saved, response.json()):
@@ -1242,6 +1251,111 @@ def check_reconnect(page, directory, admin, run):
     page.get_by_role('button', name=m['retry'], exact=True).click()
     expect(run_log.locator(f'[data-sequence="{last+3}"]')).to_have_count(1)
     print('Run initial retry, truncated and skipped frames, offline Run/Job resume, deduplication and 403 stop OK')
+
+
+def check_run_controls(page, directory, admin):
+    api = fixture['api']
+    root = api.__globals__['base']
+    task = api('tasks', dict(owner='admin', repository='jobs', title='Versioned controls'), admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    path = 'runs/'+run+'/transition'
+    url = root+'/api/v1/runs/'+run
+    change = url+'/transition'
+    api(path, dict(state='Queued'), admin)
+    page.goto(root+'/#/run/'+run)
+    page.set_viewport_size(dict(width=375, height=812))
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+    picker.select_option('zh-CN')
+    m = messages['zh-CN']
+    pause = page.get_by_role('button', name=m['pause'], exact=True)
+    resume = page.get_by_role('button', name=m['resume'], exact=True)
+
+    def supersede(route):
+        api(path, dict(state='Paused'), admin)
+        api(path, dict(state='Queued'), admin)
+        route.continue_()
+
+    page.route(change, supersede, times=1)
+    with page.expect_response(change) as stale:
+        pause.click()
+    assert stale.value.status == 409 and stale.value.request.post_data_json == dict(state='Paused', expected_version=1)
+    for lang, text in messages.items():
+        picker.select_option(lang)
+        expect(page.get_by_text(text['runChanged'], exact=True)).to_be_visible()
+    picker.select_option('zh-CN')
+    current = api('runs/'+run, token=admin)
+    assert current['state_version'] == 3
+    reply = dict(current, state='Paused', state_version=4)
+    for code, data in [(200, dict(reply, task_id='other')), (200, dict(reply, state='Queued')),
+                       (200, dict(reply, state_version=5)), (202, reply)]:
+        page.route(change, lambda route, _req, c=code, d=data: route.fulfill(status=c, json=d), times=1)
+        with page.expect_response(change) as posted, page.expect_response(url):
+            pause.click()
+        assert posted.value.request.post_data_json['expected_version'] == 3
+        expect(page.get_by_text(m['runUnconfirmed'], exact=True)).to_be_visible()
+        expect(pause).to_be_enabled()
+        page.get_by_role('alert').filter(has_text=m['runUnconfirmed']).get_by_role('button', name=m['dismiss']).click()
+
+    def lose_receipt(route):
+        assert route.fetch().status == 200
+        route.abort()
+
+    # Even the SSE-triggered refresh must not re-enable writes on a stale snapshot.
+    def unavailable(route):
+        route.fulfill(status=503, json={'error': 'unavailable'})
+
+    writes = []
+
+    def record_write(request):
+        if request.url == change:
+            writes.append(request.post_data_json)
+
+    page.on('request', record_write)
+    page.route(url, unavailable)
+    page.route(change, lose_receipt, times=1)
+    pause.click()
+    alert = page.get_by_role('alert').filter(has_text=m['refreshFailedShowingThePreviousResultAnd'])
+    retry = alert.get_by_role('button', name=m['retry'], exact=True)
+    expect(retry).to_be_enabled()
+    expect(pause).to_be_disabled()
+    expect(page.get_by_role('button', name=m['cancel'], exact=True)).to_be_disabled()
+    for lang, text in messages.items():
+        picker.select_option(lang)
+        expect(page.get_by_text(text['runUnconfirmed'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    picker.select_option('zh-CN')
+    page.unroute(url, unavailable)
+    retry.click()
+    expect(resume).to_be_enabled()
+    assert writes == [dict(state='Paused', expected_version=3)]
+    page.remove_listener('request', record_write)
+    with page.expect_response(change) as resumed:
+        resume.click()
+    assert resumed.value.request.post_data_json == dict(state='Queued', expected_version=4)
+    expect(pause).to_be_enabled()
+    page.once('dialog', lambda dialog: dialog.dismiss())
+    page.get_by_role('button', name=m['cancel'], exact=True).click()
+    assert api('runs/'+run, token=admin)['state_version'] == 5
+    page.once('dialog', lambda dialog: dialog.accept())
+    with page.expect_response(change) as cancelled:
+        page.get_by_role('button', name=m['cancel'], exact=True).click()
+    assert cancelled.value.request.post_data_json == dict(state='Cancelled', expected_version=5)
+    expect(pause).to_have_count(0)
+    assert api('runs/'+run, token=admin)['state_version'] == 6
+    review = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    for state in ('Queued', 'Planning', 'Working', 'PrCreated', 'Reviewing'):
+        api(f'runs/{review}/transition', dict(state=state), admin)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO agent_dispatch(run_id,phase) VALUES(?,'review')", (review,))
+    api(f'runs/{review}/transition', dict(state='Paused'), admin)
+    page.goto(root+'/#/run/'+review)
+    with page.expect_response(root+f'/api/v1/runs/{review}/transition') as resumed:
+        resume.click()
+    assert resumed.value.request.post_data_json == dict(state='Queued', expected_version=6)
+    assert resumed.value.json()['state'] == 'Reviewing'
+    expect(pause).to_be_enabled()
+    expect(page.get_by_text(m['runUnconfirmed'], exact=True)).to_have_count(0)
+    print('Run controls: conflict, lost receipts, locked retry, trilingual recovery, resume, review and cancellation OK')
 
 
 def check_run_panels(page, directory, admin):
@@ -2499,6 +2613,22 @@ def check_review(page, directory, admin):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert page.locator('.j-review-actions').evaluate('e => getComputedStyle(e).position === "fixed" && e.getBoundingClientRect().bottom <= innerHeight - 60')
     m = messages['zh-CN']
+    diff_url = base + '/api/v1/' + path + '/diff'
+    approve = page.get_by_role('button', name=m['approveAndMerge'])
+    refresh = page.get_by_role('button', name=m['refreshDiff'])
+    for change in [dict(pr_id='other'), dict(edit_revision=1), dict(target_branch='other'), dict(source_oid='bad'),
+                   dict(path_approvals=dict(items=None)), dict(files=[dict(diff['files'][0], start=9)])]:
+        def invalid_diff(route, *, changes=change):
+            route.fulfill(json={**diff, **changes})
+
+        page.route(diff_url, invalid_diff, times=1)
+        with page.expect_response(diff_url):
+            refresh.click()
+        expect(page.get_by_role('alert').filter(has_text=m['couldNotLoadDataTryAgain'])).to_be_visible()
+        expect(approve).to_be_disabled()
+        expect(viewer).to_have_count(0)
+    refresh.click()
+    expect(approve).to_be_enabled()
     expect(viewer.locator('.j-inline')).to_contain_text('/hold')
     select.select_option(index=199)
     next_lines = viewer.get_by_role('button', name=m['nextLines'])
@@ -2526,7 +2656,17 @@ def check_review(page, directory, admin):
         expect(viewer.get_by_text(text['reviewSuggestionHint'])).to_be_visible()
         assert viewer.locator('.j-inline').evaluate('e => e.scrollWidth <= e.clientWidth + 1')
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    with page.expect_response(lambda r: r.url == base + '/api/v1/' + path + '/reviews' and r.request.method == 'POST') as response:
+    review_url = base + '/api/v1/' + path + '/reviews'
+    wrong = dict(removed, anchor=dict(path=large, side='target', line=250), body='please verify the final row',
+                 findings=[dict(file=large, line=250, severity='warning', message='please verify the final row',
+                                suggestion='test the boundary\n<code>literal</code>')])
+    page.route(review_url, lambda r: r.fulfill(status=201, json=wrong), times=1)
+    viewer.get_by_role('button', name=m['send']).click()
+    expect(viewer.get_by_text(m['pullUnconfirmed'])).to_be_visible()
+    expect(draft).to_have_value('please verify the final row')
+    expect(suggestion).to_have_value('test the boundary\n<code>literal</code>')
+    assert api(path + '/reviews', token=admin)['items'] == [removed]
+    with page.expect_response(lambda r: r.url == review_url and r.request.method == 'POST') as response:
         viewer.get_by_role('button', name=m['send']).click()
     assert response.value.status == 201
     assert response.value.json()['anchor'] == dict(path=large, side='source', line=250)
@@ -2556,6 +2696,29 @@ def check_review(page, directory, admin):
             page.reload()
     page.go_back()
     page.get_by_role('textbox', name=m['reviews']).fill('approved revision')
+    sent = []
+
+    def missing_review(route):
+        if route.request.method == 'POST':
+            sent.append('review')
+            approval = {k: v for k, v in removed.items() if k not in ('anchor', 'findings')}
+            route.fulfill(status=201, json=dict(approval, body='approved revision', decision='approve'))
+        else:
+            sent.append('read')
+            route.continue_()
+
+    def unexpected_merge(route):
+        sent.append('merge')
+        route.abort()
+
+    merge_url = base + '/api/v1/' + path + '/merge'
+    page.route(merge_url, unexpected_merge)
+    page.route(review_url, missing_review, times=2)
+    page.get_by_role('button', name=m['approveAndMerge']).click()
+    expect(page.get_by_text(m['pullUnconfirmed'])).to_be_visible()
+    expect(page.get_by_role('textbox', name=m['reviews'])).to_have_value('approved revision')
+    assert sent == ['review', 'read']
+    page.unroute(merge_url, unexpected_merge)
     page.get_by_role('button', name=m['approveAndMerge']).click()
     expect(page.get_by_role('heading', name=m['reviewedChanges'])).to_be_visible()
     merged = api(f'runs/{run}', token=admin)
@@ -2681,6 +2844,62 @@ def check_review(page, directory, admin):
     print('Deferred PR: missing chunk leaves navigation available, reload recovers the same PR OK')
 
 
+def check_imported_history(page, directory, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    repo = api('repositories', dict(owner='admin', name='archives'), admin, 201)['repository']['id']
+    pr, note = str(uuid4()), str(uuid4())
+    original = 'https://github.com/example/archives/pull/8'
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("""INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch,state)
+                      VALUES(?,?,'Archive','Archived patch','gone','main','merged')""", (pr, repo))
+        db.executemany("""INSERT INTO import_origins(local_id,repository_id,kind,source_id,source_provider,
+                          original_number,source_url,original_login) VALUES(?,?,?,?,'github','8',?,'writer')""",
+                       [(pr, repo, 'pr', '8', original), (note, repo, 'review', '402', original)])
+        db.execute("INSERT INTO import_notes VALUES(?,?,'Archived review',CURRENT_TIMESTAMP,?)",
+                   (note, pr, json.dumps(dict(state='APPROVED', path='src/' + 'x'*120, line=3))))
+    path = 'pull-requests/' + pr + '/history'
+    history = api(path, token=admin)
+    item, = history['items']
+    assert item['id'] == note
+    endpoint = base + '/api/v1/' + path
+    unexpected = []
+
+    def observe(request):
+        if '/pull-requests/'+pr+'/' in request.url and (request.url.endswith('/diff') or request.method != 'GET'):
+            unexpected.append(request.method)
+
+    page.on('request', observe)
+    try:
+        page.set_viewport_size(dict(width=360, height=820))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option('zh-CN')
+        m = messages['zh-CN']
+        retry = page.get_by_role('alert').get_by_role('button', name=m['retry'], exact=True)
+        for i, result in enumerate([dict(history, pr_id=note), dict(history, items=[dict(item, pull_request_id=note)]),
+                                    dict(history, items=[item, item]), dict(history, items=[dict(item, detail='{')])]):
+            page.route(endpoint, lambda route, _request, value=result: route.fulfill(json=value), times=1)
+            with page.expect_response(endpoint):
+                if i:
+                    retry.click()
+                else:
+                    page.goto(base + '/#/pr/' + pr)
+            expect(retry).to_be_visible()
+            expect(page.get_by_text('Archived review', exact=True)).to_have_count(0)
+        retry.click()
+        expect(page.get_by_text('Archived review', exact=True)).to_be_visible()
+        for lang in ('en', 'zh-TW', 'zh-CN'):
+            page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+            labels = messages[lang]
+            expect(page.get_by_role('link', name=labels['viewOriginal'])).to_have_attribute('href', original)
+            expect(page.get_by_text(labels['forReferenceOnlyTheseReviewsDoNot'])).to_be_visible()
+            expect(page.get_by_role('button', name=labels['approveAndMerge'])).to_have_count(0)
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert not unexpected
+    finally:
+        page.remove_listener('request', observe)
+    print('Imported PR: stale history, malformed notes, local retry, trilingual archive and no live diff OK')
+
+
 def check_offline_app(page):
     base = fixture['api'].__globals__['base']
     url = base + '/#/settings'
@@ -2800,6 +3019,7 @@ if __name__ == '__main__':
             exercise(page, fixture['api'].__globals__['base'], password)
             check_engine(page, admin)
             check_legacy_job(page, directory, admin)
+            check_run_controls(page, directory, admin)
             check_run_panels(page, directory, admin)
             check_worktree(page, directory, admin)
             check_group_history(page, directory, admin)
@@ -2807,6 +3027,7 @@ if __name__ == '__main__':
             check_editor(page, directory, admin)
             check_code_search(page, directory, admin)
             check_review(page, directory, admin)
+            check_imported_history(page, directory, admin)
             check_webhooks(page)
             check_administration(page, directory, admin)
             check_lazy_routes(page)

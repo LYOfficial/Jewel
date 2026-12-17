@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useLayoutEffect, useRef, useState } from "react";
-import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
+import { ApiError, MessageError, asError, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
+import type { Api, LeaseState } from "./JewelApp";
+import { validLease } from "./replay";
 
 export type TakeoverPreview = {
   state: string;
+  state_version: number;
   return_state: "Queued" | "Reviewing" | "NeedsHuman" | "Working";
   rework_count: number;
   attempt: string | null;
@@ -12,7 +15,7 @@ export type TakeoverPreview = {
 };
 
 export type TakeoverAction = { preview: TakeoverPreview } & (
-  | { kind: "acquire" }
+  | { kind: "acquire"; holder: string }
   | { kind: "return" | "release"; lease: { id: string; holder: string; expires_at: string }; discard?: boolean }
 );
 
@@ -36,7 +39,7 @@ export default function TakeoverDialog({
   current?: TakeoverPreview;
   active?: string;
   run: string;
-  api: (path: string, options: RequestInit) => Promise<unknown>;
+  api: Api;
   refresh: () => Promise<void>;
   close: () => void;
 }) {
@@ -45,7 +48,7 @@ export default function TakeoverDialog({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
-  const [conflict, setConflict] = useState(false);
+  const [blocked, setBlocked] = useState<"handoffChanged" | "runUnconfirmed">();
   const { kind, preview } = action;
   const acquire = kind === "acquire";
   const force = kind === "release";
@@ -53,8 +56,9 @@ export default function TakeoverDialog({
   const bytes = new TextEncoder().encode(force ? note.trim() : note).length;
   // Keep the original lease and draft when a live refresh brings in a new holder.
   const stale =
-    conflict ||
+    !!blocked ||
     !current ||
+    current.state_version !== preview.state_version ||
     (acquire
       ? !!active ||
         current.state !== preview.state ||
@@ -76,20 +80,46 @@ export default function TakeoverDialog({
     setBusy(true);
     setError(null);
     try {
-      await api(`/api/v1/runs/${encodeURIComponent(run)}/takeover${acquire ? "" : `/${kind}`}`, {
-        method: "POST",
-        body: JSON.stringify(
-          acquire
-            ? { lease_seconds: 1800, expected: preview }
-            : {
-                takeover_id: action.lease.id,
-                ...(force ? { reason: note.trim() } : { note }),
-              },
-        ),
-        signal: AbortSignal.timeout(15000),
-      });
+      const receipt = await api<LeaseState>(
+        `/api/v1/runs/${encodeURIComponent(run)}/takeover${acquire ? "" : `/${kind}`}`,
+        {
+          method: "POST",
+          body: JSON.stringify(
+            acquire
+              ? { lease_seconds: 1800, expected: preview }
+              : {
+                  takeover_id: action.lease.id,
+                  ...(force ? { reason: note.trim() } : { note, expected: preview }),
+                },
+          ),
+          signal: AbortSignal.timeout(15000),
+        },
+        acquire ? 201 : 200,
+      );
+      const lease = receipt?.takeover;
+      if (
+        !validLease(receipt, run) ||
+        !lease ||
+        receipt.workspace !== undefined ||
+        lease.holder !== (acquire ? action.holder : action.lease.holder) ||
+        lease.status !== (acquire ? "active" : force ? "released" : "returned") ||
+        lease.workspace_attempt != null ||
+        lease.commit_id != null ||
+        (acquire
+          ? lease.id === preview.previous_lease || lease.returned_at !== null
+          : lease.id !== action.lease.id ||
+            lease.expires_at !== action.lease.expires_at ||
+            !lease.returned_at ||
+            (!force && lease.note !== note))
+      )
+        throw new Error("invalid lease receipt");
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) setConflict(true);
+      if (e instanceof ApiError && e.status === 409) setBlocked("handoffChanged");
+      else if (
+        !(e instanceof MessageError) &&
+        (!(e instanceof ApiError) || e.status < 400 || e.status === 408 || e.status >= 500)
+      )
+        setBlocked("runUnconfirmed");
       else setError(asError(e));
       setBusy(false);
       void refresh();
@@ -164,7 +194,7 @@ export default function TakeoverDialog({
           )}
           {!busy && (stale || error) && (
             <p role="alert" className="text-[var(--bad)]">
-              {stale ? tr("handoffChanged") : error}
+              {stale ? tr(blocked ?? "handoffChanged") : error}
             </p>
           )}
         </div>

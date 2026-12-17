@@ -20,6 +20,87 @@ api = fixture['api']
 m = json.loads((ROOT / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
 
 
+def check_model_bindings(base, page, admin, model, reviewer, private):
+    path = 'repositories/alice/demo/models'
+    url = base + '/api/v1/' + path
+    original = api(path, token=admin)
+    coder, critic = original['items']
+    assert coder['model_id'] == model and critic['model_id'] == reviewer
+    page.goto(base + '/#/r/alice~demo/settings')
+    card = page.locator('#repo-models')
+    field = card.locator('select').last
+    save = card.get_by_role('button', name=m['saveAssignments'], exact=True)
+    retry = card.get_by_role('button', name=m['retry'], exact=True)
+    keep = card.get_by_role('button', name=m['policyKeepDraft'], exact=True)
+    expect(field).to_have_value(reviewer)
+    expect(card.locator(f'option[value="{private}"]')).to_have_count(0)
+    field.select_option('')
+    proposed = dict(original, revision='f'*64, items=[coder])
+    for status, body in [(201, proposed), (200, dict(proposed, repository_id='wrong')),
+                         (200, dict(proposed, revision=original['revision'])),
+                         (200, dict(proposed, items=[dict(coder, harness='wrong')]))]:
+        calls = []
+
+        def wrong(route, *, code=status, value=body, log=calls):
+            log.append(route.request.method)
+            if route.request.method == 'PUT':
+                assert route.request.post_data_json == dict(expected_revision=original['revision'], items=[coder])
+                route.fulfill(status=code, json=value)
+            else:
+                route.fulfill(json=dict(original, items=[critic, coder]))
+
+        page.route(url, wrong, times=2)
+        save.click()
+        expect(retry).to_be_visible()
+        expect(card.get_by_text(m['bindingsUnconfirmed'])).to_be_visible()
+        expect(field).to_be_disabled()
+        expect(field).to_have_value('')
+        expect(save).to_be_disabled()
+        assert calls == ['PUT', 'GET']
+        retry.click()
+        keep.click()
+    competing = api(path, dict(coder=reviewer), admin, method='PUT')
+    with page.expect_response(lambda r: r.url == url and r.request.method == 'PUT') as conflict:
+        save.click()
+    assert conflict.value.status == 409
+    expect(keep).to_be_visible()
+    previous = page.viewport_size
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=360, height=820))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(card.get_by_text(labels['errors']['model_bindings_changed'])).to_be_visible()
+        expect(card.get_by_text(labels['bindingsCurrent'])).to_be_visible()
+        expect(card.get_by_text(labels['bindingsDraft'])).to_be_visible()
+        expect(card.locator('select').first).to_have_value(model)
+        expect(field).to_be_disabled()
+        assert card.evaluate('e=>e.scrollWidth<=e.clientWidth')
+    page.set_viewport_size(previous)
+    keep.click()
+    writes = []
+
+    def lost(route):
+        writes.append(route.request.post_data_json)
+        assert route.fetch().status == 200
+        route.abort()
+
+    page.route(url, lost, times=1)
+    save.click()
+    expect(card.get_by_text(m['bindingsUnconfirmed'])).to_be_visible()
+    card.get_by_role('button', name=m['adoptLatest']).click()
+    expect(save).to_be_disabled()
+    assert writes == [dict(expected_revision=competing['revision'], items=[coder])]
+    single = api(path, token=admin)
+    assert single['items'] == [coder]
+    field.select_option(reviewer)
+    with page.expect_response(url) as restored:
+        save.click()
+    assert restored.value.request.post_data_json == dict(expected_revision=single['revision'], items=[coder, critic])
+    expect(card.get_by_text(m['assignmentsSaved'])).to_be_visible()
+    assert api(path, token=admin)['items'] == original['items']
+    print('Model assignments: scoped list, invalid receipts, locked drafts, trilingual conflict, lost write and recovery OK')
+
+
 def check_task_dialog(base, page, member, admin, user, model):
     endpoint = base + '/api/v1/task-runs'
     repo = api('repositories', dict(owner='alice', name='draft', default_branch='trunk'), user, 201)['repository']
@@ -77,6 +158,15 @@ def check_task_dialog(base, page, member, admin, user, model):
     # Hold back the old repository's response until the new preview is ready.
     late = []
     old_models = base + '/api/v1/repositories/alice/demo/models'
+    valid_binding = api('repositories/alice/demo/models', token=user)
+    for code, response in [(201, valid_binding), (200, dict(valid_binding, repository_id=repo['id']))]:
+        member.route(old_models, lambda r, *, s=code, v=response: r.fulfill(status=s, json=v), times=1)
+        dialog.get_by_role('button', name=m['refresh'], exact=True).click()
+        retry = dialog.get_by_role('button', name=m['retry'] + ' · ' + m['modelsAndHarness'])
+        expect(retry).to_be_visible()
+        expect(submit).to_be_disabled()
+        retry.click()
+        expect(submit).to_be_enabled()
     member.route(old_models, lambda route: late.append(route), times=1)
     with member.expect_request(old_models):
         dialog.get_by_role('button', name=m['refresh'], exact=True).click()
@@ -176,7 +266,7 @@ def check_task_dialog(base, page, member, admin, user, model):
     assert pinned[-1]['harness'] == 'minimal@1'
     for change in (dict(owner='bob'), dict(merge_policy='auto')):
         api('task-runs', dict(original, task=dict(original['task'], **change)), user, 403)
-    page.goto(base + '/#/r/alice~demo/settings')
+    check_model_bindings(base, page, admin, model, reviewer, private)
     page.reload()
     page.locator('.j-new-task').click()
     form = page.locator('dialog.j-task')
@@ -202,6 +292,7 @@ def check_task_dialog(base, page, member, admin, user, model):
     form.locator('.j-task-mode').first.click()
     expect(form.locator('[name=planner_harness]')).to_have_count(0)
     expect(form.get_by_text(m['plannerWorkerHint'])).to_have_count(0)
+    page.route(base + '/api/v1/runs/*/models', lambda r: r.fulfill(json=dict(r.fetch().json(), run_id='wrong')), times=1)
     with page.expect_response(endpoint) as created:
         form.locator('[type=submit]').click()
     submitted = created.value.request.post_data_json['preview']
@@ -210,7 +301,81 @@ def check_task_dialog(base, page, member, admin, user, model):
     assert {p['role']: p['harness'] for p in api('runs/'+created.value.json()['id']+'/models', token=admin)['items']} == submitted['role_harnesses']
     automatic = api('tasks/' + created.value.json()['task_id'], token=admin)
     assert automatic['mode'] == 'single' and automatic['merge_policy'] == 'auto' and automatic['max_rework'] == 2
+    retry = page.get_by_role('button', name=m['retry'] + ' · ' + m['modelsAndHarness'])
+    expect(retry).to_be_visible()
+    expect(page.get_by_role('region', name=m['confirmAutomaticMerging'])).to_have_count(0)
+    expect(page.get_by_role('button', name=m['dispatchAgent'])).to_have_count(0)
+    retry.click()
+    check_auto_merge(page, base, created.value.json()['id'], admin)
     print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
+
+
+def check_auto_merge(page, base, run, admin):
+    path = 'runs/' + run + '/auto-merge'
+    url = base + '/api/v1/' + path
+    page.wait_for_url(base + '/#/run/' + run)
+    panel = page.get_by_role('region', name=m['confirmAutomaticMerging'])
+    field = panel.get_by_role('textbox', name=m['requiredTestCommand'])
+    save = panel.get_by_role('button', name=m['lockCommandAndConfirm'])
+    dispatch = page.get_by_role('button', name=m['dispatchAgent'])
+    args = ['python3', 'unit test.py']
+    command = '\n'.join(args)
+    expect(field).to_be_enabled()
+    expect(dispatch).to_have_count(0)
+    for bad in ['__jewel_checkout__', '界'*1366, 'x\n'*65, 'test\n'+('y'*4096+'\n')*8]:
+        field.fill(bad)
+        save.click()
+        expect(panel.get_by_text(m['enterAProgramAndArgumentsOnePer'])).to_be_visible()
+    field.fill(command)
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        words = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=820))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        view = page.get_by_role('region', name=words['confirmAutomaticMerging'])
+        expect(view.get_by_role('textbox', name=words['requiredTestCommand'])).to_have_value(command)
+        expect(view.get_by_role('checkbox')).to_be_checked()
+        assert view.evaluate('e=>e.scrollWidth<=e.clientWidth')
+    page.once('dialog', lambda d: d.dismiss())
+    save.click()
+    assert api(path, token=admin)['configuration'] is None
+    for code, wrong in [(200, {}), (201, dict(run_id='other')), (201, dict(configuration=dict(held=False, command=args))),
+                        (201, dict(configuration=dict(held=True, command=['true'])))]:
+        attempts = []
+
+        def mismatch(route, *, calls=attempts, status=code, change=wrong):
+            calls.append(route.request.method)
+            receipt = dict(run_id=run, configuration=dict(command=args, held=True))
+            if route.request.method == 'POST':
+                route.fulfill(status=status, json={**receipt, **change})
+            else:
+                route.fulfill(json=dict(receipt, run_id='different'))
+
+        page.route(url, mismatch, times=2)
+        page.once('dialog', lambda d: d.accept())
+        save.click()
+        retry = panel.get_by_role('button', name=m['retry'])
+        expect(retry).to_be_visible()
+        expect(panel.get_by_text(m['autoMergeUnconfirmed'])).to_be_visible()
+        expect(dispatch).to_have_count(0)
+        assert attempts == ['POST', 'GET']
+        retry.click()
+        expect(field).to_have_value(command)
+    writes = []
+
+    def lost(route):
+        response = route.fetch()
+        writes.append((response.status, route.request.post_data_json))
+        route.abort()
+
+    page.route(url, lost, times=1)
+    page.once('dialog', lambda d: d.accept())
+    save.click()
+    expect(panel.get_by_text(m['autoMergeUnconfirmed'])).to_be_visible()
+    expect(panel.locator('code')).to_have_text(json.dumps(args, separators=(',', ':')))
+    expect(dispatch).to_be_visible()
+    assert writes == [(201, dict(command=args, held=True, confirm=True))]
+    assert api(path, token=admin) == dict(run_id=run, configuration=dict(command=args, held=True))
+    print('Automatic merge: confirmation, trilingual drafts, mismatched receipts, read failure and lost response OK')
 
 
 def check_issues(directory, base, member, admin, user):
@@ -1136,9 +1301,22 @@ def check_guidance(directory, base, member, worker, user, manager, alice):
         expect(page.get_by_role('textbox', name=msg['guidanceLabel'])).to_have_value(body['text'])
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     url = base + '/api/v1/' + endpoint
+    attempts = []
+
+    def wrong_receipt(route):
+        attempts.append(route.request.post_data_json)
+        route.fulfill(status=200 if len(attempts) == 1 else 202, json={'sequence': 1 if len(attempts) == 1 else 0})
+
+    page.route(url, wrong_receipt, times=2)
+    for _ in range(2):
+        with page.expect_response(url):
+            box.press('Enter')
+        expect(page.locator('.j-run-guidance [role=alert]')).to_be_visible()
+        expect(box).to_have_value(body['text'])
     with page.expect_response(url) as queued:
         box.press('Enter')
     request = queued.value.request.post_data_json
+    assert attempts == [request, request]
     assert request == dict(body, request_id=request['request_id'])
     receipt = queued.value.json()
     assert queued.value.status == 202 and api(endpoint, request, user, 202) == receipt
@@ -1185,7 +1363,7 @@ def check_workspace_editor(member, base, lease, first):
     endpoint = base + '/api/v1/' + lease
     active = dict(takeover_id=first['id'], attempt='current', base='a'*40)
     state = dict(takeover=first, workspace=active)
-    receipt = dict(first, status='returned', workspace_attempt=active['attempt'], commit_id='b'*40,
+    receipt = dict(first, status='returned', returned_at=first['acquired_at'], workspace_attempt=active['attempt'], commit_id='b'*40,
                    diff_summary='说明.md +1 -0', note='继续执行')
     url = base + '/#/run/' + first['run_id']
     original = {'src/demo.py': 'return 1\r\n', '说明.md': None}
@@ -1212,7 +1390,8 @@ def check_workspace_editor(member, base, lease, first):
             state.update(takeover=receipt)
             if len(commits) == 2:
                 return route.abort('connectionreset')
-            return route.fulfill(json=dict(takeover=receipt, files=[]))
+            return route.fulfill(json=dict(takeover=receipt, files=[dict(path='说明.md', start=0, additions=1,
+                                                                        deletions=0, binary=False)]))
         if name not in files:
             return route.fulfill(status=422, json={'error': 'workspace_file_unavailable'})
         if 'content' in body:
@@ -1249,6 +1428,14 @@ def check_workspace_editor(member, base, lease, first):
     dialog.get_by_label(m['workspacePath']).fill('missing')
     button('workspaceOpen').click()
     expect(dialog.get_by_role('alert')).to_have_text(m['workspaceUnavailable'])
+
+    def damaged(route):
+        route.fulfill(json=dict(path='说明.md', content='wrong', original=None, base=active['base'], sha256=digest('说明.md')))
+
+    page.route(endpoint + '/file', damaged, times=1)
+    dialog.get_by_role('button', name='说明.md').click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['workspaceConflict'])
+    expect(dialog.locator('.cm-content')).to_have_count(0)
     dialog.get_by_role('button', name='说明.md').click()
     include = dialog.get_by_role('checkbox', name=m['workspaceSelect'])
     include.check()
@@ -1332,13 +1519,42 @@ def check_workspace_editor(member, base, lease, first):
     assert commits == [dict(active, files={k: digest(k) for k in files}, note='继续执行', message='人工校对')]
     button('editBack').click()
     expect(title).to_have_value('人工校对')
-    state.pop('workspace')
+    # A refresh failure must lock writes even if the previous checkout is still displayed.
+    def unavailable(route):
+        route.fulfill(status=503, json={'error': 'unavailable'})
+
+    page.route(endpoint, unavailable)
     page.context.set_offline(True)
     page.context.set_offline(False)
     expect(dialog.get_by_role('alert')).to_have_text(m['workspaceLost'], timeout=15000)
     expect(button('workspaceReview')).to_be_disabled()
     expect(field).to_have_attribute('contenteditable', 'false')
     expect(title).to_have_value('人工校对')
+    page.once('dialog', lambda d: d.accept())
+    button('close').click()
+    page.unroute(endpoint, unavailable)
+    # A real-looking lease for the wrong file set is not proof of a successful handoff.
+    invalid_commits = []
+
+    def wrong_files(route):
+        invalid_commits.append(route.request.post_data_json)
+        route.fulfill(json=dict(takeover=receipt, files=[]))
+
+    page.route(endpoint + '/commit', wrong_files, times=1)
+    page.reload()
+    page.get_by_role('button', name=m['workspaceEdit']).click()
+    dialog.get_by_role('button', name='说明.md').click()
+    include.check()
+    title.fill('人工校对')
+    dialog.locator('textarea').fill('继续执行')
+    button('workspaceReview').click()
+    button('workspaceCommit').click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['workspaceUncertain'])
+    expect(button('workspaceCommit')).to_be_disabled()
+    button('editBack').click()
+    expect(title).to_have_value('人工校对')
+    expect(button('workspaceReview')).to_be_disabled()
+    assert len(invalid_commits) == 1
     page.once('dialog', lambda d: d.accept())
     button('close').click()
     for lost in [True, False]:
@@ -1447,6 +1663,34 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
         member.keyboard.press('Escape')
         expect(take).to_be_focused()
     assert api(lease, token=user)['takeover'] is None
+    writes = []
+    address = base + '/api/v1/' + lease
+
+    def uncertain(route):
+        if route.request.method != 'POST':
+            return route.continue_()
+        writes.append(route.request.post_data_json)
+        if len(writes) == 1:
+            return route.abort('connectionreset')
+        record = dict(id='other', run_id=path.split('/')[1], holder='alice', status='active',
+                      expires_at='2026-12-18 01:30:00', acquired_at='2026-12-18 01:00:00',
+                      note=None, diff_summary=None, commit_id=None, returned_at=None)
+        if len(writes) == 2:
+            record['holder'] = 'other'
+        route.fulfill(status=200 if len(writes) == 3 else 201, json=dict(takeover=record))
+
+    member.route(address, uncertain)
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        picker.select_option(lang)
+        member.get_by_role('button', name=messages['takeOver'], exact=True).click()
+        submit = dialog.get_by_role('button', name=messages['confirmTakeover'])
+        submit.click()
+        expect(dialog.get_by_role('alert')).to_have_text(messages['runUnconfirmed'])
+        expect(submit).to_be_disabled()
+        dialog.get_by_role('button', name=messages['close']).click()
+    member.unroute(address, uncertain)
+    assert writes == [dict(lease_seconds=1800, expected=preview)] * 3
     take.click()
     if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
         for width, height in ((1440, 900), (390, 844)):
@@ -1464,6 +1708,15 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
     expect(member.get_by_role('button', name=m['workspaceEdit'])).to_have_count(0)
     check_workspace_editor(member, base, lease, first)
     expect(member.get_by_role('button', name=m['releaseTakeover'])).to_have_count(0)
+    member.get_by_role('button', name=m['returnWorkspace']).click()
+    dialog.get_by_role('textbox').fill('待确认')
+    member.route(address + '/return', lambda r: r.fulfill(json=dict(takeover=dict(
+        first, id='old', status='returned', returned_at=first['acquired_at'], note='待确认'))), times=1)
+    dialog.get_by_role('button', name=m['confirmHandoff']).click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['runUnconfirmed'])
+    expect(dialog.get_by_role('textbox')).to_have_value('待确认')
+    expect(dialog.get_by_role('button', name=m['confirmHandoff'])).to_be_disabled()
+    dialog.get_by_role('button', name=m['close']).click()
     member.get_by_role('button', name=m['returnWorkspace']).click()
     dialog.get_by_role('textbox').fill('保留旧交接草稿')
     old = dict(takeover_id=first['id'])
@@ -1521,6 +1774,7 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
     with member.expect_response(base + '/api/v1/' + lease + '/return') as returned:
         dialog.get_by_role('button', name=m['confirmHandoff']).click()
     result = returned.value.json()['takeover']
+    assert returned.value.request.post_data_json['expected']['previous_lease'] == second['id']
     assert result['id'] == second['id'] and result['note'] == note
     expect(dialog).to_have_count(0)
     member.locator('summary').filter(has_text='alice').click()
@@ -1581,6 +1835,11 @@ def check_pull_changes(directory, base, member, admin, user, path, diff):
     expect(title).to_have_value(edit['title'])
     title.fill('Move protected files')
     form.get_by_role('textbox', name=m['description'], exact=True).fill('updated description')
+    member.route(endpoint, lambda r: r.fulfill(json=dict(id='another', edit_revision=2)), times=1)
+    save.click()
+    expect(form.get_by_text(m['pullUnconfirmed'])).to_be_visible()
+    expect(title).to_have_value('Move protected files')
+    assert api(path, token=user)['edit_revision'] == 1
     with member.expect_response(lambda r: r.url == endpoint and r.request.method == 'PATCH') as saved:
         save.click()
     assert saved.value.status == 200 and saved.value.json()['edit_revision'] == 2
@@ -1617,6 +1876,77 @@ def check_pull_changes(directory, base, member, admin, user, path, diff):
     print('Ordinary PR: mobile edits, three locales, stale draft, audit rollback, close/reopen and expired approvals OK')
 
 
+def check_policy_receipts(base, page, admin, route):
+    endpoint = base + '/api/v1/' + route
+    card = page.locator('#repo-policy')
+    field = card.locator('textarea')
+    save = card.get_by_role('button', name=m['saveChanges'], exact=True)
+    keep = card.get_by_role('button', name=m['policyKeepDraft'], exact=True)
+    retry = card.get_by_role('button', name=m['retry'], exact=True)
+    draft = '# draft\nprotected/ @admin\nprotected/ @admin'
+    field.fill(draft)
+    for status, revision, rules in [(201, 2, 'protected/ @admin'), (200, 1, 'protected/ @admin'),
+                                    (200, 2, '* @admin'), (200, 2, '')]:
+        calls = []
+
+        def wrong(route, *, log=calls, code=status, version=revision, text=rules):
+            log.append(route.request.method)
+            if route.request.method == 'PUT':
+                route.fulfill(status=code, json=dict(revision=version, rules=text))
+            else:
+                route.fulfill(json=dict(revision=1, rules='bad rule'))
+
+        page.route(endpoint, wrong, times=2)
+        save.click()
+        expect(retry).to_be_visible()
+        expect(card.get_by_text(m['policyUnconfirmed'])).to_be_visible()
+        expect(field).not_to_be_editable()
+        expect(save).to_be_disabled()
+        expect(field).to_have_value(draft)
+        assert calls == ['PUT', 'GET']
+        retry.click()
+        keep.click()
+        expect(field).to_have_value(draft)
+    # A concurrent operator replaces the rules. A stale write must not silently
+    # acquire the new revision and overwrite them, even after a successful read.
+    other = 'src/' + 'f'*160 + ' @admin'
+    assert api(route, dict(revision=1, rules=other), admin, method='PUT')['revision'] == 2
+    with page.expect_response(lambda r: r.url == endpoint and r.request.method == 'PUT') as conflict:
+        save.click()
+    assert conflict.value.status == 409
+    expect(card.locator('pre')).to_have_text(other)
+    previous = page.viewport_size
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=360, height=820))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(card.get_by_text(labels['errors']['path_policy_changed'])).to_be_visible()
+        expect(card.get_by_role('button', name=labels['saveChanges'])).to_be_disabled()
+        expect(field).to_have_value(draft)
+        assert card.evaluate('e=>e.scrollWidth<=e.clientWidth')
+    page.set_viewport_size(previous)
+    keep.click()
+    writes = []
+
+    def lost(receipt):
+        writes.append(receipt.request.post_data_json)
+        assert receipt.fetch().status == 200
+        receipt.abort()
+
+    page.route(endpoint, lost, times=1)
+    save.click()
+    expect(card.get_by_text(m['policyUnconfirmed'])).to_be_visible()
+    expect(card.locator('pre')).to_have_text('protected/ @admin')
+    expect(save).to_be_disabled()
+    expect(field).to_have_value(draft)
+    card.get_by_role('button', name=m['adoptLatest']).click()
+    expect(field).to_have_value('protected/ @admin')
+    expect(save).to_be_disabled()
+    assert writes == [dict(revision=2, rules=draft)]
+    assert api(route, token=admin) == dict(revision=3, rules='protected/ @admin')
+    print('Path policy: bad receipts, locked drafts, refresh retry, trilingual conflict and lost committed write OK')
+
+
 def check_path_approvals(directory, base, page, member, admin, user):
     route = 'repositories/alice/demo/path-approvals'
     api(route, token=user, status=403)
@@ -1634,6 +1964,7 @@ def check_path_approvals(directory, base, page, member, admin, user):
     expect(page.get_by_text(m['pathPolicySaved'])).to_be_visible()
     assert api(route, token=admin) == dict(revision=1, rules='protected/ @admin')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    check_policy_receipts(base, page, admin, route)
     repo = directory / 'repos/alice/demo.git'
     work = directory / 'seed'
 
@@ -1698,7 +2029,35 @@ def check_path_approvals(directory, base, page, member, admin, user):
             method.select_option(value)
             expect(page.get_by_text(messages[value+'Hint'], exact=True)).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    with page.expect_request(base + '/api/v1/' + path + '/merge') as sent:
+    review_url = base + '/api/v1/' + path + '/reviews'
+    pool_url = base + '/api/v1/' + path + '/merge-pool'
+    merge_url = base + '/api/v1/' + path + '/merge'
+    draft = page.get_by_role('textbox', name=m['reviews'], exact=True)
+    draft.fill('Review before squash')
+    approve = page.get_by_role('button', name=m['approveAndMerge'])
+    attempts = []
+
+    def forbid_merge(route):
+        attempts.append('merge')
+        route.abort()
+
+    def bad_approval(route):
+        attempts.append('review')
+        receipt = dict(review.value.json(), reviewer='admin', body='Review before squash', target_oid='0'*40)
+        route.fulfill(status=201, json=receipt)
+
+    page.route(merge_url, forbid_merge)
+    page.route(review_url, bad_approval, times=1)
+    page.route(pool_url, lambda r: r.fulfill(json=dict(pr_id='other', run_id=None, candidate=None)), times=1)
+    approve.click()
+    expect(page.get_by_text(m['pullUnconfirmed'])).to_be_visible()
+    expect(approve).to_be_disabled()
+    expect(draft).to_have_value('Review before squash')
+    page.get_by_role('alert').filter(has_text=m['refreshFailedShowingPreviousStatus']).get_by_role('button', name=m['retry']).click()
+    expect(approve).to_be_enabled()
+    assert attempts == ['review']
+    page.unroute(merge_url, forbid_merge)
+    with page.expect_request(merge_url) as sent:
         page.get_by_role('button', name=m['approveAndMerge']).click()
     assert sent.value.post_data_json == dict(pins, method='squash')
     expect(page.get_by_role('heading', name=m['reviewedChanges'] + ' 3', exact=True)).to_be_visible()
@@ -1869,7 +2228,12 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     assert preview['dispatch'] == 'select_run' and not preview['items']
     assert record in [r['id'] for r in preview['runs']] and other not in str(preview)
     assert 'runs' not in api(route + '?results_only=true', token=user)
+    checks_url = base + '/api/v1/' + route
+    page.route(checks_url, lambda r: r.fulfill(json=dict(preview, pr_id=alternate)), times=1)
     page.goto(base + '/#/pr/' + ordinary)
+    expect(panel.get_by_role('alert')).to_be_visible()
+    expect(start).to_have_count(0)
+    panel.get_by_role('button', name=m['refresh']).click()
     expect(start).to_be_disabled()
     for lang, width in [('zh-TW', 360), ('en', 820), ('en', 960), ('zh-CN', 375)]:
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
@@ -1897,7 +2261,42 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
             });
         }'''), (lang, width)
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    draft.fill('Keep this review through a failed read-back')
     chooser.select_option(record)
+    # Reject a batch for another revision, then fail the read-back. Never replay the write.
+    wrong = dict(pr_id=ordinary, edit_revision=0, target_oid=target, source_oid=source, workflow=ci,
+                 items=[dict(row, run_id=record) for row in rows])
+    attempts = []
+
+    def wrong_batch(r):
+        attempts.append(r.request.method)
+        if r.request.method == 'POST':
+            r.fulfill(status=201, json=wrong)
+        else:
+            r.fulfill(status=503, json={})
+
+    page.route(checks_url, wrong_batch, times=2)
+    start.click()
+    expect(panel.get_by_text(m['checksUnconfirmed'])).to_be_visible()
+    expect(panel.get_by_role('alert')).to_have_count(2)
+    expect(start).to_have_count(0)
+    assert attempts == ['POST', 'GET'] and wrong['source_oid'] != request['source_oid']
+    panel.get_by_role('button', name=m['refresh']).click()
+    chooser.select_option(record)
+    expect(draft).to_have_value('Keep this review through a failed read-back')
+    correct = dict(wrong, source_oid=request['source_oid'])
+    for status, result in [(200, correct), (201, dict(correct, workflow='.github/workflows/docs.yml')),
+                           (201, dict(correct, items=rows)), (201, dict(correct, items=[correct['items'][0]]*3))]:
+        def bad_receipt(r, *, status=status, result=result):
+            assert r.request.method == 'POST'
+            r.fulfill(status=status, json=result)
+
+        page.route(checks_url, bad_receipt, times=1)
+        with page.expect_response(lambda r: r.url == checks_url and r.request.method == 'GET'):
+            start.click()
+        expect(start).to_be_enabled()
+        expect(panel.get_by_text(m['checksUnconfirmed'])).to_be_visible()
+    draft.fill('')
     with page.expect_response(lambda r: r.url == base + '/api/v1/' + route and r.request.method == 'POST') as accepted:
         start.click()
     assert accepted.value.status == 201 and accepted.value.request.post_data_json == request
@@ -1906,6 +2305,7 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     assert json.loads(items[0]['commands'])[:2] == [['__jewel_checkout__', regular['source_branch'], '', 'pinned'],
                                                   ['git', 'checkout', '--detach', request['source_oid']]]
     expect(links).to_have_count(3)
+    expect(panel.get_by_role('alert')).to_have_count(0)
     expect(links.first).to_have_attribute('href', f'#/run/{record}?job={items[0]["id"]}')
     expect(chooser).to_have_count(0)
     assert api(f'pull-requests/{ordinary}/merge-pool', token=admin)['run_id'] is None
@@ -1922,6 +2322,20 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     subscription.select_option(ci)
     chooser.select_option(record)
     receipts = []
+    # A matching workflow on a different branch pair must not count as approval.
+    definition = next(w for w in preview['workflows'] if w['path'] == ci)
+    subscription_receipt = dict(id=record, pr_id=ordinary, run_id=record, path=ci, digest=definition['digest'],
+                                source_branch=regular['source_branch'], target_branch='main', due=1, failures=0,
+                                source_oid=None, target_oid=None, outcome=None)
+    for change in [dict(target_branch='release'), dict(digest='0'*64), dict(run_id=run)]:
+        unrelated = dict(subscription_receipt, **change)
+        page.route(checks_url + '/watch', lambda r, *, data=unrelated: r.fulfill(status=201, json=data), times=1)
+        with page.expect_response(lambda r: r.url == checks_url and r.request.method == 'GET'):
+            enable.click()
+        expect(panel.get_by_text(m['checksUnconfirmed'])).to_be_visible()
+        expect(subscription).to_have_value('')
+        subscription.select_option(ci)
+        chooser.select_option(record)
 
     def lose_subscription(route):
         response = route.fetch()
@@ -1932,6 +2346,7 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     enable.click()
     stop = panel.get_by_role('button', name=m['prWatchStop'])
     expect(stop).to_be_enabled(timeout=10000)
+    expect(panel.get_by_text(m['checksUnconfirmed'])).to_be_visible()
     assert len(receipts) == 1 and receipts[0][:2] == (request, 201), receipts
     saved = receipts[0][2]
     assert 'actor' not in saved and 'delegated_by' not in saved
@@ -1984,8 +2399,14 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     assert not api(route, token=user)['items']
     page.reload()
     expect(panel.get_by_text(m['prWatchPaused'])).to_be_visible()
+    page.route(base + '/api/v1/' + stop_url, lambda r: r.fulfill(
+        json=dict(stopped=True, pr_id=ordinary, watch_id=record)), times=1)
+    stop.click()
+    expect(panel.get_by_text(m['checksUnconfirmed'])).to_be_visible()
+    expect(stop).to_be_enabled()
     stop.click()
     expect(subscription).to_be_enabled()
+    expect(panel.get_by_role('alert')).to_have_count(0)
     api(stop_url, {}, admin, 404)
     git('revert', '--no-edit', 'HEAD')
     git('push', '-q', repo, 'HEAD:refs/heads/main')

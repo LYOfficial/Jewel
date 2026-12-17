@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A workspace binding lives no longer than either of its two leases. It is
 //! never recreated from the current holder or from a worker name on reconnect.
-use super::{audit_actor, AgentClaim, RunTakeoverRecord, SqlitePool, Store, StoreError};
+use super::{
+    audit_actor, AgentClaim, ReplayReader, RunTakeoverRecord, SqlitePool, Store, StoreError,
+};
 
 #[derive(sqlx::FromRow)]
 pub struct PendingHandoff {
@@ -78,6 +80,7 @@ impl Store {
     pub async fn return_workspace(
         &self,
         claim: &AgentClaim,
+        reader: &ReplayReader,
         handoff: WorkspaceReturn<'_>,
         pin: impl FnOnce(&str, &str) -> Result<(), StoreError>,
     ) -> Result<RunTakeoverRecord, StoreError> {
@@ -95,6 +98,10 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let run = &claim.run_id;
         let actor = audit_actor();
+        reader.controller(&mut tx, run).await?;
+        if actor != reader.actor() || Self::username_in(&mut tx, &actor).await? != holder {
+            return Err(StoreError::Forbidden);
+        }
         let branch:String = sqlx::query_scalar("SELECT CASE WHEN a.pr_id IS NULL THEN repo.default_branch ELSE 'agent/'||a.run_id END
             FROM live_workspaces w JOIN agent_dispatch a ON a.run_id=w.run_id JOIN runs r ON r.id=a.run_id
             JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id
@@ -168,8 +175,55 @@ impl Store {
         Ok(lease)
     }
 
-    pub async fn workspace_attempt(
+    pub async fn check_workspace(
         &self,
+        run: &str,
+        lease: &str,
+        attempt: &str,
+        reader: &ReplayReader,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        reader.controller(&mut tx, run).await?;
+        if Self::workspace_attempt_in(&mut tx, run, lease, reader.actor())
+            .await?
+            .as_deref()
+            != Some(attempt)
+        {
+            return Err(StoreError::Conflict);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A successful commit has already detached the checkout. Authorize its
+    /// receipt against the immutable return, not a later lease on the Run.
+    pub async fn check_handoff_receipt(
+        &self,
+        claim: &AgentClaim,
+        reader: &ReplayReader,
+        lease: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        reader.controller(&mut tx, &claim.run_id).await?;
+        sqlx::query("SELECT 1 FROM run_takeovers WHERE run_id=? AND id=? AND actor=? AND workspace_attempt=? AND status='returned'")
+            .bind(&claim.run_id).bind(lease).bind(reader.actor()).bind(&claim.attempt)
+            .fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) async fn workspace_attempt(
+        &self,
+        run: &str,
+        lease: &str,
+        actor: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Self::workspace_attempt_in(&mut *self.pool.acquire().await?, run, lease, actor).await
+    }
+
+    pub(super) async fn workspace_attempt_in(
+        db: &mut sqlx::SqliteConnection,
         run: &str,
         lease: &str,
         actor: &str,
@@ -180,7 +234,7 @@ impl Store {
         .bind(run)
         .bind(lease)
         .bind(actor)
-        .fetch_optional(&self.pool)
+        .fetch_optional(db)
         .await?)
     }
 

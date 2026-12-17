@@ -1041,7 +1041,12 @@ manual. Set `[probes] interval_seconds` in TOML or
 or 0 to disable. The scheduler checks for due hosts every five seconds, with
 up to four automatic checks at once. Checks and installation share eight slots
 and exclude one another on the same host. Each check has a 45-second SSH
-deadline; an unavailable link measurement alone does not mark the node down.
+deadline for login and a valid `node.info`. Workspace cleanup (8 seconds), link
+and cache sampling (5 seconds each), channel close (1 second) and sandbox
+diagnostics (5 seconds) share the time left until second 43. Optional work
+cannot turn a successful capability check into an offline result. An unconfirmed
+cleanup is reported as failed, missing link data as null and unmeasured Docker
+cache as unknown. A timed-out RPC channel is not reused for another request.
 Connection failures mark it offline; a missing or invalid previously working node marks it degraded.
 Successful checks restore readiness. The last successful snapshot is retained.
 Managers and operators can expand **Details** for the latest 96 checks, including

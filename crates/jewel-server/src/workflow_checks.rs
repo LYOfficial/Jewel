@@ -3,10 +3,12 @@
 use super::*;
 use jewel_actions::{workflow_paths, WorkflowJobPlan};
 use jewel_store::{CheckSource, MergeCheck, PendingCheck, PullRequestRecord, WorkflowSource};
+use sha2::{Digest, Sha256};
 
 pub(super) mod watch;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = DispatchPullRequestCheck)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Dispatch {
     #[serde(default)]
@@ -37,8 +39,17 @@ fn workflow_changed(changes: &[String]) -> bool {
 }
 
 impl Snapshot {
-    async fn load(store: &Store, id: &str) -> Result<Self, Response> {
+    async fn requested(store: &Store, id: &str, session: Option<&str>) -> Result<Self, Response> {
+        let pr = store.read_pull(id, session).await.map_err(store_error)?;
+        Self::load(store, pr).await
+    }
+
+    async fn background(store: &Store, id: &str) -> Result<Self, Response> {
         let pr = store.pull_request(id).await.map_err(store_error)?;
+        Self::load(store, pr).await
+    }
+
+    async fn load(store: &Store, pr: PullRequestRecord) -> Result<Self, Response> {
         if pr.origin.imported_at.is_some() {
             return Err(store_error(StoreError::InvalidTransition(
                 "historical pull request".into(),
@@ -48,7 +59,7 @@ impl Snapshot {
             .map_err(IntoResponse::into_response)?;
         let (source, target, merged) = if pr.state == "merged" {
             let (source, target, merged, _) = store
-                .merged_revisions(id)
+                .merged_revisions(&pr.id)
                 .await
                 .map_err(store_error)?
                 .ok_or_else(|| store_error(StoreError::NotFound))?;
@@ -152,7 +163,7 @@ impl Snapshot {
 }
 
 async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
-    let snapshot = Snapshot::load(store, &event.pr_id)
+    let snapshot = Snapshot::background(store, &event.pr_id)
         .await
         .map_err(|_| anyhow::anyhow!("cannot load check snapshot"))?;
     let merged = event.merge_oid.is_some();
@@ -282,61 +293,139 @@ pub(super) async fn scheduler(store: Store) {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ListOptions {
+    /// Skip Git discovery and Run choices during results polling.
     #[serde(default)]
+    #[param(required = false)]
     results_only: bool,
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct CheckDefinition {
+    path: String,
+    matches: bool,
+    #[schema(required = true)]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jobs: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+}
+
+impl Snapshot {
+    fn preview(&self, path: String, changes: &[String]) -> CheckDefinition {
+        let definition = read_blob(&self.repo, &self.target, &path, 256 * 1024)
+            .map_err(|e| e.to_string())
+            .and_then(|text| {
+                let plan = self.plan_definition(&path, changes, &text)?;
+                Ok((
+                    plan.map(|(_, jobs)| jobs.len()),
+                    hex::encode(Sha256::digest(text)),
+                ))
+            });
+        let (jobs, digest, reason) = match definition {
+            Ok((jobs, hash)) => (
+                jobs,
+                Some(hash),
+                jobs.is_none().then(|| "paths_mismatch".into()),
+            ),
+            Err(reason) => (None, None, Some(reason)),
+        };
+        CheckDefinition {
+            path,
+            matches: jobs.is_some(),
+            reason,
+            jobs,
+            digest,
+        }
+    }
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct PullRequestChecks {
+    pr_id: String,
+    edit_revision: i64,
+    source_oid: String,
+    target_oid: String,
+    workflows: Vec<CheckDefinition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workflow_changed: Option<bool>,
+    #[serde(flatten)]
+    snapshot: jewel_store::CheckSnapshot,
+}
+
+/// Discover target definitions and return live, authorized results for the exact revision pair.
+#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/checks", operation_id = "list_pr_checks", tag = "Workflows",
+    params(ListOptions), responses((status = 200, body = PullRequestChecks), (status = 400), (status = 404), (status = 409), (status = 413), (status = 422)))]
 pub(super) async fn list(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Query(options): Query<ListOptions>,
-) -> Result<Json<serde_json::Value>, Response> {
-    let snapshot = Snapshot::load(&store, &id).await?;
-    let member = server_access::member(&auth).map(|u| u.user.id.as_str());
-    let (checks, pending) = store
-        .workflow_checks(&id, &snapshot.source, &snapshot.target, member)
-        .await
-        .map_err(store_error)?;
-    let mut response = json!({"edit_revision":snapshot.pr.edit_revision,"source_oid":snapshot.source,"target_oid":snapshot.target,"items":checks,"workflows":[],"dispatch":"closed","discovery_pending":pending && snapshot.pr.state == "open"});
-    if snapshot.pr.state == "open" {
-        let human = auth.as_ref().is_some_and(|a| a.user.kind == "human");
-        let (dispatch, runs) = store
-            .workflow_check_access(&id, member, human, options.results_only)
-            .await
-            .map_err(store_error)?;
-        response["dispatch"] = json!(dispatch);
-        if dispatch == "select_run" {
-            response["watch"] = json!(store.pr_watch(&id).await.map_err(store_error)?);
-        }
-        if !runs.is_empty() {
-            response["runs"] = json!(runs);
-        }
-        if options.results_only {
-            return Ok(Json(response));
-        }
-        let (files, modified) = tokio::task::spawn_blocking(move || -> Result<_, GitError> {
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::optional_session(&auth, &headers)?;
+    let snapshot = Snapshot::requested(&store, &id, session).await?;
+    let (snapshot, workflows, workflow_changed) = if snapshot.pr.state == "open"
+        && !options.results_only
+    {
+        tokio::task::spawn_blocking(move || -> Result<_, GitError> {
             let changes =
                 jewel_git::pull_request_paths(&snapshot.repo, &snapshot.target, &snapshot.source)?;
             let modified = workflow_changed(&changes);
-            let mut files = Vec::new();
-            for path in snapshot.files()? {
-                let reason = snapshot.plan(&path, &changes).err();
-                files.push(json!({"path":path,"matches":reason.is_none(),"reason":reason}));
-            }
-            Ok((files, modified))
+            let files = snapshot
+                .files()?
+                .into_iter()
+                .map(|path| snapshot.preview(path, &changes))
+                .collect();
+            Ok((snapshot, files, Some(modified)))
         })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
-        .map_err(git_edit_error)?;
-        response["workflows"] = json!(files);
-        response["workflow_changed"] = json!(modified);
-    }
-    Ok(Json(response))
+        .map_err(git_edit_error)?
+    } else {
+        (snapshot, Vec::new(), None)
+    };
+    let checks = store
+        .workflow_checks(
+            &snapshot.pr,
+            &snapshot.source,
+            &snapshot.target,
+            session,
+            options.results_only,
+        )
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(PullRequestChecks {
+            pr_id: id,
+            edit_revision: snapshot.pr.edit_revision,
+            source_oid: snapshot.source,
+            target_oid: snapshot.target,
+            workflows,
+            workflow_changed,
+            snapshot: checks,
+        }),
+    ))
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct CheckReceipt<'a> {
+    pub pr_id: &'a str,
+    pub edit_revision: i64,
+    pub source_oid: &'a str,
+    pub target_oid: &'a str,
+    #[serde(flatten)]
+    pub batch: workflow_dispatch::WorkflowReceipt,
+}
+
+/// Dispatch one secret-free target definition for the displayed revision pair.
+#[utoipa::path(post, path = "/api/v1/pull-requests/{id}/checks", operation_id = "dispatch_pr_check", tag = "Workflows", request_body = Dispatch,
+    responses((status = 201, body = CheckReceipt), (status = 400), (status = 404), (status = 409), (status = 413), (status = 422)))]
 pub(super) async fn dispatch(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -345,7 +434,7 @@ pub(super) async fn dispatch(
     Json(input): Json<Dispatch>,
 ) -> Result<Response, Response> {
     let session = server_access::optional_session(&auth, &headers)?;
-    let snapshot = Snapshot::load(&store, &id).await?;
+    let snapshot = Snapshot::requested(&store, &id, session).await?;
     if snapshot.pr.state != "open"
         || input.expected_revision != snapshot.pr.edit_revision
         || input.source_oid != snapshot.source

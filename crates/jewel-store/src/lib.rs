@@ -52,7 +52,7 @@ pub use agents::{
 };
 pub use git_access::{GitKey, VisibleRepository};
 pub use job_control::{JobAction, JobVersion, RetryGroup};
-pub use job_history::{JobHistory, JobQuery};
+pub use job_history::{FullJobs, JobHistory, JobQuery};
 mod merge_pool;
 pub use merge_pool::Candidate;
 mod merge_journal;
@@ -3056,7 +3056,8 @@ impl Store {
         Ok(())
     }
 
-    pub async fn create_job(
+    #[cfg(test)]
+    async fn create_job(
         &self,
         id: &str,
         input: &CreateJobInput<'_>,
@@ -3064,7 +3065,8 @@ impl Store {
         self.create_job_for(id, input, None).await
     }
 
-    pub async fn create_job_for(
+    #[cfg(test)]
+    async fn create_job_for(
         &self,
         id: &str,
         input: &CreateJobInput<'_>,
@@ -3078,7 +3080,8 @@ impl Store {
 
     /// Publish the entire dependency graph in one commit. A worker must not
     /// claim an early instance while a later insert can still reject the plan.
-    pub async fn create_jobs_for(
+    #[cfg(test)]
+    async fn create_jobs_for(
         &self,
         jobs: &[(&str, CreateJobInput<'_>)],
         delegated_by: Option<&str>,
@@ -3086,25 +3089,60 @@ impl Store {
         self.enqueue_jobs(jobs, delegated_by, None).await
     }
 
-    pub async fn enqueue_jobs(
+    #[cfg(test)]
+    async fn enqueue_jobs(
         &self,
         jobs: &[(&str, CreateJobInput<'_>)],
         delegated_by: Option<&str>,
         source: Option<&CheckSource>,
     ) -> Result<Vec<JobRecord>, StoreError> {
-        self.enqueue_workflow(jobs, delegated_by, source.map(WorkflowSource::Check))
-            .await
+        Self::validate_workflow(jobs, delegated_by)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let created = Self::enqueue_workflow_in(
+            &mut tx,
+            jobs,
+            delegated_by,
+            source.map(WorkflowSource::Check),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(created)
     }
 
     pub async fn enqueue_workflow(
         &self,
         jobs: &[(&str, CreateJobInput<'_>)],
         delegated_by: Option<&str>,
-        source: Option<WorkflowSource<'_>>,
+        source: WorkflowSource<'_>,
     ) -> Result<Vec<JobRecord>, StoreError> {
         Self::validate_workflow(jobs, delegated_by)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let created = Self::enqueue_workflow_in(&mut tx, jobs, delegated_by, source, None).await?;
+        match source {
+            WorkflowSource::Direct { session } | WorkflowSource::RequestedCheck { session, .. } => {
+                let operator = job_control::Operator::resolve(&mut tx, session).await?;
+                if operator.member() != delegated_by {
+                    return Err(StoreError::Forbidden);
+                }
+            }
+            // Background discovery has its own durable authorization checked by CheckSource.
+            WorkflowSource::Check(check)
+                if check.publication.is_none() && check.merge.is_none() =>
+            {
+                return Err(StoreError::Forbidden);
+            }
+            _ => (),
+        }
+        let created =
+            Self::enqueue_workflow_in(&mut tx, jobs, delegated_by, Some(source), None).await?;
+        if matches!(source, WorkflowSource::Direct { .. }) {
+            let first = &jobs[0].1;
+            schedules::audit(&mut tx, serde_json::json!({
+                "event":"workflow.requested", "trigger":"direct", "actor":audit_actor(),
+                "run_id":first.run_id, "trust_level":first.trust_level, "server_id":first.runner_server_id,
+                "jobs":created.iter().map(|job| &job.id).collect::<Vec<_>>()
+            })).await?;
+        }
         tx.commit().await?;
         Ok(created)
     }
@@ -3187,7 +3225,9 @@ impl Store {
             server_access::check_run_server(tx, first.run_id, user, first.runner_server_id, false)
                 .await?;
         }
-        if let Some(WorkflowSource::Check(check)) = source {
+        if let Some(WorkflowSource::Check(check) | WorkflowSource::RequestedCheck { check, .. }) =
+            source
+        {
             check.validate(tx, first, delegated_by).await?;
         }
         if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM servers WHERE id=? AND role='worker' AND status NOT IN ('revoking','revoked')))")
@@ -3211,7 +3251,9 @@ impl Store {
                 .bind(input.timeout_minutes).bind(deadline).bind(run_oid).bind(&graph_id)
                 .fetch_optional(&mut **tx).await?.ok_or(StoreError::Conflict)?;
             match source {
-                Some(WorkflowSource::Check(check)) => {
+                Some(
+                    WorkflowSource::Check(check) | WorkflowSource::RequestedCheck { check, .. },
+                ) => {
                     check.attach(tx, id, input.job_key).await?;
                     job.merge_oid = check.merge.as_ref().map(|m| m.oid.clone());
                 }
@@ -3223,7 +3265,7 @@ impl Store {
                         .await?;
                     job.dispatch_oid = Some(request.revision.clone());
                 }
-                None => (),
+                None | Some(WorkflowSource::Direct { .. }) => (),
             }
             created.push(job);
         }
@@ -3238,7 +3280,8 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    pub async fn jobs_for_run(&self, run_id: &str) -> Result<Vec<JobRecord>, StoreError> {
+    #[cfg(test)]
+    async fn jobs_for_run(&self, run_id: &str) -> Result<Vec<JobRecord>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT * FROM workflow_job_details WHERE run_id=? ORDER BY created_at,job_key",
         )
@@ -7028,16 +7071,32 @@ mod tests {
             store.create_job_for("bad", &job, Some("acme")).await,
             Err(StoreError::Forbidden)
         ));
-        store
-            .create_job_for(
-                "job",
-                &CreateJobInput {
-                    runner_server_id: None,
-                    ..job
-                },
-                Some("acme"),
-            )
-            .await?;
+        let member_session = store.issue_password_session("acme", "unused").await?;
+        let direct = WorkflowSource::Direct {
+            session: Some(&member_session),
+        };
+        let graph = [(
+            "job",
+            CreateJobInput {
+                runner_server_id: None,
+                ..job
+            },
+        )];
+        with_request_actor("acme".into(), async {
+            assert!(matches!(
+                store.enqueue_workflow(&graph, None, direct).await,
+                Err(StoreError::Forbidden)
+            ));
+            store.enqueue_workflow(&graph, Some("acme"), direct).await?;
+            let full = store.visible_jobs("run", Some(&member_session)).await?;
+            assert_eq!(full.items[0].id, "job");
+            let page = store
+                .job_history("run", Some(&member_session), &JobQuery::default())
+                .await?;
+            assert_eq!(page.counts["presubmit"], 1);
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         store.enqueue_agent_for("run", "acme", true).await?;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
@@ -7054,7 +7113,25 @@ mod tests {
         assert!(store.claim_job("job").await.is_err());
         assert!(store.claim_agent().await?.is_none());
         assert!(store.check_job_owner("job", "acme").await.is_err());
-        let member_session = store.issue_password_session("acme", "unused").await?;
+        with_request_actor("acme".into(), async {
+            assert!(store
+                .visible_jobs("run", Some(&member_session))
+                .await?
+                .items
+                .is_empty());
+            let q = JobQuery {
+                focus: Some("job".into()),
+                ..Default::default()
+            };
+            let page = store.job_history("run", Some(&member_session), &q).await?;
+            assert!(page.items.is_empty() && page.counts.is_empty() && page.missing);
+            assert!(matches!(
+                store.enqueue_workflow(&graph, Some("acme"), direct).await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         assert!(matches!(
             with_request_actor(
                 "acme".into(),
@@ -9690,8 +9767,7 @@ mod tests {
         use pr_watches::Scan;
         let (store, path) = dispatch_fixture().await?;
         store.create_run("run", "task").await?;
-        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)")
-            .execute(store.pool()).await?;
+        let expired = trigger_admin(&store).await?;
         let pr = store
             .create_pull_request(
                 "pr",
@@ -9744,6 +9820,20 @@ mod tests {
                 workflow_timeout_minutes: 360,
             },
         )];
+        store.revoke_session(&expired).await?;
+        for source in [
+            WorkflowSource::RequestedCheck {
+                check: &check,
+                session: Some(&expired),
+            },
+            WorkflowSource::Check(&check),
+        ] {
+            assert!(matches!(
+                with_request_actor("admin".into(), store.enqueue_workflow(&jobs, None, source))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+        }
         sqlx::query("CREATE TRIGGER fail_receipt BEFORE INSERT ON audit_log WHEN NEW.event LIKE '%pr_watch.scan%' BEGIN SELECT RAISE(ABORT,'interrupt'); END")
             .execute(store.pool()).await?;
         assert!(store
@@ -9847,7 +9937,7 @@ mod tests {
         let left = [("a", build("l:a")), ("b", build("l:b"))];
         let right = [("c", build("r:a")), ("d", build("r:b"))];
         with_request_actor("admin".into(), async {
-            let source = |batch, session| Some(WorkflowSource::Manual {request: &request, batch, session});
+            let source = |batch, session| WorkflowSource::Manual {request: &request, batch, session};
             let first = source("l", &session);
             let second = source("r", &session);
             store.check_workflow_access("run", None, &expired).await?;
@@ -9922,10 +10012,34 @@ mod tests {
                 },
             ),
         ];
-        let (a, b) = tokio::join!(
-            store.create_jobs_for(&graph, None),
-            store.create_jobs_for(&graph, None)
-        );
+        let expired = trigger_admin(&store).await?;
+        let live = store.issue_password_session("admin", "unused").await?;
+        let direct = |session| WorkflowSource::Direct { session };
+        let (a,b) = with_request_actor("admin".into(), async {
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?").bind(hash_token(&expired)).execute(&mut *lock).await?;
+            let submission = store.enqueue_workflow(&graph, None, direct(Some(&expired)));
+            tokio::pin!(submission);
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut submission).await.is_err());
+            lock.commit().await?;
+            assert!(matches!(submission.await, Err(StoreError::Forbidden)));
+            for token in [None, Some(expired.as_str())] {
+                assert!(matches!(store.visible_jobs("run", token).await, Err(StoreError::Forbidden)));
+                assert!(matches!(store.job_history("run", token, &JobQuery::default()).await, Err(StoreError::Forbidden)));
+            }
+            let source = direct(Some(&live));
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'").execute(store.pool()).await?;
+            assert!(matches!(store.enqueue_workflow(&graph,None,source).await, Err(StoreError::Forbidden)));
+            assert!(matches!(store.visible_jobs("run", Some(&live)).await, Err(StoreError::Forbidden)));
+            sqlx::raw_sql("UPDATE users SET is_superadmin=1 WHERE id='admin';
+                CREATE TRIGGER fail_direct BEFORE INSERT ON audit_log WHEN NEW.event->>'$.trigger'='direct' BEGIN SELECT RAISE(ABORT,'interrupt'); END;")
+                .execute(store.pool()).await?;
+            assert!(store.enqueue_workflow(&graph,None,source).await.is_err());
+            assert!(store.visible_jobs("run", Some(&live)).await?.items.is_empty());
+            sqlx::query("DROP TRIGGER fail_direct").execute(store.pool()).await?;
+            Ok::<_,StoreError>(tokio::join!(store.enqueue_workflow(&graph,None,source), store.enqueue_workflow(&graph,None,source)))
+        }).await?;
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE event->>'$.trigger'='direct' AND event->>'$.actor'='admin' AND json_array_length(event,'$.jobs')=3").fetch_one(store.pool()).await?,1);
         assert!(matches!(
             (&a, &b),
             (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))

@@ -344,27 +344,6 @@ impl Store {
         Ok(sqlx::query_as("SELECT r.* FROM runs r JOIN personal_runs p ON p.run_id=r.id WHERE p.user_id=? ORDER BY r.created_at DESC").bind(&user.user.id).fetch_all(&self.pool).await?)
     }
 
-    pub async fn visible_jobs(
-        &self,
-        run: &str,
-        member: Option<&AuthUserRecord>,
-    ) -> Result<(Vec<super::JobRecord>, Option<String>), StoreError> {
-        if let Some(user) = member {
-            let jobs = sqlx::query_as("SELECT j.* FROM authorized_jobs a JOIN workflow_job_details j ON j.id=a.id WHERE a.run_id=? AND a.delegated_by=? ORDER BY j.created_at,j.job_key").bind(run).bind(&user.user.id).fetch_all(&self.pool).await?;
-            return Ok((jobs, None));
-        }
-        // Read the receipt first: a finished discovery must never accompany
-        // an empty, pre-discovery snapshot of its committed jobs.
-        let discovery = sqlx::query_scalar(
-            "SELECT coalesce(outcome,'pending') FROM merge_check_subscriptions
-            WHERE run_id=? AND attempt IS NOT NULL",
-        )
-        .bind(run)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok((self.jobs_for_run(run).await?, discovery))
-    }
-
     pub async fn visible_models(
         &self,
         identity: Option<&AuthUserRecord>,

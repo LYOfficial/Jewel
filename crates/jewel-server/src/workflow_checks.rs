@@ -238,7 +238,7 @@ async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
             rows,
             trust: if merged { "postsubmit" } else { "presubmit" },
             runner: None,
-            source: Some(WorkflowSource::Check(&check)),
+            source: WorkflowSource::Check(&check),
         };
         match jewel_store::with_request_actor(
             event.actor.clone(),
@@ -341,8 +341,10 @@ pub(super) async fn dispatch(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(input): Json<Dispatch>,
 ) -> Result<Response, Response> {
+    let session = server_access::optional_session(&auth, &headers)?;
     let snapshot = Snapshot::load(&store, &id).await?;
     if snapshot.pr.state != "open"
         || input.expected_revision != snapshot.pr.edit_revision
@@ -391,7 +393,10 @@ pub(super) async fn dispatch(
         rows,
         trust: "presubmit",
         runner: input.runner_server_id.as_deref(),
-        source: Some(WorkflowSource::Check(&check)),
+        source: WorkflowSource::RequestedCheck {
+            check: &check,
+            session,
+        },
     }
     .enqueue(&store, &run, member)
     .await)

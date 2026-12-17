@@ -60,6 +60,13 @@ pub struct ManualWorkflow {
 
 #[derive(Clone, Copy)]
 pub enum WorkflowSource<'a> {
+    Direct {
+        session: Option<&'a str>,
+    },
+    RequestedCheck {
+        check: &'a CheckSource,
+        session: Option<&'a str>,
+    },
     Check(&'a CheckSource),
     Manual {
         request: &'a ManualWorkflow,

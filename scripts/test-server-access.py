@@ -461,6 +461,9 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         expect(view.get_by_text(m['accessDenied'], exact=True)).to_be_visible()
     role('developer')
     member.reload()
+    # Wait for the refreshed member's permissions and router to mount before
+    # navigating away from the denied project tab.
+    expect(view.get_by_text(m['gitTokenWrite'], exact=True)).to_be_visible()
     check_tag_editor(member, base, path, bare, git, head)
     member.goto(base + '/#/r/shared~code')
     member.reload()
@@ -921,7 +924,7 @@ def check_tag_editor(page, base, path, bare, git, head):
     def button(scope, key):
         return scope.get_by_role('button', name=m[key], exact=True)
 
-    page.goto(base + '/#/r/shared~code/branches')
+    page.locator('#view nav a[href="#/r/shared~code/branches"]').click()
     panel = page.locator('#repo-refs')
     button(panel, 'tags').click()
     endpoint = base + '/api/v1/' + path

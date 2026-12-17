@@ -62,6 +62,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
                 .layer(DefaultBodyLimit::max(16384)),
         )
         .routes(routes!(agents::dispatch))
+        .routes(routes!(list_run_jobs, create_run_jobs))
         .routes(routes!(get_job))
         .routes(routes!(update_job_state).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(cancel_job).layer(DefaultBodyLimit::max(4096)))

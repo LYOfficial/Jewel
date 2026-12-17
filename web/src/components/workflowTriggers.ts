@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import type { GrantPreview, JobList, WorkflowPreview, WorkflowTarget } from "./JewelApp";
+import type { GrantPreview, Job, JobList, JobPage, WorkflowPreview, WorkflowTarget } from "./JewelApp";
 
 type Candidate = { path: string; jobs?: number; cron?: string; reason?: string };
 type Discovery =
@@ -31,6 +31,139 @@ const unique = (keys: string[]) => new Set(keys).size === keys.length;
 const file = (s: string) => text(s) && /^\.(jewel|github|gitea)\/workflows\/[^/]*\.ya?ml$/.test(s);
 export const uuid = (s: string) => text(s) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(s);
 const variable = (s: string) => text(s) && /^(?!JEWEL_)[A-Z_][A-Z0-9_]{0,63}$/.test(s);
+
+const levels = ["presubmit", "postsubmit", "periodic"];
+const outcomes = [
+  "pending",
+  "matched",
+  "no_match",
+  "stale",
+  "ineligible",
+  "invalid_definition",
+  "limit_exceeded",
+  "unavailable",
+];
+
+function validSummary(job: Job, run: string) {
+  if (job?.run_id !== run || !text(job.id) || !text(job.job_key) || !text(job.workflow_name)) return false;
+  if (!text(job.needs) || !text(job.matrix)) return false;
+  const needs = JSON.parse(job.needs);
+  const matrix = JSON.parse(job.matrix);
+  const pins = [job.merge_oid, job.dispatch_oid, job.run_oid, job.schedule_oid];
+  return (
+    Array.isArray(needs) &&
+    needs.every(text) &&
+    !!matrix &&
+    typeof matrix === "object" &&
+    !Array.isArray(matrix) &&
+    Object.values(matrix).every((v) => typeof v === "string") &&
+    !["commands", "env", "step_env", "required_labels"].some((k) => k in job) &&
+    ["queued", "running", "succeeded", "failed", "cancelled", "skipped"].includes(job.state) &&
+    count(job.state_version) &&
+    count(job.attempts) &&
+    count(job.max_attempts) &&
+    job.max_attempts > 0 &&
+    job.attempts <= job.max_attempts &&
+    count(job.timeout_minutes) &&
+    job.timeout_minutes > 0 &&
+    slot(job.workflow_deadline) &&
+    slot(job.attempt_deadline) &&
+    slot(job.scheduled_at!) &&
+    text(job.created_at) &&
+    [job.started_at, job.finished_at, job.runner_server_id].every((s) => s === null || text(s!)) &&
+    (job.error === null || typeof job.error === "string") &&
+    (job.grouped === undefined || (job.grouped === true && ["cancelled", "failed"].includes(job.state))) &&
+    (job.trusted === undefined || (job.trusted === true && !!job.merge_oid)) &&
+    pins.every((p) => p === null || oid(p!)) &&
+    [...pins, job.push_oid, job.check_pr_id].filter(Boolean).length <= 1 &&
+    (!job.merge_oid || job.trust_level === "postsubmit") &&
+    (!(job.dispatch_oid || job.run_oid) || job.trust_level === "presubmit") &&
+    (job.schedule_oid === null
+      ? job.scheduled_at === null
+      : job.scheduled_at !== null && job.trust_level === "periodic") &&
+    (job.push_oid === undefined
+      ? job.push_branch === undefined
+      : oid(job.push_oid) && text(job.push_branch!) && job.trust_level === "presubmit") &&
+    (job.check_pr_id === undefined
+      ? job.check_source_oid === undefined && job.check_target_oid === undefined
+      : text(job.check_pr_id) &&
+        oid(job.check_source_oid!) &&
+        oid(job.check_target_oid!) &&
+        job.trust_level === "presubmit")
+  );
+}
+
+export function validHistory(page: JobPage, run: string, params: URLSearchParams) {
+  const {
+    items,
+    counts,
+    newer,
+    older,
+    missing,
+    workers,
+    queued,
+    workflow_grant: grant,
+    post_merge_discovery: discovery,
+  } = page;
+  if (
+    !Array.isArray(items) ||
+    !counts ||
+    typeof counts !== "object" ||
+    Array.isArray(counts) ||
+    ![newer, older, missing, queued].every((v) => typeof v === "boolean") ||
+    !Array.isArray(workers) ||
+    !workers.every(text) ||
+    !unique(workers) ||
+    (discovery !== undefined && !outcomes.includes(discovery)) ||
+    (grant !== undefined &&
+      (!text(grant?.branch) ||
+        !oid(grant.revision) ||
+        !file(grant.path) ||
+        typeof grant.attached !== "boolean" ||
+        typeof grant.revoked !== "boolean"))
+  )
+    return false;
+  const level = params.get("level");
+  const before = params.get("before"),
+    after = params.get("after"),
+    focus = params.get("focus");
+  const cursor = before ?? after ?? focus;
+  const limit = Number(params.get("limit"));
+  const remaining = new Map(Object.entries(counts));
+  let total = 0;
+  for (const [key, n] of remaining) {
+    if (!levels.includes(key) || !count(n) || !n) return false;
+    total += n;
+  }
+  if (!count(total) || workers.length > total || (!total && queued)) return false;
+  const size = level ? (remaining.get(level) ?? 0) : total;
+  if (
+    items.length > limit ||
+    items.length + Number(newer) + Number(older) > size ||
+    (!newer && !older && items.length !== size) ||
+    (missing && !cursor) ||
+    ((!cursor || missing) && newer) ||
+    (!missing && ((before && !newer) || (after && !older) || (focus && items[0]?.id !== focus))) ||
+    (items.length < limit && (after && !missing ? newer : older))
+  )
+    return false;
+  for (const [i, job] of items.entries()) {
+    const prior = items[i - 1];
+    if (
+      !validSummary(job, run) ||
+      (level && job.trust_level !== level) ||
+      (job.id === cursor && (missing || !focus)) ||
+      (job.state === "queued" && !queued) ||
+      (job.started_at && job.runner_server_id && !workers.includes(job.runner_server_id)) ||
+      (prior && (prior.created_at < job.created_at || (prior.created_at === job.created_at && prior.id <= job.id)))
+    )
+      return false;
+    const left = remaining.get(job.trust_level);
+    if (!left) return false;
+    remaining.set(job.trust_level, left - 1);
+  }
+  return unique(items.map((job) => job.id)) && unique(items.map((job) => job.job_key));
+}
 
 function validTrigger(s: Trigger, run: string) {
   return s?.run_id === run && uuid(s.id) && text(s.actor) && text(s.branch) && oid(s.revision) && file(s.path);

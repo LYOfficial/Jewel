@@ -189,16 +189,16 @@ export type Job = {
   grouped?: boolean;
   trusted?: boolean;
   id: string;
-  merge_oid?: string;
-  dispatch_oid?: string;
-  run_oid?: string;
-  schedule_oid?: string;
+  merge_oid?: string | null;
+  dispatch_oid?: string | null;
+  run_oid?: string | null;
+  schedule_oid?: string | null;
   push_oid?: string;
   push_branch?: string;
   check_pr_id?: string;
   check_source_oid?: string;
   check_target_oid?: string;
-  scheduled_at?: number;
+  scheduled_at?: number | null;
   state_version: number;
   max_attempts: number;
   attempts: number;
@@ -238,30 +238,52 @@ function useJobHistory(api: Api, run: Run, initial: string) {
   const [result, setResult] = useState<{ query: JobWindow; page: JobPage }>();
   const [failure, setFailure] = useState<JobWindow>();
   const [version, retry] = useState(0);
+  const refresh = useRef<() => void>(() => {});
   useEffect(() => {
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
-    // Keep an open log in view even when a full matrix arrives between refreshes.
-    const pin = reading.current;
-    const params = new URLSearchParams({ limit: "25", ...query });
-    if (pin?.query === query) {
-      params.delete("before");
-      params.delete("after");
-      params.set("focus", pin.first);
-    }
-    void api<JobPage>(`/api/v1/runs/${encodeURIComponent(run.id)}/jobs?${params}`, { signal })
-      .then((page) => {
+    // A ten-second Run refresh must not starve a slower history read. Coalesce
+    // updates into one trailing read; changing the window still aborts immediately.
+    let busy = false;
+    let again = false;
+    refresh.current = async () => {
+      if (busy) {
+        again = true;
+        return;
+      }
+      busy = true;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+      const pin = reading.current;
+      const params = new URLSearchParams({ limit: "25", ...query });
+      if (pin?.query === query) {
+        params.delete("before");
+        params.delete("after");
+        params.set("focus", pin.first);
+      }
+      try {
+        const [page, { validHistory }] = await Promise.all([
+          api<JobPage>(`/api/v1/runs/${encodeURIComponent(run.id)}/jobs?${params}`, { signal }, 200),
+          import("./workflowTriggers"),
+        ]);
         if (controller.signal.aborted) return;
-        if (!Array.isArray(page.items) || !page.counts || !Array.isArray(page.workers)) throw new Error();
+        if (signal.aborted || !validHistory(page, run.id, params)) throw new Error();
         setResult({ query, page });
         setFailure(undefined);
-      })
-      .catch((error) => {
+      } catch (error) {
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && [401, 403, 404].includes(error.status)) setResult(undefined);
         setFailure(query);
-      });
+      } finally {
+        busy = false;
+        if (again && !controller.signal.aborted) {
+          again = false;
+          refresh.current();
+        }
+      }
+    };
     return () => controller.abort();
+  }, [api, run.id, query, version]);
+  useEffect(() => {
+    refresh.current();
   }, [api, run, query, version]);
   return {
     page: result?.query === query ? result.page : undefined,

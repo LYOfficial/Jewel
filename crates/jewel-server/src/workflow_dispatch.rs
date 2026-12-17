@@ -330,11 +330,11 @@ pub(super) async fn start(
         rows,
         trust: "presubmit",
         runner: None,
-        source: Some(WorkflowSource::Manual {
+        source: WorkflowSource::Manual {
             request: &request,
             batch: &batch,
             session,
-        }),
+        },
     }
     .enqueue(&store, &run, member)
     .await)

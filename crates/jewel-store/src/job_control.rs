@@ -40,14 +40,14 @@ fn stale() -> StoreError {
 }
 
 // Resolve the caller once per transaction, never from the middleware snapshot.
-enum Operator {
+pub(super) enum Operator {
     Automation,
     Admin,
     Member(String),
 }
 
 impl Operator {
-    async fn resolve(
+    pub(super) async fn resolve(
         tx: &mut Transaction<'_, Sqlite>,
         session: Option<&str>,
     ) -> Result<Self, StoreError> {
@@ -71,7 +71,7 @@ impl Operator {
         })
     }
 
-    fn member(&self) -> Option<&str> {
+    pub(super) fn member(&self) -> Option<&str> {
         match self {
             Self::Member(id) => Some(id),
             _ => None,

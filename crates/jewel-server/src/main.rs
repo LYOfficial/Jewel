@@ -331,10 +331,6 @@ async fn serve() -> Result<()> {
             post(release_run_takeover),
         )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
-        .route(
-            "/api/v1/runs/{id}/jobs",
-            get(list_run_jobs).post(create_run_jobs),
-        )
         .route("/api/v1/jobs/{id}/logs", get(get_job_logs))
         .route("/api/v1/jobs/{id}/logs/stream", get(job_logs_stream))
         .route(
@@ -3706,13 +3702,15 @@ async fn get_run(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct CreateRunJobsRequest {
+    /// Inline YAML. Submitted workflows cannot request vault secrets.
     workflow: String,
     #[serde(default)]
     workflow_name: Option<String>,
     #[serde(default = "default_job_trust_level")]
+    #[schema(default = "presubmit", pattern = "^(presubmit|postsubmit|periodic)$")]
     trust_level: String,
     #[serde(default)]
     runner_server_id: Option<String>,
@@ -3752,43 +3750,62 @@ fn default_job_trust_level() -> String {
     "presubmit".into()
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum RunJobs {
+    Full(jewel_store::FullJobs),
+    Page(jewel_store::JobHistory),
+}
+
+/// List saved plans, or compact history if any query parameter is provided.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/jobs", tag = "Jobs", params(jewel_store::JobQuery),
+    responses((status = 200, body = RunJobs), (status = 400), (status = 404)))]
 async fn list_run_jobs(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Query(query): Query<jewel_store::JobQuery>,
-) -> impl IntoResponse {
-    if query.limit.is_some()
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::optional_session(&auth, &headers)?;
+    let result = if query.limit.is_some()
         || query.level.is_some()
         || query.before.is_some()
         || query.after.is_some()
         || query.focus.is_some()
     {
-        return match store.job_history(&id, auth.as_deref(), &query).await {
-            Ok(page) => {
-                ([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response()
-            }
-            Err(error) => store_error(error),
-        };
-    }
-    match store.visible_jobs(&id, server_access::member(&auth)).await {
-        Ok((items, discovery)) => {
-            let mut result = json!({"items":items});
-            if let Some(outcome) = discovery {
-                result["post_merge_discovery"] = outcome.into();
-            }
-            Json(result).into_response()
-        }
-        Err(error) => store_error(error),
-    }
+        RunJobs::Page(
+            store
+                .job_history(&id, session, &query)
+                .await
+                .map_err(store_error)?,
+        )
+    } else {
+        RunJobs::Full(
+            store
+                .visible_jobs(&id, session)
+                .await
+                .map_err(store_error)?,
+        )
+    };
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)))
 }
 
+/// Submit an inline workflow. Delegated users may enqueue presubmits only.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/jobs", tag = "Jobs", request_body = CreateRunJobsRequest,
+    responses((status = 201, body = workflow_dispatch::WorkflowReceipt), (status = 400), (status = 404),
+    (status = 409), (status = 413), (status = 415), (status = 422)))]
 async fn create_run_jobs(
     State(store): State<Store>,
     Path(run_id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<CreateRunJobsRequest>,
 ) -> impl IntoResponse {
+    let session = match server_access::optional_session(&auth, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let delegated_by = server_access::member(&auth).map(|u| u.user.id.as_str());
     if delegated_by.is_some() && request.trust_level != "presubmit" {
         return store_error(StoreError::Forbidden);
@@ -3836,7 +3853,7 @@ async fn create_run_jobs(
         rows,
         trust: &request.trust_level,
         runner: request.runner_server_id.as_deref(),
-        source: None,
+        source: jewel_store::WorkflowSource::Direct { session },
     }
     .enqueue(&store, &run_id, delegated_by)
     .await
@@ -3909,7 +3926,7 @@ struct WorkflowBatch<'a> {
     rows: Vec<WorkflowRow>,
     trust: &'a str,
     runner: Option<&'a str>,
-    source: Option<jewel_store::WorkflowSource<'a>>,
+    source: jewel_store::WorkflowSource<'a>,
 }
 
 impl WorkflowBatch<'_> {

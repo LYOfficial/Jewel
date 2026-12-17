@@ -836,6 +836,22 @@ def check_job_history(page, directory, admin, run):
     page.goto(url)
     expect(page.locator('.j-run-panels')).to_be_visible()
     alert = page.get_by_role('alert').filter(has_text=messages['zh-CN']['couldNotLoadDataTryAgain'])
+    data = api(jobs+'?limit=25', token=admin)
+    first, *rest = data['items']
+    rows = page.locator('button[aria-expanded]').filter(has_text='history-')
+    for status, bad in [(202, data), (200, dict(data, items=[first, first, *rest[1:]])),
+                        (200, dict(data, items=[dict(first, run_id='other'), *rest])),
+                        (200, dict(data, items=[dict(first, scheduled_at=10**14), *rest])),
+                        (200, dict(data, items=[dict(first, state_version=-1), *rest])),
+                        (200, dict(data, items=[dict(first, check_pr_id='partial'), *rest])),
+                        (200, dict(data, items=data['items'][::-1])), (200, dict(data, counts={'periodic': 23})),
+                        (200, dict(data, older=False)), (200, dict(data, workers=[None])),
+                        (200, dict(data, workflow_grant=dict(revoked=False)))]:
+        page.route(endpoint, lambda r, _req, code=status, body=bad: r.fulfill(status=code, json=body), times=1)
+        with page.expect_response(endpoint):
+            alert.get_by_role('button').click()
+        expect(alert).to_be_visible()
+        expect(rows).to_have_count(0)
     with page.expect_response(endpoint) as retried:
         alert.get_by_role('button').click()
     response = retried.value
@@ -843,9 +859,29 @@ def check_job_history(page, directory, admin, run):
     assert len(data['items']) == 25 and data['counts'] == dict(periodic=1001, presubmit=4, postsubmit=1)
     assert 'no-store' in response.headers['cache-control'] and len(response.body()) < 25000
     assert all(not {'commands', 'env', 'step_env', 'required_labels'}.intersection(j) for j in data['items'])
-    rows = page.locator('button[aria-expanded]').filter(has_text='history-')
     expect(rows).to_have_count(25)
     expect(rows.first).to_contain_text('history-0999')
+    # While a page is in flight, a Run event queues a single follow-up instead
+    # of cancelling the request. Switching filters must still discard late data.
+    pending = []
+    older = endpoint + '&before=h0975'
+    page.route(older, lambda route: pending.append(route))
+    m = messages['zh-CN']
+    with page.expect_request(older):
+        page.get_by_role('navigation', name=m['jobHistory']).get_by_role('button', name=m['olderJobs']).click()
+    with page.expect_response(root + '/api/v1/runs/' + run), closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO run_events(run_id,sequence,state,message) "
+                   "SELECT ?,max(sequence)+1,'Created','history-refresh' FROM run_events WHERE run_id=?", (run, run))
+    assert len(pending) == 1
+    with page.expect_request(older):
+        pending.pop().continue_()
+    expect(rows.first).to_contain_text('history-0974')
+    with page.expect_response(endpoint):
+        page.get_by_role('navigation', name=m['jobHistory']).get_by_role('button', name=m['latestJobs']).click()
+    pending.pop().fulfill(json=dict(data, items=[]))
+    page.unroute(older)
+    expect(rows.first).to_contain_text('history-0999')
+    expect(alert).to_have_count(0)
     for lang, m in messages.items():
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         nav = page.get_by_role('navigation', name=m['jobHistory'])

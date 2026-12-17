@@ -668,6 +668,9 @@ def check_workflow_triggers(call, directory, admin, member):
     task = call('tasks', dict(owner='admin', repository='triggers', title='Authorize triggers'), 201)['id']
     run = call('tasks/'+task+'/runs', {}, 201)['id']
     root = 'runs/'+run+'/'
+    assert call(root+'jobs') == dict(items=[])
+    assert call(root+'jobs?limit=25') == dict(items=[], counts={}, queued=False, workers=[], newer=False,
+                                             older=False, missing=False)
     path = '.jewel/workflows/trigger.yml'
     cron = '13 04 * * *'
     definition = (f"on:\n  workflow_dispatch:\n  jewel.run:\n  push:\n  schedule:\n    - cron: '{cron}'\n"
@@ -778,8 +781,42 @@ def check_job_controls(call, run, job, admin, member):
     legacy = call(path+'/state', dict(state='cancelled', expected_version=queued['state_version']), token=fixture['STATIC'])
     assert legacy['state'] == 'cancelled' and legacy == call(path)
     workflow = 'jobs:\n  verify:\n    strategy:\n      matrix:\n        variant: [a, b, c]\n    steps: [{run: echo ok}]'
-    rows = api('runs/'+run+'/jobs', dict(workflow=workflow), admin, 201)['items']
+    url = 'runs/'+run+'/jobs'
+    body = dict(workflow=workflow, workflow_name='Matrix', labels=['linux'])
+    for token, status in [(None, 401), (member, 403)]:
+        call(url, token=token, status=status)
+        call(url+'?limit=1', token=token, status=status)
+        call(url, body, status, token=token)
+    for query in ('level=unknown', 'extra=1', 'limit=0', 'limit=101', 'before=a&after=b', 'focus=', 'focus='+'x'*129):
+        call(url+'?'+query, status=400)
+    call('runs/missing/jobs', body, 404)
+    call(url, dict(body, runner_server_id='missing'), 404)
+    call(url, dict(workflow='jobs: ['), 400)
+    call(url, dict(workflow='jobs:\n  test:\n    secrets:\n      KEY: ${{ secrets.KEY }}\n    steps: [{run: echo ok}]'), 400)
+    api(url, dict(body, extra=True), admin, 422)
+    api(url, dict(body, trust_level='invalid'), admin, 400)
+    call(url, dict(workflow='a'*(2 << 20)), 413)
+    assert call(url) == dict(items=[legacy])
+    receipt = call(url, body, 201)
+    assert receipt['workflow'] == 'Matrix'
+    rows = receipt['items']
     assert len(rows) == 3
+    call(url, body, 409)
+    other = call(url, dict(workflow='jobs:\n  other:\n    steps: [{run: echo ok}]', trust_level='periodic'),
+                 201, token=fixture['STATIC'])['items'][0]
+    full = call(url)
+    assert full == call(url, token=fixture['STATIC'])
+    assert {j['id'] for j in full['items']} == {j['id'] for j in [legacy, other, *rows]}
+    page = call(url+'?level=presubmit&limit=2')
+    assert page['counts'] == dict(presubmit=4, periodic=1) and page['queued'] and page['older'] and not page['newer']
+    assert all(j['run_id'] == run and j['trust_level'] == 'presubmit' and not {'env', 'commands', 'step_env'} & j.keys()
+               for j in page['items'])
+    older = call(url+'?level=presubmit&limit=2&before='+page['items'][-1]['id'])
+    assert older['newer'] and not older['older'] and len(older['items']) == 2
+    assert page == call(url+'?level=presubmit&limit=2&after='+older['items'][0]['id'], token=fixture['STATIC'])
+    assert older == call(url+'?level=presubmit&limit=2&focus='+older['items'][0]['id'])
+    assert dict(page, missing=True) == call(url+'?level=presubmit&limit=2&focus='+other['id'])
+    print('Run jobs: full plans, summary windows, hidden cursors, direct submission, automation and conflicts OK')
     group = 'jobs/'+rows[0]['id']+'/retry-group'
     for row in rows[:2]:
         call('jobs/'+row['id']+'/cancel', dict(expected_version=row['state_version']))

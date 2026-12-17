@@ -784,6 +784,12 @@ def exercise(directory, provider, node, base):
     assert len(api(group, dict(expected=preview['expected']))['queued']) == 1
     assert all(api('jobs/' + item['id']) == item for item in (normal, report))
     print('Matrix labels, conditional steps, skipped dependencies and replay refusal OK')
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        requested = [json.loads(e) for e, in db.execute(
+            "SELECT event FROM audit_log WHERE event->>'$.trigger'='direct' ORDER BY id")]
+        assert [e['jobs'] for e in requested] == [[job['id']], [normal['id'], isolated['id'], report['id']]]
+        assert all(e['actor'] == 'api-token' and e['event'] == 'workflow.requested' and
+                   not {'commands', 'workflow', 'env', 'step_env'}.intersection(e) for e in requested)
     test_pr_checks(api, expect_error, directory, task, workflow)
     # Simulate schema unavailability only in this disposable database.
     with sqlite3.connect(directory / 'jewel.db') as db:
@@ -917,7 +923,8 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
     assert all(api('jobs/' + row['id']) == row for row in rows2)
     print('PR group retry: exact graph, version vector, duplicate refusal and pinned checkout OK')
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
-        events = db.execute("SELECT event FROM audit_log WHERE event LIKE '%workflow.requested%'").fetchall()
+        events = db.execute("SELECT event FROM audit_log WHERE event->>'$.event'='workflow.requested' "
+                            "AND event->>'$.trigger'='pull_request' AND event->>'$.run_id'=?", (run,)).fetchall()
         assert [json.loads(e)['actor'] for e, in events] == ['api-token'] * 2
     print('PR checks: target definitions, rename filters, pinned checkout, revision isolation and replay refusal OK')
 

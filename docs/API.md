@@ -30,7 +30,8 @@ offboarding, control-plane storage, the Docker action envelope, code browsing an
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
 agent dispatch, manual and `jewel.run` workflow previews, manual launches, workflow values,
-post-merge grant preview and revocation, UTC timers and push checks, job details,
+post-merge grant preview and revocation, UTC timers and push checks, direct workflow
+submission, full and paginated Run jobs, job details,
 cancellation, single and group retries,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
@@ -836,7 +837,9 @@ Repository YAML may use `jobs.<job>.secrets` with up to 16 environment names per
 
 `items` omits commands, environment, step environments and worker labels. `counts` by trust level, `queued` (any waiting job) and `workers` (distinct assigned servers with a started job) cover **all** visible jobs in that Run, independent of the filter or cursor. The page, totals and any `post_merge_discovery` come from the same read transaction. Delegated access is checked on every request.
 
-`POST /api/v1/runs/{id}/jobs` accepts a YAML `workflow` string, optional `workflow_name`, `labels`, `runner_server_id` and `trust_level` (default `presubmit`). It commits all instances together after checking the member's current grant. `201` returns `{workflow,items}` in dependency order. A duplicate Job key in the same Run, even under another workflow name, returns `409 workflow_job_conflict`; no partial batch is visible. The expanded workflow is limited to 256 instances and 8 MiB of serialized plan fields. An include-only matrix creates just its listed combinations.
+Both list formats use `private, no-store`. Session validity, personal Run ownership, delegated job visibility and the returned records share one database snapshot. The compact format omits commands, environment and required labels. A static automation token does not receive `workflow_grant`.
+
+`POST /api/v1/runs/{id}/jobs` accepts a YAML `workflow` string, optional `workflow_name`, `labels`, `runner_server_id` and `trust_level` (default `presubmit`). The request limit is 2 MiB. Members can submit only `presubmit`; direct submissions cannot bind vault secrets. Direct submissions and user-requested PR checks recheck the original session and current authorization after acquiring the write lock. The direct graph and its `workflow.requested` audit (`trigger: direct`, ordered job IDs, no commands or environment) commit together. `201` returns `{workflow,items}` in dependency order. A duplicate Job key in the same Run, even under another workflow name, returns `409 workflow_job_conflict`; no partial batch is visible. The expanded workflow is limited to 256 instances and 8 MiB of serialized plan fields. An include-only matrix creates just its listed combinations.
 
 The submitted YAML is limited to 256 KiB. Each matrix row resolves `${{ matrix.axis }}` in `runs-on` (one label), `env`, `run` and checkout `ref`/`path`. Step env overrides job env, which overrides workflow env. In a script, substitutions must be nonempty and use only ASCII letters, digits or `_./:+-`; pass other data through env and quote shell variables. `if` on jobs and steps supports `true`, `false`, `success()` or a case-sensitive `matrix.axis == literal` / `!=` comparison, optionally inside `${{ }}`. Literals are quoted strings, booleans or integers. `success()` uses the normal dependency and step success gates.
 

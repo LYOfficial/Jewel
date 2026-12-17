@@ -85,6 +85,16 @@ fn reference(lease: &str, revision: &str) -> Result<String, GitError> {
 impl HandoffCommit {
     /// The only side effect outside SQLite is an immutable retention root.
     pub fn pin(&self, lease: &str, branch: &str, original: &str) -> Result<(), GitError> {
+        self.pin_checked(lease, branch, original, |_| Ok(()))
+    }
+
+    pub fn pin_checked(
+        &self,
+        lease: &str,
+        branch: &str,
+        original: &str,
+        before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
         validate_branch(branch)?;
         check_oid(original)?;
         let name = reference(lease, &self.revision)?;
@@ -97,13 +107,7 @@ impl HandoffCommit {
             "verify refs/heads/{branch} {original}\n{op} {name} {}\n",
             self.revision
         );
-        if !git_with_input(&self.repo, &["update-ref", "--stdin"], &commands)?
-            .status
-            .success()
-        {
-            return Err(GitError::CasRejected);
-        }
-        Ok(())
+        publish_refs(&self.repo, &commands, before_publish)
     }
 }
 

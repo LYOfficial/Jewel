@@ -81,13 +81,17 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   members. Returning to private affects subsequent authorization checks; it
   cannot recall transferred data or interrupt an already authorized download.
   The deployment credential remains instance-wide.
-  Both transports hide `refs/jewel/` and block direct changes to an initialized
+  Both transports hide `refs/jewel/` and `refs/replace/` and block direct changes to an initialized
   default branch and `main`. Hidden refs are not an object confidentiality boundary.
   Browser initialization shares the per-repository first-push reservation with
   both transports. It accepts only new files, creates the exact default ref
   without dereferencing aliases and rechecks the empty ref namespace, disk
   reserve and writer while Git holds the ref lock. Do not write to the bare
   repository outside Jewel: the reservation covers only Jewel's own writers.
+  Internal publications reject symbolic refs, including same-object aliases,
+  after Git prepares the entire ref transaction. Recovery rejects symbolic
+  receipts, including dangling ones. Reviews, merge trees, Git transport and
+  deployment archives ignore replacement objects.
   The web tree, file and history handlers resolve a direct branch, a direct tag
   that peels to a commit, or a full commit ID reachable from one of those roots.
   They ignore replacement objects and do not traverse submodule commits. Code

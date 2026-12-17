@@ -219,24 +219,20 @@ pub fn update_ref_cas(
     {
         return Err(GitError::InvalidRef);
     }
-    let mut command = Command::new("git");
-    command.args(["update-ref", ref_name, new_oid]);
-    if let Some(expected_old) = expected_old {
-        command.arg(expected_old);
-    }
-    let output = command
-        .current_dir(repo)
-        .output()
-        .map_err(|e| GitError::Operation(e.to_string()))?;
-    if output.status.success() {
-        Ok(())
-    } else if String::from_utf8_lossy(&output.stderr).contains("cannot lock ref") {
-        Err(GitError::CasRejected)
-    } else {
-        Err(GitError::Operation(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ))
-    }
+    check_oid(new_oid)?;
+    let current = match expected_old {
+        None => optional_ref(repo, ref_name)?,
+        Some("") => None,
+        Some(old) => {
+            check_oid(old)?;
+            Some(old.to_owned())
+        }
+    };
+    let commands = match current {
+        Some(old) => format!("update {ref_name} {new_oid} {old}\n"),
+        None => format!("create {ref_name} {new_oid}\n"),
+    };
+    publish_refs(repo, &commands, |_| Ok(()))
 }
 
 /// Append a redacted Agent checkpoint to a private, non-business ref.
@@ -278,39 +274,34 @@ pub fn append_checkpoint_checked(
         return Err(GitError::InvalidValue("invalid checkpoint input".into()));
     }
     let ref_name = format!("refs/jewel/runs/{run_id}");
-    let current = match rev_parse(repo, &ref_name) {
-        Ok(head) => Some(head),
-        Err(GitError::NotFound) => None,
-        Err(error) => return Err(error),
-    };
+    let current = optional_ref(repo, &ref_name)?;
     if current.as_deref() != expected_old
         || branch_head(repo, &format!("agent/{run_id}"))? != business_commit
     {
         return Err(GitError::CasRejected);
     }
     let result = prepare_checkpoint(repo, ref_name, current, files, message)?;
-    before_publish(repo)?;
     result.publish(
         repo,
         &format!("verify refs/heads/agent/{run_id} {business_commit}"),
+        before_publish,
     )?;
     Ok(result)
 }
 
 impl CheckpointResult {
-    fn publish(&self, repo: &Path, business_command: &str) -> Result<(), GitError> {
+    fn publish(
+        &self,
+        repo: &Path,
+        business_command: &str,
+        before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
         let write = match &self.previous_commit {
             Some(old) => format!("update {} {} {old}", self.ref_name, self.commit_id),
             None => format!("create {} {}", self.ref_name, self.commit_id),
         };
         let commands = format!("{business_command}\n{write}\n");
-        if !git_with_input(repo, &["update-ref", "--stdin"], &commands)?
-            .status
-            .success()
-        {
-            return Err(GitError::CasRejected);
-        }
-        Ok(())
+        publish_refs(repo, &commands, before_publish)
     }
 }
 
@@ -357,6 +348,7 @@ fn prepare_checkpoint(
         }
         args.extend(["-m", message]);
         let commit = Command::new("git")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .args(args)
             .current_dir(repo)
             .env("GIT_AUTHOR_NAME", "Jewel Agent")
@@ -516,7 +508,7 @@ fn check_empty_refs(repo: &Path, branch: &str, prepared: bool) -> Result<(), Git
     {
         return Err(GitError::ProtectedBranch);
     }
-    reject_symbolic_branch(repo, branch)?;
+    reject_symbolic_ref(repo, &format!("refs/heads/{branch}"))?;
     let refs = git_output(repo, "for-each-ref", &["--count=1", "--format=%(refname)"])?;
     if !refs.status.success() || !refs.stdout.is_empty() || !refs.stderr.is_empty() {
         return Err(GitError::CasRejected);
@@ -563,7 +555,7 @@ pub fn commit_initial_cas(
     check_additions(&paths, changes)?;
     let commit_id = prepare_commit(repo, None, message, author_name, author_email, changes)?;
     let commands = format!("create refs/heads/{branch} {commit_id}\n");
-    publish_branch(repo, branch, &commands, |locked| {
+    publish_refs(repo, &commands, |locked| {
         check_empty_refs(locked, branch, true)?;
         before_publish(locked)
     })?;
@@ -616,7 +608,7 @@ pub fn commit_edit_cas(
     } else {
         format!("update refs/heads/{branch} {commit_id} {expected_head}\n")
     };
-    publish_branch(repo, branch, &commands, before_publish)?;
+    publish_refs(repo, &commands, before_publish)?;
     Ok(CommitResult {
         commit_id,
         branch: branch.to_owned(),
@@ -677,13 +669,26 @@ impl AgentPublication {
     /// The receipt is armed only by the live publisher under the SQLite writer
     /// lock. A surviving update-ref cannot commit after recovery removes it.
     pub fn publish(&self, attempt: &str) -> Result<(), GitError> {
+        self.publish_checked(attempt, |_| Ok(()))
+    }
+
+    pub fn publish_checked(
+        &self,
+        attempt: &str,
+        before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
         let receipt = publication_ref(attempt)?;
-        run_git(&self.repo, &["update-ref", &receipt, &self.base, ""], None)?;
+        publish_refs(
+            &self.repo,
+            &format!("create {receipt} {}\n", self.base),
+            |_| Ok(()),
+        )?;
         let command = format!(
             "{}\nupdate {receipt} {} {}",
             self.business_command, self.revision, self.base
         );
-        self.checkpoint.publish(&self.repo, &command)
+        self.checkpoint
+            .publish(&self.repo, &command, before_publish)
     }
 }
 
@@ -695,8 +700,12 @@ fn publication_ref(attempt: &str) -> Result<String, GitError> {
 fn optional_ref(repo: &Path, name: &str) -> Result<Option<String>, GitError> {
     let out = git_output(repo, "show-ref", &["--verify", "--hash", "--quiet", name])?;
     match out.status.code() {
-        Some(1) => Ok(None),
-        Some(0) => rev_parse(repo, name).map(Some),
+        Some(1) => {
+            // show-ref also reports a dangling symbolic receipt as missing.
+            reject_symbolic_ref(repo, name)?;
+            Ok(None)
+        }
+        Some(0) => direct_ref(repo, name).map(Some),
         _ => Err(GitError::InvalidRef),
     }
 }
@@ -720,7 +729,7 @@ pub fn reconcile_publication(
     let published = match optional_ref(repo, &receipt)?.as_deref() {
         Some(oid) if oid == revision => true,
         Some(oid) if oid == base => {
-            run_git(repo, &["update-ref", "-d", &receipt, base], None)?;
+            publish_refs(repo, &format!("delete {receipt} {base}\n"), |_| Ok(()))?;
             false
         }
         None => false,
@@ -912,6 +921,7 @@ fn prepare_commit(
             command.args(["-p", head]);
         }
         let commit = command
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .args(["-m", message])
             .current_dir(repo)
             .env("GIT_AUTHOR_NAME", author_name)
@@ -944,12 +954,13 @@ pub fn merge_tree(
     validate_branch(target_branch)?;
     let source_ref = format!("refs/heads/{source_branch}");
     let target_ref = format!("refs/heads/{target_branch}");
-    let source = rev_parse(repo, &source_ref)?;
-    let target = rev_parse(repo, &target_ref)?;
+    let source = direct_ref(repo, &source_ref)?;
+    let target = direct_ref(repo, &target_ref)?;
     if source != expected_source || target != expected_target || source == target {
         return Err(GitError::CasRejected);
     }
     let preview = Command::new("git")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args([
             "merge-tree",
             "--write-tree",
@@ -977,12 +988,7 @@ pub fn merge_tree(
     }
     if !preview.status.success() {
         let verify = format!("verify {source_ref} {source}\nverify {target_ref} {target}\n");
-        if !git_with_input(repo, &["update-ref", "--stdin"], &verify)?
-            .status
-            .success()
-        {
-            return Err(GitError::CasRejected);
-        }
+        publish_refs(repo, &verify, |_| Ok(()))?;
         let paths = fields
             .take_while(|path| !path.is_empty())
             .take(64)
@@ -1011,12 +1017,12 @@ pub fn merge_bare_ref(
     let commit = prepare_merge(repo, expected_source, expected_target, &tree, message)?;
     publish_merge(
         repo,
-        source_branch,
-        target_branch,
+        (source_branch, target_branch),
         expected_source,
         expected_target,
         &commit,
         None,
+        |_| Ok(()),
     )?;
     Ok(commit)
 }
@@ -1033,6 +1039,7 @@ pub fn prepare_merge(
         check_oid(oid)?;
     }
     let commit = Command::new("git")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args([
             "commit-tree",
             tree,
@@ -1070,15 +1077,13 @@ fn receipt_ref(attempt: &str) -> Result<String, GitError> {
 pub fn arm_merge(repo: &Path, attempt: &str, target: &str) -> Result<(), GitError> {
     check_oid(target)?;
     let name = receipt_ref(attempt)?;
-    run_git(repo, &["update-ref", &name, target, ""], None)?;
-    Ok(())
+    publish_refs(repo, &format!("create {name} {target}\n"), |_| Ok(()))
 }
 
 fn disarm_merge(repo: &Path, attempt: &str, target: &str) -> Result<(), GitError> {
     check_oid(target)?;
     let name = receipt_ref(attempt)?;
-    run_git(repo, &["update-ref", "-d", &name, target], None)?;
-    Ok(())
+    publish_refs(repo, &format!("delete {name} {target}\n"), |_| Ok(()))
 }
 
 fn merge_receipt(repo: &Path, attempt: &str) -> Result<Option<String>, GitError> {
@@ -1142,12 +1147,12 @@ pub fn reconcile_merge(
 /// The PR receipt, reviewed source and target are locked in one transaction.
 pub fn publish_merge(
     repo: &Path,
-    source_branch: &str,
-    target_branch: &str,
+    (source_branch, target_branch): (&str, &str),
     source: &str,
     target: &str,
     new_oid: &str,
     attempt: Option<&str>,
+    before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
 ) -> Result<(), GitError> {
     validate_branch(source_branch)?;
     validate_branch(target_branch)?;
@@ -1161,11 +1166,7 @@ pub fn publish_merge(
     if let Some(id) = attempt {
         commands.push_str(&format!("update {} {new_oid} {target}\n", receipt_ref(id)?));
     }
-    let update = git_with_input(repo, &["update-ref", "--stdin"], &commands)?;
-    if !update.status.success() {
-        return Err(GitError::CasRejected);
-    }
-    Ok(())
+    publish_refs(repo, &commands, before_publish)
 }
 
 /// Read policy only from an exact Git object. Absence is distinct from a
@@ -1218,6 +1219,7 @@ pub fn merge_paths(repo: &Path, base: &str, tree: &str) -> Result<Vec<String>, G
     check_oid(tree)?;
     let mut child = Command::new("git")
         .current_dir(repo)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args([
             "diff",
             "--name-only",
@@ -1684,7 +1686,7 @@ pub fn browse_commit(repo: &Path, reference: &str) -> Result<String, GitError> {
 
 pub fn checkpoint_head(repo: &Path, run_id: &str) -> Result<String, GitError> {
     validate_checkpoint_run_id(run_id)?;
-    rev_parse(repo, &format!("refs/jewel/runs/{run_id}"))
+    optional_ref(repo, &format!("refs/jewel/runs/{run_id}"))?.ok_or(GitError::NotFound)
 }
 
 fn full_oid(value: &str) -> bool {
@@ -1712,8 +1714,7 @@ pub fn checkpoint_history(
     run_id: &str,
     limit: usize,
 ) -> Result<Vec<CommitSummary>, GitError> {
-    validate_checkpoint_run_id(run_id)?;
-    commit_history(repo, &format!("refs/jewel/runs/{run_id}"), "", limit)
+    commit_history(repo, &checkpoint_head(repo, run_id)?, "", limit)
 }
 
 fn validate_checkpoint_run_id(run_id: &str) -> Result<(), GitError> {
@@ -1728,26 +1729,38 @@ fn validate_checkpoint_run_id(run_id: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-fn reject_symbolic_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
-    let name = format!("refs/heads/{branch}");
-    let symbolic = git_output(repo, "symbolic-ref", &["-q", "--no-recurse", &name])?;
+fn reject_symbolic_ref(repo: &Path, name: &str) -> Result<(), GitError> {
+    let symbolic = git_output(repo, "symbolic-ref", &["-q", "--no-recurse", name])?;
     if symbolic.status.code() != Some(1) {
         return Err(GitError::ProtectedBranch);
     }
     Ok(())
 }
 
-/// Keep the branch locks from verification through the final policy check.
+/// Keep all ref locks from verification through the final policy check.
+/// Only internal, unquoted full names and object IDs are accepted. Git's
+/// --no-deref alone may still allow replacing an alias with a direct ref.
 /// An explicit `start` makes EOF abort, including on callback error or panic.
-fn publish_branch(
+fn publish_refs(
     repo: &Path,
-    branch: &str,
     commands: &str,
     before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
 ) -> Result<(), GitError> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
+    let mut refs = Vec::new();
+    for line in commands.lines() {
+        let fields: Vec<_> = line.split(' ').collect();
+        let name = match fields.as_slice() {
+            ["create" | "delete" | "verify", name, oid] if full_oid(oid) => *name,
+            ["update", name, new, old] if full_oid(new) && full_oid(old) => *name,
+            _ => return Err(GitError::InvalidRef),
+        };
+        validate_branch(name.strip_prefix("refs/").ok_or(GitError::InvalidRef)?)?;
+        refs.push(name);
+    }
     let mut child = Command::new("git")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args(["update-ref", "--no-deref", "--stdin"])
         .current_dir(repo)
         .stdin(Stdio::piped())
@@ -1773,7 +1786,9 @@ fn publish_branch(
         // them for replacement. Classify both consistently; never skip the
         // locked check when prepare succeeds.
         let prepared = step(&format!("{commands}prepare"), "prepare: ok");
-        reject_symbolic_branch(repo, branch)?;
+        for name in refs {
+            reject_symbolic_ref(repo, name)?;
+        }
         prepared?;
         before_publish(repo)?;
         step("commit", "commit: ok")
@@ -1803,7 +1818,7 @@ pub fn create_branch_cas(
     check_oid(&head)?;
     let commands =
         format!("verify refs/heads/{from_head} {head}\ncreate refs/heads/{branch} {head}\n");
-    publish_branch(repo, branch, &commands, before_publish)?;
+    publish_refs(repo, &commands, before_publish)?;
     branches(repo)?
         .into_iter()
         .find(|item| item.name == branch)
@@ -1987,7 +2002,11 @@ mod tests {
                 }],
                 "interrupted checkpoint",
                 None,
-                |_| Err(GitError::StorageFull),
+                |locked| {
+                    assert!(locked.join("refs/heads/agent/run-1.lock").exists());
+                    assert!(locked.join("refs/jewel/runs/run-1.lock").exists());
+                    Err(GitError::StorageFull)
+                },
             ),
             Err(GitError::StorageFull)
         ));
@@ -2085,8 +2104,33 @@ mod tests {
             "{}\nupdate {receipt} {} {business}",
             late.business_command, late.revision
         );
-        assert!(late.checkpoint.publish(&repo, &command).is_err());
+        assert!(late
+            .checkpoint
+            .publish(&repo, &command, |_| Ok(()))
+            .is_err());
         let initial = prepare(business, None, "v1");
+        assert!(matches!(
+            initial.publish_checked("full", |locked| {
+                assert!(locked.join("refs/jewel/publications/full.lock").exists());
+                Err(GitError::StorageFull)
+            }),
+            Err(GitError::StorageFull)
+        ));
+        assert!(!inspect(&initial, "full").unwrap());
+        let alias = "refs/jewel/runs/run-2";
+        run_git(
+            &repo,
+            &["symbolic-ref", alias, "refs/jewel/runs/run-1"],
+            None,
+        )
+        .unwrap();
+        assert!(checkpoint_history(&repo, "run-2", 10).is_err());
+        assert!(verify_checkpoint(&repo, "run-2", &first.commit_id).is_err());
+        assert!(initial.publish("alias").is_err());
+        assert!(inspect(&initial, "alias").is_err());
+        assert_eq!(checkpoint_head(&repo, "run-1").unwrap(), second.commit_id);
+        assert!(branch_head(&repo, "agent/run-2").is_err());
+        run_git(&repo, &["symbolic-ref", "--delete", alias], None).unwrap();
         initial.publish("initial").unwrap();
         let (source, snapshot) = (
             initial.revision.clone(),
@@ -2417,22 +2461,81 @@ mod tests {
         .unwrap();
         let source = &diff.source_oid;
         let base = &diff.target_oid;
+        // A replacement that hides the entire proposal must affect neither
+        // the displayed patch nor the tested tree and approval paths.
+        let git = |args: &[&str]| run_git(&repo, args, None).unwrap().trim().to_owned();
+        git(&["update-ref", &format!("refs/replace/{source}"), base]);
+        assert_eq!(
+            diff_branches(&repo, "agent/run-1", "main", 1024).unwrap(),
+            diff
+        );
+        assert_eq!(
+            pull_request_paths(&repo, base, source).unwrap(),
+            ["README.md"]
+        );
         let tree = merge_tree(&repo, "agent/run-1", "main", source, base).unwrap();
+        assert_eq!(tree, git(&["rev-parse", &format!("{source}^{{tree}}")]));
         let merged = prepare_merge(&repo, source, base, &tree, "reviewed").unwrap();
         let publish = |attempt: &str| {
             publish_merge(
                 &repo,
-                "agent/run-1",
-                "main",
+                ("agent/run-1", "main"),
                 source,
                 base,
                 &merged,
                 Some(attempt),
+                |_| Ok(()),
             )
         };
         let recover =
             |attempt: &str| reconcile_merge(&repo, attempt, "main", &merged, &tree, source, base);
         assert!(!recover("never-armed").unwrap());
+        let receipt = "refs/jewel/merges/alias";
+        for target in ["refs/heads/main", "refs/heads/missing"] {
+            git(&["symbolic-ref", receipt, target]);
+            assert!(arm_merge(&repo, "alias", base).is_err());
+            assert!(publish("alias").is_err());
+            assert!(recover("alias").is_err());
+            assert_eq!(git(&["symbolic-ref", receipt]), target);
+            git(&["symbolic-ref", "--delete", receipt]);
+        }
+        assert!(branch_head(&repo, "missing").is_err());
+        arm_merge(&repo, "held", base).unwrap();
+        for (name, oid) in [
+            ("refs/heads/agent/run-1", source),
+            ("refs/heads/main", base),
+            ("refs/jewel/merges/held", base),
+        ] {
+            git(&["update-ref", "refs/heads/same-id", oid]);
+            git(&["symbolic-ref", name, "refs/heads/same-id"]);
+            if name.starts_with("refs/heads/") {
+                assert!(merge_tree(&repo, "agent/run-1", "main", source, base).is_err());
+            }
+            assert!(publish("held").is_err());
+            assert_eq!(git(&["symbolic-ref", name]), "refs/heads/same-id");
+            assert_eq!(git(&["rev-parse", "refs/heads/same-id"]), *oid);
+            git(&["update-ref", "--no-deref", name, oid]);
+        }
+        let denied = publish_merge(
+            &repo,
+            ("agent/run-1", "main"),
+            source,
+            base,
+            &merged,
+            Some("held"),
+            |locked| {
+                for name in [
+                    "refs/heads/agent/run-1",
+                    "refs/heads/main",
+                    "refs/jewel/merges/held",
+                ] {
+                    assert!(locked.join(format!("{name}.lock")).exists());
+                }
+                Err(GitError::StorageFull)
+            },
+        );
+        assert!(matches!(denied, Err(GitError::StorageFull)));
+        assert!(!recover("held").unwrap());
         arm_merge(&repo, "old", base).unwrap();
         assert!(!recover("old").unwrap());
         arm_merge(&repo, "next", base).unwrap();
@@ -2778,7 +2881,7 @@ mod tests {
         let stale =
             format!("verify refs/heads/agent/editor {head}\ncreate refs/heads/topic {head}\n");
         assert!(matches!(
-            publish_branch(&repo, "topic", &stale, |_| panic!("stale source locked")),
+            publish_refs(&repo, &stale, |_| panic!("stale source locked")),
             Err(GitError::CasRejected)
         ));
         assert!(branch_head(&repo, "topic").is_err());

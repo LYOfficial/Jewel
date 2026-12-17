@@ -263,6 +263,12 @@ async fn revisions_fence_parallel_edits_old_clients_and_revoked_sessions() -> Re
         assert!(matches!(reserve(1).await, Err(StoreError::Forbidden)));
         assert!(matches!(
             store
+                .create_review_at("no-project", &input, None, 1, &session)
+                .await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store
                 .change_pull_request(
                     &session,
                     "pr",

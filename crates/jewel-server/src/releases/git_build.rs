@@ -366,6 +366,11 @@ mod tests {
         assert!(!ids.contains(&parent) && !ids.contains(&private) && !ids.contains(&base));
         let full = bundle(repo, &revision, None).await?;
         let delta = bundle(repo, &revision, Some(&base)).await?;
+        let expected = archive(repo.to_owned(), &revision).await?;
+        local(&["replace", &revision, &parent])?;
+        assert_eq!(archive(repo.to_owned(), &revision).await?, expected);
+        assert_eq!(bundle(repo, &revision, None).await?, full);
+        local(&["replace", "-d", &revision])?;
         assert!(delta.len() < 1024 && full.len() > 8192);
         local(&["repack", "-ad"])?;
         assert_eq!(bundle(repo, &revision, Some(&base)).await?, delta);

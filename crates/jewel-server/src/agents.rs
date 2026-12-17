@@ -999,7 +999,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
             if data_disk::publish(&destination).is_err() {
                 return Ok(false);
             }
-            match publication.publish(attempt) {
+            match publication.publish_checked(attempt, data_disk::publish) {
                 Ok(()) => Ok(true),
                 Err(_) => inspect_publication(attempt, intent),
             }

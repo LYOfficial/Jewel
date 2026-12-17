@@ -299,8 +299,11 @@ async fn commit_and_return(
         .return_workspace(claim, handoff, |branch, original| {
             data_disk::journal(&destination)?;
             commit
-                .pin(lease, branch, original)
-                .map_err(|_| StoreError::Conflict)
+                .pin_checked(lease, branch, original, data_disk::publish)
+                .map_err(|error| match error {
+                    GitError::StorageFull => StoreError::GitStorageFull,
+                    _ => StoreError::Conflict,
+                })
         })
         .await;
     Ok(match result {

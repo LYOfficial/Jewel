@@ -268,14 +268,19 @@ pub(super) async fn publish(store: &Store, attempt: &str) -> Result<(), StoreErr
             jewel_git::arm_merge(&dir, attempt, &m.target_oid).map_err(git_error)?;
             match jewel_git::publish_merge(
                 &dir,
-                &m.source_branch,
-                &m.target_branch,
+                (&m.source_branch, &m.target_branch),
                 &m.source_oid,
                 &m.target_oid,
                 &m.merge_oid,
                 Some(attempt),
+                data_disk::publish,
             ) {
                 Ok(()) => Ok(true),
+                Err(GitError::StorageFull) => {
+                    let observed = inspect(&dir, m)?;
+                    full = !observed;
+                    Ok(observed)
+                }
                 Err(_) => inspect(&dir, m),
             }
         })

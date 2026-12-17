@@ -27,6 +27,7 @@ pub(super) fn read(
     // printable headers alone cannot identify paths with spaces or quoting.
     let mut child = Command::new("git")
         .current_dir(repo)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args([
             "-c",
             "diff.suppressBlankEmpty=false",

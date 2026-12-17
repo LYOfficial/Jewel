@@ -176,6 +176,7 @@ pub async fn pack(
     let mut guard = None;
     let mut git = TokioCommand::new("git");
     git.args([
+        "--no-replace-objects",
         "-c",
         "transfer.hideRefs=refs/jewel/",
         "-c",

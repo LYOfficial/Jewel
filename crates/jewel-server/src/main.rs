@@ -17,9 +17,8 @@ use jewel_actions::{build_job_plan, parse_deployment_config, parse_workflow, Dep
 use jewel_core::{ExternalProvider, RunState};
 use jewel_git::{
     append_checkpoint_checked, bare_repo_path, branch_head, branches, checkpoint_head,
-    checkpoint_history, commit_edit_cas, commit_history, create_branch_cas, diff_branches,
-    init_bare_with_branch, list_tree, read_blob, read_edit_snapshot, EditTarget, FileChange,
-    GitError,
+    commit_edit_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
+    list_tree, read_blob, read_edit_snapshot, EditTarget, FileChange, GitError,
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, DeployIdRequest, DeployPlanRequest,
@@ -5380,7 +5379,7 @@ async fn list_run_checkpoints(
         }
         Err(error) => return git_edit_error(error),
     };
-    match checkpoint_history(&repository, &id, query.limit.unwrap_or(50) as usize) {
+    match commit_history(&repository, &head, "", query.limit.unwrap_or(50) as usize) {
         Ok(items) => (StatusCode::OK, Json(json!({"head": head, "items": items}))).into_response(),
         Err(error) => git_edit_error(error),
     }

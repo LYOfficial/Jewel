@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Operator actions are fenced by the version displayed to the operator.
-use super::{audit_actor, human_session, validate_job_commands, JobRecord, Store, StoreError};
+use super::{
+    audit_actor, hash_token, session_admin, validate_job_commands, JobRecord, Store, StoreError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Sqlite, Transaction};
@@ -46,29 +48,82 @@ pub(super) enum Operator {
     Member(String),
 }
 
+/// SSE outlives the request task. Pin its identity, never a bearer or a role.
+pub struct ReplayReader {
+    actor: String,
+    token_hash: Option<String>,
+}
+
+impl ReplayReader {
+    pub fn capture(session: Option<&str>) -> Result<Self, StoreError> {
+        let actor = audit_actor();
+        if session.is_none() && actor != "api-token" && !(cfg!(test) && actor == "system") {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(Self {
+            actor,
+            token_hash: session.map(hash_token),
+        })
+    }
+
+    async fn operator(&self, tx: &mut Transaction<'_, Sqlite>) -> Result<Operator, StoreError> {
+        let Some(hash) = &self.token_hash else {
+            return Ok(Operator::Automation);
+        };
+        Ok(if session_admin(tx, &self.actor, hash).await? {
+            Operator::Admin
+        } else {
+            Operator::Member(self.actor.clone())
+        })
+    }
+
+    pub(super) async fn check_job(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+    ) -> Result<(), StoreError> {
+        let operator = self.operator(tx).await?;
+        if operator.member().is_some() {
+            return operator.check(tx, id).await;
+        }
+        sqlx::query("SELECT 1 FROM jobs WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        Ok(())
+    }
+
+    pub(super) async fn check_run(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+    ) -> Result<(), StoreError> {
+        let operator = self.operator(tx).await?;
+        if let Some(user) = operator.member() {
+            sqlx::query("SELECT 1 FROM personal_runs WHERE run_id=? AND user_id=?")
+                .bind(id)
+                .bind(user)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(StoreError::Forbidden)?;
+        } else {
+            sqlx::query("SELECT 1 FROM runs WHERE id=?")
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        }
+        Ok(())
+    }
+}
+
 impl Operator {
     pub(super) async fn resolve(
         tx: &mut Transaction<'_, Sqlite>,
         session: Option<&str>,
     ) -> Result<Self, StoreError> {
-        let Some(token) = session else {
-            return match audit_actor().as_str() {
-                "api-token" => Ok(Self::Automation),
-                #[cfg(test)]
-                "system" => Ok(Self::Automation),
-                _ => Err(StoreError::Forbidden),
-            };
-        };
-        let actor = human_session(tx, token, false).await?;
-        let admin: bool = sqlx::query_scalar("SELECT is_superadmin FROM users WHERE id=?")
-            .bind(&actor)
-            .fetch_one(&mut **tx)
-            .await?;
-        Ok(if admin {
-            Self::Admin
-        } else {
-            Self::Member(actor)
-        })
+        ReplayReader::capture(session)?.operator(tx).await
     }
 
     pub(super) fn member(&self) -> Option<&str> {

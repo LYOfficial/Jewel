@@ -3,6 +3,18 @@ import { sessionToken } from "./session";
 
 export type ReplayState = "live" | "retrying" | "stopped";
 
+export type RunEvent = { sequence: number; state: string; message: string; created_at: string };
+
+export function validEvent(row: RunEvent) {
+  return (
+    typeof row?.state === "string" &&
+    row.state.length > 0 &&
+    typeof row.message === "string" &&
+    typeof row.created_at === "string" &&
+    row.created_at.length > 0
+  );
+}
+
 // Jewel uses authenticated fetch rather than EventSource so the token stays out of URLs.
 export function subscribe<T extends { sequence: number }>(
   url: string,
@@ -10,6 +22,7 @@ export function subscribe<T extends { sequence: number }>(
   receive: (rows: T[]) => void,
   report?: (state: ReplayState) => void,
   isBoundary?: (row: T) => boolean,
+  validate?: (row: T) => boolean,
 ): () => void {
   let closed = false;
   let active: AbortController | undefined;
@@ -73,33 +86,43 @@ export function subscribe<T extends { sequence: number }>(
         return;
       }
       if (
-        !response.ok ||
+        response.status !== 200 ||
         !response.body ||
         !/^text\/event-stream(?:;|$)/i.test(response.headers.get("content-type") || "")
       )
         throw new Error(`HTTP ${response.status}`);
-      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      const reader = response.body.pipeThrough(new TextDecoderStream("utf-8", { fatal: true })).getReader();
       let buffer = "";
       report?.("live");
       try {
         while (!signal.aborted) {
           const chunk = await reader.read();
-          if (chunk.done || signal.aborted) break;
+          if (chunk.done || signal.aborted || changed()) break;
           heartbeat();
           buffer += chunk.value;
           const frames = buffer.split(/\r?\n\r?\n/);
           buffer = frames.pop() || "";
+          // Allow a 1 MiB log segment even when every byte is JSON-escaped.
+          if (buffer.length > 8 * 1024 * 1024) throw new Error("Oversized frame");
           const rows: T[] = [];
           for (const frame of frames) {
-            const data = frame
-              .split(/\r?\n/)
+            const lines = frame.split(/\r?\n/);
+            const ids = lines.filter((line) => line.startsWith("id:"));
+            const data = lines
               .filter((line) => line.startsWith("data:"))
               .map((line) => line.slice(5))
               .join("\n");
-            if (!data) continue;
+            if (!data && !ids.length) continue;
             const row = JSON.parse(data) as T;
             const previous = rows.at(-1)?.sequence ?? cursor;
-            if (!Number.isSafeInteger(row.sequence) || row.sequence < 0) throw new Error("Invalid sequence");
+            if (
+              !Number.isSafeInteger(row.sequence) ||
+              row.sequence < 0 ||
+              ids.length !== 1 ||
+              ids[0].slice(3).trim() !== String(row.sequence) ||
+              (validate && !validate(row))
+            )
+              throw new Error("Invalid event");
             if (row.sequence <= previous) continue;
             if (row.sequence !== previous + 1 && !isBoundary?.(row)) throw new Error("Missing event");
             rows.push(row);

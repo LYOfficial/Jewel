@@ -14,8 +14,10 @@ use utoipa_axum::{
     routes,
 };
 
-pub(super) fn routes() -> (Router<Store>, OpenApi) {
-    let (router, mut api) = OpenApiRouter::default()
+// Each routes! expansion creates a path, schemas and a method router. Keep
+// the debug-build stack bounded even on Windows as the contract grows.
+fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
         .routes(routes!(auth_status))
         .routes(routes!(auth_me))
         .routes(routes!(login::sign_in).layer(axum::Extension(login::Attempts::default())))
@@ -46,6 +48,19 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(server_access::search_audit).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_access::admin_usage))
         .routes(routes!(data_disk::report))
+        .routes(routes!(server_access::edit_server).layer(DefaultBodyLimit::max(16 * 1024)))
+        .routes(
+            routes!(
+                server_access::permissions,
+                server_access::replace_grant,
+                server_access::update_grant
+            )
+            .layer(DefaultBodyLimit::max(4096)),
+        )
+}
+
+fn workflows(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
         .routes(
             routes!(workflow_values::list, workflow_values::write)
                 .layer(DefaultBodyLimit::max(32 * 1024)),
@@ -64,19 +79,19 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(agents::dispatch))
         .routes(routes!(list_run_jobs, create_run_jobs))
         .routes(routes!(get_job))
+        .routes(routes!(get_job_logs))
+        .routes(routes!(list_job_artifacts))
+        .routes(routes!(job_logs_stream))
+        .routes(routes!(run_events_json))
+        .routes(routes!(run_events_stream))
         .routes(routes!(update_job_state).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(cancel_job).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(retry_job).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(preview_group_retry, retry_group).layer(DefaultBodyLimit::max(32 * 1024)))
-        .routes(routes!(server_access::edit_server).layer(DefaultBodyLimit::max(16 * 1024)))
-        .routes(
-            routes!(
-                server_access::permissions,
-                server_access::replace_grant,
-                server_access::update_grant
-            )
-            .layer(DefaultBodyLimit::max(4096)),
-        )
+}
+
+fn gateway_and_tasks(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
         .routes(routes!(list_models, create_model))
         .routes(routes!(model_recipients))
         .routes(routes!(model_probe::probe).layer(DefaultBodyLimit::max(4096)))
@@ -90,6 +105,17 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         )
         .routes(routes!(issue_model_token).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(revoke_model_token))
+        .routes(routes!(list_tasks, create_task))
+        .routes(routes!(create_task_run))
+        .routes(routes!(get_task))
+        .routes(routes!(create_run))
+        .routes(routes!(list_runs))
+        .routes(routes!(get_run))
+        .routes(routes!(run_models))
+}
+
+fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
         .routes(routes!(list_organizations, create_organization))
         .routes(routes!(server_access::roster, server_access::set_role))
         .routes(routes!(list_repositories, create_repository))
@@ -133,14 +159,13 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(pull_request_diff))
         .routes(routes!(list_reviews, create_review))
         .routes(routes!(merge_pull_request).layer(DefaultBodyLimit::max(4096)))
-        .routes(routes!(list_tasks, create_task))
-        .routes(routes!(create_task_run))
-        .routes(routes!(get_task))
-        .routes(routes!(create_run))
-        .routes(routes!(list_runs))
-        .routes(routes!(get_run))
-        .routes(routes!(run_models))
-        .split_for_parts();
+}
+
+pub(super) fn routes() -> (Router<Store>, OpenApi) {
+    let router = accounts_and_servers(OpenApiRouter::default());
+    let router = workflows(router);
+    let router = gateway_and_tasks(router);
+    let (router, mut api) = repositories(router).split_for_parts();
     api.info = utoipa::openapi::Info::new("Jewel Forge", env!("CARGO_PKG_VERSION"));
     api.info.description = Some("Forge API subset. Use a human session after the initial password change. Git tokens do not authorize API requests. See docs/API.md for additional routes and authorization rules.".into());
     let components = api.components.get_or_insert_default();

@@ -18,7 +18,7 @@ export function useResource<T>(
     if (!url) return;
     const controller = new AbortController();
     const signal = timeoutMs ? AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]) : controller.signal;
-    void api<T>(url, { signal })
+    void api<T>(url, { signal }, 200)
       .then(async (value) => {
         if (validate && !(await validate(value))) throw new MessageError("couldNotLoadDataTryAgain");
         signal.throwIfAborted();

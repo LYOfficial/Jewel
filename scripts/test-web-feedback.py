@@ -1059,6 +1059,12 @@ def check_reconnect(page, directory, admin, run):
     page.route(events, lambda r: r.fulfill(status=503, json={'error': 'Failed to fetch'}), times=1)
     page.reload()
     expect(page.get_by_text(m['cannotLoadRun'], exact=True)).to_be_visible()
+    original = api(path, token=admin)['items']
+    for status, payload in [(202, original), (200, [dict(original[0], message=None)])]:
+        page.route(events, lambda r, _, code=status, rows=payload: r.fulfill(status=code, json={'items': rows}), times=1)
+        with page.expect_response(events):
+            page.get_by_role('button', name=m['retry'], exact=True).click()
+        expect(page.get_by_text(m['cannotLoadRun'], exact=True)).to_be_visible()
     with page.expect_request(events + '/stream') as initial:
         page.get_by_role('button', name=m['retry'], exact=True).click()
     last = api(path, token=admin)['items'][-1]['sequence']
@@ -1099,6 +1105,30 @@ def check_reconnect(page, directory, admin, run):
     for i in range(4):
         expect(job_log.locator(f'[data-sequence="{first+i}"]')).to_have_count(1)
     page.unroute(logs, interrupt)
+    files = base + 'jobs/legacy/artifacts'
+    item = dict(digest='a'*64, media_type='application/'+'x'*170, size=2049,
+                created_at='2026-12-18 00:00:00', retention_until='2027-01-10 00:00:00')
+    panel = page.get_by_role('region', name=m['artifacts'], exact=True)
+    expect(panel.get_by_text(m['noLinkedArtifacts'])).to_be_visible()
+    for i, (code, items) in enumerate([(202, []), (200, [item, item]), (200, [dict(item, size=-1)]),
+                                       (200, [dict(item, digest='partial')]), (200, [dict(item, retention_until=None)])]):
+        page.route(files, lambda r, _, s=code, data=items: r.fulfill(status=s, json={'items': data}), times=1)
+        with page.expect_response(files):
+            panel.get_by_role('button', name=m['retry' if i else 'refresh']).click()
+        expect(panel.get_by_role('alert')).to_be_visible()
+        expect(panel.get_by_text(m['noLinkedArtifacts'])).to_have_count(0)
+    page.route(files, lambda r: r.fulfill(json={'items': [item]}), times=1)
+    panel.get_by_role('button', name=m['retry']).click()
+    expect(panel.get_by_text('a'*12+'…')).to_be_visible()
+    for lang, labels in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        localized = page.get_by_role('region', name=labels['artifacts'], exact=True)
+        expect(localized).to_contain_text('3 '+labels['retentionUntil'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel.get_by_text(m['noLinkedArtifacts'])).to_be_visible()
+    expect(job_log).to_be_visible()
+    print('Artifacts: isolated retry, malformed/duplicate digests, wrong status, trilingual refresh and long media type OK')
     try:
         page.context.set_offline(True)
         expect(notice).to_have_count(2)
@@ -1122,10 +1152,25 @@ def check_reconnect(page, directory, admin, run):
         expect(run_log.locator(f'[data-sequence="{last+i+1}"]')).to_have_count(1)
         expect(job_log.locator(f'[data-sequence="{first+i+4}"]')).to_have_count(1)
     button.click()
+    for status, body in [(200, frame(dict(rows[0], job_id='other'))), (200, 'id: 0\r\n'+frame(rows[0])),
+                         (200, frame(dict(rows[0], stream='expired', content='invalid'))),
+                         (202, frame(rows[0])), (200, frame(rows[0]).replace('id: 0', 'id: 1'))]:
+        page.route(logs, lambda r, _, s=status, b=body: r.fulfill(status=s, content_type='text/event-stream', body=b), times=1)
+        button.click()
+        expect(notice).to_be_visible()
+        expect(page.locator('[role=region]').filter(has_text=rows[0]['content'] or m['jobLogsExpired'].split('{0}')[0])).to_have_count(0)
+        button.click()
     page.route(logs, lambda r: r.fulfill(status=403), times=1)
     button.click()
     expect(page.get_by_text(m['streamStopped'], exact=True)).to_be_visible()
     expect(job_log).to_have_count(0)
+    expect(panel).to_have_count(0)
+    page.route(events+'/stream', lambda r: r.fulfill(status=403), times=1)
+    page.reload()
+    expect(page.get_by_text(m['cannotLoadRun'], exact=True)).to_be_visible()
+    expect(page.locator('.j-run-panels')).to_have_count(0)
+    page.get_by_role('button', name=m['retry'], exact=True).click()
+    expect(run_log.locator(f'[data-sequence="{last+3}"]')).to_have_count(1)
     print('Run initial retry, truncated and skipped frames, offline Run/Job resume, deduplication and 403 stop OK')
 
 

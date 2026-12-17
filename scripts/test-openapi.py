@@ -2,7 +2,7 @@
 """Validate the exported contract against the actual server and disposable Git repositories."""
 import json
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from http.client import HTTPConnection
 import os
 from pathlib import Path
@@ -663,7 +663,7 @@ def check_vault(call, spec, alice, key, extra_secrets):
     print('SSH vault: ownership, import, generation, audit rollback and redaction OK')
 
 
-def check_workflow_triggers(call, directory, admin, member):
+def check_workflow_triggers(call, directory, admin, member, replay):
     call('repositories', dict(owner='admin', name='triggers'), 201)
     task = call('tasks', dict(owner='admin', repository='triggers', title='Authorize triggers'), 201)['id']
     run = call('tasks/'+task+'/runs', {}, 201)['id']
@@ -749,7 +749,19 @@ def check_workflow_triggers(call, directory, admin, member):
     finally:
         subprocess.run([*ref, 'refs/heads/main', oid, '0'*40], check=True, timeout=10)
     print('Manual workflows: preview events, immutable job identity, authorization and replay without Git OK')
+    replay(run, job['id'], member)
     check_job_controls(call, run, job, admin, member)
+
+
+def check_outer_limit(path, admin):
+    # The outer limit rejects Content-Length before reading any body. Sending
+    # the entire 2 MiB can race the early close and hide the 413 on Windows.
+    server = urlsplit(api.__globals__['base'])
+    with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as http:
+        http.request('POST', '/api/v1/' + path, headers={
+            'Authorization': 'Bearer ' + admin, 'Content-Type': 'application/json',
+            'Content-Length': str(2 * 1024 * 1024 + 1), 'Expect': '100-continue'})
+        assert http.getresponse().status == 413
 
 
 def check_job_controls(call, run, job, admin, member):
@@ -795,7 +807,7 @@ def check_job_controls(call, run, job, admin, member):
     call(url, dict(workflow='jobs:\n  test:\n    secrets:\n      KEY: ${{ secrets.KEY }}\n    steps: [{run: echo ok}]'), 400)
     api(url, dict(body, extra=True), admin, 422)
     api(url, dict(body, trust_level='invalid'), admin, 400)
-    call(url, dict(workflow='a'*(2 << 20)), 413)
+    check_outer_limit(url, admin)
     assert call(url) == dict(items=[legacy])
     receipt = call(url, body, 201)
     assert receipt['workflow'] == 'Matrix'
@@ -917,7 +929,7 @@ def check_workflow_values(call, spec, admin, member, org, model, extra_secrets):
     print('Workflow values: three scopes, redaction, exact post-merge dispatch, rotation and revocation OK')
 
 
-def exercise(spec, directory, admin, extra_secrets):
+def exercise(spec, directory, admin, extra_secrets, password):
     api('openapi.json', status=401)
     assert api('openapi.json', token=admin) == spec
     assert api('openapi.json', token=fixture['STATIC']) == spec
@@ -961,6 +973,70 @@ def exercise(spec, directory, admin, extra_secrets):
         if status < 300:
             seen.add(label)
         return value
+
+    def replay(run, job, member):
+        # Real streams must close on logout even with another administrator
+        # session alive. Write after logout so a stale reader would leak a row.
+        token = call('auth/login', dict(username='admin', password=password), token=None)['token']
+        extra_secrets.append(token)
+        base = api.__globals__['base'] + '/api/v1/'
+        with ExitStack() as stack:
+            db = stack.enter_context(closing(sqlite3.connect(directory/'jewel.db')))
+            insert = "INSERT INTO job_logs(job_id,sequence,stream,content) VALUES(?,?,'stdout',?)"
+            artifacts = 'jobs/'+job+'/artifacts'
+            call(artifacts, token=None, status=401)
+            call(artifacts, token=member, status=403)
+            call('jobs/missing/artifacts', status=404)
+            assert call(artifacts)['items'] == []
+            digest = 'a'*64
+            with db:
+                db.executemany(insert, [(job, 0, 'first'), (job, 1, 'second\n续传')])
+                db.execute("INSERT INTO artifacts(digest,size,media_type,retention_until) VALUES(?,42,'text/plain',datetime('now','+1 day'))", (digest,))
+                db.executemany('INSERT INTO job_artifacts(job_id,digest,name) VALUES(?,?,?)', [(job, digest, name) for name in ['one', 'two']])
+            item, = call(artifacts, token=fixture['STATIC'])['items']
+            assert item['digest'] == digest and item['size'] == 42
+            with urlopen(Request(base+artifacts, headers={'Authorization': 'Bearer '+token}), timeout=5) as response:
+                assert 'private, no-store' in response.headers['Cache-Control'] and json.load(response)['items'] == [item]
+            api(artifacts, {}, admin, 422)
+            streams = []
+            for path in ['runs/'+run+'/events', 'jobs/'+job+'/logs']:
+                live = path + '/stream'
+                for url in (path, live):
+                    call(url, token=None, status=401)
+                    call(url, token=member, status=403)
+                    call(url.replace(run, 'missing').replace(job, 'missing'), status=404)
+                    call(url+'?after=no', status=400)
+                items = call(path)['items']
+                assert items and items == call(path+'?after=-1', token=fixture['STATIC'])['items']
+                assert call(path+'?after=0')['items'] == items[1:]
+                headers = {'Authorization': 'Bearer '+token}
+                with urlopen(Request(base+path, headers=headers), timeout=5) as response:
+                    assert 'private, no-store' in response.headers['Cache-Control']
+                op, = [op for (m, p), op in routes.items() if m == 'get' and re.fullmatch(p, live)]
+                assert {('header', 'Last-Event-ID'), ('query', 'after')} <= {(p['in'], p['name']) for p in op['parameters']}
+                if len(items) > 1:
+                    headers['Last-Event-ID'] = '0'
+                    live += '?after=999'
+                response = stack.enter_context(urlopen(Request(base+live, headers=headers), timeout=5))
+                assert response.status == 200 and response.headers.get_content_type() == 'text/event-stream'
+                schema = op['responses']['200']['content']['text/event-stream']['schema']
+                for item in items[1:] if 'Last-Event-ID' in headers else items:
+                    frame = ''
+                    while (line := response.readline()) != b'\n':
+                        assert line and len(frame) < 8192, 'truncated or oversized fixture frame'
+                        frame += line.decode()
+                    check(schema, frame, op['operationId'])
+                    fields = dict(line.split(':', 1) for line in frame.splitlines())
+                    assert int(fields['id']) == item['sequence'] and json.loads(fields['data']) == item
+                streams.append(response)
+                seen.add(op['operationId'])
+            call('auth/logout', method='POST', token=token, status=204)
+            with db:
+                db.execute(insert, (job, 2, 'after logout'))
+            for stream in streams:
+                assert stream.readline() == b''
+            assert call('jobs/'+job+'/logs?after=1')['items'][0]['content'] == 'after logout'
+        print('JSON/SSE: exclusive cursors, header precedence, live frames, logout and other session isolation OK')
 
     call('auth/status', token=None)
     call('auth/me')
@@ -1210,7 +1286,7 @@ def exercise(spec, directory, admin, extra_secrets):
     call(action, dict(action='test'), 404)
     assert not call(hooks)['items']
     check_workflow_values(call, spec, admin, fresh, org['id'], model, extra_secrets)
-    check_workflow_triggers(call, directory, admin, fresh)
+    check_workflow_triggers(call, directory, admin, fresh, replay)
     check_model_choices(call, admin, fresh, invite['user']['id'], model, directory, extra_secrets)
     for key, field in [('RepositoryBranchRequest', 'from_branch'), ('CreatePullRequestRequest', 'target_branch')]:
         model = spec['components']['schemas'][key]
@@ -1239,17 +1315,7 @@ def exercise(spec, directory, admin, extra_secrets):
                                  (prefix + '/visibility', 4096, 'POST'), (hooks, 4096, 'POST'),
                                 (pr, 640 * 1024, 'PATCH'), (pr + '/merge', 4096, 'POST')]:
         api(route, dict(payload='x' * size), admin, 413, method=method)
-    # The outer limit rejects Content-Length before reading any body. Sending
-    # the entire 2 MiB can race the early close and hide the 413 on Windows.
-    server = urlsplit(api.__globals__['base'])
-    http = HTTPConnection(server.hostname, server.port, timeout=10)
-    try:
-        http.request('POST', '/api/v1/' + code + 'commit', headers={
-            'Authorization': 'Bearer ' + admin, 'Content-Type': 'application/json',
-            'Content-Length': str(2 * 1024 * 1024 + 1), 'Expect': '100-continue'})
-        assert http.getresponse().status == 413
-    finally:
-        http.close()
+    check_outer_limit(code + 'commit', admin)
     file_schema = root.evolve(schema=spec['components']['schemas']['RepositoryFileChange'])
     assert file_schema.is_valid(dict(path='a', content=None)) and not file_schema.is_valid(dict(path='a'))
     for op in routes.values():
@@ -1277,5 +1343,5 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         host = Path(tmp) / 'host'
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', host], check=True, timeout=10)
-        with fixture['instance'](git_host_key=host, extra_secrets=extra_secrets) as (directory, admin, _):
-            exercise(contract, directory, admin, extra_secrets)
+        with fixture['instance'](git_host_key=host, extra_secrets=extra_secrets) as (directory, admin, password):
+            exercise(contract, directory, admin, extra_secrets, password)

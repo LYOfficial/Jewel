@@ -32,10 +32,10 @@ merge, webhooks, repository model selection, capability probes, basic task and r
 agent dispatch, manual and `jewel.run` workflow previews, manual launches, workflow values,
 post-merge grant preview and revocation, UTC timers and push checks, direct workflow
 submission, full and paginated Run jobs, job details,
-cancellation, single and group retries,
+cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
-including OAuth, Git transport, live events, job execution
+including OAuth, Git transport, job execution
 and delivery, are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
@@ -291,7 +291,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/runs/{id}/release/preview` | Preview `{"server_id":"…"}` as a signed-in superadmin or personal repository owner with deployment rights. Human superadmins may request `"transport":"git-build"` or `"auto"`. No SSH or reservation. |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true,"expected":{…}}` to one Run with the same rights. The returned `require_approval` is the effective policy (request OR repository). |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
-| GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
+| GET | `/api/v1/runs/{id}/events` | Read Run events after an optional exclusive `after` sequence |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
 | POST | `/api/v1/runs/{id}/checkpoints` | Append a native Agent bundle: `business_commit` must be the full current `agent/{id}` SHA; `expected_commit` is null on creation and the current checkpoint SHA thereafter. Supply `files` as five `{path,content}` objects: `transcript.ndjson`, `tools.ndjson`, `usage.json`, `manifest.json`, `plan.md`. Stale heads return 409, invalid bundles 422. |
 | GET | `/api/v1/runs/{id}/checkpoints/history` | Current private head and newest-first checkpoint history, optional `limit` |
@@ -918,11 +918,15 @@ For a PR from `agent/<run_id>` into the same repository's default branch, a `req
 
 ### Event replay
 
+The JSON event, log and artifact lists return `{items:[...]}` with `Cache-Control: private, no-store`. Artifact metadata appears once per digest even when several names bind the same content. Its order is first binding time, then digest. Members must still own the personal Run and have a live delegation for the Job when reading its logs or artifacts.
+
+Both replay streams check the original session and current access in the same read transaction as each page (up to 16 records), including idle polls. The first check precedes HTTP 200. Logout, expiry or loss of access closes the stream at a subsequent check; already buffered records can still arrive. A different session for the same account cannot keep the old stream alive. Resume only after checking the new session's access.
+
 Run events and Job logs use their persisted `sequence` as the SSE `id`, starting at `0`. Use `?after=N` for an exclusive cursor. On reconnect a nonempty `Last-Event-ID` header takes precedence over `after` and must be a nonnegative integer. The server drains historical pages before waiting for new records. SSE responses send `X-Accel-Buffering: no` and `Cache-Control: private, no-store, no-transform`. Disable response buffering for these routes if your proxy ignores the upstream hint; otherwise the last frame may not arrive until a heartbeat.
 
 Job logs only: when retention expires earlier segments, JSON and SSE return a persisted boundary `{job_id, sequence, stream:"expired", content:"", created_at}` at the next unused sequence. `created_at` is the cleanup time. For the selected job, discard earlier displayed segments and advance to this boundary even across a gap. A cursor equal to the boundary skips it. Later attempts continue with increasing IDs. Treat other gaps as incomplete delivery and resume from the last complete frame. Workers cannot append this reserved stream.
 
-The web client advances only after delivering complete, contiguous records. It ignores repeated records, reconnects from the last delivered sequence on gaps, truncation or 45 seconds without data or keep-alives, and retries after 1–30 seconds or immediately when connectivity returns. HTTP 400/401/403/404 stop the subscription. Import progress uses snapshots numbered from 1, not a persisted history of intermediate states.
+The web client advances only after delivering complete, contiguous records with one matching SSE `id` and, for Job logs, the selected `job_id`. It ignores repeated records, reconnects from the last delivered sequence on gaps, truncation or 45 seconds without data or keep-alives, and retries after 1–30 seconds or immediately when connectivity returns. HTTP 400/401/403/404 stop the subscription and clear the affected Run detail or Job logs and artifact panel. Import progress uses snapshots numbered from 1, not a persisted history of intermediate states.
 
 New `run.created` and `run.transition` audit rows reference the exact event (including its reason) by `run_id` and `sequence`. The server records the authenticated user ID, `api-token` for static automation or `system` for background schedulers. Treat the message as user content, not proof of who performed the action. `pull_request.reviewed` records the review ID, decision and revision pair; `pull_request.merged` records the merge actor separately from the approver. Existing rows without attribution remain historical.
 

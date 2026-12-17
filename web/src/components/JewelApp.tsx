@@ -28,7 +28,7 @@ import {
 import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
 import { readServers, validProbe, validServers } from "./serverRead";
-import { subscribe, type ReplayState } from "./replay";
+import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
 import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
 import { useResource, type Resource } from "./useResource";
@@ -171,7 +171,6 @@ type Run = {
   takeover_preview?: TakeoverPreview;
   guidance?: { attempt: string; roles: string[] };
 };
-type RunEvent = { sequence: number; state: string; message: string; created_at: string };
 type RunTakeover = {
   id: string;
   run_id: string;
@@ -3760,16 +3759,17 @@ function Application() {
       void (async () => {
         try {
           const initial = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
-          const [{ items }, run, takeover] = await Promise.all([
-            api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }),
-            api<Run>(url, { signal: initial }),
-            api<LeaseState>(`${url}/takeover`, { signal: initial }),
+          const [{ items }, run, takeover, { subscribe, validEvent }] = await Promise.all([
+            api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }, 200),
+            api<Run>(url, { signal: initial }, 200),
+            api<LeaseState>(`${url}/takeover`, { signal: initial }, 200),
+            import("./replay"),
           ]);
           if (signal.aborted) return;
           if (
             !Array.isArray(items) ||
             !items.length ||
-            items.some((item, i) => item?.sequence !== i) ||
+            items.some((item, i) => item?.sequence !== i || !validEvent(item)) ||
             run.id !== id ||
             !("takeover" in takeover)
           )
@@ -3794,17 +3794,27 @@ function Application() {
                 }, 250);
             },
             (stream) => {
+              if (signal.aborted) return;
+              if (stream === "stopped") {
+                setDetail(null);
+                setDetailError("streamStopped");
+                controller.abort();
+                window.clearTimeout(refresh);
+                return;
+              }
               setDetail((current) =>
                 current?.run.id === id && current.stream !== stream ? { ...current, stream } : current,
               );
             },
+            undefined,
+            validEvent,
           );
         } catch (error) {
           if (!signal.aborted) setDetailError(asError(error));
         }
       })();
       const timer = window.setInterval(() => {
-        if (stop && !document.hidden) void loadRun(id, signal);
+        if (stop && !signal.aborted && !document.hidden) void loadRun(id, signal);
       }, 10000);
       return () => {
         window.clearInterval(timer);

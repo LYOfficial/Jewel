@@ -29,7 +29,7 @@ use jewel_store::{
     CreateArtifactInput, CreateDeploymentInput, CreateIssueCommentInput, CreateIssueInput,
     CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
     CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, JobAction, MasterKey,
-    RunOptions, ServerAccess, Store, StoreError, UpdateIssueInput,
+    ReplayReader, RunOptions, ServerAccess, Store, StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -294,8 +294,6 @@ async fn serve() -> Result<()> {
             get(releases::get).post(releases::bind),
         )
         .route("/api/v1/runs/{id}/release/preview", post(releases::preview))
-        .route("/api/v1/runs/{id}/events", get(run_events_json))
-        .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
         .route("/api/v1/runs/{id}/checkpoints", post(checkpoints::append))
         .route(
             "/api/v1/runs/{id}/checkpoints/{commit}",
@@ -331,12 +329,7 @@ async fn serve() -> Result<()> {
             post(release_run_takeover),
         )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
-        .route("/api/v1/jobs/{id}/logs", get(get_job_logs))
-        .route("/api/v1/jobs/{id}/logs/stream", get(job_logs_stream))
-        .route(
-            "/api/v1/jobs/{id}/artifacts",
-            get(list_job_artifacts).post(upload_job_artifact),
-        )
+        .route("/api/v1/jobs/{id}/artifacts", post(upload_job_artifact))
         .route(
             "/api/v1/jobs/{id}/artifacts/{digest}",
             get(download_job_artifact),
@@ -4047,8 +4040,10 @@ struct JobStateRequest {
     expected_version: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ReplayQuery {
+    /// Exclusive sequence cursor. A negative value starts at the first retained row.
     #[serde(default)]
     after: Option<i64>,
 }
@@ -4091,25 +4086,47 @@ fn default_artifact_chunk_size() -> u64 {
     4 * 1024 * 1024
 }
 
+/// Read retained log segments in sequence order.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/logs", tag = "Jobs", params(ReplayQuery),
+    responses((status = 200, body = openapi::Items<jewel_store::JobLogRecord>), (status = 400), (status = 404)))]
 async fn get_job_logs(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Query(query): Query<ReplayQuery>,
-) -> impl IntoResponse {
-    match store.job_logs(&id, query.after.unwrap_or(-1).max(-1)).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
+) -> Result<impl IntoResponse, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+        .map_err(store_error)?;
+    let items = store
+        .job_log_page(&id, query.after.unwrap_or(-1).max(-1), -1, &reader)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    ))
 }
 
+/// List verified artifacts by digest, in first binding order.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/artifacts", tag = "Jobs",
+    responses((status = 200, body = openapi::Items<jewel_store::ArtifactRecord>), (status = 404)))]
 async fn list_job_artifacts(
     State(store): State<Store>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    match store.artifacts_for_job(&id).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+        .map_err(store_error)?;
+    let items = store
+        .job_artifacts(&id, &reader)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    ))
 }
 
 // serve() owns the data directory exclusively. Fence collection against an
@@ -4424,18 +4441,18 @@ async fn relay_artifact_remove(
     Ok(())
 }
 
+/// SSE: each data field is one JobLogRecord, with its sequence as id.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/logs/stream", tag = "Jobs",
+    params(ReplayQuery, ("Last-Event-ID" = Option<String>, Header, description = "Nonnegative sequence; nonempty values override after")),
+    responses((status = 200, body = String, content_type = "text/event-stream"), (status = 400), (status = 404)))]
 async fn job_logs_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
     Query(query): Query<ReplayQuery>,
     headers: HeaderMap,
-) -> Response {
-    if let Err(error) = store.job(&id).await {
-        return store_error(error);
-    }
-    let member = server_access::member(&auth).map(|u| u.user.id.clone());
-    replay_stream(store, ReplayLog::Job(id, member), query, headers)
+) -> Result<Response, Response> {
+    replay_stream(store, ReplayLog::Job(id), query, &auth, &headers).await
 }
 
 /// Cancel a job via the legacy state endpoint.
@@ -5749,47 +5766,73 @@ async fn update_deployment_state(
     }
 }
 
-async fn run_events_json(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.run_events(&id).await {
-        Ok(events) => (StatusCode::OK, Json(json!({ "items": events }))).into_response(),
-        Err(error) => store_error(error),
-    }
+/// Read Run events in sequence order.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/events", tag = "Tasks", params(ReplayQuery),
+    responses((status = 200, body = openapi::Items<jewel_store::RunEventRecord>), (status = 400), (status = 404)))]
+async fn run_events_json(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Query(query): Query<ReplayQuery>,
+) -> Result<impl IntoResponse, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+        .map_err(store_error)?;
+    let items = store
+        .run_event_page(&id, query.after.unwrap_or(-1).max(-1), -1, &reader)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    ))
 }
 
+/// SSE: each data field is one RunEventRecord, with its sequence as id.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/events/stream", tag = "Tasks",
+    params(ReplayQuery, ("Last-Event-ID" = Option<String>, Header, description = "Nonnegative sequence; nonempty values override after")),
+    responses((status = 200, body = String, content_type = "text/event-stream"), (status = 400), (status = 404)))]
 async fn run_events_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Query(query): Query<ReplayQuery>,
     headers: HeaderMap,
-) -> Response {
-    if let Err(error) = store.run(&id).await {
-        return store_error(error);
-    }
-    replay_stream(store, ReplayLog::Run(id), query, headers)
+) -> Result<Response, Response> {
+    replay_stream(store, ReplayLog::Run(id), query, &auth, &headers).await
 }
 
 enum ReplayLog {
     Run(String),
-    Job(String, Option<String>),
+    Job(String),
 }
 
 impl ReplayLog {
-    async fn page(&self, store: &Store, after: i64, limit: i64) -> Result<Vec<(i64, Event)>> {
-        fn encode(sequence: i64, value: impl Serialize) -> Result<(i64, Event)> {
+    async fn page(
+        &self,
+        store: &Store,
+        reader: &ReplayReader,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<(i64, Event)>, StoreError> {
+        fn encode(sequence: i64, value: impl Serialize) -> Result<(i64, Event), StoreError> {
             Ok((
                 sequence,
-                Event::default().id(sequence.to_string()).json_data(value)?,
+                Event::default()
+                    .id(sequence.to_string())
+                    .json_data(value)
+                    .map_err(|_| StoreError::InvalidValue("event encoding".into()))?,
             ))
         }
         match self {
             Self::Run(id) => store
-                .run_event_page(id, after, limit)
+                .run_event_page(id, after, limit, reader)
                 .await?
                 .into_iter()
                 .map(|row| encode(row.sequence, row))
                 .collect(),
-            Self::Job(id, _) => store
-                .job_log_page(id, after, limit)
+            Self::Job(id) => store
+                .job_log_page(id, after, limit, reader)
                 .await?
                 .into_iter()
                 .map(|row| encode(row.sequence, row))
@@ -5798,32 +5841,38 @@ impl ReplayLog {
     }
 }
 
-fn replay_stream(store: Store, log: ReplayLog, query: ReplayQuery, headers: HeaderMap) -> Response {
+async fn replay_stream(
+    store: Store,
+    log: ReplayLog,
+    query: ReplayQuery,
+    auth: &server_access::Session,
+    headers: &HeaderMap,
+) -> Result<Response, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(auth, headers)?)
+        .map_err(store_error)?;
     // EventSource keeps the original URL on reconnect, so its cursor supersedes ?after=.
     let mut sequence = match headers.get("last-event-id") {
         Some(raw) if !raw.is_empty() => match raw.to_str().ok().and_then(|s| s.parse::<i64>().ok())
         {
             Some(id) if id >= 0 => id,
-            _ => return store_error(StoreError::InvalidValue("Last-Event-ID".into())),
+            _ => {
+                return Err(store_error(StoreError::InvalidValue(
+                    "Last-Event-ID".into(),
+                )))
+            }
         },
         _ => query.after.unwrap_or(-1).max(-1),
     };
     const PAGE: i64 = 16;
+    // Authorize and read the first page before committing HTTP 200. Every
+    // later page, including idle polls, takes a fresh authorization snapshot.
+    let mut page = log
+        .page(&store, &reader, sequence, PAGE)
+        .await
+        .map_err(store_error)?;
     let (sender, receiver) = mpsc::channel(16);
     tokio::spawn(async move {
         loop {
-            if let ReplayLog::Job(id, Some(user)) = &log {
-                if store.check_job_owner(id, user).await.is_err() {
-                    return;
-                }
-            }
-            let page = match log.page(&store, sequence, PAGE).await {
-                Ok(page) => page,
-                Err(error) => {
-                    tracing::warn!(%error, "SSE replay interrupted");
-                    return;
-                }
-            };
             let caught_up = page.len() < PAGE as usize;
             for (id, item) in page {
                 if sender
@@ -5841,6 +5890,14 @@ fn replay_stream(store: Store, log: ReplayLog, query: ReplayQuery, headers: Head
                     _ = tokio::time::sleep(Duration::from_secs(1)) => (),
                 }
             }
+            page = match log.page(&store, &reader, sequence, PAGE).await {
+                Ok(page) => page,
+                Err(StoreError::Forbidden | StoreError::NotFound) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "SSE replay interrupted");
+                    return;
+                }
+            };
         }
     });
     // A buffering reverse proxy can hold the last partial buffer until the
@@ -5854,7 +5911,7 @@ fn replay_stream(store: Store, log: ReplayLog, query: ReplayQuery, headers: Head
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store, no-transform"),
     );
-    response
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]

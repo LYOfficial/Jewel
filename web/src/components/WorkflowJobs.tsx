@@ -23,6 +23,82 @@ const RetryGroup = lazy(() => import("./RetryGroup"));
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
 type JobArtifact = { digest: string; size: number; media_type: string; retention_until: string; created_at: string };
 
+function validArtifacts(list: { items: JobArtifact[] }) {
+  const seen = new Set<string>();
+  return (
+    Array.isArray(list?.items) &&
+    list.items.every((item) => {
+      if (typeof item?.digest !== "string" || !/^[a-f0-9]{64}$/.test(item.digest) || seen.has(item.digest))
+        return false;
+      seen.add(item.digest);
+      return (
+        Number.isSafeInteger(item.size) &&
+        item.size > 0 &&
+        item.size <= 2 ** 32 &&
+        typeof item.media_type === "string" &&
+        !!item.media_type.trim() &&
+        item.media_type.length <= 255 &&
+        [item.created_at, item.retention_until].every(
+          (value) => typeof value === "string" && Number.isFinite(Date.parse(value)),
+        )
+      );
+    })
+  );
+}
+
+function JobArtifacts({ api, job }: { api: Api; job: Job }) {
+  const { tr, time } = useLanguage();
+  const [revision, reload] = useState(0);
+  const { value, error } = useResource<{ items: JobArtifact[] }>(
+    api,
+    `/api/v1/jobs/${encodeURIComponent(job.id)}/artifacts`,
+    `${job.state_version}:${revision}`,
+    15000,
+    validArtifacts,
+  );
+  return (
+    <section
+      aria-label={tr("artifacts")}
+      className="mt-2 rounded-lg border px-3 py-2 text-xs"
+      style={{ borderColor: "var(--line2)" }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <b className="text-[var(--muted)]">{tr("artifacts")}</b>
+        <button
+          className="j-btn j-btn-sm max-[820px]:min-h-11"
+          disabled={!value && !error}
+          onClick={() => reload((n) => n + 1)}
+        >
+          {tr(error ? "retry" : "refresh")}
+        </button>
+      </div>
+      {error ? (
+        <p role="alert" className="mt-1 break-words text-[var(--warn)]">
+          {error}
+        </p>
+      ) : !value ? (
+        <p role="status" className="j-muted mt-1">
+          {tr("loadingDetails")}
+        </p>
+      ) : value.items.length ? (
+        <ul className="mt-1 space-y-2">
+          {value.items.map((artifact) => (
+            <li className="flex flex-wrap gap-x-2 gap-y-1" key={artifact.digest}>
+              <code title={artifact.digest}>{artifact.digest.slice(0, 12)}…</code>
+              <span className="break-all">{artifact.media_type}</span>
+              <span className="text-[var(--muted)]">
+                {Math.ceil(artifact.size / 1024)} {tr("retentionUntil")} {time(artifact.retention_until)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="j-muted mt-1">{tr("noLinkedArtifacts")}</p>
+      )}
+    </section>
+  );
+}
+
 // Repository check batches have a server-generated namespace. Display the
 // workflow path and matrix instance, while keeping the exact job ID for logs.
 export function jobInstance(key: string) {
@@ -743,10 +819,8 @@ export default function WorkflowJobs({
   }, [page]);
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [stream, setStream] = useState<ReplayState>();
-  const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
   function selectJob(id: string | null) {
     setLogs([]);
-    setArtifacts([]);
     setStream(undefined);
     setSelected(id);
   }
@@ -758,12 +832,6 @@ export default function WorkflowJobs({
   useEffect(() => {
     if (!selected) return;
     const url = `/api/v1/jobs/${encodeURIComponent(selected)}`;
-    const controller = new AbortController();
-    void api<{ items: JobArtifact[] }>(`${url}/artifacts`, { signal: controller.signal })
-      .then(({ items }) => {
-        if (!controller.signal.aborted) setArtifacts(items);
-      })
-      .catch(() => {});
     const expired = (row: JobLog) => row.job_id === selected && row.stream === "expired" && row.content === "";
     const stop = subscribe<JobLog>(
       `${url}/logs/stream`,
@@ -772,14 +840,20 @@ export default function WorkflowJobs({
         const boundary = rows.findLastIndex(expired);
         setLogs((current) => (boundary < 0 ? current.concat(rows) : rows.slice(boundary)));
       },
-      setStream,
+      (state) => {
+        if (state === "stopped") setLogs([]);
+        setStream(state);
+      },
       expired,
+      (row) =>
+        row.job_id === selected &&
+        typeof row.created_at === "string" &&
+        !!row.created_at &&
+        typeof row.content === "string" &&
+        (expired(row) || ["stdout", "stderr", "system"].includes(row.stream)),
     );
-    return () => {
-      controller.abort();
-      stop();
-    };
-  }, [selected, api]);
+    return stop;
+  }, [selected]);
   return (
     <div className="j-card mb-4">
       <CardHead icon="play" title={tr("workflowJobs")} link={total ? String(total) : undefined} />
@@ -972,25 +1046,7 @@ export default function WorkflowJobs({
                     ) : stream === "live" ? (
                       <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>
                     ) : null}
-                    <div className="mt-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: "var(--line2)" }}>
-                      <b className="text-[var(--muted)]">{tr("artifacts")}</b>
-                      {artifacts.length ? (
-                        <div className="mt-1 space-y-1">
-                          {artifacts.map((artifact) => (
-                            <div className="flex flex-wrap gap-2" key={artifact.digest}>
-                              <span className="font-mono">{artifact.digest.slice(0, 12)}…</span>
-                              <span>{artifact.media_type}</span>
-                              <span className="text-[var(--muted)]">
-                                {Math.ceil(artifact.size / 1024)} {tr("retentionUntil")}{" "}
-                                {time(artifact.retention_until)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="mt-1 text-[var(--muted)]">{tr("noLinkedArtifacts")}</div>
-                      )}
-                    </div>
+                    {stream !== "stopped" && <JobArtifacts api={api} job={job} />}
                   </>
                 )}
               </div>

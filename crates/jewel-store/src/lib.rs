@@ -51,7 +51,7 @@ pub use agents::{
     AgentClaim, PublicationIntent, PublicationSnapshot, PullPublication, RunChecks, TakeoverPreview,
 };
 pub use git_access::{GitKey, VisibleRepository};
-pub use job_control::{JobAction, JobVersion, RetryGroup};
+pub use job_control::{JobAction, JobVersion, ReplayReader, RetryGroup};
 pub use job_history::{FullJobs, JobHistory, JobQuery};
 mod merge_pool;
 pub use merge_pool::Candidate;
@@ -203,7 +203,7 @@ pub struct RunRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct RunEventRecord {
     pub sequence: i64,
     pub state: String,
@@ -547,7 +547,7 @@ pub struct JobRecord {
     pub finished_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct JobLogRecord {
     pub job_id: String,
     pub sequence: i64,
@@ -556,7 +556,7 @@ pub struct JobLogRecord {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ArtifactRecord {
     pub digest: String,
     pub size: i64,
@@ -3755,13 +3755,10 @@ impl Store {
         .ok_or(StoreError::NotFound)
     }
 
-    pub async fn job_logs(
-        &self,
-        job_id: &str,
-        after: i64,
-    ) -> Result<Vec<JobLogRecord>, StoreError> {
-        self.job(job_id).await?;
-        self.job_log_page(job_id, after, -1).await
+    #[cfg(test)]
+    async fn job_logs(&self, job_id: &str, after: i64) -> Result<Vec<JobLogRecord>, StoreError> {
+        self.job_log_page(job_id, after, -1, &ReplayReader::capture(None)?)
+            .await
     }
 
     pub async fn job_log_page(
@@ -3769,8 +3766,11 @@ impl Store {
         job_id: &str,
         after: i64,
         limit: i64,
+        reader: &ReplayReader,
     ) -> Result<Vec<JobLogRecord>, StoreError> {
-        Ok(sqlx::query_as(
+        let mut tx = self.pool.begin().await?;
+        reader.check_job(&mut tx, job_id).await?;
+        let logs = sqlx::query_as(
             "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id=?1
              AND sequence>max(?2,coalesce((SELECT purge_before-1 FROM job_log_retention WHERE job_id=?1),-1))
              ORDER BY sequence LIMIT ?3",
@@ -3778,8 +3778,10 @@ impl Store {
         .bind(job_id)
         .bind(after)
         .bind(limit)
-        .fetch_all(&self.pool)
-        .await?)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(logs)
     }
 
     pub async fn artifact(&self, digest: &str) -> Result<ArtifactRecord, StoreError> {
@@ -3797,12 +3799,26 @@ impl Store {
         Ok(())
     }
 
-    pub async fn artifacts_for_job(&self, job_id: &str) -> Result<Vec<ArtifactRecord>, StoreError> {
-        self.job(job_id).await?;
-        Ok(sqlx::query_as("SELECT a.digest, a.size, a.media_type, a.retention_until, a.created_at FROM artifacts a JOIN job_artifacts ja ON ja.digest = a.digest WHERE ja.job_id = ? ORDER BY ja.created_at")
+    #[cfg(test)]
+    async fn artifacts_for_job(&self, job_id: &str) -> Result<Vec<ArtifactRecord>, StoreError> {
+        self.job_artifacts(job_id, &ReplayReader::capture(None)?)
+            .await
+    }
+
+    pub async fn job_artifacts(
+        &self,
+        job_id: &str,
+        reader: &ReplayReader,
+    ) -> Result<Vec<ArtifactRecord>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        reader.check_job(&mut tx, job_id).await?;
+        // Multiple names may refer to the same content. This view exposes only digests.
+        let items = sqlx::query_as("SELECT a.digest, a.size, a.media_type, a.retention_until, a.created_at FROM artifacts a JOIN job_artifacts ja ON ja.digest = a.digest WHERE ja.job_id = ? GROUP BY a.digest ORDER BY MIN(ja.created_at), a.digest")
             .bind(job_id)
-            .fetch_all(&self.pool)
-            .await?)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(items)
     }
 
     pub async fn acquire_scheduler_lease(
@@ -3907,9 +3923,10 @@ impl Store {
             .fetch_all(&self.pool).await?)
     }
 
-    pub async fn run_events(&self, id: &str) -> Result<Vec<RunEventRecord>, StoreError> {
-        self.run(id).await?;
-        self.run_event_page(id, -1, -1).await
+    #[cfg(test)]
+    async fn run_events(&self, id: &str) -> Result<Vec<RunEventRecord>, StoreError> {
+        self.run_event_page(id, -1, -1, &ReplayReader::capture(None)?)
+            .await
     }
 
     pub async fn run_event_page(
@@ -3917,9 +3934,14 @@ impl Store {
         id: &str,
         after: i64,
         limit: i64,
+        reader: &ReplayReader,
     ) -> Result<Vec<RunEventRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT sequence, state, message, created_at FROM run_events WHERE run_id = ? AND sequence > ? ORDER BY sequence LIMIT ?")
-            .bind(id).bind(after).bind(limit).fetch_all(&self.pool).await?)
+        let mut tx = self.pool.begin().await?;
+        reader.check_run(&mut tx, id).await?;
+        let events = sqlx::query_as("SELECT sequence, state, message, created_at FROM run_events WHERE run_id = ? AND sequence > ? ORDER BY sequence LIMIT ?")
+            .bind(id).bind(after).bind(limit).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(events)
     }
 
     pub async fn run_allows_control(&self, run: &RunRecord) -> Result<bool, StoreError> {
@@ -4380,15 +4402,27 @@ async fn human_session(
     session: &str,
     require_admin: bool,
 ) -> Result<String, StoreError> {
+    let actor = audit_actor();
+    if !session_admin(tx, &actor, &hash_token(session)).await? && require_admin {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(actor)
+}
+
+// Invalid sessions never resolve to an ordinary member.
+async fn session_admin(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    actor: &str,
+    token_hash: &str,
+) -> Result<bool, StoreError> {
     sqlx::query_scalar(
-        "SELECT u.id FROM auth_sessions s JOIN auth_accounts a USING(user_id)
+        "SELECT u.is_superadmin FROM auth_sessions s JOIN auth_accounts a USING(user_id)
         JOIN users u ON u.id=s.user_id WHERE s.user_id=? AND s.token_hash=?
         AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password
-        AND u.kind='human' AND (NOT ? OR u.is_superadmin)",
+        AND u.kind='human'",
     )
-    .bind(audit_actor())
-    .bind(hash_token(session))
-    .bind(require_admin)
+    .bind(actor)
+    .bind(token_hash)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(StoreError::Forbidden)
@@ -7072,6 +7106,14 @@ mod tests {
             Err(StoreError::Forbidden)
         ));
         let member_session = store.issue_password_session("acme", "unused").await?;
+        let reader = with_request_actor("acme".into(), async {
+            assert!(matches!(
+                ReplayReader::capture(None),
+                Err(StoreError::Forbidden)
+            ));
+            ReplayReader::capture(Some(&member_session))
+        })
+        .await?;
         let direct = WorkflowSource::Direct {
             session: Some(&member_session),
         };
@@ -7108,7 +7150,21 @@ mod tests {
                 .can_use
         );
         assert_eq!(store.queued_jobs(1).await?.len(), 1);
+        assert!(store.job_log_page("job", -1, 16, &reader).await?.is_empty());
+        assert!(store.job_artifacts("job", &reader).await?.is_empty());
         assign(&store, "b", &none).await?;
+        assert!(matches!(
+            store.job_artifacts("job", &reader).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.job_log_page("job", -1, 16, &reader).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(!store
+            .run_event_page("run", -1, 16, &reader)
+            .await?
+            .is_empty());
         assert!(store.queued_jobs(1).await?.is_empty());
         assert!(store.claim_job("job").await.is_err());
         assert!(store.claim_agent().await?.is_none());
@@ -7278,6 +7334,50 @@ mod tests {
         .await?;
         assert!(store.retain_workspace(&live).await?.is_none());
         store.fail_agent(&live, "closed").await?;
+        let second = store.issue_password_session("acme", "unused").await?;
+        let other = with_request_actor("acme".into(), async {
+            ReplayReader::capture(Some(&second))
+        })
+        .await?;
+        store.revoke_session(&member_session).await?;
+        assert!(matches!(
+            store.run_event_page("run", -1, 16, &reader).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.job_log_page("job", -1, 16, &reader).await,
+            Err(StoreError::Forbidden)
+        ));
+        store.run_event_page("run", -1, 16, &other).await?;
+        store.job_log_page("job", -1, 16, &other).await?;
+        let elevated = with_request_actor("admin".into(), async {
+            ReplayReader::capture(Some(&session))
+        })
+        .await?;
+        store.run_event_page("run", -1, 16, &elevated).await?;
+        store.job_log_page("job", -1, 16, &elevated).await?;
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store.run_event_page("run", -1, 16, &elevated).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.job_log_page("job", -1, 16, &elevated).await,
+            Err(StoreError::Forbidden)
+        ));
+        sqlx::query("INSERT INTO organizations(id,name,slug) VALUES('shadow','Shadow','acme')")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store.run_event_page("run", -1, 16, &other).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.job_artifacts("job", &other).await,
+            Err(StoreError::Forbidden)
+        ));
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
@@ -10124,7 +10224,12 @@ mod tests {
         let logs = store.job_logs("cancelled", -1).await?;
         assert_eq!(logs.len(), 1);
         assert_eq!((logs[0].sequence, logs[0].stream.as_str()), (40, "expired"));
-        assert_eq!(store.job_log_page("cancelled", 39, 16).await?, logs);
+        assert_eq!(
+            store
+                .job_log_page("cancelled", 39, 16, &ReplayReader::capture(None)?)
+                .await?,
+            logs
+        );
         assert!(store.job_logs("cancelled", 40).await?.is_empty());
         assert!(matches!(
             store.job_log("cancelled", 39).await,

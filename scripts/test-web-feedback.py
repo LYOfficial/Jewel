@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -206,14 +207,22 @@ def check_vault_receipts(page, dialog, method, select, url):
     add.click()
     dialog.get_by_label(m['addPersonalKey'], exact=True).select_option('generate')
     dialog.get_by_label(m['privateKeyTitle']).fill('delayed-key')
-    page.route(url, lambda r: pending.append((r, r.fetch())), times=1)
-    with page.expect_request(url):
+    # The request event precedes route.fetch(). Signal after the real write
+    # completes; unmounting the picker aborts the browser side of this POST.
+    def hold_receipt(route):
+        assert route.request.method == 'POST'
+        pending.append((route, route.fetch(timeout=15000)))
+        page.evaluate("console.debug('vault-receipt-held')")
+
+    page.route(url, hold_receipt, times=1)
+    with page.expect_console_message(lambda msg: msg.text == 'vault-receipt-held'):
         save.click()
+    expect(save).to_be_disabled()
+    route, response = pending.pop()
+    assert response.status == 201
     method.select_option('password')
     method.select_option('private_key')
     select.select_option(saved['id'])
-    route, response = pending.pop()
-    assert response.status == 201
     route.fulfill(response=response)
     expect(select).to_have_value(saved['id'])
     for row in (saved, response.json()):
@@ -2835,6 +2844,62 @@ def check_review(page, directory, admin):
     print('Deferred PR: missing chunk leaves navigation available, reload recovers the same PR OK')
 
 
+def check_imported_history(page, directory, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    repo = api('repositories', dict(owner='admin', name='archives'), admin, 201)['repository']['id']
+    pr, note = str(uuid4()), str(uuid4())
+    original = 'https://github.com/example/archives/pull/8'
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("""INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch,state)
+                      VALUES(?,?,'Archive','Archived patch','gone','main','merged')""", (pr, repo))
+        db.executemany("""INSERT INTO import_origins(local_id,repository_id,kind,source_id,source_provider,
+                          original_number,source_url,original_login) VALUES(?,?,?,?,'github','8',?,'writer')""",
+                       [(pr, repo, 'pr', '8', original), (note, repo, 'review', '402', original)])
+        db.execute("INSERT INTO import_notes VALUES(?,?,'Archived review',CURRENT_TIMESTAMP,?)",
+                   (note, pr, json.dumps(dict(state='APPROVED', path='src/' + 'x'*120, line=3))))
+    path = 'pull-requests/' + pr + '/history'
+    history = api(path, token=admin)
+    item, = history['items']
+    assert item['id'] == note
+    endpoint = base + '/api/v1/' + path
+    unexpected = []
+
+    def observe(request):
+        if '/pull-requests/'+pr+'/' in request.url and (request.url.endswith('/diff') or request.method != 'GET'):
+            unexpected.append(request.method)
+
+    page.on('request', observe)
+    try:
+        page.set_viewport_size(dict(width=360, height=820))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option('zh-CN')
+        m = messages['zh-CN']
+        retry = page.get_by_role('alert').get_by_role('button', name=m['retry'], exact=True)
+        for i, result in enumerate([dict(history, pr_id=note), dict(history, items=[dict(item, pull_request_id=note)]),
+                                    dict(history, items=[item, item]), dict(history, items=[dict(item, detail='{')])]):
+            page.route(endpoint, lambda route, _request, value=result: route.fulfill(json=value), times=1)
+            with page.expect_response(endpoint):
+                if i:
+                    retry.click()
+                else:
+                    page.goto(base + '/#/pr/' + pr)
+            expect(retry).to_be_visible()
+            expect(page.get_by_text('Archived review', exact=True)).to_have_count(0)
+        retry.click()
+        expect(page.get_by_text('Archived review', exact=True)).to_be_visible()
+        for lang in ('en', 'zh-TW', 'zh-CN'):
+            page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+            labels = messages[lang]
+            expect(page.get_by_role('link', name=labels['viewOriginal'])).to_have_attribute('href', original)
+            expect(page.get_by_text(labels['forReferenceOnlyTheseReviewsDoNot'])).to_be_visible()
+            expect(page.get_by_role('button', name=labels['approveAndMerge'])).to_have_count(0)
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert not unexpected
+    finally:
+        page.remove_listener('request', observe)
+    print('Imported PR: stale history, malformed notes, local retry, trilingual archive and no live diff OK')
+
+
 def check_offline_app(page):
     base = fixture['api'].__globals__['base']
     url = base + '/#/settings'
@@ -2962,6 +3027,7 @@ if __name__ == '__main__':
             check_editor(page, directory, admin)
             check_code_search(page, directory, admin)
             check_review(page, directory, admin)
+            check_imported_history(page, directory, admin)
             check_webhooks(page)
             check_administration(page, directory, admin)
             check_lazy_routes(page)

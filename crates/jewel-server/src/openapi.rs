@@ -144,6 +144,7 @@ fn pull_checks(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         )
         .routes(routes!(workflow_checks::watch::stop))
         .routes(routes!(merge_pool::status))
+        .routes(routes!(imports::history))
         .routes(
             routes!(merge_pool::configuration, merge_pool::confirm)
                 .layer(DefaultBodyLimit::max(32 * 1024)),

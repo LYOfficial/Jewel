@@ -263,6 +263,10 @@ async fn revisions_fence_parallel_edits_old_clients_and_revoked_sessions() -> Re
             .await?;
         assert!(store.list_pulls(Some(&session)).await?.is_empty());
         assert!(matches!(
+            store.import_notes("pr", Some(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
             store.pull_detail("pr", Some(&session)).await,
             Err(StoreError::Forbidden)
         ));
@@ -306,6 +310,14 @@ async fn revisions_fence_parallel_edits_old_clients_and_revoked_sessions() -> Re
         assert!(!store.resolve_merge(&fresh, true, |_| Ok(false)).await?);
         store.revoke_session(&session).await?;
         let replacement = store.issue_password_session("owner", "fixture").await?;
+        assert!(matches!(
+            store.import_notes("pr", Some(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(store
+            .import_notes("pr", Some(&replacement))
+            .await?
+            .is_empty());
         assert!(matches!(
             store.list_pulls(Some(&session)).await,
             Err(StoreError::Forbidden)

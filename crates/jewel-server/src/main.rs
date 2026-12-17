@@ -258,7 +258,6 @@ async fn serve() -> Result<()> {
         .route("/api/v1/import-jobs/{id}", get(imports::report))
         .route("/api/v1/import-jobs/{id}/cancel", post(imports::cancel))
         .route("/api/v1/import-jobs/{id}/events", get(imports::events))
-        .route("/api/v1/pull-requests/{id}/history", get(imports::history))
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/edits/{sequence}", get(run_edit_snapshot))
         .route(

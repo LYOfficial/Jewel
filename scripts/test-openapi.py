@@ -1401,7 +1401,9 @@ def exercise(spec, directory, admin, extra_secrets, password):
     anchor = dict(path='demo.txt', side='source', line=1)
     reviews = pr + '/reviews'
     fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
-    for endpoint in ('pull-requests', pr, reviews, pr + '/diff'):
+    assert call(pr + '/history') == dict(pr_id=pull['id'], items=[])
+    call('pull-requests/missing/history', status=404)
+    for endpoint in ('pull-requests', pr, reviews, pr + '/diff', pr + '/history'):
         req = Request(api.__globals__['base'] + '/api/v1/' + endpoint, headers={'Authorization': 'Bearer ' + admin})
         with urlopen(req, timeout=10) as response:
             assert response.headers['Cache-Control'] == 'private, no-store'

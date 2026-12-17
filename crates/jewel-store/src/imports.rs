@@ -113,8 +113,10 @@ pub struct Publication {
     pub summary: Value,
 }
 
-#[derive(sqlx::FromRow, Serialize)]
+#[derive(sqlx::FromRow, Serialize, utoipa::ToSchema)]
 pub struct HistoricalNote {
+    id: String,
+    pull_request_id: String,
     #[sqlx(flatten)]
     #[serde(flatten)]
     origin: Origin,
@@ -518,7 +520,16 @@ impl Store {
         Ok(summary)
     }
 
-    pub async fn import_notes(&self, pr: &str) -> Result<Vec<HistoricalNote>, StoreError> {
-        Ok(sqlx::query_as("SELECT n.*,a.* FROM import_notes n JOIN import_attribution a ON a.local_id=n.id WHERE pull_request_id=? ORDER BY created_at,n.rowid").bind(pr).fetch_all(&self.pool).await?)
+    pub async fn import_notes(
+        &self,
+        pr: &str,
+        session: Option<&str>,
+    ) -> Result<Vec<HistoricalNote>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::check_pr_reader(&mut tx, pr, session).await?;
+        let notes = sqlx::query_as("SELECT n.*,a.* FROM import_notes n JOIN import_attribution a ON a.local_id=n.id WHERE pull_request_id=? ORDER BY created_at,n.rowid")
+            .bind(pr).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(notes)
     }
 }

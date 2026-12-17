@@ -459,8 +459,17 @@ def exercise(directory, admin):
         assert comments[0] in api(item+'/comments', token=admin)['items']
         assert api('notifications', token=admin)['total'] == 0
         for pull in pulls:
-            api('pull-requests/' + pull['id'], dict(action='close', expected_revision=0), admin, 409, method='PATCH')
-            check = 'pull-requests/' + pull['id'] + '/checks'
+            pr = 'pull-requests/' + pull['id']
+            assert api(pr, token=admin) == pull and pull['edit_revision'] == 0
+            assert api(pr + '/reviews', token=admin) == dict(items=[])
+            assert api(pr + '/merge-pool', token=admin) == dict(pr_id=pull['id'], run_id=None, candidate=None)
+            history = api(pr + '/history', token=admin)
+            assert history['pr_id'] == pull['id'] and history == api(pr + '/history', token=oauth['STATIC'])
+            assert len({n['id'] for n in history['items']}) == len(history['items'])
+            assert all(n['pull_request_id'] == pull['id'] and n['source_provider'] == provider and
+                       n['original_number'] == pull['original_number'] for n in history['items'])
+            api(pr, dict(action='close', expected_revision=0), admin, 409, method='PATCH')
+            check = pr + '/checks'
             api(check, token=admin, status=409)
             api(check, dict(path='.github/workflows/ci.yml', source_oid='1'*40, target_oid='2'*40), admin, 409)
         pr = 'pull-requests/' + next(p['id'] for p in pulls if p['original_number'] == '8')

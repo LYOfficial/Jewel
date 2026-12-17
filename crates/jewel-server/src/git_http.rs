@@ -152,7 +152,7 @@ pub(super) async fn rpc(
         let Some(budget) = data_disk::push_budget(&path).filter(|n| n >= bytes) else {
             return git_error(StatusCode::INSUFFICIENT_STORAGE);
         };
-        Some((budget, hook))
+        Some((budget, hook.as_ref()))
     } else {
         None
     };
@@ -218,7 +218,9 @@ pub(super) async fn rpc(
                     .await
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
             }
-            if !child.wait().await?.success() {
+            let status = child.wait().await?;
+            pushes::Hook::finished(hook).await;
+            if !status.success() {
                 return Err(io::Error::other("Git RPC failed"));
             }
             Ok(())

@@ -515,6 +515,8 @@ def personal_tokens(data, admin, repository, root, http, sha, git):
 
     client(bot['token'], 'clone', '-q', http, 'via-bot', user=spec['username'])
     assert git('-C', 'via-bot', 'rev-parse', 'HEAD').strip() == sha
+    hooks = f'repositories/{repository}/webhooks'
+    receiver = api(hooks, dict(url='https://agent.invalid/hook', events=['push']), admin, 201)['id']
     push('HEAD:' + branch + 'one', 'HEAD:' + branch + 'two')
     for ref in ('refs/heads/main', 'refs/heads/agent/another-run', 'refs/tags/test', 'refs/heads/free',
                 branch.rstrip('/') + '-other/update', branch.replace('build-bot', 'someone') + 'change'):
@@ -533,6 +535,12 @@ def personal_tokens(data, admin, repository, root, http, sha, git):
         assert records and all(e['actor'] == actor and e['token_id'] == bot['item']['id'] for e in records)
         assert sorted(line.split()[-1] for e in records for line in e['updates'].splitlines()) == [branch + s for s in ('one', 'one', 'two', 'two')]
         assert not db.execute('SELECT 1 FROM pending_pushes').fetchall()
+        delivered = [json.loads(payload) for payload, in db.execute('SELECT payload FROM webhook_deliveries WHERE hook=? ORDER BY seq', (receiver,))]
+        assert len(delivered) == 4 and len({item['receipt'] for item in delivered}) == 2
+        for i in (0, 2):
+            assert {item['ref'] for item in delivered[i:i+2]} == {branch+'one', branch+'two'}
+            assert all(item['after'] == ('0'*40 if i else sha.decode()) for item in delivered[i:i+2])
+        api(hooks + '/' + receiver, dict(action='remove'), admin, 204)
     # Delay the locked transaction, after pre-receive. Reissuing the exact
     # same prefix must not let the previous token finish that update.
     locked = hook.parent.parent / 'agent/reference-transaction'
@@ -628,6 +636,8 @@ jobs:
         (root / 'payload.bin').write_bytes(payload)
         git('add', 'payload.bin')
         git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '-qm', 'seed')
+        hook_url = 'repositories/' + repository['id'] + '/webhooks'
+        hook_id = api(hook_url, dict(url='https://push.invalid/receive', events=['push']), admin, 201)['id']
         git('push', remote, 'trunk')
         sha = git('rev-parse', 'HEAD').strip()
         bare = data / 'repos/admin/demo.git'
@@ -644,6 +654,35 @@ jobs:
             item = replacement
         git('-C', bare, 'show-ref', '--verify', '--quiet', target, fail=True)
         git('push', remote, 'HEAD:' + target)
+        git('push', http, 'HEAD:refs/tags/hook-test')
+        git('-C', bare, 'pack-refs', '--all')
+        git('push', http, ':refs/tags/hook-test')
+        # Exercise independent Git success signals, including static automation
+        # without any workflow grant. Only the disposable receiver is altered.
+        post = locked.parent / 'post-receive'
+        original = locked.read_bytes(), post.read_bytes()
+        env['GIT_CONFIG_VALUE_0'] = 'Authorization: Bearer ' + fixture['STATIC']
+        try:
+            post.write_bytes(b'#!/bin/sh\nexit 0\n')
+            git('push', http, 'HEAD:refs/heads/hook-static')
+            post.write_bytes(original[1])
+            locked.write_bytes(original[0].replace(b'exec ', b'[ "$1" = committed ] && exit 0\nexec '))
+            git('push', http, ':refs/heads/hook-static')
+        finally:
+            env['GIT_CONFIG_VALUE_0'] = 'Authorization: Bearer ' + admin
+            locked.write_bytes(original[0])
+            post.write_bytes(original[1])
+        with closing(sqlite3.connect(data / 'jewel.db')) as db:
+            updates = [json.loads(p) for p, in db.execute('SELECT payload FROM webhook_deliveries WHERE hook=? ORDER BY seq', (hook_id,))]
+            assert [u['ref'] for u in updates] == ['refs/heads/trunk', target, 'refs/tags/hook-test', 'refs/tags/hook-test',
+                                                   'refs/heads/hook-static', 'refs/heads/hook-static']
+            for i, u in enumerate(updates):
+                assert (u['before'], u['after']) == ((sha.decode(), '0'*40) if i in (3, 5) else ('0'*40, sha.decode()))
+            assert not db.execute('SELECT 1 FROM pending_pushes').fetchall()
+            assert not db.execute('SELECT 1 FROM webhook_receives').fetchall()
+            api(hook_url + '/' + hook_id, dict(action='remove'), admin, 204)
+            assert not db.execute('SELECT 1 FROM webhook_deliveries').fetchall()
+        print('Webhooks: SSH seed, revoked ref rejection, packed tag deletion, static HTTP and each lost callback OK')
         git('push', remote, ':' + target)
         print('Live Git access: mid-upload sign-out and same-key re-registration after ref lock rejected OK')
         organization_push(data, admin, root, env, http, remote, git)
@@ -848,9 +887,15 @@ jobs:
         with closing(sqlite3.connect(data / 'jewel.db')) as db, db:
             db.execute("INSERT INTO scheduler_leases VALUES('pushes','fixture',datetime('now','+5 minutes'))")
         # One successful and one rejected ref in the same receive-pack.
+        receiver = api(hook_url, dict(url='https://partial.invalid/hook', events=['push']), admin, 201)['id']
         git('push', remote, spec, 'HEAD:refs/heads/main', fail=True)
         with closing(sqlite3.connect(data / 'jewel.db')) as db:
             assert db.execute('SELECT new_oid,done FROM pending_pushes').fetchall() == [(first, 0)]
+            single, = db.execute('SELECT payload FROM webhook_deliveries WHERE hook=?', (receiver,))
+            accepted = json.loads(single[0])
+            assert accepted['ref'] == 'refs/heads/' + branch and accepted['after'] == first
+            assert accepted['receipt'] == db.execute('SELECT receipt FROM pending_pushes').fetchone()[0]
+        api(hook_url + '/' + receiver, dict(action='remove'), admin, 204)
         remote = restart()
         # An unavailable Git tree must retry without pausing the grant or
         # creating jobs from the untrusted pushed definition.

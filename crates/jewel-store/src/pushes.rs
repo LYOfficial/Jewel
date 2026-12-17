@@ -200,14 +200,14 @@ impl Store {
 
     // Capture IDs before starting receive-pack. A later enable or re-enable
     // must not retroactively authorize an in-flight receive.
-    pub async fn push_ids(
+    pub async fn push_watches(
         &self,
         owner: &str,
         name: &str,
         user: &str,
-    ) -> Result<Vec<String>, StoreError> {
-        Ok(sqlx::query_scalar(
-            "SELECT g.id FROM repositories p JOIN push_grants g ON p.id=g.repository_id
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT g.id,g.watch FROM repositories p JOIN push_grants g ON p.id=g.repository_id
             WHERE p.owner=? AND p.name=? AND g.actor=? AND NOT g.paused",
         )
         .bind(owner)
@@ -276,6 +276,9 @@ impl Store {
     }
 
     pub async fn prune_push_receipts(&self) -> Result<u64, StoreError> {
+        sqlx::query("DELETE FROM webhook_receives WHERE expires<=unixepoch()")
+            .execute(&self.pool)
+            .await?;
         Ok(sqlx::query(
             "DELETE FROM pending_pushes WHERE id IN (SELECT id FROM pending_pushes
             WHERE done=1 AND done_at<unixepoch()-2592000 ORDER BY done_at LIMIT 256)",

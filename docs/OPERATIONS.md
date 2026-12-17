@@ -508,6 +508,49 @@ initialize the default branch. Push subsequent work to a topic branch and open
 a PR. An SSH transfer is limited to ten minutes and a 1 GiB input pack. Run
 `python scripts/test-git-ssh.py` after a debug build to exercise both protocols.
 
+## Webhook delivery
+
+In repository settings, a human superadmin can add up to eight [signed
+callbacks](API.md#repository-webhooks) per repository (128 per instance).
+Use an HTTPS session. Back up `JEWEL_MASTER_KEY` separately: it encrypts
+the destination URL and signing secret. The host, event set, delivery IDs,
+ref names, OIDs and state are visible in the database. Keep secrets out of
+ref names. The receiver must be reachable on public TCP 443. Every attempt
+checks all resolved addresses, rejects mixed public/private results, pins
+the first validated address and verifies the original TLS name. Clients do
+not follow redirects or use environment proxies. Send a test after setup;
+204 from the management endpoint only means the test was queued.
+
+The dispatcher rotates among due destinations, with four concurrent attempts,
+60-second leases, a 12-second overall timeout and an 8-second HTTP timeout.
+Non-2xx and transport failures retry after 5, 30, 120 and 600 seconds. Check
+the last HTTP status or error category in the recent deliveries. No response
+body is stored. Failed deliveries stop after five attempts. Removal cannot
+recall a request already sent. Ordinary restarts retain the queue. Offline
+`restore` pauses all hooks and clears pending sends and push reservations;
+review the destination before resuming on the intended host only.
+
+Monitor `jewel_webhook_pending`, `jewel_webhook_failed` and `jewel_webhook_dropped`.
+These gauges cover existing hooks only. Each retains 100 terminal rows and at
+most 1024 pending rows. A full queue counts excess events as dropped without
+blocking other destinations. Investigate sustained backlog and any increase
+in drops. Reconcile missing events from repository and run history; there is
+no automatic backfill or manual redelivery.
+
+PR, review, run and deployment changes enqueue in the transaction that writes
+them. Imported history and internal Git writes do not emit push events.
+For subscribed Git receives, quarantine reserves a receipt before publication.
+At most 256 concurrent reservations are allowed; failures here reject the
+receive. Normal exit releases reservations and interrupted ones expire after
+11 minutes. Git's `committed` and `post-receive` callbacks consume the same
+requested update fingerprints, so either callback can confirm an ordinary
+direct update. Only UTF-8 branch and tag refs of at most 512 bytes with changed
+SHA-1 OIDs qualify. Above 1024 requested updates only `post-receive` is used;
+the first 1024 accepted updates are eligible and excess ones count as dropped.
+A crash or database failure before any positive confirmation can lose a push
+notification. This gap is not measured by the overflow gauge. A later matching
+OID is not proof that a particular writer succeeded.
+
 ## Git push storage and hooks
 
 For browser Bearer sessions, personal Git tokens and SSH keys, Jewel rechecks

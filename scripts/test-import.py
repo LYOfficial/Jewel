@@ -476,7 +476,7 @@ def exercise(directory, admin):
         for table in ['import_queue', 'import_pages', 'import_installs', 'tasks', 'runs', 'jobs', 'reviews', 'deployments',
                       'notification_items', 'check_subscriptions', 'pending_checks', 'workflow_checks',
                       'merge_check_subscriptions', 'merge_check_jobs', 'workflow_dispatches', 'dispatched_jobs',
-                      'workflow_schedules', 'push_grants', 'pending_pushes']:
+                      'workflow_schedules', 'push_grants', 'pending_pushes', 'webhook_deliveries']:
             assert db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0, table
         assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 6
     db.close()

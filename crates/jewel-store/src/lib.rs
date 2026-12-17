@@ -87,6 +87,7 @@ pub use server_rotation::ServerRotation;
 mod schedules;
 mod ssh_keys;
 mod task_runs;
+pub mod webhooks;
 mod workflow_checks;
 pub mod workflow_values;
 pub use reviewer::ReviewClaim;
@@ -419,6 +420,9 @@ pub struct ActivityCounts {
     pub unconfirmed_pushes: i64,
     pub retrying_pushes: i64,
     pub unresolved_pushes: i64,
+    pub webhook_pending: i64,
+    pub webhook_failed: i64,
+    pub webhook_dropped: i64,
     pub deployments: i64,
     pub retrying_releases: i64,
     pub stalled_releases: i64,
@@ -1105,6 +1109,11 @@ impl Store {
             INSERT INTO audit_log(event) VALUES(json_object('kind','job.timed_out','run_id',NEW.run_id,'job_id',NEW.id,'attempt',NEW.attempts,'reason',NEW.error)); END")
             .execute(&pool).await?;
         sqlx::query("DELETE FROM job_tokens WHERE expires_at <= CURRENT_TIMESTAMP OR job_id IN (SELECT id FROM jobs WHERE state <> 'running')").execute(&pool).await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::raw_sql(include_str!("webhooks.sql"))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(Self {
             pool,
             password_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
@@ -1141,6 +1150,7 @@ impl Store {
             return Ok(false);
         }
         for (table, column, query) in [
+            ("webhooks", "sealed", "SELECT 'webhook:'||repository_id||':'||id||':'||host, sealed FROM webhooks LIMIT 1"),
             ("server_keys", "ciphertext", "SELECT 'server-key:'||server_id, ciphertext FROM server_keys LIMIT 1"),
             ("server_rotations", "other_key", "SELECT 'server-key:'||server_id, other_key FROM server_rotations LIMIT 1"),
             ("personal_ssh_keys", "ciphertext", "SELECT 'personal-ssh:'||user_id||':'||id, ciphertext FROM personal_ssh_keys LIMIT 1"),
@@ -1191,6 +1201,9 @@ impl Store {
              CROSS JOIN (SELECT count(*) pending_pushes, count(*) FILTER (WHERE confirmed=0) unconfirmed_pushes,
                          count(*) FILTER (WHERE failures>0) retrying_pushes FROM pending_pushes WHERE done=0)
              CROSS JOIN (SELECT count(*) unresolved_pushes FROM pending_pushes WHERE done=1 AND confirmed=0 AND unresolved=1)
+             CROSS JOIN (SELECT count(*) FILTER (WHERE state='pending') webhook_pending,
+                         count(*) FILTER (WHERE state='failed') webhook_failed FROM webhook_deliveries)
+             CROSS JOIN (SELECT coalesce(sum(dropped),0) webhook_dropped FROM webhooks)
              CROSS JOIN (SELECT count(*) deployments, count(*) FILTER (WHERE state='succeeded') succeeded,
                          count(*) FILTER (WHERE state IN ('succeeded','failed','rolled_back')) finished FROM deployments)
              CROSS JOIN (SELECT count(*) retrying_releases, count(*) FILTER (WHERE alerted) stalled_releases FROM release_retries)
@@ -5833,6 +5846,177 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhook_receives_are_bounded_and_consume_only_accepted_updates(
+    ) -> Result<(), StoreError> {
+        use webhooks::{Event, PushBatch};
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='owner'")
+            .execute(store.pool())
+            .await?;
+        let key = MasterKey::generate();
+        let hook = with_request_actor(
+            "owner".into(),
+            store.add_webhook(
+                &session,
+                "repo",
+                "example.org",
+                "https://example.org/",
+                vec![Event::Push],
+                &key,
+            ),
+        )
+        .await?;
+        let ids = serde_json::json!([hook.id]).to_string();
+        let batch = |range: std::ops::Range<usize>| {
+            let mut batch = PushBatch::default();
+            for i in range {
+                batch.add(&format!("refs/tags/t{i}"), &"0".repeat(40), &"a".repeat(40));
+            }
+            batch
+        };
+        let receipt = uuid::Uuid::now_v7();
+        batch(0..3).reserve(&path, receipt).await?;
+        batch(3..4).confirm(&path, &ids, receipt, false).await?;
+        assert_eq!(store.activity_counts().await?.webhook_pending, 0);
+        sqlx::query("CREATE TRIGGER fail_delivery BEFORE INSERT ON webhook_deliveries BEGIN SELECT RAISE(ABORT,'fixture'); END").execute(store.pool()).await?;
+        assert!(batch(0..1)
+            .confirm(&path, &ids, receipt, false)
+            .await
+            .is_err());
+        sqlx::query("DROP TRIGGER fail_delivery")
+            .execute(store.pool())
+            .await?;
+        batch(0..1).confirm(&path, &ids, receipt, false).await?;
+        assert_eq!(store.activity_counts().await?.webhook_pending, 1);
+        batch(0..2).confirm(&path, &ids, receipt, true).await?;
+        batch(0..3).confirm(&path, &ids, receipt, true).await?;
+        assert_eq!(store.activity_counts().await?.webhook_pending, 2);
+        let large = uuid::Uuid::now_v7();
+        batch(0..1030).reserve(&path, large).await?;
+        batch(1..2).confirm(&path, &ids, large, false).await?;
+        assert_eq!(store.activity_counts().await?.webhook_pending, 2);
+        batch(1..1030).confirm(&path, &ids, large, true).await?;
+        batch(1..1030).confirm(&path, &ids, large, true).await?;
+        let stats = store.activity_counts().await?;
+        assert_eq!((stats.webhook_pending, stats.webhook_dropped), (1024, 7));
+        let lost = uuid::Uuid::now_v7();
+        batch(0..1).reserve(&path, lost).await?;
+        sqlx::query("UPDATE webhook_receives SET expires=0")
+            .execute(store.pool())
+            .await?;
+        store.prune_push_receipts().await?;
+        batch(0..1).confirm(&path, &ids, lost, true).await?;
+        assert_eq!(store.activity_counts().await?.webhook_dropped, 7);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM webhook_receives")
+                .fetch_one(store.pool())
+                .await?,
+            0
+        );
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn webhook_transactions_leases_retries_and_bounds() -> Result<(), StoreError> {
+        use webhooks::Event;
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        let key = MasterKey::generate();
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='owner'")
+            .execute(store.pool())
+            .await?;
+        store.create_run("r", "task").await?;
+        unprobed_worker(&store, "target", 1).await;
+        with_request_actor("owner".into(),async {
+            let add=||store.add_webhook(&session,"repo","example.org","https://example.org/hook",
+                vec![Event::Deploy,Event::Pr,Event::Review],&key);
+            let first=add().await?;
+            sqlx::raw_sql("INSERT INTO import_origins(local_id,repository_id,kind,source_id,source_provider,original_number,source_url,original_login)
+                VALUES('foreign','repo','pr','42','github','42','https://example.org/42','someone');
+                INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch) VALUES('foreign','repo','title','body','topic','main');
+                UPDATE pull_requests SET state='closed' WHERE id='foreign';
+                INSERT INTO reviews(id,pull_request_id,reviewer,decision,body) VALUES('note','foreign','someone','comment','private');")
+                .execute(store.pool()).await?;
+            let mut tx=store.pool().begin().await?;
+            sqlx::query("INSERT INTO deployments(id,run_id,server_id,revision,state,health) VALUES('d','r','target','head','queued','private')")
+                .execute(&mut *tx).await?;
+            tx.rollback().await?;
+            assert!(store.due_webhook().await?.is_none());
+            sqlx::query("INSERT INTO deployments(id,run_id,server_id,revision,state,health) VALUES('d','r','target','head','queued','private')")
+                .execute(store.pool()).await?;
+            let (a,b)=tokio::try_join!(store.due_webhook(),store.due_webhook())?;
+            assert_ne!(a.is_some(),b.is_some());
+            let stale=a.or(b).unwrap();
+            assert_eq!(stale.event,"deploy");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&stale.payload).unwrap(),serde_json::json!({"id":"d","run_id":"r","state":"queued"}));
+            assert_eq!(stale.destination(&key)?.1,first.secret);
+            assert!(stale.destination(&MasterKey::generate()).is_err());
+            store.finish_webhook(&stale,Err("timeout")).await?;
+            assert!(!store.webhook_active(&stale).await?);
+            store.finish_webhook(&stale,Ok(204)).await?;
+            let delay=|| sqlx::query_scalar::<_,i64>("SELECT due-unixepoch() FROM webhook_deliveries").fetch_one(store.pool());
+            assert!((4..=5).contains(&delay().await?));
+            for attempt in 2..=5 {
+                sqlx::query("UPDATE webhook_deliveries SET due=0").execute(store.pool()).await?;
+                store.finish_webhook(&stale,Ok(204)).await?;
+                let claim=store.due_webhook().await?.unwrap();
+                assert_eq!((claim.id.as_str(),claim.attempts),(stale.id.as_str(),attempt));
+                store.finish_webhook(&stale,Ok(204)).await?;
+                assert!(store.webhook_active(&claim).await?);
+                store.finish_webhook(&claim,Ok(503)).await?;
+                let expected = [30,120,600,0][(attempt-2) as usize];
+                assert!((expected-1..=expected).contains(&delay().await?));
+                assert!(store.due_webhook().await?.is_none());
+            }
+            let rows=store.webhooks(&session,"repo").await?;
+            let row=&rows[0].recent[0];
+            assert_eq!((row.state.as_str(),row.attempts,row.status),("failed",5,Some(503)));
+            sqlx::query("UPDATE deployments SET state='succeeded' WHERE id='d'").execute(store.pool()).await?;
+            let next=store.due_webhook().await?.unwrap();
+            assert!(next.payload.contains("succeeded"));
+            store.finish_webhook(&next,Ok(204)).await?;
+            store.webhook_action(&session,"repo",&first.id,"test").await?;
+            sqlx::query("UPDATE webhook_deliveries SET attempts=4 WHERE event='ping'")
+                .execute(store.pool()).await?;
+            let last=store.due_webhook().await?.unwrap();
+            assert_eq!(last.attempts,5);
+            sqlx::query("UPDATE webhook_deliveries SET due=0 WHERE event='ping'")
+                .execute(store.pool()).await?;
+            store.finish_webhook(&last,Ok(204)).await?;
+            assert!(store.due_webhook().await?.is_none());
+            let rows=store.webhooks(&session,"repo").await?;
+            let interrupted=&rows[0].recent[0];
+            assert_eq!((interrupted.state.as_str(),interrupted.attempts,interrupted.error.as_deref()),
+                       ("failed",5,Some("interrupted")));
+            sqlx::raw_sql("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+                INSERT INTO webhook_deliveries(hook,event,payload) SELECT id,'deploy','{}' FROM webhooks,n;")
+                .execute(store.pool()).await?;
+            let second=add().await?;
+            sqlx::query("UPDATE deployments SET state='rolled_back' WHERE id='d'").execute(store.pool()).await?;
+            let rows=store.webhooks(&session,"repo").await?;
+            assert_eq!((rows[0].pending,rows[1].pending,rows[1].dropped),(1,1024,1));
+            assert_eq!(rows[1].recent.len(),20);
+            let stats=store.activity_counts().await?;
+            assert_eq!((stats.webhook_pending,stats.webhook_failed,stats.webhook_dropped),(1025,2,1));
+            let claimed=store.due_webhook().await?.unwrap();
+            assert_eq!(claimed.hook,second.id);
+            sqlx::query("UPDATE webhook_deliveries SET state='delivered' WHERE hook=? AND state='pending'")
+                .bind(&first.id).execute(store.pool()).await?;
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM webhook_deliveries WHERE hook=?")
+                .bind(&first.id).fetch_one(store.pool()).await?,100);
+            store.webhook_action(&session,"repo",&second.id,"remove").await?;
+            assert!(!store.webhook_active(&claimed).await?);
+            store.revoke_session(&session).await?;
+            assert!(matches!(store.webhook_action(&session,"repo",&first.id,"remove").await,Err(StoreError::Forbidden)));
+            Ok::<_,StoreError>(())
+        }).await?;
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn deployment_pages_keep_totals_and_stable_time_ties() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         store.create_run("r", "task").await?;
@@ -8484,9 +8668,10 @@ mod tests {
             store.enable_push("run", "main", &rev, "ci.yml", &digest, "topic"),
         )
         .await?;
-        assert!(store.push_ids("acme", "api", "other").await?.is_empty());
-        let ids = store.push_ids("acme", "api", "admin").await?;
-        assert_eq!(ids, [grant.id]);
+        assert!(store.push_watches("acme", "api", "other").await?.is_empty());
+        let watches = store.push_watches("acme", "api", "admin").await?;
+        assert_eq!(watches, [(grant.id, "topic".to_owned())]);
+        let ids = [watches[0].0.clone()];
         let updates = std::collections::HashMap::from([("topic".to_owned(), (rev, tip.clone()))]);
         let receive = async |receipt: &str| {
             record(&path, &ids, receipt, "http", &updates, Phase::Prepared).await?;

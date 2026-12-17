@@ -25,7 +25,7 @@ document does not grant access to the operations it describes.
 The Forge subset covers password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
-merge, repository model selection and basic task and run operations.
+merge, webhooks, repository model selection and basic task and run operations.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport, live events, job execution, server management
 and delivery, are described separately below. Error bodies vary by endpoint;
@@ -34,6 +34,59 @@ check HTTP status and content type before decoding them.
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
 document and exercise each documented operation against a disposable instance.
+
+### Repository webhooks
+
+Use a human superadmin session. The base path is
+`/api/v1/repositories/{id}/webhooks` with the repository ID, not its name.
+Requests are limited to 4096 bytes. An automation or Git token cannot manage
+subscriptions.
+
+- `POST` with `{"url":"https://receiver.example.org/jewel","events":["push","pr","review","run","deploy"]}`
+  returns 201 `{id,secret}`. Choose a nonempty subset without duplicates.
+  The canonical HTTPS URL must use a DNS hostname, no explicit port, credentials,
+  query or fragment, and at most 1024 ASCII bytes. Save the secret immediately.
+  Creation does not contact the destination. Missing master key: 503.
+- `GET` returns `{items:[{id,host,events,paused,dropped,created_at,pending,recent}]}`.
+  The newest 20 deliveries per hook have `id,event,created_at,state,attempts,status,error`.
+  State is `pending`, `delivered` or `failed`. Neither path nor secret is returned.
+- `POST /{hook}` with `{"action":"test"}` queues a signed `ping`; `resume`
+  enables future deliveries after restore; `remove` cancels queued work and
+  deletes history. Success: 204. A pending ping, full queue, subscription
+  limit or incompatible state returns 409 `webhook_conflict`. To change a URL,
+  event set or key, replace the subscription.
+
+Jewel sends an HTTPS JSON POST with `id`, `repository_id`, `created_at` (UTC),
+`event` and `data`. Verify `X-Jewel-Signature-256` against the **raw body**
+using the literal 64-character secret, without hex decoding it. For example:
+
+```python
+import hmac
+import json
+
+def verify(secret, headers, raw_body):
+    digest = hmac.digest(secret.encode('ascii'), raw_body, 'sha256').hex()
+    if not hmac.compare_digest('sha256=' + digest, headers['X-Jewel-Signature-256']):
+        raise ValueError('signature mismatch')
+    event = json.loads(raw_body)
+    if (event['id'], event['event']) != (headers['X-Jewel-Delivery'], headers['X-Jewel-Event']):
+        raise ValueError('header mismatch')
+    return event
+```
+
+| Event | `data` | Trigger |
+|---|---|---|
+| `push` | `receipt,ref,before,after` | Successful Smart HTTP or SSH branch or tag update; a zero OID denotes creation or deletion. One receipt groups refs from one push. |
+| `pr` | `id,action,state` | Local PR `created` or `updated` (state, title or body changed). |
+| `review` | `id,pr_id,decision` | Review added to a local PR. |
+| `run` | `id,state` | Run created or changed state. |
+| `deploy` | `id,run_id,state` | Deployment created or changed state. |
+| `ping` | `{}` | Explicit test only. |
+
+Check the signed repository ID and event before processing. Persist the signed
+delivery ID with the receiver's work and return 2xx for duplicates. Retries
+use the same ID; concurrent deliveries can arrive out of order. See
+[operational limits and recovery](OPERATIONS.md#webhook-delivery).
 
 ### Git credentials and repository writes
 

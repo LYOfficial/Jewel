@@ -248,6 +248,7 @@ pub async fn restore(input: &Path) -> Result<()> {
     let repos = Store::offline_snapshot(&snapshot, None).await?;
     verify_repos(&stage.0, &repos)?;
     Store::preflight_migrations(&snapshot).await?;
+    Store::pause_restored_webhooks(&snapshot).await?;
     // Fail closed across the activation renames, including after an abrupt exit.
     let marker = root.join(RESTORE);
     File::create_new(&marker)?.sync_all()?;

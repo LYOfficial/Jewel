@@ -33,6 +33,11 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(server_access::roster, server_access::set_role))
         .routes(routes!(list_repositories, create_repository))
         .routes(
+            routes!(webhooks::list_webhooks, webhooks::add_webhook)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .routes(routes!(webhooks::webhook_action).layer(DefaultBodyLimit::max(4096)))
+        .routes(
             routes!(server_access::set_repository_visibility).layer(DefaultBodyLimit::max(4096)),
         )
         .routes(

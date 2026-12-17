@@ -81,6 +81,7 @@ mod schedules;
 mod server_access;
 mod server_revocation;
 mod server_rotation;
+mod webhooks;
 mod workflow_checks;
 mod workflow_dispatch;
 mod workflow_values;
@@ -486,6 +487,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(workflow_checks::watch::scheduler(store.clone()));
     tokio::spawn(schedules::scheduler(store.clone()));
     tokio::spawn(pushes::scheduler(store.clone()));
+    tokio::spawn(webhooks::scheduler(store.clone()));
     tokio::spawn(releases::scheduler(store.clone(), relay_rate, proxy));
     let retention = config::get().relay.archive_retention_days;
     if retention != 0 {
@@ -1179,15 +1181,16 @@ async fn git_dispatch(
     };
     let hook = if command != "receive-pack" {
         None
-    } else if grant.is_some_and(|token| token.agent_prefix.is_some()) {
-        Some(pushes::Hook::agent())
-    } else if let Some(actor) = grant.map(|g| &g.user_id) {
-        match pushes::Hook::load(&store, &owner, &repo, actor, "http").await {
+    } else {
+        let (actor, transport) = match grant {
+            None => ("", "static"),
+            Some(g) if g.agent_prefix.is_some() => (g.user_id.as_str(), "agent"),
+            Some(g) => (g.user_id.as_str(), "http"),
+        };
+        match pushes::Hook::load(&store, &owner, &repo, actor, transport).await {
             Ok(hook) => Some(hook),
             Err(_) => return git_error(StatusCode::INTERNAL_SERVER_ERROR),
         }
-    } else {
-        None
     };
     git_http::rpc(
         path,

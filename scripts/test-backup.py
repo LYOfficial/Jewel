@@ -108,7 +108,7 @@ def exercise(root):
         doctor()
         wrong = base64.b64encode(secrets.token_bytes(32)).decode()
         doctor(master_check, JEWEL_MASTER_KEY=wrong)
-        api('repositories', dict(owner='admin', name='demo'), token, 201)
+        repo_id = api('repositories', dict(owner='admin', name='demo'), token, 201)['repository']['id']
         api('repositories', dict(owner='admin', name='empty'), token, 201)
         work = root / 'work'
         work.mkdir()
@@ -127,12 +127,18 @@ def exercise(root):
         credentials = dict(line.split('=', 1) for line in (data / 'bootstrap-admin.txt').read_text().splitlines())
         admin = api('auth/login', credentials)['token']
         api('auth/change-password', dict(username='admin', password=secrets.token_hex(24)), admin)
+        hooks = f'repositories/{repo_id}/webhooks'
+        hook = api(hooks, dict(url='https://backup.invalid/notify', events=['run', 'pr']), admin, 201)['id']
         vault = 'admin/workflow-values/instance'
         metadata = api(vault, dict(kind='secret', name='BACKUP_CHECK', value=workflow_secret), admin)
         assert set(metadata) == {'kind', 'scope', 'name', 'revision', 'updated_at'}
         doctor()
         with closing(sqlite3.connect(data / 'jewel.db')) as db:
             with db:
+                db.execute("UPDATE webhooks SET host='wrong.invalid'")
+            doctor(master_check)
+            with db:
+                db.execute("UPDATE webhooks SET host='backup.invalid'")
                 db.execute("UPDATE workflow_values SET name='SWAPPED'")
             doctor(master_check)
             with db:
@@ -257,11 +263,18 @@ def exercise(root):
     git('update-ref', pin, target, linear)
     cli('serve', error='reconcile interrupted PR merges')
     git('update-ref', pin, linear, target)
-    for _ in range(2):
+    for restart in range(2):
         server = serve()
         try:
             assert api(f'runs/{run}/events', token=token) == history
             assert api(vault, token=admin) == dict(items=[metadata])
+            restored_hook, = api(hooks, token=admin)['items']
+            assert restored_hook['id'] == hook and not restored_hook['pending'] and not restored_hook['recent']
+            assert restored_hook['paused'] == (restart == 0)
+            if restart == 0:
+                api(hooks + '/' + hook, dict(action='test'), admin, 409)
+                api(hooks + '/' + hook, dict(action='resume'), admin, 204)
+                assert not api(hooks, token=admin)['items'][0]['paused']
             assert api(f'runs/{run}', token=token)['state'] == 'Paused'
             assert len(api('repositories', token=token)['items']) == 2
             assert api(path, token=admin)['state'] == 'merged'

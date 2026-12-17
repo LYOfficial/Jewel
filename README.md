@@ -30,6 +30,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 
 - **自托管、轻量**:Rust 单二进制,Docker Compose 一键部署
 - **接口文档**：运行 `jewel-server openapi` 可离线导出仓库、议题、审校及任务等接口的 [OpenAPI 3.1 规范](docs/API.md#openapi)，也可登录后下载
+- **[事件回调](docs/API.md#repository-webhooks)**：超级管理员可在仓库设置中订阅代码推送、拉取请求、审校、运行和部署事件，发送签名测试通知并查看投递与重试记录
 - **Git 托管**：支持 Smart HTTP 和[可选的 Git SSH](docs/OPERATIONS.md#git-over-ssh)，在个人设置管理[单仓库 Git 令牌](docs/OPERATIONS.md#personal-git-tokens)和 Ed25519 公钥
 - **仓库访问**：登录后可浏览本人及获授权的组织仓库，搜索公开和内部仓库的代码。网页按 Git 权限提供只读视图或分支编辑
 - **首次提交**：可在空仓库[直接新建文件并提交](docs/OPERATIONS.md#first-commit-in-the-browser)，支持一次创建多个文件；首次提交后默认分支受保护

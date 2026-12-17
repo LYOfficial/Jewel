@@ -18,6 +18,8 @@ Superadmins can issue [external agent Git tokens](docs/OPERATIONS.md#external-ag
 
 Export the [OpenAPI 3.1 document](docs/API.md#openapi) for repositories, issues, reviews and other Forge operations with `jewel-server openapi`, or download it using an authenticated session.
 
+Superadmins can configure [signed HTTPS webhooks](docs/API.md#repository-webhooks) in repository settings for Git pushes, pull requests, reviews, runs and deployments. Send a test and inspect delivery attempts and retries there.
+
 Signed-in members can browse their own repositories, authorized organization repositories, and public and internal code. The web editor and personal Git token options follow Git read and push permissions.
 
 Writers can [create the first commit in the browser](docs/OPERATIONS.md#first-commit-in-the-browser) with one or more files. The default branch is protected from subsequent direct edits.

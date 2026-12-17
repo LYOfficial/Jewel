@@ -181,7 +181,7 @@ impl Drop for Seed {
 pub async fn pack(
     repo: &FsPath,
     command: &str,
-    receive: Option<(u64, Option<pushes::Hook>)>,
+    receive: Option<(u64, Option<&pushes::Hook>)>,
 ) -> Result<(TokioCommand, Option<Seed>)> {
     let mut guard = None;
     let mut git = TokioCommand::new("git");
@@ -406,7 +406,7 @@ impl server::Handler for Client {
             let Ok(hook) = pushes::Hook::load(&self.store, owner, name, user, "ssh").await else {
                 return session.channel_failure(id);
             };
-            Some((budget, Some(hook)))
+            Some((budget, hook))
         } else {
             None
         };
@@ -418,7 +418,8 @@ impl server::Handler for Client {
         self.task = Some(AbortOnDrop(tokio::spawn(async move {
             let (mut rx, tx) = channel.split();
             let work = async {
-                let (mut process, _guard) = pack(&repo, cmd, receive).await?;
+                let policy = receive.as_ref().map(|(budget, hook)| (*budget, Some(hook)));
+                let (mut process, _guard) = pack(&repo, cmd, policy).await?;
                 if cmd == "receive-pack" {
                     process.env("JEWEL_RECEIVE_TOKEN_PIN", serde_json::to_string(&grant)?);
                 }
@@ -444,16 +445,17 @@ impl server::Handler for Client {
                     }
                     Ok::<_, anyhow::Error>(())
                 };
-                let receive = async {
+                let output = async {
                     tokio::io::copy(&mut stdout, &mut writer).await?;
                     writer.flush().await?;
                     child.wait().await
                 };
-                tokio::pin!(receive);
+                tokio::pin!(output);
                 let status = tokio::select! {
-                    done=&mut receive => done?,
-                    sent=send => {sent?;receive.await?}
+                    done=&mut output => done?,
+                    sent=send => {sent?;output.await?}
                 };
+                pushes::Hook::finished(receive.map(|(_, hook)| hook)).await;
                 Ok::<_, anyhow::Error>(status.success())
             };
             let success = matches!(timeout(Duration::from_secs(600), work).await, Ok(Ok(true)));

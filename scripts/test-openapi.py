@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import sqlite3
 import subprocess
 import tempfile
 from urllib.parse import urlsplit
@@ -86,8 +87,6 @@ def exercise(spec, directory, admin):
     api('openapi.json', token=alice, status=403)
     call('auth/change-password', dict(username='alice', password=secrets.token_hex(20)), token=alice)
     assert api('openapi.json', token=alice) == spec
-    call('auth/logout', method='POST', token=alice, status=204)
-    api('openapi.json', token=alice, status=401)
     identity = dict(username='author', display_name='Author')
     call('users', identity, 201)
     call('users', identity)
@@ -104,6 +103,28 @@ def exercise(spec, directory, admin):
     roster = call(members, role)
     call(members, role, 409)
     call(prefix + '/visibility', dict(visibility='internal', expected_revision=roster['revision']))
+    hooks = prefix + '/webhooks'
+    for url in ['http://example.org/', 'https://127.1/', 'https://[::1]/', 'https://x.localhost/',
+                'https://a:b@example.org/', 'https://example.org:9000/', 'https://example.org/?secret',
+                'https://example.org/#part', 'https://example.org/a/../b']:
+        call(hooks, dict(url=url, events=['pr']), 400)
+    api(hooks, token=fixture['STATIC'], status=403)
+    api(hooks, token=alice, status=403)
+    call('auth/logout', method='POST', token=alice, status=204)
+    api('openapi.json', token=alice, status=401)
+    target = 'https://hooks.invalid/' + secrets.token_hex(24)
+    subscription = dict(url=target, events=['pr', 'review', 'deploy', 'push', 'run'])
+    api(hooks, dict(subscription, secret='caller-supplied'), admin, 422)
+    api(hooks, dict(subscription, events=['other']), admin, 422)
+    for invalid in [[], ['run', 'run']]:
+        api(hooks, dict(subscription, events=invalid), admin, 400)
+    hook = call(hooks, subscription, 201)
+    assert re.fullmatch('[a-f0-9]{64}', hook['secret'])
+    action = hooks + '/' + hook['id']
+    call(action, dict(action='test'), 204)
+    call(action, dict(action='test'), 409)
+    call(action, dict(action='resume'), 409)
+    api(action, dict(action='remove'), fixture['STATIC'], 403)
 
     key = directory / 'contract-key'
     subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True, timeout=10)
@@ -229,9 +250,25 @@ def exercise(spec, directory, admin):
     call('runs')
     call('runs/' + run['id'])
     call('runs/' + run['id'] + '/models')
+    result, = call(hooks)['items']
+    assert result['id'] == hook['id'] and result['host'] == 'hooks.invalid'
+    assert set(result['events']) == set(subscription['events']) and not result['paused']
+    assert {'run', 'review', 'pr'} <= {row['event'] for row in result['recent']}
+    db = sqlite3.connect(directory / 'jewel.db')
+    try:
+        rows = list(db.execute('SELECT event,payload FROM webhook_deliveries ORDER BY seq'))
+        assert rows[0] == ('ping', '{}') and sum(json.loads(p).get('id') == run['id'] for _, p in rows) == 1
+        assert all('body' not in json.loads(p) and 'suggestion' not in json.loads(p) for _, p in rows)
+        assert not any(v in json.dumps(result) or any(v.encode() in f.read_bytes() for f in directory.glob('jewel.db*'))
+                       for v in [hook['secret'], target.split('/')[-1]])
+    finally:
+        db.close()
+    call(action, dict(action='remove'), 204)
+    call(action, dict(action='test'), 404)
+    assert not call(hooks)['items']
     for route, size, method in [(code + 'search', 8192, 'POST'), (code + 'tags', 32768, 'POST'),
                                 (code + 'new-file', 8192, 'POST'), (members, 4096, 'POST'),
-                                 (prefix + '/visibility', 4096, 'POST'),
+                                 (prefix + '/visibility', 4096, 'POST'), (hooks, 4096, 'POST'),
                                 (pr, 640 * 1024, 'PATCH'), (pr + '/merge', 4096, 'POST')]:
         api(route, dict(payload='x' * size), admin, 413, method=method)
     # The outer limit rejects Content-Length before reading any body. Sending

@@ -229,6 +229,48 @@ def check_engine(page, admin):
     print('Docker storage: old node, zero vs unknown, three locales, mobile preview and stale confirmation OK')
 
 
+def check_webhooks(page):
+    base = fixture['api'].__globals__['base']
+    page.set_viewport_size(dict(width=360, height=800))
+    page.goto(base + '/#/r/admin~review/settings')
+    card = page.locator('#repo-hooks')
+    field = card.locator('input[type=url]')
+    field.fill('http://127.0.0.1/')
+    card.locator('form button').click()
+    for lang, catalog in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        expect(card.get_by_role('alert')).to_have_text(catalog['hooksHelp'])
+        expect(field).to_have_value('http://127.0.0.1/')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    m = messages['zh-CN']
+    field.fill('https://receiver.invalid/secret-path')
+    card.get_by_role('checkbox', name=m['reviews']).check()
+    card.locator('form button').click()
+    key = card.locator('[role=status] code')
+    expect(key).to_be_visible()
+    secret = key.inner_text()
+    assert len(secret) == 64 and 'secret-path' not in card.inner_text()
+    card.get_by_role('button', name=m['close'], exact=True).click()
+    card.get_by_role('button', name=m['hooksTest']).click()
+    card.locator('summary').click()
+    expect(card.locator('details code')).to_have_count(1)
+    for lang, catalog in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        expect(card.locator('summary')).to_have_text(catalog['hooksHistory'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.reload()
+    expect(card.get_by_text('receiver.invalid', exact=True)).to_be_visible()
+    assert secret not in card.inner_text() and not page.evaluate('s=>JSON.stringify([localStorage,sessionStorage]).includes(s)', secret)
+    remove = card.get_by_role('button', name=m['remove'], exact=True)
+    page.once('dialog', lambda d: d.dismiss())
+    remove.click()
+    page.once('dialog', lambda d: d.accept())
+    remove.click()
+    expect(field).to_be_enabled()
+    expect(card.locator('article')).to_have_count(0)
+    print('Webhooks: three locales at 360px, rejected destination, one-time key, signed ping queue and removal OK')
+
+
 def check_lazy_routes(page):
     base = fixture['api'].__globals__['base']
     m = messages['zh-CN']
@@ -2094,6 +2136,7 @@ if __name__ == '__main__':
             check_editor(page, directory, admin)
             check_code_search(page, directory, admin)
             check_review(page, directory, admin)
+            check_webhooks(page)
             check_lazy_routes(page)
             check_offline_app(page)
             check_logout(page, admin)

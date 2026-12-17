@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ApiError, asError, MessageError, useFeedback, useLanguage } from "../i18n";
+import { useCallback, useState, type FormEvent } from "react";
+import { ApiError, MessageError, useFeedback, useLanguage } from "../i18n";
 import type { Api, DataState, ModelSelection, Repository } from "./JewelApp";
+import { type Bindings, sameModels, validBindings, validProfile } from "./modelBindings";
 import { CardHead, Empty, Field } from "./RunShared";
 import Webhooks from "./Webhooks";
 import { useResource } from "./useResource";
@@ -182,60 +183,114 @@ function PathPolicyEditor({ endpoint, api }: { endpoint: string; api: Api }) {
     </form>
   );
 }
+type Catalog = { items: DataState["models"] };
+function validCatalog(value: Catalog) {
+  return (
+    Array.isArray(value?.items) &&
+    new Set(value.items.map((m) => m?.id)).size === value.items.length &&
+    value.items.every((m) =>
+      [m?.id, m?.name, m?.scope, m?.model, m?.protocol, m?.harness].every((s) => typeof s === "string" && !!s.trim()),
+    )
+  );
+}
+
 export default function RepoSettings({
   repo,
   data,
   api,
 }: {
   repo: Repository;
-  data: Pick<DataState, "models" | "identity" | "organizations">;
+  data: Pick<DataState, "identity" | "organizations">;
   api: Api;
 }) {
   const { tr } = useLanguage();
   const endpoint = `/api/v1/repositories/${repo.owner}/${repo.name}/models`;
-  const [coder, setCoder] = useState("");
-  const [reviewer, setReviewer] = useState("");
-  const [busy, setBusy] = useState(true);
-  const [ready, setReady] = useState(false);
+  const [draft, edit] = useState<{ coder: string; reviewer: string }>();
+  const [busy, setBusy] = useState(false);
+  const [compare, setCompare] = useState<ModelSelection[]>();
+  const [receipt, setReceipt] = useState<Bindings>();
   const [attempt, retry] = useState(0);
   const admin = !!data.identity?.is_superadmin;
-  const [saved, setSaved] = useState(false);
   const [error, setError] = useFeedback();
+  const validate = useCallback((value: Bindings) => validBindings(value, repo.id), [repo.id]);
+  const snapshot = useResource(api, endpoint, attempt, 15000, validate);
+  // Refresh candidates too: a Harness can change independently of a binding.
+  const catalog = useResource(api, "/api/v1/models", attempt, 15000, validCatalog);
+  const current = receipt ?? snapshot.value;
+  const coder = draft?.coder ?? current?.items[0]?.model_id ?? "";
+  const reviewer = draft?.reviewer ?? current?.items[1]?.model_id ?? "";
   const scopes = ["instance", `repository:${repo.owner}/${repo.name}`];
   if (data.organizations.some((o) => o.slug === repo.owner)) scopes.push(`organization:${repo.owner}`);
-  const eligible = data.models.filter(
+  const eligible = (catalog.value?.items ?? []).filter(
     (m) => scopes.includes(m.scope) && ["openai_compatible", "anthropic"].includes(m.protocol),
   );
-  useEffect(() => {
-    const controller = new AbortController();
-    void api<{ items: ModelSelection[] }>(endpoint, {
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-    })
-      .then(({ items }) => {
-        if (controller.signal.aborted) return;
-        setCoder(items.find((m) => m.role === "coder")?.model_id ?? "");
-        setReviewer(items.find((m) => m.role === "reviewer")?.model_id ?? "");
-        setReady(true);
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setError(asError(e));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setBusy(false);
-      });
-    return () => controller.abort();
-  }, [api, endpoint, attempt]);
+  const mismatch =
+    catalog.value &&
+    current?.items.some(
+      (m) =>
+        !eligible.some(
+          (p) => m.model_id === p.id && m.model === p.model && m.protocol === p.protocol && m.harness === p.harness,
+        ),
+    );
+  const failure = snapshot.error || catalog.error || (mismatch && tr("couldNotLoadDataTryAgain"));
+  const locked = busy || !admin || !!compare || !current || !catalog.value || !!failure;
+  const items = [coder, reviewer].flatMap((id, index) => {
+    const profile = eligible.find((m) => m.id === id);
+    if (!profile) return [];
+    const { model, protocol, harness } = profile;
+    return [{ role: index ? "reviewer" : "coder", model_id: id, model, protocol, harness }];
+  });
+  const changed =
+    !!draft &&
+    !!coder &&
+    items.length === (reviewer ? 2 : 1) &&
+    items.every(validProfile) &&
+    !!current &&
+    !sameModels(items, current.items);
+  function resume(adopt: boolean) {
+    if (adopt) edit(undefined);
+    setError(null);
+    setCompare(undefined);
+  }
   async function save(e: FormEvent) {
     e.preventDefault();
-    if (!admin || !ready || !coder || busy) return;
+    if (locked || !changed || !current) return;
     setBusy(true);
     setError("");
-    setSaved(false);
     try {
-      await api(endpoint, { method: "PUT", body: JSON.stringify({ coder, reviewer: reviewer || null }) });
-      setSaved(true);
-    } catch (e) {
-      setError(asError(e));
+      const next = await api<Bindings>(
+        endpoint,
+        {
+          method: "PUT",
+          signal: AbortSignal.timeout(15000),
+          body: JSON.stringify({ expected_revision: current.revision, items }),
+        },
+        200,
+      );
+      if (!validate(next) || next.revision === current.revision || !sameModels(items, next.items))
+        throw new MessageError("bindingsUnconfirmed");
+      setReceipt(next);
+      edit(undefined);
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        err.status >= 400 &&
+        err.status < 500 &&
+        ![400, 403, 408, 409].includes(err.status)
+      ) {
+        setError(err);
+        return;
+      }
+      setError(
+        err instanceof ApiError && [400, 403, 409].includes(err.status)
+          ? err
+          : err instanceof MessageError && err.key === "sessionChanged"
+            ? err
+            : "bindingsUnconfirmed",
+      );
+      setCompare(items);
+      setReceipt(undefined);
+      retry((n) => n + 1);
     } finally {
       setBusy(false);
     }
@@ -245,6 +300,18 @@ export default function RepoSettings({
       {m.name} · {m.model} · {m.harness}
     </option>
   ));
+  function describe(profiles: ModelSelection[]) {
+    return profiles.length ? (
+      profiles.map((m) => (
+        <p key={m.role}>
+          {tr(m.role === "coder" ? "codingAgent" : "independentReviewer")} ·{" "}
+          {eligible.find((p) => p.id === m.model_id)?.name ?? m.model_id} · {m.model} · {m.harness}
+        </p>
+      ))
+    ) : (
+      <p>{tr("notLinked")}</p>
+    );
+  }
   const sections = [
     ["repo-general", tr("repositorySettings")],
     ["repo-models", tr("agentModels")],
@@ -304,7 +371,7 @@ export default function RepoSettings({
           tabIndex={-1}
           className="j-card scroll-mt-20"
           onSubmit={save}
-          onChange={() => setSaved(false)}
+          onChange={() => setError(null)}
         >
           <CardHead title={tr("agentModels")} icon="cpu" link={tr("manageModels")} href="#/models" />
           <div className="space-y-4 p-5 text-sm">
@@ -314,60 +381,91 @@ export default function RepoSettings({
                 {error}
               </p>
             )}
-            {!ready && !busy ? (
-              <button
-                type="button"
-                className="j-btn"
-                onClick={() => {
-                  setBusy(true);
-                  setError(null);
-                  retry((n) => n + 1);
-                }}
-              >
-                {tr("retry")}
-              </button>
-            ) : !eligible.length ? (
-              <Empty
-                title={tr("noModelsAvailable")}
-                action={
-                  <a className="j-btn" href="#/models">
-                    {tr("addAModel")}
-                  </a>
-                }
-              />
+            {failure ? (
+              <div role="alert" className="flex flex-wrap items-center gap-2 text-[var(--bad)]">
+                {failure}
+                <button type="button" className="j-btn" onClick={() => retry((n) => n + 1)}>
+                  {tr("retry")}
+                </button>
+              </div>
+            ) : !current || !catalog.value ? (
+              <p role="status">{tr("loadingDetails")}</p>
+            ) : (
+              compare && (
+                <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 [overflow-wrap:anywhere]">
+                  <b>{tr("bindingsCurrent")}</b>
+                  {describe(current.items)}
+                  <b>{tr("bindingsDraft")}</b>
+                  {describe(compare)}
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" className="j-btn max-[821px]:min-h-11" onClick={() => resume(true)}>
+                      {tr("adoptLatest")}
+                    </button>
+                    {!sameModels(current.items, compare) && (
+                      <button type="button" className="j-btn max-[821px]:min-h-11" onClick={() => resume(false)}>
+                        {tr("policyKeepDraft")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            )}
+            {!eligible.length && !draft && !current?.items.length ? (
+              current &&
+              catalog.value &&
+              !failure && (
+                <Empty
+                  title={tr("noModelsAvailable")}
+                  action={
+                    <a className="j-btn" href="#/models">
+                      {tr("addAModel")}
+                    </a>
+                  }
+                />
+              )
             ) : (
               <>
                 <Field label={tr("codingAgent")}>
                   <select
                     required
-                    disabled={busy || !admin}
+                    disabled={locked}
                     className="j-input"
                     value={coder}
-                    onChange={(e) => setCoder(e.target.value)}
+                    onChange={(e) => edit({ coder: e.target.value, reviewer })}
                   >
                     <option value="">{tr("selectModel")}</option>
+                    {coder && !eligible.some((m) => m.id === coder) && (
+                      <option disabled value={coder}>
+                        {compare?.[0]?.model ?? coder}
+                      </option>
+                    )}
                     {options}
                   </select>
                 </Field>
                 <Field label={tr("independentReviewer")}>
                   <select
-                    disabled={busy || !admin}
+                    disabled={locked}
                     className="j-input"
                     value={reviewer}
-                    onChange={(e) => setReviewer(e.target.value)}
+                    onChange={(e) => edit({ coder, reviewer: e.target.value })}
                   >
                     <option value="">{tr("manualReviewOnly")}</option>
+                    {reviewer && !eligible.some((m) => m.id === reviewer) && (
+                      <option disabled value={reviewer}>
+                        {compare?.[1]?.model ?? reviewer}
+                      </option>
+                    )}
                     {options}
                   </select>
                 </Field>
                 {admin ? (
-                  <button disabled={!coder || busy} className="j-btn j-btn-primary">
+                  <button disabled={locked || !changed} className="j-btn j-btn-primary max-[821px]:min-h-11">
                     {tr("saveAssignments")}
                   </button>
                 ) : (
                   <p>{tr("signInAsASuperAdministratorTo")}</p>
                 )}
-                {saved && (
+                {receipt && !draft && (
                   <span role="status" className="ml-3 text-[var(--ok)]">
                     {tr("assignmentsSaved")}
                   </span>

@@ -219,7 +219,38 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     call(choices, status=403, token=static)
     call('repositories/admin/demo/coding-options', status=403, token=alice)
     reviewer = call('models', dict(profile, name='review', scope='repository:alice/choice'), 201)['id']
-    bindings = call(path+'models', dict(coder=shared, reviewer=reviewer), method='PUT')['items']
+    endpoint = path+'models'
+    empty = call(endpoint, token=alice)
+    assert empty['repository_id'] == repo['id'] and not empty['items'] and re.fullmatch('[a-f0-9]{64}', empty['revision'])
+    saved = call(endpoint, dict(coder=shared, reviewer=reviewer), method='PUT')
+    bindings = saved['items']
+    assert saved['revision'] != empty['revision'] and saved['repository_id'] == repo['id']
+    change = dict(expected_revision=saved['revision'], items=bindings[:1])
+    for token, status in ((None, 401), (alice, 403), (static, 403)):
+        call(endpoint, change, status, token=token, method='PUT')
+    for invalid in (dict(change, coder=shared), dict(change, expected_revision=None), dict(items=bindings),
+                    dict(change, items=[dict(bindings[0], key='unknown')])):
+        api(endpoint, invalid, admin, 422, method='PUT')
+    api(endpoint, dict(coder='x'*32768), admin, 413, method='PUT')
+    for roles in ([], bindings[::-1], bindings*2, bindings[:1]*2):
+        call(endpoint, dict(change, items=roles), 400, method='PUT')
+    for stale in (dict(change, expected_revision=empty['revision']), dict(change, items=[dict(bindings[0], harness='other')])):
+        assert call(endpoint, stale, 409, method='PUT')['error'] == 'model_bindings_changed'
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.executescript('''CREATE TRIGGER reject_binding BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='repository.models' BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api(endpoint, change, admin, 500, method='PUT')
+        db.executescript('DROP TRIGGER reject_binding;')
+        assert call(endpoint, token=static) == call(endpoint, token=alice) == saved
+        single = call(endpoint, change, method='PUT')
+        assert single['items'] == bindings[:1] and single['revision'] != saved['revision']
+        restored = call(endpoint, dict(expected_revision=single['revision'], items=bindings), method='PUT')
+        assert restored['items'] == bindings and restored['revision'] not in (saved['revision'], single['revision'])
+        call(endpoint, change, 409, method='PUT')
+        events = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE event->>'$.event'='repository.models' AND event->>'$.repository_id'=? ORDER BY rowid", (repo['id'],))]
+        assert [e['revision'] for e in events] == [v['revision'] for v in (saved, single, restored)]
+        assert events[-1]['models'] == bindings and events[-1]['actor'] == api('auth/me', token=admin)['identity']['user']['id']
+    print('Model bindings: versioned replacement, stale Harness, legacy compatibility, ABA and audit rollback OK')
     for invalid in (dict(coder=private), dict(coder=shared, reviewer=private)):
         call(path+'models', invalid, 400, method='PUT')
     assert call(path+'models')['items'] == bindings
@@ -1528,7 +1559,13 @@ def exercise(spec, directory, admin, extra_secrets, password):
     assert run == call('task-runs', request, 201)
     call('runs')
     call('runs/' + run['id'])
-    call('runs/' + run['id'] + '/models')
+    pins = 'runs/' + run['id'] + '/models'
+    assert call(pins) == call(pins, token=fixture['STATIC']) == dict(run_id=run['id'], items=models)
+    for endpoint in (pins, code+'models'):
+        for token, status in [(None, 401), (alice, 401), (fresh, 403)]:
+            call(endpoint, token=token, status=status)
+    call('runs/missing/models', status=404)
+    call('repositories/admin/missing/models', status=404)
     check_budget(call, directory, admin, fresh, model, run['id'], extra_secrets)
     token_id = call(f'models/{model}/tokens', dict(run_id=run['id']), 201)['token_id']
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:

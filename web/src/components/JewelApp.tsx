@@ -32,6 +32,7 @@ import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
 import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
 import { useResource, type Resource } from "./useResource";
+import type { RunModels } from "./modelBindings";
 import type { RunTab } from "./RunPanels";
 import "./run-panels.css";
 import { collectTools } from "./toolHistory";
@@ -1674,7 +1675,18 @@ function RunDetailPage({
       setBusy(false);
     }
   }
-  const models = useResource<{ items: ModelSelection[] }>(api, `/api/v1/runs/${encodeURIComponent(run.id)}/models`);
+  const [modelVersion, retryModels] = useState(0);
+  const validateModels = useCallback(
+    async (value: RunModels) => (await import("./modelBindings")).validRunModels(value, run.id),
+    [run.id],
+  );
+  const models = useResource(
+    api,
+    `/api/v1/runs/${encodeURIComponent(run.id)}/models`,
+    modelVersion,
+    15000,
+    validateModels,
+  );
   const coder = models.value?.items.some((m) => m.role === "coder");
   const planner = models.value?.items.some((m) => m.role === "planner");
   // A deep link can arrive after another tab created the task. Only fetch the missing row.
@@ -2128,6 +2140,9 @@ function RunDetailPage({
         {models.error && (
           <p className="mt-3 text-sm text-[var(--bad)]" role="alert">
             {models.error}
+            <button className="j-btn ml-2" onClick={() => retryModels((n) => n + 1)}>
+              {tr("retry")} · {tr("modelsAndHarness")}
+            </button>
           </p>
         )}
         {run.state === "Created" && task && !models.error && models.value && !coder && (

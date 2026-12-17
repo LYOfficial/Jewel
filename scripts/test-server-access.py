@@ -20,6 +20,87 @@ api = fixture['api']
 m = json.loads((ROOT / 'web/src/i18n/zh-CN.json').read_text(encoding='utf8'))
 
 
+def check_model_bindings(base, page, admin, model, reviewer, private):
+    path = 'repositories/alice/demo/models'
+    url = base + '/api/v1/' + path
+    original = api(path, token=admin)
+    coder, critic = original['items']
+    assert coder['model_id'] == model and critic['model_id'] == reviewer
+    page.goto(base + '/#/r/alice~demo/settings')
+    card = page.locator('#repo-models')
+    field = card.locator('select').last
+    save = card.get_by_role('button', name=m['saveAssignments'], exact=True)
+    retry = card.get_by_role('button', name=m['retry'], exact=True)
+    keep = card.get_by_role('button', name=m['policyKeepDraft'], exact=True)
+    expect(field).to_have_value(reviewer)
+    expect(card.locator(f'option[value="{private}"]')).to_have_count(0)
+    field.select_option('')
+    proposed = dict(original, revision='f'*64, items=[coder])
+    for status, body in [(201, proposed), (200, dict(proposed, repository_id='wrong')),
+                         (200, dict(proposed, revision=original['revision'])),
+                         (200, dict(proposed, items=[dict(coder, harness='wrong')]))]:
+        calls = []
+
+        def wrong(route, *, code=status, value=body, log=calls):
+            log.append(route.request.method)
+            if route.request.method == 'PUT':
+                assert route.request.post_data_json == dict(expected_revision=original['revision'], items=[coder])
+                route.fulfill(status=code, json=value)
+            else:
+                route.fulfill(json=dict(original, items=[critic, coder]))
+
+        page.route(url, wrong, times=2)
+        save.click()
+        expect(retry).to_be_visible()
+        expect(card.get_by_text(m['bindingsUnconfirmed'])).to_be_visible()
+        expect(field).to_be_disabled()
+        expect(field).to_have_value('')
+        expect(save).to_be_disabled()
+        assert calls == ['PUT', 'GET']
+        retry.click()
+        keep.click()
+    competing = api(path, dict(coder=reviewer), admin, method='PUT')
+    with page.expect_response(lambda r: r.url == url and r.request.method == 'PUT') as conflict:
+        save.click()
+    assert conflict.value.status == 409
+    expect(keep).to_be_visible()
+    previous = page.viewport_size
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=360, height=820))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(card.get_by_text(labels['errors']['model_bindings_changed'])).to_be_visible()
+        expect(card.get_by_text(labels['bindingsCurrent'])).to_be_visible()
+        expect(card.get_by_text(labels['bindingsDraft'])).to_be_visible()
+        expect(card.locator('select').first).to_have_value(model)
+        expect(field).to_be_disabled()
+        assert card.evaluate('e=>e.scrollWidth<=e.clientWidth')
+    page.set_viewport_size(previous)
+    keep.click()
+    writes = []
+
+    def lost(route):
+        writes.append(route.request.post_data_json)
+        assert route.fetch().status == 200
+        route.abort()
+
+    page.route(url, lost, times=1)
+    save.click()
+    expect(card.get_by_text(m['bindingsUnconfirmed'])).to_be_visible()
+    card.get_by_role('button', name=m['adoptLatest']).click()
+    expect(save).to_be_disabled()
+    assert writes == [dict(expected_revision=competing['revision'], items=[coder])]
+    single = api(path, token=admin)
+    assert single['items'] == [coder]
+    field.select_option(reviewer)
+    with page.expect_response(url) as restored:
+        save.click()
+    assert restored.value.request.post_data_json == dict(expected_revision=single['revision'], items=[coder, critic])
+    expect(card.get_by_text(m['assignmentsSaved'])).to_be_visible()
+    assert api(path, token=admin)['items'] == original['items']
+    print('Model assignments: scoped list, invalid receipts, locked drafts, trilingual conflict, lost write and recovery OK')
+
+
 def check_task_dialog(base, page, member, admin, user, model):
     endpoint = base + '/api/v1/task-runs'
     repo = api('repositories', dict(owner='alice', name='draft', default_branch='trunk'), user, 201)['repository']
@@ -77,6 +158,15 @@ def check_task_dialog(base, page, member, admin, user, model):
     # Hold back the old repository's response until the new preview is ready.
     late = []
     old_models = base + '/api/v1/repositories/alice/demo/models'
+    valid_binding = api('repositories/alice/demo/models', token=user)
+    for code, response in [(201, valid_binding), (200, dict(valid_binding, repository_id=repo['id']))]:
+        member.route(old_models, lambda r, *, s=code, v=response: r.fulfill(status=s, json=v), times=1)
+        dialog.get_by_role('button', name=m['refresh'], exact=True).click()
+        retry = dialog.get_by_role('button', name=m['retry'] + ' · ' + m['modelsAndHarness'])
+        expect(retry).to_be_visible()
+        expect(submit).to_be_disabled()
+        retry.click()
+        expect(submit).to_be_enabled()
     member.route(old_models, lambda route: late.append(route), times=1)
     with member.expect_request(old_models):
         dialog.get_by_role('button', name=m['refresh'], exact=True).click()
@@ -176,7 +266,7 @@ def check_task_dialog(base, page, member, admin, user, model):
     assert pinned[-1]['harness'] == 'minimal@1'
     for change in (dict(owner='bob'), dict(merge_policy='auto')):
         api('task-runs', dict(original, task=dict(original['task'], **change)), user, 403)
-    page.goto(base + '/#/r/alice~demo/settings')
+    check_model_bindings(base, page, admin, model, reviewer, private)
     page.reload()
     page.locator('.j-new-task').click()
     form = page.locator('dialog.j-task')
@@ -202,6 +292,7 @@ def check_task_dialog(base, page, member, admin, user, model):
     form.locator('.j-task-mode').first.click()
     expect(form.locator('[name=planner_harness]')).to_have_count(0)
     expect(form.get_by_text(m['plannerWorkerHint'])).to_have_count(0)
+    page.route(base + '/api/v1/runs/*/models', lambda r: r.fulfill(json=dict(r.fetch().json(), run_id='wrong')), times=1)
     with page.expect_response(endpoint) as created:
         form.locator('[type=submit]').click()
     submitted = created.value.request.post_data_json['preview']
@@ -210,6 +301,11 @@ def check_task_dialog(base, page, member, admin, user, model):
     assert {p['role']: p['harness'] for p in api('runs/'+created.value.json()['id']+'/models', token=admin)['items']} == submitted['role_harnesses']
     automatic = api('tasks/' + created.value.json()['task_id'], token=admin)
     assert automatic['mode'] == 'single' and automatic['merge_policy'] == 'auto' and automatic['max_rework'] == 2
+    retry = page.get_by_role('button', name=m['retry'] + ' · ' + m['modelsAndHarness'])
+    expect(retry).to_be_visible()
+    expect(page.get_by_role('region', name=m['confirmAutomaticMerging'])).to_have_count(0)
+    expect(page.get_by_role('button', name=m['dispatchAgent'])).to_have_count(0)
+    retry.click()
     check_auto_merge(page, base, created.value.json()['id'], admin)
     print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
 

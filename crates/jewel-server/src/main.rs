@@ -704,7 +704,7 @@ async fn bootstrap(
         store.visible_tasks(member),
         store.visible_runs(member),
         store.visible_servers(identity.as_deref()),
-        store.visible_models(identity.as_deref()),
+        store.visible_models(session),
         store.deployment_history(identity.as_deref(), &recent),
         store.list_pulls(session),
         async {
@@ -2516,13 +2516,6 @@ fn default_adaptation_status() -> String {
     "unadapted".into()
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-struct RepositoryModels {
-    coder: String,
-    reviewer: Option<String>,
-}
-
 async fn superadmin_id(store: &Store, headers: &HeaderMap) -> Result<String, Response> {
     match store
         .session_auth_user(bearer_token(headers).unwrap_or_default())
@@ -2535,53 +2528,83 @@ async fn superadmin_id(store: &Store, headers: &HeaderMap) -> Result<String, Res
 }
 
 /// Replace the project's model bindings as a superadmin.
-#[utoipa::path(put, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", request_body = RepositoryModels,
-    responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>), (status = 400, description = "Ineligible binding")))]
+#[utoipa::path(put, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", request_body = jewel_store::RepositoryModels,
+    responses((status = 200, body = jewel_store::ModelBindings), (status = 400, description = "Invalid roles or ineligible binding"),
+        (status = 404), (status = 409, description = "Binding revision or selected profile changed"),
+        (status = 413, description = "Body exceeds 32 KiB"), (status = 422)))]
 async fn set_repository_models(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
     auth: server_access::Session,
     headers: HeaderMap,
-    Json(input): Json<RepositoryModels>,
-) -> Response {
-    let session = match server_access::admin(&auth, &headers) {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    match store
+    Json(input): Json<jewel_store::RepositoryModels>,
+) -> Result<impl IntoResponse, Response> {
+    let saved = store
         .bind_repository_models(
             &owner,
             &repo,
-            &input.coder,
-            input.reviewer.as_deref(),
-            session,
+            &input,
+            server_access::admin(&auth, &headers)?,
         )
         .await
-    {
-        Ok(items) => Json(json!({"items":items})).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map_err(|error| match error {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"model_bindings_changed"})),
+            )
+                .into_response(),
+            other => store_error(other),
+        })?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(saved)))
 }
 
 /// Read the ordered model bindings for a task preview.
-#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>)))]
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", responses((status = 200, body = jewel_store::ModelBindings), (status = 404)))]
 async fn repository_models(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
-) -> Response {
-    match store.repository_models(&owner, &repo).await {
-        Ok(items) => Json(json!({"items":items})).into_response(),
-        Err(error) => store_error(error),
-    }
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let bindings = store
+        .repository_models(
+            &owner,
+            &repo,
+            server_access::optional_session(&auth, &headers)?,
+        )
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(bindings),
+    ))
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct RunModelSnapshot {
+    run_id: String,
+    items: Vec<jewel_store::ModelSelection>,
 }
 
 /// Read the model snapshot retained for a run.
-#[utoipa::path(get, path = "/api/v1/runs/{id}/models", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>)))]
-async fn run_models(State(store): State<Store>, Path(id): Path<String>) -> Response {
-    match store.run_models(&id).await {
-        Ok(items) => Json(json!({"items":items})).into_response(),
-        Err(error) => store_error(error),
-    }
+#[utoipa::path(get, path = "/api/v1/runs/{id}/models", tag = "Tasks", responses((status = 200, body = RunModelSnapshot), (status = 404)))]
+async fn run_models(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let reader =
+        jewel_store::ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+            .map_err(store_error)?;
+    let items = store
+        .read_run_models(&id, &reader)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(RunModelSnapshot { run_id: id, items }),
+    ))
 }
 
 /// Human accounts eligible for a personal allocation. Administrator session only.
@@ -2632,15 +2655,16 @@ async fn coding_options(
 async fn list_models(
     State(store): State<Store>,
     auth: server_access::Session,
-) -> impl IntoResponse {
-    match store.visible_models(auth.as_deref()).await {
-        Ok(items) => (
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"items": items})),
-        )
-            .into_response(),
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let items = store
+        .visible_models(server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    ))
 }
 
 /// Register a model. Personal profiles require a human administrator session.

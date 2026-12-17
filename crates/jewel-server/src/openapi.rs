@@ -179,7 +179,10 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(repository_tags, repository_tag_edit).layer(DefaultBodyLimit::max(32768)))
         .routes(routes!(repository_commit))
         .routes(routes!(repository_new_file).layer(DefaultBodyLimit::max(8192)))
-        .routes(routes!(repository_models, set_repository_models))
+        .routes(
+            routes!(repository_models, set_repository_models)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .routes(routes!(coding_options))
         .routes(
             routes!(path_approvals::get_policy, path_approvals::set_policy)
@@ -213,6 +216,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
     for name in [
         "TagRequest",
         "PullRequestChange",
+        "RepositoryModels",
         "LinkTarget",
         "KeyInput",
         "EnrollmentLogin",

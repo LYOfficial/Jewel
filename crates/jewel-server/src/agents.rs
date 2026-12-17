@@ -136,7 +136,11 @@ pub(super) async fn guide(
         .iter()
         .filter_map(|key| std::env::var(key).ok())
         .collect::<Vec<_>>();
-    for profile in store.run_models(&id).await.map_err(store_error)? {
+    for profile in store
+        .read_run_models(&id, &reader)
+        .await
+        .map_err(store_error)?
+    {
         secrets.push(
             model_key(&store, &profile.model_id)
                 .await

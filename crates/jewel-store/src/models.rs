@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Resolve a repository's Agent profiles once, at Run creation.
-use super::{audit_actor, validate_name, Store, StoreError};
+use super::{
+    audit_actor, hash_token, job_control::Operator, validate_name, ReplayReader, Store, StoreError,
+};
 use serde::Serialize;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
@@ -14,6 +16,28 @@ pub struct ModelSelection {
     pub model: String,
     pub protocol: String,
     pub harness: String,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ModelBindings {
+    pub repository_id: String,
+    pub revision: String,
+    pub items: Vec<ModelSelection>,
+}
+
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum RepositoryModels {
+    /// The ordered coder and optional reviewer as displayed, including their Harnesses.
+    Reviewed {
+        expected_revision: String,
+        items: Vec<ModelSelection>,
+    },
+    /// Legacy clients only: no concurrency precondition.
+    Legacy {
+        coder: String,
+        reviewer: Option<String>,
+    },
 }
 
 #[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
@@ -51,6 +75,19 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         repository_id TEXT NOT NULL REFERENCES repositories(id), role TEXT NOT NULL CHECK(role IN ('coder','reviewer')),
         model_id TEXT NOT NULL REFERENCES model_profiles(id), PRIMARY KEY(repository_id,role))")
         .execute(pool).await?;
+    // Replacements always insert a coder, including writes by older binaries.
+    // Keep a generation across A -> B -> A even when both selections are identical.
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS repository_model_versions (
+        repository_id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
+        generation TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS model_binding_insert AFTER INSERT ON repository_models BEGIN
+            INSERT INTO repository_model_versions VALUES(NEW.repository_id,hex(randomblob(16)))
+            ON CONFLICT(repository_id) DO UPDATE SET generation=excluded.generation;
+        END;",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS run_models (
         run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, model_id TEXT NOT NULL REFERENCES model_profiles(id),
         model TEXT NOT NULL, protocol TEXT NOT NULL, harness TEXT NOT NULL, PRIMARY KEY(run_id,role))")
@@ -285,6 +322,42 @@ pub(super) async fn snapshot(
     Ok(())
 }
 
+async fn bindings(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo: &str,
+) -> Result<ModelBindings, StoreError> {
+    let generation: Option<String> = sqlx::query_scalar(
+        "SELECT generation FROM repository_model_versions WHERE repository_id=?",
+    )
+    .bind(repo)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let items: Vec<ModelSelection> = sqlx::query_as("SELECT b.role,m.model_id,m.model,m.protocol,m.harness FROM repository_models b
+        JOIN eligible_models m USING(repository_id,model_id) WHERE b.repository_id=? ORDER BY b.role")
+        .bind(repo).fetch_all(&mut **tx).await?;
+    // Adaptation can update a bound Harness without replacing the role.
+    let revision = hash_token(
+        &serde_json::to_string(&(repo, generation, &items)).expect("serializable binding"),
+    );
+    Ok(ModelBindings {
+        repository_id: repo.into(),
+        revision,
+        items,
+    })
+}
+
+async fn pinned_models(
+    db: &mut sqlx::SqliteConnection,
+    run: &str,
+) -> Result<Vec<ModelSelection>, StoreError> {
+    Ok(sqlx::query_as(
+        "SELECT role,model_id,model,protocol,harness FROM run_models WHERE run_id=? ORDER BY role",
+    )
+    .bind(run)
+    .fetch_all(db)
+    .await?)
+}
+
 impl Store {
     /// All capability challenges share the same cooldown, including older clients.
     pub async fn admit_model_probe(&self, session: &str, id: &str) -> Result<String, StoreError> {
@@ -407,13 +480,12 @@ impl Store {
         &self,
         owner: &str,
         name: &str,
-        coder: &str,
-        reviewer: Option<&str>,
+        change: &RepositoryModels,
         session: &str,
-    ) -> Result<Vec<ModelSelection>, StoreError> {
+    ) -> Result<ModelBindings, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let actor = super::admin_session(&mut tx, session).await?;
-        Self::replace_models(tx, owner, name, coder, reviewer, &actor).await
+        Self::replace_models(tx, owner, name, change, &actor).await
     }
 
     #[cfg(test)]
@@ -426,17 +498,22 @@ impl Store {
         actor: &str,
     ) -> Result<Vec<ModelSelection>, StoreError> {
         let tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        Self::replace_models(tx, owner, name, coder, reviewer, actor).await
+        let change = RepositoryModels::Legacy {
+            coder: coder.into(),
+            reviewer: reviewer.map(str::to_owned),
+        };
+        Ok(Self::replace_models(tx, owner, name, &change, actor)
+            .await?
+            .items)
     }
 
     async fn replace_models(
         mut tx: Transaction<'_, Sqlite>,
         owner: &str,
         name: &str,
-        coder: &str,
-        reviewer: Option<&str>,
+        change: &RepositoryModels,
         actor: &str,
-    ) -> Result<Vec<ModelSelection>, StoreError> {
+    ) -> Result<ModelBindings, StoreError> {
         let repo: String =
             sqlx::query_scalar("SELECT id FROM repositories WHERE owner=? AND name=?")
                 .bind(owner)
@@ -444,60 +521,99 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(StoreError::NotFound)?;
+        let (coder, reviewer) = match change {
+            RepositoryModels::Legacy { coder, reviewer } => (coder.as_str(), reviewer.as_deref()),
+            RepositoryModels::Reviewed {
+                expected_revision,
+                items,
+            } => {
+                if !(1..=2).contains(&items.len())
+                    || items[0].role != "coder"
+                    || items.get(1).is_some_and(|m| m.role != "reviewer")
+                {
+                    return Err(StoreError::InvalidValue("model roles".into()));
+                }
+                if bindings(&mut tx, &repo).await?.revision != *expected_revision {
+                    return Err(StoreError::Conflict);
+                }
+                (
+                    items[0].model_id.as_str(),
+                    items.get(1).map(|m| m.model_id.as_str()),
+                )
+            }
+        };
         sqlx::query("DELETE FROM repository_models WHERE repository_id=?")
             .bind(&repo)
             .execute(&mut *tx)
             .await?;
-        let mut selections = Vec::new();
         for (role, id) in [("coder", Some(coder)), ("reviewer", reviewer)] {
             let Some(id) = id else { continue };
-            let selection: ModelSelection = sqlx::query_as(
-                "SELECT ? AS role, model_id, model, protocol, harness FROM eligible_models
-                WHERE repository_id=? AND model_id=?",
+            let inserted = sqlx::query(
+                "INSERT INTO repository_models(repository_id,role,model_id)
+                 SELECT repository_id,?,model_id FROM eligible_models WHERE repository_id=? AND model_id=?",
             )
             .bind(role)
             .bind(&repo)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| StoreError::InvalidValue("model unavailable for repository".into()))?;
-            sqlx::query(
-                "INSERT INTO repository_models(repository_id,role,model_id) VALUES (?,?,?)",
-            )
-            .bind(&repo)
-            .bind(role)
             .bind(id)
             .execute(&mut *tx)
             .await?;
-            selections.push(selection);
+            if inserted.rows_affected() != 1 {
+                return Err(StoreError::InvalidValue(
+                    "model unavailable for repository".into(),
+                ));
+            }
+        }
+        let saved = bindings(&mut tx, &repo).await?;
+        if matches!(change, RepositoryModels::Reviewed { items, .. } if *items != saved.items) {
+            return Err(StoreError::Conflict);
         }
         sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
-            .bind(serde_json::json!({"event":"repository.models","actor":actor,"repository_id":repo,"models":selections}).to_string())
+            .bind(serde_json::json!({"event":"repository.models","actor":actor,"repository_id":repo,"models":saved.items,"revision":saved.revision}).to_string())
             .execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(selections)
+        Ok(saved)
     }
 
     pub async fn repository_models(
         &self,
         owner: &str,
         name: &str,
-    ) -> Result<Vec<ModelSelection>, StoreError> {
+        session: Option<&str>,
+    ) -> Result<ModelBindings, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let operator = Operator::resolve(&mut tx, session).await?;
         let repo: String =
             sqlx::query_scalar("SELECT id FROM repositories WHERE owner=? AND name=?")
                 .bind(owner)
                 .bind(name)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(StoreError::NotFound)?;
-        Ok(sqlx::query_as("SELECT b.role,m.model_id,m.model,m.protocol,m.harness FROM repository_models b
-            JOIN eligible_models m USING(repository_id,model_id) WHERE b.repository_id=? ORDER BY b.role")
-            .bind(repo).fetch_all(&self.pool).await?)
+        if let Some(actor) = operator.member() {
+            sqlx::query(
+                "SELECT 1 FROM repository_git_access WHERE id=? AND user_id=? AND project_access",
+            )
+            .bind(&repo)
+            .bind(actor)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::Forbidden)?;
+        }
+        bindings(&mut tx, &repo).await
+    }
+
+    pub async fn read_run_models(
+        &self,
+        run: &str,
+        reader: &ReplayReader,
+    ) -> Result<Vec<ModelSelection>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        reader.check_run(&mut tx, run).await?;
+        pinned_models(&mut tx, run).await
     }
 
     pub async fn run_models(&self, run: &str) -> Result<Vec<ModelSelection>, StoreError> {
         self.run(run).await?;
-        Ok(sqlx::query_as("SELECT role,model_id,model,protocol,harness FROM run_models WHERE run_id=? ORDER BY role")
-            .bind(run).fetch_all(&self.pool).await?)
+        pinned_models(&mut *self.pool.acquire().await?, run).await
     }
 }

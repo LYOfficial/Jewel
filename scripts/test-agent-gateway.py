@@ -480,7 +480,7 @@ def exercise(directory, provider, node, base):
             expect_error(409, f"models/{profile['id']}/tokens", dict(run_id=run))
         run = api(f"tasks/{task['id']}/runs", {})["id"]
         previous = api(f"runs/{run}/models")
-        assert previous == selected
+        assert previous == dict(run_id=run, items=selected['items'])
         event = json.loads(api(f"runs/{run}/events")['items'][1]['message'])
         assert event == dict(kind='models.selected', models=selected['items'], run_id=run)
         assert 'api_key' not in str(event) and 'base_url' not in str(event)

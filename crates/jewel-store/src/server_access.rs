@@ -346,22 +346,23 @@ impl Store {
 
     pub async fn visible_models(
         &self,
-        identity: Option<&AuthUserRecord>,
+        session: Option<&str>,
     ) -> Result<Vec<super::ModelProfileRecord>, StoreError> {
-        let Some(user) = identity else {
-            return Ok(sqlx::query_as("SELECT id,name,base_url,model,protocol,scope,harness,adaptation_status,api_key_last4
-                FROM model_profiles WHERE scope NOT GLOB 'personal:*' ORDER BY name").fetch_all(&self.pool).await?);
-        };
-        if user.is_superadmin {
-            return self.model_profiles().await;
-        }
-        Ok(sqlx::query_as("SELECT m.id,m.name,'' AS base_url,m.model,m.protocol,m.scope,m.harness,m.adaptation_status,'' AS api_key_last4
+        use super::job_control::Operator;
+        let mut tx = self.pool.begin().await?;
+        let query = match Operator::resolve(&mut tx, session).await? {
+            Operator::Automation => sqlx::query_as("SELECT id,name,base_url,model,protocol,scope,harness,adaptation_status,api_key_last4
+                FROM model_profiles WHERE scope NOT GLOB 'personal:*' ORDER BY name"),
+            Operator::Admin => sqlx::query_as("SELECT * FROM model_profile_details ORDER BY name"),
+            Operator::Member(user) => sqlx::query_as("SELECT m.id,m.name,'' AS base_url,m.model,m.protocol,m.scope,m.harness,m.adaptation_status,'' AS api_key_last4
             FROM model_profile_details m WHERE (m.scope='personal:'||?1 AND m.revoked_at IS NULL AND EXISTS (
                 SELECT 1 FROM users u JOIN auth_accounts a ON a.user_id=u.id WHERE u.id=?1 AND u.kind='human'
                 AND NOT a.must_change_password AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.slug=u.username)))
             OR EXISTS (SELECT 1 FROM repository_models b JOIN repository_git_access r ON r.id=b.repository_id
             JOIN eligible_models e USING(repository_id,model_id) WHERE b.model_id=m.id AND r.user_id=?1 AND r.project_access) ORDER BY m.name")
-            .bind(&user.user.id).fetch_all(&self.pool).await?)
+            .bind(user),
+        };
+        Ok(query.fetch_all(&mut *tx).await?)
     }
     pub async fn visible_servers(
         &self,

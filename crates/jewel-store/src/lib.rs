@@ -73,7 +73,7 @@ pub use oauth::{OAuthClient, ProviderProfile};
 pub use probes::{ProbeFailure, ProbeSample};
 mod proxy;
 pub mod pushes;
-pub use models::{CodingOption, ModelSelection};
+pub use models::{CodingOption, ModelBindings, ModelSelection, RepositoryModels};
 pub use proxy::ProxyRoute;
 mod release_archives;
 pub use release_archives::ReleaseArchive;
@@ -7192,6 +7192,118 @@ mod tests {
         store
             .agent_event(&claim, &metrics("jewel-native@1"))
             .await?;
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_bindings_recheck_actor_generation_and_pinned_roles() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let admin = trigger_admin(&store).await?;
+        let revoked = store.issue_password_session("admin", "unused").await?;
+        let owner = issue_owner(&store).await;
+        let items = store
+            .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+            .await?;
+        store.create_run("run", "task").await?;
+        with_request_actor("admin".into(), async {
+            let read = || store.repository_models("acme", "api", Some(&admin));
+            let before = read().await?;
+            let update = RepositoryModels::Reviewed {
+                expected_revision: before.revision.clone(),
+                items: vec![items[0].clone()],
+            };
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&revoked))
+                .execute(&mut *lock)
+                .await?;
+            let pending = store.bind_repository_models("acme", "api", &update, &revoked);
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+            for bad in [Some(revoked.as_str()), Some(owner.as_str()), None] {
+                assert!(matches!(
+                    store.visible_models(bad).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
+                    store.repository_models("acme", "api", bad).await,
+                    Err(StoreError::Forbidden)
+                ));
+                if let Ok(reader) = ReplayReader::capture(bad) {
+                    assert!(matches!(
+                        store.read_run_models("run", &reader).await,
+                        Err(StoreError::Forbidden)
+                    ));
+                }
+            }
+            assert_eq!(read().await?.revision, before.revision);
+            let (first, second) = tokio::join!(
+                store.bind_repository_models("acme", "api", &update, &admin),
+                store.bind_repository_models("acme", "api", &update, &admin)
+            );
+            assert!(matches!(
+                (first, second),
+                (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))
+            ));
+            store
+                .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+                .await?;
+            let restored = read().await?;
+            assert_eq!(restored.items, items);
+            assert_ne!(restored.revision, before.revision);
+            assert!(matches!(
+                store
+                    .bind_repository_models("acme", "api", &update, &admin)
+                    .await,
+                Err(StoreError::Conflict)
+            ));
+            sqlx::query("UPDATE model_profiles SET harness='text-tools@1' WHERE id='critic'")
+                .execute(store.pool())
+                .await?;
+            assert_ne!(read().await?.revision, restored.revision);
+            let reader = ReplayReader::capture(Some(&admin))?;
+            assert_eq!(store.read_run_models("run", &reader).await?, items);
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+                .execute(store.pool())
+                .await?;
+            assert!(store.visible_models(Some(&admin)).await?.is_empty());
+            assert!(matches!(read().await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store.read_run_models("run", &reader).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .bind_repository_models("acme", "api", &update, &admin)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        with_request_actor("owner".into(), async {
+            let reader = ReplayReader::capture(Some(&owner))?;
+            assert_eq!(store.read_run_models("run", &reader).await?, items);
+            let read = || store.repository_models("acme", "api", Some(&owner));
+            assert_eq!(read().await?.items[1].harness, "text-tools@1");
+            sqlx::query("INSERT INTO organizations(id,name,slug) VALUES('shadow','Shadow','acme')")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(read().await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store.read_run_models("run", &reader).await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         remove_fixture(store, path).await;
         Ok(())
     }

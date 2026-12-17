@@ -144,7 +144,7 @@ mod tests {
             Err(StoreError::Forbidden)
         ));
         store.pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        crate::remove_fixture_files(path);
         Ok(())
     }
 }

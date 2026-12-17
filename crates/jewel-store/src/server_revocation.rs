@@ -268,7 +268,7 @@ mod tests {
             Ok::<_, StoreError>(())
         }).await?;
         store.pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -328,7 +328,7 @@ mod tests {
             ""
         );
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -407,7 +407,7 @@ mod tests {
         );
         store.pool.close().await;
         Store::preflight_migrations(&path).await?;
-        std::fs::remove_file(path).unwrap();
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -583,7 +583,7 @@ mod tests {
             assert_eq!(previous.status, "revoked");
         }
         store.pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(store.deployment("d").await?.state, "succeeded");
         assert_eq!(store.activity_counts().await?.release_archive_receipts, 1);
         store.pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        crate::remove_fixture_files(path);
         Ok(())
     }
 }

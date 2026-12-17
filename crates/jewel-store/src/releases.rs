@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(store.pending_releases().await?[0].run_id, "two");
         store.claim_deployment("d2").await?;
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1193,7 +1193,7 @@ mod tests {
         assert_eq!(store.activity_counts().await?.release_archive_receipts, 0);
         assert_eq!(sqlx::query_as::<_,(String,String)>("SELECT t.digest,g.archive_digest FROM release_transfers t JOIN release_git_sources g USING(deployment_id) WHERE deployment_id='d1'").fetch_one(store.pool()).await?,(bundle,tar));
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1236,7 +1236,7 @@ mod tests {
             assert!(!store.check_release_archive(&item,30).await?);
         }
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1302,7 +1302,7 @@ mod tests {
         );
         assert!(store.protected_revisions("other", 100).await?.is_empty());
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1354,7 +1354,7 @@ mod tests {
             .await?;
         assert_eq!(store.pin_git_base("d1", Some("b")).await?, None);
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1467,7 +1467,7 @@ mod tests {
             Err(StoreError::InvalidTransition(_))
         ));
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1543,7 +1543,7 @@ mod tests {
         assert_eq!(claimed.rollback_revision.as_deref(), Some("a"));
         assert_eq!(store.run("new").await?.state, "Deploying");
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1597,7 +1597,7 @@ mod tests {
         assert!(store.start_release_plan("d1", &[], false).await.is_err());
         assert!(store.pending_releases().await?.is_empty());
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1682,7 +1682,7 @@ mod tests {
             (None, None, None)
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1830,7 +1830,7 @@ mod tests {
             }
         }
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -2282,7 +2282,7 @@ mod tests {
             .any(|v| v == "next"));
         assert!(store.protected_revisions("other", 1).await?.is_empty());
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 }

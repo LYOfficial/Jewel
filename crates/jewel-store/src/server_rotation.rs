@@ -340,15 +340,8 @@ mod tests {
             .await?;
         assert!(!Store::diagnose_database(&backup, Some(&master)).await?);
         restored.pool.close().await;
-        std::fs::remove_file(backup).unwrap();
-        // A read-only snapshot connection can leave its WAL sidecars behind.
-        for suffix in ["db-wal", "db-shm"] {
-            let sidecar = path.with_extension(suffix);
-            if sidecar.try_exists().unwrap() {
-                std::fs::remove_file(sidecar).unwrap();
-            }
-        }
-        std::fs::remove_file(path).unwrap();
+        crate::remove_fixture_files(backup);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 }

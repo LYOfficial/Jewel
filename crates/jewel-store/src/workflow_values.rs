@@ -285,7 +285,7 @@ mod tests {
         })
         .await?;
         store.pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -363,7 +363,7 @@ mod tests {
             Ok::<_, StoreError>(())
         }).await?;
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 }

@@ -4674,6 +4674,25 @@ fn validate_job_commands(commands: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+// Only for private, disposable test databases after all pools have closed.
+// SQLite may leave WAL files after the last close (e.g. read-only snapshots).
+#[cfg(test)]
+fn remove_fixture_files(path: impl AsRef<Path>) {
+    let path = path.as_ref();
+    std::fs::remove_file(path).unwrap_or_else(|e| panic!("remove {}: {e}", path.display()));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let sidecar = Path::new(&name);
+        if let Err(e) = std::fs::remove_file(sidecar) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                panic!("remove {}: {e}", sidecar.display());
+            }
+        }
+        assert!(!sidecar.try_exists().unwrap(), "{}", sidecar.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4682,10 +4701,7 @@ mod tests {
     // file handles. On Windows an early unlink can silently leave the whole DB.
     async fn remove_fixture(store: Store, path: std::path::PathBuf) {
         store.pool.close().await;
-        std::fs::remove_file(&path).unwrap();
-        for suffix in ["db-wal", "db-shm"] {
-            assert!(!path.with_extension(suffix).try_exists().unwrap());
-        }
+        remove_fixture_files(path);
     }
 
     #[tokio::test]
@@ -4908,7 +4924,7 @@ mod tests {
         ));
         assert_eq!(store.run("first").await?.state, "Paused");
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -4955,7 +4971,7 @@ mod tests {
             ["takeover.acquired", "takeover.expired", "takeover.acquired"]
         );
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -5059,7 +5075,7 @@ mod tests {
             .is_err());
         assert_eq!(store.run_events("r").await?, events);
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -5451,7 +5467,7 @@ mod tests {
         };
         with_request_actor("owner".into(), exercise).await?;
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -6018,7 +6034,7 @@ mod tests {
             Err(StoreError::InvalidTransition(_))
         ));
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -6081,7 +6097,7 @@ mod tests {
             (4, 2, 1, 0, 0)
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -6158,7 +6174,7 @@ mod tests {
             0
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -6233,7 +6249,7 @@ mod tests {
             .await?;
         assert_eq!(store.activity_counts().await?.artifact_unknown, 0);
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -6335,7 +6351,7 @@ mod tests {
             receipt[0]
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -6432,7 +6448,7 @@ mod tests {
             assert!(samples.last().unwrap().workspace_cleanup.is_none());
         }
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -6497,7 +6513,7 @@ mod tests {
         assert!(history[2].disk_total_bytes.is_none() && history[2].workspace_cleanup.is_none());
         assert!(store.probe_history("b").await?.is_empty());
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -7026,7 +7042,7 @@ mod tests {
         assert!(earlier.newer && earlier.older);
         assert_eq!(earlier.counts.succeeded, 2);
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -7082,7 +7098,7 @@ mod tests {
         assert!(focused.newer && !focused.older && !focused.missing);
         assert_eq!(focused.items[0].id, "3");
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -7398,7 +7414,7 @@ mod tests {
         assert_eq!(store.tasks().await?.len(), 2);
         assert_eq!(store.runs().await?.len(), 1);
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -7551,7 +7567,7 @@ mod tests {
         assert_eq!((run.state.as_str(), run.rework_count), ("Reviewing", 0));
         assert_eq!(store.pull_requests().await?.len(), 1);
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -7942,7 +7958,7 @@ mod tests {
             Err(StoreError::Forbidden)
         ));
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -8194,7 +8210,7 @@ mod tests {
         assert!(store.schedule_presubmit(&next, "tree2").await.is_err());
         store.schedule_presubmit(&current, "tree3").await?;
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -8636,7 +8652,7 @@ mod tests {
             Err(StoreError::Forbidden)
         ));
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -8898,7 +8914,7 @@ mod tests {
             2
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -8929,7 +8945,7 @@ mod tests {
             .await?;
         assert_eq!(phase, "obsolete");
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -8959,7 +8975,7 @@ mod tests {
         assert_eq!(counts, [("failed".into(), 2), ("queued".into(), 1)].into());
         assert!(store.review_check_counts(&claim, "new").await?.is_empty());
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -9048,7 +9064,7 @@ mod tests {
         assert!(store.claim_review().await?.is_none());
         assert_eq!(store.reviews(&first.pr_id).await?.len(), 2);
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -9107,7 +9123,7 @@ mod tests {
         assert_eq!(store.harness_health("model").await?.samples, 0);
         assert_eq!(store.harness_usage("model").await?.len(), 3);
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -9221,7 +9237,7 @@ mod tests {
             .enumerate()
             .all(|(i, e)| e.sequence == i as i64));
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -9317,7 +9333,7 @@ mod tests {
             .all(|child| child.state == "Succeeded"));
         store.claim_job("check").await?;
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -9410,7 +9426,7 @@ mod tests {
         store.update_server_status("z-near", "offline").await?;
         assert_eq!(store.claim_agent().await?.unwrap().worker, "a-far");
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -9617,7 +9633,7 @@ mod tests {
         store.fail_agent(&retry, "drained").await?;
         assert_eq!(store.run("first").await?.state, "Cancelled");
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -9702,7 +9718,7 @@ mod tests {
             3
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -9750,7 +9766,7 @@ mod tests {
             saved.workflow_deadline
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -9908,7 +9924,7 @@ mod tests {
         let store = Store::connect(&path).await?;
         assert_eq!(store.job("j").await?, stopped);
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -10023,7 +10039,7 @@ mod tests {
             5
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -10141,7 +10157,7 @@ mod tests {
             2
         );
         reopened.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -10313,7 +10329,7 @@ mod tests {
         write("removed", Committed).await?;
         assert_eq!(store.activity_counts().await?.pending_pushes, 0);
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -10473,7 +10489,7 @@ mod tests {
             Some("revoked")
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -10587,7 +10603,7 @@ mod tests {
             2
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -10834,7 +10850,7 @@ mod tests {
                 .is_none()
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -10898,7 +10914,7 @@ mod tests {
             reopened.pool.close().await;
             Ok::<_,StoreError>(())
         }).await?;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -11016,7 +11032,7 @@ mod tests {
         }
         store.claim_job("test").await?;
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -11117,7 +11133,7 @@ mod tests {
             2
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -11304,7 +11320,7 @@ mod tests {
         store.claim_job("d").await?;
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE event->>'$.kind' IN ('workflow.retry','job.retry')").fetch_one(store.pool()).await?,3);
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -12918,7 +12934,7 @@ mod tests {
         );
         assert!(store.artifacts_for_job("job").await?.is_empty());
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -13020,7 +13036,7 @@ mod tests {
         );
         assert!(store.expired_copies().await?.is_empty());
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -13092,7 +13108,7 @@ mod tests {
         );
         assert!(store.claim_agent().await?.is_some());
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -13125,7 +13141,7 @@ mod tests {
         assert_eq!(model.harness, "minimal@1");
         assert_eq!(model.adaptation_status, "needs_retest");
         store.pool().close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 

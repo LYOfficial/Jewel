@@ -296,6 +296,6 @@ mod tests {
             );
         }
         store.pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        crate::remove_fixture_files(path);
     }
 }

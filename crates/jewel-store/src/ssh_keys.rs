@@ -80,7 +80,7 @@ mod tests {
             ));
         }
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 }

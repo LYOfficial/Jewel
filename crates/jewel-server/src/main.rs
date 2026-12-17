@@ -29,7 +29,7 @@ use jewel_store::{
     CreateArtifactInput, CreateDeploymentInput, CreateIssueCommentInput, CreateIssueInput,
     CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
     CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, JobAction, MasterKey,
-    Store, StoreError, UpdateIssueInput,
+    RunOptions, Store, StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -880,6 +880,8 @@ async fn bootstrap(
             users,
             organizations,
         )) => {
+            let servers =
+                probes::server_rows(servers, identity.as_ref().is_some_and(|a| a.is_superadmin));
             (
                 [(header::CACHE_CONTROL, "private, no-store")],
                 Json(
@@ -2259,9 +2261,9 @@ async fn list_servers(
     auth: server_access::Session,
 ) -> impl IntoResponse {
     match store.visible_servers(auth.as_deref()).await {
-        Ok(items) => (
+        Ok(servers) => (
             [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"items": items})),
+            Json(json!({"items": probes::server_rows(servers, auth.as_ref().is_some_and(|a| a.is_superadmin))})),
         )
             .into_response(),
         Err(error) => store_error(error),
@@ -3120,7 +3122,7 @@ struct CreateTaskRunRequest {
 
 /// Create a task and its first run together. An optional issue link requires a human session. Dispatch is separate.
 #[utoipa::path(post, path = "/api/v1/task-runs", tag = "Tasks", request_body = CreateTaskRunRequest,
-    responses((status = 201, body = jewel_store::RunRecord), (status = 409, description = "task_preview_changed")))]
+    responses((status = 201, body = jewel_store::RunRecord), (status = 400, description = "Invalid role or Harness"), (status = 409, description = "task_preview_changed")))]
 async fn create_task_run(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -3564,14 +3566,6 @@ async fn merge_pull_request(
     }
 }
 
-#[derive(Deserialize, Default, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-struct RunOptions {
-    tester_harness: Option<String>,
-    /// A permitted coding profile ID or `priority`. Requires a human session.
-    coder_choice: Option<String>,
-}
-
 /// Create another run for a task. Dispatch is separate.
 #[utoipa::path(post, path = "/api/v1/tasks/{id}/runs", tag = "Tasks", request_body = RunOptions, responses((status = 201, body = jewel_store::RunRecord), (status = 409, description = "Coding profile unavailable"), (status = 400, description = "Invalid model combination")))]
 async fn create_run(
@@ -3588,13 +3582,7 @@ async fn create_run(
         Err(response) => return response,
     };
     match store
-        .create_selected_run(
-            &id,
-            &task_id,
-            session,
-            options.tester_harness.as_deref(),
-            options.coder_choice.as_deref(),
-        )
+        .create_selected_run(&id, &task_id, session, &options)
         .await
     {
         Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),

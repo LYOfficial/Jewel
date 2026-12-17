@@ -975,8 +975,8 @@ echo "[11/16] plan two parallel worktrees and verify the combined commit"
 group_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Parallel task","description":"two independent changes","mode":"group","max_rework":2}' \
   "$BASE_URL/api/v1/tasks")
-group_run=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
-  -d '{"tester_harness":"jewel-native@1"}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$group_task" | json_field '["id"]')/runs")
+group_run=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+  -d '{"role_harnesses":{"planner":"jewel-native@1","coder":"text-tools@1","reviewer":"minimal@1"},"tester_harness":"jewel-native@1"}' "$BASE_URL/api/v1/tasks/$(printf '%s' "$group_task" | json_field '["id"]')/runs")
 group_run_id=$(printf '%s' "$group_run" | json_field '["id"]')
 dispatch "$group_run_id"
 guide tester
@@ -988,11 +988,12 @@ assert [(c["role"],c["state"]) for c in json.load(sys.stdin)["items"]]==[("coder
 api_curl -fsS "$run_api/checkpoints/$group_checkpoint" | python3 -c 'import json,sys
 f=json.load(sys.stdin)["files"]
 manifest=json.loads(f["manifest.json"])
-assert (manifest["harness"],manifest["tester_harness"])==("minimal@1","jewel-native@1")
+assert (manifest["harness"],manifest["tester_harness"])==("text-tools@1","jewel-native@1")
+assert (manifest["planner_harness"],manifest["reviewer_harness"])==("jewel-native@1","minimal@1")
 assert "test_contract.py" in f["plan.md"] and "contract.py" in f["plan.md"]
 events=[json.loads(line) for line in f["transcript.ndjson"].splitlines()]
 metrics={e["data"]["role"]:e["data"]["harness"] for e in events if e["kind"]=="harness.metrics"}
-assert metrics==dict(planner="minimal@1",coder="minimal@1",tester="jewel-native@1"), metrics
+assert metrics==dict(planner="jewel-native@1",coder="text-tools@1",tester="jewel-native@1"), metrics
 assert [e["kind"] for e in events if e["kind"].startswith("child.")]==["child.started"]*2+["child.finished"]*2
 results=[e["data"] for e in events if e["kind"]=="child.finished"]
 assert len({r["patch_ref"] for r in results})==2 and all(r["usage"]["input_tokens"]>0 for r in results)
@@ -1178,7 +1179,7 @@ print("Truncated response discarded, retry and full usage verified in checkpoint
 check_harness "$run_id" "$checkpoint" minimal@1
 api_curl -fsS "$bench_api/usage" | python3 -c 'import json,sys
 rows=json.load(sys.stdin)["harness"]
-assert {r["role"] for r in rows if r["run_id"]==sys.argv[1]}=={"planner","coder","tester"}
+assert {r["role"]:r["harness"] for r in rows if r["run_id"]==sys.argv[1]}==dict(planner="jewel-native@1",coder="text-tools@1",tester="jewel-native@1")
 assert any(r["run_id"]==sys.argv[2] and r["attempts"]==2 for r in rows)
 assert any(r["run_id"]==sys.argv[3] and r["harness"]=="jewel-native@1" for r in rows)' "$group_run_id" "$run_id" "$next_run"
 api_curl -fsS "$bench_api/adaptation-reports" | python3 -c 'import json,sys

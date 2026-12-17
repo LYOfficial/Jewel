@@ -164,7 +164,18 @@ pub(super) async fn scheduler(store: Store) {
 
 async fn review(store: &Store, c: &ReviewClaim) -> Result<()> {
     let task = store.task_for_run(&c.run_id).await?;
-    let model = store.model_profile(&c.model_id).await?;
+    let profiles = store.run_models(&c.run_id).await?;
+    let model = profiles
+        .iter()
+        .find(|m| m.role == "reviewer" && m.model_id == c.model_id)
+        .context("reviewer snapshot missing")?;
+    // Never apply editing tools to review, including for legacy bindings. Both
+    // profiles retain the same evidence, safety rules and verdict validator.
+    let (system, output_limit) = if model.harness == "minimal@1" {
+        (format!("{SYSTEM} Keep findings concise. Prioritize blocking issues and omit optional commentary."), 2048)
+    } else {
+        (SYSTEM.to_owned(), 4096)
+    };
     let pr = store.pull_request(&c.pr_id).await?;
     let repo = browse_repository_path(&pr.repository_owner, &pr.repository_name)
         .map_err(|_| anyhow::anyhow!("missing repository"))?;
@@ -209,7 +220,7 @@ async fn review(store: &Store, c: &ReviewClaim) -> Result<()> {
         "advisory_pr_checks":{"source_oid":diff.source_oid,"target_oid":diff.target_oid,
             "counts_by_state":checks}}).to_string();
     let mut secrets = Vec::new();
-    for pinned in store.run_models(&c.run_id).await? {
+    for pinned in &profiles {
         secrets.push(model_key(store, &pinned.model_id).await?);
     }
     for key in ["JEWEL_MASTER_KEY", "JEWEL_API_TOKEN"] {
@@ -229,18 +240,18 @@ async fn review(store: &Store, c: &ReviewClaim) -> Result<()> {
         jiff::Timestamp::now().as_second(),
         165,
         100_000,
-        4096,
+        output_limit,
     )?
     .value;
     let input = ModelChatRequest {
         run_id: c.run_id.clone(),
         gateway_token: token.clone(),
         messages: vec![
-            json!({"role":"system","content":SYSTEM}),
+            json!({"role":"system","content":system}),
             json!({"role":"user","content":evidence}),
         ],
         tools: vec![],
-        max_tokens: Some(4096),
+        max_tokens: Some(output_limit),
         stream: false,
     };
     secrets.push(token.clone());
@@ -254,7 +265,7 @@ async fn review(store: &Store, c: &ReviewClaim) -> Result<()> {
                 model_id: &c.model_id,
                 ttl_seconds: 165,
                 input_budget: 100_000,
-                output_budget: 4096,
+                output_budget: output_limit.into(),
                 requests_per_minute: 1,
             },
         )

@@ -95,7 +95,8 @@ def run_group(task, root, planner, schemas, emit):
     tools = dict(read=workspace.read, glob=workspace.glob, search=workspace.search, delegate=delegate)
     drive('planner', planner, tools, 'Plan two independent changes. Call delegate once for coder '
           'and once for tester with separate paths, concrete briefs and a shared contract. '
-          'Each must change files. Task:\n' + task['prompt'], lambda: len(plans) == 2, task['harness'])
+          'Each must change files. Task:\n' + task['prompt'], lambda: len(plans) == 2,
+          task.get('planner_harness') or task['harness'])
     send(Kind.GROUP_PLAN, **plans)
     plan = '\n'.join(f"- {role}: {plans[role]['brief']}" for role in ROLES)
     base = git(root, 'rev-parse', 'HEAD')

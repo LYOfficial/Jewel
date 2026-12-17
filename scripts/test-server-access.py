@@ -122,6 +122,7 @@ def check_task_dialog(base, page, member, admin, user, model):
     assert stale.value.status == 409
     expect(dialog.get_by_role('alert')).to_have_text(m['taskChanged'])
     expect(dialog.locator('dl')).to_contain_text('demo-critic')
+    expect(dialog.locator('[name=coder_harness],[name=reviewer_harness],[name=planner_harness]')).to_have_count(0)
     assert api('bootstrap', token=user)['tasks'] == before['tasks']
     policy.select_option('agent_plus_human')
     if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
@@ -161,6 +162,7 @@ def check_task_dialog(base, page, member, admin, user, model):
         submit.click()
     original, run = receipts[0]
     assert original['preview']['coder_choice'] == private
+    assert 'role_harnesses' not in original['preview']
     assert retried.value.request.post_data_json == original and retried.value.json() == run
     assert run['state'] == 'Created'
     member.wait_for_url(base + '/#/run/' + run['id'])
@@ -186,8 +188,26 @@ def check_task_dialog(base, page, member, admin, user, model):
     expect(form.locator('[type=submit]')).to_be_disabled()
     expect(admin_choice.locator(f'option[value="{private}"]')).to_have_count(0)
     admin_choice.select_option('')
+    form.locator('.j-task-mode').last.click()
+    roles = dict(coder='text-tools@1', planner='jewel-native@1', reviewer='minimal@1')
+    for role, harness in roles.items():
+        form.locator(f'[name={role}_harness]').select_option(harness)
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        form.locator('header select').select_option(lang)
+        words = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(form.get_by_text(words['plannerWorkerHint'])).to_be_visible()
+        for role, harness in dict(roles, tester=roles['coder']).items():
+            expect(form.get_by_text(words['terms'][role], exact=True).locator('xpath=following-sibling::dd[1]')).to_contain_text(harness)
+        assert form.evaluate('el=>[el, el.querySelector(".j-task-scroll")].every(e=>e.scrollWidth<=e.clientWidth)')
+    form.locator('.j-task-mode').first.click()
+    expect(form.locator('[name=planner_harness]')).to_have_count(0)
+    expect(form.get_by_text(m['plannerWorkerHint'])).to_have_count(0)
     with page.expect_response(endpoint) as created:
         form.locator('[type=submit]').click()
+    submitted = created.value.request.post_data_json['preview']
+    assert submitted['role_harnesses'] == dict(coder=roles['coder'], reviewer=roles['reviewer'])
+    assert submitted['models'] == api('repositories/alice/demo/models', token=admin)['items']
+    assert {p['role']: p['harness'] for p in api('runs/'+created.value.json()['id']+'/models', token=admin)['items']} == submitted['role_harnesses']
     automatic = api('tasks/' + created.value.json()['task_id'], token=admin)
     assert automatic['mode'] == 'single' and automatic['merge_policy'] == 'auto' and automatic['max_rework'] == 2
     print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
@@ -2754,8 +2774,11 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
     for endpoint, field in [('bootstrap', 'servers'), ('servers', 'items')]:
         row = next(r for r in api(endpoint, token=user)[field] if r['id'] == host)
         assert 'build_cache' not in row['last_probe']['node']
+        assert 'worker_checks' not in row['last_probe']['node']
     api(path + '/probe-history', token=user, status=403)
     api(path + '/permissions', grant(alice, operate=True), admin)
+    row = next(r for r in api('servers', token=user)['items'] if r['id'] == host)
+    assert row['last_probe']['node']['worker_checks'] == sample['worker_checks']
     assert api(path + '/probe-history', token=user)['items'][0]['build_cache'] == sample['build_cache']
     items = alerts(user)
     assert {n['state'] for n in items} == {'disk_critical', 'cleanup_error', 'artifact_full', 'cache_high'}
@@ -3526,7 +3549,62 @@ def exercise(directory, admin, password, browser, extra_secrets):
         expect(machine_card.get_by_role('button', name=m['offboardCheck'])).to_have_count(0)
         badge = m['nodeDetected' if value == 1 else 'nodeNotDetected']
         expect(machine_card.get_by_text(m['nodeAgentSandbox'] + ' · ' + badge, exact=True)).to_be_visible()
+        expect(machine_card.get_by_text(m['nodeBothBlocked' if value != 1 else 'nodeJobsBlocked'])).to_be_visible()
+        expect(machine_card.get_by_text(m['nodeFeatureHint'].format(m['nodeDeadline']))).to_be_visible()
+        expect(machine_card.get_by_text(m['nodeRefreshHint'])).to_have_count(int(value != 1))
         view.goto(base + '/#/run/' + run)
+    info.update(agent_sandbox=0, agent_runtime=False, git=False, job_sandbox=0, job_deadline=1, planner_harness=1)
+    view.goto(base + '/#/servers')
+    view.reload()
+    expect(machine_card.get_by_text(m['nodeBothBlocked'])).to_be_visible()
+    expect(machine_card.get_by_text(m['nodeIsolationHint'])).to_have_count(0)
+    machine_card.get_by_role('button', name=m['details'], exact=True).click()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        view.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        for key in ('nodeBothBlocked', 'nodeIsolationHint', 'nodeGitHint', 'nodeRuntimeHint'):
+            expect(machine_card.get_by_text(messages[key], exact=True)).to_be_visible()
+        expect(machine_card.get_by_text(messages['nodePlannerHarness'] + ' · ' + messages['nodeDetected'])).to_be_visible()
+        assert view.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    checks = dict(root=True, bwrap=False, prlimit=False, python='outdated', git=False)
+    info.update(worker_checks=checks, git=True)
+    view.reload()
+    machine_card.get_by_role('button', name=m['details'], exact=True).click()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        view.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        for key in ('nodeRootHint', 'nodePythonOld', 'nodeGitHint'):
+            expect(machine_card.get_by_text(messages[key], exact=True)).to_be_visible()
+        for name, package in (('bwrap', 'Bubblewrap'), ('prlimit', 'util-linux')):
+            text = messages['nodeProgramHint'].format('/usr/bin/' + name, package)
+            expect(machine_card.get_by_text(text, exact=True)).to_be_visible()
+        for key in ('nodeIsolationHint', 'nodeRuntimeHint', 'nodePolicyHint'):
+            expect(machine_card.get_by_text(messages[key], exact=True)).to_have_count(0)
+        assert view.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    checks.update(root=False, bwrap=True, prlimit=True, git=True)
+    for status, text in [('failed', m['nodePythonFailed']), ('ready', m['nodeRuntimeHint']),
+                         ('unavailable', m['nodeProgramHint'].format('/usr/bin/python3', 'Python 3.11+'))]:
+        checks['python'] = status
+        view.reload()
+        machine_card.get_by_role('button', name=m['details'], exact=True).click()
+        expect(machine_card.get_by_text(text, exact=True)).to_be_visible()
+        expect(machine_card.get_by_text(m['nodePolicyHint'])).to_be_visible()
+        expect(machine_card.get_by_text(m['nodeRootHint'])).to_have_count(0)
+    info.update(git=True, job_sandbox=1, job_env_pipe='1')
+    view.reload()
+    expect(machine_card.get_by_text(m['nodeAgentBlocked'])).to_be_visible()
+    machine['role'] = 'trusted'
+    view.reload()
+    machine_card.get_by_role('button', name=m['details'], exact=True).click()
+    expect(machine_card.get_by_text(m['nodeJobsBlocked'])).to_be_visible()
+    expect(machine_card.get_by_text(m['nodeFeatureHint'].format(m['nodeEnvPipe']))).to_be_visible()
+    expect(machine_card.get_by_text(m['nodeRuntimeHint'])).to_have_count(0)
+    expect(machine_card.get_by_text('/usr/bin/python3', exact=False)).to_have_count(0)
+    info.update(job_env_pipe=1)
+    view.reload()
+    expect(machine_card).to_be_visible()
+    for key in ('nodeAgentBlocked', 'nodeJobsBlocked', 'nodeBothBlocked'):
+        expect(machine_card.get_by_text(m[key])).to_have_count(0)
     view.close()
     print('Mobile agent queue and sandbox capability: old probe, string, integer and three locales OK')
     api('servers/' + worker + '/probe', {}, user, 403)
@@ -3794,10 +3872,30 @@ def exercise(directory, admin, password, browser, extra_secrets):
     card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='legacy', exact=True))
     expect(card.get_by_text(m['nodeFirstInstall'])).to_be_visible()
     expect(card.get_by_role('button', name=m['installNode'])).to_be_enabled()
+    snapshot = api('bootstrap', token=admin)
+    machine = next(s for s in snapshot['servers'] if s['id'] == host)
+    machine['node_upload'] = dict(updating=False, received=262144, total=1048576, elapsed_seconds=39)
+    page.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=snapshot))
+    page.reload()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        expect(card.get_by_role('progressbar', name=messages['nodeInstalling'])).to_have_attribute('value', '262144')
+        expect(card.get_by_text('25%', exact=True)).to_be_visible()
+        expect(card.get_by_text(messages['nodeFirstInstall'])).to_have_count(0)
+        expect(card.get_by_role('button', name=messages['nodeInstalling'])).to_be_disabled()
+        expect(card.get_by_role('button', name=messages['editServer'])).to_be_disabled()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    machine['node_upload'].update(updating=True, received=1048576)
+    page.reload()
+    expect(card.get_by_text(m['nodeVerifying'])).to_be_visible()
+    expect(card.get_by_role('progressbar', name=m['nodeUpdating'])).to_be_visible()
+    page.unroute(base + '/api/v1/bootstrap')
     for _ in range(4):
         assert api('servers/' + host + '/probe', {}, admin, 502)['error'] == 'probe_credentials'
     page.goto(base + '/#/servers')
     page.reload()
+    expect(card.get_by_role('progressbar')).to_have_count(0)
     expect(card.get_by_text(m['nodeFirstInstall'])).to_have_count(0)
     card.get_by_role('button', name=m['details'], exact=True).click()
     region = card.locator('section')
@@ -3821,7 +3919,15 @@ def exercise(directory, admin, password, browser, extra_secrets):
         if calls[-1]['action'] == 'check':
             route.fulfill(json=dict(arch='x86_64', **hashes))
         else:
-            route.fulfill(status=refusal[0], json=dict(error=refusal[1]))
+            assert route.request.headers['x-jewel-node-receipt'] == '1'
+            if refusal[0] == 409:
+                route.fulfill(status=409, json=dict(error=refusal[1]))
+            elif refusal[0] == 504:
+                route.fulfill(status=504, body='Gateway Timeout')
+            elif refusal[0] == 202:
+                route.fulfill(status=202, body='\n\n{"status":200,"body":')
+            else:
+                route.fulfill(status=202, json=dict(status=refusal[0], body=dict(error=refusal[1])))
 
     page.route(url, update_response)
     card.get_by_role('button', name=m['checkNodeUpdate']).click()
@@ -3838,7 +3944,8 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(apply).to_have_count(0)
     assert calls == [dict(action='check'), dict(action='apply', confirm=True, **hashes)]
     for refusal in ((507, 'node_storage_full'), (502, 'node_update_rolled_back'), (409, 'node_update_inspection'),
-                    (502, 'node_transfer_interrupted'), (502, 'node_upload_incomplete')):
+                    (502, 'node_transfer_interrupted'), (502, 'node_upload_incomplete'),
+                    (504, 'node_receipt_unknown'), (202, 'node_receipt_unknown')):
         card.get_by_role('button', name=m['checkNodeUpdate']).click()
         page.once('dialog', lambda dialog: dialog.accept())
         apply.click()
@@ -3959,6 +4066,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     # have no total; a missing cleanup response must not read as zero errors.
     gib = 2**30
     sample = dict(os='linux', arch='x86_64', git=True, disk_available_bytes=0, disk_total_bytes=100*gib,
+                  worker_checks=dict(root=False, bwrap=False, prlimit=True, git=True, python='ready'),
                   build_cache=dict(bytes=23*gib, idle_bytes=18*gib),
                   artifact_quota=dict(limit_bytes=8*gib, used_bytes=9*gib),
                   workspace_cleanup=dict(removed=3, errors=1, pressure=True))

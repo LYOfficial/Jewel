@@ -234,6 +234,7 @@ struct Endpoint {
     token: String,
     child_tokens: BTreeMap<String, String>,
     tester_harness: Option<String>,
+    planner_harness: Option<String>,
     store: Store,
 }
 
@@ -371,7 +372,12 @@ impl Worker {
         serde_json::from_value(reply.result.context(method)?).context(method)
     }
 
-    pub(super) async fn open_agent(&mut self, id: &str, port: u16) -> Result<()> {
+    pub(super) async fn open_agent(
+        &mut self,
+        id: &str,
+        port: u16,
+        require_planner: bool,
+    ) -> Result<()> {
         let workspace: Value = self
             .rpc(
                 "agent.open",
@@ -379,6 +385,10 @@ impl Worker {
             )
             .await?;
         ensure!(workspace["agent_sandbox"] == 1, "agent sandbox unavailable");
+        ensure!(
+            !require_planner || workspace["planner_harness"] == 1,
+            "worker lacks planner Harness support"
+        );
         Ok(())
     }
 
@@ -463,7 +473,7 @@ impl Worker {
                         let expected = match role.as_str() {
                             "tester" => endpoint.tester_harness.as_ref(),
                             "planner" if endpoint.tester_harness.is_some() && !planned => {
-                                Some(&model.harness)
+                                Some(endpoint.planner_harness.as_ref().unwrap_or(&model.harness))
                             }
                             "coder" if planned == endpoint.tester_harness.is_some() => {
                                 Some(&model.harness)
@@ -658,7 +668,9 @@ async fn work(
         let _ = axum::serve(listener, app).await;
     }));
     endpoint.store.agent_heartbeat(claim).await?;
-    worker.open_agent(&claim.attempt, port).await?;
+    worker
+        .open_agent(&claim.attempt, port, endpoint.planner_harness.is_some())
+        .await?;
     let cloned = worker
         .rpc::<bool>(
             "agent.checkout",
@@ -693,6 +705,7 @@ async fn work(
     store.agent_heartbeat(claim).await?;
     let started:ExecStartResponse=worker.rpc("agent.run",json!({
         "run_id":claim.run_id,"model":model.model,"harness":model.harness,
+        "planner_harness":endpoint.planner_harness,
         "mode":if endpoint.tester_harness.is_some(){"group"}else{"single"},"tester_harness":endpoint.tester_harness,
         "child_tokens":endpoint.child_tokens,"role":"coder","gateway_token":endpoint.token,"prompt":prompt,"max_seconds":570
     })).await?;
@@ -726,6 +739,7 @@ async fn work(
         serde_json::from_str(files.get("manifest.json").context("missing manifest")?)?;
     ensure!(
         manifest["harness"] == model.harness
+            && manifest["planner_harness"] == json!(endpoint.planner_harness)
             && manifest["tester_harness"] == json!(endpoint.tester_harness),
         "worker harness differs from Run snapshot"
     );
@@ -761,6 +775,14 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
         .find(|m| m.role == "coder")
         .context("missing coder")?;
     let task = store.task_for_run(run).await?;
+    let planner_harness = models
+        .iter()
+        .find(|m| m.role == "planner")
+        .map(|m| m.harness.clone());
+    let reviewer_harness = models
+        .iter()
+        .find(|m| m.role == "reviewer")
+        .map(|m| m.harness.clone());
     let tester_harness = (task.mode == "group").then(|| {
         models
             .iter()
@@ -857,6 +879,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
         token: issue()?.value,
         child_tokens,
         tester_harness: tester_harness.clone(),
+        planner_harness: planner_harness.clone(),
         store: store.clone(),
     };
     let mut issued = Vec::new();
@@ -945,7 +968,12 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
                 }
                 redactions = manifest["redactions"].as_u64().unwrap_or_default() as usize;
                 manifest["harness"] = json!(harness);
+                if let Some(reviewer) = &reviewer_harness {
+                    manifest["reviewer_harness"] = json!(reviewer);
+                }
                 if let Some(tester) = &tester_harness {
+                    manifest["planner_harness"] =
+                        json!(planner_harness.as_ref().unwrap_or(&harness));
                     manifest["tester_harness"] = json!(tester);
                 }
                 bundle.insert("manifest.json".into(), manifest.to_string());

@@ -19,15 +19,37 @@ def main(base, role, name, fingerprint):
         return subprocess.check_output(['docker', 'compose', 'exec', '-T', *flags, service, *args],
                                        input=data, text=True, timeout=20)
 
-    def post(path, body, expected, auth=token):
+    def post(path, body, expected, auth=token, *, receipt=False):
         endpoint = path if path.startswith('/ssh-keys') else '/servers' + path
         request = Request(base + '/api/v1' + endpoint, json.dumps(body).encode(),
                           {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + auth})
+        if receipt:
+            request.add_header('X-Jewel-Node-Receipt', '1')
         try:
-            response = urlopen(request, timeout=45)
+            response = urlopen(request, timeout=15 if receipt else 45)
         except HTTPError as error:
             response = error
         with response:
+            if receipt:
+                assert response.status == 202 and response.headers['X-Accel-Buffering'] == 'no'
+                if role == 'worker' and path.endswith('/install-node') and expected == 200:
+                    # The reader stalls for 17s; neither headers alone nor a
+                    # single leading byte can satisfy this socket timeout.
+                    assert response.read(2) == b'\n\n'
+                    assert post(path, body, 429)['error'] == 'probe_busy'
+                    for route, key in (('servers', 'items'), ('bootstrap', 'servers')):
+                        req = Request(base + '/api/v1/' + route, headers={'Authorization': 'Bearer ' + token})
+                        with urlopen(req, timeout=5) as view:
+                            rows = json.load(view)[key]
+                        uploads = [(row['id'], row['node_upload']) for row in rows if 'node_upload' in row]
+                        (server_id, progress), = uploads
+                        assert server_id == path.split('/')[1]
+                        assert progress['updating'] is False and progress['elapsed_seconds'] >= 9
+                        assert progress['received'] == 262144 < progress['total']
+                envelope = json.load(response)
+                assert envelope['status'] == expected, (role, envelope['status'], envelope['body'].get('error'))
+                assert not {'login', 'password', 'private_key'}.intersection(envelope['body'])
+                return envelope['body']
             result = json.load(response)
             if response.status == 422 and result.get('error') == 'node_incompatible':
                 logs = subprocess.check_output(['docker', 'compose', 'logs', '--tail', '30', 'jewel'], text=True)
@@ -212,20 +234,33 @@ def main(base, role, name, fingerprint):
     assert post('/' + result['id'] + '/probe', {}, 502) == dict(
         error='remote node exited with status 127', status='pending')
     assert post('/' + result['id'] + '/node-update', dict(action='check'), 409)['error'] == 'node_not_installed'
+    # The disposable workers have one network and no other active clients.
+    # Verify actual wire bytes, including the capability probe, rather than
+    # inferring compression from the preferred algorithm list.
+    def received():
+        return int(compose(host, 'cat', '/sys/class/net/eth0/statistics/rx_bytes'))
+
+    before_upload = received() if role != 'deploy' else None
     if role == 'worker':
-        # Stall consumption past the SSH handshake deadline in this disposable
-        # fixture. Fill the SSH window without changing host networking.
+        # Pause after one confirmed block, past the handshake deadline. The
+        # other blocks queued by the controller must not count as received.
         wrapper = '/usr/local/bin/head'
         compose(host, 'sh', '-ec', 'set -C; cat > "$1"; chmod 755 "$1"', 'sh', wrapper,
-                data='#!/bin/sh\nif [ "$1" = -c ]; then touch "$HOME/.stalled"; sleep 17; fi\nexec /usr/bin/head "$@"\n')
+                data='#!/bin/sh\nif [ "$1" = -c ] && [ "$(stat -c %s .jewel-upload-v1)" = 262144 ]; then\n'
+                     '    touch "$HOME/.stalled"; sleep 17\nfi\nexec /usr/bin/head "$@"\n')
         try:
-            probe = post(install, dict(confirm=True), 200)
+            probe = post(install, dict(confirm=True), 200, receipt=True)
             compose(host, 'test', '-e', '/home/jewel/.stalled')
             print('SSH node upload survived a 17s reader stall OK', file=sys.stderr)
         finally:
             compose(host, 'unlink', wrapper)
     else:
         probe = post(install, dict(confirm=True), 200)
+    if before_upload is not None:
+        wire = received() - before_upload
+        size = int(compose(host, 'stat', '-c', '%s', node))
+        assert (0 < wire < size if role == 'worker' else wire >= size), (role, wire, size)
+        print(role, 'SSH installation: received', wire, 'bytes for', size, 'byte node', file=sys.stderr)
     assert probe['server']['status'] == 'ready' and probe['node']['version'] and probe['node']['git']
     info = probe['node']
     assert info['os'] == 'linux' and info['arch'] == compose(host, 'uname', '-m').strip()
@@ -269,7 +304,7 @@ def main(base, role, name, fingerprint):
     assert compose(host, 'stat', '-c', '%a %U', node).strip() == '700 jewel'
     expected = compose('jewel', 'sha256sum', '/usr/local/bin/jewel-node').split()[0]
     inode = compose(host, 'stat', '-c', '%i', node)
-    post(install, dict(confirm=True), 409)
+    assert post(install, dict(confirm=True), 409, receipt=role == 'worker')['error'] == 'node_already_exists'
     assert compose(host, 'stat', '-c', '%i', node) == inode
     assert compose(host, 'sha256sum', node).split()[0] == expected
     update = '/' + result['id'] + '/node-update'
@@ -292,8 +327,9 @@ def main(base, role, name, fingerprint):
     assert post(update, apply, 409)['error'] == 'node_update_changed'
     compose(host, 'unlink', backup)
     assert compose(host, 'stat', '-c', '%i', node) == inode
-    probe = post(update, apply, 200)
+    probe = post(update, apply, 200, receipt=role == 'worker')
     assert probe['server']['status'] == 'ready' and probe['node']['agent_runtime'] is True
+    assert 'worker_checks' not in probe['node']
     assert compose(host, 'stat', '-c', '%a %U', node).strip() == '700 jewel'
     assert compose(host, 'stat', '-c', '%i', node) != inode
     assert compose(host, 'stat', '-c', '%i', backup) == inode
@@ -340,6 +376,24 @@ with (root / 'artifact-quota-mib').open('x') as f: f.write('1')
         quota_check(False)
         print('Artifact quota: SSH, history, alerts, metrics and recovery OK', file=sys.stderr)
     if role == 'worker':
+        # Only in this disposable worker, make the real sandbox unavailable.
+        # Reuse the pinned SSH transport to distinguish a missing executable
+        # from a host policy failure, then verify that the next probe clears it.
+        program = '/usr/bin/bwrap'
+        mode = compose(host, 'stat', '-c', '%a', program).strip()
+        compose(host, 'chmod', '600', program)
+        try:
+            restricted = post('/' + result['id'] + '/probe', {}, 200)
+            assert restricted['server']['status'] == 'ready'
+            assert restricted['node']['agent_sandbox'] == restricted['node']['job_sandbox'] == 0
+            assert restricted['node']['worker_checks'] == dict(root=False, bwrap=False, prlimit=True,
+                                                               git=True, python='ready')
+        finally:
+            compose(host, 'chmod', mode, program)
+        probe = post('/' + result['id'] + '/probe', {}, 200)
+        assert 'worker_checks' not in probe['node']
+        assert probe['node']['agent_sandbox'] == probe['node']['job_sandbox'] == 1
+        print('SSH worker diagnostics: restricted Bubblewrap, system paths and recovery OK', file=sys.stderr)
         # Interrupt the node only in the disposable container; retain the
         # successful snapshot until the manual check in e2e-demo recovers it.
         compose(host, 'chmod', '600', node)

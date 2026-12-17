@@ -53,6 +53,9 @@ services:
       dockerfile: scripts/Dockerfile.demo-node
   sshd-trusted:
     <<: *ssh
+    environment:
+      DEMO_AUTHORIZED_KEY: ${DEMO_AUTHORIZED_KEY:-}
+      DEMO_SSH_COMPRESSION: 'no'
     security_opt: *worker_security
     pids_limit: 512
     mem_limit: 2g

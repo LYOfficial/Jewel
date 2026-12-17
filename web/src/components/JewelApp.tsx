@@ -118,7 +118,15 @@ export type Probe = {
     user_namespace?: boolean | null;
     systemd_user?: boolean | null;
     agent_runtime?: boolean | null;
+    worker_checks?: {
+      root: boolean;
+      bwrap: boolean;
+      prlimit: boolean;
+      git: boolean;
+      python: "unavailable" | "outdated" | "failed" | "ready";
+    };
     agent_sandbox?: number;
+    planner_harness?: number;
     git: boolean;
     git_build?: number;
     docker: boolean;
@@ -268,6 +276,7 @@ function useJobHistory(api: Api, run: Run, initial: string) {
 }
 export type Server = {
   permissions?: Grant;
+  node_upload?: { updating: boolean; received: number; total: number; elapsed_seconds: number };
   id: string;
   name: string;
   host: string;
@@ -283,8 +292,15 @@ export type Server = {
   last_probe?: Probe | null;
   probed_at?: string | null;
 };
-const agentWorker = (s: Server) =>
+export const agentWorker = (s: Server) =>
   s.role === "worker" && s.status === "ready" && !!s.host_key_confirmed && s.last_probe?.node.agent_sandbox === 1;
+export const jobWorker = (s: Server) =>
+  (s.role === "worker" || s.role === "trusted") &&
+  s.status === "ready" &&
+  !!s.host_key_confirmed &&
+  s.last_probe?.node.job_sandbox === 1 &&
+  s.last_probe.node.job_deadline === 1 &&
+  (s.role !== "trusted" || s.last_probe.node.job_env_pipe === 1);
 type Model = {
   id: string;
   name: string;
@@ -1687,6 +1703,7 @@ function RunDetailPage({
   }
   const models = useResource<{ items: ModelSelection[] }>(api, `/api/v1/runs/${encodeURIComponent(run.id)}/models`);
   const coder = models.value?.items.some((m) => m.role === "coder");
+  const planner = models.value?.items.some((m) => m.role === "planner");
   // A deep link can arrive after another tab created the task. Only fetch the missing row.
   const knownTask = data.tasks.find((item) => item.id === run.task_id);
   const [taskVersion, retryTask] = useState(0);
@@ -1752,15 +1769,7 @@ function RunDetailPage({
     confirmGrant(undefined);
   }
   const showGrants = canDispatch && admin && postMergeChecks;
-  const trustedReady = data.servers.some(
-    (s) =>
-      s.role === "trusted" &&
-      s.status === "ready" &&
-      !!s.host_key_confirmed &&
-      s.last_probe?.node.job_env_pipe === 1 &&
-      s.last_probe.node.job_deadline === 1 &&
-      s.last_probe.node.job_sandbox === 1,
-  );
+  const trustedReady = data.servers.some((s) => s.role === "trusted" && jobWorker(s));
   const grants = useResource<GrantPreview>(
     api,
     showGrants ? `/api/v1/runs/${encodeURIComponent(run.id)}/workflow-grant` : undefined,
@@ -2151,9 +2160,15 @@ function RunDetailPage({
           </p>
         )}
         {(canDispatch || run.state === "Queued" || run.state === "Rework") &&
-          !workers.some((s) => agentWorker(s) && s.capacity >= (task?.mode === "group" ? 2 : 1)) && (
+          !workers.some(
+            (s) =>
+              agentWorker(s) &&
+              s.capacity >= (task?.mode === "group" ? 2 : 1) &&
+              (!planner || s.last_probe?.node.planner_harness === 1),
+          ) && (
             <p className="mt-3 text-sm text-[var(--warn)]">
               {tr(task?.mode === "group" ? "groupsNeedAReadyWorkerWithAt" : "waitingForWorker")}{" "}
+              {planner && `${tr("plannerWorkerHint")} `}
               <a href="#/servers" className="underline">
                 {tr("openServers")}
               </a>
@@ -2235,15 +2250,12 @@ function RunDetailPage({
         api={api}
         models={models}
       />
-      {history.page?.queued &&
-        !workers.some(
-          (s) => s.status === "ready" && s.last_probe?.node.job_sandbox === 1 && s.last_probe.node.job_deadline === 1,
-        ) && (
-          <p role="status" className="flex items-start gap-2 text-sm text-[var(--muted)]">
-            <Icon name="alert" size={16} />
-            {tr("waitingForSandbox")}
-          </p>
-        )}
+      {history.page?.queued && !workers.some(jobWorker) && (
+        <p role="status" className="flex items-start gap-2 text-sm text-[var(--muted)]">
+          <Icon name="alert" size={16} />
+          {tr("waitingForSandbox")}
+        </p>
+      )}
       <PageBoundary inline>
         <WorkflowJobs
           key={initialJob}
@@ -3466,6 +3478,7 @@ function Application() {
   const [runRetry, retryRun] = useState(0);
   const [formError, setFormError] = useState<Error | null>(null);
   const [saving, setSaving] = useState(false);
+  const [nodeTransfers, setNodeTransfers] = useState(0);
   const loadVersion = useRef(0);
   const runVersion = useRef(0);
   const prVersion = useRef(0);
@@ -3682,22 +3695,30 @@ function Application() {
   useEffect(() => {
     if (!token || !data.status || path !== "/servers") return;
     const controller = new AbortController();
-    const timer = window.setInterval(async () => {
-      if (document.hidden) return;
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
-      try {
-        const { items } = await api<{ items: Server[] }>("/api/v1/servers", { signal });
-        if (!signal.aborted)
-          setData((current) => (current.servers === data.servers ? { ...current, servers: items } : current));
-      } catch (error) {
-        if (!controller.signal.aborted) setApiError(asError(error));
-      }
-    }, 30000);
+    const uploading = nodeTransfers > 0 || data.servers.some((s) => s.node_upload);
+    let pending = false;
+    const timer = window.setInterval(
+      async () => {
+        if (document.hidden || pending) return;
+        pending = true;
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+        try {
+          const { items } = await api<{ items: Server[] }>("/api/v1/servers", { signal });
+          if (!signal.aborted)
+            setData((current) => (current.servers === data.servers ? { ...current, servers: items } : current));
+        } catch (error) {
+          if (!controller.signal.aborted) setApiError(asError(error));
+        } finally {
+          pending = false;
+        }
+      },
+      uploading ? 5000 : 30000,
+    );
     return () => {
       controller.abort();
       window.clearInterval(timer);
     };
-  }, [api, path, token, !!data.status, data.servers]);
+  }, [api, path, token, !!data.status, data.servers, nodeTransfers]);
   useEffect(() => {
     if (token && data.status && path.startsWith("/run/")) {
       void loadPanels().catch(() => {});
@@ -4005,12 +4026,37 @@ function Application() {
         : action === "install"
           ? { confirm: true }
           : {};
+    if (action !== "probe") setNodeTransfers((n) => n + 1);
     try {
-      return await api<Probe>(`/api/v1/servers/${encodeURIComponent(id)}/${endpoint}`, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
+      type Checked = Probe & { server: Server };
+      const result = await api<Checked | { status: number; body: Checked & { error?: string } }>(
+        `/api/v1/servers/${encodeURIComponent(id)}/${endpoint}`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+          headers: action === "probe" ? undefined : { "X-Jewel-Node-Receipt": "1" },
+          signal: AbortSignal.timeout(action === "probe" ? 60000 : 1440000),
+        },
+      );
+      if (
+        result &&
+        "status" in result &&
+        Number.isInteger(result.status) &&
+        result.status >= 400 &&
+        result.status <= 599 &&
+        result.body?.error
+      )
+        throw new ApiError(result.body.error, result.status);
+      const receipt = result && "status" in result ? (result.status === 200 ? result.body : undefined) : result;
+      if (receipt?.server?.id !== id || receipt.server.status !== "ready" || !receipt.node?.version)
+        throw new ApiError(action === "probe" ? "node_invalid_capabilities" : "node_receipt_unknown", 502);
+      return receipt;
+    } catch (e) {
+      if (action !== "probe" && e instanceof ApiError && (!e.status || e.message === `HTTP ${e.status}`))
+        throw new ApiError("node_receipt_unknown", 502);
+      throw e;
     } finally {
+      if (action !== "probe") setNodeTransfers((n) => n - 1);
       await load();
     }
   };

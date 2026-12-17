@@ -5,6 +5,27 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
+/// Per-run overrides require a current human superadmin session. They never
+/// change the underlying profile, role permissions or model credentials.
+#[derive(Debug, Default, Clone, Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoleHarnesses {
+    /// Group only. With no override the planner follows the effective coder.
+    pub planner: Option<String>,
+    pub coder: Option<String>,
+    /// Read-only review supports `minimal@1` and `jewel-native@1`.
+    pub reviewer: Option<String>,
+}
+
+#[derive(Default, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunOptions {
+    pub tester_harness: Option<String>,
+    /// A permitted coding profile ID or `priority`. Requires a human session.
+    pub coder_choice: Option<String>,
+    pub role_harnesses: Option<RoleHarnesses>,
+}
+
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskPreview {
@@ -20,6 +41,9 @@ pub struct TaskPreview {
     // Preserve the digest of requests created before issue linking shipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<super::IssuePin>,
+    /// Keep `models` at the original profile versions for stale preview checks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_harnesses: Option<RoleHarnesses>,
 }
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
@@ -55,10 +79,13 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(session) = session {
             super::issues::project_writer(&mut tx, session, &preview.repository_id).await?;
-            if input.merge_policy == "auto" {
+            if input.merge_policy == "auto" || preview.role_harnesses.is_some() {
                 super::admin_session(&mut tx, session).await?;
             }
-        } else if preview.issue.is_some() || preview.coder_choice.is_some() {
+        } else if preview.issue.is_some()
+            || preview.coder_choice.is_some()
+            || preview.role_harnesses.is_some()
+        {
             return Err(StoreError::Forbidden);
         }
         // Resolve a lost response before checking bindings that may since have changed.
@@ -105,18 +132,16 @@ impl Store {
             &mut tx,
             &id,
             &task,
-            preview.tester_harness.as_deref(),
-            preview.coder_choice.as_deref(),
+            &RunOptions {
+                tester_harness: preview.tester_harness.clone(),
+                coder_choice: preview.coder_choice.clone(),
+                role_harnesses: preview.role_harnesses.clone(),
+            },
+            Some(&preview.models),
         )
         .await?;
-        let models: Vec<ModelSelection> = sqlx::query_as(
-            "SELECT role,model_id,model,protocol,harness FROM run_models WHERE run_id=? AND role!='tester' ORDER BY role"
-        ).bind(&id).fetch_all(&mut *tx).await?;
-        if models != preview.models {
-            return Err(StoreError::Conflict);
-        }
-        let coder = models.iter().find(|m| m.role == "coder");
-        let reviewer = models.iter().find(|m| m.role == "reviewer");
+        let coder = preview.models.iter().find(|m| m.role == "coder");
+        let reviewer = preview.models.iter().find(|m| m.role == "reviewer");
         if (input.mode == "group" && coder.is_none())
             || (input.merge_policy != "human_required" && (coder.is_none() || reviewer.is_none()))
             || (input.merge_policy == "auto"

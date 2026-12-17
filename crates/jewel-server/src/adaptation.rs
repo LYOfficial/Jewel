@@ -586,7 +586,7 @@ async fn execute(
         let _ = axum::serve(listener, app).await;
     }));
     progress["stage"] = json!("bench_sandbox");
-    worker.open_agent(&e.report, port).await?;
+    worker.open_agent(&e.report, port, false).await?;
     progress["sandbox"] = json!("bubblewrap");
     progress["stage"] = json!("bench_setup");
     let launched: ExecStartResponse = worker

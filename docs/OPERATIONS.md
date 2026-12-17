@@ -914,8 +914,19 @@ or role, remove and re-enroll the host under the trust rules below.
 An initial SSH exit status 127 leaves the server pending. Choose **Install node**;
 checking for updates before installation returns 409 `node_not_installed`.
 The initial SSH and platform check has a 15-second deadline. Installation
-uses keepalives and a separate 180-second deadline, including up to 130 seconds
-for the host to receive the binary. A 502 `node_upload_incomplete` means the
+uses keepalives and a separate 21-minute deadline. The receiver allows up to
+20 minutes overall and three minutes per 256 KiB block. The controller keeps at
+most two unconfirmed blocks in flight and stops after four minutes without a
+new acknowledgement or a final result. Only the installer prefers delayed SSH
+compression (`zlib@openssh.com`), with uncompressed fallback. The web client
+requests [a streamed receipt](API.md#long-running-node-installation-and-updates)
+to keep idle reverse proxies connected. An admitted upload keeps its slot and
+finishes independently of the HTTP connection, within the same server process.
+Avoid restarting the server while an upload is in progress. Managers can refresh
+the server pool to see bytes confirmed on the host, even after reconnecting.
+The last block counts only after the program is verified and installed. At 100%
+the capability check can still fail; check the final status before scheduling.
+A 502 `node_upload_incomplete` means the
 candidate failed transfer or verification. After `node_transfer_interrupted`
 the outcome is uncertain: check capabilities and the installed digest first.
 
@@ -991,7 +1002,8 @@ deadline; an unavailable link measurement alone does not mark the node down.
 Connection failures mark it offline; a missing or invalid previously working node marks it degraded.
 Successful checks restore readiness. The last successful snapshot is retained.
 Managers and operators can expand **Details** for the latest 96 checks, including
-manual failures. The visible pool refreshes every 30 seconds. Audit entries
+manual failures. The visible pool refreshes every 30 seconds, or every five
+seconds during a visible node upload. Audit entries
 are retained separately.
 
 The server card shows the last successful sample and its time, including
@@ -1145,6 +1157,12 @@ does not test provider access or SSH port forwarding. Without a qualifying
 worker, dispatched agents wait and evaluations cannot start. Older controllers
 using `workspace.open` require their matching older node on rollback.
 
+Groups with an explicit planner Harness need **two free slots on one worker**
+and integer `planner_harness: 1` in its last `node.info` result. The controller
+checks this again when it opens the sandbox. Update and probe the worker before
+dispatching such groups. Omitting the planner choice uses the effective coder
+Harness and does not require this extra capability.
+
 For **workflow jobs**, install `bubblewrap` and `util-linux` on a Linux worker
 with unprivileged user namespaces, `/usr/bin/git` and a non-root SSH account.
 Update `jewel-node`, probe the worker and check **Offline job sandbox** and
@@ -1278,6 +1296,31 @@ state filesystem. The Bubblewrap check runs a minimal isolated command;
 user namespace and systemd checks run `unshare` and `systemctl --user`.
 A failed check can also mean a missing utility or timeout. These probes do
 not enable job isolation. Check capabilities again after changing the host.
+
+**Ready** means the node answered. A warning on a connected worker names the
+work it cannot accept. Expand **Details** for the affected checks and next
+steps. An ordinary worker can pass just one of the agent and job sandbox
+checks. Trusted workers only run trusted jobs and also need a working job
+environment pipe. Missing or malformed capability flags do not qualify a
+worker. A separate planner Harness is optional except for groups with an
+explicit planner override, which also need two free slots on one worker.
+
+On Linux, if a required sandbox check fails, Jewel uses up to five seconds of
+the remaining probe deadline for a read-only check on the same pinned SSH
+connection. It also works with older installed nodes. Managers and operators
+can see which system executable is missing or not executable and whether the
+SSH session runs as root. For a root login, prepare a dedicated unprivileged
+account, drain the worker and enroll it again under that account. Changing a
+display name does not change the SSH identity.
+
+Check `/usr/bin/bwrap` (Bubblewrap), `/usr/bin/prlimit` (util-linux),
+`/usr/bin/git`, and for agents `/usr/bin/python3` (3.11 or later). A Python
+environment in the login user's home is not mounted in the sandbox. If the
+files are executable but isolation still fails, check the host's namespace
+policy, security logs and write access to the node's workspace. Repeat the
+capability probe after repairs. If the SSH account only permits the node
+command, the separate diagnostic may be unavailable; the original sandbox
+test is still authoritative.
 
 Keep `JEWEL_MASTER_KEY` stable across restarts and restores. Servers registered
 without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.

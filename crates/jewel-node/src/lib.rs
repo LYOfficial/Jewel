@@ -426,6 +426,8 @@ pub struct NodeInfo {
     pub agent_runtime: Option<bool>,
     #[serde(default)]
     pub agent_sandbox: u8,
+    #[serde(default)]
+    pub planner_harness: u8,
     pub git: bool,
     #[serde(default)]
     pub git_build: u8,
@@ -911,6 +913,7 @@ pub async fn node_info() -> NodeInfo {
         systemd_user: Some(systemd_user),
         agent_runtime: Some(agent_runtime),
         agent_sandbox: u8::from(agent_sandbox),
+        planner_harness: 1,
         git,
         git_build: u8::from(git && cfg!(target_os = "linux")),
         bubblewrap,
@@ -1284,7 +1287,7 @@ impl NodeConnection {
                     result: Some(if sandbox_deadline.is_some() {
                         serde_json::json!({"path":path,"job_deadline":1,"job_env_pipe":1})
                     } else {
-                        serde_json::json!({"agent_sandbox":1})
+                        serde_json::json!({"agent_sandbox":1,"planner_harness":1})
                     }),
                     error: None,
                 }

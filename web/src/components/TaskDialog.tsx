@@ -16,6 +16,12 @@ const harnesses = [
   "edit-apply-patch@1",
   "edit-unified-diff@1",
 ];
+const roleChoices = {
+  coder: harnesses,
+  planner: ["jewel-native@1", "minimal@1", "text-tools@1"],
+  reviewer: ["jewel-native@1", "minimal@1"],
+};
+type Role = keyof typeof roleChoices;
 const bytes = (text: string) => new TextEncoder().encode(text).length;
 type CodingOption = Omit<ModelSelection, "role"> & { name: string; scope: string };
 function validProfile(profile: Omit<ModelSelection, "role">) {
@@ -65,6 +71,7 @@ export default function TaskDialog({
   const [description, setDescription] = useState("");
   const [group, setGroup] = useState(false);
   const [tester, setTester] = useState("");
+  const [overrides, setOverrides] = useState<Partial<Record<Role, string>>>({});
   const [choice, setChoice] = useState("");
   const [policy, setPolicy] = useState("human_required");
   const [limit, setLimit] = useState("2");
@@ -109,6 +116,11 @@ export default function TaskDialog({
         : bound;
   const coder = models?.find((m) => m.role === "coder");
   const reviewer = models?.find((m) => m.role === "reviewer");
+  const roles: Role[] = admin && signedIn && coder ? ["coder"] : [];
+  if (roles.length && group) roles.push("planner");
+  if (roles.length && reviewer) roles.push("reviewer");
+  const active = roles.filter((role) => overrides[role]);
+  const codingHarness = (active.includes("coder") && overrides.coder) || coder?.harness;
   const problem = !models
     ? ""
     : policy === "auto" && (!coder || !reviewer || coder.model_id === reviewer.model_id)
@@ -137,6 +149,7 @@ export default function TaskDialog({
     group ||
     choice ||
     tester ||
+    active.length ||
     policy !== "human_required" ||
     limit !== "2" ||
     issueId !== initialIssue
@@ -214,6 +227,7 @@ export default function TaskDialog({
           models,
           coder_choice: choice || undefined,
           tester_harness: group && tester ? tester : null,
+          role_harnesses: active.length ? Object.fromEntries(active.map((role) => [role, overrides[role]])) : undefined,
         },
       });
     setBusy(true);
@@ -355,6 +369,8 @@ export default function TaskDialog({
                   onChange={(e) => {
                     setRepoId(e.target.value);
                     setChoice("");
+                    setOverrides({});
+                    setTester("");
                     setChoosing(false);
                     setIssueId(undefined);
                     setCheckIssue(false);
@@ -488,6 +504,8 @@ export default function TaskDialog({
                           value={choice}
                           onChange={(e) => {
                             setChoice(e.target.value);
+                            setOverrides({});
+                            setTester("");
                             setError(null);
                           }}
                         >
@@ -511,15 +529,23 @@ export default function TaskDialog({
                     )}
                     {coder ? (
                       <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [overflow-wrap:anywhere]">
-                        <dt>{group ? `${term("planner")} / ${term("coder")}` : term("coder")}</dt>
+                        {group && (
+                          <>
+                            <dt>{term("planner")}</dt>
+                            <dd>
+                              {coder.model} · {(active.includes("planner") && overrides.planner) || codingHarness}
+                            </dd>
+                          </>
+                        )}
+                        <dt>{term("coder")}</dt>
                         <dd>
-                          {coder.model} · {coder.harness}
+                          {coder.model} · {codingHarness}
                         </dd>
                         {group && (
                           <>
                             <dt>{term("tester")}</dt>
                             <dd>
-                              {coder.model} · {tester || coder.harness}
+                              {coder.model} · {tester || codingHarness}
                             </dd>
                           </>
                         )}
@@ -527,7 +553,8 @@ export default function TaskDialog({
                           <>
                             <dt>{term("reviewer")}</dt>
                             <dd>
-                              {reviewer.model} · {reviewer.harness}
+                              {reviewer.model} ·{" "}
+                              {(active.includes("reviewer") && overrides.reviewer) || reviewer.harness}
                             </dd>
                           </>
                         )}
@@ -536,6 +563,7 @@ export default function TaskDialog({
                       !choice && !problem && <p className="mt-2">{tr("taskNoCoder")}</p>
                     )}
                     {group && <p className="j-muted mt-2">{tr("requiresTwoFreeSlotsOnTheSame")}</p>}
+                    {active.includes("planner") && <p className="j-muted mt-1">{tr("plannerWorkerHint")}</p>}
                   </>
                 )}
               </section>
@@ -577,6 +605,25 @@ export default function TaskDialog({
                     onChange={(e) => setLimit(e.target.value)}
                   />
                 </label>
+                {roles.length > 0 && <p className="j-muted col-span-full text-xs">{tr("roleHarnessHint")}</p>}
+                {roles.map((role) => (
+                  <label key={role} className="min-w-0">
+                    {term(role)} · Harness
+                    <select
+                      name={`${role}_harness`}
+                      className="j-input min-w-0 max-w-full"
+                      value={overrides[role] || ""}
+                      onChange={(e) => setOverrides({ ...overrides, [role]: e.target.value })}
+                    >
+                      <option value="">
+                        {role === "planner" ? tr("useTheCodingModelSHarness") : tr("useProfileHarness")}
+                      </option>
+                      {roleChoices[role].map((h) => (
+                        <option key={h}>{h}</option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
                 {group && (
                   <label className="col-span-full">
                     {tr("testAgentHarness")}

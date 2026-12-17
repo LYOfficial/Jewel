@@ -4,22 +4,112 @@ use super::*;
 use jewel_ssh::SshClientError;
 use jewel_store::ProbeFailure;
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::Mutex};
+use std::{collections::BTreeMap, sync::Mutex, time::Instant};
 
-static ACTIVE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+struct Upload {
+    updating: bool,
+    started: Instant,
+    received: usize,
+    total: usize,
+}
+
+static ACTIVE: Mutex<BTreeMap<String, Option<Upload>>> = Mutex::new(BTreeMap::new());
 pub(super) struct Guard(String);
 
 impl Guard {
     pub(super) fn acquire(id: &str) -> Option<Self> {
         let mut active = ACTIVE.lock().unwrap();
-        (active.len() < 8 && active.insert(id.to_owned())).then(|| Self(id.to_owned()))
+        if active.len() >= 8 || active.contains_key(id) {
+            return None;
+        }
+        active.insert(id.to_owned(), None);
+        Some(Self(id.to_owned()))
     }
+
+    pub(super) fn uploading(&self, updating: bool, total: usize) {
+        ACTIVE.lock().unwrap().insert(
+            self.0.clone(),
+            Some(Upload {
+                updating,
+                started: Instant::now(),
+                received: 0,
+                total,
+            }),
+        );
+    }
+
+    pub(super) fn received(&self, bytes: usize) {
+        if let Some(Some(upload)) = ACTIVE.lock().unwrap().get_mut(&self.0) {
+            upload.received = bytes.min(upload.total);
+        }
+    }
+}
+
+// Both initial rendering and refresh use the same live, manager-only summary.
+// Guard ownership ties its lifetime to the operation even after disconnect.
+pub(super) fn server_rows(servers: Vec<jewel_store::ServerRecord>, admin: bool) -> Vec<Value> {
+    let uploads: HashMap<_, _> = ACTIVE
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(id, slot)| {
+            let u = slot.as_ref()?;
+            Some((
+                id.clone(),
+                json!({
+                    "updating": u.updating,
+                    "received": u.received,
+                    "total": u.total,
+                    "elapsed_seconds": u.started.elapsed().as_secs()
+                }),
+            ))
+        })
+        .collect();
+    servers
+        .into_iter()
+        .map(|server| {
+            let mut row = json!(server);
+            if admin || row["permissions"]["manage"] == true {
+                if let Some(upload) = uploads.get(&server.id) {
+                    row["node_upload"] = upload.clone();
+                }
+            }
+            row
+        })
+        .collect()
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
         ACTIVE.lock().unwrap().remove(&self.0);
     }
+}
+
+#[test]
+fn upload_visibility_follows_management_and_guard_lifetime() {
+    let server: jewel_store::ServerRecord = serde_json::from_value(json!({
+        "id":"test-upload", "name":"upload", "host":"localhost", "port":22, "user":"user",
+        "role":"worker", "region":"west", "status":"pending", "host_key_confirmed":1,
+        "host_key_fingerprint":"SHA256:test", "labels":"[]", "capacity":1,
+    }))
+    .unwrap();
+    let view = |admin, manage| {
+        let mut row = server.clone();
+        row.permissions = Some(json!({"operate":true, "manage":manage}));
+        server_rows(vec![row], admin).pop().unwrap()
+    };
+    let guard = Guard::acquire(&server.id).unwrap();
+    assert!(view(true, false).get("node_upload").is_none());
+    guard.uploading(true, 600000);
+    guard.received(262144);
+    assert!(Guard::acquire(&server.id).is_none());
+    assert!(view(false, false).get("node_upload").is_none());
+    for row in [view(true, false), view(false, true)] {
+        assert_eq!(row["node_upload"]["received"], 262144);
+        assert_eq!(row["node_upload"]["updating"], true);
+    }
+    drop(guard);
+    assert!(view(false, true).get("node_upload").is_none());
 }
 
 pub(super) async fn history(State(store): State<Store>, Path(id): Path<String>) -> Response {
@@ -70,7 +160,8 @@ pub(super) async fn manual(
         .unwrap_or_else(store_error)
 }
 
-async fn measure(options: SshConnectOptions, worker: bool) -> Result<(Value, Value), ProbeFailure> {
+async fn measure(options: SshConnectOptions, role: &str) -> Result<(Value, Value), ProbeFailure> {
+    let started = Instant::now();
     let mut session = NodeSession::connect(options).await.map_err(|e| match e {
         SshClientError::FingerprintMismatch { .. } => ProbeFailure::Identity,
         SshClientError::Key(_)
@@ -80,8 +171,26 @@ async fn measure(options: SshConnectOptions, worker: bool) -> Result<(Value, Val
         SshClientError::Timeout => ProbeFailure::Timeout,
         _ => ProbeFailure::Connection,
     })?;
-    let result = capabilities(&mut session, worker).await;
+    let worker = matches!(role, "worker" | "trusted");
+    let mut result = capabilities(&mut session, worker).await;
     let _ = timeout(Duration::from_secs(1), session.close()).await;
+    // Preserve successful node.info even when a restricted account cannot open
+    // another channel. Never promote a failed sandbox based on file presence.
+    if let Ok((node, _)) = &mut result {
+        if worker
+            && node["os"] == "linux"
+            && (node["job_sandbox"] != 1 || (role == "worker" && node["agent_sandbox"] != 1))
+        {
+            let budget = Duration::from_secs(43)
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_secs(5));
+            if !budget.is_zero() {
+                if let Ok(Some(checks)) = timeout(budget, session.worker_checks()).await {
+                    node["worker_checks"] = json!(checks);
+                }
+            }
+        }
+    }
     result
 }
 
@@ -220,15 +329,9 @@ pub(super) async fn run(
         enrollment::managed_options(store, &server).await
     };
     let measured = match options {
-        Ok(options) => timeout(
-            Duration::from_secs(45),
-            measure(
-                options,
-                matches!(server.role.as_str(), "worker" | "trusted"),
-            ),
-        )
-        .await
-        .unwrap_or(Err(ProbeFailure::Timeout)),
+        Ok(options) => timeout(Duration::from_secs(45), measure(options, &server.role))
+            .await
+            .unwrap_or(Err(ProbeFailure::Timeout)),
         Err(StoreError::InvalidMasterKey | StoreError::InvalidValue(_)) => {
             Err(ProbeFailure::Credentials)
         }

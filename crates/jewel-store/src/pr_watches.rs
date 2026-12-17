@@ -40,7 +40,8 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq, Serialize, sqlx::FromRow, utoipa::ToSchema)]
+#[schema(as = PullRequestWatch)]
 pub struct Watch {
     pub id: String,
     pub pr_id: String,
@@ -53,9 +54,13 @@ pub struct Watch {
     pub digest: String,
     pub source_branch: String,
     pub target_branch: String,
+    #[schema(required = true)]
     pub source_oid: Option<String>,
+    #[schema(required = true)]
     pub target_oid: Option<String>,
+    #[schema(required = true)]
     pub outcome: Option<String>,
+    #[schema(required = true)]
     pub due: Option<i64>,
     pub failures: i64,
     #[serde(skip)]
@@ -79,15 +84,18 @@ impl Store {
         run: &str,
         path: &str,
         digest: &str,
+        session: &str,
         delegated: bool,
     ) -> Result<Watch, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let operator = Self::check_pr_reader(&mut tx, &pr.id, Some(session)).await?;
+        if delegated != operator.member().is_some() {
+            return Err(StoreError::Forbidden);
+        }
         let actor = audit_actor();
         let id = uuid::Uuid::now_v7().to_string();
         if delegated {
             super::server_access::check_run_server(&mut tx, run, &actor, None, false).await?;
-        } else {
-            super::schedules::admin(&mut tx).await?;
         }
         let inserted = sqlx::query("INSERT INTO pr_watches(id,pr_id,run_id,actor,delegated_by,path,digest,source_branch,target_branch)
             SELECT ?1,?2,r.id,?3,?4,?5,?6,?7,?8 FROM runs r JOIN pull_requests p ON p.id=?2 WHERE r.id=?9
@@ -114,19 +122,31 @@ impl Store {
         Ok(watch)
     }
 
-    pub async fn pr_watch(&self, pr: &str) -> Result<Option<Watch>, StoreError> {
+    pub(super) async fn pr_watch_in(
+        db: &mut sqlx::SqliteConnection,
+        pr: &str,
+    ) -> Result<Option<Watch>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT w.* FROM pr_watches w JOIN users u ON u.id=? AND u.kind='human'
             WHERE w.pr_id=? AND (u.is_superadmin OR u.id=w.actor)",
         )
         .bind(audit_actor())
         .bind(pr)
-        .fetch_optional(&self.pool)
+        .fetch_optional(db)
         .await?)
     }
 
-    pub async fn stop_pr_watch(&self, pr: &str, id: &str) -> Result<(), StoreError> {
+    pub async fn pr_watch(&self, pr: &str, session: &str) -> Result<Option<Watch>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::check_pr_reader(&mut tx, pr, Some(session)).await?;
+        let watch = Self::pr_watch_in(&mut tx, pr).await?;
+        tx.commit().await?;
+        Ok(watch)
+    }
+
+    pub async fn stop_pr_watch(&self, pr: &str, id: &str, session: &str) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::check_pr_reader(&mut tx, pr, Some(session)).await?;
         let actor = audit_actor();
         let result = sqlx::query("DELETE FROM pr_watches WHERE pr_id=? AND id=? AND EXISTS(
             SELECT 1 FROM users WHERE id=? AND kind='human' AND (is_superadmin OR id=pr_watches.actor))")

@@ -3,9 +3,9 @@
 //! Only the explicitly approved target definition may create jobs.
 use super::*;
 use jewel_store::pr_watches::{Scan, Watch};
-use sha2::{Digest, Sha256};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = StartPullRequestWatch)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
     #[serde(default)]
@@ -16,32 +16,55 @@ pub(crate) struct Input {
     target_oid: String,
 }
 
-fn human(auth: &server_access::Session) -> Result<(), Response> {
-    if auth.as_ref().is_none_or(|u| u.user.kind != "human") {
-        return Err(store_error(StoreError::Forbidden));
-    }
-    Ok(())
+#[derive(Serialize, utoipa::ToSchema)]
+struct WatchReceipt {
+    #[schema(required = true)]
+    watch: Option<Watch>,
 }
 
+/// Read the current subscription without relying on either Git branch being available.
+#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/checks/watch", operation_id = "get_pr_watch", tag = "Workflows",
+    responses((status = 200, body = WatchReceipt), (status = 404)))]
 pub(crate) async fn get_watch(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
-) -> Result<Json<serde_json::Value>, Response> {
-    human(&auth)?;
-    Ok(Json(
-        json!({"watch":store.pr_watch(&id).await.map_err(store_error)?}),
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::member_session(&auth, &headers)?;
+    let watch = store.pr_watch(&id, session).await.map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(WatchReceipt { watch }),
     ))
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct WatchStopped {
+    pr_id: String,
+    watch_id: String,
+    stopped: bool,
+}
+
+/// Stop only this watch. Previously queued checks keep their own permissions.
+#[utoipa::path(post, path = "/api/v1/pull-requests/{id}/checks/watch/{watch}/stop", operation_id = "stop_pr_watch", tag = "Workflows",
+    responses((status = 200, body = WatchStopped), (status = 404)))]
 pub(crate) async fn stop(
     State(store): State<Store>,
     Path((pr, id)): Path<(String, String)>,
     auth: server_access::Session,
-) -> Result<Json<serde_json::Value>, Response> {
-    human(&auth)?;
-    store.stop_pr_watch(&pr, &id).await.map_err(store_error)?;
-    Ok(Json(json!({"stopped":true})))
+    headers: HeaderMap,
+) -> Result<Json<WatchStopped>, Response> {
+    let session = server_access::member_session(&auth, &headers)?;
+    store
+        .stop_pr_watch(&pr, &id, session)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(WatchStopped {
+        pr_id: pr,
+        watch_id: id,
+        stopped: true,
+    }))
 }
 
 struct Definition {
@@ -75,13 +98,17 @@ fn definition(
     Ok(Some(Definition { digest, plan }))
 }
 
+/// Approve a target workflow digest for this ordinary pull request.
+#[utoipa::path(post, path = "/api/v1/pull-requests/{id}/checks/watch", operation_id = "start_pr_watch", tag = "Workflows", request_body = Input,
+    responses((status = 201, body = Watch), (status = 400), (status = 404), (status = 409), (status = 413), (status = 422)))]
 pub(crate) async fn start(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(body): Json<Input>,
 ) -> Result<impl IntoResponse, Response> {
-    human(&auth)?;
+    let session = server_access::member_session(&auth, &headers)?;
     let member = server_access::member(&auth);
     if let Some(user) = member {
         store
@@ -107,10 +134,21 @@ pub(crate) async fn start(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())??;
     let watch = store
-        .watch_pr(&pr, &body.run_id, &body.path, &digest, member.is_some())
+        .watch_pr(
+            &pr,
+            &body.run_id,
+            &body.path,
+            &digest,
+            session,
+            member.is_some(),
+        )
         .await
         .map_err(store_error)?;
-    Ok((StatusCode::CREATED, Json(watch)))
+    Ok((
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(watch),
+    ))
 }
 
 async fn scan(store: &Store, watch: &Watch) -> Result<()> {

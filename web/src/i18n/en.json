@@ -901,6 +901,7 @@
   "checksPaths": "No changed files match the path filters.",
   "checksInvalid": "Workflow unavailable. Show details",
   "checksConflict": "This check was already submitted or the revision changed. Review the latest status.",
+  "checksUnconfirmed": "Could not confirm the result. Check the latest jobs and subscription before retrying.",
   "prWatchLabel": "Automatic checks on updates",
   "prWatchOff": "Off · Manual checks only",
   "prWatchStart": "Enable automatic checks",

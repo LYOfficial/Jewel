@@ -107,7 +107,8 @@ pub use schedules::{WorkflowPin, WorkflowSchedule};
 pub use ssh_keys::PersonalKey;
 pub use task_runs::{RoleHarnesses, RunOptions, TaskPreview};
 pub use workflow_checks::{
-    CheckSource, ManualWorkflow, MergeCheck, PendingCheck, WorkflowCheck, WorkflowSource,
+    CheckSnapshot, CheckSource, ManualWorkflow, MergeCheck, PendingCheck, WorkflowCheck,
+    WorkflowSource,
 };
 
 #[derive(Debug, Error)]
@@ -8235,9 +8236,15 @@ mod tests {
             Some("merged")
         );
         assert!(store
-            .workflow_checks(&pr, "source", "base", None)
+            .workflow_checks(
+                &store.pull_request(&pr).await?,
+                "source",
+                "base",
+                None,
+                false
+            )
             .await?
-            .0
+            .items
             .is_empty());
         store.finish_check_event(event, "unavailable").await?;
         store.finish_check_event(event, "matched").await?;
@@ -10389,14 +10396,15 @@ mod tests {
                 },
             )
             .await?;
-        let subscribe = |store: Store, pr: PullRequestRecord| async move {
+        let live = store.issue_password_session("admin", "unused").await?;
+        let subscribe = |store: Store, pr: PullRequestRecord, session: String| async move {
             with_request_actor(
                 "admin".into(),
-                store.watch_pr(&pr, "run", "ci.yml", &"a".repeat(64), false),
+                store.watch_pr(&pr, "run", "ci.yml", &"a".repeat(64), &session, false),
             )
             .await
         };
-        let initial = subscribe(store.clone(), pr.clone()).await?;
+        let initial = subscribe(store.clone(), pr.clone(), expired.clone()).await?;
         let check = CheckSource {
             pr_id: pr.id.clone(),
             edit_revision: pr.edit_revision,
@@ -10427,7 +10435,55 @@ mod tests {
                 workflow_timeout_minutes: 360,
             },
         )];
-        store.revoke_session(&expired).await?;
+        let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(hash_token(&expired))
+            .execute(&mut *lock)
+            .await?;
+        {
+            let stop = with_request_actor(
+                "admin".into(),
+                store.stop_pr_watch("pr", &initial.id, &expired),
+            );
+            tokio::pin!(stop);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut stop)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(stop.await, Err(StoreError::Forbidden)));
+        }
+        with_request_actor("admin".into(), async {
+            assert!(matches!(
+                store.pr_watch("pr", &expired).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.stop_pr_watch("pr", &initial.id, &expired).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .workflow_checks(&pr, "source", "target", Some(&expired), false)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            let view = store
+                .workflow_checks(&pr, "source", "target", Some(&live), false)
+                .await?;
+            assert_eq!(view.watch.flatten().as_ref(), Some(&initial));
+            let mut stale = pr.clone();
+            stale.edit_revision += 1;
+            assert!(matches!(
+                store
+                    .workflow_checks(&stale, "source", "target", Some(&live), false)
+                    .await,
+                Err(StoreError::PullRequestChanged)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         for source in [
             WorkflowSource::RequestedCheck {
                 check: &check,
@@ -10468,25 +10524,78 @@ mod tests {
             .await?,
             1
         );
-        let current = with_request_actor("admin".into(), store.pr_watch("pr"))
+        let current = with_request_actor("admin".into(), store.pr_watch("pr", &live))
             .await?
             .unwrap();
         assert_eq!(current.source_oid.as_deref(), Some("source"));
         assert_eq!(current.outcome.as_deref(), Some("queued"));
-        with_request_actor("admin".into(), store.stop_pr_watch("pr", &current.id)).await?;
-        let next = subscribe(store.clone(), pr.clone()).await?;
+        with_request_actor(
+            "admin".into(),
+            store.stop_pr_watch("pr", &current.id, &live),
+        )
+        .await?;
+        assert!(matches!(
+            subscribe(store.clone(), pr.clone(), expired).await,
+            Err(StoreError::Forbidden)
+        ));
+        let next = subscribe(store.clone(), pr.clone(), live.clone()).await?;
         store.finish_pr_scan(&cursor, Scan::Changed).await?;
         store
             .finish_pr_scan(&next, Scan::Matched(&check, &jobs))
             .await?;
-        let existing = with_request_actor("admin".into(), store.pr_watch("pr"))
+        let existing = with_request_actor("admin".into(), store.pr_watch("pr", &live))
             .await?
             .unwrap();
         assert_eq!(existing.outcome.as_deref(), Some("existing"));
-        sqlx::raw_sql("UPDATE users SET is_superadmin=0; UPDATE users SET is_superadmin=1;")
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
             .execute(store.pool())
             .await?;
-        let new = subscribe(store.clone(), pr).await?;
+        assert!(matches!(
+            subscribe(store.clone(), pr.clone(), live.clone()).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            with_request_actor(
+                "admin".into(),
+                store.workflow_checks(&pr, "source", "target", Some(&live), false)
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
+        let owner = issue_owner(&store).await;
+        with_request_actor("owner".into(), async {
+            assert_eq!(
+                store
+                    .workflow_checks(&pr, "source", "target", Some(&owner), false)
+                    .await?
+                    .dispatch,
+                "forbidden"
+            );
+            assert!(store.pr_watch("pr", &owner).await?.is_none());
+            sqlx::query("INSERT INTO organizations(id,name,slug) VALUES('org','Shadow','acme')")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(
+                store
+                    .workflow_checks(&pr, "source", "target", Some(&owner), true)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.pr_watch("pr", &owner).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.stop_pr_watch("pr", &existing.id, &owner).await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        let new = subscribe(store.clone(), pr, live.clone()).await?;
         store.finish_pr_scan(&new, Scan::Superseded).await?;
         for count in 0..=5 {
             sqlx::query("UPDATE pr_watches SET due=0")
@@ -10496,7 +10605,7 @@ mod tests {
             assert_eq!(due.failures, count);
             store.finish_pr_scan(&due, Scan::Unavailable).await?;
         }
-        let paused = with_request_actor("admin".into(), store.pr_watch("pr"))
+        let paused = with_request_actor("admin".into(), store.pr_watch("pr", &live))
             .await?
             .unwrap();
         assert_eq!(paused.outcome.as_deref(), Some("unavailable"));
@@ -10504,9 +10613,11 @@ mod tests {
         sqlx::query("UPDATE pull_requests SET state='merged'")
             .execute(store.pool())
             .await?;
-        assert!(with_request_actor("admin".into(), store.pr_watch("pr"))
-            .await?
-            .is_none());
+        assert!(
+            with_request_actor("admin".into(), store.pr_watch("pr", &live))
+                .await?
+                .is_none()
+        );
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())

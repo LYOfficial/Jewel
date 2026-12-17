@@ -781,6 +781,55 @@ def check_handoff(call, directory, admin, member, task):
     print('Handoff: versioned previews, exact receipts, forced release, stale lease and guidance replay OK')
 
 
+def check_pull_checks(call, admin, member, run, path, target):
+    code = 'repositories/admin/triggers/'
+    call(code+'branches', dict(name='proposal'), 201)
+    source = call(code+'commit', dict(branch='proposal', expected_head=target, message='Proposal',
+                  changes=[dict(path='example.txt', content='new\n', create_only=True)]), 201)['commit_id']
+    pull = call('pull-requests', dict(owner='admin', repository='triggers', title='Check proposal',
+                                      source_branch='proposal'), 201)
+    url = 'pull-requests/'+pull['id']+'/checks'
+    watch = url+'/watch'
+    view = call(url)
+    assert view['dispatch'] == 'select_run' and view['runs'][0]['id'] == run and view['watch'] is None
+    definition, = [w for w in view['workflows'] if w['path'] == path and w['matches']]
+    assert view['pr_id'] == pull['id'] and definition['jobs'] == 1
+    assert call(url, token=fixture['STATIC'])['dispatch'] == 'unlinked'
+    call(url+'?extra=true', status=400)
+    request = dict(run_id=run, path=path, source_oid=source, target_oid=target, expected_revision=pull['edit_revision'])
+    for route in (url, watch):
+        for token, status in [(None, 401), (member, 403), (fixture['STATIC'], 403)]:
+            if route == watch or token != fixture['STATIC']:
+                call(route, status=status, token=token)
+            call(route, request, status, token=token)
+        call(route, dict(request, expected_revision=1), 409)
+        call(route, dict(request, source_oid=target), 409)
+        call(route, dict(request, path='x'*16384), 413)
+        api(route, dict(request, actor='other'), admin, 422)
+    receipt = call(url, request, 201)
+    for key in ('pr_id', 'source_oid', 'target_oid', 'edit_revision'):
+        assert receipt[key] == view[key]
+    job, = receipt['items']
+    assert receipt['workflow'] == job['workflow_name'] == path and job['run_id'] == run
+    call(url, request, 409)
+    saved = call(watch, request, 201)
+    assert saved['pr_id'] == pull['id'] and saved['run_id'] == run and saved['path'] == path
+    assert saved['digest'] == definition['digest']
+    assert not {'actor', 'delegated_by', 'generation'}.intersection(saved)
+    call(watch, request, 409)
+    assert call(watch)['watch']['id'] == saved['id']
+    results = call(url+'?results_only=true')
+    assert 'runs' not in results and results['workflows'] == [] and results['watch']['id'] == saved['id']
+    assert [row['job_id'] for row in results['items']] == [job['id']]
+    stop = watch+'/'+saved['id']+'/stop'
+    for token, status in [(None, 401), (member, 403), (fixture['STATIC'], 403)]:
+        call(stop, method='POST', status=status, token=token)
+    assert call(stop, method='POST') == dict(stopped=True, pr_id=pull['id'], watch_id=saved['id'])
+    call(stop, method='POST', status=404)
+    assert call(watch) == {'watch': None}
+    print('PR checks: target discovery, exact pair, dispatch, delegated visibility and watch receipts OK')
+
+
 def check_workflow_triggers(call, directory, admin, member, replay):
     call('repositories', dict(owner='admin', name='triggers'), 201)
     task = call('tasks', dict(owner='admin', repository='triggers', title='Authorize triggers'), 201)['id']
@@ -791,7 +840,7 @@ def check_workflow_triggers(call, directory, admin, member, replay):
                                              older=False, missing=False)
     path = '.jewel/workflows/trigger.yml'
     cron = '13 04 * * *'
-    definition = (f"on:\n  workflow_dispatch:\n  jewel.run:\n  push:\n  schedule:\n    - cron: '{cron}'\n"
+    definition = (f"on:\n  workflow_dispatch:\n  jewel.run:\n  pull_request:\n  push:\n  schedule:\n    - cron: '{cron}'\n"
                   'jobs:\n  verify:\n    steps:\n      - run: echo ok\n')
     bad = '.jewel/workflows/bad.yml'
     change = dict(branch='main', expected_head='', initialize=True, message='Verify triggers',
@@ -869,6 +918,7 @@ def check_workflow_triggers(call, directory, admin, member, replay):
     print('Manual workflows: preview events, immutable job identity, authorization and replay without Git OK')
     replay(run, job['id'], member)
     check_job_controls(call, run, job, admin, member)
+    check_pull_checks(call, admin, member, run, path, oid)
 
 
 def check_outer_limit(path, admin):

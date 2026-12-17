@@ -493,7 +493,8 @@ review comment /hold
 api_curl -fsS "$pr_api/merge-pool" | grep -q '"held":true'
 workflow=$(api_curl -fsS "$pr_api/checks" | python3 -c 'import json,sys
 v=json.load(sys.stdin); path=".github/workflows/ci.yml"
-assert not v["workflow_changed"] and v["workflows"]==[dict(path=path,matches=True,reason=None)],v
+ci,=v["workflows"]
+assert not v["workflow_changed"] and ci==dict(path=path,matches=True,reason=None,jobs=3,digest=ci["digest"]) and len(ci["digest"])==64,v
 assert [v["source_oid"],v["target_oid"]]==sys.argv[1:]
 print(json.dumps(dict(path=path,source_oid=sys.argv[1],target_oid=sys.argv[2])))' "$source" "$base")
 jobs=$(api_curl -fsS "$pr_api/checks?results_only=true" | python3 -c 'import json,sys

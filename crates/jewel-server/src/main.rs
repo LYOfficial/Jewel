@@ -260,18 +260,6 @@ async fn serve() -> Result<()> {
         .route("/api/v1/import-jobs/{id}/events", get(imports::events))
         .route("/api/v1/pull-requests/{id}/history", get(imports::history))
         .route(
-            "/api/v1/pull-requests/{id}/checks",
-            get(workflow_checks::list).post(workflow_checks::dispatch),
-        )
-        .route(
-            "/api/v1/pull-requests/{id}/checks/watch",
-            get(workflow_checks::watch::get_watch).post(workflow_checks::watch::start),
-        )
-        .route(
-            "/api/v1/pull-requests/{id}/checks/watch/{watch}/stop",
-            post(workflow_checks::watch::stop),
-        )
-        .route(
             "/api/v1/pull-requests/{id}/merge-pool",
             get(merge_pool::status),
         )
@@ -3904,15 +3892,31 @@ impl WorkflowBatch<'_> {
 
     async fn enqueue(self, store: &Store, run_id: &str, delegated_by: Option<&str>) -> Response {
         match self.persist(store, run_id, delegated_by).await {
-            Ok(created) => (
-                StatusCode::CREATED,
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(workflow_dispatch::WorkflowReceipt {
+            Ok(created) => {
+                let batch = workflow_dispatch::WorkflowReceipt {
                     workflow: self.name.to_owned(),
                     items: created,
-                }),
-            )
-                .into_response(),
+                };
+                let body = match self.source {
+                    jewel_store::WorkflowSource::RequestedCheck { check, .. } => {
+                        Json(workflow_checks::CheckReceipt {
+                            pr_id: &check.pr_id,
+                            edit_revision: check.edit_revision,
+                            source_oid: &check.source_oid,
+                            target_oid: &check.target_oid,
+                            batch,
+                        })
+                        .into_response()
+                    }
+                    _ => Json(batch).into_response(),
+                };
+                (
+                    StatusCode::CREATED,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    body,
+                )
+                    .into_response()
+            }
             Err(StoreError::Conflict) => (
                 StatusCode::CONFLICT,
                 Json(json!({"error":"workflow_job_conflict"})),

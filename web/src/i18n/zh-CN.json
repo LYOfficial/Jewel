@@ -901,6 +901,7 @@
   "checksPaths": "改动文件均未匹配路径规则。",
   "checksInvalid": "无法执行此工作流，查看原因",
   "checksConflict": "检查已提交或版本已变化，请核对最新状态。",
+  "checksUnconfirmed": "未能确认操作结果，请先核对最新的检查和订阅状态。",
   "prWatchLabel": "更新时自动检查",
   "prWatchOff": "不订阅 · 仅手动检查",
   "prWatchStart": "启用自动检查",

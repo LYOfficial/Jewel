@@ -1958,7 +1958,12 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     assert preview['dispatch'] == 'select_run' and not preview['items']
     assert record in [r['id'] for r in preview['runs']] and other not in str(preview)
     assert 'runs' not in api(route + '?results_only=true', token=user)
+    checks_url = base + '/api/v1/' + route
+    page.route(checks_url, lambda r: r.fulfill(json=dict(preview, pr_id=alternate)), times=1)
     page.goto(base + '/#/pr/' + ordinary)
+    expect(panel.get_by_role('alert')).to_be_visible()
+    expect(start).to_have_count(0)
+    panel.get_by_role('button', name=m['refresh']).click()
     expect(start).to_be_disabled()
     for lang, width in [('zh-TW', 360), ('en', 820), ('en', 960), ('zh-CN', 375)]:
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
@@ -1986,7 +1991,42 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
             });
         }'''), (lang, width)
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    draft.fill('Keep this review through a failed read-back')
     chooser.select_option(record)
+    # Reject a batch for another revision, then fail the read-back. Never replay the write.
+    wrong = dict(pr_id=ordinary, edit_revision=0, target_oid=target, source_oid=source, workflow=ci,
+                 items=[dict(row, run_id=record) for row in rows])
+    attempts = []
+
+    def wrong_batch(r):
+        attempts.append(r.request.method)
+        if r.request.method == 'POST':
+            r.fulfill(status=201, json=wrong)
+        else:
+            r.fulfill(status=503, json={})
+
+    page.route(checks_url, wrong_batch, times=2)
+    start.click()
+    expect(panel.get_by_text(m['checksUnconfirmed'])).to_be_visible()
+    expect(panel.get_by_role('alert')).to_have_count(2)
+    expect(start).to_have_count(0)
+    assert attempts == ['POST', 'GET'] and wrong['source_oid'] != request['source_oid']
+    panel.get_by_role('button', name=m['refresh']).click()
+    chooser.select_option(record)
+    expect(draft).to_have_value('Keep this review through a failed read-back')
+    correct = dict(wrong, source_oid=request['source_oid'])
+    for status, result in [(200, correct), (201, dict(correct, workflow='.github/workflows/docs.yml')),
+                           (201, dict(correct, items=rows)), (201, dict(correct, items=[correct['items'][0]]*3))]:
+        def bad_receipt(r, *, status=status, result=result):
+            assert r.request.method == 'POST'
+            r.fulfill(status=status, json=result)
+
+        page.route(checks_url, bad_receipt, times=1)
+        with page.expect_response(lambda r: r.url == checks_url and r.request.method == 'GET'):
+            start.click()
+        expect(start).to_be_enabled()
+        expect(panel.get_by_text(m['checksUnconfirmed'])).to_be_visible()
+    draft.fill('')
     with page.expect_response(lambda r: r.url == base + '/api/v1/' + route and r.request.method == 'POST') as accepted:
         start.click()
     assert accepted.value.status == 201 and accepted.value.request.post_data_json == request
@@ -1995,6 +2035,7 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     assert json.loads(items[0]['commands'])[:2] == [['__jewel_checkout__', regular['source_branch'], '', 'pinned'],
                                                   ['git', 'checkout', '--detach', request['source_oid']]]
     expect(links).to_have_count(3)
+    expect(panel.get_by_role('alert')).to_have_count(0)
     expect(links.first).to_have_attribute('href', f'#/run/{record}?job={items[0]["id"]}')
     expect(chooser).to_have_count(0)
     assert api(f'pull-requests/{ordinary}/merge-pool', token=admin)['run_id'] is None
@@ -2011,6 +2052,20 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     subscription.select_option(ci)
     chooser.select_option(record)
     receipts = []
+    # A matching workflow on a different branch pair must not count as approval.
+    definition = next(w for w in preview['workflows'] if w['path'] == ci)
+    subscription_receipt = dict(id=record, pr_id=ordinary, run_id=record, path=ci, digest=definition['digest'],
+                                source_branch=regular['source_branch'], target_branch='main', due=1, failures=0,
+                                source_oid=None, target_oid=None, outcome=None)
+    for change in [dict(target_branch='release'), dict(digest='0'*64), dict(run_id=run)]:
+        unrelated = dict(subscription_receipt, **change)
+        page.route(checks_url + '/watch', lambda r, *, data=unrelated: r.fulfill(status=201, json=data), times=1)
+        with page.expect_response(lambda r: r.url == checks_url and r.request.method == 'GET'):
+            enable.click()
+        expect(panel.get_by_text(m['checksUnconfirmed'])).to_be_visible()
+        expect(subscription).to_have_value('')
+        subscription.select_option(ci)
+        chooser.select_option(record)
 
     def lose_subscription(route):
         response = route.fetch()
@@ -2021,6 +2076,7 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     enable.click()
     stop = panel.get_by_role('button', name=m['prWatchStop'])
     expect(stop).to_be_enabled(timeout=10000)
+    expect(panel.get_by_text(m['checksUnconfirmed'])).to_be_visible()
     assert len(receipts) == 1 and receipts[0][:2] == (request, 201), receipts
     saved = receipts[0][2]
     assert 'actor' not in saved and 'delegated_by' not in saved
@@ -2073,8 +2129,14 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     assert not api(route, token=user)['items']
     page.reload()
     expect(panel.get_by_text(m['prWatchPaused'])).to_be_visible()
+    page.route(base + '/api/v1/' + stop_url, lambda r: r.fulfill(
+        json=dict(stopped=True, pr_id=ordinary, watch_id=record)), times=1)
+    stop.click()
+    expect(panel.get_by_text(m['checksUnconfirmed'])).to_be_visible()
+    expect(stop).to_be_enabled()
     stop.click()
     expect(subscription).to_be_enabled()
+    expect(panel.get_by_role('alert')).to_have_count(0)
     api(stop_url, {}, admin, 404)
     git('revert', '--no-edit', 'HEAD')
     git('push', '-q', repo, 'HEAD:refs/heads/main')

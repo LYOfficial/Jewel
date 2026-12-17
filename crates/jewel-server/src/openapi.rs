@@ -129,6 +129,22 @@ fn handoffs(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(agents::workspace::commit).layer(DefaultBodyLimit::max(256 * 1024)))
 }
 
+fn pull_checks(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
+        .routes(
+            routes!(workflow_checks::list, workflow_checks::dispatch)
+                .layer(DefaultBodyLimit::max(16384)),
+        )
+        .routes(
+            routes!(
+                workflow_checks::watch::get_watch,
+                workflow_checks::watch::start
+            )
+            .layer(DefaultBodyLimit::max(16384)),
+        )
+        .routes(routes!(workflow_checks::watch::stop))
+}
+
 fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
         .routes(routes!(list_organizations, create_organization))
@@ -181,6 +197,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let router = workflows(router);
     let router = gateway_and_tasks(router);
     let router = handoffs(router);
+    let router = pull_checks(router);
     let (router, mut api) = repositories(router).split_for_parts();
     api.info = utoipa::openapi::Info::new("Jewel Forge", env!("CARGO_PKG_VERSION"));
     api.info.description = Some("Forge API subset. Use a human session after the initial password change. Git tokens do not authorize API requests. See docs/API.md for additional routes and authorization rules.".into());

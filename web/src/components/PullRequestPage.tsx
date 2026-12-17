@@ -423,8 +423,7 @@ export default function PullRequestPage({
               <RepositoryChecks
                 key={`${pr.id}:${diff?.source_oid}:${diff?.target_oid}:${pr.state}:${pr.edit_revision}`}
                 api={api}
-                id={pr.id}
-                editRevision={pr.edit_revision}
+                pr={pr}
                 source={diff?.source_oid ?? ""}
                 target={diff?.target_oid ?? ""}
                 locked={busy || editing || changing}

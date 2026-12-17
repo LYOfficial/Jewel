@@ -13,34 +13,41 @@ pub(super) struct Update {
 
 /// Read the platform path approval policy as a superadmin.
 #[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/path-approvals", tag = "Pull requests",
-    responses((status = 200, body = PathPolicy)))]
+    responses((status = 200, body = PathPolicy), (status = 404)))]
 pub(super) async fn get_policy(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
+    auth: server_access::Session,
     headers: HeaderMap,
-) -> Result<Json<PathPolicy>, Response> {
-    superadmin_id(&store, &headers).await?;
+) -> Result<Response, Response> {
     store
-        .path_policy(&owner, &repo)
+        .path_policy(&owner, &repo, server_access::admin(&auth, &headers)?)
         .await
-        .map(Json)
+        .map(receipt)
         .map_err(store_error)
+}
+
+fn receipt(policy: PathPolicy) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(policy)).into_response()
 }
 
 /// Replace the platform policy at the reviewed revision as a superadmin.
 #[utoipa::path(put, path = "/api/v1/repositories/{owner}/{repo}/path-approvals", tag = "Pull requests", request_body = Update,
-    responses((status = 200, body = PathPolicy), (status = 409, description = "Policy changed or merge in progress")))]
+    responses((status = 200, body = PathPolicy), (status = 400, description = "Invalid rules or reviewer"),
+        (status = 404), (status = 409, description = "Policy changed or merge in progress"),
+        (status = 413, description = "Body exceeds 256 KiB"), (status = 422)))]
 pub(super) async fn set_policy(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Json(input): Json<Update>,
-) -> Result<Json<PathPolicy>, Response> {
-    let actor = superadmin_id(&store, &headers).await?;
+) -> Result<Response, Response> {
+    let session = server_access::admin(&auth, &headers)?;
     store
-        .set_path_policy(&owner, &repo, &actor, input.revision, &input.rules)
+        .set_path_policy(&owner, &repo, session, input.revision, &input.rules)
         .await
-        .map(Json)
+        .map(receipt)
         .map_err(|err| match err {
             StoreError::Conflict => (
                 StatusCode::CONFLICT,

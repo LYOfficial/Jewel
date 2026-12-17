@@ -181,10 +181,10 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(repository_new_file).layer(DefaultBodyLimit::max(8192)))
         .routes(routes!(repository_models, set_repository_models))
         .routes(routes!(coding_options))
-        .routes(routes!(
-            path_approvals::get_policy,
-            path_approvals::set_policy
-        ))
+        .routes(
+            routes!(path_approvals::get_policy, path_approvals::set_policy)
+                .layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .routes(routes!(list_issues, create_issue))
         .routes(routes!(get_issue, update_issue))
         .routes(routes!(change_issue_link))

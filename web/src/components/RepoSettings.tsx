@@ -1,49 +1,117 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
-import { asError, useFeedback, useLanguage } from "../i18n";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { ApiError, asError, MessageError, useFeedback, useLanguage } from "../i18n";
 import type { Api, DataState, ModelSelection, Repository } from "./JewelApp";
 import { CardHead, Empty, Field } from "./RunShared";
 import Webhooks from "./Webhooks";
+import { useResource } from "./useResource";
+
+type Policy = { revision: number; rules: string };
+const bytes = (s: string) => new TextEncoder().encode(s).length;
+
+// The server removes comments, sorts on (pattern, username) and deduplicates.
+// Compare entries, not line positions or locale-dependent sort order.
+function policyEntries(text: string) {
+  if (typeof text !== "string" || bytes(text) > 32768) return;
+  const entries = new Set<string>();
+  for (const raw of text.split("\n")) {
+    const [pattern, user, extra] = raw.match(/\P{White_Space}+/gu) ?? [];
+    if (!pattern || pattern.startsWith("#")) continue;
+    if (
+      extra ||
+      !user ||
+      !/^@[a-zA-Z0-9._-]{1,100}$/.test(user) ||
+      user === "@." ||
+      user === "@.." ||
+      bytes(pattern) > 512 ||
+      /\p{Cc}/u.test(pattern) ||
+      (pattern !== "*" &&
+        (/[?*\[\]\\]/.test(pattern) ||
+          pattern
+            .replace(/\/$/, "")
+            .split("/")
+            .some((p) => !p || p === "." || p === "..")))
+    )
+      return;
+    entries.add(`${pattern} ${user}`);
+    if (entries.size > 128) return;
+  }
+  return entries;
+}
+
+function validPolicy(value: Policy) {
+  if (!Number.isSafeInteger(value?.revision) || value.revision < 0 || (!value.revision && value.rules !== ""))
+    return false;
+  const entries = policyEntries(value.rules);
+  return !!entries && [...entries].join("\n") === value.rules;
+}
 
 function PathPolicyEditor({ endpoint, api }: { endpoint: string; api: Api }) {
-  type Policy = { revision: number; rules: string };
   const { tr } = useLanguage();
-  const [policy, setPolicy] = useState<Policy | null>(null);
-  const [rules, setRules] = useState("");
+  const [attempt, refresh] = useState(0);
+  const [minimum, setMinimum] = useState(0);
+  const validate = useCallback((value: Policy) => validPolicy(value) && value.revision >= minimum, [minimum]);
+  const snapshot = useResource<Policy>(api, endpoint, attempt, 15000, validate);
+  const [receipt, setReceipt] = useState<Policy>();
+  const [draft, edit] = useState<string>();
+  const [compare, setCompare] = useState(false);
   const [error, setError] = useFeedback();
   const [busy, setBusy] = useState(false);
-  const [saved, setSaved] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    void api<Policy>(endpoint, { signal: controller.signal })
-      .then((value) => {
-        if (controller.signal.aborted) return;
-        setPolicy(value);
-        setRules(value.rules);
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) setError(asError(err));
-      });
-    return () => controller.abort();
-  }, [api, endpoint]);
+  const policy = receipt ?? snapshot.value;
+  const rules = draft ?? policy?.rules ?? "";
+  const locked = !policy || busy || compare;
+  function resume(adopt: boolean) {
+    if (adopt) edit(undefined);
+    setCompare(false);
+    setError(null);
+  }
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!policy || busy) return;
+    if (locked || rules === policy.rules) return;
+    const entries = policyEntries(rules);
+    if (!entries) {
+      setError(new ApiError("invalid value: path approval rules", 400));
+      return;
+    }
     setBusy(true);
     setError(null);
-    setSaved(false);
     try {
-      const next = await api<Policy>(endpoint, {
-        method: "PUT",
-        body: JSON.stringify({ revision: policy.revision, rules }),
-      });
-      setPolicy(next);
-      setRules(next.rules);
-      setSaved(true);
+      const next = await api<Policy>(
+        endpoint,
+        {
+          method: "PUT",
+          body: JSON.stringify({ revision: policy.revision, rules }),
+          signal: AbortSignal.timeout(15000),
+        },
+        200,
+      );
+      if (
+        !validPolicy(next) ||
+        next.revision !== policy.revision + 1 ||
+        (next.rules ? next.rules.split("\n") : []).some((line) => !entries.delete(line)) ||
+        entries.size
+      )
+        throw new MessageError("policyUnconfirmed");
+      setReceipt(next);
+      edit(undefined);
     } catch (err) {
-      setError(asError(err));
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500 && ![403, 408, 409].includes(err.status)) {
+        setError(err);
+        return;
+      }
+      setError(
+        err instanceof ApiError && [403, 409].includes(err.status)
+          ? err
+          : err instanceof MessageError && err.key === "sessionChanged"
+            ? err
+            : "policyUnconfirmed",
+      );
+      setCompare(true);
+      setReceipt(undefined);
+      setMinimum(policy.revision + (err instanceof ApiError && err.code === "path_policy_changed" ? 1 : 0));
+      refresh((n) => n + 1);
     } finally {
       setBusy(false);
     }
@@ -57,23 +125,55 @@ function PathPolicyEditor({ endpoint, api }: { endpoint: string; api: Api }) {
           className="j-input min-h-28 font-mono"
           aria-label={tr("pathApprovals")}
           spellCheck={false}
-          disabled={!policy || busy}
+          readOnly={locked}
+          aria-describedby="policy-feedback"
           value={rules}
           placeholder="src/ @admin"
           onChange={(e) => {
-            setRules(e.target.value);
-            setSaved(false);
+            edit(e.target.value);
+            setError(null);
           }}
         />
-        {error && (
-          <p role="alert" className="text-[var(--bad)]">
-            {error}
-          </p>
-        )}
-        <button className="j-btn j-btn-primary" disabled={!policy || busy || rules === policy.rules}>
+        <div id="policy-feedback" className="space-y-2 [overflow-wrap:anywhere]">
+          {error && (
+            <p role="alert" className="text-[var(--bad)]">
+              {error}
+            </p>
+          )}
+          {snapshot.error ? (
+            <div role="alert" className="flex flex-wrap items-center gap-2 text-[var(--bad)]">
+              {snapshot.error}
+              <button type="button" className="j-btn max-[821px]:min-h-11" onClick={() => refresh((n) => n + 1)}>
+                {tr("retry")}
+              </button>
+            </div>
+          ) : !policy ? (
+            <p role="status">{tr("loadingDetails")}</p>
+          ) : (
+            compare && (
+              <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3">
+                <b>{tr("policyCurrent", policy.revision)}</b>
+                <pre className="max-h-48 overflow-auto whitespace-pre-wrap text-xs" tabIndex={0}>
+                  {policy.rules || tr("noneLabel")}
+                </pre>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="j-btn max-[821px]:min-h-11" onClick={() => resume(true)}>
+                    {tr("adoptLatest")}
+                  </button>
+                  {rules !== policy.rules && (
+                    <button type="button" className="j-btn max-[821px]:min-h-11" onClick={() => resume(false)}>
+                      {tr("policyKeepDraft")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )
+          )}
+        </div>
+        <button className="j-btn j-btn-primary max-[821px]:min-h-11" disabled={locked || rules === policy.rules}>
           {tr("saveChanges")}
         </button>
-        {saved && (
+        {receipt && draft === undefined && (
           <span role="status" className="ml-3 text-[var(--ok)]">
             {tr("pathPolicySaved")}
           </span>

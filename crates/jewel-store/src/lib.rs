@@ -10033,7 +10033,7 @@ mod tests {
         Ok(())
     }
 
-    async fn trigger_admin(store: &Store) -> Result<String, StoreError> {
+    pub(super) async fn trigger_admin(store: &Store) -> Result<String, StoreError> {
         sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1);
             INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','unused',0);")
             .execute(store.pool()).await?;

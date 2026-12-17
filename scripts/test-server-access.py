@@ -1780,6 +1780,77 @@ def check_pull_changes(directory, base, member, admin, user, path, diff):
     print('Ordinary PR: mobile edits, three locales, stale draft, audit rollback, close/reopen and expired approvals OK')
 
 
+def check_policy_receipts(base, page, admin, route):
+    endpoint = base + '/api/v1/' + route
+    card = page.locator('#repo-policy')
+    field = card.locator('textarea')
+    save = card.get_by_role('button', name=m['saveChanges'], exact=True)
+    keep = card.get_by_role('button', name=m['policyKeepDraft'], exact=True)
+    retry = card.get_by_role('button', name=m['retry'], exact=True)
+    draft = '# draft\nprotected/ @admin\nprotected/ @admin'
+    field.fill(draft)
+    for status, revision, rules in [(201, 2, 'protected/ @admin'), (200, 1, 'protected/ @admin'),
+                                    (200, 2, '* @admin'), (200, 2, '')]:
+        calls = []
+
+        def wrong(route, *, log=calls, code=status, version=revision, text=rules):
+            log.append(route.request.method)
+            if route.request.method == 'PUT':
+                route.fulfill(status=code, json=dict(revision=version, rules=text))
+            else:
+                route.fulfill(json=dict(revision=1, rules='bad rule'))
+
+        page.route(endpoint, wrong, times=2)
+        save.click()
+        expect(retry).to_be_visible()
+        expect(card.get_by_text(m['policyUnconfirmed'])).to_be_visible()
+        expect(field).not_to_be_editable()
+        expect(save).to_be_disabled()
+        expect(field).to_have_value(draft)
+        assert calls == ['PUT', 'GET']
+        retry.click()
+        keep.click()
+        expect(field).to_have_value(draft)
+    # A concurrent operator replaces the rules. A stale write must not silently
+    # acquire the new revision and overwrite them, even after a successful read.
+    other = 'src/' + 'f'*160 + ' @admin'
+    assert api(route, dict(revision=1, rules=other), admin, method='PUT')['revision'] == 2
+    with page.expect_response(lambda r: r.url == endpoint and r.request.method == 'PUT') as conflict:
+        save.click()
+    assert conflict.value.status == 409
+    expect(card.locator('pre')).to_have_text(other)
+    previous = page.viewport_size
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=360, height=820))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(card.get_by_text(labels['errors']['path_policy_changed'])).to_be_visible()
+        expect(card.get_by_role('button', name=labels['saveChanges'])).to_be_disabled()
+        expect(field).to_have_value(draft)
+        assert card.evaluate('e=>e.scrollWidth<=e.clientWidth')
+    page.set_viewport_size(previous)
+    keep.click()
+    writes = []
+
+    def lost(receipt):
+        writes.append(receipt.request.post_data_json)
+        assert receipt.fetch().status == 200
+        receipt.abort()
+
+    page.route(endpoint, lost, times=1)
+    save.click()
+    expect(card.get_by_text(m['policyUnconfirmed'])).to_be_visible()
+    expect(card.locator('pre')).to_have_text('protected/ @admin')
+    expect(save).to_be_disabled()
+    expect(field).to_have_value(draft)
+    card.get_by_role('button', name=m['adoptLatest']).click()
+    expect(field).to_have_value('protected/ @admin')
+    expect(save).to_be_disabled()
+    assert writes == [dict(revision=2, rules=draft)]
+    assert api(route, token=admin) == dict(revision=3, rules='protected/ @admin')
+    print('Path policy: bad receipts, locked drafts, refresh retry, trilingual conflict and lost committed write OK')
+
+
 def check_path_approvals(directory, base, page, member, admin, user):
     route = 'repositories/alice/demo/path-approvals'
     api(route, token=user, status=403)
@@ -1797,6 +1868,7 @@ def check_path_approvals(directory, base, page, member, admin, user):
     expect(page.get_by_text(m['pathPolicySaved'])).to_be_visible()
     assert api(route, token=admin) == dict(revision=1, rules='protected/ @admin')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    check_policy_receipts(base, page, admin, route)
     repo = directory / 'repos/alice/demo.git'
     work = directory / 'seed'
 

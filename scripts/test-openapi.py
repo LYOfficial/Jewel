@@ -1387,7 +1387,29 @@ def exercise(spec, directory, admin, extra_secrets, password):
     assert stale['current_head'] == head and item['missing'] and item['previous']['content'] == 'new\n'
     call(code + 'new-file', dict(branch='topic', expected_head=base, path='other'), 409)
     policy = code + 'path-approvals'
-    call(policy, dict(revision=call(policy)['revision'], rules='demo.txt @admin'), method='PUT')
+    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
+    update = dict(revision=0, rules='# reviewed\ndemo.txt @admin\ndemo.txt @admin')
+    for token, status in [(None, 401), (alice, 401), (fixture['STATIC'], 403), (fresh, 403)]:
+        call(policy, token=token, status=status)
+        call(policy, update, status, method='PUT', token=token)
+    for rules in ['../invalid @admin', '* @alice', '#'+('界'*10923), '\n'.join(f'file{i} @admin' for i in range(129))]:
+        call(policy, dict(update, rules=rules), 400, method='PUT')
+    api(policy, dict(update, actor='admin'), admin, 422, method='PUT')
+    api(policy, dict(update, rules='x'*(256*1024)), admin, 413, method='PUT')
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.executescript('''CREATE TRIGGER reject_policy BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='path_policy.updated' BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api(policy, update, admin, 500, method='PUT')
+        db.executescript('DROP TRIGGER reject_policy;')
+        assert call(policy) == dict(revision=0, rules='')
+        saved = call(policy, update, method='PUT')
+        assert saved == dict(revision=1, rules='demo.txt @admin')
+        assert call(policy, dict(update, rules=''), 409, method='PUT')['error'] == 'path_policy_changed'
+        assert call(policy) == saved
+        event, = db.execute("SELECT event FROM audit_log WHERE event->>'$.event'='path_policy.updated'")
+        actor, = db.execute("SELECT id FROM users WHERE username='admin'").fetchone()
+        assert json.loads(event[0])['rules'] == [['demo.txt', actor]] and json.loads(event[0])['actor'] == actor
+    print('Path approvals: original admin, bounded rules, audit rollback, canonical receipt and stale revision OK')
     project = dict(owner='admin', repository='demo', title='Contract')
     pull = call('pull-requests', dict(project, source_branch='topic'), 201)
     pr = 'pull-requests/' + pull['id']
@@ -1400,7 +1422,6 @@ def exercise(spec, directory, admin, extra_secrets, password):
     assert diff['source_oid'] == head and diff['target_oid'] == base
     anchor = dict(path='demo.txt', side='source', line=1)
     reviews = pr + '/reviews'
-    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
     assert call(pr + '/history') == dict(pr_id=pull['id'], items=[])
     call('pull-requests/missing/history', status=404)
     for endpoint in ('pull-requests', pr, reviews, pr + '/diff', pr + '/history'):

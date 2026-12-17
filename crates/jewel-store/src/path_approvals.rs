@@ -95,8 +95,9 @@ async fn platform_and_tree_rules_accumulate_and_recheck_revisions() -> Result<()
     use crate::{CreatePullRequestInput, CreateReviewInput, CreateUserInput};
     let file = std::env::temp_dir().join(format!("jewel-paths-{}.db", uuid::Uuid::now_v7()));
     let store = Store::connect(&file).await?;
-    store.ensure_bootstrap_admin().await?;
-    let admin = store.user_by_username("admin").await?.id;
+    let admin = String::from("admin");
+    let session = crate::tests::trigger_admin(&store).await?;
+    let revoked = store.issue_password_session(&admin, "unused").await?;
     for (username, kind) in [("alice", "human"), ("bot", "agent")] {
         store
             .create_user(
@@ -132,7 +133,50 @@ async fn platform_and_tree_rules_accumulate_and_recheck_revisions() -> Result<()
             .await,
         Err(StoreError::Forbidden)
     ));
-    let save = |rules: &'static str| store.set_path_policy("alice", "api", &admin, 0, rules);
+    let save = |rules: &'static str| {
+        crate::with_request_actor(
+            admin.clone(),
+            store.set_path_policy("alice", "api", &session, 0, rules),
+        )
+    };
+    let read =
+        || crate::with_request_actor(admin.clone(), store.path_policy("alice", "api", &session));
+    // Revoke only the requesting session while the policy writer waits for SQLite.
+    let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+        .bind(crate::hash_token(&revoked))
+        .execute(&mut *lock)
+        .await?;
+    let pending = crate::with_request_actor(
+        admin.clone(),
+        store.set_path_policy("alice", "api", &revoked, 0, "* @alice"),
+    );
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+            .await
+            .is_err()
+    );
+    lock.commit().await?;
+    assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+    assert!(matches!(
+        crate::with_request_actor(admin.clone(), store.path_policy("alice", "api", &revoked)).await,
+        Err(StoreError::Forbidden)
+    ));
+    assert!(matches!(
+        crate::with_request_actor("alice".into(), store.path_policy("alice", "api", &session))
+            .await,
+        Err(StoreError::Forbidden)
+    ));
+    sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+        .execute(&store.pool)
+        .await?;
+    assert!(matches!(read().await, Err(StoreError::Forbidden)));
+    assert!(matches!(save("* @alice").await, Err(StoreError::Forbidden)));
+    sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+        .execute(&store.pool)
+        .await?;
+    assert_eq!(read().await?.revision, 0);
     for bad in [
         "../x @alice",
         "a//b @alice",
@@ -146,10 +190,7 @@ async fn platform_and_tree_rules_accumulate_and_recheck_revisions() -> Result<()
     let policy = save("# team\nsrc/ @alice\nsrc/ @alice").await?;
     assert_eq!(policy.revision, 1);
     assert!(matches!(save("").await, Err(StoreError::Conflict)));
-    assert_eq!(
-        store.path_policy("alice", "api").await?.rules,
-        "src/ @alice"
-    );
+    assert_eq!(read().await?.rules, "src/ @alice");
     let mut paths = MergePaths {
         paths: vec!["src-old/lib.rs".into()],
         target_rules: "README @admin".into(),
@@ -211,11 +252,15 @@ async fn platform_and_tree_rules_accumulate_and_recheck_revisions() -> Result<()
         )
         .await?;
     assert!(!store.path_approvals("pr", "s", "t", &paths).await?[1].approved);
-    assert!(store
-        .set_path_policy("alice", "api", &admin, 1, "* @admin\nsrc/ @bot")
-        .await
-        .is_err());
-    assert_eq!(store.path_policy("alice", "api").await?.revision, 1);
+    assert!(matches!(
+        crate::with_request_actor(
+            admin.clone(),
+            store.set_path_policy("alice", "api", &session, 1, "* @admin\nsrc/ @bot")
+        )
+        .await,
+        Err(StoreError::InvalidValue(_))
+    ));
+    assert_eq!(read().await?.revision, 1);
     store.pool.close().await;
     let _ = std::fs::remove_file(file);
     Ok(())
@@ -241,8 +286,14 @@ async fn eligible(tx: &mut Tx<'_>, repo: &str) -> Result<Vec<(String, String)>, 
 }
 
 impl Store {
-    pub async fn path_policy(&self, owner: &str, name: &str) -> Result<PathPolicy, StoreError> {
+    pub async fn path_policy(
+        &self,
+        owner: &str,
+        name: &str,
+        session: &str,
+    ) -> Result<PathPolicy, StoreError> {
         let mut tx = self.pool.begin().await?;
+        super::admin_session(&mut tx, session).await?;
         let (repo, revision) = policy(&mut tx, owner, name).await?;
         let rules = rules(&mut tx, &repo)
             .await?
@@ -258,21 +309,13 @@ impl Store {
         &self,
         owner: &str,
         name: &str,
-        actor: &str,
+        session: &str,
         expected: i64,
         text: &str,
     ) -> Result<PathPolicy, StoreError> {
-        let entries = parse(text)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin)",
-        )
-        .bind(actor)
-        .fetch_one(&mut *tx)
-        .await?
-        {
-            return Err(StoreError::Forbidden);
-        }
+        let actor = super::admin_session(&mut tx, session).await?;
+        let entries = parse(text)?;
         let (repo, revision) = policy(&mut tx, owner, name).await?;
         if expected != revision {
             return Err(StoreError::Conflict);
@@ -287,7 +330,7 @@ impl Store {
             return Err(StoreError::InvalidTransition("merge in progress".into()));
         }
         let users = eligible(&mut tx, &repo).await?;
-        let revision = revision + 1;
+        let revision = revision.checked_add(1).ok_or(StoreError::Conflict)?;
         sqlx::query("DELETE FROM merge_signature_wait WHERE pr_id IN (SELECT id FROM pull_requests WHERE repository_id=?)")
             .bind(&repo).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO path_policies VALUES(?,?) ON CONFLICT(repository_id) DO UPDATE SET revision=excluded.revision").bind(&repo).bind(revision).execute(&mut *tx).await?;

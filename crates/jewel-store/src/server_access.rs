@@ -609,18 +609,25 @@ impl Store {
     }
 
     pub async fn check_dispatch_owner(&self, run: &str, user: &str) -> Result<(), StoreError> {
-        let allowed: bool = sqlx::query_scalar(
+        if !Self::dispatch_owner_in(&mut *self.pool.acquire().await?, run, user).await? {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn dispatch_owner_in(
+        db: &mut sqlx::SqliteConnection,
+        run: &str,
+        user: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM personal_runs p
             JOIN agent_dispatch a ON a.run_id=p.run_id AND a.delegated_by=p.user_id
             WHERE p.run_id=? AND p.user_id=?)",
         )
         .bind(run)
         .bind(user)
-        .fetch_one(&self.pool)
-        .await?;
-        if !allowed {
-            return Err(StoreError::Forbidden);
-        }
-        Ok(())
+        .fetch_one(db)
+        .await?)
     }
 }

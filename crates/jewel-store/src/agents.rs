@@ -896,11 +896,19 @@ impl Store {
         Ok(())
     }
 
-    pub async fn can_resume_run(&self, run: &str) -> Result<bool, StoreError> {
+    #[cfg(test)]
+    pub(super) async fn can_resume_run(&self, run: &str) -> Result<bool, StoreError> {
+        Self::can_resume_in(&mut *self.pool.acquire().await?, run).await
+    }
+
+    pub(super) async fn can_resume_in(
+        db: &mut SqliteConnection,
+        run: &str,
+    ) -> Result<bool, StoreError> {
         Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs r LEFT JOIN agent_return_phases a ON a.run_id=r.id
             WHERE r.id=? AND r.state='Paused' AND (a.phase IS NULL OR a.phase IN ('paused','paused_review'))
             AND NOT EXISTS(SELECT 1 FROM run_takeovers WHERE run_id=r.id AND status='active' AND expires_at>CURRENT_TIMESTAMP))")
-            .bind(run).fetch_one(&self.pool).await?)
+            .bind(run).fetch_one(db).await?)
     }
 
     /// A previous worker may still be draining its pipes. Invalidate its phase

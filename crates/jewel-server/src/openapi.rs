@@ -113,6 +113,8 @@ fn gateway_and_tasks(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(create_run))
         .routes(routes!(list_runs))
         .routes(routes!(get_run))
+        .routes(routes!(transition_run).layer(DefaultBodyLimit::max(16384)))
+        .routes(routes!(run_workflow).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(run_models))
 }
 
@@ -423,23 +425,4 @@ pub(super) struct PullDiff {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<MergeMethod>)]
     pub merge_method: Option<String>,
-}
-
-#[derive(Serialize, ToSchema)]
-pub(super) struct RunDetail {
-    #[serde(flatten)]
-    pub run: jewel_store::RunRecord,
-    pub can_control: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub can_resume: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub takeover_preview: Option<jewel_store::TakeoverPreview>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guidance: Option<GuidanceTargets>,
-}
-
-#[derive(Serialize, ToSchema)]
-pub(super) struct GuidanceTargets {
-    pub attempt: String,
-    pub roles: Vec<String>,
 }

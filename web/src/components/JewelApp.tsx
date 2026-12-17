@@ -159,10 +159,11 @@ type Task = {
   max_rework: number;
   created_at: string;
 };
-type Run = {
+export type Run = {
   id: string;
   task_id: string;
   state: string;
+  state_version: number;
   rework_count: number;
   created_at: string;
   updated_at: string;
@@ -1698,7 +1699,7 @@ function RunDetailPage({
   data: DataState;
   api: <T>(endpoint: string, options?: RequestInit) => Promise<T>;
   onTransition: (
-    id: string,
+    run: Run,
     state: string,
     autoChecks?: boolean,
     postMergeChecks?: boolean,
@@ -1930,7 +1931,7 @@ function RunDetailPage({
                   className="j-btn j-btn-sm j-btn-primary"
                   disabled={busy || (runChecks && !target) || (showGrants && !grants.value) || (!!grantPath && !grant)}
                   onClick={() =>
-                    act(() => onTransition(run.id, "dispatch", autoChecks, admin && postMergeChecks, target, grant))
+                    act(() => onTransition(run, "dispatch", autoChecks, admin && postMergeChecks, target, grant))
                   }
                 >
                   {tr("dispatchAgent")}
@@ -1940,8 +1941,8 @@ function RunDetailPage({
             {canPause && (
               <button
                 className="j-btn j-btn-sm"
-                disabled={busy}
-                onClick={() => act(() => onTransition(run.id, run.state === "Paused" ? "Queued" : "Paused"))}
+                disabled={busy || !!detail.refreshError}
+                onClick={() => act(() => onTransition(run, run.state === "Paused" ? "Queued" : "Paused"))}
               >
                 <Icon name={run.state === "Paused" ? "resume" : "pause"} size={15} />
                 {run.state === "Paused" ? tr("resume") : tr("pause")}
@@ -1972,8 +1973,8 @@ function RunDetailPage({
             {canCancel && (
               <button
                 className="j-btn j-btn-sm j-btn-danger"
-                disabled={busy}
-                onClick={() => act(() => onTransition(run.id, "Cancelled"))}
+                disabled={busy || !!detail.refreshError}
+                onClick={() => act(() => onTransition(run, "Cancelled"))}
               >
                 <Icon name="x" size={15} />
                 {tr("cancel")}
@@ -2133,6 +2134,9 @@ function RunDetailPage({
           <p role="alert" className="mt-3 text-sm text-[var(--warn)]">
             {tr("refreshFailedShowingThePreviousResultAnd")}
             {errorText(detail.refreshError)}
+            <button className="j-btn j-btn-sm" disabled={busy} onClick={() => act(refreshTakeover)}>
+              {tr("retry")}
+            </button>
           </p>
         )}
         {targets.length > 0 &&
@@ -3659,10 +3663,14 @@ function Application() {
       const version = ++runVersion.current;
       const url = `/api/v1/runs/${encodeURIComponent(id)}`;
       try {
-        const [run, takeover] = await Promise.all([
-          api<Run>(url, { signal }),
-          api<LeaseState>(`${url}/takeover`, { signal }),
+        const deadline = AbortSignal.timeout(15000);
+        const options = { signal: signal ? AbortSignal.any([signal, deadline]) : deadline };
+        const [run, takeover, { validRun }] = await Promise.all([
+          api<Run>(url, options, 200),
+          api<LeaseState>(`${url}/takeover`, options, 200),
+          import("./replay"),
         ]);
+        if (!validRun(run, id) || !("takeover" in takeover)) throw new ApiError("Failed to fetch", 0);
         if (!signal?.aborted && runVersion.current === version) {
           setData((current) => ({ ...current, runs: current.runs.map((item) => (item.id === id ? run : item)) }));
           setDetail((current) =>
@@ -3759,7 +3767,7 @@ function Application() {
       void (async () => {
         try {
           const initial = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
-          const [{ items }, run, takeover, { subscribe, validEvent }] = await Promise.all([
+          const [{ items }, run, takeover, { subscribe, validEvent, validRun }] = await Promise.all([
             api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }, 200),
             api<Run>(url, { signal: initial }, 200),
             api<LeaseState>(`${url}/takeover`, { signal: initial }, 200),
@@ -3770,7 +3778,7 @@ function Application() {
             !Array.isArray(items) ||
             !items.length ||
             items.some((item, i) => item?.sequence !== i || !validEvent(item)) ||
-            run.id !== id ||
+            !validRun(run, id) ||
             !("takeover" in takeover)
           )
             throw new ApiError("Failed to fetch", 0);
@@ -3998,13 +4006,14 @@ function Application() {
     }
   };
   const transition = async (
-    id: string,
+    run: Run,
     state: string,
     autoChecks = false,
     postMergeChecks = false,
     target?: WorkflowTarget,
     grant?: WorkflowGrant,
   ) => {
+    const { id } = run;
     try {
       if (state === "Cancelled" && !window.confirm(tr("cancelThisRunThisCannotBeUndone"))) return;
       if (state === "dispatch") {
@@ -4022,24 +4031,27 @@ function Application() {
           },
           202,
         );
-      } else
-        await api(`/api/v1/runs/${encodeURIComponent(id)}/transition`, {
-          method: "POST",
-          body: JSON.stringify({ state, message: JSON.stringify({ kind: "ui.transition", state }) }),
-        });
-      await load();
-      await loadRun(id, AbortSignal.timeout(15000));
+      } else {
+        const { changeRun } = await import("./replay");
+        await changeRun(api, run, state);
+      }
+      await Promise.all([load(), loadRun(id)]);
     } catch (error) {
+      if (state !== "dispatch" && error instanceof ApiError && error.status === 409) {
+        setApiError("runChanged");
+        await loadRun(id);
+        return;
+      }
       if (
-        state === "dispatch" &&
         !(error instanceof MessageError) &&
         (!(error instanceof ApiError) || error.status < 400 || error.status >= 500 || error.status === 408)
       ) {
-        setApiError("dispatchUnconfirmed");
-        await loadRun(id, AbortSignal.timeout(15000));
+        setApiError(state === "dispatch" ? "dispatchUnconfirmed" : "runUnconfirmed");
+        await loadRun(id);
         return;
       }
       setApiError(error instanceof Error ? error : "couldNotUpdateStatus");
+      if (error instanceof ApiError && [400, 403].includes(error.status)) await loadRun(id);
     }
   };
   const review = async (

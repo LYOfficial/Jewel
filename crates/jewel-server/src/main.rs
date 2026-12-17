@@ -303,7 +303,6 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/checkpoints/history",
             get(list_run_checkpoints),
         )
-        .route("/api/v1/runs/{id}/transition", post(transition_run))
         .route(
             "/api/v1/runs/{id}/takeover",
             get(get_run_takeover).post(acquire_run_takeover),
@@ -328,7 +327,6 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/takeover/release",
             post(release_run_takeover),
         )
-        .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route(
             "/api/v1/models/{id}/adapt",
             get(adaptation::plan).post(adaptation::start),
@@ -3635,58 +3633,18 @@ async fn list_runs(State(store): State<Store>, auth: server_access::Session) -> 
 }
 
 /// Read a run with state-dependent controls for the caller.
-#[utoipa::path(get, path = "/api/v1/runs/{id}", tag = "Tasks", responses((status = 200, body = openapi::RunDetail)))]
+#[utoipa::path(get, path = "/api/v1/runs/{id}", tag = "Tasks", responses((status = 200, body = jewel_store::RunDetail)))]
 async fn get_run(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
-) -> impl IntoResponse {
-    match store.run(&id).await {
-        Ok(run) => {
-            let allowed = match server_access::member(&auth) {
-                Some(user) => store.check_dispatch_owner(&id, &user.user.id).await.is_ok(),
-                None => true,
-            };
-            let control = allowed && store.run_allows_control(&run).await.unwrap_or(false);
-            let mut takeover_preview = None;
-            let mut guidance = None;
-            if control && auth.is_some() && run.state != "Created" {
-                match store.takeover_preview(&id).await {
-                    Ok(Some(preview)) if preview.state == run.state => {
-                        takeover_preview = Some(preview)
-                    }
-                    Ok(_) => (),
-                    Err(error) => return store_error(error),
-                }
-            }
-            if control && auth.is_some() && run.state == "Working" {
-                match store.guidance_targets(&id).await {
-                    Ok(targets) if !targets.is_empty() => {
-                        guidance = Some(openapi::GuidanceTargets {
-                            attempt: targets[0].0.clone(),
-                            roles: targets.into_iter().map(|(_, role)| role).collect(),
-                        });
-                    }
-                    Ok(_) => (),
-                    Err(error) => return store_error(error),
-                }
-            }
-            let can_resume = if run.state == "Paused" {
-                Some(control && store.can_resume_run(&id).await.unwrap_or(false))
-            } else {
-                None
-            };
-            Json(openapi::RunDetail {
-                run,
-                can_control: control,
-                can_resume,
-                takeover_preview,
-                guidance,
-            })
-            .into_response()
-        }
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let detail = store
+        .run_detail(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(detail)))
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -6027,11 +5985,27 @@ async fn replay_stream(
     Ok(response)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct TransitionRequest {
     state: RunState,
     #[serde(default)]
     message: String,
+    /// Ignored legacy field. The authenticated identity supplies the audit actor.
+    #[serde(rename = "actor")]
+    _actor: Option<String>,
+    /// Version shown to the caller. Legacy clients may omit it.
+    #[serde(default, deserialize_with = "provided_run_version")]
+    #[schema(value_type = i64, required = false, minimum = 0)]
+    expected_version: Option<i64>,
+}
+
+fn provided_run_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    let version = i64::deserialize(d)?;
+    if version < 0 {
+        return Err(serde::de::Error::custom("negative run version"));
+    }
+    Ok(Some(version))
 }
 
 async fn list_run_checkpoints(
@@ -6206,146 +6180,65 @@ async fn return_run_takeover(
     }
 }
 
+/// Change the run state. Resuming a paused review returns Reviewing.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/transition", tag = "Tasks", request_body = TransitionRequest,
+    responses((status = 200, body = jewel_store::RunRecord), (status = 400), (status = 403), (status = 409), (status = 413)))]
 async fn transition_run(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<TransitionRequest>,
-) -> impl IntoResponse {
-    if server_access::member(&auth).is_some()
-        && !matches!(
+) -> Result<Json<jewel_store::RunRecord>, Response> {
+    store
+        .request_transition(
+            &id,
             request.state,
-            RunState::Paused | RunState::Queued | RunState::Cancelled
+            &request.message,
+            request.expected_version,
+            server_access::optional_session(&auth, &headers)?,
         )
-    {
-        return store_error(StoreError::Forbidden);
-    }
-    match store
-        .transition_run(&id, request.state, &request.message)
         .await
-    {
-        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map(Json)
+        .map_err(store_error)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct WorkflowRequest {
-    #[serde(default = "default_workflow_action")]
-    action: String,
+    #[serde(default)]
+    action: jewel_store::WorkflowAction,
     #[serde(default)]
     human_approved: bool,
     #[serde(default)]
     healthy: bool,
+    #[serde(default, deserialize_with = "provided_run_version")]
+    #[schema(value_type = i64, required = false, minimum = 0)]
+    expected_version: Option<i64>,
 }
 
-fn default_workflow_action() -> String {
-    "advance".into()
-}
-
+/// Advance an unmanaged workflow by one step. Rollback completion includes the follow-up task.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/workflow", tag = "Tasks", request_body = WorkflowRequest,
+    responses((status = 200, body = jewel_store::RunWorkflowReceipt), (status = 400), (status = 403), (status = 409), (status = 413)))]
 async fn run_workflow(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<WorkflowRequest>,
-) -> impl IntoResponse {
-    let run = match store.run(&id).await {
-        Ok(run) => run,
-        Err(error) => return store_error(error),
-    };
-    let task = match store.task_for_run(&id).await {
-        Ok(task) => task,
-        Err(error) => return store_error(error),
-    };
-    let (next, message) = match request.action.as_str() {
-        "advance" => match run.state.as_str() {
-            "Created" => (RunState::Queued, "workflow queued"),
-            "Queued" => (RunState::Planning, "workflow planning"),
-            "Planning" => (RunState::Working, "agent started"),
-            "Working" => (RunState::PrCreated, "pull request created"),
-            "PrCreated" => (RunState::Reviewing, "review started"),
-            "Rework" => (RunState::Working, "agent resumed rework"),
-            "Reviewing" => {
-                return store_error(StoreError::InvalidValue(
-                    "review approval requires the approve action".into(),
-                ))
-            }
-            "Approved"
-                if matches!(
-                    task.merge_policy.as_str(),
-                    "human_required" | "agent_plus_human"
-                ) && !request.human_approved =>
-            {
-                return store_error(StoreError::InvalidValue(
-                    "human approval is required before merge".into(),
-                ));
-            }
-            "Approved" | "Merging" => {
-                if run.state == "Approved" {
-                    (RunState::Merging, "merge started")
-                } else {
-                    (RunState::Merged, "merged atomically")
-                }
-            }
-            "Merged" => (RunState::Deploying, "deployment started"),
-            "Deploying" => (RunState::Verifying, "health check started"),
-            "Verifying" if request.healthy => (RunState::Succeeded, "health check passed"),
-            "Verifying" => (RunState::VerifyFailed, "health check failed"),
-            "VerifyFailed" => (RunState::RollingBack, "rollback started"),
-            "RollingBack" => (RunState::RolledBack, "rollback completed"),
-            _ => {
-                return store_error(StoreError::InvalidTransition(format!(
-                    "no workflow advance from {}",
-                    run.state
-                )))
-            }
-        },
-        "approve" if run.state == "Reviewing" => (RunState::Approved, "review approved"),
-        "request-changes" if run.state == "Reviewing" => {
-            (RunState::Rework, "review requested changes")
-        }
-        "resolve-conflict" if run.state == "MergeConflict" => {
-            (RunState::Rework, "conflict resolution requested")
-        }
-        "fail-health" if run.state == "Verifying" => {
-            (RunState::VerifyFailed, "health check failed")
-        }
-        "rollback" if run.state == "VerifyFailed" => (RunState::RollingBack, "rollback started"),
-        _ => {
-            return store_error(StoreError::InvalidValue(
-                "workflow action or current state".into(),
-            ))
-        }
-    };
-    match store.transition_run(&id, next, message).await {
-        Ok(updated) if updated.state == "RolledBack" => {
-            let follow_up_id = uuid::Uuid::now_v7().to_string();
-            let follow_up = store
-                .create_task(
-                    &follow_up_id,
-                    &CreateTaskInput {
-                        owner: &task.repository_owner,
-                        repository: &task.repository_name,
-                        title: "Investigate failed deployment",
-                        description:
-                            "Automatically generated from a failed health check and rollback.",
-                        mode: "single",
-                        merge_policy: &task.merge_policy,
-                        max_rework: task.max_rework as u8,
-                    },
-                )
-                .await;
-            match follow_up {
-                Ok(follow_up) => (
-                    StatusCode::OK,
-                    Json(json!({"run": updated, "follow_up_task": follow_up})),
-                )
-                    .into_response(),
-                Err(error) => store_error(error),
-            }
-        }
-        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
-        Err(error) => store_error(error),
-    }
+) -> Result<Json<jewel_store::RunWorkflowReceipt>, Response> {
+    store
+        .request_workflow(
+            &id,
+            request.action,
+            request.human_approved,
+            request.healthy,
+            request.expected_version,
+            server_access::optional_session(&auth, &headers)?,
+        )
+        .await
+        .map(Json)
+        .map_err(store_error)
 }
 
 fn store_error(error: StoreError) -> Response {
@@ -6360,6 +6253,7 @@ fn store_error(error: StoreError) -> Response {
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
         StoreError::InvalidTransition(_)
+        | StoreError::RunChanged
         | StoreError::ServerNameTaken
         | StoreError::RebaseUnavailable
         | StoreError::PathApprovalRequired

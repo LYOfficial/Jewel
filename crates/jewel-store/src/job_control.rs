@@ -101,7 +101,7 @@ impl ReplayReader {
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         id: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Operator, StoreError> {
         let operator = self.operator(tx).await?;
         if let Some(user) = operator.member() {
             sqlx::query("SELECT 1 FROM personal_runs WHERE run_id=? AND user_id=?")
@@ -117,7 +117,7 @@ impl ReplayReader {
                 .await?
                 .ok_or(StoreError::NotFound)?;
         }
-        Ok(())
+        Ok(operator)
     }
 }
 

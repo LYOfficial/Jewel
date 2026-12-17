@@ -28,7 +28,7 @@ server listing, SSH identity discovery, registration, settings, permissions,
 probes and history, node installation and updates, managed key rotation,
 offboarding, control-plane storage, the Docker action envelope, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
-merge, webhooks, repository model selection, capability probes, basic task and run operations,
+merge, webhooks, repository model selection, capability probes, tasks, Run details and versioned state controls,
 agent dispatch, manual and `jewel.run` workflow previews, manual launches, workflow values,
 post-merge grant preview and revocation, UTC timers and push checks, direct workflow
 submission, full and paginated Run jobs, job details, manual execution,
@@ -304,8 +304,8 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/jobs/{id}/cancel` | Cancel a queued or running Job. The legacy `/state` route accepts cancellation only. |
 | POST | `/api/v1/jobs/{id}/retry` | Requeue a cancelled or failed Job within its attempt limit |
 | GET, POST | `/api/v1/jobs/{id}/retry-group` | Preview and atomically retry failed and cancelled members of the same workflow invocation |
-| POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
-| POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
+| POST | `/api/v1/runs/{id}/transition` | Apply a [versioned state transition](#run-state-controls) (16 KiB) |
+| POST | `/api/v1/runs/{id}/workflow` | Apply one [manual workflow gate](#run-state-controls) (4 KiB) |
 | POST | `/api/v1/jobs/{id}/execute` | Claim an inline Job with `{expected_version,argv}` and execute one command in its worker sandbox |
 | GET/POST | `/api/v1/admin/workflow-values/{scope}` | Signed-in human superadmin only. `scope` is `instance`, `organization:<id>` or `repository:<id>`. GET returns `{items}` containing only `{scope,kind,name,revision,updated_at}`. POST `{kind:"secret" or "variable",name,value,expected_revision?}` returns the new metadata. Omit the revision to create; supply the current revision to replace. Names match `[A-Z_][A-Z0-9_]{0,63}` except `JEWEL_*`; values are 1–4096 UTF-8 bytes without NUL, CR or LF. Up to 128 entries per scope, unique by kind and name. Duplicate, limit or stale revision: 409. |
 | POST | `/api/v1/admin/workflow-values/{scope}/{revision}/remove` | Same session requirement. Delete the exact revision in this scope; returns `{removed:true}` or 409 if stale. No plaintext read endpoint. |
@@ -660,6 +660,15 @@ Run controls, takeover and new release bindings are unavailable while a native p
 Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. If the personal coder is revoked, the coding attempt rejects new events and guidance, stale takeover previews fail, and a paused coder cannot resume. An existing holder can copy edits until the original deadline, but committing the workspace returns 409. A plain return goes to `NeedsHuman`; an independent paused review can still resume. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
 Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. A direct `Queued` request cannot restart a stopped dispatch. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. After `Merged` only deployment may advance the Run; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
+
+### Run state controls
+
+Read `GET /api/v1/runs/{id}` before acting. The state, controls, takeover preview and guidance targets share one authenticated snapshot (`private, no-store`). `state_version` starts at zero for new and migrated Runs and increases on every change of state, including background transitions. It is independent of log entries, event sequence numbers and lease-only changes.
+
+Send the displayed `state_version` as `expected_version` on either endpoint. A mismatch returns 409 `run_changed` even if the Run has returned to its earlier state. Legacy clients may omit the field and forgo this guard. Null, negative and non-integer versions are rejected. The original session, role and any required delegation are checked under the write lock. A successful 200 describes the committed step; read the latest state after a timeout or lost response before deciding whether to retry.
+
+- `transition`: send `{"state":"Paused","expected_version":3}` with an optional `message`. The legacy `actor` string is ignored. Members can request only `Paused`, `Queued` and `Cancelled` on their own delegated personal Runs. The response is the updated Run; requesting `Queued` for a paused review restores `Reviewing`.
+- `workflow`: administrators and static automation can send `action` (`advance` by default, `approve`, `request-changes`, `resolve-conflict`, `fail-health` or `rollback`), `human_approved` and `healthy` (both default false). These are state-machine inputs for unmanaged Runs, not evidence of PR approval, Git merge or deployment. Advancing `RollingBack` returns `{run,follow_up_task}`; the task, state, event and audit entry commit together. Other successful steps return the updated Run.
 
 ### Live takeover files
 

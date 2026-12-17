@@ -1,5 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { sessionToken } from "./session";
+import type { Api, Run } from "./JewelApp";
+
+function validRecord(run: Run, id: string) {
+  return (
+    run?.id === id &&
+    [run.task_id, run.state, run.created_at, run.updated_at].every((value) => typeof value === "string" && value) &&
+    [run.state_version, run.rework_count].every((value) => Number.isSafeInteger(value) && value >= 0)
+  );
+}
+
+export function validRun(run: Run, id: string) {
+  return (
+    validRecord(run, id) &&
+    typeof run.can_control === "boolean" &&
+    (run.state !== "Paused" || typeof run.can_resume === "boolean")
+  );
+}
+
+export async function changeRun(api: Api, run: Run, state: string) {
+  const receipt = await api<Run>(
+    `/api/v1/runs/${encodeURIComponent(run.id)}/transition`,
+    {
+      method: "POST",
+      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({ state, expected_version: run.state_version }),
+    },
+    200,
+  );
+  const expected = state === "Queued" && run.takeover_preview?.return_state === "Reviewing" ? "Reviewing" : state;
+  if (
+    !validRecord(receipt, run.id) ||
+    receipt.task_id !== run.task_id ||
+    receipt.state_version !== run.state_version + 1 ||
+    receipt.state !== expected ||
+    receipt.rework_count !== run.rework_count
+  )
+    throw new Error("invalid run receipt");
+}
 
 export type ReplayState = "live" | "retrying" | "stopped";
 

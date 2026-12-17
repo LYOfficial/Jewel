@@ -84,6 +84,8 @@ pub use repository_creation::RepositoryCreation;
 mod repository_members;
 pub use repository_members::{RepositoryRoleChange, RepositoryRoster, VisibilityChange};
 mod reviewer;
+mod run_control;
+pub use run_control::{RunDetail, RunWorkflowReceipt, WorkflowAction};
 mod server_access;
 mod server_revocation;
 mod server_rotation;
@@ -132,6 +134,8 @@ pub enum StoreError {
     ServerNameTaken,
     #[error("job_version_required")]
     JobVersionRequired,
+    #[error("run_changed")]
+    RunChanged,
     #[error("invalid value: {0}")]
     InvalidValue(String),
     #[error("invalid run transition: {0}")]
@@ -200,6 +204,7 @@ pub struct RunRecord {
     pub task_id: String,
     #[schema(value_type = jewel_core::RunState)]
     pub state: String,
+    pub state_version: i64,
     pub rework_count: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -837,6 +842,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS repositories (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, default_branch TEXT NOT NULL, visibility TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(owner, name))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), title TEXT NOT NULL, description TEXT NOT NULL, mode TEXT NOT NULL, merge_policy TEXT NOT NULL, max_rework INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), state TEXT NOT NULL, rework_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        run_control::migrate(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_events (run_id TEXT NOT NULL REFERENCES runs(id), sequence INTEGER NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(run_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_takeovers (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), holder TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', expires_at TEXT NOT NULL, acquired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, returned_at TEXT, note TEXT, commit_id TEXT, diff_summary TEXT)").execute(&pool).await?;
         sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_run_takeovers_active ON run_takeovers(run_id) WHERE status = 'active'").execute(&pool).await?;
@@ -3863,23 +3869,40 @@ impl Store {
     }
 
     pub async fn run(&self, id: &str) -> Result<RunRecord, StoreError> {
-        sqlx::query_as("SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?")
-            .bind(id).fetch_optional(&self.pool).await?.ok_or(StoreError::NotFound)
+        Self::run_in(&mut *self.pool.acquire().await?, id).await
+    }
+
+    async fn run_in(db: &mut sqlx::SqliteConnection, id: &str) -> Result<RunRecord, StoreError> {
+        sqlx::query_as("SELECT * FROM runs WHERE id=?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?
+            .ok_or(StoreError::NotFound)
     }
 
     pub async fn task_for_run(&self, id: &str) -> Result<TaskRecord, StoreError> {
+        Self::task_for_run_in(&mut *self.pool.acquire().await?, id).await
+    }
+
+    async fn task_for_run_in(
+        db: &mut sqlx::SqliteConnection,
+        id: &str,
+    ) -> Result<TaskRecord, StoreError> {
         sqlx::query_as(
             "SELECT t.id, t.repository_id, r.owner AS repository_owner, r.name AS repository_name, t.title, t.description, t.mode, t.merge_policy, t.max_rework, t.created_at FROM tasks t JOIN repositories r ON r.id = t.repository_id JOIN runs run ON run.task_id = t.id WHERE run.id = ?",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(db)
         .await?
         .ok_or(StoreError::NotFound)
     }
 
     pub async fn runs(&self) -> Result<Vec<RunRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs ORDER BY created_at DESC")
-            .fetch_all(&self.pool).await?)
+        Ok(
+            sqlx::query_as("SELECT * FROM runs ORDER BY created_at DESC")
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     #[cfg(test)]
@@ -3903,7 +3926,15 @@ impl Store {
         Ok(events)
     }
 
-    pub async fn run_allows_control(&self, run: &RunRecord) -> Result<bool, StoreError> {
+    #[cfg(test)]
+    async fn run_allows_control(&self, run: &RunRecord) -> Result<bool, StoreError> {
+        Self::allows_control_in(&mut *self.pool.acquire().await?, run).await
+    }
+
+    async fn allows_control_in(
+        db: &mut sqlx::SqliteConnection,
+        run: &RunRecord,
+    ) -> Result<bool, StoreError> {
         if jewel_core::transition(
             parse_run_state(&run.state)?,
             jewel_core::RunState::Cancelled,
@@ -3913,7 +3944,7 @@ impl Store {
             return Ok(false);
         }
         Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases WHERE run_id=?1 AND deployment_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=?1) AND NOT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=?1)")
-            .bind(&run.id).fetch_one(&self.pool).await?)
+            .bind(&run.id).fetch_one(db).await?)
     }
 
     pub async fn run_takeover(
@@ -4011,7 +4042,8 @@ impl Store {
             .await
     }
 
-    pub async fn takeover_preview(&self, run: &str) -> Result<Option<TakeoverPreview>, StoreError> {
+    #[cfg(test)]
+    async fn takeover_preview(&self, run: &str) -> Result<Option<TakeoverPreview>, StoreError> {
         let mut db = self.pool.acquire().await?;
         TakeoverPreview::read(&mut db, run).await
     }
@@ -4042,13 +4074,7 @@ impl Store {
                 return Err(StoreError::Conflict);
             }
         }
-        let current: RunRecord = sqlx::query_as(
-            "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
-        )
-        .bind(run_id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(StoreError::NotFound)?;
+        let current = Self::run_in(&mut transaction, run_id).await?;
         if parse_run_state(&current.state)?.is_terminal() {
             return Err(StoreError::InvalidTransition(
                 "terminal run cannot be taken over".into(),
@@ -4151,18 +4177,26 @@ impl Store {
         Ok(takeover)
     }
 
-    pub async fn transition_run(
+    #[cfg(test)]
+    async fn transition_run(
         &self,
         id: &str,
         next: jewel_core::RunState,
         message: &str,
     ) -> Result<RunRecord, StoreError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.request_transition(id, next, message, None, None).await
+    }
+
+    async fn apply_transition(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+        next: jewel_core::RunState,
+        message: &str,
+    ) -> Result<RunRecord, StoreError> {
         if next == jewel_core::RunState::Queued
-            && Self::resume_agent(&mut transaction, id, message, false).await?
+            && Self::resume_agent(transaction, id, message, false).await?
         {
-            transaction.commit().await?;
-            return self.run(id).await;
+            return Self::run_in(transaction, id).await;
         }
         if !matches!(
             next,
@@ -4173,19 +4207,18 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM agent_dispatch WHERE run_id=?)",
         )
         .bind(id)
-        .fetch_one(&mut *transaction)
+        .fetch_one(&mut **transaction)
         .await?
         {
             return Err(StoreError::Conflict);
         }
         if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM run_releases WHERE run_id = ? AND (deployment_id IS NOT NULL OR ?))")
             .bind(id).bind(matches!(next, jewel_core::RunState::Approved | jewel_core::RunState::Merging | jewel_core::RunState::Merged))
-            .fetch_one(&mut *transaction).await? {
+            .fetch_one(&mut **transaction).await? {
             return Err(StoreError::InvalidTransition("managed release requires PR merge and node verification".into()));
         }
-        Self::transition_in(&mut transaction, id, next, message).await?;
-        transaction.commit().await?;
-        self.run(id).await
+        Self::transition_in(transaction, id, next, message).await?;
+        Self::run_in(transaction, id).await
     }
 
     async fn transition_in(
@@ -4206,13 +4239,7 @@ impl Store {
         }
         Self::expire_takeover(tx, id).await?;
         let transaction = &mut **tx;
-        let current: RunRecord = sqlx::query_as(
-            "SELECT id, task_id, state, rework_count, created_at, updated_at FROM runs WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(StoreError::NotFound)?;
+        let current = Self::run_in(transaction, id).await?;
         let takeover_active: Option<String> = sqlx::query_scalar(
             "SELECT id FROM run_takeovers WHERE run_id = ? AND status = 'active' AND expires_at > CURRENT_TIMESTAMP LIMIT 1",
         )
@@ -6370,6 +6397,155 @@ mod tests {
                 .await?;
         }
         Ok((store, path))
+    }
+
+    #[tokio::test]
+    async fn run_controls_recheck_identity_and_delegation_after_waiting() -> Result<(), StoreError>
+    {
+        use jewel_core::RunState::*;
+        let (store, path) = dispatch_fixture().await?;
+        let old = trigger_admin(&store).await?;
+        let live = store.issue_password_session("admin", "unused").await?;
+        let owner = issue_owner(&store).await;
+        let before = store.create_run("r", "task").await?;
+        with_request_actor("admin".into(), async {
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&old))
+                .execute(&mut *lock)
+                .await?;
+            let pending = store.request_transition("r", Queued, "", Some(0), Some(&old));
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store.run_detail("r", Some(&old)).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .request_workflow("r", WorkflowAction::Advance, false, false, None, Some(&old))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.request_transition("r", Queued, "", None, None).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(store.run_detail("r", Some(&live)).await?.can_control);
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(
+                store
+                    .request_workflow(
+                        "r",
+                        WorkflowAction::Advance,
+                        false,
+                        false,
+                        None,
+                        Some(&live)
+                    )
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .request_transition("r", Queued, "", None, Some(&live))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        assert_eq!(store.run("r").await?, before);
+        store.transition_run("r", Queued, "queue").await?;
+        with_request_actor("owner".into(), async {
+            let change = |state, version| store.request_transition("r", state, "", Some(version), Some(&owner));
+            assert!(!store.run_detail("r", Some(&owner)).await?.can_control);
+            assert!(matches!(change(Paused,1).await, Err(StoreError::Forbidden)));
+            sqlx::query("INSERT INTO agent_dispatch(run_id,phase,delegated_by) VALUES('r','queued','owner')").execute(store.pool()).await?;
+            assert!(matches!(change(NeedsHuman,1).await, Err(StoreError::Forbidden)));
+            assert_eq!(change(Paused,1).await?.state_version,2);
+            assert_eq!(store.run_detail("r", Some(&owner)).await?.can_resume, Some(true));
+            sqlx::query("CREATE TRIGGER no_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+            assert!(matches!(change(Queued,2).await, Err(StoreError::Database(_))));
+            assert_eq!(store.run_detail("r", Some(&owner)).await?.can_resume, Some(true));
+            sqlx::query("DROP TRIGGER no_audit").execute(store.pool()).await?;
+            assert_eq!(change(Queued,2).await?.state_version,3);
+            assert!(matches!(change(Paused,1).await, Err(StoreError::RunChanged)));
+            sqlx::query("INSERT INTO organizations(id,name,slug) VALUES('org','Shadow','acme')").execute(store.pool()).await?;
+            assert!(matches!(store.run_detail("r", Some(&owner)).await, Err(StoreError::Forbidden)));
+            assert!(matches!(change(Cancelled,3).await, Err(StoreError::Forbidden)));
+            Ok::<_,StoreError>(())
+        }).await?;
+        assert_eq!(store.run_events("r").await?.len(), 4);
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workflow_advance_is_versioned_and_rollback_creates_exactly_one_task(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("r", "task").await?;
+        let advance = |version| {
+            store.request_workflow(
+                "r",
+                WorkflowAction::Advance,
+                false,
+                false,
+                Some(version),
+                None,
+            )
+        };
+        let (a, b) = tokio::join!(advance(0), advance(0));
+        assert!(matches!(
+            (a, b),
+            (
+                Ok(RunWorkflowReceipt::Advanced(_)),
+                Err(StoreError::RunChanged)
+            ) | (
+                Err(StoreError::RunChanged),
+                Ok(RunWorkflowReceipt::Advanced(_))
+            )
+        ));
+        assert_eq!(store.run("r").await?.state, "Queued");
+        sqlx::raw_sql("UPDATE runs SET state='RollingBack' WHERE id='r';
+           CREATE TRIGGER reject_task BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT,'interrupted'); END;").execute(store.pool()).await?;
+        assert!(matches!(advance(2).await, Err(StoreError::Database(_))));
+        assert_eq!(store.run("r").await?.state, "RollingBack");
+        assert_eq!(store.run_events("r").await?.len(), 2);
+        sqlx::query("DROP TRIGGER reject_task")
+            .execute(store.pool())
+            .await?;
+        let RunWorkflowReceipt::RolledBack {
+            run,
+            follow_up_task,
+        } = advance(2).await?
+        else {
+            panic!("missing rollback receipt")
+        };
+        assert_eq!(run.state_version, 3);
+        assert_eq!(run.state, "RolledBack");
+        assert_eq!(*follow_up_task, store.task(&follow_up_task.id).await?);
+        assert!(matches!(advance(2).await, Err(StoreError::RunChanged)));
+        assert_eq!(store.tasks().await?.len(), 2);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE event->>'$.event'='run.transition'"
+            )
+            .fetch_one(store.pool())
+            .await?,
+            2
+        );
+        remove_fixture(store, path).await;
+        Ok(())
     }
 
     #[tokio::test]

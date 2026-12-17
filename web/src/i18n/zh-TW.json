@@ -616,6 +616,8 @@
   "updated": "· 更新於",
   "dispatchAgent": "派發智能代理",
   "dispatchUnconfirmed": "未收到派發回執，請先核對執行狀態再決定是否重試。",
+  "runUnconfirmed": "無法確認操作結果，請核對最新執行狀態後再決定是否重試。",
+  "runChanged": "執行狀態已變更，本次操作未生效。請核對最新狀態。",
   "autoChecks": "提交合併請求和返工後自動執行儲存庫檢查",
   "postMergeChecks": "合併後自動檢查合併提交（不阻止部署）",
   "noPostMergeChecks": "合併前的目標分支未設定合併後檢查。",

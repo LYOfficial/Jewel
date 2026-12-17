@@ -1244,6 +1244,111 @@ def check_reconnect(page, directory, admin, run):
     print('Run initial retry, truncated and skipped frames, offline Run/Job resume, deduplication and 403 stop OK')
 
 
+def check_run_controls(page, directory, admin):
+    api = fixture['api']
+    root = api.__globals__['base']
+    task = api('tasks', dict(owner='admin', repository='jobs', title='Versioned controls'), admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    path = 'runs/'+run+'/transition'
+    url = root+'/api/v1/runs/'+run
+    change = url+'/transition'
+    api(path, dict(state='Queued'), admin)
+    page.goto(root+'/#/run/'+run)
+    page.set_viewport_size(dict(width=375, height=812))
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+    picker.select_option('zh-CN')
+    m = messages['zh-CN']
+    pause = page.get_by_role('button', name=m['pause'], exact=True)
+    resume = page.get_by_role('button', name=m['resume'], exact=True)
+
+    def supersede(route):
+        api(path, dict(state='Paused'), admin)
+        api(path, dict(state='Queued'), admin)
+        route.continue_()
+
+    page.route(change, supersede, times=1)
+    with page.expect_response(change) as stale:
+        pause.click()
+    assert stale.value.status == 409 and stale.value.request.post_data_json == dict(state='Paused', expected_version=1)
+    for lang, text in messages.items():
+        picker.select_option(lang)
+        expect(page.get_by_text(text['runChanged'], exact=True)).to_be_visible()
+    picker.select_option('zh-CN')
+    current = api('runs/'+run, token=admin)
+    assert current['state_version'] == 3
+    reply = dict(current, state='Paused', state_version=4)
+    for code, data in [(200, dict(reply, task_id='other')), (200, dict(reply, state='Queued')),
+                       (200, dict(reply, state_version=5)), (202, reply)]:
+        page.route(change, lambda route, _req, c=code, d=data: route.fulfill(status=c, json=d), times=1)
+        with page.expect_response(change) as posted, page.expect_response(url):
+            pause.click()
+        assert posted.value.request.post_data_json['expected_version'] == 3
+        expect(page.get_by_text(m['runUnconfirmed'], exact=True)).to_be_visible()
+        expect(pause).to_be_enabled()
+        page.get_by_role('alert').filter(has_text=m['runUnconfirmed']).get_by_role('button', name=m['dismiss']).click()
+
+    def lose_receipt(route):
+        assert route.fetch().status == 200
+        route.abort()
+
+    # Even the SSE-triggered refresh must not re-enable writes on a stale snapshot.
+    def unavailable(route):
+        route.fulfill(status=503, json={'error': 'unavailable'})
+
+    writes = []
+
+    def record_write(request):
+        if request.url == change:
+            writes.append(request.post_data_json)
+
+    page.on('request', record_write)
+    page.route(url, unavailable)
+    page.route(change, lose_receipt, times=1)
+    pause.click()
+    alert = page.get_by_role('alert').filter(has_text=m['refreshFailedShowingThePreviousResultAnd'])
+    retry = alert.get_by_role('button', name=m['retry'], exact=True)
+    expect(retry).to_be_enabled()
+    expect(pause).to_be_disabled()
+    expect(page.get_by_role('button', name=m['cancel'], exact=True)).to_be_disabled()
+    for lang, text in messages.items():
+        picker.select_option(lang)
+        expect(page.get_by_text(text['runUnconfirmed'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    picker.select_option('zh-CN')
+    page.unroute(url, unavailable)
+    retry.click()
+    expect(resume).to_be_enabled()
+    assert writes == [dict(state='Paused', expected_version=3)]
+    page.remove_listener('request', record_write)
+    with page.expect_response(change) as resumed:
+        resume.click()
+    assert resumed.value.request.post_data_json == dict(state='Queued', expected_version=4)
+    expect(pause).to_be_enabled()
+    page.once('dialog', lambda dialog: dialog.dismiss())
+    page.get_by_role('button', name=m['cancel'], exact=True).click()
+    assert api('runs/'+run, token=admin)['state_version'] == 5
+    page.once('dialog', lambda dialog: dialog.accept())
+    with page.expect_response(change) as cancelled:
+        page.get_by_role('button', name=m['cancel'], exact=True).click()
+    assert cancelled.value.request.post_data_json == dict(state='Cancelled', expected_version=5)
+    expect(pause).to_have_count(0)
+    assert api('runs/'+run, token=admin)['state_version'] == 6
+    review = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    for state in ('Queued', 'Planning', 'Working', 'PrCreated', 'Reviewing'):
+        api(f'runs/{review}/transition', dict(state=state), admin)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO agent_dispatch(run_id,phase) VALUES(?,'review')", (review,))
+    api(f'runs/{review}/transition', dict(state='Paused'), admin)
+    page.goto(root+'/#/run/'+review)
+    with page.expect_response(root+f'/api/v1/runs/{review}/transition') as resumed:
+        resume.click()
+    assert resumed.value.request.post_data_json == dict(state='Queued', expected_version=6)
+    assert resumed.value.json()['state'] == 'Reviewing'
+    expect(pause).to_be_enabled()
+    expect(page.get_by_text(m['runUnconfirmed'], exact=True)).to_have_count(0)
+    print('Run controls: conflict, lost receipts, locked retry, trilingual recovery, resume, review and cancellation OK')
+
+
 def check_run_panels(page, directory, admin):
     api = fixture['api']
     base = api.__globals__['base']
@@ -2800,6 +2905,7 @@ if __name__ == '__main__':
             exercise(page, fixture['api'].__globals__['base'], password)
             check_engine(page, admin)
             check_legacy_job(page, directory, admin)
+            check_run_controls(page, directory, admin)
             check_run_panels(page, directory, admin)
             check_worktree(page, directory, admin)
             check_group_history(page, directory, admin)

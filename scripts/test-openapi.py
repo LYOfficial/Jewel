@@ -663,6 +663,49 @@ def check_vault(call, spec, alice, key, extra_secrets):
     print('SSH vault: ownership, import, generation, audit rollback and redaction OK')
 
 
+def check_run_control(call, admin, member, task):
+    run = call('tasks/'+task['id']+'/runs', {}, 201)
+    path = 'runs/'+run['id']
+    change, step = path+'/transition', path+'/workflow'
+    assert run['state_version'] == 0 and call(path)['can_control']
+    for url, data, limit in [(change, dict(state='Queued'), 16384), (step, {}, 4096)]:
+        call(url, data, 401, token=None)
+        call(url, data, 403, token=member)
+        for value in (None, -1, '0', True):
+            api(url, dict(data, expected_version=value), admin, 422)
+        api(url, dict(data, expected_verison=0), admin, 422)
+        api(url, dict(data, message='x'*limit), admin, 413)
+    assert call(change, dict(state='Queued', actor='forged', expected_version=0))['state_version'] == 1
+    assert call(step, dict(expected_version=0), 409)['error'] == 'run_changed'
+    assert call(change, dict(state='Paused', expected_version=1))['state'] == 'Paused'
+    assert call(path)['can_resume']
+    assert call(change, dict(state='Queued'), token=fixture['STATIC'])['state_version'] == 3
+    assert call(change, dict(state='Cancelled', expected_version=1), 409)['error'] == 'run_changed'
+    for version, state in enumerate(['Planning', 'Working', 'PrCreated', 'Reviewing', 'Approved', 'Merging',
+                                     'Merged', 'Deploying', 'Verifying', 'VerifyFailed', 'RollingBack'], 3):
+        data = dict(expected_version=version)
+        if state == 'Approved':
+            call(step, data, 400)
+            data['action'] = 'approve'
+        elif state == 'Merging':
+            if task['merge_policy'] != 'auto':
+                call(step, data, 400)
+            data['human_approved'] = True
+        elif state == 'VerifyFailed':
+            data['action'] = 'fail-health'
+        elif state == 'RollingBack':
+            data['action'] = 'rollback'
+        receipt = call(step, data, token=fixture['STATIC'] if version == 3 else admin)
+        assert (receipt['state'], receipt['state_version']) == (state, version+1)
+    receipt = call(step, dict(expected_version=14))
+    assert receipt['run']['state'] == 'RolledBack' and receipt['run']['state_version'] == 15
+    follow_up = receipt['follow_up_task']
+    assert follow_up == call('tasks/'+follow_up['id'])
+    assert all(task[k] == follow_up[k] for k in ('merge_policy', 'max_rework', 'repository_id'))
+    call(step, {}, 409)
+    print('Run controls: versions, policy gates, caller authorization and atomic rollback receipt OK')
+
+
 def check_workflow_triggers(call, directory, admin, member, replay):
     call('repositories', dict(owner='admin', name='triggers'), 201)
     task = call('tasks', dict(owner='admin', repository='triggers', title='Authorize triggers'), 201)['id']
@@ -1328,6 +1371,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call(action, dict(action='remove'), 204)
     call(action, dict(action='test'), 404)
     assert not call(hooks)['items']
+    check_run_control(call, admin, fresh, task)
     check_workflow_values(call, spec, admin, fresh, org['id'], model, extra_secrets)
     check_workflow_triggers(call, directory, admin, fresh, replay)
     check_model_choices(call, admin, fresh, invite['user']['id'], model, directory, extra_secrets)

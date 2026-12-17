@@ -47,12 +47,23 @@ pub struct Guidance {
 }
 
 impl Store {
-    pub async fn guidance_targets(&self, run: &str) -> Result<Vec<(String, String)>, StoreError> {
+    #[cfg(test)]
+    pub(super) async fn guidance_targets(
+        &self,
+        run: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        Self::guidance_targets_in(&mut *self.pool.acquire().await?, run).await
+    }
+
+    pub(super) async fn guidance_targets_in(
+        db: &mut sqlx::SqliteConnection,
+        run: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT attempt,role FROM active_guidance_targets WHERE run_id=? ORDER BY role",
         )
         .bind(run)
-        .fetch_all(&self.pool)
+        .fetch_all(db)
         .await?)
     }
 

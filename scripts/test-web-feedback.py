@@ -828,7 +828,10 @@ def check_lazy_routes(page):
 
     pool = chunk(b'/node-update')
     form = chunk(b'/api/v1/servers/identity')
-    keys = chunk(b'/api/v1/ssh-keys')
+    # Turbopack may emit separate copies for registration and personal settings.
+    keys = [base + '/_next/static/chunks/' + p.name + '*' for p in files.glob('*.js')
+            if b'/api/v1/ssh-keys' in p.read_bytes()]
+    assert keys and all(url.split('/')[-1][:-1] not in initial for url in keys)
     page.route(pool, lambda r: r.fulfill(status=404, body=''))
     page.goto(base + '/#/servers')
     expect(alert).to_be_visible(timeout=10000)
@@ -843,7 +846,8 @@ def check_lazy_routes(page):
     page.keyboard.press('Escape')
     expect(opener).to_be_focused()
     page.unroute(form)
-    page.route(keys, lambda r: r.fulfill(status=404, body=''))
+    for url in keys:
+        page.route(url, lambda r: r.fulfill(status=404, body=''))
     page.reload()
     opener.click()
     name = dialog.get_by_placeholder('worker-a')
@@ -855,11 +859,20 @@ def check_lazy_routes(page):
     method.select_option('password')
     expect(name).to_have_value('keep-me')
     expect(dialog.get_by_role('alert')).to_have_count(0)
-    page.unroute(keys)
+    for url in keys:
+        page.unroute(url)
     dialog.get_by_role('button', name=m['close'], exact=True).click()
     expect(opener).to_be_focused()
+    settings = chunk(b'/api/v1/auth/logout')
+    page.route(settings, lambda r: r.fulfill(status=404, body=''))
+    page.goto(base + '/#/settings')
+    expect(alert).to_be_visible(timeout=10000)
+    page.unroute(settings)
+    alert.get_by_role('button', name=m['refresh']).click()
+    expect(page.get_by_role('button', name=m['signOutOfThisBrowser'])).to_be_visible()
+    page.goto(base + '/#/servers')
     page.reload()
-    print('Deferred server pool, registration and SSH key vault: error isolation, draft and focus recovery OK')
+    print('Deferred settings, server pool, registration and SSH key vault: error isolation, draft and focus recovery OK')
 
 
 def check_legacy_job(page, directory, admin):

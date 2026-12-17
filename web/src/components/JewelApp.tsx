@@ -43,7 +43,7 @@ import type { Workspace } from "./WorkspaceEditor";
 import { PageBoundary, PageSkeleton } from "./PageBoundary";
 import type { DiffSummary, PrDetailState } from "./PullRequestPage";
 import type { AutoMergeReceipt } from "./AutoMergeSetup";
-import { InstallApp, useInstallApp } from "./InstallApp";
+import { useInstallApp } from "./InstallApp";
 import { InboxDialog, InboxLink, useInbox, type Inbox } from "./Inbox";
 import type { Grant } from "./ServerAccess";
 import { type Origin, attribution } from "./attribution";
@@ -61,9 +61,7 @@ const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const FormModal = lazy(() => import("./FormModal"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
 const CloneModal = lazy(() => import("./CloneModal"));
-const PersonalKeys = lazy(() => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys })));
-const GitKeys = lazy(() => import("./GitKeys"));
-const GitTokens = lazy(() => import("./GitTokens"));
+const SettingsPage = lazy(() => import("./SettingsPage"));
 const AdminPage = lazy(() => import("./AdminPage"));
 const RepositoryMembers = lazy(() => import("./RepositoryMembers"));
 const RepoSettings = lazy(() => import("./RepoSettings"));
@@ -3052,147 +3050,6 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
   return <DeploymentHistory key={key} api={api} servers={data.servers} />;
 }
 
-function SettingsPage({
-  installation,
-  repositories,
-  member,
-  api,
-  sshEnabled,
-  theme,
-  onTheme,
-  onToken,
-  username: account,
-  mustChangePassword,
-  onChangePassword,
-}: {
-  installation: ReturnType<typeof useInstallApp>;
-  repositories: Repository[];
-  member: boolean;
-  api?: Api;
-  sshEnabled: boolean;
-  theme: "light" | "dark";
-  onTheme: () => void;
-  onToken: () => void;
-  username: string;
-  mustChangePassword: boolean;
-  onChangePassword: (username: string, password: string) => void;
-}) {
-  const { tr } = useLanguage();
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [signingOut, setSigningOut] = useState(false);
-  const signOut = async () => {
-    let current: string | null | undefined;
-    setSigningOut(true);
-    try {
-      current = sessionToken();
-      if (api && current) await api("/api/v1/auth/logout", { method: "POST", signal: AbortSignal.timeout(5000) });
-    } catch (error) {
-      if (current && !(error instanceof ApiError && error.status === 401))
-        sessionStorage.setItem("jewel_logout_pending", "1");
-    } finally {
-      if (current && localStorage.getItem("jewel_token") === current) saveSession(null);
-      location.hash = "/login";
-      location.reload();
-    }
-  };
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    onChangePassword(member ? account : username, password);
-  };
-  return (
-    <>
-      <PageHead title={tr("personalSettings")} description={tr("manageThisBrowserSConnectionAndAppearance")} />
-      {mustChangePassword && (
-        <form className="j-card mb-4 border-2 p-5" style={{ borderColor: "var(--warn)" }} onSubmit={submit}>
-          <h2 className="text-lg font-bold">
-            {tr(member ? "firstSignIn" : "changeYourUsernameAndPasswordToContinue")}
-          </h2>
-          <p className="mt-1 text-sm text-[var(--muted)]">
-            {tr(member ? "memberChangePassword" : "chooseANewAdministratorUsernameAndA")}
-          </p>
-          <div className="mt-4 grid grid-cols-2 gap-3 max-[620px]:grid-cols-1">
-            <Field label={tr(member ? "username" : "newUsername")}>
-              <input
-                className="j-input"
-                required
-                minLength={3}
-                readOnly={member}
-                value={member ? account : username}
-                onChange={(event) => setUsername(event.target.value)}
-                placeholder={tr("exampleLy")}
-              />
-            </Field>
-            <Field label={tr("newPassword")}>
-              <input
-                className="j-input"
-                required
-                minLength={12}
-                type="password"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                placeholder={tr("atLeastCharacters")}
-              />
-            </Field>
-          </div>
-          <button className="j-btn j-btn-primary mt-4" type="submit">
-            {tr("saveNewCredentials")}
-          </button>
-        </form>
-      )}
-      <div className="grid grid-cols-[190px_minmax(0,1fr)] gap-4 max-[820px]:grid-cols-1">
-        <div className="j-card space-y-3 p-4 text-sm">
-          <b>{mustChangePassword ? tr("firstSignIn") : account}</b>
-          <button className="j-btn j-btn-sm w-full" disabled={signingOut} onClick={signOut}>
-            {tr("signOutOfThisBrowser")}
-          </button>
-        </div>
-        <div className="space-y-4">
-          <div className="j-card">
-            <CardHead title={tr("accessToken")} />
-            <div className="flex items-center gap-3 p-[18px] text-sm">
-              <span className="flex-1">{tr("useADeploymentTokenInstead")}</span>
-              <button className="j-btn j-btn-sm" onClick={onToken}>
-                {tr("updateToken")}
-              </button>
-            </div>
-          </div>
-          {api && !mustChangePassword && (
-            <PageBoundary inline>
-              <OAuthButtons api={api} link />
-            </PageBoundary>
-          )}
-          {api && !mustChangePassword && (
-            <PageBoundary inline>
-              <GitTokens api={api} repositories={repositories} identity={{ username: account }} />
-            </PageBoundary>
-          )}
-          {api && !mustChangePassword && (
-            <>
-              <PageBoundary inline>
-                <PersonalKeys api={api} />
-              </PageBoundary>
-              <PageBoundary inline>
-                <GitKeys api={api} enabled={sshEnabled} />
-              </PageBoundary>
-            </>
-          )}
-          <InstallApp {...installation} />
-          <div className="j-card">
-            <CardHead title={tr("appearance")} />
-            <div className="flex items-center gap-3 p-[18px] text-sm">
-              <span className="flex-1">{tr("theme")}</span>
-              <button className="j-btn j-btn-sm" onClick={onTheme}>
-                {theme === "dark" ? tr("dark") : tr("light")} {tr("switch")}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </>
-  );
-}
-
 function LoginPage({
   api,
   onLogin,
@@ -4026,6 +3883,7 @@ function Application() {
   const username = data.identity?.user.username || (data.status ? tr("apiToken") : "");
   const settings = (
     <SettingsPage
+      key={data.identity?.user.id ?? "api-token"}
       installation={installation}
       repositories={data.repositories}
       member={data.identity?.is_superadmin === false}
@@ -4060,7 +3918,7 @@ function Application() {
           <LanguagePicker />
         </div>
         {notice}
-        {settings}
+        <PageBoundary key={data.identity?.user.id}>{settings}</PageBoundary>
         {tokenDialog}
       </main>
     );

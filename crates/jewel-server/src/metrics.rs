@@ -9,24 +9,33 @@ const BOUNDS_MS: [u64; 10] = [50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000,
 struct Latency {
     buckets: [u64; BOUNDS_MS.len() + 1],
     sum: Duration,
+    retries: u64,
 }
 
 static GATEWAY: Mutex<Latency> = Mutex::new(Latency {
     buckets: [0; BOUNDS_MS.len() + 1],
     sum: Duration::ZERO,
+    retries: 0,
 });
 
 // Measure up to response headers (or transport error/timeout), independent
 // of client-side backpressure and the lifetime of streaming responses.
-pub(super) fn observe_gateway(elapsed: Duration) {
+pub(super) fn observe_gateway(elapsed: Duration, retry: bool) {
     let index = BOUNDS_MS.partition_point(|ms| Duration::from_millis(*ms) < elapsed);
     let mut latency = GATEWAY.lock().unwrap();
     latency.buckets[index] += 1;
     latency.sum += elapsed;
+    latency.retries += u64::from(retry);
 }
 
 impl Latency {
     fn render(self, out: &mut String) {
+        writeln!(
+            out,
+            "# TYPE jewel_gateway_retries_total counter\njewel_gateway_retries_total {}",
+            self.retries
+        )
+        .unwrap();
         let name = "jewel_gateway_response_headers_seconds";
         writeln!(out, "# TYPE {name} histogram").unwrap();
         let mut count = 0;

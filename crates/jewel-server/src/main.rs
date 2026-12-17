@@ -2885,95 +2885,49 @@ async fn model_chat(
         Ok(value) => value,
         Err(error) => return store_error(error),
     };
-    let input_bytes = body.to_string().len() as i64;
-    let usage_id = match store
-        .reserve_gateway_request(
-            token,
-            &request.run_id,
-            &id,
-            input_bytes,
-            i64::from(max_tokens),
-        )
-        .await
+    let (response, usage_id) = match model_wire::send(
+        &store,
+        &profile,
+        &api_key,
+        &body,
+        token,
+        &request.run_id,
+        max_tokens,
+    )
+    .await
     {
-        Ok(usage_id) => usage_id,
-        Err(error) => {
-            let status = if matches!(
-                error,
-                StoreError::Conflict | StoreError::GatewayBudgetExceeded
-            ) {
-                StatusCode::TOO_MANY_REQUESTS
-            } else if matches!(error, StoreError::NotFound) {
-                StatusCode::UNAUTHORIZED
-            } else {
-                StatusCode::FORBIDDEN
-            };
-            return (status, Json(json!({"error": error.to_string()}))).into_response();
-        }
+        Ok(result) => result,
+        Err(response) => return response,
     };
-    let outbound = match model_wire::outbound(&profile, &api_key, &body) {
-        Ok(request) => request,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
-    };
-    let start = std::time::Instant::now();
-    let response = timeout(Duration::from_secs(120), outbound.send()).await;
-    metrics::observe_gateway(start.elapsed());
-    match response {
-        Ok(Ok(response)) if !response.status().is_success() => {
-            let status = response.status();
-            if let Err(error) = store.settle_gateway_usage(&usage_id, 0, 0).await {
-                return store_error(error);
-            }
-            (
-                status,
-                Json(json!({"error":"model provider rejected request"})),
-            )
-                .into_response()
-        }
-        Ok(Ok(response)) if request.stream => {
-            let status = response.status();
-            let content_type = response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .cloned()
-                .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
-            Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::CACHE_CONTROL, "no-cache")
-                .body(model_wire::relay_stream(response, store, usage_id))
-                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
-        }
-        Ok(Ok(response)) => {
-            let status = response.status();
-            match response.json::<serde_json::Value>().await {
-                Ok(value) => {
-                    if let Some((input, output)) = model_wire::usage(&value) {
-                        if let Err(error) =
-                            store.settle_gateway_usage(&usage_id, input, output).await
-                        {
-                            return store_error(error);
-                        }
+    let status = response.status();
+    if request.stream {
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(model_wire::relay_stream(response, store, usage_id))
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+    } else {
+        match response.json::<serde_json::Value>().await {
+            Ok(value) => {
+                if let Some((input, output)) = model_wire::usage(&value) {
+                    if let Err(error) = store.settle_gateway_usage(&usage_id, input, output).await {
+                        return store_error(error);
                     }
-                    (status, Json(value)).into_response()
                 }
-                Err(_) => (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": "invalid model provider response"})),
-                )
-                    .into_response(),
+                (status, Json(value)).into_response()
             }
+            Err(_) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "invalid model provider response"})),
+            )
+                .into_response(),
         }
-        Ok(Err(_)) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": "model provider unavailable"})),
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::GATEWAY_TIMEOUT,
-            Json(json!({"error": "model gateway timeout"})),
-        )
-            .into_response(),
     }
 }
 

@@ -364,6 +364,8 @@ In **Models → Model spending limit** (`/#/models`), a human superadmin can ena
 
 On the next request the shared balance includes all earlier attempts and pending reservations at current prices, including usage before the policy was enabled. A token-specific cap stays at its original prices. Missing provider usage keeps the reservation. A large request may be refused even when the eventual token count would be lower. See [Gateway spending limits](API.md#gateway-spending-limits) for accounting rules. Use provider-side quotas for an invoice ceiling.
 
+`jewel_gateway_retries_total` counts extra chat attempts observed by the running process, including failures before response headers. Compare its rate with `jewel_gateway_response_headers_seconds_count`. A sustained increase can indicate provider overload or connection trouble. The durable usage page counts attempts, including rejected ones. A one-request-per-minute credential (including the independent reviewer) cannot make a second attempt during backoff. Probes and independent evaluations do not use chat retries.
+
 ## Organization membership
 
 In **Admin → Users and organizations**, a signed-in human superadmin can create an organization, open **Manage members**, select an existing login and confirm a role change. The role covers **all** current and future repositories whose owner equals the organization slug. Guests and reporters can read code; developers and maintainers can also push to unprotected branches. Owners can also import repositories. Only instance superadmins manage membership. These roles do not grant access to personal tasks, discussions, models or servers.

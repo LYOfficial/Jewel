@@ -37,6 +37,17 @@ class Provider(BaseHTTPRequestHandler):
         assert "run_id" not in data and "gateway_token" not in data
         assert "x-jewel-gateway-token" not in self.headers
         anthropic = self.path == "/v1/messages"
+        if self.server.failures:
+            status, delay = self.server.failures.pop(0)
+            self.server.rejected.set()
+            if not status:
+                self.close_connection = True
+                return
+            self.send_response(status)
+            if delay is not None:
+                self.send_header('Retry-After', delay)
+            self.end_headers()
+            return
         if data['stream']:
             mode = data['messages'][-1]['content']
             if mode == 'reject':
@@ -187,6 +198,7 @@ def exercise(directory, provider, node, base):
                      'artifact_quota_unknown', 'artifact_quota_low', 'artifact_quota_full'):
             assert values['jewel_servers_' + name] == '0', values
         assert int(values['jewel_gateway_requests_total']) == calls
+        assert int(values['jewel_gateway_retries_total']) == 0
         assert int(values['jewel_gateway_input_tokens']) == 11 * calls
         assert int(values['jewel_gateway_output_tokens']) == 7 * calls
         prefix = 'jewel_gateway_response_headers_seconds'
@@ -470,6 +482,68 @@ def exercise(directory, provider, node, base):
             assert provider.calls == before
         row, = api(path+'/usage')['items']
         assert row['output_tokens'] == 789 and row['requests'] == 7, row
+        before = provider.calls
+        retry_token = api(path+'/tokens', dict(run_id=run_id, max_cents=1))
+        provider.failures = [(429, '1'), (529, None)]
+        start = time.monotonic()
+        stream('complete', receipt=retry_token)
+        assert time.monotonic() - start >= 1.5 and provider.calls == before + 3
+        retried, = api(path+'/usage')['items']
+        assert retried == dict(row, requests=10, input_tokens=row['input_tokens'] + 12, output_tokens=796), retried
+        fresh = api(path+'/tokens', dict(run_id=run_id))
+        body = dict(run_id=run_id, gateway_token=fresh['token'], messages=[dict(role='user', content='overload')])
+        for failures, expected in [([(503, None)] * 3, 503), ([(429, '6')], 429), ([(503, 'bad')], 503),
+                                   ([(500, None)], 500), ([(None, None)], 502)]:
+            before = provider.calls
+            provider.failures = list(failures)
+            expect_error(expected, path+'/chat', body)
+            assert provider.calls == before + len(failures) and not provider.failures
+        failed, = api(path+'/usage')['items']
+        assert failed['requests'] == 17 and failed['output_tokens'] == 1052, failed
+        limited = api(path+'/tokens', dict(run_id=run_id, requests_per_minute=1))
+        provider.failures = [(503, '0')]
+        before = provider.calls
+        expect_error(429, path+'/chat', dict(body, gateway_token=limited['token']))
+        assert provider.calls == before + 1
+        for change, expected in [('revoke', 401), ('freeze', 429)]:
+            provider.rejected.clear()
+            provider.failures = [(503, '1')]
+            changed = threading.Event()
+            def restrict(path=path, token_id=fresh['token_id'], change=change, done=changed):
+                if not provider.rejected.wait(4):
+                    return
+                if change == 'revoke':
+                    api(f'{path}/tokens/{token_id}/revoke', method='POST')
+                else:
+                    policy = api(path+'/budget', token=admin)
+                    api(path+'/budget', dict(expected_revision=policy['revision'], enabled=True,
+                        rates=dict(policy['rates'], run_max_cents=0)), token=admin, method='PUT')
+                done.set()
+            thread = threading.Thread(target=restrict, daemon=True)
+            thread.start()
+            expect_error(expected, path+'/chat', body)
+            thread.join(timeout=4)
+            assert changed.is_set()
+            if change == 'revoke':
+                fresh = api(path+'/tokens', dict(run_id=run_id))
+                body['gateway_token'] = fresh['token']
+        assert provider.calls == before + 3
+        assert api(path+'/usage')['items'] == [dict(failed, requests=20)]
+    # Reserve a local port without listening: no provider can have accepted this request.
+    with socket.socket() as refused:
+        refused.bind(('127.0.0.1', 0))
+        offline = api('models', dict(name='offline', model='demo', scope='instance', protocol='openai_compatible',
+                      base_url=f'http://127.0.0.1:{refused.getsockname()[1]}/v1', api_key=KEY))['id']
+        api(models, dict(coder=offline), token=admin, method='PUT')
+        offline_run = api(f"tasks/{task['id']}/runs", {})['id']
+        path = f'models/{offline}'
+        credential = api(path+'/tokens', dict(run_id=offline_run, output_budget=256))
+        expect_error(502, path+'/chat', dict(body, run_id=offline_run, gateway_token=credential['token']))
+        assert api(path+'/usage')['items'] == [dict(run_id=offline_run, model_id=offline, requests=3,
+                                                   input_tokens=0, output_tokens=0)]
+    with urlopen(base + '/metrics', timeout=5) as response:
+        assert 'jewel_gateway_retries_total 10' in response.read().decode().splitlines()
+    print('Connection refusal, both protocols: overload, Retry-After, lost reply, RPM, revocation and budget freeze OK')
     print('Both protocols: refund, stream settlement, missing or invalid usage, expiry and revocation OK')
     workflow = (ROOT / 'scripts/demo-service/.github/workflows/ci.yml').read_text(encoding='utf8')
     expect_error(400, jobs, dict(workflow=workflow.replace('matrix.variant', 'matrix.missing')))
@@ -642,6 +716,8 @@ def main():
     assert sys.version_info >= (3, 11)
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
         provider.calls = 0
+        provider.failures = []
+        provider.rejected = threading.Event()
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))

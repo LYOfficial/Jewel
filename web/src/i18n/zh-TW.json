@@ -1684,6 +1684,7 @@
     "node_not_installed": "找不到節點程式，請先在伺服器卡片中安裝。",
     "node_upload_incomplete": "節點程式上傳逾時、長度或摘要不符，未發佈該檔案。請檢查網路與磁碟後重試。",
     "node_transfer_interrupted": "SSH 連線中斷或逾時。請先探測能力並核對節點摘要，再決定是否重試。",
+    "node_receipt_unknown": "未收到完整回執，安裝可能仍在進行。請稍後檢查節點更新並探測能力，避免重複操作。",
     "server_settings_changed": "伺服器資訊已變更，或正在撤銷納管或輪替金鑰。請關閉視窗並重新整理核對。",
     "server_capacity_busy": "併發容量不能低於正在使用的數量。請等任務結束後再調低。",
     "server_edit_unknown": "無法確認修改是否已儲存。請關閉視窗並重新整理伺服器池核對。",

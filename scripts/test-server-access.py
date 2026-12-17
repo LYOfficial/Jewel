@@ -3841,7 +3841,15 @@ def exercise(directory, admin, password, browser, extra_secrets):
         if calls[-1]['action'] == 'check':
             route.fulfill(json=dict(arch='x86_64', **hashes))
         else:
-            route.fulfill(status=refusal[0], json=dict(error=refusal[1]))
+            assert route.request.headers['x-jewel-node-receipt'] == '1'
+            if refusal[0] == 409:
+                route.fulfill(status=409, json=dict(error=refusal[1]))
+            elif refusal[0] == 504:
+                route.fulfill(status=504, body='Gateway Timeout')
+            elif refusal[0] == 202:
+                route.fulfill(status=202, body='\n\n{"status":200,"body":')
+            else:
+                route.fulfill(status=202, json=dict(status=refusal[0], body=dict(error=refusal[1])))
 
     page.route(url, update_response)
     card.get_by_role('button', name=m['checkNodeUpdate']).click()
@@ -3858,7 +3866,8 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(apply).to_have_count(0)
     assert calls == [dict(action='check'), dict(action='apply', confirm=True, **hashes)]
     for refusal in ((507, 'node_storage_full'), (502, 'node_update_rolled_back'), (409, 'node_update_inspection'),
-                    (502, 'node_transfer_interrupted'), (502, 'node_upload_incomplete')):
+                    (502, 'node_transfer_interrupted'), (502, 'node_upload_incomplete'),
+                    (504, 'node_receipt_unknown'), (202, 'node_receipt_unknown')):
         card.get_by_role('button', name=m['checkNodeUpdate']).click()
         page.once('dialog', lambda dialog: dialog.accept())
         apply.click()

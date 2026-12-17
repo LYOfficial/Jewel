@@ -82,6 +82,9 @@ cleanup() {
 if test -e "$dir" || test -L "$dir" || test -e "$pin" || test -L "$pin"; then
     cleanup || exit 78
 fi
+# Avoid uploading the whole executable again after a lost success receipt.
+# The final hard link still arbitrates a concurrent create by another writer.
+if test -z "$expected" && { test -e jewel-node || test -L jewel-node; }; then exit 73; fi
 reserve "$size" || exit 76
 mkdir -m 700 "$dir"
 set -C
@@ -90,7 +93,7 @@ set +C
 ln -T "$stage" "$pin" || exit 78
 trap 'cleanup || exit 78' EXIT
 printf 'ready\n'
-timeout -k 2 130 head -c "$((size + 1))" >&7 || exit 80
+timeout -k 2 420 head -c "$((size + 1))" >&7 || exit 80
 exec 7>&-
 owned || exit 78
 test "$(stat -c %s "$stage")" = "$size" || exit 80

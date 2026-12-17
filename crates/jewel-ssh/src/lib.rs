@@ -296,19 +296,25 @@ pub struct NodeSession {
 
 impl NodeSession {
     pub async fn connect(options: SshConnectOptions) -> Result<Self, SshClientError> {
-        Self::open(options, false).await
+        Self::open(options, Transport::Short).await
     }
 
     /// A deployment can remain silent for longer than the handshake timeout.
     /// Keep the channel alive; the caller still bounds each RPC and the lease.
     pub async fn connect_deployment(options: SshConnectOptions) -> Result<Self, SshClientError> {
-        tokio::time::timeout(options.connect_timeout, Self::open(options, true))
-            .await
-            .map_err(|_| SshClientError::Timeout)?
+        tokio::time::timeout(
+            options.connect_timeout,
+            Self::open(options, Transport::Persistent),
+        )
+        .await
+        .map_err(|_| SshClientError::Timeout)?
     }
 
-    async fn open(options: SshConnectOptions, persistent: bool) -> Result<Self, SshClientError> {
-        let (session, forward) = authenticate(options, persistent).await?;
+    async fn open(
+        options: SshConnectOptions,
+        transport: Transport,
+    ) -> Result<Self, SshClientError> {
+        let (session, forward) = authenticate(options, transport).await?;
         let channel = session.channel_open_session().await?;
         channel.exec(true, b"~/.jewel/bin/jewel-node").await?;
         Ok(Self {
@@ -325,7 +331,7 @@ pub struct LoopbackSession(client::Handle<ClientHandler>);
 
 impl LoopbackSession {
     pub async fn connect(options: SshConnectOptions) -> Result<Self, SshClientError> {
-        Ok(Self(authenticate(options, true).await?.0))
+        Ok(Self(authenticate(options, Transport::Persistent).await?.0))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -399,9 +405,15 @@ async fn connect_transport(
     client::connect(config, address, handler).await
 }
 
+enum Transport {
+    Short,
+    Persistent,
+    Installer,
+}
+
 async fn authenticate(
     options: SshConnectOptions,
-    persistent: bool,
+    transport: Transport,
 ) -> Result<(client::Handle<ClientHandler>, Forward), SshClientError> {
     options.server.validate()?;
     let expected_fingerprint = normalize_fingerprint(&options.server.host_key_fingerprint);
@@ -412,7 +424,16 @@ async fn authenticate(
         expected_fingerprint: expected_fingerprint.clone(),
         observed_fingerprint: observed_fingerprint.clone(),
     };
+    let persistent = !matches!(transport, Transport::Short);
+    let mut preferred = russh::Preferred::DEFAULT;
+    if matches!(transport, Transport::Installer) {
+        // Only this connection carries the public executable. Negotiate
+        // post-authentication compression without requiring a remote decoder.
+        use russh::compression::{NONE, ZLIB_LEGACY};
+        preferred.compression = std::borrow::Cow::Borrowed(&[ZLIB_LEGACY, NONE]);
+    }
     let config = Arc::new(client::Config {
+        preferred,
         inactivity_timeout: (!persistent).then_some(options.connect_timeout),
         keepalive_interval: persistent.then_some(Duration::from_secs(15)),
         // Multiple short HTTP exchanges share this SSH transport.

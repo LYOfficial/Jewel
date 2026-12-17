@@ -92,7 +92,7 @@ impl NodeInstaller {
             // A slow upload can block a single transport flush longer than
             // the handshake timeout. Keep this session alive like a deployment;
             // inspection and installation still have independent hard deadlines.
-            let (session, _) = authenticate(options, true).await?;
+            let (session, _) = authenticate(options, Transport::Installer).await?;
             let output = inspect(&session, b"uname -s && uname -m").await?;
             let arch = NodeArch::from_uname(&output)?;
             Ok(Self { session, arch })
@@ -141,7 +141,7 @@ sha256sum jewel-node"#;
             return Err(SshClientError::ResponseMismatch);
         }
         const INSTALL: &[u8] = include_bytes!("install-node.sh");
-        tokio::time::timeout(Duration::from_secs(180), async {
+        tokio::time::timeout(Duration::from_secs(480), async {
             let channel = self.session.channel_open_session().await?;
             channel.exec(true, INSTALL).await?;
             let (mut reader, writer) = channel.split();
@@ -280,7 +280,7 @@ impl Enrollment {
             credential,
             connect_timeout: DEADLINE,
         };
-        let (session, _) = tokio::time::timeout(DEADLINE, authenticate(options, false))
+        let (session, _) = tokio::time::timeout(DEADLINE, authenticate(options, Transport::Short))
             .await
             .map_err(|_| SshClientError::Timeout)??;
         Ok(Self { session, line })

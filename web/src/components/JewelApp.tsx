@@ -4014,10 +4014,33 @@ function Application() {
           ? { confirm: true }
           : {};
     try {
-      return await api<Probe>(`/api/v1/servers/${encodeURIComponent(id)}/${endpoint}`, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
+      type Checked = Probe & { server: Server };
+      const result = await api<Checked | { status: number; body: Checked & { error?: string } }>(
+        `/api/v1/servers/${encodeURIComponent(id)}/${endpoint}`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+          headers: action === "probe" ? undefined : { "X-Jewel-Node-Receipt": "1" },
+          signal: AbortSignal.timeout(action === "probe" ? 60000 : 600000),
+        },
+      );
+      if (
+        result &&
+        "status" in result &&
+        Number.isInteger(result.status) &&
+        result.status >= 400 &&
+        result.status <= 599 &&
+        result.body?.error
+      )
+        throw new ApiError(result.body.error, result.status);
+      const receipt = result && "status" in result ? (result.status === 200 ? result.body : undefined) : result;
+      if (receipt?.server?.id !== id || receipt.server.status !== "ready" || !receipt.node?.version)
+        throw new ApiError(action === "probe" ? "node_invalid_capabilities" : "node_receipt_unknown", 502);
+      return receipt;
+    } catch (e) {
+      if (action !== "probe" && e instanceof ApiError && (!e.status || e.message === `HTTP ${e.status}`))
+        throw new ApiError("node_receipt_unknown", 502);
+      throw e;
     } finally {
       await load();
     }

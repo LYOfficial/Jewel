@@ -3,7 +3,7 @@ use super::*;
 use jewel_ssh::{Enrollment, LoopbackSession, NodeArch, NodeInstaller, SshClientError};
 use russh::keys::{self, ssh_key::LineEnding, Algorithm, PrivateKey};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 #[derive(Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
@@ -240,19 +240,71 @@ pub(super) async fn install_node(
     State(store): State<Store>,
     Path(id): Path<String>,
     axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    headers: HeaderMap,
     Json(request): Json<InstallNode>,
 ) -> Response {
-    publish_node(store, id, auth, request.confirm, None).await
+    publish_node(store, id, auth, request.confirm, None, headers).await
 }
 
 pub(super) async fn update_node(
     State(store): State<Store>,
     Path(id): Path<String>,
     axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    headers: HeaderMap,
     Json(request): Json<UpdateNode>,
 ) -> Response {
     let confirmed = !matches!(request, UpdateNode::Apply { confirm: false, .. });
-    publish_node(store, id, auth, confirmed, Some(request)).await
+    publish_node(store, id, auth, confirmed, Some(request), headers).await
+}
+
+// Once admitted, finish the bounded SSH operation and its audit even if a
+// proxy drops the request. The task owns both the host guard and upload slot.
+async fn node_receipt(
+    headers: HeaderMap,
+    operation: impl Future<Output = Response> + Send + 'static,
+) -> Response {
+    let task = tokio::spawn(operation);
+    let result = async move {
+        task.await
+            .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "node_transfer_interrupted"))
+    };
+    if headers.get("x-jewel-node-receipt").is_none_or(|v| v != "1") {
+        return result.await;
+    }
+    // Leading JSON whitespace keeps the upstream read timeout alive. The
+    // original status travels inside the receipt since headers are sent early.
+    let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::convert::Infallible>>(2);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        tokio::pin!(result);
+        let response = loop {
+            tokio::select! {
+                response = &mut result => break response,
+                _ = tx.closed() => return,
+                _ = tick.tick() => { let _ = tx.try_send(Ok("\n".into())); }
+            }
+        };
+        let status = response.status().as_u16();
+        let Ok(bytes) = to_bytes(response.into_body(), 1024 * 1024).await else {
+            return;
+        };
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return;
+        };
+        let receipt = json!({"status": status, "body": body});
+        let _ = tx.send(Ok(receipt.to_string().into())).await;
+    });
+    (
+        StatusCode::ACCEPTED,
+        [
+            ("content-type", "application/json"),
+            ("cache-control", "private, no-store, no-transform"),
+            ("x-accel-buffering", "no"),
+            ("content-encoding", "identity"),
+        ],
+        Body::from_stream(ReceiverStream::new(rx)),
+    )
+        .into_response()
 }
 
 async fn publish_node(
@@ -261,6 +313,7 @@ async fn publish_node(
     auth: jewel_store::AuthUserRecord,
     confirmed: bool,
     update: Option<UpdateNode>,
+    headers: HeaderMap,
 ) -> Response {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let row = match store.server(&id).await {
@@ -273,7 +326,7 @@ async fn publish_node(
             "node_install_confirmation_required",
         );
     }
-    let Ok(_slot) = SLOTS.try_acquire() else {
+    let Ok(slot) = SLOTS.try_acquire() else {
         return error(StatusCode::TOO_MANY_REQUESTS, "node_install_busy");
     };
     let Some(guard) = probes::Guard::acquire(&id) else {
@@ -288,10 +341,12 @@ async fn publish_node(
         Some(UpdateNode::Check {}) => "server.check_node_update",
         Some(UpdateNode::Apply { .. }) => "server.update_node",
     };
+    let server_id = id.clone();
+    let actor = auth.user.id.clone();
     let audit =
-        |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
-            json!({"event":event, "server_id":id, "previous_sha256":previous,
-        "actor":auth.user.id,"arch":arch,"sha256":digest,"outcome":outcome})
+        move |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
+            json!({"event":event, "server_id":server_id, "previous_sha256":previous,
+        "actor":actor,"arch":arch,"sha256":digest,"outcome":outcome})
             .to_string()
         };
     if let Err(e) = store
@@ -376,38 +431,42 @@ async fn publish_node(
             _ => return store_error(StoreError::Forbidden),
         }
     }
-    let record = |outcome: &str| {
-        audit(
-            outcome,
-            Some(arch.name()),
-            Some(&digest),
-            previous.as_deref(),
-        )
-    };
-    if let Err(e) = store.append_audit(&record("started")).await {
-        return store_error(e);
-    }
-    let (status, code) = match installer
-        .install(&digest, binary, previous.as_deref())
-        .await
-    {
-        Ok(()) if previous.is_some() => (StatusCode::OK, "updated"),
-        Ok(()) => (StatusCode::OK, "installed"),
-        Err(e @ SshClientError::RemoteExit(74)) => {
-            tracing::warn!(server_id=%id, "node startup check failed");
-            install_error(e)
+    node_receipt(headers, async move {
+        let _slot = slot;
+        let record = |outcome: &str| {
+            audit(
+                outcome,
+                Some(arch.name()),
+                Some(&digest),
+                previous.as_deref(),
+            )
+        };
+        if let Err(e) = store.append_audit(&record("started")).await {
+            return store_error(e);
         }
-        Err(e) => install_error(e),
-    };
-    if let Err(e) = store.append_audit(&record(code)).await {
-        return store_error(e);
-    }
-    if status != StatusCode::OK {
-        return error(status, code);
-    }
-    probes::run(&store, guard, Some(&auth.user.id))
-        .await
-        .unwrap_or_else(store_error)
+        let (status, code) = match installer
+            .install(&digest, binary, previous.as_deref())
+            .await
+        {
+            Ok(()) if previous.is_some() => (StatusCode::OK, "updated"),
+            Ok(()) => (StatusCode::OK, "installed"),
+            Err(e @ SshClientError::RemoteExit(74)) => {
+                tracing::warn!(server_id=%id, "node startup check failed");
+                install_error(e)
+            }
+            Err(e) => install_error(e),
+        };
+        if let Err(e) = store.append_audit(&record(code)).await {
+            return store_error(e);
+        }
+        if status != StatusCode::OK {
+            return error(status, code);
+        }
+        probes::run(&store, guard, Some(&auth.user.id))
+            .await
+            .unwrap_or_else(store_error)
+    })
+    .await
 }
 
 fn valid(host: &str, port: u16) -> bool {
@@ -611,6 +670,46 @@ pub(super) async fn create(
 #[cfg(test)]
 mod node_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn installation_outlives_disconnected_clients_and_reports_final_status() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-jewel-node-receipt", HeaderValue::from_static("1"));
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let (done, completed) = tokio::sync::oneshot::channel();
+        let response = node_receipt(headers.clone(), async move {
+            wait.await.unwrap();
+            done.send(()).unwrap();
+            StatusCode::OK.into_response()
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(response.headers()["x-accel-buffering"], "no");
+        use tokio_stream::StreamExt;
+        let mut body = response.into_body().into_data_stream();
+        let first = timeout(Duration::from_secs(2), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, "\n");
+        drop(body);
+        finish.send(()).unwrap();
+        timeout(Duration::from_secs(2), completed)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let refuse = || async { error(StatusCode::CONFLICT, "node_already_exists") };
+        let plain = node_receipt(HeaderMap::new(), refuse()).await;
+        assert_eq!(plain.status(), StatusCode::CONFLICT);
+        let streamed = node_receipt(headers, refuse()).await;
+        let bytes = to_bytes(streamed.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!({"status":409,"body":{"error":"node_already_exists"}})
+        );
+    }
 
     #[tokio::test]
     async fn select_only_matching_node_images() {

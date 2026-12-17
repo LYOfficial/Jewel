@@ -914,8 +914,14 @@ or role, remove and re-enroll the host under the trust rules below.
 An initial SSH exit status 127 leaves the server pending. Choose **Install node**;
 checking for updates before installation returns 409 `node_not_installed`.
 The initial SSH and platform check has a 15-second deadline. Installation
-uses keepalives and a separate 180-second deadline, including up to 130 seconds
-for the host to receive the binary. A 502 `node_upload_incomplete` means the
+uses keepalives and a separate 480-second deadline, including up to 420 seconds
+for the host to receive the binary. Only the installer prefers delayed SSH
+compression (`zlib@openssh.com`), with uncompressed fallback. The web client
+requests [a streamed receipt](API.md#long-running-node-installation-and-updates)
+to keep idle reverse proxies connected. An admitted upload keeps its slot and
+finishes independently of the HTTP connection, within the same server process.
+Avoid restarting the server while an upload is in progress.
+A 502 `node_upload_incomplete` means the
 candidate failed transfer or verification. After `node_transfer_interrupted`
 the outcome is uncertain: check capabilities and the installed digest first.
 

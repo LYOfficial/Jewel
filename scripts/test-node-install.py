@@ -64,6 +64,8 @@ echo '262161 4096'
         assert not binary.exists()
     install(old, 0, None)
     original = binary.stat().st_ino
+    install(old, 73, None, admitted=False)
+    assert binary.stat().st_ino == original and not slot.exists() and not pin.exists()
     # Kill the installer during a real upload. Its writer inherits the lock
     # until the SSH input closes, even after the shell has been killed.
     data = old + b'#' * 65536

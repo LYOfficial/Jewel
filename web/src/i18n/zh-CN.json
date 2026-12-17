@@ -1684,6 +1684,7 @@
     "node_not_installed": "未找到节点程序，请先在服务器卡片中安装。",
     "node_upload_incomplete": "节点程序上传超时、长度或摘要不符，未发布该文件。请检查网络和磁盘后重试。",
     "node_transfer_interrupted": "SSH 连接中断或超时。请先探测能力并核对节点摘要，再决定是否重试。",
+    "node_receipt_unknown": "未收到完整回执，安装可能仍在继续。请稍后检查节点更新并探测能力，避免重复操作。",
     "server_settings_changed": "服务器信息已变化，或正在撤销纳管或轮换密钥。请关闭窗口并刷新核对。",
     "server_capacity_busy": "并发容量不能低于正在使用的数量。请等任务结束后再调低。",
     "server_edit_unknown": "无法确认修改是否已保存。请关闭窗口并刷新服务器池核对。",

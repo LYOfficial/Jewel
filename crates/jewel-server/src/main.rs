@@ -431,7 +431,6 @@ async fn serve() -> Result<()> {
             "/api/v1/models/{id}/harness",
             axum::routing::put(adaptation::choose),
         )
-        .route("/api/v1/models/{id}/probe", post(model_probe::probe))
         .route("/api/v1/models/{id}/chat", post(model_chat))
         .route("/api/v1/models/{id}/usage", get(model_usage))
         .route(

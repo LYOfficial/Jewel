@@ -16,6 +16,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+import zlib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,9 +28,93 @@ started = threading.Event()
 release = threading.Event()
 
 
+def image_answer(image, anthropic):
+    if anthropic:
+        assert image['type'] == 'image' and image['source']['media_type'] == 'image/png'
+        encoded = image['source']['data']
+    else:
+        assert image['type'] == 'image_url'
+        prefix, encoded = image['image_url']['url'].split(',')
+        assert prefix == 'data:image/png;base64'
+    png = base64.b64decode(encoded, validate=True)
+    assert png.startswith(b'\x89PNG\r\n\x1a\n') and png[16:26] == bytes.fromhex('00000180000000800802')
+    offset = 8
+    raw = bytearray()
+    while offset < len(png):
+        size = int.from_bytes(png[offset:offset+4], 'big')
+        if png[offset+4:offset+8] == b'IDAT':
+            raw.extend(png[offset+8:offset+8+size])
+        offset += size + 12
+    # Decode the first RGB scanline independently of the Rust encoder.
+    pixels = zlib.decompress(raw)
+    mode, row = pixels[0], bytearray(pixels[1:1153])
+    assert mode in range(5)
+    for i in range(3, len(row)):
+        left = row[i-3]
+        row[i] = (row[i] + (0, left, 0, left//2, left)[mode]) % 256
+    names = {'ff0000': 'red', '00b400': 'green', '0000ff': 'blue', 'ffff00': 'yellow', '000000': 'black', 'ffffff': 'white'}
+    bands = [names[row[i:i+3].hex()] for i in range(96, len(row), 192)]
+    assert len(set(bands)) == 6
+    return ' '.join(bands)
+
+
 class Provider(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def challenge(self, data, anthropic):
+        assert data['max_tokens'] == 256 and len(data['messages']) == 1
+        assert (self.headers['x-api-key'] == KEY if anthropic else self.headers['Authorization'] == 'Bearer ' + KEY)
+        prompt = data['messages'][0]['content']
+        self.send_response(200)
+        if data['stream']:
+            assert not data.get('tools') and prompt == 'Reply with only the word ready.'
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.end_headers()
+            if anthropic:
+                events = [dict(type='message_start', message=dict(usage=dict(input_tokens=30))),
+                          dict(type='content_block_start', index=0, content_block=dict(type='text', text='')),
+                          *(dict(type='content_block_delta', index=0, delta=dict(type='text_delta', text=s)) for s in ('re', 'ady')),
+                          dict(type='content_block_stop', index=0),
+                          dict(type='message_delta', delta=dict(stop_reason='end_turn'), usage=dict(output_tokens=8)),
+                          dict(type='message_stop')]
+            else:
+                assert data['stream_options']['include_usage']
+                events = [dict(choices=[dict(index=0, delta=dict(content=s), finish_reason=reason)])
+                          for s, reason in [('rea', None), ('dy', 'stop')]]
+                events.append(dict(choices=[], usage=dict(prompt_tokens=30, completion_tokens=8)))
+            payload = b': ping\r\n\r\n'
+            for e in events:
+                if anthropic:
+                    payload += b'event: ' + e['type'].encode() + b'\r\n'
+                payload += b'data: ' + json.dumps(dict(e, secret=KEY)).encode() + b'\r\n\r\n'
+            if not anthropic:
+                payload += b'data: [DONE]\r\n\r\n'
+            if data['model'].endswith('-incomplete'):
+                payload = payload[:-2]
+            for i in range(0, len(payload), 13):
+                self.wfile.write(payload[i:i+13])
+            return
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        if isinstance(prompt, list):
+            assert len(prompt) == 2 and not data.get('tools') and prompt[1]['type'] == 'text'
+            answer = image_answer(prompt[0], anthropic)
+            if data['model'].endswith('-wrong'):
+                answer = ' '.join(reversed(answer.split()))
+            reply = (dict(content=[dict(type='text', text=answer)], stop_reason='end_turn') if anthropic else
+                     dict(choices=[dict(message=dict(content=answer), finish_reason='stop')]))
+        else:
+            assert 'parallel' in prompt and len(data['tools']) == 1
+            calls = [('one', 'right'), ('one' if data['model'].endswith('-duplicate') else 'two', 'left')]
+            if anthropic:
+                reply = dict(stop_reason='tool_use', content=[dict(type='tool_use', id=i, name='jewel_ping',
+                             input=dict(value=v)) for i, v in calls])
+            else:
+                items = [dict(id=i, type='function', function=dict(name='jewel_ping', arguments=json.dumps(dict(value=v))))
+                         for i, v in calls]
+                reply = dict(choices=[dict(message=dict(tool_calls=items), finish_reason='tool_calls')])
+        self.wfile.write(json.dumps(dict(**reply, secret=KEY, usage=dict(input_tokens=30, output_tokens=8))).encode())
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -47,6 +132,9 @@ class Provider(BaseHTTPRequestHandler):
             if delay is not None:
                 self.send_header('Retry-After', delay)
             self.end_headers()
+            return
+        if data['model'].startswith('probe-'):
+            self.challenge(data, anthropic)
             return
         if data['stream']:
             mode = data['messages'][-1]['content']
@@ -392,8 +480,26 @@ def exercise(directory, provider, node, base):
             probe = api(path + '/probe', {}, token=admin)
             assert probe['result'] == 'tool_call' and KEY not in str(probe)
             assert probe['usage'] == dict(input_tokens=30,output_tokens=8)
-            expect_error(429, path + '/probe', {}, token=admin)
-            print(protocol, 'administrator probe, usage, redaction and cooldown OK')
+            expect_error(429, path + '/probe', dict(capability='vision'), token=admin)
+            for mode, invalid in [('streaming', 'incomplete'), ('parallel', 'duplicate'), ('vision', 'wrong')]:
+                for suffix in ['valid', invalid]:
+                    name = f'probe-{index}-{mode}-{suffix}'
+                    item = api('models', dict(name=name, model=name, scope='repository:acme/other', protocol=protocol,
+                               base_url=f'http://127.0.0.1:{provider.server_port}/v1', api_key=KEY))
+                    endpoint = f"models/{item['id']}/probe"
+                    before = provider.calls
+                    expect_error(403, endpoint, dict(capability=mode))
+                    report = api(endpoint, dict(capability=mode), token=admin)
+                    assert report['capability'] == mode and KEY not in str(report)
+                    assert report['result'] == (mode if suffix == 'valid' else 'invalid_response'), (mode, suffix)
+                    if suffix == 'valid':
+                        assert report['usage'] == dict(input_tokens=30, output_tokens=8)
+                    expect_error(429, endpoint, {}, token=admin)
+                    assert provider.calls == before + 1
+                    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+                        event, = db.execute("SELECT event FROM audit_log WHERE event->>'$.event'='model.probed' AND event->>'$.model_id'=?", (item['id'],)).fetchall()
+                        assert KEY not in event[0] and json.loads(event[0])['report'] == report
+            print(protocol, 'tools, SSE, parallel calls, PNG vision, invalid evidence, redaction and shared cooldown OK')
         token = api(path + "/tokens", {"run_id": run})["token"]
         work = directory / run
         work.mkdir()

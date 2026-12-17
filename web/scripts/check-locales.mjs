@@ -31,11 +31,19 @@ for (const locale of ["zh-TW", "en"]) {
 }
 console.log(`Verified ${Object.keys(reference.signature).length} messages and placeholders in all three languages`);
 
-// Store each key once. Follow the reference keys even if a translator reordered a file.
+// Group strings by language for compression. Derive every column from the
+// same key order, including when a translator reordered the source file.
 function pack(values) {
-  if (typeof values[0] === "string") return values;
-  return Object.fromEntries(Object.keys(values[0]).map((key) => [key, pack(values.map((value) => value[key]))]));
+  const keys = Object.keys(values[0]);
+  const columns = values.map((messages) => keys.map((key) => messages[key]));
+  for (const column of columns) assert.ok(column.every((text) => typeof text === "string"));
+  return { keys, columns };
 }
 if (process.argv.includes("--pack")) {
-  writeFileSync(new URL("../src/i18n/catalog.generated.json", import.meta.url), JSON.stringify(pack(translations)));
+  const packed = {
+    messages: pack(translations.map(({ terms, errors, ...messages }) => messages)),
+    terms: pack(translations.map((t) => t.terms)),
+    errors: pack(translations.map((t) => t.errors)),
+  };
+  writeFileSync(new URL("../src/i18n/catalog.generated.json", import.meta.url), JSON.stringify(packed));
 }

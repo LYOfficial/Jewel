@@ -406,9 +406,33 @@ def check_administration(page, directory, admin):
     expect(page.get_by_role('alert').filter(has_text=m['superAdministratorAccessRequired'])).to_be_visible()
     expect(page.get_by_text('usage-fixture', exact=True)).to_have_count(0)
     page.goto(base + '/#/models')
-    page.route(base + f'/api/v1/models/{model}/probe', lambda r: r.fulfill(status=429, json={}), times=1)
-    page.get_by_role('button', name=m['testConnectionAndToolCalls']).click()
+    probe = base + f'/api/v1/models/{model}/probe'
+    page.route(probe, lambda r: r.fulfill(status=429, json={}), times=1)
+    page.get_by_role('button', name=m['probeStart'], exact=True).click()
     expect(page.get_by_text(m['tooManyTestsTryAgainInSeconds'])).to_be_visible()
+    for locale, capability, label in [('en', 'streaming', 'probeStream'), ('zh-TW', 'parallel', 'probeParallel'),
+                                      ('zh-CN', 'vision', 'probeVision')]:
+        picker.select_option(locale)
+        t = messages[locale]
+        choices = page.get_by_role('combobox', name=t['probeCapability'])
+        choices.select_option(capability)
+        expect(page.get_by_text(t['tooManyTestsTryAgainInSeconds'])).to_have_count(0)
+        page.route(probe, lambda r: pending.append(r), times=1)
+        with page.expect_request(probe) as req:
+            page.get_by_role('button', name=t['probeStart'], exact=True).click()
+        assert req.value.post_data_json == {'capability': capability}
+        expect(choices).to_be_disabled()
+        pending.pop().fulfill(json=dict(capability=capability, result=capability, elapsed_ms=128))
+        passed = page.get_by_text(t['probePassed'].format(t[label]), exact=True)
+        expect(passed).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        choices.select_option('tools')
+        expect(passed).to_have_count(0)
+    page.route(probe, lambda r: r.fulfill(json=dict(result='tool_call', elapsed_ms=1)), times=1)
+    choices.select_option('vision')
+    page.get_by_role('button', name=m['probeStart'], exact=True).click()
+    expect(page.get_by_text(m['probeUnconfirmed'])).to_be_visible()
+    print('Capability selection: three locales, pending lock, cooldown, stale report and mismatched receipt OK')
     print('Admin: three locales, audit pagination, timeout recovery, revoked view, empty and 30 selectable days OK')
     path = f'models/{model}/budget'
     endpoint = base + '/api/v1/' + path

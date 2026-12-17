@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import subprocess
 import tempfile
+import socket
 from urllib.parse import urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -281,7 +282,8 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     assert call('task-runs', request, 201, token=alice) == run
     assert call(f"runs/{run['id']}/models")['items'] == [coder, bindings[1], dict(coder, role='tester')]
     call(url, dict(coder_choice=private), 409, token=alice)
-    api(f'models/{private}/probe', {}, admin, 403)
+    for capability in ('tools', 'streaming', 'vision', 'parallel'):
+        call(f'models/{private}/probe', dict(capability=capability), 403)
     api(f'models/{private}/adapt', token=admin, status=403)
     api(f'models/{private}/harness', dict(harness='minimal@1'), admin, 403, method='PUT')
     api(f'models/{private}/adaptation-reports', token=admin)
@@ -597,8 +599,22 @@ def exercise(spec, directory, admin, extra_secrets):
         else:
             api(url, invalid, admin, 422, method=method)
     linked = call(path + '/links', link)
-    model = call('models', dict(name='local', model='demo', base_url='https://fixture.invalid/v1',
-                                api_key=secrets.token_hex(16)), 201)['id']
+    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
+    # A bound, non-listening loopback socket gives a deterministic connection refusal.
+    with socket.socket() as refused:
+        refused.bind(('127.0.0.1', 0))
+        model = call('models', dict(name='local', model='demo', base_url=f'http://127.0.0.1:{refused.getsockname()[1]}/v1',
+                                    api_key=secrets.token_hex(16)), 201)['id']
+        probe = f'models/{model}/probe'
+        for token in (fixture['STATIC'], fresh):
+            call(probe, dict(capability='vision'), 403, token=token)
+        call('models/missing/probe', {}, 404)
+        for invalid in (dict(capability='unknown'), dict(prompt='custom'), dict(image_url='file:///private')):
+            api(probe, invalid, admin, 422)
+        api(probe, dict(capability='x'*4096), admin, 413)
+        report = call(probe, method='POST')
+        assert report['result'] == 'unavailable' and report['capability'] == 'tools'
+        call(probe, dict(capability='streaming'), 429)
     call(code + 'models', dict(coder=model), method='PUT')
     models = call(code + 'models')['items']
     task = call('tasks', project, 201)
@@ -613,7 +629,6 @@ def exercise(spec, directory, admin, extra_secrets):
     call('runs')
     call('runs/' + run['id'])
     call('runs/' + run['id'] + '/models')
-    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
     check_budget(call, directory, admin, fresh, model, run['id'], extra_secrets)
     token_id = call(f'models/{model}/tokens', dict(run_id=run['id']), 201)['token_id']
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
@@ -698,7 +713,7 @@ def exercise(spec, directory, admin, extra_secrets):
     file_schema = root.evolve(schema=spec['components']['schemas']['RepositoryFileChange'])
     assert file_schema.is_valid(dict(path='a', content=None)) and not file_schema.is_valid(dict(path='a'))
     for op in routes.values():
-        if op['operationId'] in ('create_run', 'merge_pull_request'):
+        if op['operationId'] in ('create_run', 'merge_pull_request', 'probe'):
             body = op['requestBody']
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])

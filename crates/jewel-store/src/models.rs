@@ -213,6 +213,31 @@ pub(super) async fn snapshot(
 }
 
 impl Store {
+    /// All capability challenges share the same cooldown, including older clients.
+    pub async fn admit_model_probe(&self, session: &str, id: &str) -> Result<String, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = super::admin_session(&mut tx, session).await?;
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM model_profile_details WHERE id=? AND revoked_at IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
+        let acquired = sqlx::query("INSERT INTO scheduler_leases(name,holder,expires_at)
+            VALUES(?,?,datetime('now','+30 seconds')) ON CONFLICT(name) DO UPDATE SET
+            holder=excluded.holder,expires_at=excluded.expires_at WHERE scheduler_leases.expires_at<=CURRENT_TIMESTAMP")
+            .bind(format!("model-probe:{id}")).bind(uuid::Uuid::now_v7().to_string())
+            .execute(&mut *tx).await?.rows_affected();
+        if acquired == 0 {
+            return Err(StoreError::Conflict);
+        }
+        tx.commit().await?;
+        Ok(actor)
+    }
+
     pub async fn revoke_personal_model(
         &self,
         session: &str,

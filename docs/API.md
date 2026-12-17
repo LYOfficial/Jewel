@@ -25,7 +25,7 @@ document does not grant access to the operations it describes.
 The Forge subset covers password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
-merge, webhooks, repository model selection, basic task and run operations,
+merge, webhooks, repository model selection, capability probes, basic task and run operations,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport, live events, job execution, server management
@@ -302,7 +302,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/servers/{id}/node-update` | Same permissions and limits as installation. `{"action":"check"}` returns `{arch,installed_sha256,bundled_sha256}` without changing the node. If different, send `{"action":"apply","confirm":true,"installed_sha256":"…","bundled_sha256":"…"}` using both full digests. Backs up the old executable before replacement, then returns the probe response. 409 `node_update_changed` for a stale or identical pair, an unavailable target, lock contention or a conflicting backup. A failed startup at the final path returns 502 `node_update_rolled_back` after verified restoration, or 409 `node_update_inspection` if the installed version cannot be confirmed. After an interrupted update, check again before retrying. |
 | POST | `/api/v1/servers/{id}/docker` | Superadmin or member with `operate`. On a ready deployment node, submit a typed operation and receive `{ "docker": ... }`. See [container operations](#container-operations). |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
-| POST | `/api/v1/models/{id}/probe` | Superadmin session after password rotation; send one fixed connectivity and tool-call challenge to the configured model |
+| POST | `/api/v1/models/{id}/probe` | Human superadmin session after password rotation; send one server-generated tools, streaming, vision or parallel-call challenge to an active profile |
 | GET | `/api/v1/models/{id}/adapt` | Superadmin: available versions, recommended order, fixture count, limits and instance cost ceiling |
 | POST | `/api/v1/models/{id}/adapt` | Superadmin: reserve a ready worker slot, run the fixed fixture suite against this provider and return HTTP 202 with report `id` |
 | POST | `/api/v1/models/{id}/adapt/{report}/cancel` | Superadmin: stop further requests, preserve partial results and prevent selection |
@@ -477,7 +477,16 @@ Use `resource` with the full 64-character lowercase container ID for `inspect`, 
 
 ### Repository model selection
 
-The optional `probe` request has no parameters. It uses the Gateway's provider format and credentials, sends no repository data, never executes tools, and is limited to one request per profile per 30 seconds (HTTP 429), 256 output tokens, 30 seconds and 128 KiB. `result` is `tool_call`, `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. The audit record and response include `elapsed_ms` and available token counts, never the raw reply. This may incur provider charges and is separate from Run usage and benchmark requests.
+For `probe`, omit the body or send `{}` for `tools`, or select one challenge with e.g. `{"capability":"streaming"}`. The body limit is 4096 bytes (413). Unknown fields and unknown capability names return 422. No custom prompts, URLs or images are accepted. Admission rechecks the original session and revocation under the same write lock as the shared per-profile cooldown (429, `Retry-After: 30`).
+
+| `capability` | Success `result` | Evidence checked |
+|---|---|---|
+| `tools` | `tool_call` | A structured `jewel_ping` call with the expected argument |
+| `streaming` | `streaming` | A complete SSE text response with the expected word, finish reason and provider terminal event |
+| `vision` | `vision` | Exact order of six randomly shuffled color bands in a Jewel-generated inline PNG |
+| `parallel` | `parallel` | Two distinct `jewel_ping` call IDs with opposite arguments in one completed turn |
+
+Each test uses the configured provider format and credentials, sends no repository data, never executes tools and permits one request per profile per 30 seconds, 256 output tokens, 30 seconds and 128 KiB of response data. A 200 report may also indicate `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. Failure to confirm a capability does not prove it is unsupported. The `model.probed` audit record and response include `capability`, `result`, `elapsed_ms` and `usage` (input/output token counts or null), never the raw reply. Tests may incur provider charges and are separate from Run usage and benchmarks.
 
 For example, POST `{"confirm":true,"profiles":["jewel-native@1","minimal@1"],"repeats":3,"cents_per_million":50,"max_cents":48}` to `adapt`. Use 1–4 distinct available versions, 1–3 repeats, and the higher input/output price in whole US cents per million tokens. Use zero only for a free endpoint. The server checks the full estimate against the requested budget and `JEWEL_BENCH_MAX_CENTS` before starting. A busy profile or no ready capacity returns 409. Poll reports until `status` leaves `running`/`cancelling`. Only `adapted` applies a winner. See [ADR 0007](adr/0007-harness-adaptation.md) for scoring and limits.
 

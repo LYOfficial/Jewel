@@ -144,7 +144,10 @@ type Props = {
   reload: () => Promise<void>;
   time: (date: string) => string;
 };
+const capabilities = ["tools", "streaming", "vision", "parallel"] as const;
+type Capability = (typeof capabilities)[number];
 type ModelProbeResult = {
+  capability: Capability;
   result: string;
   status?: number;
   elapsed_ms: number;
@@ -152,6 +155,7 @@ type ModelProbeResult = {
 };
 function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
   const { tr } = useLanguage();
+  const [capability, select] = useState<Capability>("tools");
   const [result, setResult] = useState<ModelProbeResult>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
@@ -161,35 +165,69 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
     setResult(undefined);
     setError("");
     try {
-      setResult(await api<ModelProbeResult>(`${base}/probe`, { method: "POST" }));
+      const report = await api<ModelProbeResult>(`${base}/probe`, {
+        method: "POST",
+        body: JSON.stringify({ capability }),
+        signal: AbortSignal.timeout(35000),
+      });
+      if (report.capability !== capability) setError("probeUnconfirmed");
+      else setResult(report);
     } catch (e) {
       setError(e instanceof ApiError && e.status === 429 ? "tooManyTestsTryAgainInSeconds" : asError(e));
     } finally {
       setBusy(false);
     }
   }
+  const labels = {
+    tools: tr("testConnectionAndToolCalls"),
+    streaming: tr("probeStream"),
+    vision: tr("probeVision"),
+    parallel: tr("probeParallel"),
+  };
+  const success = result?.result === (capability === "tools" ? "tool_call" : capability);
   const messages: Record<string, string> = {
     tool_call: tr("connectedValidToolCallReceived"),
     text_only: tr("connectedTextOnly"),
-    truncated: tr("outputLimitReachedToolCallUnconfirmed"),
+    truncated: capability === "tools" ? tr("outputLimitReachedToolCallUnconfirmed") : tr("probeUnconfirmed"),
     rejected: tr("providerRejected", result?.status),
-    invalid_response: tr("noValidToolCallOrTextReceived"),
+    invalid_response: capability === "tools" ? tr("noValidToolCallOrTextReceived") : tr("probeUnconfirmed"),
     unavailable: tr("cannotReachTheModelServiceCheckThe"),
     timeout: tr("noResponseWithinSeconds"),
     oversized: tr("responseExceedsKib"),
   };
   return (
     <div className="space-y-2 text-xs text-[var(--muted)]">
-      <button className="j-btn j-btn-sm w-full" disabled={busy} onClick={probe}>
-        {busy ? tr("testing") : tr("testConnectionAndToolCalls")}
-      </button>
+      <div className="flex flex-wrap gap-2">
+        <select
+          className="j-input min-w-0 flex-1 max-[820px]:min-h-11"
+          aria-label={tr("probeCapability")}
+          value={capability}
+          disabled={busy}
+          onChange={(event) => {
+            select(event.target.value as Capability);
+            setResult(undefined);
+            setError("");
+          }}
+        >
+          {capabilities.map((key) => (
+            <option key={key} value={key}>
+              {labels[key]}
+            </option>
+          ))}
+        </select>
+        <button className="j-btn j-btn-sm max-[820px]:min-h-11" disabled={busy} onClick={probe}>
+          {busy ? tr("testing") : tr("probeStart")}
+        </button>
+      </div>
       <p>{tr("sendsOneFixedRequestWithUpTo")}</p>
       <div role="status" aria-live="polite">
         {error && <p className="text-[var(--bad)]">{error}</p>}
         {result && (
           <>
-            <p className={result.result === "tool_call" ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
-              {messages[result.result] ?? tr("unknownResponse")}
+            <p className={success ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
+              {success && capability !== "tools"
+                ? tr("probePassed", labels[capability])
+                : (messages[result.result] ?? tr("unknownResponse"))}
             </p>
             <p>
               {result.elapsed_ms} {tr("ms")}

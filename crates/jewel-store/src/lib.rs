@@ -4952,6 +4952,7 @@ mod tests {
             assert!(matches!(with_request_actor(actor.into(), audit()).await, Err(StoreError::Forbidden)));
             assert!(matches!(with_request_actor(actor.into(), store.admin_usage(&session)).await, Err(StoreError::Forbidden)));
             assert!(matches!(with_request_actor(actor.into(), store.gateway_budget(&session,"model")).await, Err(StoreError::Forbidden)));
+            assert!(matches!(with_request_actor(actor.into(), store.admit_model_probe(&session,"model")).await, Err(StoreError::Forbidden)));
             let change = GatewayBudgetChange {expected_revision: "0".into(),enabled:false,rates:None};
             assert!(matches!(with_request_actor(actor.into(), store.set_gateway_budget(&session,"model",change)).await, Err(StoreError::Forbidden)));
         }
@@ -10020,6 +10021,42 @@ mod tests {
             assert_eq!(store.gateway_token("token-1").await?.request_count,1);
             assert_eq!(store.run_models("personal").await?,pinned);
         }
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_probe_admission_serializes_cooldown_and_rechecks_revocation(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        sqlx::raw_sql(
+            "UPDATE users SET is_superadmin=1 WHERE id='owner';
+            UPDATE model_profiles SET scope='personal:owner' WHERE id='model';",
+        )
+        .execute(store.pool())
+        .await?;
+        let admit =
+            || with_request_actor("owner".into(), store.admit_model_probe(&session, "model"));
+        let (left, right) = tokio::join!(admit(), admit());
+        match (left, right) {
+            (Ok(actor), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(actor)) => {
+                assert_eq!(actor, "owner")
+            }
+            _ => panic!("expected exactly one probe admission"),
+        }
+        sqlx::query("UPDATE scheduler_leases SET expires_at=CURRENT_TIMESTAMP WHERE name='model-probe:model'")
+            .execute(store.pool()).await?;
+        assert_eq!(admit().await?, "owner");
+        // The handler has already prepared its outbound request when a concurrent
+        // revocation wins the write lock. The cooldown must not mask the denial.
+        store.active_model_profile("model").await?;
+        with_request_actor(
+            "owner".into(),
+            store.revoke_personal_model(&session, "model", "owner"),
+        )
+        .await?;
+        assert!(matches!(admit().await, Err(StoreError::Forbidden)));
         remove_fixture(store, path).await;
         Ok(())
     }

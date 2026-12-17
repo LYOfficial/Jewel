@@ -33,6 +33,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(server_access::admin_usage))
         .routes(routes!(list_models, create_model))
         .routes(routes!(model_recipients))
+        .routes(routes!(model_probe::probe).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_access::revoke_personal_model).layer(DefaultBodyLimit::max(4096)))
         .routes(
             routes!(
@@ -146,7 +147,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
             // an absent body but require an object whenever one is provided.
             if matches!(
                 operation.operation_id.as_deref(),
-                Some("merge_pull_request" | "create_run")
+                Some("merge_pull_request" | "create_run" | "probe")
             ) {
                 if let Some(RefOr::T(body)) = &mut operation.request_body {
                     body.required = Some(Required::False);

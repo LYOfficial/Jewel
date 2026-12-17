@@ -7054,13 +7054,33 @@ mod tests {
         assert!(store.claim_job("job").await.is_err());
         assert!(store.claim_agent().await?.is_none());
         assert!(store.check_job_owner("job", "acme").await.is_err());
+        let member_session = store.issue_password_session("acme", "unused").await?;
         assert!(matches!(
-            store
-                .control_job("job", JobAction::Cancel, 0, Some(&member))
-                .await,
+            with_request_actor(
+                "acme".into(),
+                store.control_job("job", JobAction::Cancel, 0, Some(&member_session))
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            with_request_actor(
+                "acme".into(),
+                store.job_detail("job", Some(&member_session))
+            )
+            .await,
             Err(StoreError::Forbidden)
         ));
         assign(&store, "b", &use_b).await?;
+        assert_eq!(
+            with_request_actor(
+                "acme".into(),
+                store.job_detail("job", Some(&member_session))
+            )
+            .await?
+            .id,
+            "job"
+        );
         assert_eq!(
             store.claim_job("job").await?.runner_server_id.as_deref(),
             Some("b")
@@ -7757,11 +7777,6 @@ mod tests {
             .execute(store.pool())
             .await?;
         assert!(!store.job_git_token_allows(&token, "acme", "api").await?);
-        let admin = AuthUserRecord {
-            user: store.user("admin").await?,
-            is_superadmin: true,
-            must_change_password: false,
-        };
         let retry = |version| {
             with_request_actor(
                 "admin".into(),
@@ -7769,7 +7784,7 @@ mod tests {
                     "post",
                     JobAction::Retry { force: false },
                     version,
-                    Some(&admin),
+                    Some(&session),
                 ),
             )
         };
@@ -7781,12 +7796,14 @@ mod tests {
         ));
         let group = with_request_actor(
             "admin".into(),
-            store.preview_group_retry("ordinary", Some(&admin)),
+            store.preview_group_retry("ordinary", Some(&session)),
         )
         .await?;
         assert_eq!(group.targets.len(), 2);
         assert!(matches!(
-            store.retry_group("ordinary", &group.expected, None).await,
+            store
+                .retry_group("ordinary", &group.expected, None, None)
+                .await,
             Err(StoreError::Forbidden)
         ));
         retry(interrupted.state_version).await?;
@@ -7811,7 +7828,7 @@ mod tests {
         assert!(matches!(
             with_request_actor(
                 "admin".into(),
-                store.preview_group_retry("ordinary", Some(&admin))
+                store.preview_group_retry("ordinary", Some(&session))
             )
             .await,
             Err(StoreError::InvalidTransition(_))
@@ -8937,7 +8954,7 @@ mod tests {
             VALUES('j','run','CI','build','[["true"]]','presubmit',2,unixepoch()+60,1)"#).execute(store.pool()).await?;
         let before = store.job("j").await?;
         let cancel = |v| store.control_job("j", JobAction::Cancel, v, None);
-        let (a, b) = with_request_actor("operator".into(), async {
+        let (a, b) = with_request_actor("api-token".into(), async {
             tokio::join!(cancel(before.state_version), cancel(before.state_version))
         })
         .await;
@@ -8970,7 +8987,7 @@ mod tests {
             vec![
                 (
                     "job.cancelled".into(),
-                    "operator".into(),
+                    "api-token".into(),
                     cancelled.state_version
                 ),
                 ("job.retry".into(), "system".into(), queued.state_version),
@@ -10119,17 +10136,87 @@ mod tests {
         store.cancel_job("b").await?;
         let preview = store.preview_group_retry("a", None).await?;
         assert_eq!((preview.expected.len(), preview.targets.len()), (4, 2));
+        let session = trigger_admin(&store).await?;
+        let other = store.issue_password_session("admin", "unused").await?;
+        with_request_actor("admin".into(), async {
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&session))
+                .execute(&mut *lock)
+                .await?;
+            let retry = store.retry_group("a", &preview.expected, None, Some(&session));
+            tokio::pin!(retry);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut retry)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(retry.await, Err(StoreError::Forbidden)));
+            for token in [Some(session.as_str()), None] {
+                assert!(matches!(
+                    store.job_detail("a", token).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
+                    store.preview_group_retry("a", token).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
+                    store.control_job("c", JobAction::Cancel, 0, token).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
+                    store
+                        .control_job(
+                            "a",
+                            JobAction::Retry { force: true },
+                            timed_out.state_version,
+                            token
+                        )
+                        .await,
+                    Err(StoreError::Forbidden)
+                ));
+            }
+            assert_eq!(store.job_detail("a", Some(&other)).await?, timed_out);
+            assert_eq!(
+                store.preview_group_retry("a", Some(&other)).await?.expected,
+                preview.expected
+            );
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(
+                store
+                    .retry_group("a", &preview.expected, None, Some(&other))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         store.claim_job("c").await?;
         store.finish_job_attempt("c", 1, true, None).await?;
         assert!(store
-            .retry_group("a", &preview.expected, None)
+            .retry_group("a", &preview.expected, None, None)
             .await
             .is_err());
         let expected = store.preview_group_retry("a", None).await?.expected;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
-        let retry = || store.retry_group("a", &expected, None);
-        assert!(store.retry_group("a", &expected[..3], None).await.is_err());
+        let ids = ["a".to_string(), "b".to_string()];
+        let retry = || store.retry_group("a", &expected, Some(&ids), None);
+        assert!(store
+            .retry_group("a", &expected[..3], None, None)
+            .await
+            .is_err());
+        assert!(matches!(
+            store
+                .retry_group("a", &expected, Some(&ids[..1]), None)
+                .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert_eq!(store.job("a").await?, timed_out);
         sqlx::query("UPDATE jobs SET attempts=max_attempts WHERE id='b'")
             .execute(store.pool())
             .await?;

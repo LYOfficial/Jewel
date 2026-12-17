@@ -30,7 +30,8 @@ offboarding, control-plane storage, the Docker action envelope, code browsing an
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
 agent dispatch, manual and `jewel.run` workflow previews, manual launches, workflow values,
-post-merge grant preview and revocation, UTC timers and push checks,
+post-merge grant preview and revocation, UTC timers and push checks, job details,
+cancellation, single and group retries,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport, live events, job execution
@@ -863,13 +864,17 @@ The defaults are 360 minutes per graph and 30 minutes per attempt. Each command 
 
 ### Cancelling and retrying jobs
 
+Job details, previews and controls recheck the original human session and current privileges in the transaction that reads or updates the job. Members need a job delegated to them and a current worker grant. The automation token can read details and operate on ordinary jobs. Controlling a trusted job requires a human superadmin. Successful responses are private and not cached. Single-job writes accept at most 4 KiB; group writes accept 32 KiB.
+
 Job records carry an integer `state_version`. Send `{"expected_version": 0}` (using the version actually displayed) to `POST /api/v1/jobs/{id}/cancel` or `/retry`. The legacy `/state` endpoint requires the same guard with `state:"cancelled"`. A missing or null version in a JSON object, or an empty cancellation request, returns 428 `job_version_required`. An intervening state change returns 409, even if the job was cancelled and queued again before its first attempt. Re-read the job before deciding whether to act again. Heartbeats do not invalidate the version.
 
 Cancellation applies to queued or running jobs. A retry requeues the saved plan without resetting the attempt count or extending the workflow deadline. `force:true` only labels the audit event; it does not override these limits or the `/retest` requirement for platform checks. A successful response contains the updated job, including any pinned dispatch or merge revision. The state change, checkout revocation and operator audit commit together.
 
 For a failed or cancelled job with `grouped:true` in paged history, GET `/api/v1/jobs/{id}/retry-group`. `expected` is the ordered list of `{id,state_version}` for **every** job in that invocation (2–256), even outside the current page. `targets` lists only failed and cancelled jobs, with `job_key`, `state`, `attempts`, `max_attempts`, `trusted` and the same identity fields. The response is private and not cached. Historical jobs without an invocation ID, singletons and platform checks have no group preview.
 
-POST `{"expected":[...]}` to the same URL with the exact vector from the preview. A missing entry, reordered vector, changed sibling, expired workflow or exhausted target returns 409 with no changes. Every member must still be authorized (403); a group containing trusted jobs requires a signed-in human superadmin and live bindings. Success returns `{"queued":[{"id":"…","state_version":3},...]}` for the retried jobs only. Individual `job.retry` and collective `workflow.retry` audit entries commit with the updates. Plans, pinned commits, logs, dependency gates, remaining attempts and deadlines are preserved. Successful, skipped, queued and running siblings are left alone. A new invocation of the same workflow has a separate graph.
+POST `{"expected":[...],"target_ids":[...]}` to the same URL with the exact version vector and the IDs of the displayed targets, both in preview order (ascending job ID). A missing entry, reordered list, changed sibling, expired workflow or exhausted target returns 409 with no changes. Legacy clients may omit `target_ids` to retry all eligible targets using only the version vector; explicit `null` is invalid. Every member must still be authorized (403); a group containing trusted jobs requires a signed-in human superadmin and live bindings.
+
+Success returns HTTP 200 and `{"queued":[{"id":"…","state_version":3},...]}` for the retried jobs only. Each version advances by one. Individual `job.retry` and collective `workflow.retry` audit entries commit with the updates. Plans, pinned commits, logs, dependency gates, remaining attempts and deadlines are preserved. Successful, skipped, queued and running siblings are left alone. A new invocation of the same workflow has a separate graph. If the receipt is missing or inconsistent, refresh history before deciding whether to retry.
 
 ### Ordinary pull request changes
 

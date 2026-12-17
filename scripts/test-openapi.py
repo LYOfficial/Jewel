@@ -746,6 +746,66 @@ def check_workflow_triggers(call, directory, admin, member):
     finally:
         subprocess.run([*ref, 'refs/heads/main', oid, '0'*40], check=True, timeout=10)
     print('Manual workflows: preview events, immutable job identity, authorization and replay without Git OK')
+    check_job_controls(call, run, job, admin, member)
+
+
+def check_job_controls(call, run, job, admin, member):
+    path = 'jobs/' + job['id']
+    assert call(path) == call(path, token=fixture['STATIC']) == job
+    call('jobs/missing', status=404)
+    start = dict(expected_version=job['state_version'])
+    for token, status in [(None, 401), (member, 403)]:
+        call(path, token=token, status=status)
+        for action in ('cancel', 'retry', 'state'):
+            body = dict(start, state='cancelled') if action == 'state' else start
+            call(path+'/'+action, body, status, token=token)
+    for action in ('cancel', 'retry', 'state'):
+        url = path+'/'+action
+        body = dict(state='cancelled') if action == 'state' else {}
+        assert call(url, body, 428)['error'] == 'job_version_required'
+        call(url, dict(body, expected_version=None), 428)
+        api(url, dict(body, **start, unknown=True), admin, 400 if action == 'cancel' else 422)
+        api(url, dict(body, payload='x'*4096), admin, 413)
+    call(path+'/state', dict(start, state='succeeded'), 409)
+    stopped = call(path+'/cancel', start)
+    assert stopped['state'] == 'cancelled' and stopped['state_version'] == job['state_version']+1
+    call(path+'/retry', start, 409)
+    call(path+'/retry-group', status=409)
+    queued = call(path+'/retry', dict(expected_version=stopped['state_version'], force=True))
+    assert queued['state'] == 'queued' and queued['state_version'] == stopped['state_version']+1
+    assert all(queued[k] == job[k] for k in ('id', 'run_id', 'dispatch_oid', 'attempts', 'workflow_deadline'))
+    call(path+'/cancel', start, 409)
+    legacy = call(path+'/state', dict(state='cancelled', expected_version=queued['state_version']), token=fixture['STATIC'])
+    assert legacy['state'] == 'cancelled' and legacy == call(path)
+    workflow = 'jobs:\n  verify:\n    strategy:\n      matrix:\n        variant: [a, b, c]\n    steps: [{run: echo ok}]'
+    rows = api('runs/'+run+'/jobs', dict(workflow=workflow), admin, 201)['items']
+    assert len(rows) == 3
+    group = 'jobs/'+rows[0]['id']+'/retry-group'
+    for row in rows[:2]:
+        call('jobs/'+row['id']+'/cancel', dict(expected_version=row['state_version']))
+    preview = call(group)
+    expected = preview['expected']
+    assert [j['id'] for j in expected] == sorted(j['id'] for j in rows)
+    assert [j['id'] for j in preview['targets']] == sorted(j['id'] for j in rows[:2])
+    assert all(j.keys() == {'id', 'state_version', 'state', 'job_key', 'attempts', 'max_attempts', 'trusted'}
+               and not j['trusted'] and j['state'] == 'cancelled' for j in preview['targets'])
+    for token, status in [(None, 401), (member, 403)]:
+        call(group, token=token, status=status)
+        call(group, dict(expected=expected), status, token=token)
+    api(group, dict(payload='x'*32768), admin, 413)
+    for bad in (expected[::-1], expected[:2], [expected[0]]*3):
+        call(group, dict(expected=bad), 409)
+    ids = [j['id'] for j in preview['targets']]
+    for bad in (ids[:1], ids[::-1], ids[:1]*2, [ids[0], rows[2]['id']]):
+        call(group, dict(expected=expected, target_ids=bad), 409)
+    api(group, dict(expected=expected, target_ids=None), admin, 422)
+    api(group, dict(expected=[dict(expected[0], unknown=True), *expected[1:]]), admin, 422)
+    assert call(group, token=fixture['STATIC']) == preview
+    receipt = call(group, dict(expected=expected, target_ids=ids))
+    assert receipt == dict(queued=[dict(id=j['id'], state_version=j['state_version']+1) for j in preview['targets']])
+    call(group, dict(expected=expected), 409)
+    assert call('jobs/'+rows[2]['id']) == rows[2]
+    print('Job controls: original pins, versions, automation, authorization, exact group vector and atomic retry OK')
 
 
 def check_workflow_values(call, spec, admin, member, org, model, extra_secrets):

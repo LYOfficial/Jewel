@@ -335,16 +335,8 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/jobs",
             get(list_run_jobs).post(create_run_jobs),
         )
-        .route("/api/v1/jobs/{id}", get(get_job))
         .route("/api/v1/jobs/{id}/logs", get(get_job_logs))
         .route("/api/v1/jobs/{id}/logs/stream", get(job_logs_stream))
-        .route("/api/v1/jobs/{id}/state", post(update_job_state))
-        .route("/api/v1/jobs/{id}/cancel", post(cancel_job))
-        .route("/api/v1/jobs/{id}/retry", post(retry_job))
-        .route(
-            "/api/v1/jobs/{id}/retry-group",
-            get(preview_group_retry).post(retry_group),
-        )
         .route(
             "/api/v1/jobs/{id}/artifacts",
             get(list_job_artifacts).post(upload_job_artifact),
@@ -3742,7 +3734,7 @@ struct JobExecutionRequest {
     step_env: Vec<HashMap<String, String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct RetryJobRequest {
     #[serde(default)]
@@ -3750,7 +3742,7 @@ struct RetryJobRequest {
     expected_version: Option<i64>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct CancelJobRequest {
     expected_version: Option<i64>,
@@ -4014,16 +4006,26 @@ impl WorkflowRow {
     }
 }
 
-async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.job(&id).await {
-        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
-        Err(error) => store_error(error),
-    }
+/// Read the saved plan and current execution state for one job.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}", tag = "Jobs", responses(
+    (status = 200, body = jewel_store::JobRecord), (status = 404)))]
+async fn get_job(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let job = store
+        .job_detail(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(job)))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct JobStateRequest {
+    /// Only cancelled is allowed. The dispatcher owns execution results.
     state: String,
     expected_version: Option<i64>,
 }
@@ -4419,73 +4421,116 @@ async fn job_logs_stream(
     replay_stream(store, ReplayLog::Job(id, member), query, headers)
 }
 
+/// Cancel a job via the legacy state endpoint.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/state", tag = "Jobs", request_body = JobStateRequest,
+    responses((status = 200, body = jewel_store::JobRecord), (status = 400), (status = 404), (status = 409),
+    (status = 413), (status = 415), (status = 422), (status = 428, description = "Job version required")))]
 async fn update_job_state(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<JobStateRequest>,
-) -> impl IntoResponse {
+) -> Result<Response, Response> {
     if request.state != "cancelled" {
-        return store_error(StoreError::InvalidTransition(
+        return Err(store_error(StoreError::InvalidTransition(
             "only the dispatcher can publish execution results".into(),
-        ));
+        )));
     }
     control_job(
         &store,
         &id,
-        auth,
+        server_access::optional_session(&auth, &headers)?,
         JobAction::Cancel,
         request.expected_version,
     )
     .await
 }
 
+/// Preview all sibling versions and the subset eligible for a group retry.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/retry-group", tag = "Jobs",
+    responses((status = 200, body = jewel_store::RetryGroup), (status = 409)))]
 async fn preview_group_retry(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
-) -> Response {
-    match store.preview_group_retry(&id, auth.as_deref()).await {
-        Ok(preview) => (
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(preview),
-        )
-            .into_response(),
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let preview = store
+        .preview_group_retry(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(preview),
+    ))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct RetryGroupRequest {
+    /// Exact ordered version vector from the preview, including untouched jobs.
+    #[schema(min_items = 2, max_items = 256)]
     expected: Vec<jewel_store::JobVersion>,
+    /// Exact targets displayed to the operator, in preview order. Legacy clients may omit this field.
+    #[serde(default, deserialize_with = "provided_targets")]
+    #[schema(value_type = Vec<String>, required = false, min_items = 1, max_items = 256)]
+    target_ids: Option<Vec<String>>,
 }
 
+fn provided_targets<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct RetryGroupReceipt {
+    #[schema(min_items = 1, max_items = 256)]
+    queued: Vec<jewel_store::JobVersion>,
+}
+
+/// Atomically requeue failed and cancelled jobs from the previewed invocation.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/retry-group", tag = "Jobs", request_body = RetryGroupRequest,
+    responses((status = 200, body = RetryGroupReceipt), (status = 400), (status = 409),
+    (status = 413), (status = 415), (status = 422)))]
 async fn retry_group(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<RetryGroupRequest>,
-) -> Response {
-    match store
-        .retry_group(&id, &request.expected, auth.as_deref())
+) -> Result<impl IntoResponse, Response> {
+    let queued = store
+        .retry_group(
+            &id,
+            &request.expected,
+            request.target_ids.as_deref(),
+            server_access::optional_session(&auth, &headers)?,
+        )
         .await
-    {
-        Ok(queued) => Json(json!({"queued":queued})).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(RetryGroupReceipt { queued }),
+    ))
 }
 
+/// Retry one job without extending the workflow deadline or resetting attempts.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/retry", tag = "Jobs", request_body = RetryJobRequest,
+    responses((status = 200, body = jewel_store::JobRecord), (status = 400), (status = 404), (status = 409),
+    (status = 413), (status = 415), (status = 422), (status = 428, description = "Job version required")))]
 async fn retry_job(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<RetryJobRequest>,
-) -> impl IntoResponse {
+) -> Result<Response, Response> {
     control_job(
         &store,
         &id,
-        auth,
+        server_access::optional_session(&auth, &headers)?,
         JobAction::Retry {
             force: request.force,
         },
@@ -4494,24 +4539,29 @@ async fn retry_job(
     .await
 }
 
+/// Cancel a queued or running job at its displayed version.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/cancel", tag = "Jobs", request_body = CancelJobRequest,
+    responses((status = 200, body = jewel_store::JobRecord), (status = 400), (status = 404), (status = 409),
+    (status = 413), (status = 428, description = "Job version required")))]
 async fn cancel_job(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Response {
+) -> Result<Response, Response> {
     // Treat legacy empty requests as missing a precondition, not as wildcards.
     let request = if body.is_empty() {
         CancelJobRequest::default()
     } else if let Ok(request) = serde_json::from_slice(&body) {
         request
     } else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return Err(StatusCode::BAD_REQUEST.into_response());
     };
     control_job(
         &store,
         &id,
-        auth,
+        server_access::optional_session(&auth, &headers)?,
         JobAction::Cancel,
         request.expected_version,
     )
@@ -4521,24 +4571,22 @@ async fn cancel_job(
 async fn control_job(
     store: &Store,
     id: &str,
-    auth: server_access::Session,
+    session: Option<&str>,
     action: JobAction,
     version: Option<i64>,
-) -> Response {
+) -> Result<Response, Response> {
     let Some(version) = version else {
-        return (
+        return Err((
             StatusCode::PRECONDITION_REQUIRED,
             Json(json!({"error":"job_version_required"})),
         )
-            .into_response();
+            .into_response());
     };
-    match store
-        .control_job(id, action, version, auth.as_deref())
+    let job = store
+        .control_job(id, action, version, session)
         .await
-    {
-        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map_err(store_error)?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(job)).into_response())
 }
 
 async fn execute_job(

@@ -590,13 +590,39 @@ function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () =>
     setError(null);
     setReceipt(undefined);
     try {
-      const result = await api<Job>(`/api/v1/jobs/${encodeURIComponent(job.id)}/${cancel ? "cancel" : "retry"}`, {
-        method: "POST",
-        body: JSON.stringify({ expected_version: job.state_version }),
-        signal: AbortSignal.timeout(30000),
-      });
-      if (result.id !== job.id || !(result.state_version > job.state_version)) throw new Error();
-      setReceipt(result);
+      const result = await api<Job>(
+        `/api/v1/jobs/${encodeURIComponent(job.id)}/${cancel ? "cancel" : "retry"}`,
+        {
+          method: "POST",
+          body: JSON.stringify({ expected_version: job.state_version }),
+          signal: AbortSignal.timeout(30000),
+        },
+        200,
+      );
+      if (
+        result.id !== job.id ||
+        result.run_id !== job.run_id ||
+        result.job_key !== job.job_key ||
+        result.workflow_name !== job.workflow_name ||
+        result.trust_level !== job.trust_level ||
+        result.timeout_minutes !== job.timeout_minutes ||
+        result.created_at !== job.created_at ||
+        result.matrix !== job.matrix ||
+        result.needs !== job.needs ||
+        result.runner_server_id !== job.runner_server_id ||
+        (result.scheduled_at ?? null) !== (job.scheduled_at ?? null) ||
+        result.state !== (cancel ? "cancelled" : "queued") ||
+        !Number.isSafeInteger(result.state_version) ||
+        result.state_version !== job.state_version + 1 ||
+        result.attempts !== job.attempts ||
+        result.max_attempts !== job.max_attempts ||
+        (job.workflow_deadline !== null && result.workflow_deadline !== job.workflow_deadline) ||
+        (["dispatch_oid", "merge_oid", "run_oid", "schedule_oid", "push_oid", "push_branch"] as const).some(
+          (pin) => (result[pin] ?? null) !== (job[pin] ?? null),
+        )
+      )
+        throw new Error();
+      setReceipt({ state: result.state, state_version: result.state_version });
     } catch (e) {
       setError(
         e instanceof ApiError && e.status === 409
@@ -634,8 +660,7 @@ function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () =>
         <Suspense fallback={<span>{tr("working")}</span>}>
           <RetryGroup
             api={api}
-            id={job.id}
-            version={job.state_version}
+            job={job}
             busy={busy}
             setBusy={setBusy}
             close={() => setPreview(undefined)}

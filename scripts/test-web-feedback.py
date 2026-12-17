@@ -795,6 +795,17 @@ def check_job_controls(page, admin, run):
     current = next(j for j in latest.value.json()['items'] if j['id'] == job['id'])
     assert current['state'] == 'queued' and current['attempts'] == 0
     expect(page.get_by_text(m['jobChanged'], exact=True)).to_be_visible()
+    reply = dict(current, state='cancelled', state_version=current['state_version']+1)
+    for status, bad in [(200, dict(reply, run_id='unrelated')), (200, dict(reply, state='queued')),
+                        (200, dict(reply, state_version=reply['state_version']+1)),
+                        (200, dict(reply, dispatch_oid='a'*40)), (202, reply)]:
+        page.route(url + '/cancel', lambda route, _req, code=status, data=bad: route.fulfill(status=code, json=data), times=1)
+        page.once('dialog', lambda dialog: dialog.accept())
+        with page.expect_response(listing):
+            cancel.click()
+        expect(page.get_by_text(m['jobUnconfirmed'], exact=True)).to_be_visible()
+        expect(page.get_by_text(m['jobCancelled'], exact=True)).to_have_count(0)
+        expect(cancel).to_be_enabled()
     page.once('dialog', lambda dialog: dialog.accept())
     with page.expect_response(url + '/cancel') as stopped:
         cancel.click()
@@ -918,11 +929,48 @@ jobs:
         panel.get_by_role('button', name=m['confirmRetryGroup'].format(2)).click()
     assert stale.value.status == 409
     expect(page.get_by_text(m['jobChanged'], exact=True)).to_be_visible()
+    path = 'jobs/' + job + '/retry-group'
+    live = api(path, token=admin)
+    expected, targets = live['expected'], live['targets']
+    first, second, third = targets
+    for bad in [dict(live, expected=expected+[expected[0]]), dict(live, targets=targets+[second]),
+                dict(live, expected=expected[::-1]), dict(live, targets=targets[::-1]),
+                dict(live, expected=[*expected, dict(id='wrong', state_version=0)]),
+                dict(live, targets=[first, dict(second, job_key=first['job_key']), third]),
+                dict(live, targets=[first, dict(second, state='running'), third]),
+                dict(live, targets=[first, dict(second, trusted='false'), third]),
+                dict(live, targets=[first, dict(second, state_version=second['state_version']+1), third])]:
+        page.route(endpoint, lambda route, _req, data=bad: route.fulfill(json=data), times=1)
+        preview.click()
+        expect(panel.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+        expect(panel.get_by_role('button')).to_have_count(1)
+        panel.get_by_role('button', name=m['close']).click()
+    # A truncated target list can still have the complete version vector.
+    # Make a real POST; the server must refuse to enqueue unconfirmed siblings.
+    shown = [row for row in targets if row['id'] == job]
+    page.route(endpoint, lambda route: route.fulfill(json=dict(live, targets=shown)), times=1)
+    preview.click()
+    expect(panel.get_by_role('listitem')).to_have_count(1)
+    with page.expect_response(lambda r: r.url == endpoint and r.request.method == 'POST') as mismatch:
+        panel.get_by_role('button', name=m['confirmRetryGroup'].format(1)).click()
+    assert mismatch.value.status == 409, mismatch.value.status
+    assert mismatch.value.request.post_data_json['target_ids'] == [job]
+    assert api(path, token=admin) == live
+    queued = [dict(id=t['id'], state_version=t['state_version']+1) for t in targets]
+    for bad in ([queued[0]]*3, [*queued[:2], dict(queued[2], id='other')],
+                [*queued[:2], dict(queued[2], state_version=queued[2]['state_version']+1)]):
+        preview.click()
+        expect(panel.get_by_role('listitem')).to_have_count(3)
+        page.route(endpoint, lambda route, _req, data=bad: route.fulfill(json=dict(queued=data)), times=1)
+        panel.get_by_role('button', name=m['confirmRetryGroup'].format(3)).click()
+        expect(page.get_by_text(m['jobUnconfirmed'], exact=True)).to_be_visible()
+        expect(page.get_by_text(m['groupRequeued'].format(3), exact=True)).to_have_count(0)
     preview.click()
     expect(panel.get_by_role('listitem')).to_have_count(3)
     with page.expect_response(endpoint) as accepted:
         panel.get_by_role('button', name=m['confirmRetryGroup'].format(3)).click()
     assert len(accepted.value.json()['queued']) == 3
+    assert accepted.value.request.post_data_json == dict(expected=expected, target_ids=[j['id'] for j in targets])
     expect(page.get_by_text(m['groupRequeued'].format(3), exact=True)).to_be_visible()
     expect(page.get_by_role('button', name=m['cancelJob'], exact=True)).to_be_enabled()
     assert api('jobs/' + rows[1]['id'], token=admin) == rows[1]

@@ -29,7 +29,7 @@ const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
 const slot = (n: number | null) => n === null || (count(n) && n <= 8640000000000);
 const unique = (keys: string[]) => new Set(keys).size === keys.length;
 const file = (s: string) => text(s) && /^\.(jewel|github|gitea)\/workflows\/[^/]*\.ya?ml$/.test(s);
-const uuid = (s: string) => text(s) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(s);
+export const uuid = (s: string) => text(s) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(s);
 const variable = (s: string) => text(s) && /^(?!JEWEL_)[A-Z_][A-Z0-9_]{0,63}$/.test(s);
 
 function validTrigger(s: Trigger, run: string) {

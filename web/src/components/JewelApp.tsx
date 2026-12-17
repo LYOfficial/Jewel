@@ -100,7 +100,7 @@ export type Repository = {
   created_at: string;
 };
 type TreeEntry = { name: string; kind: string; mode: string; object_id: string };
-export type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
+export type Api = <T>(path: string, init?: RequestInit, expectedStatus?: number) => Promise<T>;
 declare global {
   interface Window {
     jewelBootstrap?: (token: string | null) => Promise<Response | null> | null;

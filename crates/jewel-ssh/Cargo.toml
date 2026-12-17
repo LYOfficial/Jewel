@@ -14,3 +14,4 @@ serde_json.workspace = true
 ssh-key.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
+utoipa = { workspace = true, optional = true }

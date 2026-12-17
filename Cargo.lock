@@ -1611,6 +1611,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "utoipa",
  "zstd",
 ]
 
@@ -1703,6 +1704,7 @@ dependencies = [
  "ssh-key",
  "thiserror",
  "tokio",
+ "utoipa",
 ]
 
 [[package]]

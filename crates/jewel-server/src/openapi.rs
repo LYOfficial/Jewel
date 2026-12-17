@@ -23,6 +23,20 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(auth_change_password))
         .routes(routes!(git_ssh::list, git_ssh::add))
         .routes(routes!(git_ssh::remove))
+        .routes(
+            routes!(enrollment::list_keys, enrollment::save_key)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .routes(routes!(enrollment::remove_key))
+        .routes(routes!(list_servers, create_server).layer(DefaultBodyLimit::max(128 * 1024)))
+        .routes(routes!(enrollment::identity).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(probes::history))
+        .routes(routes!(probes::manual))
+        .routes(routes!(server_rotation::handle).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(server_revocation::handle).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(enrollment::install_node).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(enrollment::update_node).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(server_docker).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(git_tokens::list, git_tokens::issue))
         .routes(routes!(git_tokens::revoke))
         .routes(routes!(git_tokens::agents, git_tokens::issue_agent))
@@ -31,7 +45,16 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(server_access::invite))
         .routes(routes!(server_access::search_audit).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_access::admin_usage))
+        .routes(routes!(data_disk::report))
         .routes(routes!(server_access::edit_server).layer(DefaultBodyLimit::max(16 * 1024)))
+        .routes(
+            routes!(
+                server_access::permissions,
+                server_access::replace_grant,
+                server_access::update_grant
+            )
+            .layer(DefaultBodyLimit::max(4096)),
+        )
         .routes(routes!(list_models, create_model))
         .routes(routes!(model_recipients))
         .routes(routes!(model_probe::probe).layer(DefaultBodyLimit::max(4096)))
@@ -101,7 +124,16 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let components = api.components.get_or_insert_default();
     // utoipa 6 does not propagate deny_unknown_fields to tagged enum variants.
     // Externally tagged LinkTarget also accepts exactly one key in serde.
-    for name in ["TagRequest", "PullRequestChange", "LinkTarget"] {
+    for name in [
+        "TagRequest",
+        "PullRequestChange",
+        "LinkTarget",
+        "KeyInput",
+        "EnrollmentLogin",
+        "KeyRotationRequest",
+        "ServerRevocationRequest",
+        "UpdateNode",
+    ] {
         if let Some(RefOr::T(Schema::OneOf(variants))) = components.schemas.get_mut(name) {
             for variant in &mut variants.items {
                 if let RefOr::T(Schema::Object(object)) = variant {

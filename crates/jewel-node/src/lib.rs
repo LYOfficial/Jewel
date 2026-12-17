@@ -403,12 +403,14 @@ async fn cancel_exec_session(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ArtifactQuota {
     pub limit_bytes: Option<u64>,
     pub used_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NodeInfo {
     #[serde(default)]
     pub version: String,

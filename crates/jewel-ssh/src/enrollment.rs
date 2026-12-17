@@ -82,6 +82,7 @@ impl Inspection {
 /// Advisory checks for installed workers, including older nodes. Keep the SSH
 /// reply a fixed alphabet: never persist shell output, package lists or UIDs.
 #[derive(Debug, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct WorkerChecks {
     root: bool,
     bwrap: bool,
@@ -91,6 +92,7 @@ pub struct WorkerChecks {
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 enum PythonCheck {
     Unavailable,
@@ -418,9 +420,12 @@ impl Enrollment {
             credential,
             connect_timeout: DEADLINE,
         };
-        let (session, _) = tokio::time::timeout(DEADLINE, authenticate(options, Transport::Short))
-            .await
-            .map_err(|_| SshClientError::Timeout)??;
+        // Keep the bootstrap connection available for undo while a separate
+        // login verifies the new key. Each edit still has its own deadline.
+        let (session, _) =
+            tokio::time::timeout(DEADLINE, authenticate(options, Transport::Persistent))
+                .await
+                .map_err(|_| SshClientError::Timeout)??;
         Ok(Self { session, line })
     }
 

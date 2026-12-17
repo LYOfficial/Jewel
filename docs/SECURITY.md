@@ -9,10 +9,33 @@ keys in the personal vault are separately encrypted using the master key,
 with the owner and key IDs as authenticated data. Only the owner can select
 or remove a key; the API never exports private material. Removing it does
 not remove remote public keys or affect existing dedicated connections.
+Identity discovery, registration and key import reject unexpected fields
+and suppress JSON parser diagnostics in responses: even a field name or
+invalid login method can contain a misplaced credential. An explicit null
+login cannot fall back to registration with a local key file.
+
+Vault operations bind the original request actor to the exact unexpired
+human session inside the transaction. Decryption for enrollment also requires
+current superadmin rights. A key-use audit records access to the bootstrap
+credential, not successful enrollment. The controller rechecks the original
+session, host isolation, name and any selected key ID before SSH login, before
+remote mutation and at registration commit. Network I/O holds no database lock.
 Use TLS or a local tunnel for the
 browser and API, and disable request body logging at the reverse proxy.
-After a crash or interrupted enrollment, check for an unused `jewel-<server-id>`
-key on the host. Remove the matching line on the host to revoke access.
+After a crash or uncertain enrollment, reconcile the server ID, host and
+dedicated public key before removing an unused line on the host. Never select a
+line for deletion by its `jewel-<server-id>` comment alone.
+
+Fingerprint discovery checks the original administrator session before SSH
+and before returning the fingerprint. Manual probe results and history require
+current management or operator rights. Node installation and updates recheck
+management after platform and digest inspection; Docker requests recheck
+operator rights after capability discovery. Each admission audit commits with
+the session, role, host pin and lifecycle checks. Losing access later can hide
+the result but does not undo an admitted operation. Scheduled checks are
+independent of human sessions. Dedicated key rotation and removal also check
+the exact login before reading encrypted keys and at every durable transition,
+including after SSH authentication and before editing `authorized_keys`.
 
 The disposable Compose acceptance run checks its own generated credentials and
 fixture markers in API responses, joined job logs, checkpoints, service logs,
@@ -147,8 +170,13 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   session with worker access. They are always unprivileged `presubmit` jobs.
   Retrying an actor-scoped request ID checks current permissions before
   returning any original job, including after a worker has been assigned.
-* Grants are per host and human account, denied by default. Grant changes and
-  audit entries commit together. Delegated execution requires a personal repository
+* Grants are per host and human account, denied by default. Roster reads and
+  changes verify the original login session and current manager authority in
+  their respective transactions. Member creation rechecks the administrator
+  after password hashing. Grant changes and audit entries commit together.
+  Only superadmins can change a manager's rights. The web form compares all
+  four rights before writing; legacy POST clients replace them unconditionally.
+  Delegated execution requires a personal repository
   and is checked again at dispatch and before starting a release. Grants control
   scheduling, not OS isolation. Only delegate to people trusted with that account and
   its files, network and socket privileges. Use separate hosts for different

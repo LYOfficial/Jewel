@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{MasterKey, SqlitePool, Store, StoreError};
+use super::{admin_session, human_session, MasterKey, SqlitePool, Store, StoreError};
 use serde::Serialize;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::with_request_actor;
 
     #[tokio::test]
     async fn vault_is_owner_bound_and_rejects_swapped_ciphertext() -> Result<(), StoreError> {
@@ -23,37 +24,61 @@ mod tests {
                 )
                 .await?;
         }
-        let a = store
-            .save_personal_key("alice", "first", "fp", "pub", b"private-material", &master)
-            .await?;
-        assert!(store.personal_keys("bob").await?.is_empty());
+        sqlx::raw_sql("UPDATE users SET is_superadmin=1;
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) SELECT id,'test',0 FROM users;")
+            .execute(store.pool()).await?;
+        let alice = store.issue_password_session("alice", "test").await?;
+        let bob = store.issue_password_session("bob", "test").await?;
+        let save = |session| {
+            store.save_personal_key(session, "first", "fp", "pub", b"private-material", &master)
+        };
+        let a = with_request_actor("alice".into(), save(&alice)).await?;
         assert!(matches!(
-            store.personal_key("bob", &a.id, &master).await,
+            with_request_actor("bob".into(), store.personal_key(&alice, &a.id, &master)).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(with_request_actor("bob".into(), store.personal_keys(&bob))
+            .await?
+            .is_empty());
+        assert!(matches!(
+            with_request_actor("bob".into(), store.personal_key(&bob, &a.id, &master)).await,
             Err(StoreError::NotFound)
         ));
         assert!(matches!(
-            store.remove_personal_key("bob", &a.id).await,
+            with_request_actor("bob".into(), store.remove_personal_key(&bob, &a.id)).await,
             Err(StoreError::NotFound)
         ));
-        let b = store
-            .save_personal_key("bob", "first", "fp", "pub", b"private-material", &master)
-            .await?;
+        let b = with_request_actor("bob".into(), save(&bob)).await?;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
         assert_eq!(
-            store.personal_key("alice", &a.id, &master).await?,
+            with_request_actor("alice".into(), store.personal_key(&alice, &a.id, &master)).await?,
             b"private-material"
         );
         sqlx::query("UPDATE personal_ssh_keys SET ciphertext=(SELECT ciphertext FROM personal_ssh_keys WHERE id=?) WHERE id=?").bind(&a.id).bind(&b.id).execute(store.pool()).await?;
         assert!(matches!(
-            store.personal_key("bob", &b.id, &master).await,
+            with_request_actor("bob".into(), store.personal_key(&bob, &b.id, &master)).await,
             Err(StoreError::Encryption)
         ));
-        store.remove_personal_key("alice", &a.id).await?;
+        with_request_actor("alice".into(), store.remove_personal_key(&alice, &a.id)).await?;
         assert!(matches!(
-            store.personal_key("alice", &a.id, &master).await,
+            with_request_actor("alice".into(), store.personal_key(&alice, &a.id, &master)).await,
             Err(StoreError::NotFound)
         ));
+        for sql in [
+            "UPDATE auth_accounts SET must_change_password=1 WHERE user_id='alice'",
+            "UPDATE auth_accounts SET must_change_password=0; UPDATE auth_sessions SET expires_at=CURRENT_TIMESTAMP WHERE user_id='alice'",
+        ] {
+            sqlx::raw_sql(sql).execute(store.pool()).await?;
+            assert!(matches!(
+                with_request_actor(
+                    "alice".into(),
+                    store.save_personal_key(&alice, "first", "fp", "pub", b"private-material", &master),
+                )
+                .await,
+                Err(StoreError::Forbidden)
+            ));
+        }
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
         Ok(())
@@ -73,7 +98,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct PersonalKey {
     pub id: String,
     title: String,
@@ -83,14 +108,18 @@ pub struct PersonalKey {
 }
 
 impl Store {
-    pub async fn personal_keys(&self, user: &str) -> Result<Vec<PersonalKey>, StoreError> {
-        Ok(sqlx::query_as("SELECT id,title,fingerprint,public_key,created_at FROM personal_ssh_keys WHERE user_id=? ORDER BY rowid DESC")
-            .bind(user).fetch_all(&self.pool).await?)
+    pub async fn personal_keys(&self, session: &str) -> Result<Vec<PersonalKey>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let user = human_session(&mut tx, session, false).await?;
+        let rows = sqlx::query_as("SELECT id,title,fingerprint,public_key,created_at FROM personal_ssh_keys WHERE user_id=? ORDER BY rowid DESC")
+            .bind(user).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(rows)
     }
 
     pub async fn save_personal_key(
         &self,
-        user: &str,
+        session: &str,
         title: &str,
         fingerprint: &str,
         public: &str,
@@ -98,12 +127,13 @@ impl Store {
         master: &MasterKey,
     ) -> Result<PersonalKey, StoreError> {
         let id = uuid::Uuid::now_v7().to_string();
-        let encrypted = master.seal(secret, format!("personal-ssh:{user}:{id}").as_bytes())?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = human_session(&mut tx, session, false).await?;
+        let encrypted = master.seal(secret, format!("personal-ssh:{user}:{id}").as_bytes())?;
         let key = sqlx::query_as("INSERT OR IGNORE INTO personal_ssh_keys(id,user_id,title,fingerprint,public_key,ciphertext)
             SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM personal_ssh_keys WHERE user_id=?)<32
             RETURNING id,title,fingerprint,public_key,created_at")
-            .bind(&id).bind(user).bind(title).bind(fingerprint).bind(public).bind(encrypted).bind(user)
+            .bind(&id).bind(&user).bind(title).bind(fingerprint).bind(public).bind(encrypted).bind(&user)
             .fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
         sqlx::query("INSERT INTO audit_log(event) VALUES(json_object('kind','ssh.key.add','actor',?,'key_id',?))")
             .bind(user).bind(id).execute(&mut *tx).await?;
@@ -113,14 +143,16 @@ impl Store {
 
     pub async fn personal_key(
         &self,
-        user: &str,
+        session: &str,
         id: &str,
         master: &MasterKey,
     ) -> Result<Vec<u8>, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Only server enrollment may decrypt a bootstrap key.
+        let user = admin_session(&mut tx, session).await?;
         let encrypted: Vec<u8> =
             sqlx::query_scalar("SELECT ciphertext FROM personal_ssh_keys WHERE user_id=? AND id=?")
-                .bind(user)
+                .bind(&user)
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?
@@ -132,10 +164,11 @@ impl Store {
         Ok(key)
     }
 
-    pub async fn remove_personal_key(&self, user: &str, id: &str) -> Result<(), StoreError> {
+    pub async fn remove_personal_key(&self, session: &str, id: &str) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = human_session(&mut tx, session, false).await?;
         if sqlx::query("DELETE FROM personal_ssh_keys WHERE user_id=? AND id=?")
-            .bind(user)
+            .bind(&user)
             .bind(id)
             .execute(&mut *tx)
             .await?

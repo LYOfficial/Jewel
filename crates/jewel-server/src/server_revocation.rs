@@ -27,20 +27,34 @@ pub(super) fn access(id: &str) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> 
     gate(id).try_read_owned().ok()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ServerRevocationRequest)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
     Check {},
     Apply { confirm: bool, expected: Preview },
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
+#[schema(as = ServerRevocationPreview)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Preview {
     host_key: String,
     key: String,
     pending: bool,
+    #[schema(minimum = 0)]
     archives: i64,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum ServerRevocationReceipt {
+    Check(Preview),
+    Removed {
+        #[schema(pattern = "^revoked$")]
+        phase: &'static str,
+        key: String,
+    },
 }
 
 fn conflict(code: &str) -> Response {
@@ -72,18 +86,25 @@ fn remote(e: SshClientError) -> Response {
     }
 }
 
+/// Superadmin only. Echo the checked preview to remove the dedicated SSH key.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/revoke", operation_id = "revoke_server", tag = "Servers",
+    request_body = Action, responses((status = 200, body = ServerRevocationReceipt),
+        (status = 409, description = "Unavailable, blocked, changed or needs inspection"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid removal request"),
+        (status = 429, description = "Host busy"), (status = 502, description = "SSH verification interrupted; check again")))]
 pub(super) async fn handle(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Json(action): Json<Action>,
 ) -> Response {
-    let mut response =
-        if auth.is_superadmin && auth.user.kind == "human" && !auth.must_change_password {
-            revoke(&store, &id, action).await.unwrap_or_else(|e| e)
-        } else {
-            store_error(StoreError::Forbidden)
-        };
+    let mut response = match server_access::admin(&auth, &headers) {
+        Ok(token) => revoke(&store, &id, token, action)
+            .await
+            .unwrap_or_else(|e| e),
+        Err(e) => e,
+    };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -91,7 +112,12 @@ pub(super) async fn handle(
     response
 }
 
-async fn revoke(store: &Store, id: &str, action: Action) -> Result<Response, Response> {
+async fn revoke(
+    store: &Store,
+    id: &str,
+    token: &str,
+    action: Action,
+) -> Result<Response, Response> {
     let busy = || {
         (
             StatusCode::TOO_MANY_REQUESTS,
@@ -104,7 +130,10 @@ async fn revoke(store: &Store, id: &str, action: Action) -> Result<Response, Res
     if row.host_key_confirmed != 1 || row.host_key_fingerprint.is_empty() {
         return Err(conflict("revoke_unavailable"));
     }
-    let state = store.server_rotation(id).await.map_err(db_error)?;
+    let state = store
+        .server_rotation(id, token, true)
+        .await
+        .map_err(db_error)?;
     if state.other.is_some() {
         return Err(conflict("revoke_rotation"));
     }
@@ -116,7 +145,7 @@ async fn revoke(store: &Store, id: &str, action: Action) -> Result<Response, Res
     bytes.fill(0);
     let key = Arc::new(key.map_err(|_| store_error(StoreError::Encryption))?);
     let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-    let transition = |step| store.revoke_server(&row, &state.current, &fingerprint, step);
+    let transition = |step| store.revoke_server(token, &row, &state.current, &fingerprint, step);
     let pending = row.status == "revoking";
     let archives = transition(Revocation::Check).await.map_err(db_error)?;
     let preview = Preview {
@@ -126,7 +155,9 @@ async fn revoke(store: &Store, id: &str, action: Action) -> Result<Response, Res
         archives,
     };
     match action {
-        Action::Check {} => return Ok(Json(preview).into_response()),
+        Action::Check {} => {
+            return Ok(Json(ServerRevocationReceipt::Check(preview)).into_response())
+        }
         Action::Apply {
             confirm: true,
             expected,
@@ -164,7 +195,11 @@ async fn revoke(store: &Store, id: &str, action: Action) -> Result<Response, Res
         Err(e) => return Err(remote(e)),
     }
     transition(Revocation::Finish).await.map_err(db_error)?;
-    Ok(Json(json!({"phase":"revoked","key":fingerprint})).into_response())
+    Ok(Json(ServerRevocationReceipt::Removed {
+        phase: "revoked",
+        key: fingerprint,
+    })
+    .into_response())
 }
 
 #[test]

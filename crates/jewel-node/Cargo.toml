@@ -17,6 +17,7 @@ sha2.workspace = true
 tempfile = "3"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "io-std"] }
+utoipa = { workspace = true, optional = true }
 zstd.workspace = true
 
 [target.'cfg(unix)'.dependencies]

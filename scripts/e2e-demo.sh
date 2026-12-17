@@ -208,7 +208,7 @@ export DEMO_KEY_PHRASE="$(python3 -c 'import secrets; print(secrets.token_hex(24
 register_node() {
   fingerprint=$(docker compose exec -T "sshd-$1" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
   test -n "$fingerprint"
-  server=$(printf '%s\n' "$session" | python3 scripts/test-enroll.py "$BASE_URL" "$1" "$2" "$fingerprint")
+  server=$(printf '%s\n' "$session" "$account" | python3 scripts/test-enroll.py "$BASE_URL" "$1" "$2" "$fingerprint")
   id=$(printf '%s' "$server" | json_field '["id"]')
   if ! probe=$(curl -H "Authorization: Bearer $session" --fail-with-body -sS -X POST "$BASE_URL/api/v1/servers/$id/probe"); then
     echo "SSH probe $2 failed: $probe" >&2

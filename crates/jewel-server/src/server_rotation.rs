@@ -5,7 +5,8 @@ use jewel_ssh::{Enrollment, LoopbackSession, SshClientError};
 use russh::keys::{ssh_key::LineEnding, Algorithm, HashAlg, PrivateKey};
 use std::sync::Arc;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = KeyRotationRequest)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
     Check {},
@@ -14,6 +15,33 @@ pub(super) enum Action {
         previous: String,
         next: Option<String>,
     },
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum KeyRotationReceipt {
+    Ready {
+        previous: String,
+        #[schema(schema_with = null_key)]
+        next: (),
+    },
+    Staging {
+        previous: String,
+        next: String,
+    },
+    Retiring {
+        previous: String,
+        next: String,
+    },
+    Completed {
+        previous: String,
+        next: String,
+    },
+}
+
+fn null_key() -> utoipa::openapi::schema::Object {
+    use utoipa::openapi::schema::{Object, Type};
+    Object::with_type(Type::Null)
 }
 
 fn error(status: StatusCode, code: &str) -> Response {
@@ -35,16 +63,26 @@ fn fingerprint(key: &PrivateKey) -> String {
     key.public_key().fingerprint(HashAlg::Sha256).to_string()
 }
 
+/// Check or rotate the dedicated SSH key as a host manager. Confirm the checked pair.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/key-rotation", operation_id = "rotate_server_key", tag = "Servers",
+    request_body = Action, responses((status = 200, body = KeyRotationReceipt),
+        (status = 404, description = "Unknown server"), (status = 409, description = "Key unavailable, changed or needs inspection"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid rotation request"),
+        (status = 429, description = "Host busy"), (status = 502, description = "Check the last committed phase before resuming")))]
 pub(super) async fn handle(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     axum::Extension(proxy): axum::Extension<proxy::Control>,
     Json(action): Json<Action>,
 ) -> Response {
-    let mut response = rotate(&store, &id, &auth, proxy, action)
-        .await
-        .unwrap_or_else(|e| e);
+    let mut response = match server_access::member_session(&auth, &headers) {
+        Ok(session) => rotate(&store, &id, session, proxy, action)
+            .await
+            .unwrap_or_else(|e| e),
+        Err(e) => e,
+    };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -55,13 +93,10 @@ pub(super) async fn handle(
 async fn rotate(
     store: &Store,
     id: &str,
-    auth: &jewel_store::AuthUserRecord,
+    session: &str,
     proxy: proxy::Control,
     action: Action,
 ) -> Result<Response, Response> {
-    if auth.user.kind != "human" || auth.must_change_password {
-        return Err(store_error(StoreError::Forbidden));
-    }
     let _guard = probes::Guard::acquire(id)
         .ok_or_else(|| error(StatusCode::TOO_MANY_REQUESTS, "probe_busy"))?;
     let row = store.server(id).await.map_err(store_error)?;
@@ -78,7 +113,10 @@ async fn rotate(
         StoreError::NotFound => unavailable(),
         other => store_error(other),
     };
-    let mut state = store.server_rotation(id).await.map_err(db_error)?;
+    let mut state = store
+        .server_rotation(id, session, false)
+        .await
+        .map_err(db_error)?;
     let master = configured_master_key().map_err(store_error)?;
     let aad = format!("server-key:{id}");
     let decode = |blob: &[u8]| {
@@ -100,18 +138,14 @@ async fn rotate(
     let previous = fingerprint(&old);
     let candidate = replacement.map(decode).transpose()?;
     let next = candidate.as_deref().map(fingerprint);
-    let phase = if state.promoted {
-        "retiring"
-    } else if candidate.is_some() {
-        "staging"
-    } else {
-        "ready"
-    };
     match action {
         Action::Check {} => {
-            return Ok(
-                Json(json!({"previous":previous, "next":next,"phase":phase})).into_response(),
-            )
+            return Ok(Json(match next {
+                None => KeyRotationReceipt::Ready { previous, next: () },
+                Some(next) if state.promoted => KeyRotationReceipt::Retiring { previous, next },
+                Some(next) => KeyRotationReceipt::Staging { previous, next },
+            })
+            .into_response())
         }
         Action::Apply {
             confirm: true,
@@ -140,6 +174,7 @@ async fn rotate(
             drop(encoded);
             store
                 .advance_rotation(
+                    session,
                     &row,
                     &state,
                     Some(&ciphertext),
@@ -158,7 +193,7 @@ async fn rotate(
             .await
             .map_err(remote)?;
         store
-            .authorize_key_edit(&row, &state)
+            .authorize_key_edit(session, &row, &state)
             .await
             .map_err(db_error)?;
         edit.apply().await.map_err(remote)?;
@@ -172,7 +207,7 @@ async fn rotate(
             .map_err(|_| remote(SshClientError::Timeout))?
             .map_err(remote)?;
         store
-            .advance_rotation(&row, &state, None, &previous, &next)
+            .advance_rotation(session, &row, &state, None, &previous, &next)
             .await
             .map_err(db_error)?;
         std::mem::swap(
@@ -191,7 +226,7 @@ async fn rotate(
         .await
         .map_err(remote)?;
     store
-        .authorize_key_edit(&row, &state)
+        .authorize_key_edit(session, &row, &state)
         .await
         .map_err(db_error)?;
     edit.apply().await.map_err(remote)?;
@@ -214,8 +249,8 @@ async fn rotate(
         .map_err(|_| remote(SshClientError::Timeout))?
         .map_err(remote)?;
     store
-        .advance_rotation(&row, &state, None, &previous, &next)
+        .advance_rotation(session, &row, &state, None, &previous, &next)
         .await
         .map_err(db_error)?;
-    Ok(Json(json!({"phase":"completed", "previous":previous, "next":next})).into_response())
+    Ok(Json(KeyRotationReceipt::Completed { previous, next }).into_response())
 }

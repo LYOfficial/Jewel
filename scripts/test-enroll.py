@@ -5,13 +5,18 @@ import os
 import subprocess
 import sys
 import traceback
+from http.client import HTTPConnection, HTTPSConnection
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+
+from remote_contract import RemoteContract, SSH
 
 
 def main(base, role, name, fingerprint):
     assert os.environ['COMPOSE_PROJECT_NAME'].startswith('jewel-e2e-')
     token = sys.stdin.readline().strip()
+    contract = RemoteContract(base, token)
     host = 'sshd-' + role
 
     def compose(service, *args, data=None, user=None):
@@ -47,10 +52,12 @@ def main(base, role, name, fingerprint):
                         assert progress['updating'] is False and progress['elapsed_seconds'] >= 9
                         assert progress['received'] == 262144 < progress['total']
                 envelope = json.load(response)
+                contract.check(path.rsplit('/', 1)[-1], body, response.status, envelope)
                 assert envelope['status'] == expected, (role, envelope['status'], envelope['body'].get('error'))
                 assert not {'login', 'password', 'private_key'}.intersection(envelope['body'])
                 return envelope['body']
             result = json.load(response)
+            contract.check(path.rsplit('/', 1)[-1], body, response.status, result)
             if response.status == 422 and result.get('error') == 'node_incompatible':
                 logs = subprocess.check_output(['docker', 'compose', 'logs', '--tail', '30', 'jewel'], text=True)
                 for stage in ('platform', 'digest', 'startup'):
@@ -96,6 +103,43 @@ def main(base, role, name, fingerprint):
         assert set(saved) == {'id', 'title', 'fingerprint', 'public_key', 'created_at'}
         post('/ssh-keys', dict(entry, title='duplicate'), 409)
         request['login'] = dict(method='saved_key', key_id=saved['id'])
+        # Pause just after the atomic rename, before the remote command
+        # acknowledges it. Only the disposable SSH account sees this shim.
+        wrapper = '/usr/local/bin/sync'
+        compose(host, 'sh', '-ec', 'set -C; cat > "$1"; chmod 755 "$1"', 'sh', wrapper, data='''#!/bin/sh
+set -eu
+/usr/bin/sync "$@"
+if [ "$1" = . ] && grep -q ' jewel-' authorized_keys; then
+    if [ -e "$HOME/.fail-sync" ]; then exit 1; fi
+    touch "$HOME/.renamed"
+    timeout 10 sh -c 'until [ -e "$HOME/.release" ]; do sleep .05; done'
+fi
+''')
+        url = urlsplit(base)
+        client = (HTTPSConnection if url.scheme == 'https' else HTTPConnection)(url.netloc, timeout=10)
+        try:
+            client.request('POST', url.path + '/api/v1/servers', json.dumps(request),
+                           {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+            compose(host, 'timeout', '10', 'sh', '-ec', 'until test -e /home/jewel/.renamed; do sleep .05; done')
+            client.close()
+            assert ' jewel-' in compose(host, 'cat', path)
+            post('/ssh-keys/' + saved['id'] + '/remove', {}, 200)
+            compose(host, 'touch', '/home/jewel/.release')
+            compose(host, 'timeout', '12', 'sh', '-ec', 'while grep -q " jewel-" "$1"; do sleep .05; done', 'sh', path)
+            assert compose(host, 'cat', path) == before
+            replacement = post('/ssh-keys', entry, 201)
+            assert replacement['id'] != saved['id']
+            assert post('', request, 404)['error'] == 'ssh_key_missing'
+            saved = replacement
+            request['login']['key_id'] = saved['id']
+            compose(host, 'touch', '/home/jewel/.fail-sync')
+            assert post('', request, 502)['error'] != 'server_registration_unknown'
+            assert compose(host, 'cat', path) == before
+            print('SSH enrollment: client disconnect, removed key and failed final sync compensated OK', file=sys.stderr)
+        finally:
+            client.close()
+            compose(host, 'unlink', wrapper)
+            compose(host, 'rm', '-f', '/home/jewel/.renamed', '/home/jewel/.release', '/home/jewel/.fail-sync')
     assert compose(host, 'cat', path) == before
     # Exercise the exact same name, SSH account and pinned host twice.
     temporary = post('', request, 201)
@@ -323,6 +367,42 @@ def main(base, role, name, fingerprint):
     post(update, dict(apply, confirm=False), 400)
     post(update, dict(apply, bundled_sha256='0' * 64), 409)
     backup = node + '.backup-' + previous
+    if role == 'deploy':
+        # Hold the digest read on the disposable host until the requesting
+        # session is logged out. The original admin session remains valid.
+        login_request = Request(base + '/api/v1/auth/login', sys.stdin.readline().strip().encode(),
+                                {'Content-Type': 'application/json'})
+        with urlopen(login_request, timeout=12) as response:
+            second = json.load(response)['token']
+        assert second != token
+        wrapper = '/usr/local/bin/sha256sum'
+        compose(host, 'sh', '-ec', 'set -C; cat > "$1"; chmod 755 "$1"', 'sh', wrapper, data='''#!/bin/sh
+set -eu
+if [ "$1" = jewel-node ]; then
+    touch "$HOME/.digest-started"
+    timeout 10 sh -c 'until [ -e "$HOME/.digest-release" ]; do sleep .05; done'
+fi
+exec /usr/bin/sha256sum "$@"
+''')
+        url = urlsplit(base)
+        client = (HTTPSConnection if url.scheme == 'https' else HTTPConnection)(url.netloc, timeout=20)
+        try:
+            headers = {'Authorization': 'Bearer ' + second, 'Content-Type': 'application/json',
+                       'X-Jewel-Node-Receipt': '1'}
+            client.request('POST', url.path + '/api/v1/servers' + update, json.dumps(apply), headers)
+            compose(host, 'timeout', '10', 'sh', '-ec', 'until test -e /home/jewel/.digest-started; do sleep .05; done')
+            with urlopen(Request(base + '/api/v1/auth/logout', b'', headers), timeout=5) as response:
+                assert response.status == 204
+            compose(host, 'touch', '/home/jewel/.digest-release')
+            with client.getresponse() as response:
+                assert response.status == 403 and 'error' in json.load(response)
+            assert compose(host, 'stat', '-c', '%i', node) == inode
+            assert compose(host, 'sha256sum', node).split()[0] == previous
+            compose(host, 'test', '!', '-e', backup)
+            print('SSH node update: logout during digest check blocked upload before admission OK', file=sys.stderr)
+        finally:
+            client.close()
+            compose(host, 'rm', '-f', wrapper, '/home/jewel/.digest-started', '/home/jewel/.digest-release')
     compose(host, 'ln', '-s', node, backup)
     assert post(update, apply, 409)['error'] == 'node_update_changed'
     compose(host, 'unlink', backup)
@@ -405,6 +485,8 @@ with (root / 'artifact-quota-mib').open('x') as f: f.write('1')
                 assert row['status'] == 'degraded' and row['last_probe'] == probe['server']['last_probe']
         finally:
             compose(host, 'chmod', '700', node)
+    if role in ('worker', 'deploy'):
+        contract.require(SSH, streamed=role == 'worker')
     print(role, 'SSH login, dedicated key, non-root node installation, digest and overwrite refusal OK', file=sys.stderr)
     print(json.dumps(result))
 

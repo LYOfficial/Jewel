@@ -20,6 +20,8 @@ from urllib.request import Request, urlopen
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
 
+from remote_contract import REMOTE
+
 
 fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
 api = fixture['api']
@@ -362,9 +364,160 @@ def check_budget(call, directory, admin, alice, model, run, extra_secrets):
     print('Gateway pricing: session checks, stale writes, audit rollback, token limit and revocation OK')
 
 
-def check_server_settings(call, directory, admin, alice):
+def check_enrollment(call, spec, admin, alice, extra_secrets):
+    schemas = spec['components']['schemas']
+    assert schemas['CreateServerRequest']['additionalProperties'] is False
+    schema = Draft202012Validator(spec).evolve(schema=schemas['CreateServerRequest'])
+    assert schemas['CreateServerRequest']['properties']['login']['writeOnly']
+    variants = schemas['EnrollmentLogin']['oneOf']
+    assert all(item['additionalProperties'] is False for item in variants)
+    for field in ('private_key', 'passphrase', 'password'):
+        prop, = [v['properties'][field] for v in variants if field in v['properties']]
+        assert prop['writeOnly']
+    endpoint = api('status', token=admin)['git_ssh']
+    target = dict(host='127.0.0.1', port=endpoint['port'], name='loopback')
+    identity = 'servers/identity'
+    assert call(identity, target) == dict(fingerprint=endpoint['fingerprint'])
+    draft = dict(target, user='demo', host_key_confirmed=True, host_key_fingerprint=endpoint['fingerprint'])
+    assert schema.is_valid(draft) and not schema.is_valid(dict(draft, login=None))
+    for token, status in [(None, 401), (fixture['STATIC'], 403), (alice, 403)]:
+        call(identity, target, status, token=token)
+        call('servers', draft, status, token=token)
+    secret = secrets.token_hex(24)
+    extra_secrets.append(secret)
+    for path, body in [(identity, {**target, secret: True}), ('servers', dict(draft, password=secret)),
+                       ('servers', dict(draft, login=None)),
+                       ('servers', dict(draft, login=dict(method=secret))), ('ssh-keys', dict(method=secret)),
+                       ('servers', dict(draft, login=dict(method='saved_key', key_id='missing', password=secret)))]:
+        assert api(path, body, admin, 422) == {'error': 'invalid_ssh_request'}
+    for path, body, size in [(identity, target, 4096), ('servers', draft, 128 * 1024)]:
+        assert api(path, dict(body, name='x' * size), admin, 413) == {'error': 'invalid_ssh_request'}
+    for path in (identity, 'servers', 'ssh-keys'):
+        for mime, status in [('text/plain', 415), ('application/json', 400)]:
+            req = Request(api.__globals__['base'] + '/api/v1/' + path, ('{"' + secret).encode(),
+                          {'Authorization': 'Bearer ' + admin, 'Content-Type': mime})
+            try:
+                with urlopen(req, timeout=5):
+                    raise AssertionError('invalid SSH request accepted')
+            except HTTPError as exc:
+                with exc:
+                    assert exc.code == status and json.load(exc) == {'error': 'invalid_ssh_request'}
+    # The disposable Git SSH listener only supports public-key authentication.
+    # Use a changed pin to reject the connection before sending any password.
+    call('servers', dict(draft, host_key_fingerprint='SHA256:changed', login=dict(method='password', password=secret)), 409)
+    call('servers', dict(draft, login=dict(method='private_key', private_key=secret, passphrase=secret)), 400)
+    assert call('servers', dict(draft, login=dict(method='saved_key', key_id='missing')), 404)['error'] == 'ssh_key_missing'
+    assert call('servers') == {'items': []}
+    print('SSH registration: real host pin, roles, strict login fields, redacted errors and body limits OK')
+
+
+def check_server_permissions(call, directory, admin, alice, server):
+    path = 'servers/' + server + '/permissions'
+    history = 'servers/' + server + '/probe-history'
+    assert call(history) == {'items': [], 'interval_seconds': 0}
+    call('servers/missing/probe-history', status=404)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.executemany('INSERT INTO probe_history(server_id,automatic,status,error,rtt_us) VALUES(?,1,?,?,?)',
+                       [(server, 'offline', 'probe_timeout', i) for i in range(98)])
+    samples = call(history)['items']
+    assert [s['rtt_us'] for s in samples] == list(range(97, 1, -1))
+    assert all(s['automatic'] and s['error'] == 'probe_timeout' and s['disk_total_bytes'] is None for s in samples)
+    roster = call(path)
+    assert not roster['items']
+    uid, = [u['id'] for u in roster['users'] if u['username'] == 'alice']
+    assert not any(u['username'] == 'admin' for u in roster['users'])
+    empty = dict(user_id=uid, manage=False, operate=False, can_use=False, deploy=False)
+    read = dict(empty, operate=True)
+    use = dict(empty, can_use=True)
+    change = dict(expected=empty, grant=use)
+    for token in (alice, fixture['STATIC']):
+        assert not call('servers', token=token)['items']
+        call(history, status=403, token=token)
+        call(path, token=token, status=403)
+        call(path, read, 403, token=token)
+        call(path, change, 403, method='PUT', token=token)
+    for method, body in [('POST', read), ('PUT', change)]:
+        api(path, dict(body, extra=True), admin, 422, method=method)
+        api(path, dict(body, extra='z' * 4096), admin, 413, method=method)
+    call(path, dict(change, grant=dict(use, deploy=True)), 400, method='PUT')
+    assert call(path, read) == read
+    assert call(history, token=alice)['items'] == samples
+    visible, = call('servers', token=alice)['items']
+    assert visible['permissions'] == read and visible['id'] == server and 'node_upload' not in visible
+    assert call(path, change, 409, method='PUT')['error'] == 'server_grant_changed'
+    call(path, dict(change, expected=dict(read, user_id='wrong')), 409, method='PUT')
+    assert call(path)['items'] == [read]
+    edit = dict(change, expected=read)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.execute("""CREATE TRIGGER fail_grant BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind'='server.grant'
+                      BEGIN SELECT RAISE(ABORT,'test'); END""")
+        try:
+            api(path, edit, admin, 500, method='PUT')
+            assert call(path)['items'] == [read]
+        finally:
+            db.execute('DROP TRIGGER fail_grant')
+    assert call(path, edit, method='PUT') == use
+    call(history, status=403, token=alice)
+    call(path, dict(expected=read, grant=empty), 409, method='PUT')
+    assert call(path)['items'] == [use]
+    assert call(path, dict(expected=use, grant=empty), method='PUT') == empty
+    assert not call('servers', token=alice)['items']
+    assert not call(path)['items']
+    assert len(call('admin/audit/search', dict(q='server.grant'))['items']) == 3
+    print('Server grants: live roster, scoped replacement, stale edits, revocation and audit rollback OK')
+
+
+def check_remote_actions(call, spec, server, admin, alice):
+    # The host is unconfirmed. Reject the requests locally, before any SSH
+    # connection; successful operations are verified in the Compose fixture.
+    root = Draft202012Validator(spec)
+    cases = {'probe': (None, 409), 'install-node': (dict(confirm=True), 400),
+             'node-update': (dict(action='check'), 400), 'key-rotation': (dict(action='check'), 409),
+             'revoke': (dict(action='check'), 409), 'docker': (dict(method='info'), 409)}
+    assert cases.keys() == REMOTE
+    for name, (body, denied) in cases.items():
+        path = f'servers/{server}/{name}'
+        op = spec['paths']['/api/v1/servers/{id}/' + name]['post']
+        for token, status in [(None, 401), (fixture['STATIC'], 403), (alice, 403), (admin, denied)]:
+            call(path, body, status, token=token, method='POST')
+        if name == 'probe':
+            assert 'requestBody' not in op
+            continue
+        schema = root.evolve(schema=op['requestBody']['content']['application/json']['schema'])
+        extra = dict(body, unknown=True)
+        assert not schema.is_valid(extra)
+        api(path, extra, admin, 422)
+        api(path, dict(body, extra='x' * 4096), admin, 413)
+        if name == 'node-update':
+            update = dict(action='apply', confirm=True, installed_sha256='a' * 64, bundled_sha256='b' * 64)
+            assert schema.is_valid(update)
+            for key in ('installed_sha256', 'bundled_sha256'):
+                for bad in ('', 'a' * 63, 'B' * 64, 'c' * 65):
+                    assert not schema.is_valid(dict(update, **{key: bad}))
+            assert not schema.is_valid(dict(update, arch='x86_64'))
+        if name in ('install-node', 'node-update'):
+            header, = op['parameters']
+            assert header['in'] == 'header' and header['name'] == 'X-Jewel-Node-Receipt' and not header['required']
+            envelope = root.evolve(schema=op['responses']['202']['content']['application/json']['schema'])
+            failure = dict(status=409, body=dict(error='node_update_changed'))
+            assert envelope.is_valid(failure) and not envelope.is_valid(dict(failure, status=200))
+            assert not envelope.is_valid(dict(failure, status=202)) and not envelope.is_valid(dict(status=502, body={}))
+    rotation = root.evolve(schema=spec['components']['schemas']['KeyRotationReceipt'])
+    ready = dict(phase='ready', previous='SHA256:' + 'A'*43, next=None)
+    assert rotation.is_valid(ready) and not rotation.is_valid(dict(ready, next=ready['previous']))
+    assert not rotation.is_valid(dict(ready, phase='completed'))
+
+
+def check_server_settings(call, directory, admin, alice, spec):
     original = dict(name='worker-a', region='west', labels=['linux'], capacity=3)
-    row = api('servers', dict(original, host='localhost', user='demo'), admin, 201)
+    draft = dict(original, host='localhost', user='demo')
+    row = call('servers', draft, 201)
+    assert row['port'] == 22 and row['role'] == 'worker' and row['status'] == 'pending'
+    assert call('servers')['items'] == [row] and 'permissions' not in row
+    check_remote_actions(call, spec, row['id'], admin, alice)
+    assert call('servers', draft, 409)['error'] == 'server_name_taken'
+    assert call('servers/identity', dict(host='unused.invalid', name=row['name'], port=22), 409)['error'] == 'server_name_taken'
+    check_server_permissions(call, directory, admin, alice, row['id'])
     path = 'servers/' + row['id'] + '/settings'
     changed = dict(name='worker-b', region='east', labels=['gpu', 'linux'], capacity=2)
     request = dict(expected=original, settings=changed)
@@ -461,6 +614,55 @@ def check_audit(call, directory, admin):
     print('Audit: immutable rows, live roles, metadata only, client isolation, legacy data and bounded cursor OK')
 
 
+def check_vault(call, spec, alice, key, extra_secrets):
+    schema = spec['components']['schemas']['KeyInput']
+    variant, = [item for item in schema['oneOf'] if 'private_key' in item['properties']]
+    assert all(variant['properties'][field]['writeOnly'] for field in ('private_key', 'passphrase'))
+    assert all(item['additionalProperties'] is False for item in schema['oneOf'])
+    assert call('ssh-keys', token=alice) == {'enabled': True, 'items': []}
+    call('ssh-keys', token=fixture['STATIC'], status=403)
+    generate = dict(method='generate', title='machine')
+    call('ssh-keys', generate, 403, token=fixture['STATIC'])
+    api('ssh-keys', dict(generate, private_key='extra'), alice, 422)
+    api('ssh-keys', dict(method='import', title='missing'), alice, 422)
+    call('ssh-keys', dict(generate, title='  '), 400, token=alice)
+    generated = call('ssh-keys', generate, 201, token=alice)
+    assert generated['public_key'].startswith('ssh-ed25519 ')
+    call('ssh-keys', generate, 409, token=alice)
+    assert call('ssh-keys', token=alice)['items'] == [generated]
+    assert not call('ssh-keys')['items']
+    remove = 'ssh-keys/' + generated['id'] + '/remove'
+    with closing(sqlite3.connect(key.parent / 'jewel.db')) as db:
+        db.execute("""CREATE TRIGGER fail_vault BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind' LIKE 'ssh.key.%'
+                      BEGIN SELECT RAISE(ABORT,'test'); END""")
+        try:
+            api('ssh-keys', dict(generate, title='rollback'), alice, 500)
+            api(remove, token=alice, status=500, method='POST')
+            assert call('ssh-keys', token=alice)['items'] == [generated]
+        finally:
+            db.execute('DROP TRIGGER fail_vault')
+    call(remove, status=403, method='POST', token=fixture['STATIC'])
+    assert call(remove, status=404, method='POST')['error'] == 'ssh_key_missing'
+    assert call(remove, token=alice, method='POST') == {'removed': True}
+    call(remove, status=404, method='POST', token=alice)
+    private = key.read_text()
+    extra_secrets.append(private.splitlines()[-3])
+    imported = call('ssh-keys', dict(method='import', title='machine', private_key=private, passphrase=None), 201)
+    assert set(imported) == set(generated) == {'id', 'title', 'fingerprint', 'public_key', 'created_at'}
+    assert imported['public_key'].split() == key.with_suffix('.pub').read_text().split()[:2]
+    assert call('ssh-keys')['items'] == [imported]
+    call('ssh-keys', dict(method='import', title='other', private_key=private), 409)
+    call('ssh-keys/' + imported['id'] + '/remove', method='POST')
+    assert not call('ssh-keys')['items']
+    with closing(sqlite3.connect(key.parent / 'jewel.db')) as db:
+        events = [json.loads(row[0]) for row in db.execute(
+            "SELECT event FROM audit_log WHERE event->>'$.kind' LIKE 'ssh.key.%' ORDER BY id")]
+        assert all(set(ev) == {'actor', 'kind', 'key_id'} for ev in events)
+        assert [(ev['kind'], ev['key_id']) for ev in events] == [
+            (kind, row['id']) for row in (generated, imported) for kind in ('ssh.key.add', 'ssh.key.remove')]
+    print('SSH vault: ownership, import, generation, audit rollback and redaction OK')
+
+
 def exercise(spec, directory, admin, extra_secrets):
     api('openapi.json', status=401)
     assert api('openapi.json', token=admin) == spec
@@ -511,12 +713,22 @@ def exercise(spec, directory, admin, extra_secrets):
     invite = call('admin/members', dict(username='alice'), 201)
     alice = call('auth/login', dict(username='alice', password=invite['initial_password']), token=None)['token']
     api('openapi.json', token=alice, status=403)
+    call('ssh-keys', token=alice, status=403)
     alice_password = secrets.token_hex(20)
     call('auth/change-password', dict(username='alice', password=alice_password), token=alice)
     assert api('openapi.json', token=alice) == spec
     api('admin/audit/search', {}, alice, 403)
     for token, status in ((None, 401), (alice, 403), (fixture['STATIC'], 403)):
         api('admin/usage', token=token, status=status)
+        call('admin/storage', token=token, status=status)
+    volume = call('admin/storage')
+    assert volume.keys() == {'reserve_bytes', 'disk_available_bytes', 'disk_total_bytes'}
+    assert volume['reserve_bytes'] == 1 << 30 and 0 <= volume['disk_available_bytes'] <= volume['disk_total_bytes']
+    storage = root.evolve(schema=spec['components']['schemas']['DataVolume'])
+    assert storage.is_valid(dict(volume, disk_available_bytes=None, disk_total_bytes=None))
+    assert not storage.is_valid(dict(volume, reserve_bytes=0))
+    for key in volume:
+        assert not storage.is_valid({k: v for k, v in volume.items() if k != key})
     empty = call('admin/usage')
     assert len(empty['days']) == 30 and not any(day['requests'] for day in empty['days'])
     assert not empty['models'] and not empty['repositories']
@@ -543,7 +755,11 @@ def exercise(spec, directory, admin, extra_secrets):
         call(hooks, dict(url=url, events=['pr']), 400)
     api(hooks, token=fixture['STATIC'], status=403)
     api(hooks, token=alice, status=403)
+    key = directory / 'contract-key'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True, timeout=10)
+    check_vault(call, spec, alice, key, extra_secrets)
     call('auth/logout', method='POST', token=alice, status=204)
+    call('ssh-keys', token=alice, status=401)
     api('openapi.json', token=alice, status=401)
     target = 'https://hooks.invalid/' + secrets.token_hex(24)
     subscription = dict(url=target, events=['pr', 'review', 'deploy', 'push', 'run'])
@@ -559,8 +775,6 @@ def exercise(spec, directory, admin, extra_secrets):
     call(action, dict(action='resume'), 409)
     api(action, dict(action='remove'), fixture['STATIC'], 403)
 
-    key = directory / 'contract-key'
-    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True, timeout=10)
     call('git-keys', dict(title='key', public_key=key.with_suffix('.pub').read_text().strip()), 201)
     call('git-keys/' + call('git-keys')['items'][0]['id'] + '/remove', method='POST', status=204)
     for endpoint, grant in [('git-tokens', dict(title='pull', writable=False)),
@@ -764,7 +978,7 @@ def exercise(spec, directory, admin, extra_secrets):
         assert call(custom+'commits')['head'] == call(custom+'commits?ref_name='+reference)['head'] == oid
         assert call(custom+'branches', dict(name='topic'), 201)['object_id'] == oid
         assert call('pull-requests', dict(project, repository=name, source_branch='topic'), 201)['target_branch'] == default
-    for route, size, method in [(code + 'search', 8192, 'POST'), (code + 'tags', 32768, 'POST'),
+    for route, size, method in [('ssh-keys', 128 * 1024, 'POST'), (code + 'search', 8192, 'POST'), (code + 'tags', 32768, 'POST'),
                                 (code + 'new-file', 8192, 'POST'), (members, 4096, 'POST'),
                                  (prefix + '/visibility', 4096, 'POST'), (hooks, 4096, 'POST'),
                                 (pr, 640 * 1024, 'PATCH'), (pr + '/merge', 4096, 'POST')]:
@@ -788,16 +1002,24 @@ def exercise(spec, directory, admin, extra_secrets):
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])
             assert schema.is_valid({}) and not schema.is_valid(None)
-    check_server_settings(call, directory, admin, fresh)
+    check_enrollment(call, spec, admin, fresh, extra_secrets)
+    check_server_settings(call, directory, admin, fresh, spec)
     check_creation(directory, admin, fresh, invite['user']['id'])
     check_audit(call, directory, admin)
-    assert len(seen) == len(routes), {op['operationId'] for op in routes.values()} - seen
+    ids = {op['operationId'] for op in routes.values()}
+    assert len(ids) == len(routes)
+    compose = {spec['paths']['/api/v1/servers/{id}/' + name]['post']['operationId'] for name in REMOTE}
+    assert ids - seen == compose, ids - seen
     print(f"OpenAPI {spec['openapi']}: {len(spec['paths'])} paths, {len(seen)} live operations, "
-          f"{len(spec['components']['schemas'])} schemas; CLI/HTTP, roles, body limits and revisions OK")
+          f"{len(compose)} remote denials (success requires Compose), {len(spec['components']['schemas'])} schemas; "
+          "CLI/HTTP, roles, body limits and revisions OK")
 
 
 if __name__ == '__main__':
     contract = export()
     extra_secrets = []
-    with fixture['instance'](extra_secrets=extra_secrets) as (directory, admin, _):
-        exercise(contract, directory, admin, extra_secrets)
+    with tempfile.TemporaryDirectory() as tmp:
+        host = Path(tmp) / 'host'
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', host], check=True, timeout=10)
+        with fixture['instance'](git_host_key=host, extra_secrets=extra_secrets) as (directory, admin, _):
+            exercise(contract, directory, admin, extra_secrets)

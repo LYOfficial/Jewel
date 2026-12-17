@@ -901,8 +901,28 @@ imports a private key (with its passphrase if encrypted) or generates an
 Ed25519 pair. Copy the public key to the target account's `~/.ssh/authorized_keys`
 before using a newly generated pair. The same vault is in personal settings;
 the separate Git SSH listener is only for cloning and pushing repositories.
+If the vault fails to load, retry in place. A lost save or removal receipt
+triggers a list refresh, never an automatic second write. Check the name and
+full fingerprint before retrying. Switching to password login or closing the
+form cancels the browser request but cannot undo a committed change. If the
+selected key was removed, select a key again from the refreshed list.
 Sign in once. The browser then requests a
 capability check. Only ready nodes run work.
+
+An enrollment requires a signed-in human superadmin through commit. If the
+session expires, the administrator loses this role or the chosen vault key is
+removed, registration is refused. Re-importing a key creates a new ID. Once
+remote editing starts, disconnecting the browser leaves the controller to
+finish registration or remove just the new public key over the original SSH
+connection. Avoid restarting the controller during this step.
+
+For a lost response or 502 `server_registration_unknown`, refresh the pool
+and check `server.enrolled` in the audit log before retrying. When database
+commit cannot be ruled out, the controller leaves the key in place. If there
+is no registration, check the controller warning for the server ID and
+inspect the matching account's `authorized_keys` with the host administrator.
+Confirm the key is unused before removing it. A 404 `ssh_key_missing` requires
+selecting a current vault key.
 
 **Edit server** lets a host manager or superadmin rename a server or adjust
 region, scheduling labels and concurrency. Changes apply to subsequent
@@ -910,6 +930,12 @@ scheduling decisions. A lower limit must cover running jobs and reserved
 agent and evaluation slots. Save compares all four original values and records
 `server.edited` in the same transaction. To change the SSH endpoint, account
 or role, remove and re-enroll the host under the trust rules below.
+
+In **Server permissions**, select a member and review each right separately.
+Changes to a member's permissions by another manager can make your form stale.
+After a conflict or unconfirmed save, the panel reloads the roster and clears
+the selection. Select the member again to verify their rights before saving or
+revoking. A failed roster read can be retried without resending the change.
 
 An initial SSH exit status 127 leaves the server pending. Choose **Install node**;
 checking for updates before installation returns 409 `node_not_installed`.
@@ -929,6 +955,11 @@ the capability check can still fail; check the final status before scheduling.
 A 502 `node_upload_incomplete` means the
 candidate failed transfer or verification. After `node_transfer_interrupted`
 the outcome is uncertain: check capabilities and the installed digest first.
+The browser allows 45 seconds for the read-only digest comparison. If the
+architecture or either digest is invalid, it hides the update action. Repeat
+the comparison rather than entering a digest by hand. If the final receipt
+reports lost access after admission, use a manager session to verify the
+installed version before retrying.
 
 Enrollment and key rotation require `flock`, `awk`, GNU `find`, `sed` and
 coreutils on the SSH host. Jewel locks the `.ssh` directory, checks ownership
@@ -961,6 +992,18 @@ changes; reconcile credentials before resuming after a restore.
 confirmation returns 409. Monitor `jewel_servers_key_rotations_pending` and
 inspect `server.rotate_key` transitions and `server.key_edit` authorizations
 in the audit log. No automatic retry runs after an interruption.
+
+The browser waits up to 15 seconds for a key preview, 150 seconds for rotation
+and 60 seconds for removal. A preview with invalid fingerprints, an inconsistent
+phase or an invalid archive count cannot be confirmed. If the write times out
+or the returned fingerprints do not match, refresh the server pool and request
+a new preview. A missing response does not establish that the old key still works.
+
+If sign-out, session expiry or an access change interrupts rotation or removal,
+sign in again with sufficient rights and repeat the preview. The last committed
+phase is retained. A 403 alone cannot tell you whether an earlier remote edit
+succeeded. For node updates, check both digests; for Docker operations, refresh
+the resource inventory before considering another action.
 
 **Details → Check before removing server** is available to a signed-in human
 superadmin for a pinned server with a dedicated key. Finish any key rotation,

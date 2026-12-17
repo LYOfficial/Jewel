@@ -2809,6 +2809,13 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     assert {n['state'] for n in alerts(user) if n['unread']} == {'cleanup_error', 'artifact_full', 'cache_high'}
     assert all(n['unread'] for n in alerts(admin))
+    refresh = page.get_by_role('main').get_by_role('button', name=m['refresh'], exact=True)
+    page.route(base + '/api/v1/servers', lambda r: r.fulfill(json={'items': [None]}), times=1)
+    refresh.click()
+    expect(page.get_by_text(m['couldNotLoadDataTryAgain'])).to_be_visible()
+    expect(page.get_by_role('meter')).to_have_count(0)
+    refresh.click()
+    expect(page.get_by_role('meter')).to_have_attribute('aria-valuenow', '0')
     page.set_viewport_size(dict(width=1440, height=900))
     page.get_by_role('main').get_by_role('link', name=m['serverPool'], exact=True).click()
     expect(page.get_by_role('meter')).to_have_attribute('aria-valuenow', '0')
@@ -3109,6 +3116,15 @@ def check_workflow_values(directory, page, admin, user, repo, extra_secrets):
         assert refreshed.value.headers['cache-control'] == 'no-store'
         assert refreshed.value.json()['reserve_bytes'] == 2**30
         expect(volume).to_contain_text('MiB')
+        invalid = [dict(reserve_bytes='1024'), dict(disk_total_bytes=None),
+                   dict(disk_available_bytes=2, disk_total_bytes=1)][index]
+        corrupt = dict(refreshed.value.json(), **invalid)
+        page.route(refreshed.value.url, lambda r, _request, data=corrupt: r.fulfill(json=data), times=1)
+        volume.get_by_role('button', name=messages['refresh'], exact=True).click()
+        expect(volume.get_by_role('alert')).to_have_text(messages['couldNotLoadDataTryAgain'])
+        expect(volume.get_by_role('meter')).to_have_count(0)
+        volume.get_by_role('button', name=messages['refresh'], exact=True).click()
+        expect(volume.get_by_role('meter')).to_be_visible()
         panel = page.get_by_role('region', name=messages['workflowValues'])
         panel.get_by_label(messages['scope'], exact=True).select_option(scope)
         expect(panel).to_contain_text(messages['workflowValuesEmpty'])
@@ -3235,6 +3251,65 @@ def check_git_tokens(member, base, repository, user, manager):
     expect(remove).to_have_count(0)
     assert not api('git-tokens', token=user)['items']
     print('Personal Git tokens: mobile, three locales, one-time display, owner isolation, cancel and revoke OK')
+
+
+def check_server_reads(page, base, admin, host, card):
+    endpoint = base + '/api/v1/servers'
+    data = api('servers', token=admin)['items']
+    row = next(s for s in data if s['id'] == host)
+    invalid = [dict(items=[row, row]), dict(items=[dict(row, labels='{}')]),
+               dict(items=[dict(row, node_upload=dict(received=10, total=9, updating=True, elapsed_seconds=1))])]
+    for locale, bad in zip(('en', 'zh-TW', 'zh-CN'), invalid, strict=True):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        page.route(endpoint, lambda r, _request, data=bad: r.fulfill(json=data), times=1)
+        with page.expect_response(endpoint):
+            page.evaluate('window.dispatchEvent(new Event("online"))')
+        alert = page.get_by_role('alert').filter(has_text=messages['serverRefreshFailed'])
+        expect(alert).to_be_visible()
+        expect(card.get_by_role('button', name=messages['editServer'])).to_be_enabled()
+        expect(card.get_by_role('progressbar')).to_have_count(0)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        with page.expect_response(endpoint) as result:
+            alert.get_by_role('button', name=messages['retry']).click()
+        assert result.value.status == 200 and result.value.request.method == 'GET'
+        expect(alert).to_have_count(0)
+
+    path = 'servers/' + host + '/probe-history'
+    url = base + '/api/v1/' + path
+    history = api(path, token=admin)
+    latest = history['items'][0]
+    assert len(history['items']) == 4
+    region = card.get_by_role('region', name=m['probeHistory'])
+    for index, bad in enumerate(({}, dict(history, interval_seconds=-1), dict(history, items=[latest, latest]),
+                                 dict(history, items=history['items'][::-1]),
+                                 dict(history, items=[dict(latest, checked_at='invalid')]),
+                                 dict(history, items=[dict(latest, error={})]), dict(history, items=[None]),
+                                 dict(history, items=[dict(latest, build_cache=dict(bytes=4, idle_bytes=5))]),
+                                 dict(history, items=[dict(latest, build_cache=dict(unknown=True, bytes=4))]),
+                                 dict(history, items=[dict(latest, artifact_quota=dict(limit_bytes=8, used_bytes=-1))]),
+                                 dict(history, items=[dict(latest, workspace_cleanup='unknown')]),
+                                 dict(history, items=[dict(latest, id=i) for i in range(97, 0, -1)]))):
+        page.route(url, lambda r, _request, data=bad: r.fulfill(json=data), times=1)
+        with page.expect_response(url):
+            if index:
+                region.get_by_role('button', name=m['retry']).click()
+            else:
+                card.get_by_role('button', name=m['details'], exact=True).click()
+        expect(region.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+        expect(region.get_by_role('listitem')).to_have_count(0)
+        expect(card.get_by_role('button', name=m['checkServerKey'])).to_be_enabled()
+    late = []
+    page.route(url, lambda r: late.append(r), times=1)
+    with page.expect_request(url):
+        region.get_by_role('button', name=m['retry']).click()
+    expect(card.get_by_text(m['loadingHistory'])).to_be_visible()
+    card.get_by_role('button', name=m['collapse'], exact=True).click()
+    card.get_by_role('button', name=m['details'], exact=True).click()
+    expect(region.get_by_role('listitem')).to_have_count(3)
+    late[0].fulfill(json=dict(history, items=[]))
+    expect(region.get_by_text(m['probeSummary'].format(4, 0))).to_be_visible()
+    print('Server reads: stale summary retained, scoped retry, invalid samples and late response isolation OK')
 
 
 def exercise(directory, admin, password, browser, extra_secrets):
@@ -3508,13 +3583,46 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(deploy_card.get_by_text('lost-receipt', exact=False)).to_be_visible()
     assert api(deploy_path, dict(expected=changed, settings=original), admin, method='PUT') == original
     print('Trilingual server edits, name conflict, delegated management and concurrent change protection OK')
-    page.get_by_role('button', name=m['serverPermissions']).first.click()
-    selector = page.get_by_label(m['grantMember'])
+    endpoint = base + '/api/v1/' + permissions
+    page.route(endpoint, lambda route: route.fulfill(json=dict(users=[], items=[{}])), times=1)
+    card.get_by_role('button', name=m['serverPermissions']).click()
+    expect(card.get_by_text(m['couldNotLoadDataTryAgain'])).to_be_visible()
+    card.get_by_role('button', name=m['retry'], exact=True).click()
+    selector = card.get_by_label(m['grantMember'])
     selector.select_option(alice)
-    if page.get_by_label(m['grantUse']).count() == 0:
-        page.get_by_role('button', name=m['serverPermissions']).first.click()
-        page.get_by_role('button', name=m['serverPermissions']).last.click()
-        selector.select_option(alice)
+    save_rights = card.get_by_role('button', name=m['saveChanges'], exact=True)
+    expect(save_rights).to_be_disabled()
+    api(permissions, grant(alice, operate=True), manager)
+    card.get_by_label(m['grantUse']).check()
+    with page.expect_response(lambda r: r.url == endpoint and r.request.method == 'PUT') as conflict:
+        save_rights.click()
+    assert conflict.value.status == 409
+    assert conflict.value.request.post_data_json == dict(expected=grant(alice), grant=grant(alice, can_use=True))
+    expect(selector).to_have_value('')
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        expect(card.get_by_text(messages['grantChanged'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    selector.select_option(alice)
+    expect(card.get_by_label(m['grantOperate'])).to_be_checked()
+    expect(card.get_by_label(m['grantUse'])).not_to_be_checked()
+
+    def lose_grant(route):
+        assert route.request.method == 'PUT'
+        assert route.request.post_data_json == dict(expected=grant(alice, operate=True), grant=grant(alice))
+        assert route.fetch().status == 200
+        route.fulfill(status=200, json=grant(bob_id))
+
+    page.route(endpoint, lose_grant, times=1)
+    with page.expect_response(lambda r: r.url == endpoint and r.request.method == 'GET'):
+        card.get_by_role('button', name=m['revokeServer']).click()
+    expect(card.get_by_text(m['grantReceiptUnknown'], exact=True)).to_be_visible()
+    expect(selector).to_have_value('')
+    selector.select_option(alice)
+    expect(card.get_by_label(m['grantOperate'])).not_to_be_checked()
+    expect(card.get_by_role('button', name=m['revokeServer'])).to_have_count(0)
+    print('Host grants: malformed list recovery, competing manager, translated conflict and mismatched revoke receipt OK')
     page.get_by_label(m['grantUse']).check()
     page.get_by_role('button', name=m['saveChanges'], exact=True).click()
     expect(page.get_by_text(m['grantSaved'])).to_be_visible()
@@ -3524,6 +3632,20 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(member.get_by_text(m['rightUse'], exact=True)).to_be_visible()
     expect(member.get_by_role('button', name=m['serverPermissions'])).to_have_count(0)
     expect(member.get_by_role('button', name=m['editServer'])).to_have_count(0)
+    # Keep the same server visible while removing and restoring management.
+    # An old dialog must not be resurrected by a later poll.
+    for manage in (True, False, True, False):
+        api(permissions, grant(alice, can_use=True, manage=manage), admin)
+        with member.expect_response(base + '/api/v1/servers'):
+            member.evaluate('window.dispatchEvent(new Event("online"))')
+        button = member.get_by_role('button', name=m['editServer'])
+        expect(button).to_have_count(int(manage))
+        expect(member.get_by_role('dialog')).to_have_count(0)
+        if manage:
+            button.click()
+            region = member.get_by_role('dialog').get_by_label(m['region'], exact=True)
+            expect(region).to_have_value('west')
+            region.fill('discarded')
     # Use the same granted worker with an old, malformed or verified probe.
     view = member.context.new_page()
     view.set_viewport_size(dict(width=360, height=760))
@@ -3713,7 +3835,8 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(placement.get_by_text(m['releaseNoProbe'])).to_be_visible()
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute('INSERT INTO server_probes(server_id,last_probe) VALUES(?,?)',
-                   (target, json.dumps(dict(node=dict(git=True, git_build=1), link=dict(rtt_us=200000, bytes_per_second=10000)))))
+                   (target, json.dumps(dict(node=dict(os='linux', arch='x86_64', git=True, git_build=1),
+                                            link=dict(rtt_us=200000, bytes_per_second=10000)))))
     git_preview = api(preview_path, git_request, admin)
     assert git_preview['expected'] == dict(pin, transport='git-build') and git_preview['archive_bytes'] == plan['archive_bytes']
     git_estimate = git_preview['estimate']
@@ -3865,8 +3988,9 @@ def exercise(directory, admin, password, browser, extra_secrets):
 
     # No legacy key is configured in this disposable instance. A failed check
     # must persist a localized diagnostic without trying to log in to a host.
+    host_key = 'SHA256:' + 'D' * 42 + 'A'
     host = api('servers', dict(name='legacy', role='worker', host='localhost', user='demo',
-               host_key_confirmed=True, host_key_fingerprint='SHA256:fixture'), admin, 201)['id']
+               host_key_confirmed=True, host_key_fingerprint=host_key), admin, 201)['id']
     page.goto(base + '/#/servers')
     page.reload()
     card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='legacy', exact=True))
@@ -3874,6 +3998,14 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(card.get_by_role('button', name=m['installNode'])).to_be_enabled()
     snapshot = api('bootstrap', token=admin)
     machine = next(s for s in snapshot['servers'] if s['id'] == host)
+    broken = dict(snapshot, servers=[dict(machine, labels='{}')])
+    page.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=broken), times=1)
+    page.reload()
+    alert = page.get_by_role('alert').filter(has_text=m['couldNotLoadDataTryAgain'])
+    expect(alert).to_be_visible()
+    expect(card).to_have_count(0)
+    alert.get_by_role('button', name=m['refresh']).click()
+    expect(card.get_by_text(m['nodeFirstInstall'])).to_be_visible()
     machine['node_upload'] = dict(updating=False, received=262144, total=1048576, elapsed_seconds=39)
     page.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=snapshot))
     page.reload()
@@ -3897,7 +4029,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     page.reload()
     expect(card.get_by_role('progressbar')).to_have_count(0)
     expect(card.get_by_text(m['nodeFirstInstall'])).to_have_count(0)
-    card.get_by_role('button', name=m['details'], exact=True).click()
+    check_server_reads(page, base, admin, host, card)
     region = card.locator('section')
     expect(region.get_by_role('listitem')).to_have_count(3)
     region.get_by_role('button', name=m['allProbes'].format(4)).click()
@@ -3913,6 +4045,14 @@ def exercise(directory, admin, password, browser, extra_secrets):
     hashes = dict(installed_sha256='a' * 64, bundled_sha256='b' * 64)
     calls = []
     refusal = (409, 'node_update_changed')
+    apply = card.get_by_role('button', name=m['applyNodeUpdate'])
+    for invalid in (hashes, dict(hashes, arch='other'), dict(hashes, arch='x86_64', installed_sha256='a' * 63),
+                    dict(hashes, arch='aarch64', bundled_sha256=['b' * 64])):
+        page.route(url, lambda route, _request, body=invalid: route.fulfill(json=body), times=1)
+        with page.expect_response(url):
+            card.get_by_role('button', name=m['checkNodeUpdate']).click()
+        expect(card.get_by_role('alert')).to_have_text(m['errors']['node_check_invalid'])
+        expect(apply).to_have_count(0)
 
     def update_response(route):
         calls.append(route.request.post_data_json)
@@ -3926,6 +4066,11 @@ def exercise(directory, admin, password, browser, extra_secrets):
                 route.fulfill(status=504, body='Gateway Timeout')
             elif refusal[0] == 202:
                 route.fulfill(status=202, body='\n\n{"status":200,"body":')
+            elif refusal[0] == 200:
+                route.fulfill(status=202, json=dict(status=200, body=dict(server=dict(id=host, status='ready'),
+                                                                         node=dict(os='linux', arch='aarch64', version='1'))))
+            elif refusal[0] == 403:
+                route.fulfill(status=202, json=dict(status=403, body=dict(error='forbidden')))
             else:
                 route.fulfill(status=202, json=dict(status=refusal[0], body=dict(error=refusal[1])))
 
@@ -3934,7 +4079,6 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(card.get_by_text(hashes['installed_sha256'])).to_be_visible()
     expect(card.get_by_text(hashes['bundled_sha256'])).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    apply = card.get_by_role('button', name=m['applyNodeUpdate'])
     page.once('dialog', lambda dialog: dialog.dismiss())
     apply.click()
     assert calls == [dict(action='check')]
@@ -3945,7 +4089,8 @@ def exercise(directory, admin, password, browser, extra_secrets):
     assert calls == [dict(action='check'), dict(action='apply', confirm=True, **hashes)]
     for refusal in ((507, 'node_storage_full'), (502, 'node_update_rolled_back'), (409, 'node_update_inspection'),
                     (502, 'node_transfer_interrupted'), (502, 'node_upload_incomplete'),
-                    (504, 'node_receipt_unknown'), (202, 'node_receipt_unknown')):
+                    (504, 'node_receipt_unknown'), (202, 'node_receipt_unknown'),
+                    (200, 'node_receipt_unknown'), (403, 'node_receipt_denied')):
         card.get_by_role('button', name=m['checkNodeUpdate']).click()
         page.once('dialog', lambda dialog: dialog.accept())
         apply.click()
@@ -3958,9 +4103,33 @@ def exercise(directory, admin, password, browser, extra_secrets):
     print('Mobile node comparison, cancel, confirmation, stale state, storage, rollback and inspection OK')
     key_url = base + '/api/v1/servers/' + host + '/key-rotation'
     check_key = card.get_by_role('button', name=m['checkServerKey'])
-    check_key.click()
+    waiting = []
+    page.route(key_url, lambda route: waiting.append(route), times=1)
+    with page.expect_request(key_url):
+        check_key.click()
+    expect(card.get_by_role('button', name=m['collapse'], exact=True)).to_be_disabled()
+    waiting[0].continue_()
+    expect(card.get_by_role('button', name=m['collapse'], exact=True)).to_be_enabled()
     expect(card.get_by_role('alert')).to_have_text(m['errors']['rotation_unavailable'])
-    fingerprints = dict(previous='SHA256:' + 'A' * 43, next='SHA256:' + 'B' * 43)
+    fingerprints = dict(previous='SHA256:' + 'A' * 43, next='SHA256:' + 'B' * 42 + 'A')
+    rotate = card.get_by_role('button', name=m['rotateKey'])
+    resume = card.get_by_role('button', name=m['resumeRotation'])
+
+    def invalid_check(endpoint, button, invalid, absent):
+        page.route(endpoint, lambda route: route.fulfill(json=invalid), times=1)
+        with page.expect_response(endpoint) as response:
+            button.click()
+        assert response.value.request.post_data_json == dict(action='check')
+        expect(button).to_be_enabled()
+        expect(card.get_by_role('alert')).to_have_text(m['errors']['key_check_invalid'])
+        for locator in absent:
+            expect(locator).to_have_count(0)
+
+    for invalid in (dict(phase='unknown', **fingerprints), dict(phase='completed', **fingerprints),
+                    dict(phase='ready', **fingerprints), dict(phase='staging', previous=host_key, next=None),
+                    dict(phase='retiring', previous=host_key, next=host_key),
+                    dict(phase='ready', previous=[host_key], next=None)):
+        invalid_check(key_url, check_key, invalid, [rotate, resume, card.get_by_text(m['rotationDone'])])
     phase = 'ready'
     rotations = []
 
@@ -3976,7 +4145,6 @@ def exercise(directory, admin, password, browser, extra_secrets):
 
     page.route(key_url, key_response)
     check_key.click()
-    rotate = card.get_by_role('button', name=m['rotateKey'])
     page.once('dialog', lambda dialog: dialog.dismiss())
     rotate.click()
     assert rotations == [dict(action='check')]
@@ -3994,8 +4162,28 @@ def exercise(directory, admin, password, browser, extra_secrets):
             expect(card.get_by_text(messages[message], exact=True)).to_be_visible()
             expect(card.get_by_text(fingerprints['next'], exact=True)).to_be_visible()
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    for response, code in [(dict(json=dict(phase='completed', previous=host_key, next=fingerprints['next'])),
+                            'key_receipt_unknown'),
+                           (dict(json=dict(phase='completed', previous=fingerprints['previous'], next=host_key)),
+                            'key_receipt_unknown'),
+                           (dict(status=504, body='Gateway Timeout'), 'key_receipt_unknown'),
+                           (dict(status=403, json=dict(error='forbidden')), 'key_receipt_denied')]:
+        page.route(key_url, lambda route, _request, data=response: route.fulfill(**data), times=1)
+        page.once('dialog', lambda dialog: dialog.accept())
+        with page.expect_response(key_url) as sent:
+            resume.click()
+        assert sent.value.request.post_data_json == dict(action='apply', confirm=True, **fingerprints)
+        for locale in ('en', 'zh-TW', 'zh-CN'):
+            page.locator('select:has(option[value="zh-TW"])').select_option(locale)
+            messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+            expect(card.get_by_role('alert')).to_have_text(messages['errors'][code])
+            expect(resume).to_have_count(0)
+            expect(card.get_by_text(messages['rotationDone'])).to_have_count(0)
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        check_key.click()
+        expect(resume).to_be_enabled()
     page.once('dialog', lambda dialog: dialog.accept())
-    card.get_by_role('button', name=m['resumeRotation']).click()
+    resume.click()
     expect(card.get_by_text(m['rotationDone'])).to_be_visible()
     expect(card.get_by_role('button', name=m['resumeRotation'])).to_have_count(0)
     assert rotations[-1] == dict(action='apply', confirm=True, **fingerprints)
@@ -4006,7 +4194,12 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check = card.get_by_role('button', name=m['offboardCheck'])
     check.click()
     expect(card.get_by_role('alert')).to_have_text(m['errors']['revoke_unavailable'])
-    preview = dict(host_key='SHA256:fixture', key='SHA256:' + 'C' * 43, pending=False, archives=2)
+    preview = dict(host_key=host_key, key='SHA256:' + 'C' * 42 + 'A', pending=False, archives=2)
+    confirm = card.get_by_role('button', name=m['offboardConfirm'])
+    field = card.get_by_label(m['offboardType'].format('legacy'))
+    for invalid in (dict(key=host_key), dict(key='SHA256:short'), dict(key=[preview['key']]), dict(pending=0),
+                    dict(archives=-1), dict(archives='2'), dict(archives=2**53)):
+        invalid_check(revoke_url, check, dict(preview, **invalid), [field, confirm])
     requests = []
 
     def removal_response(route):
@@ -4020,8 +4213,6 @@ def exercise(directory, admin, password, browser, extra_secrets):
 
     page.route(revoke_url, removal_response)
     check.click()
-    confirm = card.get_by_role('button', name=m['offboardConfirm'])
-    field = card.get_by_label(m['offboardType'].format('legacy'))
     field.fill('Legacy')
     expect(confirm).to_be_disabled()
     card.get_by_role('button', name=m['cancel'], exact=True).click()
@@ -4039,6 +4230,16 @@ def exercise(directory, admin, password, browser, extra_secrets):
         confirm.click()
     expect(card.get_by_role('alert')).to_have_text(m['errors']['revoke_inspect'])
     assert requests[-1] == dict(action='apply', confirm=True, expected=preview)
+    check.click()
+    field.fill('legacy')
+    page.route(revoke_url, lambda route: route.fulfill(json=dict(phase='revoked', key=host_key)), times=1)
+    with page.expect_response(base + '/api/v1/bootstrap'):
+        confirm.click()
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['key_receipt_unknown'])
+    expect(field).to_have_count(0)
+    expect(confirm).to_have_count(0)
+    expect(check).to_be_enabled()
+    assert requests[-1] == dict(action='check')
     snapshot = api('bootstrap', token=admin)
     machine = next(s for s in snapshot['servers'] if s['id'] == host)
     machine['status'] = 'revoking'

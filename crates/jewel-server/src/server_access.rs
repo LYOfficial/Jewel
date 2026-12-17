@@ -311,12 +311,14 @@ pub(super) struct Member {
 pub(super) async fn invite(
     State(store): State<Store>,
     auth: Session,
+    headers: HeaderMap,
     Json(request): Json<Member>,
 ) -> Response {
-    let Some(actor) = auth else {
-        return store_error(StoreError::Forbidden);
+    let session = match admin(&auth, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    match store.create_member(&actor, &request.username).await {
+    match store.create_member(session, &request.username).await {
         Ok((user, password)) => (
             StatusCode::CREATED,
             [(header::CACHE_CONTROL, "no-store")],
@@ -335,32 +337,76 @@ pub(super) async fn invite(
     }
 }
 
-pub(super) async fn list(
+/// Read the host grants and eligible human accounts in one snapshot.
+#[utoipa::path(get, path = "/api/v1/servers/{id}/permissions", tag = "Servers",
+    responses((status = 200, body = jewel_store::ServerPermissions),
+              (status = 404, description = "No active delegable server")))]
+pub(super) async fn permissions(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: Session,
-) -> Result<Json<serde_json::Value>, Response> {
-    let actor = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
-    let items = store
-        .server_grants(&id, &actor)
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let roster = store
+        .server_grants(&id, member_session(&auth, &headers)?)
         .await
         .map_err(store_error)?;
-    let users = store.grant_candidates().await.map_err(store_error)?;
-    Ok(Json(json!({"items":items,"users":users})))
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(roster)).into_response())
 }
 
-pub(super) async fn save(
+/// Unconditional replacement for existing clients. Prefer PUT after reading grants.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/permissions", tag = "Servers", request_body = ServerGrant,
+    responses((status = 200, body = ServerGrant), (status = 400, description = "Invalid server role"),
+        (status = 404, description = "Unknown server or member"), (status = 413, description = "Body exceeds 4096 bytes"),
+        (status = 422, description = "Invalid grant fields")))]
+pub(super) async fn replace_grant(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: Session,
+    headers: HeaderMap,
     Json(grant): Json<ServerGrant>,
 ) -> Result<Json<ServerGrant>, Response> {
-    let actor = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
     store
-        .set_server_grant(&id, &actor, &grant)
+        .set_server_grant(&id, member_session(&auth, &headers)?, &grant, None)
         .await
         .map_err(store_error)?;
     Ok(Json(grant))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GrantChange {
+    expected: ServerGrant,
+    grant: ServerGrant,
+}
+
+/// Compare all four rights for one member before replacing them. All false means absent.
+#[utoipa::path(put, path = "/api/v1/servers/{id}/permissions", tag = "Servers", request_body = GrantChange,
+    responses((status = 200, body = ServerGrant), (status = 400, description = "Invalid server role"),
+        (status = 404, description = "Unknown server or member"), (status = 409, description = "server_grant_changed"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid grant fields")))]
+pub(super) async fn update_grant(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(change): Json<GrantChange>,
+) -> Result<Json<ServerGrant>, Response> {
+    store
+        .set_server_grant(
+            &id,
+            member_session(&auth, &headers)?,
+            &change.grant,
+            Some(&change.expected),
+        )
+        .await
+        .map_err(|e| match e {
+            StoreError::InvalidTransition(code) => {
+                (StatusCode::CONFLICT, Json(json!({"error":code}))).into_response()
+            }
+            other => store_error(other),
+        })?;
+    Ok(Json(change.grant))
 }
 
 // Static automation retains its existing job routes. Server administration

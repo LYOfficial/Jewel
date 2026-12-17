@@ -23,18 +23,32 @@ automation token. The document is identical across roles. Access to the
 document does not grant access to the operations it describes.
 
 The Forge subset covers password sessions, identities, organization and
-repository membership, visibility, Git keys and tokens, code browsing and
+repository membership, visibility, Git keys and tokens, the personal SSH vault,
+server listing, SSH identity discovery, registration, settings, permissions,
+probes and history, node installation and updates, managed key rotation,
+offboarding, control-plane storage, the Docker action envelope, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
-including OAuth, Git transport, live events, job execution, server management
+including OAuth, Git transport, live events, job execution
 and delivery, are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document and exercise each documented operation against a disposable instance.
+document, exercise the local operations and check denial paths for six remote
+operations. For the latter's successful requests and responses, install
+`jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
+on a Linux Compose host. CI runs both suites. The Compose checks use the live
+document from the same instance as the SSH and Docker operations. They validate
+both direct and streamed receipts, including a rejected second installation.
+
+`key-rotation`, `revoke`, `install-node`, `node-update` and `docker` accept up to
+4096 bytes of JSON each. `probe` requires no body. For installation and update
+apply, `X-Jewel-Node-Receipt: 1` requests HTTP 202 after admission. Read through
+the leading whitespace to the final `{status,body}`. Only an inner status of 200
+with a probe receipt indicates success. Check the installed digest if disconnected.
 
 ### Repository webhooks
 
@@ -203,7 +217,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/auth/change-password` | `{username,password}` with current session. Members retain their username. On success, other sessions are revoked. Password work at capacity: 429 and `Retry-After`. |
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Available during initial password rotation. |
 | POST | `/api/v1/admin/members` | Superadmin session: `{username}` creates a personal login. Returns 201 `{user,initial_password}` once, with `Cache-Control: no-store`. Occupied namespace: 409. |
-| GET | `/api/v1/admin/storage` | Human superadmin session only, `no-store`. Current data volume: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are `null`; no host path is returned. |
+| GET | `/api/v1/admin/storage` | Human superadmin session only, rechecked after measurement, `no-store`. All three fields are required: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are both `null`; the reserve is a positive whole number of MiB expressed in bytes. No host path is returned. |
 | POST | `/api/v1/audit` | Append a `client.submitted` event; the supplied JSON is nested under `payload` |
 | POST | `/api/v1/admin/audit/search` | Human superadmin session: `{q?,before?}` → `{items,next}`. Metadata only, newest first, at most 25 records. |
 | GET | `/api/v1/admin/usage` | Human superadmin session: `{days,repositories,models}`. Current UTC day and 29 previous days of model gateway usage. |
@@ -291,13 +305,14 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/jobs/{id}/execute` | Execute an eligible manual Job in its worker sandbox; secrets and custom working directories are denied |
 | GET/POST | `/api/v1/admin/workflow-values/{scope}` | Signed-in human superadmin only. `scope` is `instance`, `organization:<id>` or `repository:<id>`. GET returns `{items}` containing only `{scope,kind,name,revision,updated_at}`. POST `{kind:"secret" or "variable",name,value,expected_revision?}` returns the new metadata. Omit the revision to create; supply the current revision to replace. Names match `[A-Z_][A-Z0-9_]{0,63}` except `JEWEL_*`; values are 1–4096 UTF-8 bytes without NUL, CR or LF. Up to 128 entries per scope, unique by kind and name. Duplicate, limit or stale revision: 409. |
 | POST | `/api/v1/admin/workflow-values/{scope}/{revision}/remove` | Same session requirement. Delete the exact revision in this scope; returns `{removed:true}` or 409 if stale. No plaintext read endpoint. |
-| GET/POST | `/api/v1/ssh-keys` | Personal session only. List `{items,enabled}` or save `{method:"generate",title}` / `{method:"import",title,private_key,passphrase?}`. Returns only ID, title, fingerprint, public key and creation time. Up to 32 distinct keys per user. |
+| GET/POST | `/api/v1/ssh-keys` | Personal human session only. List `{items,enabled}` or save `{method:"generate",title}` / `{method:"import",title,private_key,passphrase?}`. POST accepts at most 128 KiB, no extra fields; private key and passphrase are write-only (65536 and 4096 bytes). Returns only ID, title, fingerprint, public key and creation time. Up to 32 distinct keys per user. |
 | POST | `/api/v1/ssh-keys/{id}/remove` | Remove your own key from the vault. Other owners' IDs return 404. |
 | POST | `/api/v1/servers/identity` | `{host,port,name?}` → `{fingerprint}` from SSH key exchange, without user authentication on the node. An optional enrollment name is validated before connecting; a live or revoking name returns 409 `server_name_taken`. This check does not reserve a name. Compare the fingerprint with a trusted source. |
-| GET/POST | `/api/v1/servers/{id}/permissions` | Superadmin or host manager. GET returns `{users,items}`; POST replaces `{user_id,manage,operate,can_use,deploy}` with all four booleans required. All false removes the grant. |
+| GET/PUT/POST | `/api/v1/servers/{id}/permissions` | Human superadmin or host manager. GET returns `{users,items}`. PUT compares and replaces one member's grant with `{expected,grant}`. POST replaces a grant unconditionally for existing clients. Both writes are limited to 4096 bytes. |
 | PUT | `/api/v1/servers/{id}/settings` | Human superadmin or host manager. Send `{expected,settings}` with all four fields `{name,region,labels,capacity}` in each object. Decode the server row's `labels` JSON string to a string array. Returns the saved settings. 16 KiB maximum. SSH identity and role cannot be changed. 409 `server_name_taken`, `server_capacity_busy` or `server_settings_changed` (stale fields, removal or key rotation). Capacity 1–1024, exactly 1 on deployment targets. |
 | GET/POST | `/api/v1/servers` | List or register a server. For managed enrollment include `name,host,port,user,role` (`worker`, `deploy` or `trusted`), `host_key_confirmed:true`, `host_key_fingerprint` and `login` (`{method:"password",password}`, `{method:"saved_key",key_id}` from the caller's vault, or one-time `{method:"private_key",private_key,passphrase?}`). Returns 201 after dedicated key verification. An existing name, including a removal in progress, returns 409 `server_name_taken`. Host identity change or violation of trusted host isolation also returns 409. Omitting `login` selects legacy file-key registration for `worker` and `deploy` only. `trusted` requires a signed-in human superadmin, permits no delegated grants and cannot be specified as a job runner or deployment target. |
 | POST | `/api/v1/servers/{id}/revoke` | Human superadmin only. [Check and confirm removal](OPERATIONS.md#enroll-an-ssh-server). Only `phase:"revoked"` releases the name. Registering again creates a fresh ID and managed key, without copying permissions, probes or deployment bindings. Historical IDs and trust boundaries survive removal. |
+| POST | `/api/v1/servers/{id}/key-rotation` | Human superadmin or manager. `{"action":"check"}` returns `{phase,previous,next}`. Confirm with `{action:"apply",confirm:true,previous,next}` from the current preview. Recheck fingerprints before resuming an interrupted rotation. |
 | POST | `/api/v1/servers/{id}/probe` | Superadmin, manager or operator. Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). Server lists and bootstrap include `last_probe: {node,link}` and UTC `probed_at`, both null until first success. A missing node (exit 127) returns 502 with `status: pending` before the first success, `degraded` thereafter. Resource fields `parallelism`, `memory_total_bytes`, `disk_available_bytes`, `user_namespace` and `systemd_user` may be null. 409 for missing confirmation or changed identity; 429 when a check or installation is in progress or all slots are busy. |
 | GET | `/api/v1/servers/{id}/probe-history` | Same permissions as probing. Returns `{interval_seconds,items}` with up to 96 checks newest first; interval 0 means manual only. Each item includes `id`, `checked_at` (UTC), `automatic`, `status`, and nullable `error`, `rtt_us`, `bytes_per_second`, `disk_available_bytes`. No raw SSH output. For the latest workspace sweep see `last_probe.node.workspace_cleanup`: `{removed,errors,pressure}` or `{failed:true}`. Only `worker` and `trusted` probes with `workspace_gc:1` request a sweep; the `workspace.gc` node RPC accepts only `{}`. |
 | POST | `/api/v1/servers/{id}/install-node` | Superadmin or host manager; `{"confirm":true}` installs the [matching Linux node](OPERATIONS.md#enroll-an-ssh-server) as the SSH account and checks capabilities. The pinned session determines x86_64 or aarch64. No client-supplied architecture, file, URL or command. Returns the probe response, 409 for an existing path, busy directory, changed host identity or ambiguous staging evidence (`node_update_inspection`), 422 for an unsupported platform or incompatible program, 429 when both upload slots are busy, 502 for failed SSH authentication (`probe_credentials`), interrupted transfer (`node_transfer_interrupted`) or a rejected upload length or digest (`node_upload_incomplete`), 503 for a missing or invalid local executable, or 507 `node_storage_full` if the 1 GiB reserve cannot be verified before or after upload. |
@@ -333,6 +348,26 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
 
+### SSH enrollment and uncertain responses
+
+`POST /api/v1/servers/identity` accepts up to 4096 bytes. Registration and
+`POST /api/v1/ssh-keys` each accept up to 128 KiB of JSON. These requests
+reject unknown fields. JSON extraction errors return `invalid_ssh_request`
+without quoting input: 400 for malformed JSON, 413 for an oversized body,
+415 for an unsupported media type, 422 for invalid fields. Only **omitting**
+`login` selects legacy file-key registration. Explicit `null` returns 422.
+The server list returns `labels` as a JSON-encoded string, while registration
+and settings take an array. Delegated entries include `permissions` with the
+member ID and all four Boolean rights.
+
+`POST /api/v1/servers` requires a current human superadmin session. Managed
+enrollment admits eight concurrent attempts per process (429 when busy).
+Jewel verifies the original session and any selected vault key again when
+registering the server. A missing or replaced key returns 404 `ssh_key_missing`.
+After the first remote edit starts, client disconnect does not cancel commit
+or cleanup. If the outcome is unclear (including 502 `server_registration_unknown`),
+check the server list, audit and host before submitting another request.
+
 ### Long-running node installation and updates
 
 For `install-node` and `node-update` with `action:apply`, send `X-Jewel-Node-Receipt: 1`
@@ -343,6 +378,15 @@ Only the completed object reports the final status and the normal response body.
 Pre-admission errors, `action:check` and requests without the header retain their
 original HTTP responses. A dropped connection does not cancel an admitted upload;
 check the installed digest and probe again before retrying. A busy host returns 429.
+
+Jewel verifies the original human session and current management rights after
+the SSH checks and before upload admission. If access is lost before admission,
+the request can return 403 without uploading. If access is lost **after**
+admission, the final receipt can report 403 even though installation succeeded.
+Use a fresh authorized session to check the digest before any further write.
+The web client requires an `x86_64` or `aarch64` comparison and two full
+lowercase SHA-256 digests. A different architecture in the update receipt
+requires a new check, even if the enclosed status is 200.
 
 While an admitted upload is active, `GET /api/v1/servers` and the `servers`
 array in `/api/v1/bootstrap` include `node_upload` for the host manager and
@@ -478,6 +522,15 @@ Personal owners and instance superadmins can POST `{visibility,expected_revision
 `private` removes the baseline read grant. Both `internal` and `public` allow all signed-in human members to browse and clone code, including history. Neither allows anonymous access. Direct grants and organization roles continue to apply.
 
 ### Server permissions
+
+Read the roster before editing. Each grant is `{user_id,manage,operate,can_use,deploy}`;
+all four booleans are required. Use the same member ID in `expected` and
+`grant`. All false means no existing grant in `expected`, or removal in
+`grant`. The controller checks the original session, current manager rights and
+the member's four stored flags in the write transaction. A different snapshot
+returns 409 `server_grant_changed`. Changes for other members do not conflict.
+Read the roster again after a conflict or uncertain response; do not replay a
+write automatically. This comparison checks current values, not edit history.
 
 After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns readable repositories, personal tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
 

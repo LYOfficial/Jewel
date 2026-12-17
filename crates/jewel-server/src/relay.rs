@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 pub type Rate = Option<NonZeroU32>;
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[schema(as = ProbeLink)]
 pub struct Link {
     pub rtt_us: u64,
     pub bytes_per_second: u64,

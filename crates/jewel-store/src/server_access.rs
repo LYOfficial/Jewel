@@ -67,7 +67,9 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(
+    Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct ServerGrant {
     pub user_id: String,
@@ -75,6 +77,70 @@ pub struct ServerGrant {
     pub operate: bool,
     pub can_use: bool,
     pub deploy: bool,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ServerPermissions {
+    pub items: Vec<ServerGrant>,
+    pub users: Vec<UserRecord>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ServerAccess {
+    Manage,
+    Operate,
+    Probe,
+}
+
+// The middleware snapshot may predate a session revocation or demotion.
+async fn authority(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &str,
+    server: &str,
+    access: ServerAccess,
+) -> Result<(String, bool), StoreError> {
+    let actor = super::human_session(tx, session, false).await?;
+    let (admin, manage, operate): (bool, bool, bool) = sqlx::query_as(
+        "SELECT u.is_superadmin, coalesce(g.manage,0), coalesce(g.operate,0) FROM users u
+         LEFT JOIN servers s ON s.id=? AND s.role!='trusted' AND s.status NOT IN ('revoking','revoked')
+         LEFT JOIN server_grants g ON g.server_id=s.id AND g.user_id=u.id WHERE u.id=?",
+    )
+    .bind(server)
+    .bind(&actor)
+    .fetch_one(&mut **tx)
+    .await?;
+    let delegated = match access {
+        ServerAccess::Manage => manage,
+        ServerAccess::Operate => operate,
+        ServerAccess::Probe => manage || operate,
+    };
+    if !admin && !delegated {
+        return Err(StoreError::Forbidden);
+    }
+    Ok((actor, admin))
+}
+
+pub(super) async fn manager(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &str,
+    server: &str,
+) -> Result<(String, bool), StoreError> {
+    authority(tx, session, server, ServerAccess::Manage).await
+}
+
+pub(super) async fn pinned_host(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    server: &ServerRecord,
+) -> Result<(), StoreError> {
+    let matched: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM servers s
+        WHERE s.id=? AND s.host=? AND s.port=? AND s.user=? AND s.role=? AND s.host_key_confirmed=1 AND s.status NOT IN ('revoking','revoked')
+        AND s.host_key_fingerprint=? AND s.host_key_fingerprint<>'')")
+        .bind(&server.id).bind(&server.host).bind(server.port).bind(&server.user)
+        .bind(&server.role).bind(&server.host_key_fingerprint).fetch_one(&mut **tx).await?;
+    if !matched {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
@@ -109,6 +175,38 @@ pub(super) async fn check_run_server(
 }
 
 impl Store {
+    pub async fn check_server_access(
+        &self,
+        session: &str,
+        id: &str,
+        access: ServerAccess,
+    ) -> Result<String, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let (actor, _) = authority(&mut tx, session, id, access).await?;
+        tx.commit().await?;
+        Ok(actor)
+    }
+
+    /// Admission and its audit share a write snapshot. Never hold the writer
+    /// across SSH, and never let another login for the same actor substitute.
+    pub async fn admit_server_action(
+        &self,
+        session: &str,
+        server: &ServerRecord,
+        access: ServerAccess,
+        event: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        authority(&mut tx, session, &server.id, access).await?;
+        pinned_host(&mut tx, server).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
+            .bind(event)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Compare the editable fields only. Probes can change while a form is open;
     /// SSH identity and trust domain stay bound to the original enrollment.
     pub async fn edit_server(
@@ -117,24 +215,8 @@ impl Store {
         id: &str,
         change: ServerSettingsChange,
     ) -> Result<ServerSettings, StoreError> {
-        let actor = super::audit_actor();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let allowed: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM auth_sessions s
-            JOIN users u ON u.id=s.user_id JOIN auth_accounts a ON a.user_id=u.id
-            WHERE s.token_hash=? AND s.expires_at>CURRENT_TIMESTAMP AND u.id=?
-            AND u.kind='human' AND NOT a.must_change_password AND (u.is_superadmin OR EXISTS(
-                SELECT 1 FROM server_grants g JOIN servers h ON h.id=g.server_id
-                WHERE h.id=? AND h.role!='trusted' AND g.user_id=u.id AND g.manage)))",
-        )
-        .bind(super::hash_token(session))
-        .bind(&actor)
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !allowed {
-            return Err(StoreError::Forbidden);
-        }
+        let (actor, _) = manager(&mut tx, session, id).await?;
         let row: ServerRecord = sqlx::query_as(
             "SELECT s.*, NULL AS last_probe, NULL AS probed_at FROM servers s WHERE s.id=?",
         )
@@ -207,12 +289,9 @@ impl Store {
 
     pub async fn create_member(
         &self,
-        actor: &AuthUserRecord,
+        session: &str,
         username: &str,
     ) -> Result<(UserRecord, String), StoreError> {
-        if !actor.is_superadmin || actor.must_change_password {
-            return Err(StoreError::Forbidden);
-        }
         super::validate_name(username, "username")?;
         if username.len() < 3 {
             return Err(StoreError::InvalidValue("username".into()));
@@ -221,6 +300,7 @@ impl Store {
         let password = super::random_token(24);
         let hash = self.password_work(&password, super::hash_password).await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = super::admin_session(&mut tx, session).await?;
         // Never assign an existing repository namespace to a new login.
         let result = sqlx::query(
             "INSERT OR IGNORE INTO users(id,username,display_name,kind) SELECT ?,?,?,'human'
@@ -246,17 +326,12 @@ impl Store {
             .await?;
         sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
             .bind(
-                serde_json::json!({"kind":"member.created","actor":actor.user.id,"user_id":id})
-                    .to_string(),
+                serde_json::json!({"kind":"member.created","actor":actor,"user_id":id}).to_string(),
             )
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
         Ok((self.user(&id).await?, password))
-    }
-
-    pub async fn grant_candidates(&self) -> Result<Vec<UserRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT u.* FROM users u JOIN auth_accounts a ON a.user_id=u.id WHERE NOT u.is_superadmin AND u.kind='human' ORDER BY u.username").fetch_all(&self.pool).await?)
     }
 
     pub async fn visible_runs(
@@ -410,34 +485,47 @@ impl Store {
     pub async fn server_grants(
         &self,
         server: &str,
-        actor: &AuthUserRecord,
-    ) -> Result<Vec<ServerGrant>, StoreError> {
-        if !actor.is_superadmin && !self.server_grant(server, &actor.user.id).await?.manage {
-            return Err(StoreError::Forbidden);
+        session: &str,
+    ) -> Result<ServerPermissions, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        manager(&mut tx, session, server).await?;
+        if sqlx::query("SELECT 1 FROM servers WHERE id=? AND status NOT IN ('revoking','revoked') AND role!='trusted'")
+            .bind(server).fetch_optional(&mut *tx).await?.is_none() {
+            return Err(StoreError::NotFound);
         }
-        Ok(
+        let items =
             sqlx::query_as("SELECT * FROM server_grants WHERE server_id=? ORDER BY user_id")
                 .bind(server)
-                .fetch_all(&self.pool)
-                .await?,
-        )
+                .fetch_all(&mut *tx)
+                .await?;
+        let users = sqlx::query_as("SELECT u.* FROM users u JOIN auth_accounts a ON a.user_id=u.id WHERE NOT u.is_superadmin AND u.kind='human' ORDER BY u.username")
+            .fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(ServerPermissions { items, users })
     }
 
     pub async fn set_server_grant(
         &self,
         server: &str,
-        actor: &AuthUserRecord,
+        session: &str,
         grant: &ServerGrant,
+        expected: Option<&ServerGrant>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (actor, admin) = manager(&mut tx, session, server).await?;
         let user = &grant.user_id;
-        if !actor.is_superadmin {
-            let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM server_grants WHERE server_id=? AND user_id=? AND manage)
-                AND NOT EXISTS(SELECT 1 FROM server_grants WHERE server_id=? AND user_id=? AND manage)")
-                .bind(server).bind(&actor.user.id).bind(server).bind(user).fetch_one(&mut *tx).await?;
-            if !allowed || grant.manage || user == &actor.user.id {
-                return Err(StoreError::Forbidden);
-            }
+        let old: ServerGrant =
+            sqlx::query_as("SELECT * FROM server_grants WHERE server_id=? AND user_id=?")
+                .bind(server)
+                .bind(user)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or_else(|| ServerGrant {
+                    user_id: user.clone(),
+                    ..Default::default()
+                });
+        if !admin && (old.manage || grant.manage || user == &actor) {
+            return Err(StoreError::Forbidden);
         }
         let role:String=sqlx::query_scalar("SELECT s.role FROM servers s JOIN users u ON u.id=? AND u.kind='human' AND NOT u.is_superadmin JOIN auth_accounts a ON a.user_id=u.id WHERE s.id=? AND s.status NOT IN ('revoking','revoked')")
             .bind(user).bind(server).fetch_optional(&mut *tx).await?.ok_or(StoreError::NotFound)?;
@@ -446,6 +534,9 @@ impl Store {
         }
         if (grant.can_use && role != "worker") || (grant.deploy && role != "deploy") {
             return Err(StoreError::InvalidValue("server role".into()));
+        }
+        if expected.is_some_and(|value| value != &old) {
+            return Err(StoreError::InvalidTransition("server_grant_changed".into()));
         }
         if grant.manage || grant.operate || grant.can_use || grant.deploy {
             sqlx::query("INSERT INTO server_grants(server_id,user_id,manage,operate,can_use,deploy) VALUES(?,?,?,?,?,?)
@@ -500,7 +591,7 @@ impl Store {
             }
         }
         if !grant.deploy {
-            Self::revoke_releases(&mut tx, server, user, &actor.user.id).await?;
+            Self::revoke_releases(&mut tx, server, user, &actor).await?;
             sqlx::query(
                 "DELETE FROM run_releases WHERE server_id=? AND delegated_by=? AND phase='bound'",
             )
@@ -509,7 +600,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query("INSERT INTO audit_log(event) VALUES(?)").bind(serde_json::json!({"kind":"server.grant","actor":actor.user.id,"server_id":server,"grant":grant}).to_string()).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES(?)").bind(serde_json::json!({"kind":"server.grant","actor":actor,"server_id":server,"grant":grant}).to_string()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

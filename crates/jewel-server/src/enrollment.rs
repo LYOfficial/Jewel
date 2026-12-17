@@ -5,14 +5,18 @@ use russh::keys::{self, ssh_key::LineEnding, Algorithm, PrivateKey};
 use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = EnrollmentLogin)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Login {
     Password {
+        #[schema(write_only)]
         password: String,
     },
     PrivateKey {
+        #[schema(write_only)]
         private_key: String,
+        #[schema(write_only)]
         passphrase: Option<String>,
     },
     SavedKey {
@@ -20,44 +24,61 @@ pub(super) enum Login {
     },
 }
 
-type Session = Option<axum::Extension<jewel_store::AuthUserRecord>>;
-
-fn owner(auth: &Session) -> Option<&str> {
-    auth.as_ref()
-        .filter(|a| a.user.kind == "human" && !a.must_change_password)
-        .map(|a| a.user.id.as_str())
+#[derive(Serialize, utoipa::ToSchema)]
+struct KeyVault {
+    items: Vec<jewel_store::PersonalKey>,
+    enabled: bool,
 }
 
-pub(super) async fn list_keys(State(store): State<Store>, auth: Session) -> Response {
-    let Some(user) = owner(&auth) else {
+#[derive(Serialize, utoipa::ToSchema)]
+struct KeyRemoval {
+    removed: bool,
+}
+
+/// List public metadata for the current human's SSH bootstrap keys.
+#[utoipa::path(get, path = "/api/v1/ssh-keys", tag = "SSH vault",
+    responses((status = 200, body = KeyVault)))]
+pub(super) async fn list_keys(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(session) = server_access::member_session(&auth, &headers) else {
         return error(StatusCode::FORBIDDEN, "ssh_key_session");
     };
-    match store.personal_keys(user).await {
+    match store.personal_keys(session).await {
         Ok(items) => (
             [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"items":items,"enabled":configured_master_key().is_ok()})),
+            Json(KeyVault {
+                items,
+                enabled: configured_master_key().is_ok(),
+            }),
         )
             .into_response(),
         Err(e) => store_error(e),
     }
 }
 
+/// Remove a bootstrap key without affecting independently enrolled hosts.
+#[utoipa::path(post, path = "/api/v1/ssh-keys/{id}/remove", tag = "SSH vault",
+    responses((status = 200, body = KeyRemoval), (status = 404, description = "No such key in this vault")))]
 pub(super) async fn remove_key(
     State(store): State<Store>,
-    auth: Session,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(user) = owner(&auth) else {
+    let Ok(session) = server_access::member_session(&auth, &headers) else {
         return error(StatusCode::FORBIDDEN, "ssh_key_session");
     };
-    match store.remove_personal_key(user, &id).await {
-        Ok(()) => Json(json!({"removed":true})).into_response(),
+    match store.remove_personal_key(session, &id).await {
+        Ok(()) => Json(KeyRemoval { removed: true }).into_response(),
         Err(StoreError::NotFound) => error(StatusCode::NOT_FOUND, "ssh_key_missing"),
         Err(e) => store_error(e),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum KeyInput {
     Generate {
@@ -65,7 +86,11 @@ pub(super) enum KeyInput {
     },
     Import {
         title: String,
+        /// Up to 65536 bytes. Never returned.
+        #[schema(write_only)]
         private_key: String,
+        /// Up to 4096 bytes. Used only to unlock the imported key.
+        #[schema(write_only)]
         passphrase: Option<String>,
     },
 }
@@ -94,13 +119,24 @@ async fn parse_key(text: String, phrase: Option<String>) -> Result<PrivateKey, R
     .ok_or_else(invalid)
 }
 
+/// Generate an Ed25519 key or import a private key into the caller's encrypted vault.
+#[utoipa::path(post, path = "/api/v1/ssh-keys", tag = "SSH vault", request_body = KeyInput,
+    responses((status = 201, body = jewel_store::PersonalKey), (status = 400, description = "Invalid title or key"),
+        (status = 409, description = "Duplicate title, fingerprint or 32-key limit"),
+        (status = 413, description = "Body exceeds 128 KiB"), (status = 422, description = "Invalid request fields"),
+        (status = 429, description = "Key parser busy"), (status = 503, description = "Master key unavailable")))]
 pub(super) async fn save_key(
     State(store): State<Store>,
-    auth: Session,
-    Json(input): Json<KeyInput>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    body: Result<Json<KeyInput>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let Some(user) = owner(&auth) else {
+    let Ok(session) = server_access::member_session(&auth, &headers) else {
         return error(StatusCode::FORBIDDEN, "ssh_key_session");
+    };
+    let Json(input) = match body {
+        Ok(input) => input,
+        Err(e) => return invalid_body(e),
     };
     let Ok(master) = configured_master_key() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "ssh_key_master");
@@ -137,7 +173,7 @@ pub(super) async fn save_key(
         .fingerprint(keys::HashAlg::Sha256)
         .to_string();
     match store
-        .save_personal_key(user, title, &fp, &public, secret.as_bytes(), &master)
+        .save_personal_key(session, title, &fp, &public, secret.as_bytes(), &master)
         .await
     {
         Ok(row) => (
@@ -151,31 +187,47 @@ pub(super) async fn save_key(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ServerIdentityRequest)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Target {
     host: String,
+    #[schema(minimum = 1, maximum = 65535)]
     port: u16,
+    /// Also check name availability. Does not reserve the name.
     name: Option<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct ServerIdentity {
+    fingerprint: String,
 }
 
 fn error(status: StatusCode, text: &str) -> Response {
     (status, Json(json!({"error": text}))).into_response()
 }
 
-#[derive(Deserialize)]
+// Serde diagnostics can quote a supplied secret, including an invalid enum
+// tag or a misplaced field name. Retain the extractor status only.
+pub(super) fn invalid_body(rejection: axum::extract::rejection::JsonRejection) -> Response {
+    error(rejection.status(), "invalid_ssh_request")
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InstallNode {
     confirm: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
 pub(super) enum UpdateNode {
     Check {},
     Apply {
         confirm: bool,
+        #[schema(pattern = "^[0-9a-f]{64}$")]
         installed_sha256: String,
+        #[schema(pattern = "^[0-9a-f]{64}$")]
         bundled_sha256: String,
     },
 }
@@ -236,40 +288,100 @@ fn install_error(error: SshClientError) -> (StatusCode, &'static str) {
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct NodeComparison {
+    #[schema(pattern = "^(x86_64|aarch64)$")]
+    arch: &'static str,
+    #[schema(pattern = "^[0-9a-f]{64}$")]
+    installed_sha256: String,
+    #[schema(pattern = "^[0-9a-f]{64}$")]
+    bundled_sha256: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum NodeUpdateResult {
+    Checked(NodeComparison),
+    Updated(Box<probes::ProbeReceipt>),
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum NodeReceipt {
+    Success {
+        #[schema(minimum = 200, maximum = 200)]
+        status: u16,
+        body: Box<probes::ProbeReceipt>,
+    },
+    Failure {
+        #[schema(minimum = 400, maximum = 599)]
+        status: u16,
+        body: NodeFailure,
+    },
+}
+
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+struct NodeFailure {
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+}
+
+/// Install on a pinned server as a manager. HTTP 202 means admitted, not installed.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/install-node", tag = "Servers", request_body = InstallNode,
+    params(("X-Jewel-Node-Receipt" = Option<String>, Header, description = "Set to 1 to receive a streamed JSON receipt after admission")),
+    responses((status = 200, body = probes::ProbeReceipt),
+        (status = 202, body = NodeReceipt, description = "Leading whitespace then one final JSON object; check its status"),
+        (status = 400, description = "Confirmation or host pin required"), (status = 404, description = "Unknown server"),
+        (status = 409, description = "Existing file, host changed or inspection required"), (status = 413, description = "Body exceeds 4096 bytes"),
+        (status = 422, description = "Invalid request or incompatible node"), (status = 429, description = "Host or installer busy"),
+        (status = 502, description = "Connection, upload or probe failed"), (status = 503, description = "No matching binary"),
+        (status = 507, description = "Insufficient storage")))]
 pub(super) async fn install_node(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
     headers: HeaderMap,
     Json(request): Json<InstallNode>,
 ) -> Response {
-    publish_node(store, id, auth, request.confirm, None, headers).await
+    publish_node(store, id, request.confirm, None, headers).await
 }
 
+/// Compare installed and bundled binaries as a manager, or confirm both hashes for replacement.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/node-update", tag = "Servers", request_body = UpdateNode,
+    params(("X-Jewel-Node-Receipt" = Option<String>, Header, description = "Set to 1 for streamed apply receipts. Check always returns directly.")),
+    responses((status = 200, body = NodeUpdateResult),
+        (status = 202, body = NodeReceipt, description = "Apply admitted. Read the final JSON status after any leading whitespace"),
+        (status = 400, description = "Confirmation or host pin required"), (status = 404, description = "Unknown server"),
+        (status = 409, description = "Missing node, stale hashes, host changed or inspection required"), (status = 413, description = "Body exceeds 4096 bytes"),
+        (status = 422, description = "Invalid request or incompatible node"), (status = 429, description = "Host or installer busy"),
+        (status = 502, description = "Connection, upload or probe failed, or update rolled back"), (status = 503, description = "No matching binary"),
+        (status = 507, description = "Insufficient storage")))]
 pub(super) async fn update_node(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
     headers: HeaderMap,
     Json(request): Json<UpdateNode>,
 ) -> Response {
     let confirmed = !matches!(request, UpdateNode::Apply { confirm: false, .. });
-    publish_node(store, id, auth, confirmed, Some(request), headers).await
+    publish_node(store, id, confirmed, Some(request), headers).await
 }
 
 // Once admitted, finish the bounded SSH operation and its audit even if a
 // proxy drops the request. The task owns both the host guard and upload slot.
 async fn node_receipt(
     headers: HeaderMap,
-    operation: impl Future<Output = Response> + Send + 'static,
+    operation: impl Future<Output = Result<probes::ProbeReceipt, Response>> + Send + 'static,
 ) -> Response {
     let task = tokio::spawn(operation);
     let result = async move {
         task.await
-            .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "node_transfer_interrupted"))
+            .unwrap_or_else(|_| Err(error(StatusCode::BAD_GATEWAY, "node_transfer_interrupted")))
     };
     if headers.get("x-jewel-node-receipt").is_none_or(|v| v != "1") {
-        return result.await;
+        return match result.await {
+            Ok(body) => Json(NodeUpdateResult::Updated(Box::new(body))).into_response(),
+            Err(response) => response,
+        };
     }
     // Leading JSON whitespace keeps the upstream read timeout alive. The
     // original status travels inside the receipt since headers are sent early.
@@ -284,15 +396,25 @@ async fn node_receipt(
                 _ = tick.tick() => { let _ = tx.try_send(Ok("\n".into())); }
             }
         };
-        let status = response.status().as_u16();
-        let Ok(bytes) = to_bytes(response.into_body(), 1024 * 1024).await else {
-            return;
+        let receipt = match response {
+            Ok(body) => NodeReceipt::Success {
+                status: 200,
+                body: Box::new(body),
+            },
+            Err(response) => {
+                let status = response.status().as_u16();
+                let Ok(bytes) = to_bytes(response.into_body(), 1024 * 1024).await else {
+                    return;
+                };
+                let Ok(body) = serde_json::from_slice(&bytes) else {
+                    return;
+                };
+                NodeReceipt::Failure { status, body }
+            }
         };
-        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return;
-        };
-        let receipt = json!({"status": status, "body": body});
-        let _ = tx.send(Ok(receipt.to_string().into())).await;
+        if let Ok(bytes) = serde_json::to_vec(&receipt) {
+            let _ = tx.send(Ok(bytes.into())).await;
+        }
     });
     (
         StatusCode::ACCEPTED,
@@ -310,12 +432,21 @@ async fn node_receipt(
 async fn publish_node(
     store: Store,
     id: String,
-    auth: jewel_store::AuthUserRecord,
     confirmed: bool,
     update: Option<UpdateNode>,
     headers: HeaderMap,
 ) -> Response {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let Some(token) = bearer_token(&headers) else {
+        return store_error(StoreError::Forbidden);
+    };
+    let actor = match store
+        .check_server_access(token, &id, ServerAccess::Manage)
+        .await
+    {
+        Ok(actor) => actor,
+        Err(e) => return store_error(e),
+    };
     let row = match store.server(&id).await {
         Ok(row) => row,
         Err(e) => return store_error(e),
@@ -342,7 +473,7 @@ async fn publish_node(
         Some(UpdateNode::Apply { .. }) => "server.update_node",
     };
     let server_id = id.clone();
-    let actor = auth.user.id.clone();
+    let operator = actor.clone();
     let audit =
         move |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
             json!({"event":event, "server_id":server_id, "previous_sha256":previous,
@@ -350,7 +481,12 @@ async fn publish_node(
             .to_string()
         };
     if let Err(e) = store
-        .append_audit(&audit("checking_platform", None, None, None))
+        .admit_server_action(
+            token,
+            &row,
+            ServerAccess::Manage,
+            &audit("checking_platform", None, None, None),
+        )
         .await
     {
         return store_error(e);
@@ -401,10 +537,21 @@ async fn publish_node(
         let checked = |code| audit(code, Some(arch.name()), Some(&digest), Some(&installed));
         match request {
             UpdateNode::Check {} => {
-                if let Err(e) = store.append_audit(&checked("checked")).await {
+                if let Err(e) = store
+                    .admit_server_action(token, &row, ServerAccess::Manage, &checked("checked"))
+                    .await
+                {
+                    if matches!(e, StoreError::Forbidden) {
+                        let _ = store.append_audit(&checked("forbidden")).await;
+                    }
                     return store_error(e);
                 }
-                return Json(json!({"arch":arch.name(), "installed_sha256":installed, "bundled_sha256":digest})).into_response();
+                return Json(NodeUpdateResult::Checked(NodeComparison {
+                    arch: arch.name(),
+                    installed_sha256: installed,
+                    bundled_sha256: digest,
+                }))
+                .into_response();
             }
             UpdateNode::Apply {
                 installed_sha256,
@@ -425,52 +572,71 @@ async fn publish_node(
     } else {
         None
     };
-    if !auth.is_superadmin {
-        match store.server_grant(&id, &auth.user.id).await {
-            Ok(grant) if grant.manage => (),
-            _ => return store_error(StoreError::Forbidden),
+    // Commit admission after the slow SSH reads. There is no await between
+    // this commit and spawning the bounded upload that owns the guard.
+    let record = |outcome: &str| {
+        audit(
+            outcome,
+            Some(arch.name()),
+            Some(&digest),
+            previous.as_deref(),
+        )
+    };
+    if let Err(e) = store
+        .admit_server_action(token, &row, ServerAccess::Manage, &record("started"))
+        .await
+    {
+        if matches!(e, StoreError::Forbidden) {
+            let _ = store.append_audit(&record("forbidden")).await;
         }
+        return store_error(e);
     }
-    node_receipt(headers, async move {
-        let _slot = slot;
-        let record = |outcome: &str| {
-            audit(
-                outcome,
-                Some(arch.name()),
-                Some(&digest),
-                previous.as_deref(),
-            )
-        };
-        if let Err(e) = store.append_audit(&record("started")).await {
-            return store_error(e);
-        }
-        let total = binary.len();
-        guard.uploading(previous.is_some(), total);
-        let (status, code) = match installer
-            .install_with_progress(&digest, binary, previous.as_deref(), |received| {
-                guard.received(received)
-            })
-            .await
-        {
-            Ok(()) if previous.is_some() => (StatusCode::OK, "updated"),
-            Ok(()) => (StatusCode::OK, "installed"),
-            Err(e @ SshClientError::RemoteExit(74)) => {
-                tracing::warn!(server_id=%id, "node startup check failed");
-                install_error(e)
+    let token = token.to_owned();
+    node_receipt(
+        headers,
+        jewel_store::with_request_actor(operator.clone(), async move {
+            let _slot = slot;
+            let total = binary.len();
+            guard.uploading(previous.is_some(), total);
+            let (status, code) = match installer
+                .install_with_progress(&digest, binary, previous.as_deref(), |received| {
+                    guard.received(received)
+                })
+                .await
+            {
+                Ok(()) if previous.is_some() => (StatusCode::OK, "updated"),
+                Ok(()) => (StatusCode::OK, "installed"),
+                Err(e @ SshClientError::RemoteExit(74)) => {
+                    tracing::warn!(server_id=%id, "node startup check failed");
+                    install_error(e)
+                }
+                Err(e) => install_error(e),
+            };
+            if let Err(e) = store
+                .append_audit(&audit(
+                    code,
+                    Some(arch.name()),
+                    Some(&digest),
+                    previous.as_deref(),
+                ))
+                .await
+            {
+                return Err(store_error(e));
             }
-            Err(e) => install_error(e),
-        };
-        if let Err(e) = store.append_audit(&record(code)).await {
-            return store_error(e);
-        }
-        if status != StatusCode::OK {
-            return error(status, code);
-        }
-        guard.received(total);
-        probes::run(&store, guard, Some(&auth.user.id))
-            .await
-            .unwrap_or_else(store_error)
-    })
+            if status != StatusCode::OK {
+                return Err(error(status, code));
+            }
+            guard.received(total);
+            let result = probes::run(&store, guard, Some(&operator)).await;
+            if let Err(e) = store
+                .check_server_access(&token, &id, ServerAccess::Manage)
+                .await
+            {
+                return Err(store_error(e));
+            }
+            result
+        }),
+    )
     .await
 }
 
@@ -483,17 +649,42 @@ fn valid(host: &str, port: u16) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".-_:".contains(&b))
 }
 
-pub(super) async fn identity(State(store): State<Store>, Json(target): Json<Target>) -> Response {
+/// Discover an SSH host key without sending credentials. Human superadmin only.
+#[utoipa::path(post, path = "/api/v1/servers/identity", operation_id = "server_identity", tag = "Servers", request_body = Target,
+    responses((status = 200, body = ServerIdentity), (status = 400, description = "Invalid address or name"),
+        (status = 409, description = "Name taken"), (status = 413, description = "Body exceeds 4096 bytes"),
+        (status = 422, description = "Invalid request fields"), (status = 502, description = "SSH host key unavailable")))]
+pub(super) async fn identity(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    body: Result<Json<Target>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(target) = match body {
+        Ok(target) => target,
+        Err(e) => return invalid_body(e),
+    };
     if !valid(&target.host, target.port) {
         return error(StatusCode::BAD_REQUEST, "SSH 地址或端口无效。");
     }
-    if let Some(name) = &target.name {
-        if let Err(e) = store.check_server_name(name).await {
-            return store_error(e);
-        }
+    let token = match server_access::admin(&auth, &headers) {
+        Ok(token) => token,
+        Err(e) => return e,
+    };
+    if let Err(e) = store
+        .check_server_identity(token, target.name.as_deref())
+        .await
+    {
+        return store_error(e);
     }
     match jewel_ssh::host_identity(&target.host, target.port).await {
-        Ok(fingerprint) => Json(json!({"fingerprint": fingerprint})).into_response(),
+        Ok(fingerprint) => match store
+            .check_server_identity(token, target.name.as_deref())
+            .await
+        {
+            Ok(()) => Json(ServerIdentity { fingerprint }).into_response(),
+            Err(e) => store_error(e),
+        },
         Err(_) => error(
             StatusCode::BAD_GATEWAY,
             "无法读取服务器身份，请检查地址、端口和 SSH 服务。",
@@ -560,25 +751,39 @@ async fn connection_options(
     Ok(SshConnectOptions::with_default_timeout(server, path.into()))
 }
 
+fn enrollment_error(e: StoreError) -> Response {
+    match e {
+        StoreError::NotFound => error(StatusCode::NOT_FOUND, "ssh_key_missing"),
+        other => store_error(other),
+    }
+}
+
 pub(super) async fn create(
     store: Store,
     id: String,
-    input: CreateServerInput<'_>,
+    request: CreateServerRequest,
     login: Login,
-    actor: &str,
+    session: &str,
 ) -> Response {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let labels = serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into());
+    let input = request.input(&labels);
     if let Err(e) = Store::validate_server(&input) {
         return store_error(e);
     }
     if !input.host_key_confirmed || !valid(input.host, input.port) {
         return error(StatusCode::BAD_REQUEST, "请核对并确认服务器身份。");
     }
-    if let Err(e) = store.check_server_isolation(&input).await {
+    if let Err(e) = store.check_enrollment(session, &input, None).await {
         return store_error(e);
     }
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "node_install_busy");
+    };
     let Ok(master) = configured_master_key() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "ssh_key_master");
     };
+    let mut saved_key = None;
     let bootstrap = match login {
         Login::Password { password } if !password.is_empty() && password.len() <= 4096 => {
             jewel_ssh::Login::Password(password)
@@ -591,13 +796,11 @@ pub(super) async fn create(
             Err(e) => return e,
         },
         Login::SavedKey { key_id } => {
-            let secret = match store.personal_key(actor, &key_id, &master).await {
+            let secret = match store.personal_key(session, &key_id, &master).await {
                 Ok(key) => key,
-                Err(StoreError::NotFound) => {
-                    return error(StatusCode::NOT_FOUND, "ssh_key_missing")
-                }
-                Err(e) => return store_error(e),
+                Err(e) => return enrollment_error(e),
             };
+            saved_key = Some(key_id);
             let Ok(key) = PrivateKey::from_openssh(&secret) else {
                 return store_error(StoreError::Encryption);
             };
@@ -623,6 +826,12 @@ pub(super) async fn create(
         return store_error(StoreError::Encryption);
     };
     drop(encoded);
+    if let Err(e) = store
+        .check_enrollment(session, &input, saved_key.as_deref())
+        .await
+    {
+        return enrollment_error(e);
+    }
     let connection = match Enrollment::connect(server.clone(), bootstrap, &key).await {
         Ok(session) => session,
         Err(SshClientError::FingerprintMismatch { .. }) => {
@@ -640,36 +849,71 @@ pub(super) async fn create(
         Err(_) => return error(StatusCode::BAD_GATEWAY, "无法连接 SSH 服务器。"),
     };
     drop(key);
-    if connection.install().await.is_err() {
-        return error(
-            StatusCode::BAD_GATEWAY,
-            "无法写入专用公钥，请检查用户目录权限。",
-        );
-    }
-    let options = managed(server, ciphertext.clone(), master);
-    let result = if matches!(
-        timeout(Duration::from_secs(20), LoopbackSession::connect(options)).await,
-        Ok(Ok(_))
-    ) {
-        store
-            .register_server(&id, &input, Some((&ciphertext, actor)))
-            .await
-            .map_err(store_error)
-    } else {
-        Err(error(
-            StatusCode::BAD_GATEWAY,
-            "专用密钥验证失败，请检查服务器是否允许公钥登录。",
-        ))
+    // From the first remote mutation through commit or compensation, the
+    // operation must outlive a disconnected HTTP client. Carry the original
+    // actor explicitly: Tokio task-local values are not inherited by spawn.
+    let actor = match store
+        .check_enrollment(session, &input, saved_key.as_deref())
+        .await
+    {
+        Ok(actor) => actor,
+        Err(e) => return enrollment_error(e),
     };
-    match result {
-        Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
-        Err(response) => {
-            if connection.undo().await.is_err() {
-                tracing::warn!(server_id=%id,"could not remove unused enrollment key");
+    let session = session.to_owned();
+    tokio::spawn(jewel_store::with_request_actor(actor, async move {
+        let _slot = slot;
+        let input = request.input(&labels);
+        let result = if connection.install().await.is_err() {
+            // The final sync or SSH reply may have failed after rename.
+            Err(error(
+                StatusCode::BAD_GATEWAY,
+                "无法写入专用公钥，请检查用户目录权限。",
+            ))
+        } else if matches!(
+            timeout(
+                Duration::from_secs(20),
+                LoopbackSession::connect(managed(server, ciphertext.clone(), master))
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            let enrolled = store
+                .enroll_server(
+                    &session,
+                    &id,
+                    &input,
+                    Some(&ciphertext),
+                    saved_key.as_deref(),
+                )
+                .await;
+            // A database failure may have lost the COMMIT receipt. Never
+            // remove a key unless a fresh read confirms the ID is absent.
+            if matches!(enrolled, Err(StoreError::Database(_)))
+                && !matches!(store.server(&id).await, Err(StoreError::NotFound))
+            {
+                tracing::warn!(server_id=%id, "could not confirm enrollment commit");
+                return error(StatusCode::BAD_GATEWAY, "server_registration_unknown");
             }
-            response
+            enrolled.map_err(enrollment_error)
+        } else {
+            Err(error(
+                StatusCode::BAD_GATEWAY,
+                "专用密钥验证失败，请检查服务器是否允许公钥登录。",
+            ))
+        };
+        match result {
+            Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
+            Err(response) => {
+                if connection.undo().await.is_err() {
+                    tracing::warn!(server_id=%id,"could not remove unused enrollment key");
+                    return error(StatusCode::BAD_GATEWAY, "server_registration_unknown");
+                }
+                response
+            }
         }
-    }
+    }))
+    .await
+    .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "server_registration_unknown"))
 }
 
 #[cfg(test)]
@@ -685,7 +929,7 @@ mod node_tests {
         let response = node_receipt(headers.clone(), async move {
             wait.await.unwrap();
             done.send(()).unwrap();
-            StatusCode::OK.into_response()
+            Err(error(StatusCode::BAD_GATEWAY, "node_transfer_interrupted"))
         })
         .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
@@ -705,7 +949,7 @@ mod node_tests {
             .unwrap()
             .unwrap();
 
-        let refuse = || async { error(StatusCode::CONFLICT, "node_already_exists") };
+        let refuse = || async { Err(error(StatusCode::CONFLICT, "node_already_exists")) };
         let plain = node_receipt(HeaderMap::new(), refuse()).await;
         assert_eq!(plain.status(), StatusCode::CONFLICT);
         let streamed = node_receipt(headers, refuse()).await;

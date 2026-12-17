@@ -29,7 +29,7 @@ use jewel_store::{
     CreateArtifactInput, CreateDeploymentInput, CreateIssueCommentInput, CreateIssueInput,
     CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
     CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, JobAction, MasterKey,
-    RunOptions, Store, StoreError, UpdateIssueInput,
+    RunOptions, ServerAccess, Store, StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -238,13 +238,7 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics::scrape))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route(
-            "/api/v1/ssh-keys",
-            get(enrollment::list_keys).post(enrollment::save_key),
-        )
-        .route("/api/v1/ssh-keys/{id}/remove", post(enrollment::remove_key))
         .route("/api/v1/audit", post(audit))
-        .route("/api/v1/admin/storage", get(data_disk::report))
         .route(
             "/api/v1/admin/workflow-values/{scope}",
             get(workflow_values::list).post(workflow_values::write),
@@ -394,31 +388,6 @@ async fn serve() -> Result<()> {
             get(download_job_artifact),
         )
         .route("/api/v1/jobs/{id}/execute", post(execute_job))
-        .route("/api/v1/servers", get(list_servers).post(create_server))
-        .route("/api/v1/servers/identity", post(enrollment::identity))
-        .route("/api/v1/servers/{id}/probe", post(probes::manual))
-        .route(
-            "/api/v1/servers/{id}/revoke",
-            post(server_revocation::handle),
-        )
-        .route(
-            "/api/v1/servers/{id}/key-rotation",
-            post(server_rotation::handle),
-        )
-        .route("/api/v1/servers/{id}/probe-history", get(probes::history))
-        .route(
-            "/api/v1/servers/{id}/install-node",
-            post(enrollment::install_node),
-        )
-        .route(
-            "/api/v1/servers/{id}/node-update",
-            post(enrollment::update_node),
-        )
-        .route("/api/v1/servers/{id}/docker", post(server_docker))
-        .route(
-            "/api/v1/servers/{id}/permissions",
-            get(server_access::list).post(server_access::save),
-        )
         .route(
             "/api/v1/models/{id}/adapt",
             get(adaptation::plan).post(adaptation::start),
@@ -2189,15 +2158,21 @@ async fn create_issue_comment(
         .map_err(store_error)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct CreateServerRequest {
+    /// Omit for legacy file-key registration. A null or invalid login must never select that fallback.
+    #[serde(default, deserialize_with = "provided_login")]
+    #[schema(value_type = enrollment::Login, required = false, write_only)]
     login: Option<enrollment::Login>,
     name: String,
     host: String,
     #[serde(default = "default_ssh_port")]
+    #[schema(default = 22, minimum = 1, maximum = 65535)]
     port: u16,
     user: String,
     #[serde(default = "default_server_role")]
+    #[schema(default = "worker", pattern = "^(worker|deploy|trusted)$")]
     role: String,
     #[serde(default)]
     region: String,
@@ -2208,12 +2183,22 @@ struct CreateServerRequest {
     #[serde(default)]
     labels: Vec<String>,
     #[serde(default = "default_server_capacity")]
+    #[schema(default = 1, minimum = 1, maximum = 1024)]
     capacity: i64,
 }
 
-#[derive(Debug, Deserialize)]
+fn provided_login<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<enrollment::Login>, D::Error> {
+    enrollment::Login::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct DockerActionRequest {
+    #[schema(
+        pattern = "^(info|df|listeners|ps|inspect|logs|stats|start|stop|restart|kill|rm|images[.](ls|prune)|volumes[.]ls|networks[.]ls)$"
+    )]
     method: String,
     resource: Option<String>,
     confirmation: Option<String>,
@@ -2256,6 +2241,9 @@ fn default_server_capacity() -> i64 {
     1
 }
 
+/// List visible servers. Only managers and superadmins see live upload progress.
+#[utoipa::path(get, path = "/api/v1/servers", tag = "Servers",
+    responses((status = 200, body = openapi::Items<probes::ServerView>)))]
 async fn list_servers(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -2263,48 +2251,96 @@ async fn list_servers(
     match store.visible_servers(auth.as_deref()).await {
         Ok(servers) => (
             [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"items": probes::server_rows(servers, auth.as_ref().is_some_and(|a| a.is_superadmin))})),
+            Json(openapi::Items {
+                items: probes::server_rows(servers, auth.as_ref().is_some_and(|a| a.is_superadmin)),
+            }),
         )
             .into_response(),
         Err(error) => store_error(error),
     }
 }
 
+impl CreateServerRequest {
+    fn input<'a>(&'a self, labels: &'a str) -> CreateServerInput<'a> {
+        CreateServerInput {
+            name: &self.name,
+            host: &self.host,
+            port: self.port,
+            user: &self.user,
+            role: &self.role,
+            region: &self.region,
+            host_key_confirmed: self.host_key_confirmed,
+            host_key_fingerprint: &self.host_key_fingerprint,
+            labels,
+            capacity: self.capacity,
+        }
+    }
+}
+
+/// Register a server as a human superadmin. Verify registration before retrying an uncertain SSH write.
+#[utoipa::path(post, path = "/api/v1/servers", tag = "Servers", request_body = CreateServerRequest,
+    responses((status = 201, body = jewel_store::ServerRecord), (status = 400, description = "Invalid server or login"),
+        (status = 404, description = "Saved key unavailable"), (status = 409, description = "Name, host identity or trust conflict"),
+        (status = 413, description = "Body exceeds 128 KiB"), (status = 422, description = "Invalid request fields"),
+        (status = 429, description = "Enrollment or key parser busy"), (status = 502, description = "SSH failure or uncertain registration"),
+        (status = 503, description = "Master key unavailable")))]
 async fn create_server(
     State(store): State<Store>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
-    Json(request): Json<CreateServerRequest>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    body: Result<Json<CreateServerRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
+    let session = match server_access::admin(&auth, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Json(mut request) = match body {
+        Ok(request) => request,
+        Err(e) => return enrollment::invalid_body(e),
+    };
     let id = uuid::Uuid::now_v7().to_string();
-    let input = CreateServerInput {
-        name: &request.name,
-        host: &request.host,
-        port: request.port,
-        user: &request.user,
-        role: &request.role,
-        region: &request.region,
-        host_key_confirmed: request.host_key_confirmed,
-        host_key_fingerprint: &request.host_key_fingerprint,
-        labels: &serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into()),
-        capacity: request.capacity,
-    };
-    let result = match request.login {
-        Some(login) => return enrollment::create(store, id, input, login, &auth.user.id).await,
-        None => store.create_server(&id, &input).await,
-    };
+    if let Some(login) = request.login.take() {
+        return enrollment::create(store, id, request, login, session).await;
+    }
+    let labels = serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into());
+    let result = store
+        .enroll_server(session, &id, &request.input(&labels), None, None)
+        .await;
     match result {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct DockerActionReceipt {
+    /// Method-specific inventory, usage, logs, cleanup preview or action receipt.
+    #[schema(value_type = Object)]
+    docker: serde_json::Value,
+}
+
+/// Requires operator access to a ready deployment host. Check the inventory before a mutation.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/docker", tag = "Servers", request_body = DockerActionRequest,
+    responses((status = 200, body = DockerActionReceipt), (status = 400, description = "Unsupported method or host locked"),
+        (status = 404, description = "Unknown server"), (status = 409, description = "Host not ready, missing confirmation or stale inventory"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid action fields"),
+        (status = 502, description = "Connection or engine action failed; refresh inventory")))]
 async fn server_docker(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    headers: HeaderMap,
     Json(request): Json<DockerActionRequest>,
 ) -> impl IntoResponse {
-    let actor = auth.user.id;
+    let Some(token) = bearer_token(&headers) else {
+        return store_error(StoreError::Forbidden);
+    };
+    let actor = match store
+        .check_server_access(token, &id, ServerAccess::Operate)
+        .await
+    {
+        Ok(actor) => actor,
+        Err(e) => return store_error(e),
+    };
     let method = match normalize_docker_method(&request.method) {
         Some(method) => method,
         None => {
@@ -2394,7 +2430,11 @@ async fn server_docker(
         .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()));
     let action = uuid::Uuid::now_v7().to_string();
     let audit = json!({"event":"docker.request","id":action,"actor":actor,"server":id,"method":method,"resource":target,"confirmed":request.confirmation.is_some(),"keep":request.keep});
-    if let Err(e) = store.append_audit(&audit.to_string()).await {
+    if let Err(e) = store
+        .admit_server_action(token, &server, ServerAccess::Operate, &audit.to_string())
+        .await
+    {
+        let _ = session.close().await;
         return store_error(e);
     }
     let params = DockerRpcParams {
@@ -2422,6 +2462,12 @@ async fn server_docker(
         .is_ok_and(|r| r.error.is_none() && r.result.is_some());
     if let Err(e) = store
         .append_audit(&json!({"event":"docker.result","id":action,"success":ok}).to_string())
+        .await
+    {
+        return store_error(e);
+    }
+    if let Err(e) = store
+        .check_server_access(token, &id, ServerAccess::Operate)
         .await
     {
         return store_error(e);
@@ -2460,7 +2506,9 @@ async fn server_docker(
         };
         return (
             [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"docker":inventory})),
+            Json(DockerActionReceipt {
+                docker: json!(inventory),
+            }),
         )
             .into_response();
     }
@@ -2483,8 +2531,14 @@ async fn server_docker(
             return StatusCode::BAD_GATEWAY.into_response();
         };
         result = json!({"logs":mask_container_logs(logs,&secrets)});
+        if let Err(e) = store
+            .check_server_access(token, &id, ServerAccess::Operate)
+            .await
+        {
+            return store_error(e);
+        }
     }
-    Json(json!({"docker":result})).into_response()
+    Json(DockerActionReceipt { docker: result }).into_response()
 }
 
 fn mask_container_logs(logs: &str, secrets: &[String]) -> String {

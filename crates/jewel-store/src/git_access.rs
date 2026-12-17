@@ -30,7 +30,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct GitKey {
     id: String,
     title: String,
@@ -60,7 +60,7 @@ struct AccessRow {
     project_access: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct VisibleRepository {
     #[serde(flatten)]
     repository: RepositoryRecord,

@@ -9,4 +9,5 @@ license.workspace = true
 jewel-core = { path = "../jewel-core" }
 serde.workspace = true
 thiserror.workspace = true
+utoipa.workspace = true
 uuid.workspace = true

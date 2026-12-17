@@ -5,6 +5,8 @@ import { Icon } from "./Icon";
 import "./review-diff.css";
 
 export type Anchor = { path: string; side: "source" | "target"; line: number };
+export type Annotation = { severity: (typeof ranks)[number]; suggestion: string };
+export type InlineReview = { anchor: Anchor; annotation?: Annotation };
 export type DiffJump = Anchor | { path: string };
 export type DiffFile = { path: string; start: number; additions: number; deletions: number; binary: boolean };
 export type Review = {
@@ -18,41 +20,17 @@ export type Review = {
   source_oid: string | null;
   target_oid: string | null;
   anchor?: Anchor;
+  findings?: Finding[];
+  confidence?: number;
 };
 const ranks = ["critical", "error", "warning", "info"] as const;
-type Finding = { severity: (typeof ranks)[number]; file: string; line: number; message: string; suggestion: string };
+type Finding = Annotation & { file: string; line: number; message: string };
 const severityLabel = {
   critical: "findingCritical",
   error: "findingError",
   warning: "findingWarning",
   info: "findingInfo",
 } as const;
-function report(review: Review) {
-  if (review.reviewer !== "jewel[reviewer]") return;
-  try {
-    const value = JSON.parse(review.body);
-    if (value.verdict !== review.decision || typeof value.confidence !== "number" || !Array.isArray(value.findings))
-      return;
-    const findings: Finding[] = value.findings;
-    if (
-      !findings.every(
-        (f) =>
-          ranks.includes(f.severity) &&
-          Number.isInteger(f.line) &&
-          typeof f.file === "string" &&
-          typeof f.message === "string" &&
-          typeof f.suggestion === "string",
-      )
-    )
-      return;
-    return {
-      confidence: Math.round(value.confidence * 100),
-      findings,
-    };
-  } catch {
-    return;
-  }
-}
 
 function FindingText({ finding: f }: { finding: Finding }) {
   const { tr } = useLanguage();
@@ -67,7 +45,7 @@ function FindingText({ finding: f }: { finding: Finding }) {
 
 export function ReviewBody({ review, jump }: { review: Review; jump?: (a: Anchor) => void }) {
   const { tr } = useLanguage();
-  const analysis = report(review);
+  const { findings, confidence } = review;
   function location(a: Anchor) {
     const name = `${a.path}:${a.side === "target" ? "−" : "+"}${a.line}`;
     return jump ? (
@@ -81,11 +59,13 @@ export function ReviewBody({ review, jump }: { review: Review; jump?: (a: Anchor
   return (
     <div className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
       {review.anchor && location(review.anchor)}
-      {analysis ? (
+      {review.anchor && findings?.length ? (
+        <FindingText finding={findings[0]} />
+      ) : findings && confidence !== undefined ? (
         <>
-          <p className="j-muted">{tr("reviewConfidence", analysis.confidence)}</p>
+          <p className="j-muted">{tr("reviewConfidence", Math.round(confidence * 100))}</p>
           {ranks.map((severity) => {
-            const group = analysis.findings.filter((f) => f.severity === severity);
+            const group = findings.filter((f) => f.severity === severity);
             return (
               group.length > 0 && (
                 <section key={severity} className="j-finding-group">
@@ -173,7 +153,7 @@ export function ReviewDiff({
   diff: { files: DiffFile[]; patch: string };
   reviews?: Review[];
   jump?: DiffJump;
-  send?: (anchor: Anchor, body: string) => Promise<void>;
+  send?: (inline: InlineReview, body: string) => Promise<void>;
   busy?: boolean;
   onEditing?: (editing: boolean) => void;
 }) {
@@ -186,6 +166,10 @@ export function ReviewDiff({
   const [draft, setDraft] = useState<Anchor>();
   useEffect(() => onEditing?.(!!draft), [draft, onEditing]);
   const [body, setBody] = useState("");
+  const [severity, setSeverity] = useState<Annotation["severity"] | "">("");
+  const [suggestion, setSuggestion] = useState("");
+  const size = new TextEncoder().encode(suggestion).length;
+  const invalid = !body.trim() || (!!severity && (size > 2000 || suggestion.includes("\0")));
   const [failure, setFailure] = useFeedback();
   const root = useRef<HTMLDivElement>(null);
   const notes = useMemo(() => {
@@ -196,8 +180,8 @@ export function ReviewDiff({
         if (!grouped.has(k)) grouped.set(k, []);
         grouped.get(k)!.push({ id, author: r.reviewer, body: r.body, finding });
       }
-      if (r.anchor) add(r.anchor, r.id);
-      report(r)?.findings.forEach((f, i) => add({ path: f.file, side: "source", line: f.line }, `${r.id}-${i}`, f));
+      if (r.anchor) add(r.anchor, r.id, r.findings?.[0]);
+      else r.findings?.forEach((f, i) => add({ path: f.file, side: "source", line: f.line }, `${r.id}-${i}`, f));
     }
     return grouped;
   }, [reviews]);
@@ -240,13 +224,18 @@ export function ReviewDiff({
     setFocus(undefined);
     root.current?.scrollIntoView({ block: "start" });
   }
+  function clearDraft() {
+    setDraft(undefined);
+    setBody("");
+    setSeverity("");
+    setSuggestion("");
+  }
   async function post() {
-    if (!draft || !send || busy || !body.trim()) return;
+    if (!draft || !send || busy || invalid) return;
     setFailure(null);
     try {
-      await send(draft, body);
-      setDraft(undefined);
-      setBody("");
+      await send({ anchor: draft, annotation: severity ? { severity, suggestion } : undefined }, body);
+      clearDraft();
     } catch (err) {
       setFailure(asError(err));
     }
@@ -372,12 +361,30 @@ export function ReviewDiff({
                     {k &&
                       notes.get(k)?.map((n) => (
                         <div className="j-inline" key={n.id}>
-                          <b>{n.finding ? tr("independentReviewer") : n.author}</b>
+                          <b>{n.author === "jewel[reviewer]" ? tr("independentReviewer") : n.author}</b>
                           {n.finding ? <FindingText finding={n.finding} /> : <p>{n.body}</p>}
                         </div>
                       ))}
                     {active && (
-                      <div className="j-inline">
+                      <div className="j-inline grid gap-2">
+                        <label className="flex flex-wrap items-center justify-between gap-1 font-medium">
+                          {tr("reviewSeverity")}
+                          <select
+                            className="j-input"
+                            value={severity}
+                            disabled={busy}
+                            onChange={(e) => setSeverity(e.target.value as typeof severity)}
+                          >
+                            <option value="" disabled={!!suggestion}>
+                              {tr("comment")}
+                            </option>
+                            {ranks.map((rank) => (
+                              <option key={rank} value={rank}>
+                                {tr(severityLabel[rank])}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
                         <textarea
                           autoFocus
                           className="j-input"
@@ -387,25 +394,36 @@ export function ReviewDiff({
                           disabled={busy}
                           onChange={(e) => setBody(e.target.value)}
                         />
+                        {severity && (
+                          <label className="grid gap-1">
+                            <span className="flex flex-wrap justify-between gap-1">
+                              {tr("reviewSuggestion")}
+                              <small className={size > 2000 ? "text-[var(--bad)]" : "j-muted"}>
+                                {tr("handoffBytes", size, 2000)}
+                              </small>
+                            </span>
+                            <textarea
+                              className="j-input"
+                              aria-label={tr("reviewSuggestion")}
+                              disabled={busy}
+                              value={suggestion}
+                              onChange={(e) => setSuggestion(e.target.value)}
+                            />
+                            <small className="j-muted">{tr("reviewSuggestionHint")}</small>
+                          </label>
+                        )}
                         {failure && (
                           <p role="alert" className="text-[var(--bad)]">
                             {failure}
                           </p>
                         )}
                         <div className="flex justify-end gap-2">
-                          <button
-                            className="j-btn"
-                            disabled={busy}
-                            onClick={() => {
-                              setDraft(undefined);
-                              setBody("");
-                            }}
-                          >
+                          <button className="j-btn" disabled={busy} onClick={clearDraft}>
                             {tr("cancel")}
                           </button>
                           <button
                             className="j-btn j-btn-primary"
-                            disabled={!body.trim() || busy}
+                            disabled={invalid || busy}
                             onClick={() => void post()}
                           >
                             {tr("send")}

@@ -99,12 +99,28 @@ buildkit=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e6
 if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && docker pull "mirror.gcr.io/$buildkit"; then
   buildkit=mirror.gcr.io/$buildkit
 fi
+runtime_file=Dockerfile
+worker_file=scripts/Dockerfile.demo-node
+set -- --driver docker-container --driver-opt "image=$buildkit"
+if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+  # Resolve each pinned manifest and layer separately. A registry can serve
+  # the index but throttle the platform manifest or a later blob request.
+  printf '%s\n' '[registry."docker.io"]' '  mirrors = ["mirror.gcr.io", "public.ecr.aws/docker"]' > "$demo_dir/buildkitd.toml"
+  set -- "$@" --buildkitd-config "$demo_dir/buildkitd.toml"
+  runtime_file=$demo_dir/Dockerfile.runtime
+  worker_file=$demo_dir/Dockerfile.worker
+  for src in Dockerfile scripts/Dockerfile.demo-node; do
+    if [ "$src" = Dockerfile ]; then dst=$runtime_file; else dst=$worker_file; fi
+    sed -E 's#^FROM public\.ecr\.aws/docker/(library/[^ ]+@sha256:[0-9a-f]{64})( |$)#FROM docker.io/\1\2#' "$src" > "$dst"
+  done
+fi
 builder=$COMPOSE_PROJECT_NAME
-docker buildx create --driver docker-container --driver-opt "image=$buildkit" --name "$builder" >/dev/null
-docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -t "$JEWEL_IMAGE" .
-docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -f scripts/Dockerfile.demo-node -t "$JEWEL_DEMO_NODE" .
+docker buildx create "$@" --name "$builder" >/dev/null
+docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -f "$runtime_file" -t "$JEWEL_IMAGE" .
+docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -f "$worker_file" -t "$JEWEL_DEMO_NODE" .
 docker buildx rm "$builder"
 builder=
+rm -f -- "$demo_dir/buildkitd.toml" "$demo_dir/Dockerfile.runtime" "$demo_dir/Dockerfile.worker"
 docker compose up -d --no-build --pull never jewel mock-llm >/dev/null
 # Reuse the exact running fixture for volume helpers. Don't overwrite any
 # host tag, including a user's existing python:3.11-slim.
@@ -418,6 +434,7 @@ first_source=$(api_curl -fsS "$pr_api/reviews" | python3 -c 'import json,sys
 reviews=json.load(sys.stdin)["items"]
 assert [r["decision"] for r in reviews]==["request_changes","approve"]
 assert all(r["reviewer"]=="jewel[reviewer]" and r["target_oid"]==sys.argv[1] for r in reviews)
+assert all(r[key]==json.loads(r["body"])[key] for r in reviews for key in ("findings", "confidence"))
 assert json.loads(reviews[0]["body"])["findings"][0]["suggestion"]=="add a version test"
 assert reviews[1]["source_oid"]==sys.argv[2]
 print(reviews[0]["source_oid"])' "$base" "$source")

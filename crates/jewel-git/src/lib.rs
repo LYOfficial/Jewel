@@ -53,7 +53,7 @@ pub enum GitError {
     InvalidValue(String),
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct TreeEntry {
     pub name: String,
     pub kind: String,
@@ -61,7 +61,7 @@ pub struct TreeEntry {
     pub object_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct CommitSummary {
     pub id: String,
     pub author_name: String,
@@ -70,7 +70,7 @@ pub struct CommitSummary {
     pub subject: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct BranchSummary {
     pub name: String,
     pub object_id: String,
@@ -79,7 +79,7 @@ pub struct BranchSummary {
     pub subject: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct TagSummary {
     pub name: String,
     pub object_id: String,
@@ -88,7 +88,7 @@ pub struct TagSummary {
     pub created_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct DiffSummary {
     pub source_branch: String,
     pub target_branch: String,
@@ -105,7 +105,7 @@ pub struct FileChange {
     pub previous_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct CommitResult {
     pub commit_id: String,
     pub branch: String,

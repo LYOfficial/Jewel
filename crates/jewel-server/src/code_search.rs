@@ -9,17 +9,18 @@ const BYTE_LIMIT: usize = 32 * FILE_LIMIT;
 const HIT_LIMIT: usize = 100;
 const ENTRY_LIMIT: usize = 8192;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Search {
     branch: String,
     expected_head: String,
+    #[schema(min_length = 1, max_length = 128)]
     query: String,
     #[serde(default)]
     directory: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct Hit<'a> {
     path: &'a str,
     mode: &'a str,
@@ -32,6 +33,19 @@ fn failure(status: StatusCode, code: &str) -> Response {
     (status, Json(json!({"error": code}))).into_response()
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct SearchPage<'a> {
+    head: &'a str,
+    items: Vec<Hit<'a>>,
+    scanned: usize,
+    skipped: usize,
+    truncated: bool,
+}
+
+/// Search for literal text at the reviewed branch tip. Results are capped at 100 lines.
+#[utoipa::path(post, path = "/api/v1/repositories/{owner}/{repo}/search", tag = "Code", request_body = Search,
+    responses((status = 200, body = SearchPage), (status = 409, description = "search_stale"),
+        (status = 429, description = "search_busy"), (status = 504, description = "search_timeout")))]
 pub(super) async fn search(
     Path((owner, repo)): Path<(String, String)>,
     Json(input): Json<Search>,
@@ -186,9 +200,13 @@ async fn scan(repo: &FsPath, input: &Search) -> Result<Response> {
     }
     drop(writer);
     anyhow::ensure!(blobs.wait().await?.success());
-    Ok(Json(
-        json!({"head":oid,"items":hits,"scanned":scanned,"skipped":skipped,"truncated":truncated}),
-    )
+    Ok(Json(SearchPage {
+        head: oid,
+        items: hits,
+        scanned,
+        skipped,
+        truncated,
+    })
     .into_response())
 }
 

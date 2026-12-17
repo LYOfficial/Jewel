@@ -23,24 +23,26 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
+#[schema(as = OrganizationCandidate)]
 struct Candidate {
     user_id: String,
     username: String,
     role: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Roster {
     revision: String,
     items: Vec<Candidate>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoleChange {
     pub user_id: String,
     pub expected_revision: String,
+    #[schema(pattern = "^(guest|reporter|developer|maintainer|owner|none)$")]
     pub role: String,
 }
 

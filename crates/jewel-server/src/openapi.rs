@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The CLI and HTTP endpoint use the same registrations as the live router.
+use super::*;
+use axum::extract::DefaultBodyLimit;
+use utoipa::openapi::{
+    path::{ParameterBuilder, ParameterIn},
+    schema::{AdditionalProperties, Schema},
+    security::{Http, HttpAuthScheme, SecurityRequirement, SecurityScheme},
+    OpenApi, RefOr, Required, Response as ResponseDoc,
+};
+use utoipa::{PartialSchema, ToSchema};
+use utoipa_axum::{
+    router::{OpenApiRouter, UtoipaMethodRouterExt},
+    routes,
+};
+
+pub(super) fn routes() -> (Router<Store>, OpenApi) {
+    let (router, mut api) = OpenApiRouter::default()
+        .routes(routes!(auth_status))
+        .routes(routes!(auth_me))
+        .routes(routes!(login::sign_in).layer(axum::Extension(login::Attempts::default())))
+        .routes(routes!(login::sign_out))
+        .routes(routes!(auth_change_password))
+        .routes(routes!(git_ssh::list, git_ssh::add))
+        .routes(routes!(git_ssh::remove))
+        .routes(routes!(git_tokens::list, git_tokens::issue))
+        .routes(routes!(git_tokens::revoke))
+        .routes(routes!(git_tokens::agents, git_tokens::issue_agent))
+        .routes(routes!(git_tokens::revoke_agent))
+        .routes(routes!(list_users, create_user))
+        .routes(routes!(server_access::invite))
+        .routes(routes!(list_organizations, create_organization))
+        .routes(routes!(server_access::roster, server_access::set_role))
+        .routes(routes!(list_repositories, create_repository))
+        .routes(
+            routes!(server_access::set_repository_visibility).layer(DefaultBodyLimit::max(4096)),
+        )
+        .routes(
+            routes!(
+                server_access::repository_members,
+                server_access::set_repository_role
+            )
+            .layer(DefaultBodyLimit::max(4096)),
+        )
+        .routes(routes!(repository_tree))
+        .routes(routes!(repository_blob))
+        .routes(routes!(code_search::search).layer(DefaultBodyLimit::max(8192)))
+        .routes(routes!(repository_commits))
+        .routes(routes!(repository_branches, repository_branch))
+        .routes(routes!(repository_tags, repository_tag_edit).layer(DefaultBodyLimit::max(32768)))
+        .routes(routes!(repository_commit))
+        .routes(routes!(repository_new_file).layer(DefaultBodyLimit::max(8192)))
+        .routes(routes!(repository_models, set_repository_models))
+        .routes(routes!(
+            path_approvals::get_policy,
+            path_approvals::set_policy
+        ))
+        .routes(routes!(list_issues, create_issue))
+        .routes(routes!(get_issue, update_issue))
+        .routes(routes!(change_issue_link))
+        .routes(routes!(list_issue_comments, create_issue_comment))
+        .routes(routes!(list_pull_requests, create_pull_request))
+        .routes(
+            routes!(get_pull_request, update_pull_request).layer(DefaultBodyLimit::max(640 * 1024)),
+        )
+        .routes(routes!(pull_request_diff))
+        .routes(routes!(list_reviews, create_review))
+        .routes(routes!(merge_pull_request).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(list_tasks, create_task))
+        .routes(routes!(create_task_run))
+        .routes(routes!(get_task))
+        .routes(routes!(create_run))
+        .routes(routes!(list_runs))
+        .routes(routes!(get_run))
+        .routes(routes!(run_models))
+        .split_for_parts();
+    api.info = utoipa::openapi::Info::new("Jewel Forge", env!("CARGO_PKG_VERSION"));
+    api.info.description = Some("Forge API subset. Use a human session after the initial password change. Git tokens do not authorize API requests. See docs/API.md for additional routes and authorization rules.".into());
+    let components = api.components.get_or_insert_default();
+    // utoipa 6 does not propagate deny_unknown_fields to tagged enum variants.
+    // Externally tagged LinkTarget also accepts exactly one key in serde.
+    for name in ["TagRequest", "PullRequestChange", "LinkTarget"] {
+        if let Some(RefOr::T(Schema::OneOf(variants))) = components.schemas.get_mut(name) {
+            for variant in &mut variants.items {
+                if let RefOr::T(Schema::Object(object)) = variant {
+                    object.additional_properties =
+                        Some(Box::new(AdditionalProperties::FreeForm(false)));
+                }
+            }
+        }
+    }
+    components.add_security_scheme(
+        "session",
+        SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
+    );
+    api.security = Some(vec![SecurityRequirement::new(
+        "session",
+        Vec::<String>::new(),
+    )]);
+    for (path, item) in &mut api.paths.paths {
+        // All current route captures are opaque, required strings. Declare them once per path.
+        for name in path
+            .split('/')
+            .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
+        {
+            item.parameters.get_or_insert_default().push(
+                ParameterBuilder::new()
+                    .name(name)
+                    .parameter_in(ParameterIn::Path)
+                    .required(Required::True)
+                    .schema(Some(String::schema()))
+                    .build()
+                    .into(),
+            );
+        }
+        for operation in [
+            &mut item.get,
+            &mut item.post,
+            &mut item.put,
+            &mut item.patch,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // Option<T> would also document a JSON null. These handlers accept
+            // an absent body but require an object whenever one is provided.
+            if matches!(
+                operation.operation_id.as_deref(),
+                Some("merge_pull_request" | "create_run")
+            ) {
+                if let Some(RefOr::T(body)) = &mut operation.request_body {
+                    body.required = Some(Required::False);
+                }
+            }
+            for (status, response) in &mut operation.responses.responses {
+                if let RefOr::T(response) = response {
+                    // OpenAPI 3.1 requires a description even for empty responses.
+                    if response.description.is_empty() {
+                        response.description = status
+                            .parse::<StatusCode>()
+                            .ok()
+                            .and_then(|s| s.canonical_reason())
+                            .unwrap_or("Response")
+                            .into();
+                    }
+                }
+            }
+            if !super::public_api(path) {
+                let responses = &mut operation.responses.responses;
+                for (status, description) in [
+                    ("401", "Authentication required"),
+                    (
+                        "403",
+                        "Permission denied or initial password change required",
+                    ),
+                ] {
+                    responses
+                        .entry(status.to_string())
+                        .or_insert_with(|| ResponseDoc::new(description).into());
+                }
+            } else {
+                operation.security = Some(vec![]);
+            }
+        }
+    }
+    (router, api)
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct Items<T> {
+    pub items: Vec<T>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct TokenReceipt<T> {
+    pub item: T,
+    /// Returned once. Only valid for Git transport.
+    pub token: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct LoginReceipt {
+    pub token: String,
+    #[serde(flatten)]
+    pub identity: jewel_store::AuthUserRecord,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct AuthStatus {
+    pub setup_required: bool,
+    pub login_available: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct Identity {
+    pub identity: Option<jewel_store::AuthUserRecord>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct PasswordReceipt {
+    pub user: jewel_store::UserRecord,
+    pub must_change_password: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct Invitation {
+    pub user: jewel_store::UserRecord,
+    pub initial_password: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+pub(super) enum IssueList {
+    Page(jewel_store::IssuePage),
+    Full(FullIssues),
+}
+
+// An empty summary page must not also validate as a full list in oneOf.
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FullIssues {
+    pub items: Vec<jewel_store::IssueRecord>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct Tree {
+    pub items: Vec<jewel_git::TreeEntry>,
+    pub r#ref: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty_repository: Option<bool>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct Blob {
+    pub content: String,
+    pub r#ref: String,
+    pub path: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct History {
+    pub head: String,
+    pub items: Vec<jewel_git::CommitSummary>,
+    pub more: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct Branches {
+    pub items: Vec<jewel_git::BranchSummary>,
+    pub initial_branch: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct Tags {
+    pub items: Vec<jewel_git::TagSummary>,
+    pub more: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct TagReceipt {
+    pub name: String,
+    pub object_id: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct EditSnapshot {
+    pub path: String,
+    /// Null if the file is missing or unavailable within the shared snapshot budget.
+    #[schema(required = true)]
+    pub content: Option<String>,
+    #[schema(required = true)]
+    pub mode: Option<&'static str>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct EditConflictItem {
+    #[serde(flatten)]
+    pub destination: EditSnapshot,
+    /// Set only when the destination was verified free at current_head.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<EditSnapshot>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct EditConflict {
+    pub error: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<EditConflictItem>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct MergeConflict<'a> {
+    pub error: &'static str,
+    /// Only present for a Git merge conflict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<&'a [String]>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct PullDetail {
+    #[serde(flatten)]
+    pub pull: jewel_store::PullRequestRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication: Option<jewel_store::PullPublication>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct PullDiff {
+    #[serde(flatten)]
+    pub diff: jewel_git::DiffSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_approvals: Option<path_approvals::Preview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<MergeMethod>)]
+    pub merge_method: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct RunDetail {
+    #[serde(flatten)]
+    pub run: jewel_store::RunRecord,
+    pub can_control: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_resume: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takeover_preview: Option<jewel_store::TakeoverPreview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<GuidanceTargets>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct GuidanceTargets {
+    pub attempt: String,
+    pub roles: Vec<String>,
+}

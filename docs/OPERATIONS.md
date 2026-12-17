@@ -49,7 +49,11 @@ The suite uses a random project name and a private `docker-container` builder.
 The build uses BuildKit's bundled frontend. Docker Official Images for the
 build and the demo overlay come from ECR Public by digest. GitHub-hosted
 runners try Google's registry cache for the pinned BuildKit image, falling
-back to the same digest on Docker Hub. Pebble comes from GHCR. Helpers reuse
+back to the same digest on Docker Hub. For the five pinned Dockerfile bases
+on these runners only, the private builder uses Google's cache, ECR Public's
+`docker` namespace and Docker Hub in order. The lease holds temporary build
+definitions with the same image digests; host daemon settings are untouched.
+Pebble comes from GHCR. Helpers reuse
 the running model fixture's image ID; only the isolated nested Engine tags it
 as `python:3.11-slim`.
 Before building, it pulls missing external service images (including nginx only
@@ -1224,6 +1228,14 @@ the data directory and keep the service stopped. Compare the named attempt
 with its intent, receipt and both Git histories. Restore a consistent backup
 if necessary. Never delete intents, move refs or fabricate receipts to bypass
 reconciliation. This protocol cannot reconstruct pre-upgrade interruptions.
+
+## Issues and linked work
+
+Open **Issues** as the personal repository owner or a superadmin. Search by title and switch between open and closed results. Open an issue to share its URL, comment, or link existing tasks and pull requests in the same repository. Removing a link keeps the target and its history. Imported issues retain their original author, text and state.
+
+**Create task for issue** shows the selected issue and its revision. Write the task instructions yourself. Changing repositories clears the selection. Creating a task also creates its first Run; dispatch is separate. After a lost response, use **Retry** in the same dialog to retrieve the existing Run.
+
+An edit, close, reopen or link change invalidates older previews. Compare the latest version and copy any draft text you need before cancelling an edit. Drafts do not survive reload. Comments do not invalidate edits. The audit events `issue.created`, `issue.updated`, `issue.commented`, `issue.linked` and `issue.unlinked` record the actor and revision without copying discussion text.
 
 ## Ordinary pull request changes
 

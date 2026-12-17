@@ -1729,7 +1729,17 @@ def check_review(page, directory, admin):
         api(path + '/reviews', {**note, **change}, admin, 422)
     api(path + '/reviews', {**note, 'source_oid': target}, admin, 409)
     assert not api(path + '/reviews', token=admin)['items']
-    assert api(path + '/reviews', note, admin, 201)['anchor'] == anchor
+    deleted = dict(note, annotation=dict(severity='info'))
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.execute("CREATE TRIGGER reject_annotation BEFORE INSERT ON audit_log WHEN NEW.event LIKE '%pull_request.reviewed%' BEGIN SELECT RAISE(ABORT,'interrupt'); END")
+        db.commit()
+        api(path + '/reviews', deleted, admin, 500)
+        db.execute('DROP TRIGGER reject_annotation')
+        db.commit()
+        assert not api(path + '/reviews', token=admin)['items']
+    removed = api(path + '/reviews', deleted, admin, 201)
+    assert removed['anchor'] == anchor
+    assert removed['findings'] == [dict(severity='info', file='change', line=2, message='/hold', suggestion='')]
     assert not api(path + '/merge-pool', token=admin).get('held')
     # Seed only the scheduler's binding and transition in the disposable DB.
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
@@ -1744,7 +1754,7 @@ def check_review(page, directory, admin):
     page.goto(base + '/#/run/' + run)
     page.locator('.j-run-tabs').get_by_role('button', name=messages['zh-CN']['changes'], exact=True).click()
     viewer = page.locator('.j-diff')
-    select = viewer.locator('select')
+    select = viewer.locator('.j-diff-nav select')
     expect(select.locator('option')).to_have_count(200)
     expect(viewer.locator('.j-diff-file')).to_have_count(6)
     select.select_option(index=199)
@@ -1785,16 +1795,33 @@ def check_review(page, directory, admin):
     expect(last).to_contain_text('row 249')
     last.get_by_role('button').click()
     expect(page.get_by_role('button', name=m['approveAndMerge'])).to_be_disabled()
-    draft = viewer.get_by_role('textbox')
+    draft = viewer.get_by_role('textbox').first
     draft.fill('please verify the final row')
-    picker.select_option('en')
-    expect(draft).to_have_value('please verify the final row')
-    picker.select_option('zh-CN')
-    with page.expect_response(base + '/api/v1/' + path + '/reviews') as response:
+    level = viewer.locator('.j-inline select')
+    level.select_option('warning')
+    suggestion = viewer.get_by_role('textbox').last
+    suggestion.fill('界' * 667)
+    expect(viewer.get_by_role('button', name=m['send'])).to_be_disabled()
+    suggestion.fill('test the boundary\n<code>literal</code>')
+    for lang, text in messages.items():
+        picker.select_option(lang)
+        expect(draft).to_have_value('please verify the final row')
+        expect(level).to_have_value('warning')
+        expect(level).to_have_accessible_name(text['reviewSeverity'])
+        expect(suggestion).to_have_accessible_name(text['reviewSuggestion'])
+        expect(suggestion).to_have_value('test the boundary\n<code>literal</code>')
+        expect(viewer.get_by_text(text['reviewSuggestionHint'])).to_be_visible()
+        assert viewer.locator('.j-inline').evaluate('e => e.scrollWidth <= e.clientWidth + 1')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with page.expect_response(lambda r: r.url == base + '/api/v1/' + path + '/reviews' and r.request.method == 'POST') as response:
         viewer.get_by_role('button', name=m['send']).click()
     assert response.value.status == 201
     assert response.value.json()['anchor'] == dict(path=large, side='source', line=250)
+    assert response.value.json()['findings'] == [dict(file=large, line=250, severity='warning',
+            message='please verify the final row', suggestion='test the boundary\n<code>literal</code>')]
     expect(viewer.locator('.j-inline')).to_contain_text('please verify the final row')
+    expect(viewer.locator('.j-inline')).to_contain_text('<code>literal</code>')
+    expect(viewer.locator('.j-inline b').first).to_have_text('admin')
     select.select_option(index=0)
     page.locator('.j-anchor').last.click()
     expect(viewer.locator('[data-focus=true]')).to_contain_text('row 249')
@@ -1840,7 +1867,8 @@ def check_review(page, directory, admin):
                          and not a.get('inline')]
         assert review['decision'] == 'approve' and review['actor'] == merge['actor'] == actor
         assert (review['source_oid'], review['target_oid'], merge['merge_oid']) == (source, target, diff['merge_oid'])
-        assert all(text not in json.dumps(actions) for text in ('approved revision', 'please verify the final row'))
+        assert [a['severity'] for a in actions if a.get('inline')] == ['info', 'warning']
+        assert all(text not in json.dumps(actions) for text in ('approved revision', 'please verify the final row', 'test the boundary'))
     print('Mobile review, signed-in pinned checkpoint, merge and historical diff after branch deletion OK')
     # Exercise the renderer with current and stale independent reports only after the real merge.
     findings = [dict(severity='info', file='not-in-patch', line=1, message='outside', suggestion=''),
@@ -1860,8 +1888,8 @@ def check_review(page, directory, admin):
     expect(locations).to_have_count(2)
     locations.first.click()
     expect(viewer.locator('[data-focus=true]')).to_contain_text('row 248')
-    expect(viewer.locator('.j-finding')).to_have_count(1)
-    expect(viewer.locator('.j-finding')).to_contain_text('review output')
+    expect(viewer.locator('.j-finding')).to_have_count(2)
+    expect(viewer.locator('[data-focus=true] .j-finding')).to_contain_text('review output')
     locations.last.click()
     expect(viewer.get_by_text(m['outsideDiff'])).to_be_in_viewport()
     print('Review report fixtures: severity groups, current-only jump, missing location and suggestion OK')

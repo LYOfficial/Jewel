@@ -4,7 +4,7 @@ use super::{validate_name, Store, StoreError};
 use serde::Serialize;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
-#[derive(Debug, PartialEq, Eq, Serialize, serde::Deserialize, sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq, Serialize, serde::Deserialize, sqlx::FromRow, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSelection {
     pub role: String,

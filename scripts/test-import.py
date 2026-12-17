@@ -442,6 +442,18 @@ def exercise(directory, admin):
         api(f'repositories/admin/one-{provider}/issues', dict(title='x', author='another'), admin, 422)
         pulls = [p for p in api('pull-requests', token=admin)['items'] if p['source_provider'] == provider]
         assert sorted((p['original_number'], p['state']) for p in pulls) == [('8', 'merged')]*2 + [('9', 'open')]*2
+        issue = issues[0]
+        item = 'issues/' + issue['id']
+        api(item, dict(title='Rewrite', body='', state='open', expected_revision=0), admin, 403, method='PATCH')
+        for same, status in [(False, 409), (True, 200)]:
+            target = next(p['id'] for p in pulls if (p['repository_id'] == issue['repository_id']) == same)
+            api(item+'/links', dict(expected_revision=0, target={'pull_request': target}, linked=True), admin, status)
+        local = api(item+'/comments', dict(body='Local discussion'), admin, 201)
+        assert local['author'] == 'admin' and local['source_provider'] is None
+        current = api(item, token=admin)
+        assert current['edit_revision'] == 1 and current['pull_request_ids'] == [target] and current['comment_count'] == 2
+        assert all(current[k] == issue[k] for k in ('title', 'body', 'original_number', 'original_login', 'local_author', 'source_url'))
+        assert comments[0] in api(item+'/comments', token=admin)['items']
         assert api('notifications', token=admin)['total'] == 0
         for pull in pulls:
             api('pull-requests/' + pull['id'], dict(action='close', expected_revision=0), admin, 409, method='PATCH')

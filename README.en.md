@@ -16,6 +16,8 @@ The [Compose demo](scripts/e2e-demo.sh) exercises Git Smart HTTP, SSH workers, A
 
 Superadmins can issue [external agent Git tokens](docs/OPERATIONS.md#external-agent-git-tokens) with read access to one repository and push access restricted to a branch prefix.
 
+Export the [OpenAPI 3.1 document](docs/API.md#openapi) for repositories, issues, reviews and other Forge operations with `jewel-server openapi`, or download it using an authenticated session.
+
 Signed-in members can browse their own repositories, authorized organization repositories, and public and internal code. The web editor and personal Git token options follow Git read and push permissions.
 
 Writers can [create the first commit in the browser](docs/OPERATIONS.md#first-commit-in-the-browser) with one or more files. The default branch is protected from subsequent direct edits.
@@ -25,9 +27,13 @@ The editor lets writers [rename, move and delete text files](docs/OPERATIONS.md#
 The [Branches page](docs/OPERATIONS.md#branches-and-tags) lets readers filter branches, search lightweight and annotated tags across pages, copy object IDs and page through a fixed commit's history by file or directory.
 Writers can create tags at a reviewed branch tip and delete them after confirming the exact tag name and object ID.
 
+Search issues by title and state, comment and link work in the same repository. When you [create a task from an issue](docs/OPERATIONS.md#issues-and-linked-work), you write the instructions separately.
+
 Personal repository owners and superadmins can [edit, close or reopen ordinary pull requests](docs/OPERATIONS.md#ordinary-pull-request-changes). Changes require fresh approvals and preserve the review history.
 
 Reviewers can post a comment without approving or requesting changes, and jump from a conflict to the file diff. The web approval and merge action stays disabled for ordinary pull requests while the preview reports conflicts.
+On added or deleted lines, reviewers can [assign a severity and suggest a change](docs/API.md#review-and-conflict-handling). These comments never apply edits or block a merge.
+
 When merging an ordinary pull request manually, choose a merge commit, squash the changes into one commit, or [rebase individual commits](docs/API.md#merge-methods) with their original authors and messages.
 
 Superadmins can create organizations and [manage organization-wide Git roles](docs/OPERATIONS.md#organization-membership) in the administration page. Organization owners can also import repositories.

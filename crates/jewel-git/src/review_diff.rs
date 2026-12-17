@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct DiffFile {
     pub path: String,
     /// Zero-based line index of the file header in the unmodified patch.

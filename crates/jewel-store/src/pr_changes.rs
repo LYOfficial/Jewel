@@ -64,7 +64,7 @@ pub(super) async fn check_session(
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PullRequestChange {
     Edit {

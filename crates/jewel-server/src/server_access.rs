@@ -14,6 +14,8 @@ pub(super) fn admin<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a st
         .ok_or_else(|| store_error(StoreError::Forbidden))
 }
 
+/// List organization role candidates and their current revision as a superadmin.
+#[utoipa::path(get, path = "/api/v1/admin/organizations/{id}/members", tag = "Administration", responses((status = 200, body = jewel_store::Roster)))]
 pub(super) async fn roster(
     State(store): State<Store>,
     Path(org): Path<String>,
@@ -27,6 +29,9 @@ pub(super) async fn roster(
         .map_err(store_error)
 }
 
+/// Set an organization role. Use `none` to remove membership.
+#[utoipa::path(post, path = "/api/v1/admin/organizations/{id}/members", tag = "Administration", request_body = jewel_store::RoleChange,
+    responses((status = 200, body = jewel_store::Roster), (status = 409, description = "organization_members_changed")))]
 pub(super) async fn set_role(
     State(store): State<Store>,
     Path(org): Path<String>,
@@ -60,6 +65,9 @@ pub(super) fn member_session<'a>(
         .ok_or_else(|| store_error(StoreError::Forbidden))
 }
 
+/// Change code visibility using the members revision. Public still requires login.
+#[utoipa::path(post, path = "/api/v1/repositories/{id}/visibility", tag = "Repositories", request_body = jewel_store::VisibilityChange,
+    responses((status = 200, body = jewel_store::RepositoryRoster), (status = 409, description = "repository_visibility_changed")))]
 pub(super) async fn set_repository_visibility(
     State(store): State<Store>,
     Path(repo): Path<String>,
@@ -81,6 +89,8 @@ pub(super) async fn set_repository_visibility(
         })
 }
 
+/// Read the direct grants, inherited access and shared visibility revision.
+#[utoipa::path(get, path = "/api/v1/repositories/{id}/members", tag = "Repositories", responses((status = 200, body = jewel_store::RepositoryRoster)))]
 pub(super) async fn repository_members(
     State(store): State<Store>,
     Path(repo): Path<String>,
@@ -94,6 +104,9 @@ pub(super) async fn repository_members(
         .map_err(store_error)
 }
 
+/// Set a direct code grant or remove it with `none`. Project access is separate.
+#[utoipa::path(post, path = "/api/v1/repositories/{id}/members", tag = "Repositories", request_body = jewel_store::RepositoryRoleChange,
+    responses((status = 200, body = jewel_store::RepositoryRoster), (status = 409, description = "repository_members_changed")))]
 pub(super) async fn set_repository_role(
     State(store): State<Store>,
     Path(repo): Path<String>,
@@ -129,12 +142,15 @@ pub(super) async fn owns_namespace(store: &Store, session: &Session, owner: &str
         .unwrap_or(false)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Member {
     username: String,
 }
 
+/// Create a member as a superadmin. The initial password is shown only once.
+#[utoipa::path(post, path = "/api/v1/admin/members", tag = "Administration", request_body = Member,
+    responses((status = 201, body = openapi::Invitation), (status = 409, description = "namespace_taken")))]
 pub(super) async fn invite(
     State(store): State<Store>,
     auth: Session,
@@ -147,7 +163,10 @@ pub(super) async fn invite(
         Ok((user, password)) => (
             StatusCode::CREATED,
             [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"user":user,"initial_password":password})),
+            Json(openapi::Invitation {
+                user,
+                initial_password: password,
+            }),
         )
             .into_response(),
         Err(StoreError::Conflict) => (
@@ -278,7 +297,7 @@ pub(super) async fn authorize(
         }
         ["notifications", "read"] => write,
         ["deployments", _] => !write,
-        ["status" | "bootstrap" | "models" | "servers" | "deployments" | "runs"
+        ["status" | "openapi.json" | "bootstrap" | "models" | "servers" | "deployments" | "runs"
         | "notifications"] => !write,
         ["tasks" | "repositories" | "pull-requests"] => true,
         ["auth" | "git-keys" | "git-tokens" | "ssh-keys" | "external-identities" | "import-jobs", ..] => {

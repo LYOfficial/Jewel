@@ -52,5 +52,6 @@ toml = { version = "1.2", default-features = false, features = ["std", "parse", 
 tower-http = { version = "0.7", features = ["compression-gzip", "cors", "limit", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+utoipa = "6.0"
 uuid = { version = "1.11", features = ["serde", "v7"] }
 zstd = "0.14"

@@ -41,7 +41,7 @@ impl RunChecks<'_> {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct TakeoverPreview {
     pub state: String,
     pub return_state: RunState,
@@ -179,6 +179,13 @@ pub struct PublicationIntent {
     check_target: Option<String>,
 }
 
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PullPublication {
+    pub run_id: String,
+    pub source_oid: String,
+    pub checkpoint: String,
+}
+
 pub struct PublicationSnapshot<'a> {
     pub base: &'a str,
     pub previous: Option<&'a str>,
@@ -191,10 +198,7 @@ pub struct PublicationSnapshot<'a> {
 impl Store {
     /// Only trust the dispatch binding and the two events written together by
     /// resolve_publication. A branch name or a user-supplied PR body is not evidence.
-    pub async fn pull_publication(
-        &self,
-        pr: &str,
-    ) -> Result<Option<serde_json::Value>, StoreError> {
+    pub async fn pull_publication(&self, pr: &str) -> Result<Option<PullPublication>, StoreError> {
         let pair: Option<(String, String, String)> = sqlx::query_as(
             "SELECT d.run_id,e.message,c.message FROM agent_dispatch d
              JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
@@ -216,19 +220,25 @@ impl Store {
         ) else {
             return Ok(None);
         };
+        let (Some(source_oid), Some(checkpoint)) = (
+            event["source_oid"].as_str(),
+            snapshot["checkpoint"].as_str(),
+        ) else {
+            return Ok(None);
+        };
         if event["kind"] != "agent.published"
             || event["pull_request_id"] != pr
             || snapshot["kind"] != "checkpoint.appended"
             || snapshot["run_id"] != run
-            || !snapshot["checkpoint"].is_string()
-            || !event["source_oid"].is_string()
             || snapshot["business_commit"] != event["source_oid"]
         {
             return Ok(None);
         }
-        Ok(Some(
-            json!({"run_id":run,"source_oid":event["source_oid"],"checkpoint":snapshot["checkpoint"]}),
-        ))
+        Ok(Some(PullPublication {
+            run_id: run,
+            source_oid: source_oid.into(),
+            checkpoint: checkpoint.into(),
+        }))
     }
 
     pub async fn enqueue_agent(&self, run: &str, actor: &str) -> Result<(), StoreError> {

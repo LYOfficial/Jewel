@@ -41,7 +41,8 @@ jobs:
       - run: cargo run --locked -p jewel-core --example run-state-machine -- --check
       - run: python scripts/test-agent-gateway.py
       - run: python scripts/test-oauth.py
-      - run: python -m pip install playwright==1.65.2
+      - run: python -m pip install playwright==1.65.2 openapi-spec-validator==0.8.5
+      - run: python scripts/test-openapi.py
       - run: python scripts/test-web-feedback.py
       - run: python scripts/test-server-access.py
       - run: python scripts/test-web-network.py

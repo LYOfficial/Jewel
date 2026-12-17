@@ -2,13 +2,18 @@
 use super::*;
 use jewel_store::{MergePaths, PathPolicy};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = PathPolicyUpdate)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Update {
     revision: i64,
+    /// One pattern and @username per line. Empty text clears the platform policy.
     rules: String,
 }
 
+/// Read the platform path approval policy as a superadmin.
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/path-approvals", tag = "Pull requests",
+    responses((status = 200, body = PathPolicy)))]
 pub(super) async fn get_policy(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
@@ -22,6 +27,9 @@ pub(super) async fn get_policy(
         .map_err(store_error)
 }
 
+/// Replace the platform policy at the reviewed revision as a superadmin.
+#[utoipa::path(put, path = "/api/v1/repositories/{owner}/{repo}/path-approvals", tag = "Pull requests", request_body = Update,
+    responses((status = 200, body = PathPolicy), (status = 409, description = "Policy changed or merge in progress")))]
 pub(super) async fn set_policy(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
@@ -61,15 +69,36 @@ pub(super) fn evidence(repo: &FsPath, target: &str, tree: &str) -> Result<MergeP
     })
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+#[schema(as = PathApprovalPreview)]
+pub(super) enum Preview {
+    Ready {
+        items: Vec<jewel_store::PathApproval>,
+    },
+    Conflict {
+        conflict: bool,
+        paths: Vec<String>,
+    },
+    Invalid {
+        invalid: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'static str>,
+    },
+}
+
 pub(super) async fn preview(
     store: &Store,
     id: &str,
     repo: PathBuf,
     diff: &jewel_git::DiffSummary,
-) -> Result<serde_json::Value, StoreError> {
+) -> Result<Preview, StoreError> {
     // merge-tree --write-tree creates objects even for a read-only diff request.
     if data_disk::publish(&repo).is_err() {
-        return Ok(json!({"invalid":true,"error":"git_storage_full"}));
+        return Ok(Preview::Invalid {
+            invalid: true,
+            error: Some("git_storage_full"),
+        });
     }
     let source = diff.source_branch.clone();
     let target = diff.target_branch.clone();
@@ -83,16 +112,27 @@ pub(super) async fn preview(
     let paths = match result {
         Ok(Ok(paths)) => paths,
         Ok(Err(GitError::MergeConflict(paths))) => {
-            return Ok(json!({"conflict":true,"paths":paths}))
+            return Ok(Preview::Conflict {
+                conflict: true,
+                paths,
+            })
         }
-        _ => return Ok(json!({"invalid":true})),
+        _ => {
+            return Ok(Preview::Invalid {
+                invalid: true,
+                error: None,
+            })
+        }
     };
     match store
         .path_approvals(id, &diff.source_oid, &diff.target_oid, &paths)
         .await
     {
-        Ok(items) => Ok(json!({"items":items})),
-        Err(StoreError::InvalidValue(_)) => Ok(json!({"invalid":true})),
+        Ok(items) => Ok(Preview::Ready { items }),
+        Err(StoreError::InvalidValue(_)) => Ok(Preview::Invalid {
+            invalid: true,
+            error: None,
+        }),
         Err(other) => Err(other),
     }
 }

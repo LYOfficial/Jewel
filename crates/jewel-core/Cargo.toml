@@ -9,4 +9,5 @@ license.workspace = true
 jiff.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+utoipa = { workspace = true, optional = true }
 uuid.workspace = true

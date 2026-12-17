@@ -72,6 +72,7 @@ id_type!(ImportItemId);
 pub type Timestamp = JiffTimestamp;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum MergeMethod {
     #[default]
@@ -501,6 +502,7 @@ pub fn allows(role: Role, permission: Permission) -> bool {
 macro_rules! run_states {
     ($($state:ident),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
         #[serde(rename_all = "PascalCase")]
         pub enum RunState { $($state),+ }
 

@@ -23,7 +23,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct PathPolicy {
     pub revision: i64,
     pub rules: String,
@@ -35,7 +35,7 @@ pub struct MergePaths {
     pub merged_rules: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct PathApproval {
     pub pattern: String,
     pub username: String,

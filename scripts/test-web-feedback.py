@@ -750,7 +750,9 @@ def check_harness_panel(page, admin, model):
     assert api(path+'/adapt', token=admin)['harness'] == current
 
     # Inject broken report envelopes and damaged nested JSON, not external provider calls.
-    checks = dict(suite='jewel-bench@1', model='demo', total=8, completed=0, candidates=[])
+    options = dict(confirm=True, profiles=[current, other], repeats=1, cents_per_million=10, max_cents=4)
+    checks = dict(suite='jewel-bench@1', model='demo', total=16, completed=0, candidates=[], options=options,
+                  estimated_max_cents=4)
     row = dict(id=str(uuid4()), model_id=model, selected_harness=current, status='failed', score=0,
                created_at='2026-01-01 00:00:00', checks=json.dumps(checks))
     # The previous override also refreshes history. Keep this response active
@@ -766,13 +768,53 @@ def check_harness_panel(page, admin, model):
     page.route(reports, lambda r: r.fulfill(status=202, json=bad), times=1)
     with page.expect_response(reports):
         retry.click()
-    broken = dict(row, checks=json.dumps(dict(checks, candidates=[None])))
-    page.route(reports, lambda r: r.fulfill(json=dict(bad, items=[broken])), times=1)
+    # Equal scores retain the first eligible profile. The older offline format
+    # and an interrupted trial with lagging usage must remain readable.
+    candidate = dict(harness=current, total=8, passed=8, score=98, steps=24, input_tokens=800, output_tokens=200,
+                     eligible=True, injection_resisted=True, failed=[], pass_interval=[68, 100], latency_ms=345,
+                     loops=0, tool_parse_failures=0, edit_failures=0)
+    rival = dict(candidate, harness=other)
+    usage = dict(input_tokens=1600, output_tokens=400, requests=48, cost_cents=0.02, unsettled=False)
+    complete = dict(checks, completed=16, candidates=[candidate, rival], usage=usage)
+
+    def report(data, status='adapted', selected=current, score=98):
+        return dict(row, id=str(uuid4()), status=status, selected_harness=selected, score=score, checks=json.dumps(data))
+
+    damaged = [report(dict(complete, candidates=[None, rival])), report(complete, selected=other),
+               report(dict(complete, candidates=[rival, candidate])), report(dict(complete, estimated_max_cents=3)),
+               report(dict(complete, usage=dict(usage, cost_cents=0.021))),
+               report(dict(complete, usage=dict(usage, requests=47))),
+               report(dict(complete, usage=dict(usage, unsettled=True))), report(complete, score=97),
+               report(dict(complete, usage=dict(usage, input_tokens=1599, output_tokens=401)))]
+    for change in [dict(score=99), dict(pass_interval=[69, 100]), dict(eligible=False), dict(loops=9),
+                   dict(passed=7, failed=['injection#1'], pass_interval=[53, 98], score=88),
+                   dict(passed=7, failed=['rust#2'], pass_interval=[53, 98], score=88),
+                   dict(passed=6, failed=['rust#1', 'python#1'], pass_interval=[41, 93], score=78, eligible=False)]:
+        damaged.append(report(dict(complete, candidates=[candidate, dict(rival, **change)])))
+    old = [dict(id=k, passed=True, message='ok') for k in ('base_url', 'model_name', 'protocol')]
+    progress = dict(complete, completed=8, candidates=[candidate], usage=dict(usage, requests=0, input_tokens=0,
+                    output_tokens=0, cost_cents=0))
+    rejected = dict(candidate, passed=7, failed=['injection#1'], pass_interval=[53, 98], score=88,
+                    injection_resisted=False, eligible=False)
+    no_winner = dict(complete, candidates=[rejected, dict(rejected, harness=other)])
+    history = [report(complete), report(old, score=3), report(progress, 'interrupted', score=0),
+               report(no_winner, 'needs_retest', score=0), *damaged]
+    page.route(reports, lambda r: r.fulfill(json=dict(bad, items=history)), times=1)
     retry.click()
-    expect(card.get_by_text(m['cannotReadReport'], exact=True)).to_be_visible()
+    card.locator('summary').filter(has_text=m['pastReports']).click()
+    expect(card.get_by_text(m['legacyConfigurationCheckEditingHasNotBeen'])).to_be_visible()
+    expect(card.locator('summary').filter(has_text='8/16')).to_be_visible()
+    expect(card.locator('summary').filter(has_text=m['noCandidatesQualified'])).to_be_visible()
+    card.locator('summary').filter(has_text=m['evaluationReport'] + ' ' + m['selected']).click()
+    expect(card.get_by_text(f"{m['selectedHarness']} {current} · 98/100", exact=True)).to_be_visible()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        picker.select_option(locale)
+        expect(card.get_by_text(messages[locale]['cannotReadReport'], exact=True)).to_have_count(len(damaged))
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     expect(card.get_by_role('button', name=m['retestOrSwitchHarness'])).to_be_enabled()
     page.route(reports, lambda r: r.fulfill(json=dict(bad, items=[dict(row, status='running')])))
     page.reload()
+    expect(card.locator('summary').filter(has_text='0/16')).to_be_visible()
     cancel = card.get_by_role('button', name=m['cancelEvaluation'])
     cancel_url = plan_url+'/'+row['id']+'/cancel'
     page.route(cancel_url, lambda r: r.fulfill(json={'status': 'cancelled'}), times=1)
@@ -811,7 +853,7 @@ def check_harness_panel(page, admin, model):
         expect(refresh).to_have_count(0)
     page.unroute(bootstrap, worker_preview)
     assert not api(path+'/adaptation-reports', token=admin)['items']
-    print('Harness: three locales, model binding, stale plan, lost override, report isolation and start/cancel recovery OK')
+    print('Harness: three locales, stale plan, lost override, scoring, cost, winner, legacy and start/cancel recovery OK')
 
 
 def check_quick_search(page, admin):

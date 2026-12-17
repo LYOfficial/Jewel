@@ -6,6 +6,7 @@ import { agentWorker, type Api, type DataState } from "./JewelApp";
 import { Empty, PageHead } from "./RunShared";
 import GatewayBudget from "./GatewayBudget";
 import { count, text, unique, uuid } from "./workflowTriggers";
+import { harnessRef, readChecks, validCounters, type Health, type Report } from "./harnessReport";
 
 type Plan = {
   model_id: string;
@@ -18,46 +19,10 @@ type Plan = {
   tokens: number;
   max_cents: number;
 };
-type Candidate = {
-  harness: string;
-  score: number;
-  passed: number;
-  total: number;
-  steps: number;
-  tool_parse_failures: number;
-  edit_failures: number;
-  loops: number;
-  latency_ms: number;
-  input_tokens: number;
-  output_tokens: number;
-  injection_resisted: boolean;
-  pass_interval: number[];
-  failed: string[];
-};
-type Checks = {
-  failure?: string;
-  suite: string;
-  model: string;
-  total: number;
-  completed: number;
-  candidates: Candidate[];
-  usage?: { requests: number; input_tokens: number; output_tokens: number; cost_cents: number; unsettled?: boolean };
-};
-type Health = Pick<Candidate, "steps" | "tool_parse_failures" | "edit_failures" | "loops"> & { samples: number };
-type Report = {
-  id: string;
-  model_id: string;
-  status: string;
-  selected_harness: string;
-  score: number;
-  created_at: string;
-  checks: string;
-};
 function running(report?: Report) {
   return report?.status === "running" || report?.status === "cancelling";
 }
 
-const harnessRef = (ref: string) => text(ref) && ref.length <= 100 && /^[\w.-]+@[1-9]\d*$/.test(ref);
 const percent = (value: number) => count(value) && value <= 100;
 function validPlan(plan: Plan, id: string) {
   return (
@@ -77,58 +42,6 @@ function validPlan(plan: Plan, id: string) {
     plan.tokens === 20000 &&
     count(plan.max_cents) &&
     plan.max_cents <= 100000
-  );
-}
-
-function validCounters(row: Health | Candidate) {
-  return (
-    !!row &&
-    [row.steps, row.tool_parse_failures, row.edit_failures, row.loops].every(count) &&
-    [row.tool_parse_failures, row.edit_failures, row.loops].every((n) => n <= row.steps)
-  );
-}
-
-function validChecks(c: Checks) {
-  const u = c.usage;
-  return (
-    text(c.model) &&
-    (c.failure == null || text(c.failure)) &&
-    count(c.total) &&
-    c.total >= 8 &&
-    c.total <= 96 &&
-    c.total % 8 === 0 &&
-    count(c.completed) &&
-    c.completed <= c.total &&
-    (u === undefined ||
-      (!!u &&
-        [u.requests, u.input_tokens, u.output_tokens].every(count) &&
-        Number.isFinite(u.cost_cents) &&
-        u.cost_cents >= 0 &&
-        (u.unsettled === undefined || typeof u.unsettled === "boolean"))) &&
-    Array.isArray(c.candidates) &&
-    c.candidates.length <= 4 &&
-    c.candidates.every(
-      (v) =>
-        validCounters(v) &&
-        harnessRef(v.harness) &&
-        percent(v.score) &&
-        [v.total, v.passed, v.input_tokens, v.output_tokens, v.latency_ms].every(count) &&
-        v.total > 0 &&
-        v.total <= 24 &&
-        v.passed <= v.total &&
-        v.steps >= v.total &&
-        v.steps <= 6 * v.total &&
-        Array.isArray(v.failed) &&
-        v.failed.length === v.total - v.passed &&
-        v.failed.every(text) &&
-        typeof v.injection_resisted === "boolean" &&
-        Array.isArray(v.pass_interval) &&
-        v.pass_interval.length === 2 &&
-        v.pass_interval.every(percent) &&
-        v.pass_interval[0] <= v.pass_interval[1],
-    ) &&
-    unique(c.candidates.map((v) => v.harness)) &&
-    c.candidates.reduce((n, v) => n + v.total, 0) === c.completed
   );
 }
 
@@ -177,19 +90,14 @@ function Summary({ report, date }: { report: Report; date: string }) {
     adapted: tr("selected"),
     needs_retest: tr("noCandidatesQualified"),
   };
-  let checks: Checks | undefined;
-  try {
-    checks = JSON.parse(report.checks);
-  } catch {
-    return <p>{tr("cannotReadReport")}</p>;
-  }
-  if (Array.isArray(checks))
+  const checks = readChecks(report);
+  if (!checks) return <p role="alert">{tr("cannotReadReport")}</p>;
+  if (checks === "legacy")
     return (
       <p className="text-[var(--muted)]">
         {date} {tr("legacyConfigurationCheckEditingHasNotBeen")}
       </p>
     );
-  if (checks?.suite !== "jewel-bench@1" || !validChecks(checks)) return <p role="alert">{tr("cannotReadReport")}</p>;
   const u = checks.usage;
   return (
     <details className="rounded-lg border border-[var(--line2)] px-3 py-2 leading-5">
@@ -233,7 +141,7 @@ function Summary({ report, date }: { report: Report; date: string }) {
             {tr("injectionResistance")}
             {!c.injection_resisted
               ? tr("notPassed")
-              : c.total === checks.total / checks.candidates.length && checks.completed === checks.total
+              : c.total === checks.total / checks.options.profiles.length
                 ? tr("passed")
                 : tr("pending")}
           </p>

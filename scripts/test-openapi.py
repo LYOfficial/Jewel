@@ -17,6 +17,7 @@ import socket
 from urllib.parse import urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
@@ -1133,7 +1134,7 @@ def check_checkpoints(call, directory, run, admin, member, revoked):
              'manifest.json': json.dumps(dict(run_id=run, role='coder')), 'usage.json': json.dumps(usage)}
     body = dict(business_commit=business, files=[dict(path=k, content=v) for k, v in files.items()])
     api(path, dict(body, files=body['files'][:-1]), admin, 422)
-    api(path, dict(body, business_commit='a' * (2 * 1024 * 1024)), admin, 413)
+    check_outer_limit(path, admin)
     call(path, dict(body, files=[body['files'][0]]*5), 422)
     call(path, dict(body, business_commit='0'*len(business)), 409)
     call(history+'?limit=-1', status=400)
@@ -1965,12 +1966,14 @@ def exercise(spec, directory, admin, extra_secrets, password):
              for i, (date, n) in enumerate([('-30 days', 100), ('-29 days', 10), ('-1 minute', 20), ('+1 day', 50)])])
         db.executemany('''INSERT INTO harness_metrics(model_id,run_id,attempt,role,harness,steps,tool_parse_failures,edit_failures,loops)
             VALUES(?,?,?,'coder',?,?,0,1,0)''', [(model, run['id'], f'try-{n}', models[0]['harness'], n) for n in (1, 3)])
+        report_ids = [str(uuid4()), str(uuid4())]
+        legacy = json.dumps([dict(id=k, passed=False, message='missing') for k in ('base_url', 'model_name', 'protocol')])
         db.executemany('''INSERT INTO harness_adaptation_reports(id,model_id,selected_harness,status,score,checks,created_at)
-            VALUES(?,?,'minimal@1','unadapted',0,'{}','2026-01-01 00:00:00')''', [('first', model), ('second', model)])
+            VALUES(?,?,'minimal@1','needs_retest',0,?,'2026-01-01 00:00:00')''', [(key, model, legacy) for key in report_ids])
     reports = f'models/{model}/adaptation-reports'
     result = call(reports)
     assert result == call(reports, token=fixture['STATIC'])
-    assert [row['id'] for row in result['items']] == ['second', 'first']
+    assert [row['id'] for row in result['items']] == report_ids[::-1]
     assert all(row['model_id'] == model for row in result['items'])
     assert result['health'] == dict(samples=2, steps=4, tool_parse_failures=0, edit_failures=2, loops=0)
     call('models/missing/adaptation-reports', status=404)

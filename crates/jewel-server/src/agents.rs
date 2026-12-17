@@ -18,7 +18,7 @@ use std::{
 mod playback;
 pub(super) mod workspace;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, utoipa::ToSchema)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct DispatchOptions {
     auto_checks: bool,
@@ -27,10 +27,18 @@ pub(super) struct DispatchOptions {
     run_checks: Option<workflow_dispatch::RunTarget>,
 }
 
+/// Queue a pinned Run. A workflow grant requires post_merge_checks and a human superadmin session.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/dispatch", operation_id = "dispatch_agent", tag = "Runs",
+    request_body = DispatchOptions, responses((status = 202, description = "Queued"),
+        (status = 400, description = "Invalid request or grant without post-merge checks"),
+        (status = 404, description = "Unknown Run or branch"), (status = 409, description = "Stale grant, Run or target"),
+        (status = 413, description = "Request or workflow limit exceeded"), (status = 422, description = "Invalid fields or workflow"),
+        (status = 507, description = "Insufficient storage")))]
 pub(super) async fn dispatch(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<StatusCode, Response> {
     let actor = auth
@@ -49,8 +57,9 @@ pub(super) async fn dispatch(
         if !options.post_merge_checks {
             return Err(StatusCode::BAD_REQUEST.into_response());
         }
-        workflow_values::verify(&store, &id, &auth, approval).await?;
-        PostMerge::Trusted(approval)
+        let session = server_access::admin(&auth, &headers)?;
+        workflow_values::verify(&store, &id, approval).await?;
+        PostMerge::Trusted { approval, session }
     } else {
         PostMerge::from(options.post_merge_checks)
     };

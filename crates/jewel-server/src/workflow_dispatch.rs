@@ -19,7 +19,7 @@ pub(super) struct Preview {
     event: Event,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RunTarget {
     pub branch: String,

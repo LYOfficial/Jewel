@@ -66,8 +66,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reference {
     pub job: String,
     pub env: String,
@@ -75,15 +74,31 @@ pub struct Reference {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[schema(as = WorkflowBinding)]
+#[serde(deny_unknown_fields)]
 pub struct Binding {
-    #[serde(flatten)]
-    pub reference: Reference,
+    pub job: String,
+    pub env: String,
+    pub kind: String,
+    pub name: String,
     pub scope: String,
     pub revision: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+impl Binding {
+    pub fn reference(&self) -> Reference {
+        Reference {
+            job: self.job.clone(),
+            env: self.env.clone(),
+            kind: self.kind.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[schema(as = WorkflowApproval)]
 #[serde(deny_unknown_fields)]
 pub struct Approval {
     pub branch: String,
@@ -95,7 +110,10 @@ pub struct Approval {
 pub enum PostMerge<'a> {
     Off,
     Checks,
-    Trusted(&'a Approval),
+    Trusted {
+        approval: &'a Approval,
+        session: &'a str,
+    },
 }
 
 impl From<bool> for PostMerge<'_> {
@@ -126,7 +144,10 @@ async fn resolve(
             WHERE r.id=? AND v.kind=? AND v.name=? ORDER BY CASE WHEN v.scope='instance' THEN 2 WHEN v.scope='repository:'||p.id THEN 0 ELSE 1 END LIMIT 1")
             .bind(run).bind(&reference.kind).bind(&reference.name).fetch_optional(&mut **tx).await?.ok_or_else(stale)?;
         result.push(Binding {
-            reference: reference.clone(),
+            job: reference.job.clone(),
+            env: reference.env.clone(),
+            kind: reference.kind.clone(),
+            name: reference.name.clone(),
             scope,
             revision,
         });
@@ -140,11 +161,12 @@ impl Approval {
         tx: &mut Transaction<'_, Sqlite>,
         run: &str,
         actor: &str,
+        session: &str,
     ) -> Result<(), StoreError> {
-        if admin(tx).await? != actor {
+        if admin_session(tx, session).await? != actor {
             return Err(StoreError::Forbidden);
         }
-        let refs: Vec<_> = self.bindings.iter().map(|b| b.reference.clone()).collect();
+        let refs: Vec<_> = self.bindings.iter().map(Binding::reference).collect();
         if resolve(tx, run, &refs).await? != self.bindings {
             return Err(stale());
         }
@@ -164,9 +186,8 @@ impl Approval {
             return Err(stale());
         }
         for b in &self.bindings {
-            let r = &b.reference;
             sqlx::query("INSERT INTO workflow_bindings(run_id,job,env,scope,kind,name,revision) VALUES(?,?,?,?,?,?,?)")
-                .bind(run).bind(&r.job).bind(&r.env).bind(&b.scope).bind(&r.kind).bind(&r.name).bind(&b.revision).execute(&mut **tx).await?;
+                .bind(run).bind(&b.job).bind(&b.env).bind(&b.scope).bind(&b.kind).bind(&b.name).bind(&b.revision).execute(&mut **tx).await?;
         }
         audit(
             tx,
@@ -180,12 +201,13 @@ impl Store {
     pub async fn revoke_workflow_grant(
         &self,
         run: &str,
+        session: &str,
         branch: &str,
         revision: &str,
         path: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = admin(&mut tx).await?;
+        let actor = admin_session(&mut tx, session).await?;
         // Grants are immutable and can only be created once, at first dispatch.
         let changed=sqlx::query("UPDATE workflow_grants SET revoked='operator' WHERE run_id=? AND branch=? AND revision=? AND path=? AND revoked IS NULL")
             .bind(run).bind(branch).bind(revision).bind(path).execute(&mut *tx).await?;
@@ -200,10 +222,11 @@ impl Store {
     pub async fn preview_bindings(
         &self,
         run: &str,
+        session: &str,
         refs: &[Reference],
     ) -> Result<Vec<Binding>, StoreError> {
         let mut tx = self.pool.begin().await?;
-        admin(&mut tx).await?;
+        admin_session(&mut tx, session).await?;
         resolve(&mut tx, run, refs).await
     }
 

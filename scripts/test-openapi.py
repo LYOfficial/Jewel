@@ -663,6 +663,78 @@ def check_vault(call, spec, alice, key, extra_secrets):
     print('SSH vault: ownership, import, generation, audit rollback and redaction OK')
 
 
+def check_workflow_values(call, spec, admin, member, org, model, extra_secrets):
+    repo = call('repositories', dict(owner='admin', name='workflow'), 201)['repository']['id']
+    schema = spec['components']['schemas']['WorkflowValueWrite']
+    assert schema['additionalProperties'] is False and schema['properties']['value']['writeOnly']
+    write = Draft202012Validator(schema)
+    prefix = 'admin/workflow-values/'
+    secret = secrets.token_hex(30)
+    extra_secrets.append(secret)
+    entry = dict(name='RELEASE_KEY', kind='secret', value=secret)
+    for invalid in [dict(value=''), dict(value='a\rb'), dict(value='\0'), dict(name='JEWEL_INTERNAL'),
+                    dict(name='1BAD'), dict(kind='unknown'), {secret: 'bad'}]:
+        body = dict(entry, **invalid)
+        assert not write.is_valid(body)
+        assert api(prefix+'instance', body, admin, 400) == {'error': 'invalid value: workflow_value'}
+    api(prefix+'instance', dict(entry, value=secret+'x'*32768), admin, 413)
+    call(prefix+'repository:missing', entry, 404)
+    call(prefix+'instance', dict(entry, value='界'*1366), 400)
+    for scope in ('instance', 'organization:'+org, 'repository:'+repo):
+        path = prefix + scope.replace(':', '%3A')
+        assert call(path) == {'items': []}
+        item = call(path, dict(entry, kind='variable', value='\x01'*4096))
+        assert set(item) == {'scope', 'kind', 'name', 'revision', 'updated_at'} and item['scope'] == scope
+        assert call(path)['items'] == [item]
+        change = dict(entry, kind='variable', expected_revision=item['revision'])
+        remove = path+'/'+item['revision']+'/remove'
+        for token, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+            call(path, token=token, status=status)
+            call(path, change, status, token=token)
+            call(remove, token=token, method='POST', status=status)
+        replaced = call(path, change)
+        assert replaced['revision'] != item['revision'] and secret not in json.dumps(replaced)
+        call(path, change, 409)
+        call(remove, method='POST', status=409)
+        assert call(path+'/'+replaced['revision']+'/remove', method='POST') == {'removed': True}
+    path = '.jewel/workflows/release.yml'
+    definition = ('on: jewel.merged\njobs:\n  verify:\n    secrets:\n      KEY: ${{ secrets.RELEASE_KEY }}\n'
+                  '    steps:\n      - run: echo ok\n')
+    code = 'repositories/admin/workflow/'
+    change = dict(branch='main', expected_head='', initialize=True, message='Verify bindings',
+                  changes=[dict(path=path, content=definition, create_only=True)])
+    oid = call(code+'commit', change, 201)['commit_id']
+    call(code+'models', dict(coder=model), method='PUT')
+    task = call('tasks', dict(owner='admin', repository='workflow', title='Verify bindings'), 201)['id']
+    run = 'runs/' + call('tasks/'+task+'/runs', {}, 201)['id']
+    preview = run+'/workflow-grant'
+    dispatch = run+'/dispatch'
+    target = dict(branch='main', revision=oid, path=path)
+    assert call(preview)['items'] == [dict(path=path, reason='unavailable')]
+    vault = prefix+'instance'
+    saved = call(vault, entry)
+    binding = dict(job='verify', env='KEY', kind='secret', name=entry['name'], scope='instance', revision=saved['revision'])
+    assert call(preview) == dict(branch='main', revision=oid, items=[dict(path=path, bindings=[binding])])
+    grant = dict(post_merge_checks=True, workflow_grant=dict(target, bindings=[binding]))
+    bad = dict(binding, unexpected=True)
+    assert not Draft202012Validator(spec['components']['schemas']['WorkflowBinding']).is_valid(bad)
+    api(dispatch, dict(grant, workflow_grant=dict(target, bindings=[bad])), admin, 422)
+    for token in (member, fixture['STATIC']):
+        call(preview, token=token, status=403)
+        call(dispatch, grant, 403, token=token)
+        call(preview+'/revoke', target, 403, token=token)
+    call(dispatch, dict(grant, post_merge_checks=False), 400)
+    replaced = call(vault, dict(entry, expected_revision=saved['revision']))
+    call(dispatch, grant, 409)
+    binding['revision'] = replaced['revision']
+    call(dispatch, grant, 202)
+    call(preview+'/revoke', dict(target, branch='other'), 409)
+    assert call(preview+'/revoke', target) == {'revoked': True}
+    call(preview+'/revoke', target, 409)
+    call(vault+'/'+binding['revision']+'/remove', method='POST')
+    print('Workflow values: three scopes, redaction, exact post-merge dispatch, rotation and revocation OK')
+
+
 def exercise(spec, directory, admin, extra_secrets):
     api('openapi.json', status=401)
     assert api('openapi.json', token=admin) == spec
@@ -955,6 +1027,7 @@ def exercise(spec, directory, admin, extra_secrets):
     call(action, dict(action='remove'), 204)
     call(action, dict(action='test'), 404)
     assert not call(hooks)['items']
+    check_workflow_values(call, spec, admin, fresh, org['id'], model, extra_secrets)
     check_model_choices(call, admin, fresh, invite['user']['id'], model, directory, extra_secrets)
     for key, field in [('RepositoryBranchRequest', 'from_branch'), ('CreatePullRequestRequest', 'target_branch')]:
         model = spec['components']['schemas'][key]
@@ -997,7 +1070,7 @@ def exercise(spec, directory, admin, extra_secrets):
     file_schema = root.evolve(schema=spec['components']['schemas']['RepositoryFileChange'])
     assert file_schema.is_valid(dict(path='a', content=None)) and not file_schema.is_valid(dict(path='a'))
     for op in routes.values():
-        if op['operationId'] in ('create_run', 'merge_pull_request', 'probe'):
+        if op['operationId'] in ('create_run', 'merge_pull_request', 'probe', 'dispatch_agent'):
             body = op['requestBody']
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])

@@ -239,14 +239,6 @@ async fn serve() -> Result<()> {
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
         .route("/api/v1/audit", post(audit))
-        .route(
-            "/api/v1/admin/workflow-values/{scope}",
-            get(workflow_values::list).post(workflow_values::write),
-        )
-        .route(
-            "/api/v1/admin/workflow-values/{scope}/{revision}/remove",
-            post(workflow_values::remove),
-        )
         .route("/api/v1/external-identities", get(oauth::links))
         .route(
             "/api/v1/external-identities/{provider}/unlink",
@@ -300,7 +292,6 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/schedules/{schedule}/stop",
             post(schedules::stop),
         )
-        .route("/api/v1/runs/{id}/dispatch", post(agents::dispatch))
         .route(
             "/api/v1/runs/{id}/guidance",
             post(agents::guide).layer(axum::extract::DefaultBodyLimit::max(8192)),
@@ -353,14 +344,6 @@ async fn serve() -> Result<()> {
             post(release_run_takeover),
         )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
-        .route(
-            "/api/v1/runs/{id}/workflow-grant",
-            get(workflow_values::preview),
-        )
-        .route(
-            "/api/v1/runs/{id}/workflow-grant/revoke",
-            post(workflow_values::revoke),
-        )
         .route(
             "/api/v1/runs/{id}/workflows",
             get(workflow_dispatch::list).post(workflow_dispatch::start),

@@ -2,11 +2,32 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ApiError, useFeedback, useLanguage } from "../i18n";
+import { ApiError, parseDate, useFeedback, useLanguage } from "../i18n";
 import type { Api, Repository } from "./JewelApp";
 
-type Entry = { name: string; kind: "secret" | "variable"; revision: string; updated_at: string };
+type Entry = { scope: string; name: string; kind: "secret" | "variable"; revision: string; updated_at: string };
 type Props = { api: Api; repositories: Repository[]; organizations: { id: string; slug: string }[] };
+
+function validEntries(items: Entry[], scope: string) {
+  return (
+    Array.isArray(items) &&
+    items.length <= 128 &&
+    items.every(
+      (item) =>
+        item?.scope === scope &&
+        Object.keys(item).length === 5 &&
+        (item.kind === "secret" || item.kind === "variable") &&
+        typeof item.name === "string" &&
+        /^(?!JEWEL_)[A-Z_][A-Z0-9_]{0,63}$/.test(item.name) &&
+        typeof item.revision === "string" &&
+        /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(item.revision) &&
+        typeof item.updated_at === "string" &&
+        Number.isFinite(+parseDate(item.updated_at)),
+    ) &&
+    new Set(items.map((item) => item.revision)).size === items.length &&
+    new Set(items.map((item) => item.kind + ":" + item.name)).size === items.length
+  );
+}
 
 export default function WorkflowValues({ api, repositories, organizations }: Props) {
   const { tr, term } = useLanguage();
@@ -69,15 +90,18 @@ function Entries({
   const kindLabel = (kind: Entry["kind"]) => tr(kind === "secret" ? "workflowSecret" : "workflowVariable");
   useEffect(() => {
     const controller = new AbortController();
-    api<{ items: Entry[] }>(url, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) })
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    api<{ items: Entry[] }>(url, { signal })
       .then(({ items }) => {
-        if (!controller.signal.aborted) setRows(items);
+        signal.throwIfAborted();
+        if (!validEntries(items, scope)) throw new Error();
+        setRows(items);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setError("operationFailed");
+        if (!controller.signal.aborted) setError("couldNotLoadDataTryAgain");
       });
     return () => controller.abort();
-  }, [url, api, version, setError]);
+  }, [url, api, version, scope, setError]);
 
   function refresh() {
     setError("");
@@ -91,11 +115,13 @@ function Entries({
     if (!form && entry !== "new" && !confirm(tr("removeWorkflowValue", label, kindLabel(entry.kind), entry.name)))
       return;
     const data = form && new FormData(form);
+    const kind = entry === "new" ? data?.get("kind") : entry.kind;
+    const name = entry === "new" ? data?.get("name") : entry.name;
     const body =
       data &&
       JSON.stringify({
-        kind: entry === "new" ? data.get("kind") : entry.kind,
-        name: entry === "new" ? data.get("name") : entry.name,
+        kind,
+        name,
         value: data.get("value"),
         expected_revision: entry === "new" ? undefined : entry.revision,
       });
@@ -105,20 +131,32 @@ function Entries({
     setNotice("");
     setEditing(undefined);
     try {
-      const result = await api<Entry>(form || entry === "new" ? url : `${url}/${entry.revision}/remove`, {
-        method: "POST",
-        body: body ?? "{}",
-        signal: AbortSignal.timeout(15000),
-      });
+      const signal = AbortSignal.timeout(15000);
       const next = rows.filter((r) => entry === "new" || r.revision !== entry.revision);
-      setRows(form ? [result, ...next] : next);
+      if (form) {
+        const result = await api<Entry>(url, { method: "POST", body, signal });
+        signal.throwIfAborted();
+        next.unshift(result);
+        if (
+          !validEntries(next, scope) ||
+          result.name !== name ||
+          result.kind !== kind ||
+          (entry !== "new" && result.revision === entry.revision)
+        )
+          throw new Error();
+      } else if (entry !== "new") {
+        const result = await api<{ removed: boolean }>(`${url}/${entry.revision}/remove`, { method: "POST", signal });
+        signal.throwIfAborted();
+        if (result?.removed !== true) throw new Error();
+      } else return;
+      setRows(next);
       setNotice(form ? "workflowValueSaved" : "workflowValueRemoved");
     } catch (e) {
       setRows(undefined);
       setError(
         e instanceof ApiError && e.status === 409
           ? "workflowValueChanged"
-          : e instanceof ApiError && e.status === 400
+          : e instanceof ApiError && [400, 413].includes(e.status)
             ? "valueFormat"
             : "workflowValueUnknown",
       );

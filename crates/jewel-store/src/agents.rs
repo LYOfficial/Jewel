@@ -348,8 +348,8 @@ impl Store {
         {
             return Err(StoreError::Forbidden);
         }
-        if let PostMerge::Trusted(approval) = post_merge {
-            approval.grant(&mut tx, run, actor).await?;
+        if let PostMerge::Trusted { approval, session } = post_merge {
+            approval.grant(&mut tx, run, actor, session).await?;
         }
         if let Some(plan) = &checks {
             let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.kind='human' AND (? OR u.is_superadmin))")

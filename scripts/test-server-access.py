@@ -3136,25 +3136,51 @@ def check_workflow_values(directory, page, admin, user, repo, extra_secrets):
         expect(panel.get_by_role('status')).to_have_text(messages['workflowValueSaved'])
         saved, = api(path, token=admin)['items']
         assert set(saved) == {'name', 'kind', 'scope', 'revision', 'updated_at'} and saved['scope'] == scope
+        url = api.__globals__['base'] + '/api/v1/' + path.replace(':', '%3A')
+        invalid = [[dict(saved, scope='wrong')], [saved, saved], [dict(saved, revision='../bad')]][index]
+        page.route(url, lambda route, _request, data=invalid: route.fulfill(json={'items': data}), times=1)
+        refresh = panel.get_by_role('button', name=messages['refresh'], exact=True)
+        refresh.click()
+        expect(panel.get_by_role('alert')).to_have_text(messages['couldNotLoadDataTryAgain'])
+        expect(panel.get_by_role('button', name=messages['addWorkflowValue'])).to_be_disabled()
+        expect(panel.get_by_role('button', name=messages['remove'], exact=True)).to_have_count(0)
+        refresh.click()
         api(path, entry, admin, 409)
         panel.get_by_role('button', name=messages['replaceWorkflowValue']).click()
         expect(panel.locator('[name=value]')).to_have_value('')
         panel.locator('[name=value]').fill(values[index+3])
         if index == 0:
             api(path, dict(entry, expected_revision=saved['revision']), admin)
+        if index == 1:
+            def stale_receipt(route, _request, previous=saved):
+                response = route.fetch()
+                assert response.status == 200 and response.json()['revision'] != previous['revision']
+                route.fulfill(json=previous)
+            page.route(url, stale_receipt, times=1)
         panel.get_by_role('button', name=messages['saveChanges']).click()
-        if index == 0:
-            expect(panel.get_by_role('alert')).to_have_text(messages['workflowValueChanged'])
-            panel.get_by_role('button', name=messages['refresh']).click()
+        if index < 2:
+            expect(panel.get_by_role('alert')).to_have_text(messages['workflowValueChanged' if not index else 'workflowValueUnknown'])
+            expect(panel.locator('[name=value]')).to_have_count(0)
+            refresh.click()
         else:
             expect(panel.get_by_role('status')).to_have_text(messages['workflowValueSaved'])
         current, = api(path, token=admin)['items']
         assert current['revision'] != saved['revision']
         api(path + '/' + saved['revision'] + '/remove', {}, admin, 409)
         api(path + '/' + current['revision'] + '/remove', {}, user, 403)
+        if index == 2:
+            def lost_removal(route):
+                assert route.fetch().json() == {'removed': True}
+                route.fulfill(json={'removed': False})
+            page.route(url + '/' + current['revision'] + '/remove', lost_removal, times=1)
         page.once('dialog', lambda d: d.accept())
         panel.get_by_role('button', name=messages['remove'], exact=True).click()
-        expect(panel.get_by_role('status')).to_have_text(messages['workflowValueRemoved'])
+        if index == 2:
+            expect(panel.get_by_role('alert')).to_have_text(messages['workflowValueUnknown'])
+            refresh.click()
+            expect(panel).to_contain_text(messages['workflowValuesEmpty'])
+        else:
+            expect(panel.get_by_role('status')).to_have_text(messages['workflowValueRemoved'])
         assert not api(path, token=admin)['items']
         api(path, dict(entry, kind='variable', value=values[index]), admin)
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:

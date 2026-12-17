@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Write-only workflow settings. Each replacement has a new identity and data key.
-use super::{
-    schedules::{admin, audit},
-    MasterKey, Store, StoreError,
-};
+use super::{admin_session, schedules::audit, MasterKey, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Sqlite, SqlitePool, Transaction};
@@ -20,21 +17,34 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     trusted::migrate(pool).await
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
+#[schema(as = WorkflowValueMetadata)]
 pub struct Metadata {
     pub scope: String,
+    #[schema(pattern = "^(secret|variable)$")]
     pub kind: String,
     pub name: String,
     pub revision: String,
     pub updated_at: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = WorkflowValueWrite)]
 #[serde(deny_unknown_fields)]
 pub struct Write {
+    #[schema(pattern = "^(secret|variable)$")]
     pub kind: String,
+    #[schema(pattern = "^(?!JEWEL_)[A-Z_][A-Z0-9_]{0,63}$")]
     pub name: String,
+    /// 1–4096 UTF-8 bytes, excluding NUL, CR and LF.
+    #[schema(
+        write_only,
+        min_length = 1,
+        max_length = 4096,
+        pattern = "^[^\\u0000\\r\\n]+$"
+    )]
     pub value: String,
+    /// Omit to create. Replacements require the current revision.
     pub expected_revision: Option<String>,
 }
 
@@ -80,8 +90,12 @@ pub(super) async fn diagnose(
     Ok(sample.is_none_or(|row| row.open(master).is_ok()))
 }
 
-async fn authorize(tx: &mut Transaction<'_, Sqlite>, scope: &str) -> Result<String, StoreError> {
-    let actor = admin(tx).await?;
+async fn authorize(
+    tx: &mut Transaction<'_, Sqlite>,
+    scope: &str,
+    session: &str,
+) -> Result<String, StoreError> {
+    let actor = admin_session(tx, session).await?;
     let exists = match scope.split_once(':') {
         None if scope == "instance" => true,
         Some(("repository", id)) => {
@@ -109,9 +123,13 @@ fn stale() -> StoreError {
 }
 
 impl Store {
-    pub async fn workflow_values(&self, scope: &str) -> Result<Vec<Metadata>, StoreError> {
+    pub async fn workflow_values(
+        &self,
+        scope: &str,
+        session: &str,
+    ) -> Result<Vec<Metadata>, StoreError> {
         let mut tx = self.pool.begin().await?;
-        authorize(&mut tx, scope).await?;
+        authorize(&mut tx, scope, session).await?;
         let rows = sqlx::query_as("SELECT scope,kind,name,revision,updated_at FROM workflow_values WHERE scope=? ORDER BY kind,name")
             .bind(scope).fetch_all(&mut *tx).await?;
         tx.commit().await?;
@@ -121,6 +139,7 @@ impl Store {
     pub async fn write_workflow_value(
         &self,
         scope: &str,
+        session: &str,
         input: &Write,
         master: &MasterKey,
     ) -> Result<Metadata, StoreError> {
@@ -139,7 +158,7 @@ impl Store {
             return Err(StoreError::InvalidValue("workflow_value".into()));
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = authorize(&mut tx, scope).await?;
+        let actor = authorize(&mut tx, scope, session).await?;
         let revision = uuid::Uuid::now_v7().to_string();
         let aad = context(scope, kind, name, &revision);
         let data_key = MasterKey::generate();
@@ -175,10 +194,11 @@ impl Store {
     pub async fn remove_workflow_value(
         &self,
         scope: &str,
+        session: &str,
         revision: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = authorize(&mut tx, scope).await?;
+        let actor = authorize(&mut tx, scope, session).await?;
         let row:Metadata=sqlx::query_as("DELETE FROM workflow_values WHERE scope=? AND revision=? RETURNING scope,kind,name,revision,updated_at")
             .bind(scope).bind(revision).fetch_optional(&mut *tx).await?.ok_or_else(stale)?;
         audit(
@@ -197,11 +217,87 @@ mod tests {
     use crate::with_request_actor;
 
     #[tokio::test]
+    async fn logout_while_waiting_for_vault_writer_blocks_mutations() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("values-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1);
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','unused',0);")
+            .execute(store.pool()).await?;
+        let session = store.issue_password_session("admin", "unused").await?;
+        let other = store.issue_password_session("admin", "unused").await?;
+        let key = MasterKey::generate();
+        let mut input = Write {
+            kind: "variable".into(),
+            name: "CHANNEL".into(),
+            value: "stable".into(),
+            expected_revision: None,
+        };
+        with_request_actor("admin".into(), async {
+            let row = store
+                .write_workflow_value("instance", &session, &input, &key)
+                .await?;
+            input.expected_revision = Some(row.revision.clone());
+            input.value = "next".into();
+            let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(crate::hash_token(&session))
+                .execute(&mut *tx)
+                .await?;
+            let replace = store.write_workflow_value("instance", &session, &input, &key);
+            tokio::pin!(replace);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut replace)
+                    .await
+                    .is_err()
+            );
+            tx.commit().await?;
+            assert!(matches!(replace.await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store.workflow_values("instance", &session).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .remove_workflow_value("instance", &session, &row.revision)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert_eq!(
+                store.workflow_values("instance", &other).await?[0].revision,
+                row.revision
+            );
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(
+                store
+                    .write_workflow_value("instance", &other, &input, &key)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log")
+                    .fetch_one(store.pool())
+                    .await?,
+                1
+            );
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        store.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replacements_bind_both_envelopes_and_commit_with_audit() -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("values-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await?;
         sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)")
             .execute(store.pool()).await?;
+        sqlx::query("INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','unused',0)")
+            .execute(store.pool()).await?;
+        let session = store.issue_password_session("admin", "unused").await?;
         let key = MasterKey::generate();
         let request = Write {
             kind: "secret".into(),
@@ -214,7 +310,7 @@ mod tests {
                 .fetch_one(store.pool())
         };
         with_request_actor("admin".into(), async {
-            let first = store.write_workflow_value("instance", &request, &key).await?;
+            let first = store.write_workflow_value("instance", &session, &request, &key).await?;
             let mut old = read().await?;
             assert_eq!(old.open(&key)?, request.value.as_bytes());
             assert!(old.open(&MasterKey::generate()).is_err());
@@ -233,11 +329,11 @@ mod tests {
             let replacement = Write { value: "replacement".into(), expected_revision: Some(old.meta.revision.clone()), ..request };
             sqlx::query("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'no audit'); END")
                 .execute(store.pool()).await?;
-            assert!(store.write_workflow_value("instance", &replacement, &key).await.is_err());
-            assert!(store.remove_workflow_value("instance", &old.meta.revision).await.is_err());
+            assert!(store.write_workflow_value("instance", &session, &replacement, &key).await.is_err());
+            assert!(store.remove_workflow_value("instance", &session, &old.meta.revision).await.is_err());
             assert_eq!(read().await?.ciphertext, old.ciphertext);
             sqlx::query("DROP TRIGGER fail_audit").execute(store.pool()).await?;
-            let replace = || store.write_workflow_value("instance", &replacement, &key);
+            let replace = || store.write_workflow_value("instance", &session, &replacement, &key);
             let pair = tokio::join!(replace(), replace());
             assert!(matches!(pair, (Ok(_), Err(StoreError::InvalidTransition(_))) | (Err(StoreError::InvalidTransition(_)), Ok(_))));
             let mut new = read().await?;
@@ -255,15 +351,15 @@ mod tests {
             let mut entry = Write { expected_revision: None, kind: "variable".into(), ..replacement };
             for i in 1..128 {
                 entry.name = format!("VAR_{i}");
-                store.write_workflow_value("instance", &entry, &key).await?;
+                store.write_workflow_value("instance", &session, &entry, &key).await?;
             }
             entry.name = "LIMIT".into();
-            assert!(matches!(store.write_workflow_value("instance", &entry, &key).await, Err(StoreError::InvalidTransition(_))));
+            assert!(matches!(store.write_workflow_value("instance", &session, &entry, &key).await, Err(StoreError::InvalidTransition(_))));
             entry.name = new.meta.name;
             entry.kind = new.meta.kind;
             entry.expected_revision = Some(new.meta.revision);
-            store.write_workflow_value("instance", &entry, &key).await?;
-            assert_eq!(store.workflow_values("instance").await?.len(), 128);
+            store.write_workflow_value("instance", &session, &entry, &key).await?;
+            assert_eq!(store.workflow_values("instance", &session).await?.len(), 128);
             Ok::<_, StoreError>(())
         }).await?;
         store.pool.close().await;

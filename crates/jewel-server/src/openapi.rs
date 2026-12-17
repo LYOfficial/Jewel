@@ -46,6 +46,14 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(server_access::search_audit).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_access::admin_usage))
         .routes(routes!(data_disk::report))
+        .routes(
+            routes!(workflow_values::list, workflow_values::write)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .routes(routes!(workflow_values::remove))
+        .routes(routes!(workflow_values::preview))
+        .routes(routes!(workflow_values::revoke))
+        .routes(routes!(agents::dispatch))
         .routes(routes!(server_access::edit_server).layer(DefaultBodyLimit::max(16 * 1024)))
         .routes(
             routes!(
@@ -180,7 +188,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
             // an absent body but require an object whenever one is provided.
             if matches!(
                 operation.operation_id.as_deref(),
-                Some("merge_pull_request" | "create_run" | "probe")
+                Some("merge_pull_request" | "create_run" | "probe" | "dispatch_agent")
             ) {
                 if let Some(RefOr::T(body)) = &mut operation.request_body {
                     body.required = Some(Required::False);

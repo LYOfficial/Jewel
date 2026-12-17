@@ -7394,6 +7394,10 @@ mod tests {
             assert_eq!(store.run("run").await?.state, "Created");
         }
         use workflow_values::{Approval, PostMerge, Reference, Write};
+        sqlx::query("INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','unused',0)")
+            .execute(store.pool()).await?;
+        let session = store.issue_password_session("admin", "unused").await?;
+        let expired = store.issue_password_session("admin", "unused").await?;
         let master = MasterKey::generate();
         let input = Write {
             kind: "secret".into(),
@@ -7409,16 +7413,38 @@ mod tests {
         }];
         let granted = with_request_actor("admin".into(), async {
             store
-                .write_workflow_value("instance", &input, &master)
+                .write_workflow_value("instance", &session, &input, &master)
                 .await?;
             let mut approval = Approval {
                 branch: "main".into(),
                 revision: "base".into(),
                 path: "ci.yml".into(),
-                bindings: store.preview_bindings("run", &refs).await?,
+                bindings: store.preview_bindings("run", &expired, &refs).await?,
             };
+            store.revoke_session(&expired).await?;
+            assert!(matches!(
+                store.preview_bindings("run", &expired, &refs).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .dispatch_agent(
+                        "run",
+                        "admin",
+                        false,
+                        false,
+                        PostMerge::Trusted {
+                            approval: &approval,
+                            session: &expired
+                        },
+                        None
+                    )
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert_eq!(store.run("run").await?.state, "Created");
             let granted = store
-                .write_workflow_value("repository:repo", &input, &master)
+                .write_workflow_value("repository:repo", &session, &input, &master)
                 .await?;
             assert!(matches!(
                 store
@@ -7427,14 +7453,17 @@ mod tests {
                         "admin",
                         false,
                         false,
-                        PostMerge::Trusted(&approval),
+                        PostMerge::Trusted {
+                            approval: &approval,
+                            session: &session
+                        },
                         None
                     )
                     .await,
                 Err(StoreError::InvalidTransition(_))
             ));
             assert_eq!(store.run("run").await?.state, "Created");
-            approval.bindings = store.preview_bindings("run", &refs).await?;
+            approval.bindings = store.preview_bindings("run", &session, &refs).await?;
             assert_eq!(approval.bindings[0].revision, granted.revision);
             store
                 .dispatch_agent(
@@ -7442,10 +7471,19 @@ mod tests {
                     "admin",
                     false,
                     false,
-                    PostMerge::Trusted(&approval),
+                    PostMerge::Trusted {
+                        approval: &approval,
+                        session: &session,
+                    },
                     None,
                 )
                 .await?;
+            assert!(matches!(
+                store
+                    .revoke_workflow_grant("run", &expired, "main", "base", "ci.yml")
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
             Ok::<_, StoreError>(granted)
         })
         .await?;
@@ -7752,7 +7790,7 @@ mod tests {
         let token = store.issue_job_git_token("post", 3, 60).await?;
         with_request_actor(
             "admin".into(),
-            store.remove_workflow_value(&granted.scope, &granted.revision),
+            store.remove_workflow_value(&granted.scope, &session, &granted.revision),
         )
         .await?;
         assert!(store

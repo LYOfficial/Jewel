@@ -29,6 +29,7 @@ probes and history, node installation and updates, managed key rotation,
 offboarding, control-plane storage, the Docker action envelope, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
+agent dispatch, workflow values, post-merge grant preview and revocation,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport, live events, job execution
@@ -812,6 +813,8 @@ Dispatch with `{"post_merge_checks":true}` or combine it with `"auto_checks":tru
 The same aggregate limits, retry policy and discovery outcomes apply. Each definition can enqueue once per merged PR, independently from its PR checks. The original actor must still be a human superadmin at enqueue. These `postsubmit` jobs run without vault access by default, independently from deployment, and cannot be overridden via `/execute`. `GET /api/v1/runs/{id}/jobs` includes `post_merge_discovery` (`pending` or the final discovery outcome) once the merge is recorded. Each resulting job in the list and `GET /api/v1/jobs/{id}` carries `merge_oid`. Delegated members see neither these jobs nor this discovery receipt. PR `/checks` continues to show presubmits only. Audit records distinguish `trigger: jewel.merged` from `trigger: pull_request`.
 
 ### Post-merge access
+
+The workflow vault, grant preview, grant creation at dispatch and revocation require a human superadmin session. The server checks the original session inside each vault or grant transaction, and again before returning the preview after reading Git. A different login for the same account cannot authorize an expired request. Logging out does not revoke an already committed grant. Vault writes accept up to 32 KiB of JSON (including escapes); the decoded value is limited to 4096 UTF-8 bytes. Malformed inputs return 400 without parser details, oversized requests return 413. After an uncertain write, read the metadata and compare revisions before retrying.
 
 `GET /api/v1/runs/{id}/workflow-grant` returns `{branch,revision,items}`. Each candidate contains `path` and either `bindings` or `reason` (`invalid_definition` or `unavailable`). Valid definitions without references are omitted. Each binding specifies `{job,env,kind,name,scope,revision}`. The outer revision is the default-branch commit; each inner revision identifies a stored value. A matching repository value wins over its organization, then the instance. Resolution is by name **and** kind.
 

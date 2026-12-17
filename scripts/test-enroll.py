@@ -456,6 +456,35 @@ with (root / 'artifact-quota-mib').open('x') as f: f.write('1')
         quota_check(False)
         print('Artifact quota: SSH, history, alerts, metrics and recovery OK', file=sys.stderr)
     if role == 'worker':
+        # Keep a real node.info response but stall the next RPC past its cap.
+        # The controller must record the failed cleanup and discard the channel.
+        probe_path = '/' + result['id'] + '/probe'
+        original = node + '.probe-original'
+        compose(host, 'mv', node, original)
+        try:
+            compose(host, 'sh', '-ec', 'set -C; cat > "$1"; chmod 700 "$1"', 'sh', node,
+                    user='jewel', data='''#!/usr/bin/python3 -I
+import json, subprocess, sys, time
+with subprocess.Popen([__file__ + '.probe-original'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+    request = sys.stdin.buffer.readline()
+    assert json.loads(request)['method'] == 'node.info'
+    child.stdin.write(request)
+    child.stdin.flush()
+    sys.stdout.buffer.write(child.stdout.readline())
+    sys.stdout.buffer.flush()
+    assert json.loads(sys.stdin.buffer.readline())['method'] == 'workspace.gc'
+    time.sleep(10)
+''')
+            stalled = post(probe_path, {}, 200)
+            assert stalled['server']['status'] == 'ready' and stalled['link'] is None
+            assert stalled['node']['job_sandbox'] == 1
+            assert stalled['node']['workspace_cleanup'] == {'failed': True}
+            assert stalled['server']['last_probe'] == dict(node=stalled['node'], link=None)
+        finally:
+            compose(host, 'mv', '-f', original, node)
+        recovered = post(probe_path, {}, 200)
+        assert recovered['link']['bytes_per_second'] > 0 and recovered['node']['workspace_cleanup']['errors'] == 0
+        print('SSH probe: stalled cleanup, retained readiness and fresh channel recovery OK', file=sys.stderr)
         # Only in this disposable worker, make the real sandbox unavailable.
         # Reuse the pinned SSH transport to distinguish a missing executable
         # from a host policy failure, then verify that the next probe clears it.

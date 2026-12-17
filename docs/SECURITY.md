@@ -21,6 +21,17 @@ After a crash or uncertain enrollment, reconcile the server ID, host and
 dedicated public key before removing an unused line on the host. Never select a
 line for deletion by its `jewel-<server-id>` comment alone.
 
+Fingerprint discovery checks the original administrator session before SSH
+and before returning the fingerprint. Manual probe results and history require
+current management or operator rights. Node installation and updates recheck
+management after platform and digest inspection; Docker requests recheck
+operator rights after capability discovery. Each admission audit commits with
+the session, role, host pin and lifecycle checks. Losing access later can hide
+the result but does not undo an admitted operation. Scheduled checks are
+independent of human sessions. Dedicated key rotation and removal also check
+the exact login before reading encrypted keys and at every durable transition,
+including after SSH authentication and before editing `authorized_keys`.
+
 The disposable Compose acceptance run checks its own generated credentials and
 fixture markers in API responses, joined job logs, checkpoints, service logs,
 SQLite/WAL and node user/temporary files. It also checks for persistent Docker

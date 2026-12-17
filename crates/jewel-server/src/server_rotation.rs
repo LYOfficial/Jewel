@@ -38,13 +38,17 @@ fn fingerprint(key: &PrivateKey) -> String {
 pub(super) async fn handle(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     axum::Extension(proxy): axum::Extension<proxy::Control>,
     Json(action): Json<Action>,
 ) -> Response {
-    let mut response = rotate(&store, &id, &auth, proxy, action)
-        .await
-        .unwrap_or_else(|e| e);
+    let mut response = match server_access::member_session(&auth, &headers) {
+        Ok(session) => rotate(&store, &id, session, proxy, action)
+            .await
+            .unwrap_or_else(|e| e),
+        Err(e) => e,
+    };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -55,13 +59,10 @@ pub(super) async fn handle(
 async fn rotate(
     store: &Store,
     id: &str,
-    auth: &jewel_store::AuthUserRecord,
+    session: &str,
     proxy: proxy::Control,
     action: Action,
 ) -> Result<Response, Response> {
-    if auth.user.kind != "human" || auth.must_change_password {
-        return Err(store_error(StoreError::Forbidden));
-    }
     let _guard = probes::Guard::acquire(id)
         .ok_or_else(|| error(StatusCode::TOO_MANY_REQUESTS, "probe_busy"))?;
     let row = store.server(id).await.map_err(store_error)?;
@@ -78,7 +79,10 @@ async fn rotate(
         StoreError::NotFound => unavailable(),
         other => store_error(other),
     };
-    let mut state = store.server_rotation(id).await.map_err(db_error)?;
+    let mut state = store
+        .server_rotation(id, session, false)
+        .await
+        .map_err(db_error)?;
     let master = configured_master_key().map_err(store_error)?;
     let aad = format!("server-key:{id}");
     let decode = |blob: &[u8]| {
@@ -140,6 +144,7 @@ async fn rotate(
             drop(encoded);
             store
                 .advance_rotation(
+                    session,
                     &row,
                     &state,
                     Some(&ciphertext),
@@ -158,7 +163,7 @@ async fn rotate(
             .await
             .map_err(remote)?;
         store
-            .authorize_key_edit(&row, &state)
+            .authorize_key_edit(session, &row, &state)
             .await
             .map_err(db_error)?;
         edit.apply().await.map_err(remote)?;
@@ -172,7 +177,7 @@ async fn rotate(
             .map_err(|_| remote(SshClientError::Timeout))?
             .map_err(remote)?;
         store
-            .advance_rotation(&row, &state, None, &previous, &next)
+            .advance_rotation(session, &row, &state, None, &previous, &next)
             .await
             .map_err(db_error)?;
         std::mem::swap(
@@ -191,7 +196,7 @@ async fn rotate(
         .await
         .map_err(remote)?;
     store
-        .authorize_key_edit(&row, &state)
+        .authorize_key_edit(session, &row, &state)
         .await
         .map_err(db_error)?;
     edit.apply().await.map_err(remote)?;
@@ -214,7 +219,7 @@ async fn rotate(
         .map_err(|_| remote(SshClientError::Timeout))?
         .map_err(remote)?;
     store
-        .advance_rotation(&row, &state, None, &previous, &next)
+        .advance_rotation(session, &row, &state, None, &previous, &next)
         .await
         .map_err(db_error)?;
     Ok(Json(json!({"phase":"completed", "previous":previous, "next":next})).into_response())

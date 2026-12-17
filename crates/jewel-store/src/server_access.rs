@@ -85,26 +85,62 @@ pub struct ServerPermissions {
     pub users: Vec<UserRecord>,
 }
 
-// The middleware snapshot may predate a session revocation, demotion or
-// removal of a manager. Bind both the roster and writes to a current actor.
-async fn manager(
+#[derive(Clone, Copy)]
+pub enum ServerAccess {
+    Manage,
+    Operate,
+    Probe,
+}
+
+// The middleware snapshot may predate a session revocation or demotion.
+async fn authority(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session: &str,
     server: &str,
+    access: ServerAccess,
 ) -> Result<(String, bool), StoreError> {
     let actor = super::human_session(tx, session, false).await?;
-    let (admin, delegated): (bool, bool) = sqlx::query_as(
-        "SELECT is_superadmin, EXISTS(SELECT 1 FROM server_grants g JOIN servers s ON s.id=g.server_id
-         WHERE g.server_id=? AND g.user_id=u.id AND g.manage AND s.role!='trusted') FROM users u WHERE u.id=?",
+    let (admin, manage, operate): (bool, bool, bool) = sqlx::query_as(
+        "SELECT u.is_superadmin, coalesce(g.manage,0), coalesce(g.operate,0) FROM users u
+         LEFT JOIN servers s ON s.id=? AND s.role!='trusted' AND s.status NOT IN ('revoking','revoked')
+         LEFT JOIN server_grants g ON g.server_id=s.id AND g.user_id=u.id WHERE u.id=?",
     )
     .bind(server)
     .bind(&actor)
     .fetch_one(&mut **tx)
     .await?;
+    let delegated = match access {
+        ServerAccess::Manage => manage,
+        ServerAccess::Operate => operate,
+        ServerAccess::Probe => manage || operate,
+    };
     if !admin && !delegated {
         return Err(StoreError::Forbidden);
     }
     Ok((actor, admin))
+}
+
+pub(super) async fn manager(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &str,
+    server: &str,
+) -> Result<(String, bool), StoreError> {
+    authority(tx, session, server, ServerAccess::Manage).await
+}
+
+pub(super) async fn pinned_host(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    server: &ServerRecord,
+) -> Result<(), StoreError> {
+    let matched: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM servers s
+        WHERE s.id=? AND s.host=? AND s.port=? AND s.user=? AND s.role=? AND s.host_key_confirmed=1 AND s.status NOT IN ('revoking','revoked')
+        AND s.host_key_fingerprint=? AND s.host_key_fingerprint<>'')")
+        .bind(&server.id).bind(&server.host).bind(server.port).bind(&server.user)
+        .bind(&server.role).bind(&server.host_key_fingerprint).fetch_one(&mut **tx).await?;
+    if !matched {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
@@ -139,6 +175,38 @@ pub(super) async fn check_run_server(
 }
 
 impl Store {
+    pub async fn check_server_access(
+        &self,
+        session: &str,
+        id: &str,
+        access: ServerAccess,
+    ) -> Result<String, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let (actor, _) = authority(&mut tx, session, id, access).await?;
+        tx.commit().await?;
+        Ok(actor)
+    }
+
+    /// Admission and its audit share a write snapshot. Never hold the writer
+    /// across SSH, and never let another login for the same actor substitute.
+    pub async fn admit_server_action(
+        &self,
+        session: &str,
+        server: &ServerRecord,
+        access: ServerAccess,
+        event: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        authority(&mut tx, session, &server.id, access).await?;
+        pinned_host(&mut tx, server).await?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
+            .bind(event)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Compare the editable fields only. Probes can change while a form is open;
     /// SSH identity and trust domain stay bound to the original enrollment.
     pub async fn edit_server(

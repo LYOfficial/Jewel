@@ -87,7 +87,9 @@ mod reviewer;
 mod server_access;
 mod server_revocation;
 mod server_rotation;
-pub use server_access::{ServerGrant, ServerPermissions, ServerSettings, ServerSettingsChange};
+pub use server_access::{
+    ServerAccess, ServerGrant, ServerPermissions, ServerSettings, ServerSettingsChange,
+};
 pub use server_revocation::Revocation;
 pub use server_rotation::ServerRotation;
 mod schedules;
@@ -2518,7 +2520,22 @@ impl Store {
         Self::check_isolation_in(&mut *self.pool.acquire().await?, input).await
     }
 
-    pub async fn check_server_name(&self, name: &str) -> Result<(), StoreError> {
+    pub async fn check_server_identity(
+        &self,
+        session: &str,
+        name: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        admin_session(&mut tx, session).await?;
+        if let Some(name) = name {
+            Self::check_server_name_in(&mut tx, name).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn check_server_name(&self, name: &str) -> Result<(), StoreError> {
         Self::check_server_name_in(&mut *self.pool.acquire().await?, name).await
     }
 
@@ -5442,6 +5459,93 @@ mod tests {
             .finish_job_attempt("test", job.attempts, true, None)
             .await?;
         assert_eq!(shrink().await?, settings(1));
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_action_admission_rechecks_login_grants_and_pinned_identity(
+    ) -> Result<(), StoreError> {
+        use ServerAccess::{Manage, Operate, Probe};
+        let (store, path) = dispatch_fixture().await?;
+        let first = issue_owner(&store).await;
+        let other = store.issue_password_session("owner", "fixture").await?;
+        ready_worker(&store, "host", 1).await;
+        let row = store.server("host").await?;
+        let admit = async |token: &str, access| {
+            with_request_actor(
+                "owner".into(),
+                store.admit_server_action(token, &row, access, r#"{"event":"admission"}"#),
+            )
+            .await
+        };
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='owner'")
+            .execute(store.pool())
+            .await?;
+        with_request_actor("owner".into(), store.check_server_identity(&first, None)).await?;
+        admit(&first, Manage).await?;
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(hash_token(&first))
+            .execute(&mut *tx)
+            .await?;
+        {
+            let pending = admit(&first, Manage);
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            tx.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+        }
+        assert!(matches!(
+            with_request_actor("owner".into(), store.check_server_identity(&first, None)).await,
+            Err(StoreError::Forbidden)
+        ));
+        admit(&other, Operate).await?;
+        sqlx::raw_sql("UPDATE users SET is_superadmin=0 WHERE id='owner'; INSERT INTO server_grants VALUES('host','owner',0,1,0,0)").execute(store.pool()).await?;
+        assert!(matches!(
+            admit(&other, Manage).await,
+            Err(StoreError::Forbidden)
+        ));
+        admit(&other, Operate).await?;
+        let probe = || {
+            with_request_actor(
+                "owner".into(),
+                store.check_server_access(&other, "host", Probe),
+            )
+        };
+        probe().await?;
+        sqlx::query("UPDATE server_grants SET manage=1,operate=0")
+            .execute(store.pool())
+            .await?;
+        probe().await?;
+        assert!(matches!(
+            admit(&other, Operate).await,
+            Err(StoreError::Forbidden)
+        ));
+        admit(&other, Manage).await?;
+        sqlx::query("UPDATE servers SET host_key_fingerprint='changed' WHERE id='host'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            admit(&other, Manage).await,
+            Err(StoreError::Forbidden)
+        ));
+        sqlx::query("UPDATE server_grants SET manage=0,can_use=1,deploy=1")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(probe().await, Err(StoreError::Forbidden)));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE event->>'$.event'='admission'"
+            )
+            .fetch_one(store.pool())
+            .await?,
+            4
+        );
         remove_fixture(store, path).await;
         Ok(())
     }

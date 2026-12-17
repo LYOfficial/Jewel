@@ -112,7 +112,14 @@ fn upload_visibility_follows_management_and_guard_lifetime() {
     assert!(view(false, true).get("node_upload").is_none());
 }
 
-pub(super) async fn history(State(store): State<Store>, Path(id): Path<String>) -> Response {
+pub(super) async fn history(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return store_error(StoreError::Forbidden);
+    };
     let server = match store.server(&id).await {
         Ok(row) => row,
         Err(e) => return store_error(e),
@@ -133,7 +140,14 @@ pub(super) async fn history(State(store): State<Store>, Path(id): Path<String>) 
     } else {
         0
     };
-    match store.probe_history(&id).await {
+    let result = store.probe_history(&id).await;
+    if let Err(e) = store
+        .check_server_access(token, &id, ServerAccess::Probe)
+        .await
+    {
+        return store_error(e);
+    }
+    match result {
         Ok(items) => (
             [(header::CACHE_CONTROL, "private, no-store")],
             Json(json!({"items":items,"interval_seconds":interval})),
@@ -146,8 +160,18 @@ pub(super) async fn history(State(store): State<Store>, Path(id): Path<String>) 
 pub(super) async fn manual(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    headers: HeaderMap,
 ) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return store_error(StoreError::Forbidden);
+    };
+    let actor = match store
+        .check_server_access(token, &id, ServerAccess::Probe)
+        .await
+    {
+        Ok(actor) => actor,
+        Err(e) => return store_error(e),
+    };
     let Some(guard) = Guard::acquire(&id) else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -155,9 +179,14 @@ pub(super) async fn manual(
         )
             .into_response();
     };
-    run(&store, guard, Some(&auth.user.id))
+    let result = run(&store, guard, Some(&actor)).await;
+    if let Err(e) = store
+        .check_server_access(token, &id, ServerAccess::Probe)
         .await
-        .unwrap_or_else(store_error)
+    {
+        return store_error(e);
+    }
+    result.unwrap_or_else(store_error)
 }
 
 async fn measure(options: SshConnectOptions, role: &str) -> Result<(Value, Value), ProbeFailure> {

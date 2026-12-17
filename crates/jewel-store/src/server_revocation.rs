@@ -119,22 +119,14 @@ impl Store {
     // blockers, including grants that could still dispatch queued work.
     pub async fn revoke_server(
         &self,
+        session: &str,
         server: &ServerRecord,
         ciphertext: &[u8],
         fingerprint: &str,
         action: Revocation,
     ) -> Result<i64, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = schedules::admin(&mut tx).await?;
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM auth_accounts WHERE user_id=? AND must_change_password=0)",
-        )
-        .bind(&actor)
-        .fetch_one(&mut *tx)
-        .await?
-        {
-            return Err(StoreError::Forbidden);
-        }
+        let actor = super::admin_session(&mut tx, session).await?;
         let id = &server.id;
         let status: String = sqlx::query_scalar("SELECT s.status FROM servers s JOIN server_keys k ON k.server_id=s.id
             WHERE s.id=? AND s.name=? AND s.host=? AND s.port=? AND s.user=? AND s.role=?
@@ -436,7 +428,16 @@ mod tests {
             VALUES('j','run','ci','build','[[\"true\"]]','presubmit','s',3,0);")
             .execute(store.pool()).await?;
         let row = store.server("s").await?;
-        let start = || store.revoke_server(&row, &[1], "key", Revocation::Start { archives: 0 });
+        let session = store.issue_password_session("a", "unused").await?;
+        let start = || {
+            store.revoke_server(
+                &session,
+                &row,
+                &[1],
+                "key",
+                Revocation::Start { archives: 0 },
+            )
+        };
         assert!(matches!(
             with_request_actor("m".into(), start()).await,
             Err(StoreError::Forbidden)
@@ -464,8 +465,15 @@ mod tests {
         sqlx::query("UPDATE auth_accounts SET must_change_password=0")
             .execute(store.pool())
             .await?;
-        let original = store.server_rotation("s").await?;
-        let stale = store.revoke_server(&row, &[2], "other", Revocation::Start { archives: 0 });
+        let original =
+            with_request_actor("a".into(), store.server_rotation("s", &session, true)).await?;
+        let stale = store.revoke_server(
+            &session,
+            &row,
+            &[2],
+            "other",
+            Revocation::Start { archives: 0 },
+        );
         assert!(matches!(
             with_request_actor("a".into(), stale).await,
             Err(StoreError::Conflict)
@@ -487,7 +495,7 @@ mod tests {
             VALUES('auto','run','ci','lint','[[\"true\"]]','presubmit','s',3,1,'failed')").execute(store.pool()).await?;
         assert_eq!(store.retry_job("auto").await?.state, "queued");
         assert!(store.queued_jobs(5).await?.is_empty());
-        let rotate = store.advance_rotation(&row, &original, Some(&[2]), "key", "other");
+        let rotate = store.advance_rotation(&session, &row, &original, Some(&[2]), "key", "other");
         assert!(with_request_actor("a".into(), rotate).await.is_err());
         store.pool.close().await;
         let store = Store::connect(&path).await?;
@@ -500,15 +508,36 @@ mod tests {
         ));
         assert!(store.server_key("s").await.is_err());
         assert!(store.update_server_status("s", "offline").await.is_err());
-        let resume =
-            |step| with_request_actor("a".into(), store.revoke_server(&pending, &[1], "key", step));
+        let recovery = store.issue_password_session("a", "unused").await?;
+        store.revoke_session(&session).await?;
+        for step in [Revocation::Check, Revocation::Retry, Revocation::Finish] {
+            assert!(matches!(
+                with_request_actor(
+                    "a".into(),
+                    store.revoke_server(&session, &pending, &[1], "key", step)
+                )
+                .await,
+                Err(StoreError::Forbidden)
+            ));
+        }
+        let resume = |step| {
+            with_request_actor(
+                "a".into(),
+                store.revoke_server(&recovery, &pending, &[1], "key", step),
+            )
+        };
         resume(Revocation::Retry).await?;
         sqlx::query("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'failed'); END").execute(store.pool()).await?;
         assert!(matches!(
             resume(Revocation::Finish).await,
             Err(StoreError::Database(_))
         ));
-        assert_eq!(store.server_rotation("s").await?.current, [1]);
+        assert_eq!(
+            with_request_actor("a".into(), store.server_rotation("s", &recovery, true))
+                .await?
+                .current,
+            [1]
+        );
         let input = machine();
         let enroll = |id| store.register_server(id, &input, Some((&[2], "a")));
         assert!(matches!(
@@ -521,7 +550,10 @@ mod tests {
         resume(Revocation::Finish).await?;
         assert!(resume(Revocation::Finish).await.is_err());
         assert!(store.server_key("s").await.is_err());
-        assert!(store.server_rotation("s").await.is_err());
+        assert!(matches!(
+            with_request_actor("a".into(), store.server_rotation("s", &recovery, true)).await,
+            Err(StoreError::NotFound)
+        ));
         assert!(store.update_server_status("s", "ready").await.is_err());
         assert!(store.servers().await?.is_empty());
         store.check_server_name("machine").await?;
@@ -539,7 +571,7 @@ mod tests {
         for action in [Revocation::Start { archives: 0 }, Revocation::Finish] {
             with_request_actor(
                 "a".into(),
-                store.revoke_server(&new, &[2], "new-key", action),
+                store.revoke_server(&recovery, &new, &[2], "new-key", action),
             )
             .await?;
         }
@@ -577,8 +609,13 @@ mod tests {
             rollback_revision: None,
         };
         store.create_deployment("d", &input).await?;
-        let revoke =
-            |step| with_request_actor("a".into(), store.revoke_server(&row, &[1], "key", step));
+        let session = store.issue_password_session("a", "unused").await?;
+        let revoke = |step| {
+            with_request_actor(
+                "a".into(),
+                store.revoke_server(&session, &row, &[1], "key", step),
+            )
+        };
         for (sql,code) in [
             ("SELECT 1","revoke_releases"),
             ("UPDATE deployments SET state='succeeded'; INSERT INTO run_releases(run_id,server_id,config_digest,deployment_id,phase) VALUES('run','s','digest','d','inspection')","revoke_releases"),

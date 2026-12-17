@@ -988,6 +988,12 @@ confirmation returns 409. Monitor `jewel_servers_key_rotations_pending` and
 inspect `server.rotate_key` transitions and `server.key_edit` authorizations
 in the audit log. No automatic retry runs after an interruption.
 
+If sign-out, session expiry or an access change interrupts rotation or removal,
+sign in again with sufficient rights and repeat the preview. The last committed
+phase is retained. A 403 alone cannot tell you whether an earlier remote edit
+succeeded. For node updates, check both digests; for Docker operations, refresh
+the resource inventory before considering another action.
+
 **Details → Check before removing server** is available to a signed-in human
 superadmin for a pinned server with a dedicated key. Finish any key rotation,
 revoke member grants, drain work and artifact uploads/copies, and resolve

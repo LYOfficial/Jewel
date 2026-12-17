@@ -29,7 +29,7 @@ use jewel_store::{
     CreateArtifactInput, CreateDeploymentInput, CreateIssueCommentInput, CreateIssueInput,
     CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
     CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, JobAction, MasterKey,
-    RunOptions, Store, StoreError, UpdateIssueInput,
+    RunOptions, ServerAccess, Store, StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -2305,10 +2305,19 @@ async fn create_server(
 async fn server_docker(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    headers: HeaderMap,
     Json(request): Json<DockerActionRequest>,
 ) -> impl IntoResponse {
-    let actor = auth.user.id;
+    let Some(token) = bearer_token(&headers) else {
+        return store_error(StoreError::Forbidden);
+    };
+    let actor = match store
+        .check_server_access(token, &id, ServerAccess::Operate)
+        .await
+    {
+        Ok(actor) => actor,
+        Err(e) => return store_error(e),
+    };
     let method = match normalize_docker_method(&request.method) {
         Some(method) => method,
         None => {
@@ -2398,7 +2407,11 @@ async fn server_docker(
         .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()));
     let action = uuid::Uuid::now_v7().to_string();
     let audit = json!({"event":"docker.request","id":action,"actor":actor,"server":id,"method":method,"resource":target,"confirmed":request.confirmation.is_some(),"keep":request.keep});
-    if let Err(e) = store.append_audit(&audit.to_string()).await {
+    if let Err(e) = store
+        .admit_server_action(token, &server, ServerAccess::Operate, &audit.to_string())
+        .await
+    {
+        let _ = session.close().await;
         return store_error(e);
     }
     let params = DockerRpcParams {
@@ -2426,6 +2439,12 @@ async fn server_docker(
         .is_ok_and(|r| r.error.is_none() && r.result.is_some());
     if let Err(e) = store
         .append_audit(&json!({"event":"docker.result","id":action,"success":ok}).to_string())
+        .await
+    {
+        return store_error(e);
+    }
+    if let Err(e) = store
+        .check_server_access(token, &id, ServerAccess::Operate)
         .await
     {
         return store_error(e);
@@ -2487,6 +2506,12 @@ async fn server_docker(
             return StatusCode::BAD_GATEWAY.into_response();
         };
         result = json!({"logs":mask_container_logs(logs,&secrets)});
+        if let Err(e) = store
+            .check_server_access(token, &id, ServerAccess::Operate)
+            .await
+        {
+            return store_error(e);
+        }
     }
     Json(json!({"docker":result})).into_response()
 }

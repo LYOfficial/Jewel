@@ -362,6 +362,42 @@ fi
     post(update, dict(apply, confirm=False), 400)
     post(update, dict(apply, bundled_sha256='0' * 64), 409)
     backup = node + '.backup-' + previous
+    if role == 'deploy':
+        # Hold the digest read on the disposable host until the requesting
+        # session is logged out. The original admin session remains valid.
+        login_request = Request(base + '/api/v1/auth/login', sys.stdin.readline().strip().encode(),
+                                {'Content-Type': 'application/json'})
+        with urlopen(login_request, timeout=12) as response:
+            second = json.load(response)['token']
+        assert second != token
+        wrapper = '/usr/local/bin/sha256sum'
+        compose(host, 'sh', '-ec', 'set -C; cat > "$1"; chmod 755 "$1"', 'sh', wrapper, data='''#!/bin/sh
+set -eu
+if [ "$1" = jewel-node ]; then
+    touch "$HOME/.digest-started"
+    timeout 10 sh -c 'until [ -e "$HOME/.digest-release" ]; do sleep .05; done'
+fi
+exec /usr/bin/sha256sum "$@"
+''')
+        url = urlsplit(base)
+        client = (HTTPSConnection if url.scheme == 'https' else HTTPConnection)(url.netloc, timeout=20)
+        try:
+            headers = {'Authorization': 'Bearer ' + second, 'Content-Type': 'application/json',
+                       'X-Jewel-Node-Receipt': '1'}
+            client.request('POST', url.path + '/api/v1/servers' + update, json.dumps(apply), headers)
+            compose(host, 'timeout', '10', 'sh', '-ec', 'until test -e /home/jewel/.digest-started; do sleep .05; done')
+            with urlopen(Request(base + '/api/v1/auth/logout', b'', headers), timeout=5) as response:
+                assert response.status == 204
+            compose(host, 'touch', '/home/jewel/.digest-release')
+            with client.getresponse() as response:
+                assert response.status == 403 and 'error' in json.load(response)
+            assert compose(host, 'stat', '-c', '%i', node) == inode
+            assert compose(host, 'sha256sum', node).split()[0] == previous
+            compose(host, 'test', '!', '-e', backup)
+            print('SSH node update: logout during digest check blocked upload before admission OK', file=sys.stderr)
+        finally:
+            client.close()
+            compose(host, 'rm', '-f', wrapper, '/home/jewel/.digest-started', '/home/jewel/.digest-release')
     compose(host, 'ln', '-s', node, backup)
     assert post(update, apply, 409)['error'] == 'node_update_changed'
     compose(host, 'unlink', backup)

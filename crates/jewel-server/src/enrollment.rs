@@ -267,22 +267,20 @@ fn install_error(error: SshClientError) -> (StatusCode, &'static str) {
 pub(super) async fn install_node(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
     headers: HeaderMap,
     Json(request): Json<InstallNode>,
 ) -> Response {
-    publish_node(store, id, auth, request.confirm, None, headers).await
+    publish_node(store, id, request.confirm, None, headers).await
 }
 
 pub(super) async fn update_node(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
     headers: HeaderMap,
     Json(request): Json<UpdateNode>,
 ) -> Response {
     let confirmed = !matches!(request, UpdateNode::Apply { confirm: false, .. });
-    publish_node(store, id, auth, confirmed, Some(request), headers).await
+    publish_node(store, id, confirmed, Some(request), headers).await
 }
 
 // Once admitted, finish the bounded SSH operation and its audit even if a
@@ -338,12 +336,21 @@ async fn node_receipt(
 async fn publish_node(
     store: Store,
     id: String,
-    auth: jewel_store::AuthUserRecord,
     confirmed: bool,
     update: Option<UpdateNode>,
     headers: HeaderMap,
 ) -> Response {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let Some(token) = bearer_token(&headers) else {
+        return store_error(StoreError::Forbidden);
+    };
+    let actor = match store
+        .check_server_access(token, &id, ServerAccess::Manage)
+        .await
+    {
+        Ok(actor) => actor,
+        Err(e) => return store_error(e),
+    };
     let row = match store.server(&id).await {
         Ok(row) => row,
         Err(e) => return store_error(e),
@@ -370,7 +377,7 @@ async fn publish_node(
         Some(UpdateNode::Apply { .. }) => "server.update_node",
     };
     let server_id = id.clone();
-    let actor = auth.user.id.clone();
+    let operator = actor.clone();
     let audit =
         move |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
             json!({"event":event, "server_id":server_id, "previous_sha256":previous,
@@ -378,7 +385,12 @@ async fn publish_node(
             .to_string()
         };
     if let Err(e) = store
-        .append_audit(&audit("checking_platform", None, None, None))
+        .admit_server_action(
+            token,
+            &row,
+            ServerAccess::Manage,
+            &audit("checking_platform", None, None, None),
+        )
         .await
     {
         return store_error(e);
@@ -429,7 +441,13 @@ async fn publish_node(
         let checked = |code| audit(code, Some(arch.name()), Some(&digest), Some(&installed));
         match request {
             UpdateNode::Check {} => {
-                if let Err(e) = store.append_audit(&checked("checked")).await {
+                if let Err(e) = store
+                    .admit_server_action(token, &row, ServerAccess::Manage, &checked("checked"))
+                    .await
+                {
+                    if matches!(e, StoreError::Forbidden) {
+                        let _ = store.append_audit(&checked("forbidden")).await;
+                    }
                     return store_error(e);
                 }
                 return Json(json!({"arch":arch.name(), "installed_sha256":installed, "bundled_sha256":digest})).into_response();
@@ -453,52 +471,71 @@ async fn publish_node(
     } else {
         None
     };
-    if !auth.is_superadmin {
-        match store.server_grant(&id, &auth.user.id).await {
-            Ok(grant) if grant.manage => (),
-            _ => return store_error(StoreError::Forbidden),
+    // Commit admission after the slow SSH reads. There is no await between
+    // this commit and spawning the bounded upload that owns the guard.
+    let record = |outcome: &str| {
+        audit(
+            outcome,
+            Some(arch.name()),
+            Some(&digest),
+            previous.as_deref(),
+        )
+    };
+    if let Err(e) = store
+        .admit_server_action(token, &row, ServerAccess::Manage, &record("started"))
+        .await
+    {
+        if matches!(e, StoreError::Forbidden) {
+            let _ = store.append_audit(&record("forbidden")).await;
         }
+        return store_error(e);
     }
-    node_receipt(headers, async move {
-        let _slot = slot;
-        let record = |outcome: &str| {
-            audit(
-                outcome,
-                Some(arch.name()),
-                Some(&digest),
-                previous.as_deref(),
-            )
-        };
-        if let Err(e) = store.append_audit(&record("started")).await {
-            return store_error(e);
-        }
-        let total = binary.len();
-        guard.uploading(previous.is_some(), total);
-        let (status, code) = match installer
-            .install_with_progress(&digest, binary, previous.as_deref(), |received| {
-                guard.received(received)
-            })
-            .await
-        {
-            Ok(()) if previous.is_some() => (StatusCode::OK, "updated"),
-            Ok(()) => (StatusCode::OK, "installed"),
-            Err(e @ SshClientError::RemoteExit(74)) => {
-                tracing::warn!(server_id=%id, "node startup check failed");
-                install_error(e)
+    let token = token.to_owned();
+    node_receipt(
+        headers,
+        jewel_store::with_request_actor(operator.clone(), async move {
+            let _slot = slot;
+            let total = binary.len();
+            guard.uploading(previous.is_some(), total);
+            let (status, code) = match installer
+                .install_with_progress(&digest, binary, previous.as_deref(), |received| {
+                    guard.received(received)
+                })
+                .await
+            {
+                Ok(()) if previous.is_some() => (StatusCode::OK, "updated"),
+                Ok(()) => (StatusCode::OK, "installed"),
+                Err(e @ SshClientError::RemoteExit(74)) => {
+                    tracing::warn!(server_id=%id, "node startup check failed");
+                    install_error(e)
+                }
+                Err(e) => install_error(e),
+            };
+            if let Err(e) = store
+                .append_audit(&audit(
+                    code,
+                    Some(arch.name()),
+                    Some(&digest),
+                    previous.as_deref(),
+                ))
+                .await
+            {
+                return store_error(e);
             }
-            Err(e) => install_error(e),
-        };
-        if let Err(e) = store.append_audit(&record(code)).await {
-            return store_error(e);
-        }
-        if status != StatusCode::OK {
-            return error(status, code);
-        }
-        guard.received(total);
-        probes::run(&store, guard, Some(&auth.user.id))
-            .await
-            .unwrap_or_else(store_error)
-    })
+            if status != StatusCode::OK {
+                return error(status, code);
+            }
+            guard.received(total);
+            let result = probes::run(&store, guard, Some(&operator)).await;
+            if let Err(e) = store
+                .check_server_access(&token, &id, ServerAccess::Manage)
+                .await
+            {
+                return store_error(e);
+            }
+            result.unwrap_or_else(store_error)
+        }),
+    )
     .await
 }
 
@@ -511,17 +548,33 @@ fn valid(host: &str, port: u16) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".-_:".contains(&b))
 }
 
-pub(super) async fn identity(State(store): State<Store>, Json(target): Json<Target>) -> Response {
+pub(super) async fn identity(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(target): Json<Target>,
+) -> Response {
     if !valid(&target.host, target.port) {
         return error(StatusCode::BAD_REQUEST, "SSH 地址或端口无效。");
     }
-    if let Some(name) = &target.name {
-        if let Err(e) = store.check_server_name(name).await {
-            return store_error(e);
-        }
+    let token = match server_access::admin(&auth, &headers) {
+        Ok(token) => token,
+        Err(e) => return e,
+    };
+    if let Err(e) = store
+        .check_server_identity(token, target.name.as_deref())
+        .await
+    {
+        return store_error(e);
     }
     match jewel_ssh::host_identity(&target.host, target.port).await {
-        Ok(fingerprint) => Json(json!({"fingerprint": fingerprint})).into_response(),
+        Ok(fingerprint) => match store
+            .check_server_identity(token, target.name.as_deref())
+            .await
+        {
+            Ok(()) => Json(json!({"fingerprint": fingerprint})).into_response(),
+            Err(e) => store_error(e),
+        },
         Err(_) => error(
             StatusCode::BAD_GATEWAY,
             "无法读取服务器身份，请检查地址、端口和 SSH 服务。",

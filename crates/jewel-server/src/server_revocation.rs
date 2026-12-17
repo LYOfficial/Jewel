@@ -75,15 +75,16 @@ fn remote(e: SshClientError) -> Response {
 pub(super) async fn handle(
     State(store): State<Store>,
     Path(id): Path<String>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Json(action): Json<Action>,
 ) -> Response {
-    let mut response =
-        if auth.is_superadmin && auth.user.kind == "human" && !auth.must_change_password {
-            revoke(&store, &id, action).await.unwrap_or_else(|e| e)
-        } else {
-            store_error(StoreError::Forbidden)
-        };
+    let mut response = match server_access::admin(&auth, &headers) {
+        Ok(token) => revoke(&store, &id, token, action)
+            .await
+            .unwrap_or_else(|e| e),
+        Err(e) => e,
+    };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -91,7 +92,12 @@ pub(super) async fn handle(
     response
 }
 
-async fn revoke(store: &Store, id: &str, action: Action) -> Result<Response, Response> {
+async fn revoke(
+    store: &Store,
+    id: &str,
+    token: &str,
+    action: Action,
+) -> Result<Response, Response> {
     let busy = || {
         (
             StatusCode::TOO_MANY_REQUESTS,
@@ -104,7 +110,10 @@ async fn revoke(store: &Store, id: &str, action: Action) -> Result<Response, Res
     if row.host_key_confirmed != 1 || row.host_key_fingerprint.is_empty() {
         return Err(conflict("revoke_unavailable"));
     }
-    let state = store.server_rotation(id).await.map_err(db_error)?;
+    let state = store
+        .server_rotation(id, token, true)
+        .await
+        .map_err(db_error)?;
     if state.other.is_some() {
         return Err(conflict("revoke_rotation"));
     }
@@ -116,7 +125,7 @@ async fn revoke(store: &Store, id: &str, action: Action) -> Result<Response, Res
     bytes.fill(0);
     let key = Arc::new(key.map_err(|_| store_error(StoreError::Encryption))?);
     let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-    let transition = |step| store.revoke_server(&row, &state.current, &fingerprint, step);
+    let transition = |step| store.revoke_server(token, &row, &state.current, &fingerprint, step);
     let pending = row.status == "revoking";
     let archives = transition(Revocation::Check).await.map_err(db_error)?;
     let preview = Preview {

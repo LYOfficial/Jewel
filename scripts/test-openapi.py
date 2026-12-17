@@ -343,10 +343,13 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
         call(f'models/{private}/probe', dict(capability=capability), 403)
     api(f'models/{private}/adapt', token=admin, status=403)
     api(f'models/{private}/harness', dict(harness='minimal@1'), admin, 403, method='PUT')
-    api(f'models/{private}/adaptation-reports', token=admin)
+    assert call(f'models/{private}/adaptation-reports')['items'] == []
     assert call(f'models/{private}/usage') == dict(items=[], harness=[])
     for token in (static, alice):
         call(f'models/{private}/usage', token=token, status=403)
+        call(f'models/{private}/adaptation-reports', token=token, status=403)
+        call(f'models/{private}/tokens/missing/revoke', method='POST', token=token, status=403)
+    call(f'models/{private}/tokens/missing/revoke', method='POST', status=404)
     call(f'models/{private}/budget', dict(enabled=False, expected_revision='0'), 403, method='PUT')
     event, = call('admin/audit/search', dict(q='model.revoked'))['items']
     assert event['resource_id'] == private
@@ -389,10 +392,36 @@ def check_budget(call, directory, admin, alice, model, run, extra_secrets):
         assert saved['rates'] == rates and call(budget) == saved
         call(budget, dict(change, expected_revision=saved['revision']), 409, method='PUT')
         call(tokens, dict(limit, max_cents=8), 400)
+        db.executescript('''CREATE TRIGGER reject_credential BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event' LIKE 'gateway.token.%' BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api(tokens, limit, admin, 500)
         assert not db.execute('SELECT 1 FROM gateway_tokens').fetchall()
+        assert not db.execute('SELECT 1 FROM gateway_token_limits').fetchall()
+        db.executescript('DROP TRIGGER reject_credential;')
         receipt = call(tokens, limit, 201, token=fixture['STATIC'])
         extra_secrets.append(receipt['token'])
-        call(tokens + '/' + receipt['token_id'] + '/revoke', status=204, method='POST')
+        assert receipt['model'] == 'demo' and re.fullmatch(r'[A-Za-z0-9_-]{43}', receipt['token'])
+        revoke = tokens + '/' + receipt['token_id'] + '/revoke'
+        for token, status in [(None, 401), (alice, 403)]:
+            call(tokens, limit, status, token=token)
+            call(revoke, method='POST', token=token, status=status)
+        call(tokens+'/missing/revoke', method='POST', status=404)
+        db.executescript('''CREATE TRIGGER reject_credential BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='gateway.token.revoked' BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api(revoke, token=admin, status=500, method='POST')
+        assert db.execute('SELECT revoked FROM gateway_tokens').fetchall() == [(0,)]
+        db.executescript('DROP TRIGGER reject_credential;')
+        call(revoke, status=204, method='POST')
+        call(revoke, status=204, method='POST', token=fixture['STATIC'])
+        assert db.execute('SELECT revoked FROM gateway_tokens').fetchall() == [(1,)]
+        revoked, issued = call('admin/audit/search', dict(q='gateway.token.'))['items']
+        assert issued['event'] == 'gateway.token.issued' and issued['actor'] == 'api-token'
+        assert revoked['event'] == 'gateway.token.revoked' and revoked['username'] == 'admin'
+        assert issued['resource_id'] == revoked['resource_id'] == run
+        for row in (issued, revoked):
+            event = json.loads(db.execute('SELECT event FROM audit_log WHERE id=?', (row['id'],)).fetchone()[0])
+            assert event['token_id'] == receipt['token_id'] and event['model_id'] == model
+            assert 'token' not in event and 'token_hash' not in event
         off = call(budget, dict(expected_revision=saved['revision'], enabled=False), method='PUT')
         assert off['rates'] is None and off['revision'] not in ('0', saved['revision'])
         call(budget, change, 409, method='PUT')
@@ -1780,21 +1809,35 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call('runs/missing/models', status=404)
     call('repositories/admin/missing/models', status=404)
     check_budget(call, directory, admin, fresh, model, run['id'], extra_secrets)
-    token_id = call(f'models/{model}/tokens', dict(run_id=run['id']), 201)['token_id']
+    credential = call(f'models/{model}/tokens', dict(run_id=run['id']), 201)
+    extra_secrets.append(credential['token'])
+    token_id = credential['token_id']
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.executemany('''INSERT INTO gateway_usage(id,token_id,model_id,run_id,created_at,input_tokens,output_tokens)
             VALUES(?,?,?,?,datetime('now',?),?,?)''', [(str(i), token_id, model, run['id'], date, n, n+1)
              for i, (date, n) in enumerate([('-30 days', 100), ('-29 days', 10), ('-1 minute', 20), ('+1 day', 50)])])
         db.executemany('''INSERT INTO harness_metrics(model_id,run_id,attempt,role,harness,steps,tool_parse_failures,edit_failures,loops)
-            VALUES(?,?,?,'coder','minimal@1',?,0,1,0)''', [(model, run['id'], f'try-{n}', n) for n in (1, 3)])
+            VALUES(?,?,?,'coder',?,?,0,1,0)''', [(model, run['id'], f'try-{n}', models[0]['harness'], n) for n in (1, 3)])
+        db.executemany('''INSERT INTO harness_adaptation_reports(id,model_id,selected_harness,status,score,checks,created_at)
+            VALUES(?,?,'minimal@1','unadapted',0,'{}','2026-01-01 00:00:00')''', [('first', model), ('second', model)])
+    reports = f'models/{model}/adaptation-reports'
+    result = call(reports)
+    assert result == call(reports, token=fixture['STATIC'])
+    assert [row['id'] for row in result['items']] == ['second', 'first']
+    assert all(row['model_id'] == model for row in result['items'])
+    assert result['health'] == dict(samples=2, steps=4, tool_parse_failures=0, edit_failures=2, loops=0)
+    call('models/missing/adaptation-reports', status=404)
     usage = f'models/{model}/usage'
     assert call(usage) == call(usage, token=fixture['STATIC']) == dict(
         items=[dict(model_id=model, run_id=run['id'], requests=4, input_tokens=180, output_tokens=184)],
-        harness=[dict(run_id=run['id'], role='coder', harness='minimal@1', attempts=2, steps=4,
+        harness=[dict(run_id=run['id'], role='coder', harness=models[0]['harness'], attempts=2, steps=4,
                       tool_parse_failures=0, edit_failures=2, loops=0)])
     call('models/missing/usage', status=404)
     for token, status in [(None, 401), (alice, 401), (fresh, 403)]:
         call(usage, status=status, token=token)
+        call(reports, status=status, token=token)
+        call(f'models/{model}/tokens', dict(run_id=run['id']), status, token=token)
+        call(f'models/{model}/tokens/{token_id}/revoke', method='POST', status=status, token=token)
     report = call('admin/usage')
     assert len(report['days']) == len({d['label'] for d in report['days']}) == 30
     assert report['days'][0]['input_tokens'] == 10

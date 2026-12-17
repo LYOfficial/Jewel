@@ -16,7 +16,13 @@ pub struct HarnessUsage {
     pub loops: i64,
 }
 
-#[derive(serde::Serialize, sqlx::FromRow)]
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AdaptationReports {
+    pub items: Vec<super::HarnessAdaptationReportRecord>,
+    pub health: HarnessHealth,
+}
+
+#[derive(serde::Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct HarnessHealth {
     pub samples: i64,
     pub steps: i64,
@@ -89,12 +95,21 @@ impl Store {
             .bind(model).fetch_all(db).await?)
     }
 
-    pub async fn harness_health(&self, model: &str) -> Result<HarnessHealth, StoreError> {
-        sqlx::query_as("SELECT * FROM harness_health WHERE model_id=?")
+    pub async fn harness_adaptation_reports(
+        &self,
+        model: &str,
+        session: Option<&str>,
+    ) -> Result<AdaptationReports, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::managed_model(&mut tx, model, session).await?;
+        let items = sqlx::query_as("SELECT id, model_id, selected_harness, status, score, checks, created_at FROM harness_adaptation_reports WHERE model_id = ? ORDER BY created_at DESC, rowid DESC")
+            .bind(model).fetch_all(&mut *tx).await?;
+        let health = sqlx::query_as("SELECT * FROM harness_health WHERE model_id=?")
             .bind(model)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?
-            .ok_or(StoreError::NotFound)
+            .ok_or(StoreError::NotFound)?;
+        Ok(AdaptationReports { items, health })
     }
 
     pub async fn expire_trials(&self) -> Result<(), StoreError> {

@@ -69,6 +69,7 @@ fn dashboard_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(instance_status).layer(tower_http::compression::CompressionLayer::new()))
         .routes(routes!(audit).layer(DefaultBodyLimit::max(16 * 1024)))
         .routes(routes!(model_usage))
+        .routes(routes!(list_adaptation_reports))
         .routes(routes!(run_child_diff))
         .routes(routes!(run_edit_snapshot))
         .routes(routes!(bootstrap).layer(tower_http::compression::CompressionLayer::new()))

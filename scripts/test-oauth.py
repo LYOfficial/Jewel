@@ -119,7 +119,9 @@ def api(path, data=None, token=None, status=200, *, method=None):
         raw = response.read()
         assert response.status == status, (path, response.status, status)
         if status == 200 and (path in ('git-keys', 'git-tokens', 'admin/agent-git-tokens') or
-                              re.fullmatch(r'models/[^/]+/usage|runs/[^/]+/(edits|children/diff)/\d+', path)):
+                              re.fullmatch(r'models/[^/]+/(usage|adaptation-reports)|runs/[^/]+/(edits|children/diff)/\d+', path)):
+            assert response.headers.get('Cache-Control') == 'private, no-store', path
+        if status == 201 and re.fullmatch(r'models/[^/]+/tokens', path):
             assert response.headers.get('Cache-Control') == 'private, no-store', path
         if status in (200, 201) and (path.endswith(('/path-approvals', '/models')) or
                                      re.fullmatch(r'pull-requests(?:/[^/]+(?:/(?:reviews|merge|merge-pool|diff|history))?)?', path)):

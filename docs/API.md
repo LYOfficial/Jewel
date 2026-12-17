@@ -330,11 +330,11 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/models/{id}/adapt` | Superadmin: available versions, recommended order, fixture count, limits and instance cost ceiling |
 | POST | `/api/v1/models/{id}/adapt` | Superadmin: reserve a ready worker slot, run the fixed fixture suite against this provider and return HTTP 202 with report `id` |
 | POST | `/api/v1/models/{id}/adapt/{report}/cancel` | Superadmin: stop further requests, preserve partial results and prevent selection |
-| GET | `/api/v1/models/{id}/adaptation-reports` | `items` newest first, plus current `health`. `checks` is a JSON string with options, progress, candidate results and usage. Legacy arrays are configuration checks only. |
+| GET | `/api/v1/models/{id}/adaptation-reports` | Human superadmin, or automation token for non-personal profiles. Authorization, newest-first `items` and current `health` share a read snapshot, `private, no-store`. `checks` is a JSON string with options, progress, candidate results and usage. Legacy arrays are configuration checks only. |
 | GET | `/api/v1/models/{id}/usage` | Human superadmin, or automation token for non-personal profiles. Provider usage in `items` and `harness` counters by Run, role and pinned version, including attempts. Authorization and both reports share a read snapshot, `private, no-store`. |
 | GET, PUT | `/api/v1/models/{id}/budget` | Human superadmin session: read or replace the shared per-Run limit and prices. |
-| POST | `/api/v1/models/{id}/tokens` | Issue a short-lived Run credential with optional `max_cents` (201). |
-| POST | `/api/v1/models/{id}/tokens/{token_id}/revoke` | Revoke a credential (204); existing reservations and usage are retained. |
+| POST | `/api/v1/models/{id}/tokens` | Human superadmin or automation token, shared profiles only. Issue a short-lived Run credential with optional `max_cents` (201, one-time plaintext, `private, no-store`). Authorization, Run eligibility, limit and `gateway.token.issued` audit commit together. |
+| POST | `/api/v1/models/{id}/tokens/{token_id}/revoke` | Human superadmin, or automation token for non-personal profiles. Recheck authorization under the write lock, revoke and audit `gateway.token.revoked` atomically. Repeated revocation returns 204 without duplicating the event; reservations and usage are retained. |
 | POST | `/api/v1/models/{id}/chat` | `x-jewel-gateway-token`, `run_id`, `messages`, optional `tools`, `max_tokens` (1–8192) and `stream`. |
 | PUT | `/api/v1/models/{id}/harness` | Superadmin: `{"harness":"minimal@1"}` overrides future Runs and resets adaptation status to `unadapted` |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record. Use `?limit=25` for paged reads. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |

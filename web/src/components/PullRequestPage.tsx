@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+"use client";
+
+import { lazy, Suspense, useEffect, useState } from "react";
+import { asError, useErrorText, useFeedback, useLanguage } from "../i18n";
+import { Icon } from "./Icon";
+import type { Api, PullRequest } from "./JewelApp";
+import { PageBoundary } from "./PageBoundary";
+import { ReviewBody, ReviewDiff, type Anchor, type DiffFile, type DiffJump, type Review } from "./ReviewDiff";
+import { CardHead, Chip, Empty, shortId } from "./RunShared";
+
+const PullRequestActions = lazy(() => import("./PullRequestActions"));
+const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
+const HistoricalPull = lazy(() => import("./ImportPage").then((m) => ({ default: m.HistoricalPull })));
+
+const mergeLabels = { merge: "mergeCommit", squash: "squashMerge", rebase: "rebaseMerge" } as const;
+const mergeHints = { merge: "mergeHint", squash: "squashHint", rebase: "rebaseHint" } as const;
+export type MergeMethod = keyof typeof mergeLabels;
+export type DiffSummary = {
+  merge_method?: MergeMethod;
+  path_approvals?: {
+    invalid?: boolean;
+    error?: string;
+    conflict?: boolean;
+    paths?: string[];
+    items?: { pattern: string; username: string; platform: boolean; approved: boolean }[];
+  };
+  merge_oid?: string;
+  source_branch: string;
+  target_branch: string;
+  source_oid: string;
+  target_oid: string;
+  patch: string;
+  files: DiffFile[];
+};
+export type MergePool = {
+  run_id: string | null;
+  state?: string;
+  held?: boolean;
+  candidate: null | {
+    position: number | null;
+    awaiting_signatures?: boolean;
+    source_oid: string;
+    target_oid: string;
+    job_id: string | null;
+    job_state: string | null;
+    tree_oid: string | null;
+  };
+};
+export type PrDetailState = {
+  pullRequest: PullRequest;
+  reviews: Review[];
+  pool: MergePool;
+  refreshError?: Error;
+} | null;
+
+export default function PullRequestPage({
+  detail,
+  admin,
+  username,
+  reload,
+  onReview,
+  onMerge,
+  api,
+}: {
+  detail: PrDetailState;
+  admin: boolean;
+  username?: string;
+  reload: (id: string) => Promise<void>;
+  onReview: (pr: PullRequest, decision: string, body: string, revision: DiffSummary, anchor?: Anchor) => Promise<void>;
+  onMerge: (pr: PullRequest, diff: DiffSummary, method: MergeMethod) => Promise<void>;
+  api: Api;
+}) {
+  const { tr, term, diagnostic } = useLanguage();
+  const [diff, setDiff] = useState<DiffSummary | null>(null);
+  const errorText = useErrorText();
+  const [diffError, setDiffError] = useFeedback();
+  const [jump, setJump] = useState<DiffJump>();
+  const [actionError, setActionError] = useFeedback();
+  const [editing, setEditing] = useState(false);
+  const [changing, setChanging] = useState(false);
+  const pullRequestId = detail?.pullRequest.source_provider ? undefined : detail?.pullRequest.id;
+  const [busy, setBusy] = useState(false);
+  const [revision, refresh] = useState(0);
+  const [comment, setComment] = useState("");
+  const [method, setMethod] = useState<MergeMethod>("merge");
+  const pool = detail?.pool;
+  const auto = !!pool?.run_id;
+  const candidate = pool?.candidate;
+  const open = detail?.pullRequest.state === "open";
+  useEffect(() => {
+    if (!auto || !open || !pullRequestId || busy || editing) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void reload(pullRequestId);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [auto, open, pullRequestId, busy, editing, reload]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setDiff(null);
+    setJump(undefined);
+    setEditing(false);
+    setDiffError(null);
+    if (pullRequestId)
+      void api<DiffSummary>(`/api/v1/pull-requests/${encodeURIComponent(pullRequestId)}/diff`, {
+        signal: controller.signal,
+      })
+        .then((value) => {
+          if (!controller.signal.aborted) setDiff(value);
+        })
+        .catch((reason) => {
+          if (!controller.signal.aborted) setDiffError(asError(reason));
+        });
+    return () => controller.abort();
+  }, [
+    api,
+    pullRequestId,
+    revision,
+    open,
+    detail?.pullRequest.edit_revision,
+    candidate?.source_oid,
+    candidate?.target_oid,
+    candidate?.awaiting_signatures,
+    detail?.reviews.filter((r) => !r.anchor).length,
+  ]);
+  if (!detail) return <Empty title={tr("pullRequestNotFound")} detail={tr("selectAValidPullRequestFromThe")} />;
+  const { pullRequest: pr, reviews } = detail;
+  if (pr.source_provider) return <HistoricalPull api={api} pr={pr} key={pr.id} />;
+  const publication = pr.publication;
+  const runLink = publication && `#/run/${encodeURIComponent(publication.run_id)}`;
+  const current = (r: Review) =>
+    !!diff &&
+    r.edit_revision === pr.edit_revision &&
+    r.source_oid === diff.source_oid &&
+    r.target_oid === diff.target_oid;
+  const gate = diff?.path_approvals;
+  const requirements = gate?.items ?? [];
+  const pending = requirements.filter((r) => !r.approved);
+  const signatureOnly = auto || pending.some((r) => r.username !== username);
+  const ordinary = !auto && !publication && !pr.source_branch.startsWith("agent/");
+  const chooseMethod = !signatureOnly && ordinary;
+  const blocked = ordinary && gate?.conflict;
+  const reserved = ["/hold", "/unhold", "/retest"].includes(comment.trim());
+  const canSign = pending.some((r) => r.username === username);
+  const decide = async (decision: string, command?: string) => {
+    if (!diff || busy || editing || changing) return;
+    setBusy(true);
+    try {
+      setActionError(null);
+      await onReview(pr, decision, command ?? comment, diff);
+      if (!command) setComment("");
+      if (decision === "approve") {
+        if (!signatureOnly) await onMerge(pr, diff, chooseMethod ? method : "merge");
+        else refresh((n) => n + 1);
+      }
+    } catch (error) {
+      setActionError(asError(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <div className="mb-4">
+        <div className="mb-1 text-xs text-[var(--muted)]">
+          <a
+            className="hover:underline"
+            href={`#/r/${encodeURIComponent(`${pr.repository_owner}~${pr.repository_name}`)}/pulls`}
+          >
+            {pr.repository_owner}/{pr.repository_name}
+          </a>{" "}
+          {tr("pullRequest")}
+        </div>
+        <h1 className="text-[25px] font-bold [overflow-wrap:anywhere]">
+          {pr.title} <span className="text-[var(--faint)]">#{shortId(pr.id)}</span>
+        </h1>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <Chip value={pr.state} />
+          <span className="j-chip h-auto max-w-full whitespace-normal py-1 [overflow-wrap:anywhere]">
+            {pr.source_branch} → {pr.target_branch}
+          </span>
+          {publication && (
+            <>
+              <a className="j-chip j-chip-run hover:underline" href={runLink} title={publication.run_id}>
+                {tr("runLabel")} {shortId(publication.run_id)}
+              </a>
+              <span className="j-chip" title={publication.source_oid}>
+                {tr("codeCommit")} {shortId(publication.source_oid)}
+              </span>
+              <a
+                className="j-chip j-chip-run hover:underline"
+                href={`${runLink}?checkpoint=${encodeURIComponent(publication.checkpoint)}`}
+                title={publication.checkpoint}
+              >
+                {tr("checkpointLabel")} {shortId(publication.checkpoint)}
+              </a>
+            </>
+          )}
+        </div>
+      </div>
+      {!publication && pr.body && (
+        <p className="mb-4 whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{pr.body}</p>
+      )}
+      {ordinary && (changing || open || pr.state === "closed") && (
+        <PageBoundary inline>
+          <PullRequestActions
+            api={api}
+            pr={pr}
+            reload={reload}
+            locked={busy || editing || !!comment}
+            setBusy={setBusy}
+            setChanging={setChanging}
+          />
+        </PageBoundary>
+      )}
+      {detail.refreshError && (
+        <p role="alert" className="mb-3 text-sm text-[var(--warn)]">
+          {tr("refreshFailedShowingPreviousStatus")}
+          {errorText(detail.refreshError)}
+        </p>
+      )}
+      <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block">
+        <div className="j-card self-start overflow-hidden">
+          <div className="j-card-head">
+            <h2 className="flex items-center gap-2 text-sm font-semibold">
+              <Icon name="file" size={16} />
+              {tr(diff?.merge_oid ? "reviewedChanges" : "changedFiles")}
+              {diff && <span className="j-chip">{diff.files.length}</span>}
+            </h2>
+            <div className="flex items-center gap-3">
+              {diff && (
+                <span className="font-mono text-xs text-[var(--muted)] max-[820px]:hidden">
+                  +{diff.files.reduce((n, f) => n + f.additions, 0)} −{diff.files.reduce((n, f) => n + f.deletions, 0)}
+                </span>
+              )}
+              <button
+                disabled={busy || editing}
+                className="j-btn j-btn-sm j-diff-refresh"
+                onClick={() => {
+                  setActionError(null);
+                  void reload(pr.id);
+                  refresh((n) => n + 1);
+                }}
+              >
+                {tr("refreshDiff")}
+              </button>
+            </div>
+          </div>
+          {diffError && (
+            <p role="alert" className="px-[18px] py-3 text-sm text-[var(--bad)]">
+              {diffError}
+            </p>
+          )}
+          {diff ? (
+            <ReviewDiff
+              key={`${diff.source_oid}:${diff.target_oid}`}
+              diff={diff}
+              reviews={reviews.filter(current)}
+              jump={jump}
+              busy={busy || changing}
+              onEditing={setEditing}
+              send={
+                open
+                  ? async (anchor, body) => {
+                      setBusy(true);
+                      try {
+                        await onReview(pr, "comment", body, diff, anchor);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }
+                  : undefined
+              }
+            />
+          ) : (
+            !diffError && (
+              <p className="px-[18px] py-8 text-center text-sm text-[var(--muted)]">{tr("loadingBranchDiff")}</p>
+            )
+          )}
+        </div>
+        <div className="flex flex-col gap-4 max-[820px]:mt-4">
+          <div className="j-card">
+            <CardHead icon="shield" title={tr("mergeChecks")} />
+            <div className="p-4 text-[13px]">
+              {diff && (
+                <p className="font-mono" title={`${diff.source_oid} → ${diff.target_oid}`}>
+                  {shortId(diff.source_oid)} → {shortId(diff.target_oid)}
+                </p>
+              )}
+              {diff?.merge_oid && (
+                <p title={diff.merge_oid}>
+                  {tr(mergeLabels[diff.merge_method ?? "merge"])} <code>{shortId(diff.merge_oid)}</code>
+                </p>
+              )}
+              {gate?.invalid && (
+                <p role="alert" className="my-2 text-[var(--bad)]">
+                  {gate.error ? diagnostic(gate.error) : tr("pathPolicyUnavailable")}
+                </p>
+              )}
+              {gate?.conflict && (
+                <section
+                  className="my-3 rounded-lg bg-[var(--warn-soft)] p-3 [overflow-wrap:anywhere]"
+                  aria-label={term("MergeConflict")}
+                >
+                  <h3 className="flex items-center gap-2 font-semibold text-[var(--warn)]">
+                    <Icon name="alert" size={15} /> {term("MergeConflict")}
+                  </h3>
+                  {blocked && open && <p className="mt-1">{tr("resolveBeforeMerge")}</p>}
+                  {!!gate.paths?.length && (
+                    <>
+                      <p className="my-2 text-xs text-[var(--muted)]">{tr("conflictPreview")}</p>
+                      <ul className="max-h-64 overflow-y-auto j-scrollbar">
+                        {gate.paths.map((path, i) => (
+                          <li key={i}>
+                            {Array.from(path).length < 512 && diff?.files.some((f) => f.path === path) ? (
+                              <button
+                                className="j-anchor w-full whitespace-pre-wrap"
+                                disabled={editing}
+                                onClick={() => setJump({ path })}
+                              >
+                                <bdi>{path}</bdi>
+                              </button>
+                            ) : (
+                              <code className="block py-2 whitespace-pre-wrap">
+                                <bdi>{path}</bdi>
+                              </code>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  )}
+                </section>
+              )}
+              {requirements.length > 0 && (
+                <section className="my-3 space-y-2 border-y border-[var(--line)] py-3 [overflow-wrap:anywhere]">
+                  <h3 className="font-semibold">{tr("pathApprovals")}</h3>
+                  {requirements.map((r) => (
+                    <div key={`${r.platform}:${r.pattern}:${r.username}`}>
+                      <span className={r.approved ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
+                        {r.approved ? term("approved") : tr("awaitingSignature")}
+                      </span>{" "}
+                      @{r.username} · <code>{r.pattern}</code>
+                      <div className="text-xs text-[var(--muted)]">
+                        {r.platform ? tr("platformRule") : ".jewel/owners"}
+                      </div>
+                    </div>
+                  ))}
+                </section>
+              )}
+              {!auto ? (
+                <p>{open ? tr("mergingRequiresManualApprovalChangesOnEither") : tr("thisPullRequestHasEnded")}</p>
+              ) : (
+                <div className="mt-2 space-y-2">
+                  <a className="text-[var(--brand)]" href={`#/run/${pool?.run_id}`}>
+                    {tr("automaticMergeQueueViewRunAndLogs")}
+                  </a>
+                  <p role="status">
+                    {!open
+                      ? tr("mergeQueueClosed")
+                      : pool?.held
+                        ? tr("onHoldTheQueueWillSkipThis")
+                        : pool?.state !== "Reviewing"
+                          ? tr("runStatus", term(pool?.state))
+                          : !candidate
+                            ? tr("waitingForIndependentApproval")
+                            : candidate.job_state === "failed" || candidate.job_state === "cancelled"
+                              ? tr("requiredTestsFailedWaitingForRetest")
+                              : candidate.awaiting_signatures
+                                ? tr("awaitingSignature")
+                                : candidate.position === 1
+                                  ? tr("firstInQueueVerifying")
+                                  : tr("queuePosition", candidate.position)}
+                  </p>
+                  {candidate && (
+                    <>
+                      <p>
+                        {tr("requiredTests")}
+                        {candidate.job_state ? <Chip value={candidate.job_state} /> : tr("notScheduled")}
+                      </p>
+                      {candidate.job_id && (
+                        <p className="font-mono text-xs">
+                          {tr("job")} {shortId(candidate.job_id)} {tr("tree")}{" "}
+                          {candidate.tree_oid && shortId(candidate.tree_oid)}
+                        </p>
+                      )}
+                      {diff &&
+                        (candidate.source_oid !== diff.source_oid || candidate.target_oid !== diff.target_oid) && (
+                          <p className="text-[var(--warn)]">{tr("branchesChangedReviewTheDiffAndApprovals")}</p>
+                        )}
+                    </>
+                  )}
+                  {admin && open && (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        className="j-btn j-btn-sm"
+                        disabled={!diff || busy || editing}
+                        onClick={() => void decide("comment", pool?.held ? "/unhold" : "/hold")}
+                      >
+                        {pool?.held ? tr("releaseHold") : tr("hold")}
+                      </button>
+                      <button
+                        className="j-btn j-btn-sm"
+                        disabled={!diff || busy || editing || !candidate?.job_id}
+                        onClick={() => void decide("comment", "/retest")}
+                      >
+                        {tr("retest")}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+          {(diff || (diffError && open && !pr.source_branch.startsWith("agent/") && pullRequestId)) && (
+            <Suspense fallback={<p className="j-muted p-4 text-sm">{tr("loadingDetails")}</p>}>
+              <RepositoryChecks
+                key={`${pr.id}:${diff?.source_oid}:${diff?.target_oid}:${pr.state}:${pr.edit_revision}`}
+                api={api}
+                id={pr.id}
+                editRevision={pr.edit_revision}
+                source={diff?.source_oid ?? ""}
+                target={diff?.target_oid ?? ""}
+                locked={busy || editing || changing}
+                refreshDiff={() => {
+                  void reload(pr.id);
+                  refresh((n) => n + 1);
+                }}
+              />
+            </Suspense>
+          )}
+          <div className="j-card">
+            <CardHead icon="eye" title={tr("reviews")} />
+            <div className="p-4 text-[13px]">
+              {reviews.length ? (
+                reviews.map((r) => (
+                  <div
+                    className={`mb-2 rounded-lg p-3 last:mb-0 ${!current(r) || r.decision === "comment" ? "bg-[var(--bg2)]" : r.decision === "approve" ? "bg-[var(--ok-soft)]" : "bg-[var(--warn-soft)]"}`}
+                    key={r.id}
+                  >
+                    <b>
+                      {r.reviewer === "jewel[reviewer]" ? tr("independentReviewer") : r.reviewer} · {term(r.decision)}
+                      {diff && !current(r) && tr("olderVersion")}
+                    </b>
+                    <ReviewBody review={r} jump={current(r) && !editing ? (a) => setJump({ ...a }) : undefined} />
+                  </div>
+                ))
+              ) : (
+                <Empty title={tr("noReviewsYet")} detail={tr("submittedReviewsWillAppearHere")} />
+              )}
+            </div>
+          </div>
+          {pr.state === "open" && (
+            <>
+              <textarea
+                className="j-input min-h-24 py-2 text-sm"
+                aria-label={tr("reviews")}
+                disabled={changing || busy}
+                placeholder={tr("writeAReview")}
+                value={comment}
+                onChange={(event) => setComment(event.target.value)}
+              />
+              {reserved && <p className="text-sm text-[var(--warn)]">{tr("reservedReviewCommand")}</p>}
+              {(!auto || canSign) && (
+                <button
+                  className="j-btn min-h-11 self-end"
+                  disabled={reserved || editing || changing || !comment.trim() || !diff || busy}
+                  onClick={() => void decide("comment")}
+                >
+                  {tr("comment")}
+                </button>
+              )}
+              {actionError && (
+                <p role="alert" className="text-sm text-[var(--bad)]">
+                  {actionError}
+                </p>
+              )}
+              {chooseMethod && (
+                <label className="grid min-w-0 gap-1 text-[13px]">
+                  {tr("mergeMethod")}
+                  <select
+                    className="j-input"
+                    aria-label={tr("mergeMethod")}
+                    value={method}
+                    disabled={editing || changing || busy || !diff || blocked}
+                    onChange={(e) => setMethod(e.target.value as MergeMethod)}
+                  >
+                    {Object.entries(mergeLabels).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {tr(label)}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-xs text-[var(--muted)]">{tr(mergeHints[method])}</span>
+                </label>
+              )}
+              <fieldset disabled={editing || changing} className="j-review-actions flex min-w-0 gap-2">
+                <button
+                  className="j-btn j-btn-danger flex-1"
+                  disabled={!diff || busy}
+                  onClick={() => void decide("request_changes")}
+                >
+                  <Icon name="alert" size={15} />
+                  {tr("requestChanges")}
+                </button>
+                {auto && !canSign ? (
+                  <button
+                    className="j-btn flex-1"
+                    disabled={reserved || !comment.trim() || !diff || busy}
+                    onClick={() => void decide("comment")}
+                  >
+                    {tr("comment")}
+                  </button>
+                ) : (
+                  <button
+                    className="j-btn flex-1 bg-[var(--ok)] text-white hover:bg-[var(--ok)] hover:brightness-105"
+                    disabled={!diff?.patch || busy || !!gate?.invalid || blocked || (signatureOnly && !canSign)}
+                    onClick={() => void decide("approve")}
+                  >
+                    <Icon name="check" size={15} />
+                    {signatureOnly ? term("approve") : tr("approveAndMerge")}
+                  </button>
+                )}
+              </fieldset>
+            </>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}

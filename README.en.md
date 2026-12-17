@@ -25,6 +25,8 @@ The editor lets writers [rename, move and delete text files](docs/OPERATIONS.md#
 The [Branches page](docs/OPERATIONS.md#branches-and-tags) lets readers filter branches, search lightweight and annotated tags across pages, copy object IDs and expand the history of a selected commit.
 
 Personal repository owners and superadmins can [edit, close or reopen ordinary pull requests](docs/OPERATIONS.md#ordinary-pull-request-changes). Changes require fresh approvals and preserve the review history.
+
+Reviewers can post a comment without approving or requesting changes, and jump from a conflict to the file diff. The web approval and merge action stays disabled for ordinary pull requests while the preview reports conflicts.
 When merging an ordinary pull request manually, choose a merge commit, squash the changes into one commit, or [rebase individual commits](docs/API.md#merge-methods) with their original authors and messages.
 
 Superadmins can create organizations and [manage organization-wide Git roles](docs/OPERATIONS.md#organization-membership) in the administration page. Organization owners can also import repositories.

@@ -595,6 +595,13 @@ Edit and close require `open`; reopen requires `closed`. Edit replaces both fiel
 
 ### Review and conflict handling
 
+When Git detects a conflict during the merge preview, `/diff` includes
+`path_approvals:{"conflict":true,"paths":[...]}`. These are display hints for
+the returned pair of commits, limited to 64 paths of 512 characters each.
+The list can be empty or incomplete. It is not a list of lines to edit or a
+substitute for checking the merge result. A rebase can also fail at an
+intermediate commit even if this preview is clean.
+
 Send the displayed PR's `edit_revision` as `expected_revision` on reviews (including inline comments), merges, manual checks and new watches. For these POSTs, omission means zero for compatibility. PATCH always needs an explicit revision. Migrated PRs and reviews start at zero. Only decisions with the current edit revision **and** the current source and target commit IDs count for general and path approval. Old reviews remain visible in history. An edit or close/reopen invalidates both approvals and requests for changes even if neither branch moved.
 
 `GET /api/v1/pull-requests/{id}/diff` returns the unified `patch` (up to 2 MiB) and ordered `files` with `{path,start,additions,deletions,binary}`. `path` is the unquoted UTF-8 Git path. `start` is the zero-based line index in `patch`; stop before the next file's `start` or at the end. Renames appear as deletion and addition. A file type change can include two Git headers in one entry. Empty diffs have no entries. The reader rejects oversized output rather than returning a partial patch.

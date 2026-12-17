@@ -1866,6 +1866,79 @@ def check_review(page, directory, admin):
     expect(viewer.get_by_text(m['outsideDiff'])).to_be_in_viewport()
     print('Review report fixtures: severity groups, current-only jump, missing location and suggestion OK')
 
+    # A real divergent branch has one edit/edit and one add/add conflict.
+    git('checkout', '-qb', 'diverged', target)
+    (work / 'change').write_bytes(b'context\nother edit\n')
+    (work / large).write_bytes(b'other addition\n')
+    git('add', '.')
+    git('commit', '-qm', 'conflicting edits')
+    git('push', '-q', repo, 'diverged')
+    conflict = api('pull-requests', dict(owner='admin', repository='review', title='Divergent histories',
+                   source_branch='diverged', target_branch='main'), admin, 201)['id']
+    path = 'pull-requests/' + conflict
+    preview = api(path + '/diff', token=admin)
+    assert preview['path_approvals'] == {'conflict': True, 'paths': ['change', large]}
+    assert preview['source_oid'] == git('rev-parse', 'HEAD') and preview['target_oid'] == diff['merge_oid']
+    page.goto(base + '/#/pr/' + conflict)
+    for lang, width in [('en', 360), ('zh-TW', 1440), ('zh-CN', 375)]:
+        m = messages[lang]
+        page.set_viewport_size(dict(width=width, height=844))
+        picker.select_option(lang)
+        panel = page.get_by_role('region', name=m['terms']['mergeconflict'])
+        expect(panel).to_contain_text(m['resolveBeforeMerge'])
+        expect(panel).to_contain_text(m['conflictPreview'])
+        approve = page.get_by_role('button', name=m['approveAndMerge'], exact=True)
+        expect(approve).to_be_disabled()
+        expect(page.get_by_role('combobox', name=m['mergeMethod'])).to_be_disabled()
+        field = page.get_by_role('textbox', name=m['reviews'], exact=True)
+        comment = page.get_by_role('button', name=m['comment'], exact=True)
+        field.fill('  /hold  ')
+        expect(comment).to_be_disabled()
+        expect(page.get_by_text(m['reservedReviewCommand'])).to_be_visible()
+        for name in [large, 'change']:
+            link = panel.get_by_role('button', name=name, exact=True)
+            if width < 820:
+                assert link.bounding_box()['height'] >= 44
+            link.click()
+            heading = viewer.locator('h3').filter(has_text=name).first
+            expect(heading).to_be_focused()
+            expect(heading).to_be_in_viewport()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    field.fill('Please check both conflict resolutions.')
+    with page.expect_response(lambda r: r.url == base + '/api/v1/' + path + '/reviews' and r.request.method == 'POST') as sent:
+        comment.click()
+    assert sent.value.status == 201
+    expect(field).to_have_value('')
+    item, = api(path + '/reviews', token=admin)['items']
+    assert item['decision'] == 'comment' and not item.get('anchor') and item['source_oid'] == preview['source_oid']
+    assert item['target_oid'] == preview['target_oid'] and item['body'] == 'Please check both conflict resolutions.'
+    assert api(path, token=admin)['state'] == 'open'
+    assert git('--git-dir=' + str(repo), 'rev-parse', 'main') == preview['target_oid']
+    git('fetch', '-q', repo, 'main')
+    git('merge', '-q', '-X', 'ours', '--no-edit', 'FETCH_HEAD')
+    git('push', '-q', repo, 'diverged')
+    page.get_by_role('button', name=m['refreshDiff']).click()
+    expect(approve).to_be_enabled()
+    expect(panel).to_have_count(0)
+    expect(page.get_by_text(m['olderVersion'].strip(), exact=False)).to_have_count(1)
+    print('PR conflicts: trilingual cross-page jumps, blocked approval, comment only and updated heads OK')
+
+    chunks = ROOT / 'web/dist/_next/static/chunks'
+    panel_script, = [f.name for f in chunks.glob('*.js') if b'j-review-actions' in f.read_bytes()]
+    assert panel_script not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    url = base + '/_next/static/chunks/' + panel_script + '*'
+    page.route(url, lambda r: r.fulfill(status=404, body=''))
+    page.reload()
+    alert = page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])
+    expect(alert).to_be_visible(timeout=10000)
+    page.locator('main nav a[href="#/repos"]').click()
+    expect(page.get_by_role('link', name=m['importRepositories'], exact=True)).to_be_visible()
+    page.unroute(url)
+    page.go_back()
+    page.reload()
+    expect(approve).to_be_enabled()
+    print('Deferred PR: missing chunk leaves navigation available, reload recovers the same PR OK')
+
 
 def check_offline_app(page):
     base = fixture['api'].__globals__['base']

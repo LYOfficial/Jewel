@@ -1221,6 +1221,13 @@ changed this way. Audit events `pull_request.edited`, `pull_request.closed`
 and `pull_request.reopened` identify the actor and revision; they do not
 contain the replaced title or body.
 
+Use **Comment** to discuss the displayed changes without approving, requesting
+changes or merging. For queue commands use the dedicated controls. During a
+conflict, **Merge checks** lists up to 64 paths. Select an underlined path to
+focus its file in the diff. An ordinary request cannot be approved and merged
+from this panel while the preview reports conflicts. Resolve them on the source
+branch, push and select **Refresh diff**. Check both commit IDs before approving.
+
 When you can approve and merge an ordinary request, choose **Merge method**
 above the approval buttons. **Merge commit** preserves both histories.
 **Squash and merge** uses the PR title for one new commit. **Rebase and merge**

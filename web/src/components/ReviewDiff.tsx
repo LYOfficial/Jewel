@@ -5,6 +5,7 @@ import { Icon } from "./Icon";
 import "./review-diff.css";
 
 export type Anchor = { path: string; side: "source" | "target"; line: number };
+export type DiffJump = Anchor | { path: string };
 export type DiffFile = { path: string; start: number; additions: number; deletions: number; binary: boolean };
 export type Review = {
   edit_revision: number;
@@ -171,7 +172,7 @@ export function ReviewDiff({
 }: {
   diff: { files: DiffFile[]; patch: string };
   reviews?: Review[];
-  jump?: Anchor;
+  jump?: DiffJump;
   send?: (anchor: Anchor, body: string) => Promise<void>;
   busy?: boolean;
   onEditing?: (editing: boolean) => void;
@@ -180,7 +181,7 @@ export function ReviewDiff({
   const { files, patch } = diff;
   const lines = useMemo(() => patch.replace(/\n$/, "").split(/\r?\n/), [patch]);
   const [start, setStart] = useState(0);
-  const [focus, setFocus] = useState<Anchor>();
+  const [focus, setFocus] = useState<DiffJump>();
   const [pages, setPages] = useState<Record<number, number>>({});
   const [draft, setDraft] = useState<Anchor>();
   useEffect(() => onEditing?.(!!draft), [draft, onEditing]);
@@ -212,18 +213,26 @@ export function ReviewDiff({
     if (!jump) return;
     const i = files.findIndex((f) => f.path === jump.path);
     if (i >= 0) {
-      const rows = rowsFor(lines, files[i], files[i + 1]?.start ?? lines.length);
-      const row = rows.findIndex((r) => (jump.side === "target" ? r.old : r.next) === jump.line);
       setStart(files.length <= pageSize ? 0 : i);
-      setPages({ [i]: Math.max(0, Math.floor(row / chunk)) });
+      if ("line" in jump) {
+        const rows = rowsFor(lines, files[i], files[i + 1]?.start ?? lines.length);
+        const row = rows.findIndex((r) => (jump.side === "target" ? r.old : r.next) === jump.line);
+        setPages({ [i]: Math.max(0, Math.floor(row / chunk)) });
+      } else setPages({});
     }
     setFocus(jump);
   }, [jump, files, lines]);
   useEffect(() => {
-    if (focus)
+    if (!focus) return;
+    if ("line" in focus) {
       (root.current?.querySelector<HTMLElement>("[data-focus=true], [role=status]") ?? root.current)?.scrollIntoView({
         block: "center",
       });
+    } else {
+      const heading = root.current?.querySelector<HTMLElement>("[data-jump=true]");
+      heading?.focus({ preventScroll: true });
+      heading?.scrollIntoView({ block: "center" });
+    }
   }, [focus]);
   function move(index: number) {
     setStart(index);
@@ -243,11 +252,13 @@ export function ReviewDiff({
     }
   }
   if (!files.length) return <p className="j-muted p-4 text-sm">{tr("noFileDifferencesBetweenTheseBranches")}</p>;
+  const lineFocus = focus && "line" in focus ? focus : undefined;
   const missing =
-    focus &&
+    lineFocus &&
     !visible.some(
       ({ file, rows }) =>
-        file.path === focus.path && rows.some((r) => (focus.side === "source" ? r.next : r.old) === focus.line),
+        file.path === lineFocus.path &&
+        rows.some((r) => (lineFocus.side === "source" ? r.next : r.old) === lineFocus.line),
     );
   return (
     <div ref={root} className="j-diff">
@@ -294,7 +305,7 @@ export function ReviewDiff({
         const page = pages[i] ?? 0;
         return (
           <section key={file.path} className="j-diff-file">
-            <h3>
+            <h3 tabIndex={-1} data-jump={!lineFocus && focus?.path === file.path}>
               <Icon name="file" size={15} />
               <bdi className="font-mono whitespace-pre-wrap">{file.path}</bdi>
               {file.binary ? (
@@ -335,7 +346,7 @@ export function ReviewDiff({
                 const active = a && draft && k === key(draft);
                 const label = a ? tr(a.side === "source" ? "commentAdded" : "commentDeleted", a.line) : "";
                 return (
-                  <div key={page * chunk + j} data-focus={!!focus && k === key(focus)}>
+                  <div key={page * chunk + j} data-focus={!!lineFocus && k === key(lineFocus)}>
                     <div className="j-diff-line" data-side={r.side ?? (line ? "context" : "meta")}>
                       {line && (
                         <span className="j-gutter">

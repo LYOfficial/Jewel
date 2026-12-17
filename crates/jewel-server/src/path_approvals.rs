@@ -82,7 +82,9 @@ pub(super) async fn preview(
     .await;
     let paths = match result {
         Ok(Ok(paths)) => paths,
-        Ok(Err(GitError::MergeConflict(_))) => return Ok(json!({"conflict":true})),
+        Ok(Err(GitError::MergeConflict(paths))) => {
+            return Ok(json!({"conflict":true,"paths":paths}))
+        }
         _ => return Ok(json!({"invalid":true})),
     };
     match store

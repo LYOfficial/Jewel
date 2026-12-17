@@ -98,13 +98,24 @@ pub(super) async fn dispatch(
     Ok(StatusCode::ACCEPTED)
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct GuidanceReceipt {
+    sequence: i64,
+}
+
+/// Send guidance once to the selected live role. Human controllers only.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/guidance", tag = "Tasks", request_body = jewel_store::Guidance,
+    responses((status = 202, body = GuidanceReceipt), (status = 400), (status = 409), (status = 413)))]
 pub(super) async fn guide(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(mut input): Json<jewel_store::Guidance>,
 ) -> Result<Response, Response> {
-    let user = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
+    let reader =
+        jewel_store::ReplayReader::capture(Some(server_access::member_session(&auth, &headers)?))
+            .map_err(store_error)?;
     input.text = input.text.trim().to_owned();
     let invalid = || {
         (
@@ -135,9 +146,9 @@ pub(super) async fn guide(
     if jewel_agent_bridge::sensitive(&input.text, &secrets) {
         return Err(invalid());
     }
-    match store.guide_agent(&id, &user, &input).await {
+    match store.guide_agent(&id, &reader, &input).await {
         Ok(sequence) => {
-            Ok((StatusCode::ACCEPTED, Json(json!({"sequence":sequence}))).into_response())
+            Ok((StatusCode::ACCEPTED, Json(GuidanceReceipt { sequence })).into_response())
         }
         Err(StoreError::Conflict) => Err((
             StatusCode::CONFLICT,

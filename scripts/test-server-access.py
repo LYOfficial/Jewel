@@ -1136,9 +1136,22 @@ def check_guidance(directory, base, member, worker, user, manager, alice):
         expect(page.get_by_role('textbox', name=msg['guidanceLabel'])).to_have_value(body['text'])
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     url = base + '/api/v1/' + endpoint
+    attempts = []
+
+    def wrong_receipt(route):
+        attempts.append(route.request.post_data_json)
+        route.fulfill(status=200 if len(attempts) == 1 else 202, json={'sequence': 1 if len(attempts) == 1 else 0})
+
+    page.route(url, wrong_receipt, times=2)
+    for _ in range(2):
+        with page.expect_response(url):
+            box.press('Enter')
+        expect(page.locator('.j-run-guidance [role=alert]')).to_be_visible()
+        expect(box).to_have_value(body['text'])
     with page.expect_response(url) as queued:
         box.press('Enter')
     request = queued.value.request.post_data_json
+    assert attempts == [request, request]
     assert request == dict(body, request_id=request['request_id'])
     receipt = queued.value.json()
     assert queued.value.status == 202 and api(endpoint, request, user, 202) == receipt
@@ -1185,7 +1198,7 @@ def check_workspace_editor(member, base, lease, first):
     endpoint = base + '/api/v1/' + lease
     active = dict(takeover_id=first['id'], attempt='current', base='a'*40)
     state = dict(takeover=first, workspace=active)
-    receipt = dict(first, status='returned', workspace_attempt=active['attempt'], commit_id='b'*40,
+    receipt = dict(first, status='returned', returned_at=first['acquired_at'], workspace_attempt=active['attempt'], commit_id='b'*40,
                    diff_summary='说明.md +1 -0', note='继续执行')
     url = base + '/#/run/' + first['run_id']
     original = {'src/demo.py': 'return 1\r\n', '说明.md': None}
@@ -1212,7 +1225,8 @@ def check_workspace_editor(member, base, lease, first):
             state.update(takeover=receipt)
             if len(commits) == 2:
                 return route.abort('connectionreset')
-            return route.fulfill(json=dict(takeover=receipt, files=[]))
+            return route.fulfill(json=dict(takeover=receipt, files=[dict(path='说明.md', start=0, additions=1,
+                                                                        deletions=0, binary=False)]))
         if name not in files:
             return route.fulfill(status=422, json={'error': 'workspace_file_unavailable'})
         if 'content' in body:
@@ -1249,6 +1263,14 @@ def check_workspace_editor(member, base, lease, first):
     dialog.get_by_label(m['workspacePath']).fill('missing')
     button('workspaceOpen').click()
     expect(dialog.get_by_role('alert')).to_have_text(m['workspaceUnavailable'])
+
+    def damaged(route):
+        route.fulfill(json=dict(path='说明.md', content='wrong', original=None, base=active['base'], sha256=digest('说明.md')))
+
+    page.route(endpoint + '/file', damaged, times=1)
+    dialog.get_by_role('button', name='说明.md').click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['workspaceConflict'])
+    expect(dialog.locator('.cm-content')).to_have_count(0)
     dialog.get_by_role('button', name='说明.md').click()
     include = dialog.get_by_role('checkbox', name=m['workspaceSelect'])
     include.check()
@@ -1332,13 +1354,42 @@ def check_workspace_editor(member, base, lease, first):
     assert commits == [dict(active, files={k: digest(k) for k in files}, note='继续执行', message='人工校对')]
     button('editBack').click()
     expect(title).to_have_value('人工校对')
-    state.pop('workspace')
+    # A refresh failure must lock writes even if the previous checkout is still displayed.
+    def unavailable(route):
+        route.fulfill(status=503, json={'error': 'unavailable'})
+
+    page.route(endpoint, unavailable)
     page.context.set_offline(True)
     page.context.set_offline(False)
     expect(dialog.get_by_role('alert')).to_have_text(m['workspaceLost'], timeout=15000)
     expect(button('workspaceReview')).to_be_disabled()
     expect(field).to_have_attribute('contenteditable', 'false')
     expect(title).to_have_value('人工校对')
+    page.once('dialog', lambda d: d.accept())
+    button('close').click()
+    page.unroute(endpoint, unavailable)
+    # A real-looking lease for the wrong file set is not proof of a successful handoff.
+    invalid_commits = []
+
+    def wrong_files(route):
+        invalid_commits.append(route.request.post_data_json)
+        route.fulfill(json=dict(takeover=receipt, files=[]))
+
+    page.route(endpoint + '/commit', wrong_files, times=1)
+    page.reload()
+    page.get_by_role('button', name=m['workspaceEdit']).click()
+    dialog.get_by_role('button', name='说明.md').click()
+    include.check()
+    title.fill('人工校对')
+    dialog.locator('textarea').fill('继续执行')
+    button('workspaceReview').click()
+    button('workspaceCommit').click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['workspaceUncertain'])
+    expect(button('workspaceCommit')).to_be_disabled()
+    button('editBack').click()
+    expect(title).to_have_value('人工校对')
+    expect(button('workspaceReview')).to_be_disabled()
+    assert len(invalid_commits) == 1
     page.once('dialog', lambda d: d.accept())
     button('close').click()
     for lost in [True, False]:
@@ -1447,6 +1498,34 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
         member.keyboard.press('Escape')
         expect(take).to_be_focused()
     assert api(lease, token=user)['takeover'] is None
+    writes = []
+    address = base + '/api/v1/' + lease
+
+    def uncertain(route):
+        if route.request.method != 'POST':
+            return route.continue_()
+        writes.append(route.request.post_data_json)
+        if len(writes) == 1:
+            return route.abort('connectionreset')
+        record = dict(id='other', run_id=path.split('/')[1], holder='alice', status='active',
+                      expires_at='2026-12-18 01:30:00', acquired_at='2026-12-18 01:00:00',
+                      note=None, diff_summary=None, commit_id=None, returned_at=None)
+        if len(writes) == 2:
+            record['holder'] = 'other'
+        route.fulfill(status=200 if len(writes) == 3 else 201, json=dict(takeover=record))
+
+    member.route(address, uncertain)
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        picker.select_option(lang)
+        member.get_by_role('button', name=messages['takeOver'], exact=True).click()
+        submit = dialog.get_by_role('button', name=messages['confirmTakeover'])
+        submit.click()
+        expect(dialog.get_by_role('alert')).to_have_text(messages['runUnconfirmed'])
+        expect(submit).to_be_disabled()
+        dialog.get_by_role('button', name=messages['close']).click()
+    member.unroute(address, uncertain)
+    assert writes == [dict(lease_seconds=1800, expected=preview)] * 3
     take.click()
     if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
         for width, height in ((1440, 900), (390, 844)):
@@ -1464,6 +1543,15 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
     expect(member.get_by_role('button', name=m['workspaceEdit'])).to_have_count(0)
     check_workspace_editor(member, base, lease, first)
     expect(member.get_by_role('button', name=m['releaseTakeover'])).to_have_count(0)
+    member.get_by_role('button', name=m['returnWorkspace']).click()
+    dialog.get_by_role('textbox').fill('待确认')
+    member.route(address + '/return', lambda r: r.fulfill(json=dict(takeover=dict(
+        first, id='old', status='returned', returned_at=first['acquired_at'], note='待确认'))), times=1)
+    dialog.get_by_role('button', name=m['confirmHandoff']).click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['runUnconfirmed'])
+    expect(dialog.get_by_role('textbox')).to_have_value('待确认')
+    expect(dialog.get_by_role('button', name=m['confirmHandoff'])).to_be_disabled()
+    dialog.get_by_role('button', name=m['close']).click()
     member.get_by_role('button', name=m['returnWorkspace']).click()
     dialog.get_by_role('textbox').fill('保留旧交接草稿')
     old = dict(takeover_id=first['id'])
@@ -1521,6 +1609,7 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
     with member.expect_response(base + '/api/v1/' + lease + '/return') as returned:
         dialog.get_by_role('button', name=m['confirmHandoff']).click()
     result = returned.value.json()['takeover']
+    assert returned.value.request.post_data_json['expected']['previous_lease'] == second['id']
     assert result['id'] == second['id'] and result['note'] == note
     expect(dialog).to_have_count(0)
     member.locator('summary').filter(has_text='alice').click()

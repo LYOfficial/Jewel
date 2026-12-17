@@ -72,24 +72,32 @@ pub(in crate::agents) async fn hold(
             }
             Some(op) = rx.recv() => {
                 if op.reply.is_closed() { continue; }
-                let active = store.workspace_attempt(&claim.run_id,&lease,&op.actor).await?;
-                if active.as_ref() != Some(&claim.attempt) { break; }
+                if let Err(response) = op.check(store,claim,&lease).await {
+                    let _ = op.reply.send(response);
+                    continue;
+                }
                 if let Input::Commit(input) = &op.input {
-                    let response = jewel_store::with_request_actor(op.actor.clone(),
+                    let response = jewel_store::with_request_actor(op.reader.actor().to_owned(),
                         commit_and_return(worker,store,claim,&op,input,base,secrets)).await?;
                     let returned=response.status().is_success();
+                    let response = if returned {
+                        match store.check_handoff_receipt(claim,&op.reader,&lease).await {
+                            Ok(()) => response,
+                            Err(error) => workspace_error(error),
+                        }
+                    } else {response};
                     let _=op.reply.send(response);
                     if returned {break;}
                     continue;
                 }
                 let response = timeout(Duration::from_secs(8), async {
                     match &op.input {
-                        Input::File(input)=>access(worker,store,claim,&op.actor,input,base,secrets).await,
+                        Input::File(input)=>access(worker,store,claim,op.reader.actor(),input,base,secrets).await,
                         Input::List(input) if attached["list"]==true=>listing(worker,input,secrets).await,
                         _=>Ok(invalid()),
                     }
                 }).await??;
-                if store.workspace_attempt(&claim.run_id,&lease,&op.actor).await?.as_ref() != Some(&claim.attempt) { break; }
+                let response = op.check(store,claim,&lease).await.map_or_else(|e|e, |()|response);
                 let _ = op.reply.send(response);
             }
         }
@@ -97,20 +105,31 @@ pub(in crate::agents) async fn hold(
     Ok(())
 }
 
-pub(crate) async fn info(store: &Store, run: &str, lease: &str, actor: &str) -> Option<Value> {
-    let attempt = store.workspace_attempt(run, lease, actor).await.ok()??;
-    let sessions = sessions().lock().unwrap();
-    let handle = sessions.get(lease).filter(|h| h.attempt == attempt)?;
-    Some(json!({"attempt":attempt,"takeover_id":lease,"base":handle.base}))
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct WorkspaceInfo {
+    attempt: String,
+    takeover_id: String,
+    base: String,
 }
 
-#[derive(Deserialize, Serialize)]
+pub(crate) fn info(lease: &str, attempt: String) -> Option<WorkspaceInfo> {
+    let sessions = sessions().lock().unwrap();
+    let handle = sessions.get(lease).filter(|h| h.attempt == attempt)?;
+    Some(WorkspaceInfo {
+        attempt,
+        takeover_id: lease.to_owned(),
+        base: handle.base.clone(),
+    })
+}
+
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = WorkspaceFileRequest)]
 pub(crate) struct FileRequest {
     takeover_id: String,
     attempt: String,
     path: String,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     compare: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
@@ -119,10 +138,31 @@ pub(crate) struct FileRequest {
 }
 
 struct Operation {
-    actor: String,
+    reader: ReplayReader,
     holder: String,
     input: Input,
     reply: oneshot::Sender<Response>,
+}
+
+impl Operation {
+    async fn check(&self, store: &Store, claim: &AgentClaim, lease: &str) -> Result<(), Response> {
+        store
+            .check_workspace(&claim.run_id, lease, &claim.attempt, &self.reader)
+            .await
+            .map_err(workspace_error)?;
+        if self.reply.is_closed() {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+fn workspace_error(error: StoreError) -> Response {
+    if matches!(error, StoreError::Conflict) {
+        changed()
+    } else {
+        store_error(error)
+    }
 }
 
 enum Input {
@@ -131,22 +171,25 @@ enum Input {
     Commit(CommitRequest),
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = WorkspaceListRequest)]
 pub(crate) struct ListRequest {
     takeover_id: String,
     attempt: String,
     path: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[schema(as = WorkspaceDirectory)]
 struct Directory {
     path: String,
     items: Vec<Entry>,
     truncated: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[schema(as = WorkspaceEntry)]
 struct Entry {
     name: String,
     directory: bool,
@@ -180,17 +223,17 @@ async fn listing(worker: &mut Worker, input: &ListRequest, secrets: &[String]) -
             .cmp(&a.directory)
             .then_with(|| a.name.cmp(&b.name))
     });
-    Ok((
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(json!({"path":page.path,"items":page.items,"truncated":page.truncated})),
-    )
-        .into_response())
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response())
 }
 
+/// List one directory in the current holder's checkout. Empty path means root.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/takeover/list", tag = "Tasks", operation_id = "workspace_list", request_body = ListRequest,
+    responses((status = 200, body = Directory), (status = 409), (status = 413), (status = 422), (status = 429), (status = 504)))]
 pub(crate) async fn list(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(input): Json<ListRequest>,
 ) -> Response {
     if !input.path.is_empty()
@@ -198,11 +241,12 @@ pub(crate) async fn list(
     {
         return invalid();
     }
-    submit(store, run, auth, Input::List(input)).await
+    submit(store, run, auth, headers, Input::List(input)).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = WorkspaceCommitRequest)]
 pub(crate) struct CommitRequest {
     takeover_id: String,
     attempt: String,
@@ -211,6 +255,12 @@ pub(crate) struct CommitRequest {
     message: String,
     #[serde(default)]
     note: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct WorkspaceCommitReceipt {
+    takeover: jewel_store::RunTakeoverRecord,
+    files: Vec<jewel_git::DiffFile>,
 }
 
 fn valid_file(path: &str, sha: &str) -> bool {
@@ -242,6 +292,12 @@ async fn commit_and_return(
         if !safe(path, secrets) {
             return Ok(invalid());
         }
+        if let Err(response) = op.check(store, claim, lease).await {
+            return Ok(response);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(StatusCode::GATEWAY_TIMEOUT.into_response());
+        }
         let read: Value = tokio::time::timeout_at(
             deadline,
             worker.rpc("workspace.file", json!({"takeover_id":lease,"path":path})),
@@ -258,6 +314,9 @@ async fn commit_and_return(
             content: Some(text.into()),
             previous_path: None,
         });
+    }
+    if let Err(response) = op.check(store, claim, lease).await {
+        return Ok(response);
     }
     let task = store.task_for_run(&claim.run_id).await?;
     let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
@@ -296,7 +355,7 @@ async fn commit_and_return(
         summary: &summary,
     };
     let result = store
-        .return_workspace(claim, handoff, |branch, original| {
+        .return_workspace(claim, &op.reader, handoff, |branch, original| {
             data_disk::journal(&destination)?;
             commit
                 .pin_checked(lease, branch, original, data_disk::publish)
@@ -309,7 +368,10 @@ async fn commit_and_return(
     Ok(match result {
         Ok(takeover) => (
             [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"takeover":takeover,"files":commit.files})),
+            Json(WorkspaceCommitReceipt {
+                takeover,
+                files: commit.files,
+            }),
         )
             .into_response(),
         Err(StoreError::Conflict) => changed(),
@@ -343,6 +405,19 @@ fn safe(content: &str, secrets: &[String]) -> bool {
         && !jewel_agent_bridge::sensitive(content, secrets)
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct WorkspaceFileReceipt {
+    path: String,
+    content: String,
+    sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
+    /// Included on comparison reads. Null for a new path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    original: Option<Option<String>>,
+}
+
 async fn access(
     worker: &mut Worker,
     store: &Store,
@@ -355,7 +430,10 @@ async fn access(
     if !safe(&input.path, secrets) || input.content.as_ref().is_some_and(|v| !safe(v, secrets)) {
         return Ok(invalid());
     }
-    let value: Value = worker.rpc("workspace.file", json!(input)).await?;
+    let mut params = json!(input);
+    // The comparison is against the control plane's Git checkout only.
+    params.as_object_mut().unwrap().remove("compare");
+    let value: Value = worker.rpc("workspace.file", params).await?;
     if value["error"] == "changed" {
         return Ok(changed());
     }
@@ -379,7 +457,13 @@ async fn access(
             .workspace_event(claim, &input.takeover_id, Some(actor), &event)
             .await?;
     }
-    let mut response = json!({"path":input.path,"content":content,"sha256":sha});
+    let mut response = WorkspaceFileReceipt {
+        path: input.path.clone(),
+        content: content.into(),
+        sha256: sha,
+        base: None,
+        original: None,
+    };
     if input.compare {
         let task = store.task_for_run(&claim.run_id).await?;
         let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
@@ -394,8 +478,8 @@ async fn access(
         if original.as_ref().is_some_and(|text| !safe(text, secrets)) {
             return Ok(invalid());
         }
-        response["original"] = json!(original);
-        response["base"] = json!(base);
+        response.original = Some(original);
+        response.base = Some(base.into());
     }
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
@@ -404,10 +488,14 @@ async fn access(
         .into_response())
 }
 
+/// Read or compare a file, or save with content and expected_sha256.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/takeover/file", tag = "Tasks", operation_id = "workspace_file", request_body = FileRequest,
+    responses((status = 200, body = WorkspaceFileReceipt), (status = 409), (status = 413), (status = 422), (status = 429), (status = 504)))]
 pub(crate) async fn file(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(input): Json<FileRequest>,
 ) -> Response {
     if input.content.is_some() != input.expected_sha256.is_some()
@@ -422,13 +510,17 @@ pub(crate) async fn file(
     {
         return invalid();
     }
-    submit(store, run, auth, Input::File(input)).await
+    submit(store, run, auth, headers, Input::File(input)).await
 }
 
+/// Verify the selected file digests, pin the Git handoff and return this lease.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/takeover/commit", tag = "Tasks", operation_id = "workspace_commit", request_body = CommitRequest,
+    responses((status = 200, body = WorkspaceCommitReceipt), (status = 409), (status = 413), (status = 422), (status = 429), (status = 504), (status = 507)))]
 pub(crate) async fn commit(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(input): Json<CommitRequest>,
 ) -> Response {
     if !(1..=16).contains(&input.files.len())
@@ -440,23 +532,32 @@ pub(crate) async fn commit(
     {
         return invalid();
     }
-    submit(store, run, auth, Input::Commit(input)).await
+    submit(store, run, auth, headers, Input::Commit(input)).await
 }
 
-async fn submit(store: Store, run: String, auth: server_access::Session, input: Input) -> Response {
+async fn submit(
+    store: Store,
+    run: String,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    input: Input,
+) -> Response {
+    let reader = match server_access::member_session(&auth, &headers)
+        .and_then(|session| ReplayReader::capture(Some(session)).map_err(store_error))
+    {
+        Ok(reader) => reader,
+        Err(error) => return error,
+    };
     let Some(user) = auth else {
         return store_error(StoreError::Forbidden);
     };
-    let actor = user.user.id.clone();
     let (lease, expected) = match &input {
         Input::List(l) => (&l.takeover_id, &l.attempt),
         Input::File(f) => (&f.takeover_id, &f.attempt),
         Input::Commit(c) => (&c.takeover_id, &c.attempt),
     };
-    match store.workspace_attempt(&run, lease, &actor).await {
-        Ok(Some(attempt)) if attempt == *expected => (),
-        Err(e) => return store_error(e),
-        _ => return changed(),
+    if let Err(error) = store.check_workspace(&run, lease, expected, &reader).await {
+        return workspace_error(error);
     }
     let tx = sessions()
         .lock()
@@ -467,7 +568,7 @@ async fn submit(store: Store, run: String, auth: server_access::Session, input: 
     let Some(tx) = tx else { return changed() };
     let (reply, rx) = oneshot::channel();
     match tx.try_send(Operation {
-        actor,
+        reader,
         holder: user.user.username.clone(),
         input,
         reply,

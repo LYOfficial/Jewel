@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { sessionToken } from "./session";
-import type { Api, Run } from "./JewelApp";
+import type { Api, LeaseState, Run } from "./JewelApp";
 
 function validRecord(run: Run, id: string) {
   return (
@@ -11,10 +11,44 @@ function validRecord(run: Run, id: string) {
 }
 
 export function validRun(run: Run, id: string) {
+  const preview = run?.takeover_preview;
   return (
     validRecord(run, id) &&
     typeof run.can_control === "boolean" &&
+    (preview === undefined ||
+      (preview?.state === run.state &&
+        preview.state_version === run.state_version &&
+        preview.rework_count === run.rework_count &&
+        [preview.attempt, preview.previous_lease].every((v) => v === null || (typeof v === "string" && v)) &&
+        ["Queued", "Reviewing", "NeedsHuman", "Working"].includes(preview.return_state))) &&
     (run.state !== "Paused" || typeof run.can_resume === "boolean")
+  );
+}
+
+export function validLease(value: LeaseState, run: string) {
+  const lease = value?.takeover;
+  const workspace = value?.workspace;
+  if (lease === null) return workspace === undefined;
+  return (
+    lease?.run_id === run &&
+    [lease.id, lease.holder, lease.acquired_at, lease.expires_at].every((v) => typeof v === "string" && v) &&
+    ["active", "expired", "returned", "released"].includes(lease.status) &&
+    [lease.note, lease.diff_summary, lease.commit_id].every((v) => v === null || typeof v === "string") &&
+    (lease.status === "released" || lease.status === "returned"
+      ? typeof lease.returned_at === "string" && !!lease.returned_at
+      : lease.returned_at === null) &&
+    (lease.workspace_attempt === undefined ||
+      (typeof lease.workspace_attempt === "string" &&
+        !!lease.workspace_attempt &&
+        lease.status === "returned" &&
+        /^[a-f0-9]{40}$/.test(lease.commit_id ?? ""))) &&
+    (workspace === undefined ||
+      (lease.status === "active" &&
+        workspace?.takeover_id === lease.id &&
+        typeof workspace.attempt === "string" &&
+        !!workspace.attempt &&
+        typeof workspace.base === "string" &&
+        /^[a-f0-9]{40}$/.test(workspace.base)))
   );
 }
 

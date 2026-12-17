@@ -279,10 +279,6 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/auto-merge",
             get(merge_pool::configuration).post(merge_pool::confirm),
         )
-        .route(
-            "/api/v1/runs/{id}/guidance",
-            post(agents::guide).layer(axum::extract::DefaultBodyLimit::max(8192)),
-        )
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/edits/{sequence}", get(run_edit_snapshot))
         .route(
@@ -302,30 +298,6 @@ async fn serve() -> Result<()> {
         .route(
             "/api/v1/runs/{id}/checkpoints/history",
             get(list_run_checkpoints),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover",
-            get(get_run_takeover).post(acquire_run_takeover),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover/return",
-            post(return_run_takeover),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover/file",
-            post(agents::workspace::file),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover/list",
-            post(agents::workspace::list),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover/commit",
-            post(agents::workspace::commit),
-        )
-        .route(
-            "/api/v1/runs/{id}/takeover/release",
-            post(release_run_takeover),
         )
         .route(
             "/api/v1/models/{id}/adapt",
@@ -6034,29 +6006,36 @@ async fn list_run_checkpoints(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct AcquireTakeoverRequest {
     holder: Option<String>,
+    #[serde(default, deserialize_with = "jewel_store::TakeoverPreview::provided")]
+    #[schema(value_type = jewel_store::TakeoverPreview, required = false)]
     expected: Option<jewel_store::TakeoverPreview>,
     #[serde(default = "default_takeover_lease")]
+    #[schema(default = 1800, minimum = 1, maximum = 86400)]
     lease_seconds: u64,
 }
 
-#[derive(Debug, Deserialize)]
-struct ReturnTakeoverRequest {
-    takeover_id: String,
-    holder: Option<String>,
-    #[serde(default)]
-    note: String,
-    #[serde(default)]
-    commit_id: Option<String>,
-    #[serde(default)]
-    diff_summary: String,
+#[derive(Serialize, utoipa::ToSchema)]
+struct TakeoverDetail {
+    #[schema(required = true)]
+    takeover: Option<jewel_store::RunTakeoverRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<agents::workspace::WorkspaceInfo>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+struct TakeoverReceipt {
+    takeover: jewel_store::RunTakeoverRecord,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct ReleaseTakeoverRequest {
     takeover_id: String,
+    /// 1–2000 bytes after trimming. Visible in the Run timeline.
     reason: String,
 }
 
@@ -6071,22 +6050,22 @@ fn takeover_error(error: StoreError) -> Response {
     store_error(error)
 }
 
+/// Release this exact active lease without resuming. Human superadmin only.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/takeover/release", tag = "Tasks", request_body = ReleaseTakeoverRequest,
+    responses((status = 200, body = TakeoverReceipt), (status = 400), (status = 409), (status = 413)))]
 async fn release_run_takeover(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<ReleaseTakeoverRequest>,
-) -> Response {
-    let Some(user) = auth else {
-        return store_error(StoreError::Forbidden);
-    };
-    match store
-        .force_release_takeover(&id, &request.takeover_id, &request.reason, &user)
+) -> Result<Json<TakeoverReceipt>, Response> {
+    let session = server_access::member_session(&auth, &headers)?;
+    let takeover = store
+        .force_release_takeover(&id, &request.takeover_id, &request.reason, session)
         .await
-    {
-        Ok(takeover) => Json(json!({"takeover":takeover})).into_response(),
-        Err(error) => takeover_error(error),
-    }
+        .map_err(takeover_error)?;
+    Ok(Json(TakeoverReceipt { takeover }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -6098,86 +6077,71 @@ fn default_takeover_lease() -> u64 {
     1800
 }
 
+/// Latest lease and, for its active holder only, the attached workspace.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/takeover", tag = "Tasks", responses((status = 200, body = TakeoverDetail), (status = 404)))]
 async fn get_run_takeover(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
-) -> impl IntoResponse {
-    match store.run_takeover(&id).await {
-        Ok(takeover) => {
-            let mut body = json!({"takeover": takeover});
-            if let (Some(user), Some(lease)) = (auth, takeover.filter(|l| l.status == "active")) {
-                if let Some(info) =
-                    agents::workspace::info(&store, &id, &lease.id, &user.user.id).await
-                {
-                    body["workspace"] = info;
-                }
-            }
-            ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
-        }
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let (takeover, attempt) = store
+        .takeover_detail(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    let workspace =
+        attempt.and_then(|attempt| agents::workspace::info(&takeover.as_ref()?.id, attempt));
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(TakeoverDetail {
+            takeover,
+            workspace,
+        }),
+    ))
 }
 
+/// Pause and acquire a human lease. Echo takeover_preview to bind a live checkout.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/takeover", tag = "Tasks", request_body = AcquireTakeoverRequest,
+    responses((status = 201, body = TakeoverReceipt), (status = 400), (status = 409), (status = 413)))]
 async fn acquire_run_takeover(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<AcquireTakeoverRequest>,
-) -> impl IntoResponse {
-    let Some(user) = auth else {
-        return store_error(StoreError::Forbidden);
-    };
-    if request
-        .holder
-        .is_some_and(|name| name != user.user.username)
-    {
-        return store_error(StoreError::Forbidden);
-    }
-    match store
-        .acquire_checked_takeover(
-            &uuid::Uuid::now_v7().to_string(),
+) -> Result<impl IntoResponse, Response> {
+    let takeover = store
+        .request_takeover(
             &id,
-            &user.user.username,
+            server_access::member_session(&auth, &headers)?,
+            request.holder.as_deref(),
             request.lease_seconds,
             request.expected.as_ref(),
         )
         .await
-    {
-        Ok(takeover) => (StatusCode::CREATED, Json(json!({"takeover": takeover}))).into_response(),
-        Err(error) => takeover_error(error),
-    }
+        .map_err(takeover_error)?;
+    Ok((StatusCode::CREATED, Json(TakeoverReceipt { takeover })))
 }
 
+/// Return this exact lease as the original holder. A supplied commit_id is not a Git pin.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/takeover/return", tag = "Tasks", request_body = jewel_store::TakeoverReturn,
+    responses((status = 200, body = TakeoverReceipt), (status = 400), (status = 409), (status = 413)))]
 async fn return_run_takeover(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
-    Json(request): Json<ReturnTakeoverRequest>,
-) -> impl IntoResponse {
-    let Some(user) = auth else {
-        return store_error(StoreError::Forbidden);
-    };
-    if request
-        .holder
-        .is_some_and(|name| name != user.user.username)
-    {
-        return store_error(StoreError::Forbidden);
-    }
-    match store
-        .return_run_takeover(
+    headers: HeaderMap,
+    Json(request): Json<jewel_store::TakeoverReturn>,
+) -> Result<Json<TakeoverReceipt>, Response> {
+    let takeover = store
+        .request_return(
             &id,
-            &request.takeover_id,
-            &user.user.username,
-            &request.note,
-            request.commit_id.as_deref(),
-            &request.diff_summary,
+            server_access::member_session(&auth, &headers)?,
+            &request,
         )
         .await
-    {
-        Ok(takeover) => (StatusCode::OK, Json(json!({"takeover": takeover}))).into_response(),
-        Err(error) => takeover_error(error),
-    }
+        .map_err(takeover_error)?;
+    Ok(Json(TakeoverReceipt { takeover }))
 }
 
 /// Change the run state. Resuming a paused review returns Reviewing.

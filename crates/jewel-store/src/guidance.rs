@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A message belongs to one execution attempt and one model context. Its
 //! text lives only in the Run event; audit entries and receipts refer to it.
-use super::{AuthUserRecord, SqlitePool, Store, StoreError};
+use super::{ReplayReader, SqlitePool, Store, StoreError};
 use serde_json::json;
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
@@ -37,12 +37,15 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Guidance {
     pub attempt: String,
+    #[schema(pattern = "^(planner|coder|tester)$")]
     pub role: String,
+    /// Unique per actor and attempt. Retries must have the same role and text.
     pub request_id: String,
+    /// 1–500 characters after trimming; no controls or secrets.
     pub text: String,
 }
 
@@ -70,11 +73,12 @@ impl Store {
     pub async fn guide_agent(
         &self,
         run: &str,
-        user: &AuthUserRecord,
+        reader: &ReplayReader,
         guide: &Guidance,
     ) -> Result<i64, StoreError> {
-        let actor = &user.user.id;
+        let actor = reader.actor();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        reader.controller(&mut tx, run).await?;
         let previous: Option<(i64, String, String)> = sqlx::query_as(
             "SELECT g.sequence,g.role,e.message->>'$.data.text'
             FROM agent_guidance g JOIN run_events e USING(run_id,sequence)
@@ -93,14 +97,15 @@ impl Store {
                 Err(StoreError::Conflict)
             };
         }
-        let message = json!({"kind":"guidance.queued","attempt":guide.attempt,"author":user.user.username,
+        let username = Self::username_in(&mut tx, actor).await?;
+        let message = json!({"kind":"guidance.queued","attempt":guide.attempt,"author":username,
             "data":{"role":guide.role,"text":guide.text}});
         let sequence:i64=sqlx::query_scalar("INSERT INTO run_events(run_id,sequence,state,message)
             SELECT run_id,(SELECT coalesce(max(sequence),-1)+1 FROM run_events WHERE run_id=t.run_id),'Working',?
-            FROM active_guidance_targets t WHERE run_id=? AND attempt=? AND role=? AND (? OR delegated_by=?)
+            FROM active_guidance_targets t WHERE run_id=? AND attempt=? AND role=?
             AND (SELECT count(*) FROM agent_guidance g WHERE g.run_id=t.run_id AND g.attempt=t.attempt)<8
             RETURNING sequence")
-            .bind(message.to_string()).bind(run).bind(&guide.attempt).bind(&guide.role).bind(user.is_superadmin).bind(actor)
+            .bind(message.to_string()).bind(run).bind(&guide.attempt).bind(&guide.role)
             .fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
         sqlx::query("INSERT INTO agent_guidance(run_id,attempt,role,actor,request_id,sequence) VALUES(?,?,?,?,?,?)")
             .bind(run).bind(&guide.attempt).bind(&guide.role).bind(actor).bind(&guide.request_id).bind(sequence).execute(&mut *tx).await?;

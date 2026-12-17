@@ -1,16 +1,23 @@
 # Jewel 状态
 
+## 2026-12-18 M0/M5/M6/M7 · 接管、原工作区与指导消息
+
+- **已实现**：获取和归还按预览版本确认，释放复核当前管理员身份。指导消息在回放幂等回执前复核会话和委派。工作区操作携带原会话摘要，入队、出队、逐文件读取、固定 Git 引用和回执均复核；注销不会使其他合法登录丢失工作区。三语网页校验状态码、租约、持有人、文件内容和提交清单，回执不明时保留交接草稿。新增 7 条 OpenAPI 路径。
+- **未实现与已知问题**：已发往工作机的保存可能生效，断线后需重新读取。无 Web Crypto 的普通 HTTP 页面只能核对摘要格式和服务器回读。工作区三项真实 SSH 成功契约待本批 Compose 验证。
+- **测试结果**：工作区构建、Rust 266/266（Store 104）、Clippy、格式、Ruff、SPDX、TypeScript、Next.js、Worker 语法、Chrome 反馈及权限套件通过。OpenAPI 102 条路径、124 项本机成功、12 项远端拒绝、258 个模型。三语各 1852 条，首屏脚本 gzip 299266 字节。上一批 `f371b09` 已通过 CI 50118323866、Compose 50118323694（16/16），镜像零 HIGH/CRITICAL。208 已发布并核验备份及 `71dfa27` 回滚镜像；公网 OpenAPI 95 条路径、运行版本及四台在线节点读取通过。
+- **演示命令**：`cargo test -p jewel-store --lib takeover`、`python scripts/test-openapi.py`、`python scripts/test-server-access.py`、`JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`。
+
 ## 2026-12-18 M0/M5/M6/M7 · 运行控制版本和弱网回执
 
 - **已实现**：运行详情以同一快照读取身份、控制权、恢复目标、接管预览和指导角色。状态变化统一递增 `state_version`，控制和工作流操作在写锁内复核原会话、委派和可选版本。回滚完成和后续任务同事务提交。网页核对返回码、运行、任务、版本、目标与返工次数；冲突或丢失回执只刷新，读取失败时锁定操作并提供局部重试。
-- **未实现与已知问题**：旧客户端省略版本时没有跨状态往返保护。接管、工作区和指导消息的独立请求仍需补齐实时授权与契约。本批尚待 Linux Compose 验证。
+- **未实现与已知问题**：旧客户端省略版本时没有跨状态往返保护。
 - **测试结果**：本机工作区构建、Rust 265/265（Store 103）、Clippy、格式、Ruff、SPDX、Gateway 双协议、备份恢复、类型检查、构建、Chrome 反馈及权限套件通过。扩展的刷新失败、取消和审校恢复场景单独通过。OpenAPI 95 条路径、119 项本机成功、9 项远端拒绝、242 个模型。三语各 1852 条，首屏脚本 gzip 299219 字节。300 ms 延迟、200 kB/s 下骨架 1181 ms、运行面板 3560 ms，一次 bootstrap；静默流 46.34 秒恢复，无重复事件。上一批 `71dfa27` CI 50112232084、Compose 50112232004 通过 16/16，真实 SSH 手动执行返回 200，覆盖环境覆盖拒绝、旧版本、执行中注销、断开后收尾，镜像零 HIGH/CRITICAL。
 - **演示命令**：`cargo test -p jewel-store --lib run_controls`、`python scripts/test-openapi.py`、`python scripts/test-web-feedback.py`、`python scripts/test-server-access.py`。
 
 ## 2026-12-18 M0/M3/M7 · 手动作业认领与输出授权
 
 - **已实现**：`POST /api/v1/jobs/{id}/execute` 接入 OpenAPI，限制 32 KiB 和 256 个参数。写锁内核对原会话、有效委派、计划来源和 `expected_version`，与调度共享依赖、选机及截止时间判断。认领和 `job.execute` 元数据审计同事务。独立任务负责认领至收尾，返回输出前重新核对权限与尝试版本。
-- **未实现与已知问题**：手动命令只用于本次尝试；断开后需核查详情和日志，自动重试使用原计划。新增真实 SSH 命令、注销及断开用例待 Linux Compose 验证。
+- **未实现与已知问题**：手动命令只用于本次尝试；断开后需核查详情和日志，自动重试使用原计划。
 - **测试结果**：本机工作区构建、Rust 263/263（Store 101）、Clippy、格式、Ruff、Bash 语法、Gateway 双协议通过。OpenAPI 93 条路径、117 项本机成功、9 项远端拒绝、238 个模型。覆盖等待写锁时注销、独立会话、降权、委派失效、审计回滚、并发认领、过期版本及受保护计划拒绝。上一批 `9e2e815` 的 Compose 50107809945 已通过 16/16，含上传下载成功契约、失权、损坏回执、孤儿回收和指标归零。
 - **演示命令**：`cargo test -p jewel-store --lib manual_job_claim`、`python scripts/test-openapi.py`、`JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`。
 

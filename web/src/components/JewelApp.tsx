@@ -172,7 +172,7 @@ export type Run = {
   takeover_preview?: TakeoverPreview;
   guidance?: { attempt: string; roles: string[] };
 };
-type RunTakeover = {
+export type RunTakeover = {
   id: string;
   run_id: string;
   holder: string;
@@ -383,7 +383,7 @@ export type DataState = {
   users: User[];
   organizations: { id: string; slug: string; name: string }[];
 };
-type LeaseState = { takeover: RunTakeover | null; workspace?: Workspace };
+export type LeaseState = { takeover: RunTakeover | null; workspace?: Workspace };
 type DetailState =
   | (LeaseState & {
       run: Run;
@@ -1697,7 +1697,7 @@ function RunDetailPage({
 }: {
   detail: NonNullable<DetailState>;
   data: DataState;
-  api: <T>(endpoint: string, options?: RequestInit) => Promise<T>;
+  api: Api;
   onTransition: (
     run: Run,
     state: string,
@@ -1749,7 +1749,10 @@ function RunDetailPage({
   const [editing, setEditing] = useState<Workspace>();
   const verifiedCommit = takeover?.status === "returned" && takeover.workspace_attempt && takeover.commit_id;
   const workspace =
-    takeoverActive && takeover.holder === data.identity?.user.username && detail.workspace?.takeover_id === takeover.id
+    !detail.refreshError &&
+    takeoverActive &&
+    takeover.holder === data.identity?.user.username &&
+    detail.workspace?.takeover_id === takeover.id
       ? detail.workspace
       : undefined;
   const isAuto = task?.merge_policy === "auto";
@@ -1955,7 +1958,7 @@ function RunDetailPage({
               takeover.holder === data.identity?.user.username && (
                 <button
                   className="j-btn j-btn-sm j-btn-warn"
-                  disabled={busy}
+                  disabled={busy || !!detail.refreshError}
                   onClick={() => setHandoff({ kind: "return", lease: takeover, preview, discard: !!workspace })}
                 >
                   {tr("returnWorkspace")}
@@ -1964,7 +1967,7 @@ function RunDetailPage({
             {admin && preview && takeoverActive && preview.previous_lease === takeover.id && (
               <button
                 className="j-btn j-btn-sm j-btn-danger"
-                disabled={busy}
+                disabled={busy || !!detail.refreshError}
                 onClick={() => setHandoff({ kind: "release", lease: takeover, preview })}
               >
                 {tr("releaseTakeover")}
@@ -1983,8 +1986,8 @@ function RunDetailPage({
             {canTakeover && (
               <button
                 className="j-btn j-btn-sm j-btn-warn"
-                disabled={busy || previewPending}
-                onClick={() => setHandoff({ kind: "acquire", preview })}
+                disabled={busy || previewPending || !!detail.refreshError}
+                onClick={() => setHandoff({ kind: "acquire", preview, holder: data.identity!.user.username })}
               >
                 <Icon name="hand" size={15} />
                 {tr("takeOver")}
@@ -2306,6 +2309,7 @@ function RunDetailPage({
         <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
           <WorkspaceEditor
             session={editing}
+            holder={data.identity?.user.username}
             current={workspace}
             stopped={preview?.previous_lease === editing.takeover_id && preview.return_state === "NeedsHuman"}
             receipt={
@@ -2326,7 +2330,7 @@ function RunDetailPage({
           <TakeoverDialog
             action={handoff}
             active={takeoverActive ? takeover.id : undefined}
-            current={handoff.kind === "acquire" && previewPending ? undefined : preview}
+            current={detail.refreshError || (handoff.kind === "acquire" && previewPending) ? undefined : preview}
             run={run.id}
             api={api}
             refresh={refreshTakeover}
@@ -3665,12 +3669,12 @@ function Application() {
       try {
         const deadline = AbortSignal.timeout(15000);
         const options = { signal: signal ? AbortSignal.any([signal, deadline]) : deadline };
-        const [run, takeover, { validRun }] = await Promise.all([
+        const [run, takeover, { validRun, validLease }] = await Promise.all([
           api<Run>(url, options, 200),
           api<LeaseState>(`${url}/takeover`, options, 200),
           import("./replay"),
         ]);
-        if (!validRun(run, id) || !("takeover" in takeover)) throw new ApiError("Failed to fetch", 0);
+        if (!validRun(run, id) || !validLease(takeover, id)) throw new ApiError("Failed to fetch", 0);
         if (!signal?.aborted && runVersion.current === version) {
           setData((current) => ({ ...current, runs: current.runs.map((item) => (item.id === id ? run : item)) }));
           setDetail((current) =>
@@ -3767,7 +3771,7 @@ function Application() {
       void (async () => {
         try {
           const initial = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
-          const [{ items }, run, takeover, { subscribe, validEvent, validRun }] = await Promise.all([
+          const [{ items }, run, takeover, { subscribe, validEvent, validRun, validLease }] = await Promise.all([
             api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }, 200),
             api<Run>(url, { signal: initial }, 200),
             api<LeaseState>(`${url}/takeover`, { signal: initial }, 200),
@@ -3779,7 +3783,7 @@ function Application() {
             !items.length ||
             items.some((item, i) => item?.sequence !== i || !validEvent(item)) ||
             !validRun(run, id) ||
-            !("takeover" in takeover)
+            !validLease(takeover, id)
           )
             throw new ApiError("Failed to fetch", 0);
           setDetail({

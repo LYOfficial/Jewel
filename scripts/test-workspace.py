@@ -12,6 +12,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from remote_contract import RemoteContract, WORKSPACE
+
 
 assert os.environ['COMPOSE_PROJECT_NAME'].startswith('jewel-e2e-')
 
@@ -31,6 +33,7 @@ if os.getenv('GITHUB_ACTIONS') == 'true':
 
 session = sys.stdin.readline().strip()
 static = os.environ['JEWEL_API_TOKEN']
+contract = RemoteContract(sys.argv[1], session)
 
 
 def api(path, body=None, status=200, token=session):
@@ -48,7 +51,10 @@ def api(path, body=None, status=200, token=session):
         if status == 422 and response.headers.get_content_type() == 'text/plain':
             assert b'unknown field' in raw and b'holder' in raw
             return None
-        return json.loads(raw) if raw else None
+        result = json.loads(raw) if raw else None
+        if '/takeover/' in path and status == 200:
+            contract.check(path.rsplit('/', 1)[1], body, status, result)
+        return result
 
 
 def compose(service, *args):
@@ -189,6 +195,7 @@ try:
     api(commit, dict(submit, holder='other'), 422)
     assert not events_of('workspace.committed')
     result = api(commit, submit)
+    contract.require(WORKSPACE)
     returned = result['takeover']
     assert returned['workspace_attempt'] == workspace['attempt']
     assert returned['id'] == lease

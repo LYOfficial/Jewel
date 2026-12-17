@@ -706,6 +706,81 @@ def check_run_control(call, admin, member, task):
     print('Run controls: versions, policy gates, caller authorization and atomic rollback receipt OK')
 
 
+def check_handoff(call, directory, admin, member, task):
+    run = call('tasks/'+task['id']+'/runs', {}, 201)['id']
+    path = 'runs/'+run
+    lease, guide = path+'/takeover', path+'/guidance'
+    release, give_back = lease+'/release', lease+'/return'
+    call(lease, status=401, token=None)
+    call(lease, status=403, token=member)
+    assert call(lease) == {'takeover': None}
+    message = dict(attempt=secrets.token_hex(16), role='coder', text='Check edge cases', request_id=secrets.token_hex(16))
+    for url, data, limit in [(lease, {}, 4096), (release, dict(takeover_id='x', reason='stop'), 16384),
+                             (give_back, dict(takeover_id='x'), 256*1024), (guide, message, 8192)]:
+        for token, status in [(None, 401), (member, 403), (fixture['STATIC'], 403)]:
+            call(url, data, status, token=token)
+        api(url, dict(data, unexpected=True), admin, 422)
+        api(url, dict(data, payload='x'*limit), admin, 413)
+    call(path+'/transition', dict(state='Queued'))
+    old = call(path)['takeover_preview']
+    assert old['state_version'] == 1
+    for state in ('Paused', 'Queued'):
+        call(path+'/transition', dict(state=state))
+    assert call(lease, dict(expected=old), 409)['error'] == 'takeover_changed'
+    for value in (None, dict(old, state_version=None), dict(old, state_version=-1), dict(old, extra=True)):
+        api(lease, dict(expected=value), admin, 422)
+    call(lease, dict(holder='someone'), 403)
+    api(lease, dict(lease_seconds=86401), admin, 400)
+    first = call(lease, dict(expected=call(path)['takeover_preview'], lease_seconds=90), 201)
+    assert first == call(lease, token=fixture['STATIC']) and first['takeover']['holder'] == 'admin'
+    assert first['takeover']['status'] == 'active' and call(path)['state'] == 'Paused'
+    reason = dict(takeover_id=first['takeover']['id'], reason='review locally')
+    call(release, dict(reason, reason=' '), 400)
+    assert call(release, reason)['takeover']['status'] == 'released'
+    assert call(path)['state'] == 'Paused'
+    legacy = call(path)['takeover_preview']
+    del legacy['state_version']
+    second = call(lease, dict(expected=legacy), 201)['takeover']
+    checkout = dict(takeover_id=second['id'], attempt='missing')
+    for action, data, limit in [('list', dict(path=''), 16384), ('file', dict(path='test.py', compare=True), 1024*1024),
+                                ('commit', dict(base='a'*40, files={'test.py': 'b'*64}, message='Check'), 256*1024)]:
+        endpoint = lease+'/'+action
+        body = dict(checkout, **data)
+        for token, status in [(None, 401), (member, 403), (fixture['STATIC'], 403)]:
+            call(endpoint, body, status, token=token)
+        assert call(endpoint, body, 409)['error'] == 'workspace_changed'
+        api(endpoint, dict(body, holder='admin'), admin, 422)
+        api(endpoint, dict(body, attempt='x'*limit), admin, 413)
+    call(lease+'/file', dict(checkout, path='test.py', content='x'), 422)
+    call(lease+'/list', dict(checkout, path='.git'), 422)
+    assert call(lease) == {'takeover': second}
+    call(release, reason, 409)
+    current = call(path)['takeover_preview']
+    request = dict(takeover_id=second['id'], note='检查完成', commit_id='unverified', expected=current)
+    call(give_back, dict(request, holder='someone'), 403)
+    call(give_back, dict(request, expected=dict(current, return_state='Queued')), 409)
+    api(give_back, dict(request, expected=None), admin, 422)
+    returned = call(give_back, request)['takeover']
+    assert returned['id'] == second['id'] and returned['status'] == 'returned' and returned['note'] == request['note']
+    assert 'workspace_attempt' not in returned and call(path)['state'] == 'Working'
+    call(give_back, request, 409)
+    call(guide, message, 409)
+    # Only the dispatch assignment is a fixture; use a pending worker with no SSH connection.
+    worker, = call('servers')['items']
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("""INSERT INTO agent_dispatch(run_id,phase,worker,attempt,expires)
+                      VALUES(?,'running',?,?,datetime('now','+120 seconds'))""", (run, worker['id'], message['attempt']))
+    call(guide, dict(message, text='a\nb'), 400)
+    sent = call(guide, message, 202)
+    assert sent['sequence'] > 0 and call(guide, message, 202) == sent
+    call(guide, dict(message, text='changed'), 409)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute('DELETE FROM agent_dispatch WHERE run_id=?', (run,))
+    assert call(guide, message, 202) == sent
+    call(guide, dict(message, request_id=secrets.token_hex(16)), 409)
+    print('Handoff: versioned previews, exact receipts, forced release, stale lease and guidance replay OK')
+
+
 def check_workflow_triggers(call, directory, admin, member, replay):
     call('repositories', dict(owner='admin', name='triggers'), 201)
     task = call('tasks', dict(owner='admin', repository='triggers', title='Authorize triggers'), 201)['id']
@@ -1413,6 +1488,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
             assert schema.is_valid({}) and not schema.is_valid(None)
     check_enrollment(call, spec, admin, fresh, extra_secrets)
     check_server_settings(call, directory, admin, fresh, spec)
+    check_handoff(call, directory, admin, fresh, task)
     check_creation(directory, admin, fresh, invite['user']['id'])
     check_audit(call, directory, admin)
     ids = {op['operationId'] for op in routes.values()}

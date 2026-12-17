@@ -93,6 +93,7 @@
   "mergedAndHeld": "Merged {0}; deployment {1} awaits approval",
   "deploymentApprovalHold": "Code merged. Transfer and deployment will start only after a superadmin approves this revision.",
   "deploymentApprovalConflict": "A decision was already recorded, the target is unavailable, or a newer deployment exists. Check deployment history.",
+  "deploymentUnconfirmed": "The result could not be confirmed. Check the latest deployment status before trying again.",
   "approveDeployment": "Approve deployment",
   "rejectDeployment": "Reject deployment",
   "approveDeploymentHint": "Check the target and full commit ID. Confirm to queue this revision for deployment.",

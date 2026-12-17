@@ -3200,6 +3200,10 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     print('Push: trilingual preview, confirmation, admin writer isolation, pinned history, stale grant and removal OK')
 
 
+def json_reply(status, payload):
+    return lambda route: route.fulfill(status=status, json=payload)
+
+
 def check_notifications(directory, base, member, admin, user, manager, run, extra, job):
     api('notifications', token=fixture['STATIC'], status=403)
     api('notifications/read', dict(ids=['0'*32]), fixture['STATIC'], 403)
@@ -3240,6 +3244,29 @@ def check_notifications(directory, base, member, admin, user, manager, run, extr
         page.context.set_offline(False)
     assert restored.value.headers['cache-control'] == 'private, no-store'
     expect(dialog.get_by_role('link')).to_have_count(2)
+    for code, value in [(202, inbox), (200, dict(inbox, items=[first, first])),
+                        (200, dict(inbox, items=[dict(first, run_id=None), second]))]:
+        page.route(route, json_reply(code, value), times=1)
+        dialog.get_by_role('button', name=m['refresh']).click()
+        expect(dialog.get_by_role('alert')).to_have_text(m['inboxRefreshFailed'])
+        expect(dialog.get_by_role('link')).to_have_count(0)
+        dialog.get_by_role('button', name=m['refresh']).click()
+        expect(dialog.get_by_role('link')).to_have_count(2)
+    attempts = []
+
+    def bad_read(r):
+        attempts.append(r.request.post_data_json)
+        r.fulfill(json=dict(changed=2))
+
+    page.route(base + '/api/v1/notifications/read', bad_read)
+    page.route(route, lambda r: r.abort(), times=1)
+    dialog.get_by_role('button', name=m['inboxRead'] + ' · ' + first['title'], exact=True).click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['inboxRefreshFailed'])
+    expect(dialog.get_by_role('button', name=m['inboxPageRead'])).to_be_disabled()
+    dialog.get_by_role('button', name=m['refresh']).click()
+    expect(dialog.get_by_role('link')).to_have_count(2)
+    assert attempts == [receipt]
+    page.unroute(base + '/api/v1/notifications/read', bad_read)
     if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
         page.screenshot(path=Path(folder) / 'inbox-desktop.png')
     dialog.get_by_role('button', name=m['inboxRead'] + ' · ' + first['title'], exact=True).click()
@@ -3452,8 +3479,13 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     expect(page.get_by_text('previous-release')).to_be_visible()
     expect(page.locator(f'a[href="#/run/{run}"]')).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    history_url = base + '/api/v1/deployments?limit=25'
+    page.route(history_url, lambda r: r.fulfill(json=dict(first, counts=dict(counts, finished=0))), times=1)
     page.locator('a[href="#/deploys"]').filter(has_text=m['deploymentHistory']).click()
     cards = page.locator('a[href^="#/deploys/"]:visible')
+    expect(page.get_by_text(m['couldNotLoadDataTryAgain'])).to_be_visible()
+    expect(cards).to_have_count(0)
+    page.get_by_role('button', name=m['retry'], exact=True).click()
     expect(cards).to_have_count(25)
     target_name = next((s['name'] for s in api('bootstrap', token=user)['servers'] if s['id'] == target), target[:8])
     page.route(base + '/api/v1/deployments?limit=25&before=*', lambda r: r.fulfill(status=503, json={}), times=1)
@@ -3570,6 +3602,30 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     expect(form.get_by_role('alert')).to_be_visible()
     expect(submit).to_be_disabled()
     expect(notes).to_have_value('checked')
+    checkbox = form.get_by_role('checkbox')
+    attempts = []
+
+    def wrong_inspection(route):
+        attempts.append(route.request.post_data_json)
+        route.fulfill(json=dict(snapshot, server_id='other', state='failed', health='failed', release_phase='finished'))
+
+    view.route(url + '/inspection', wrong_inspection)
+    checkbox.check()
+    view.route(url, lambda r: r.fulfill(json=dict(snapshot, id='wrong')))
+    submit.click()
+    expect(form.get_by_role('alert')).to_have_text(m['deploymentUnconfirmed'])
+    reload = view.get_by_role('button', name=m['retry'], exact=True)
+    expect(reload).to_be_visible()
+    expect(notes).to_have_value('checked')
+    expect(checkbox).not_to_be_checked()
+    expect(checkbox).to_be_disabled()
+    expect(submit).to_be_disabled()
+    view.unroute(url)
+    view.route(url, lambda route: route.fulfill(json=snapshot))
+    reload.click()
+    expect(checkbox).to_be_enabled()
+    expect(submit).to_be_disabled()
+    assert attempts == [body]
     snapshot.update(state='awaiting_approval', release_phase='awaiting_approval', transfer=None)
     expect(page.get_by_text(m['deploymentApprovalHold'])).to_be_visible(timeout=7000)
     expect(page.get_by_role('button', name=m['approveDeployment'])).to_have_count(0)
@@ -3588,6 +3644,25 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     assert response.value.status == 409 and response.value.request.post_data_json == decision
     expect(view.get_by_text(m['deploymentApprovalConflict'])).to_be_visible()
     expect(view.get_by_role('button', name=m['confirmRejectDeployment'])).to_have_count(0)
+    reject = view.get_by_role('button', name=m['rejectDeployment'], exact=True)
+    decided = dict(snapshot, state='rejected', health='not_checked', release_phase='finished')
+    for code, result in [(202, decided), (200, dict(decided, revision='wrong')), (200, snapshot)]:
+        reject.click()
+        view.route(url + '/decision', json_reply(code, result), times=1)
+        view.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
+        view.get_by_role('button', name=m['confirmRejectDeployment']).click()
+        expect(view.get_by_text(m['deploymentUnconfirmed'])).to_be_visible()
+        expect(reload).to_be_visible()
+        expect(reject).to_be_disabled()
+        reload.click()
+        expect(reject).to_be_enabled()
+    reject.click()
+    view.route(url + '/decision', lambda r: r.fulfill(status=403, json={}), times=1)
+    view.route(url, lambda r: r.abort())
+    view.get_by_role('button', name=m['confirmRejectDeployment']).click()
+    expect(view.locator('.j-deployment-detail [role=alert]')).to_be_visible()
+    expect(view.get_by_text(snapshot['revision'], exact=True)).to_have_count(0)
+    expect(reject).to_have_count(0)
     view.close()
     api(permissions, grant(alice), admin)
     api(permissions, grant(bob), admin)
@@ -4233,8 +4308,22 @@ def exercise(directory, admin, password, browser, extra_secrets):
         expect(machine_card.get_by_text(messages['nodePlannerHarness'] + ' · ' + messages['nodeDetected'])).to_be_visible()
         assert view.evaluate('document.documentElement.scrollWidth <= innerWidth')
     checks = dict(root=True, bwrap=False, prlimit=False, python='outdated', git=False)
-    info.update(worker_checks=checks, git=True)
+    # A use-only member must never see a trusted worker. Exercise the
+    # diagnostics and trusted capabilities in an actual administrator view.
+    machine['role'] = 'trusted'
     view.reload()
+    expect(view.get_by_role('alert').filter(has_text=m['couldNotLoadDataTryAgain'])).to_be_visible()
+    expect(machine_card).to_have_count(0)
+    view.close()
+    view = page.context.new_page()
+    view.set_viewport_size(dict(width=360, height=760))
+    snapshot = api('bootstrap', token=admin)
+    machine = next(s for s in snapshot['servers'] if s['id'] == worker)
+    machine.update(status='ready', host_key_confirmed=1, last_probe=dict(node=info))
+    view.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=snapshot))
+    info.update(worker_checks=checks, git=True)
+    view.goto(base + '/#/servers')
+    machine_card = view.locator('.j-card').filter(has=view.get_by_role('heading', name='worker', exact=True))
     machine_card.get_by_role('button', name=m['details'], exact=True).click()
     for locale in ('en', 'zh-TW', 'zh-CN'):
         view.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
@@ -4542,12 +4631,15 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(card.get_by_role('button', name=m['installNode'])).to_be_enabled()
     snapshot = api('bootstrap', token=admin)
     machine = next(s for s in snapshot['servers'] if s['id'] == host)
-    broken = dict(snapshot, servers=[dict(machine, labels='{}')])
-    page.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=broken), times=1)
-    page.reload()
     alert = page.get_by_role('alert').filter(has_text=m['couldNotLoadDataTryAgain'])
-    expect(alert).to_be_visible()
-    expect(card).to_have_count(0)
+    for code, broken in [(200, dict(snapshot, servers=[dict(machine, labels='{}')])),
+                         (200, dict(snapshot, identity=dict(snapshot['identity'], is_superadmin='false'))),
+                         (200, dict(snapshot, inbox=dict(snapshot['inbox'], unread=-1))),
+                         (200, dict(snapshot, runs=[None])), (201, snapshot)]:
+        page.route(base + '/api/v1/bootstrap', json_reply(code, broken), times=1)
+        page.reload()
+        expect(alert).to_be_visible()
+        expect(card).to_have_count(0)
     alert.get_by_role('button', name=m['refresh']).click()
     expect(card.get_by_text(m['nodeFirstInstall'])).to_be_visible()
     machine['node_upload'] = dict(updating=False, received=262144, total=1048576, elapsed_seconds=39)

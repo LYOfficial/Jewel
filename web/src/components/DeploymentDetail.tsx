@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useState, type ComponentType } from "react";
+import { useEffect, useRef, useState, type ComponentType } from "react";
 import { ApiError, MessageError, asError, parseDate, useErrorText, useLanguage } from "../i18n";
 import type { Api, Deployment } from "./JewelApp";
+import { validDeployment } from "./dashboardRead";
+import { count } from "./serverRead";
 
 type Progress = {
   total: number;
@@ -18,37 +20,118 @@ type Progress = {
   updated_at: string;
 };
 type Detail = Deployment & {
-  port_audit?: { block: boolean; complete: boolean; exposed: number } | null;
+  port_audit: { block: boolean; complete: boolean; exposed: number } | null;
   transport: "relay" | "git-build" | null;
   release_phase: "awaiting_approval" | "queued" | "transferring" | "executing" | "inspection" | "finished" | null;
   transfer: Progress | null;
   retry: { failures: number; since: string; retry_at: string; alerted: boolean } | null;
 };
 
-type ActionProps = { item: Detail; admin: boolean; api: Api; reload: () => void };
+function validDetail(d: Detail, id: string) {
+  if (!validDeployment(d) || d.id !== id) return false;
+  const { transfer: p, retry, port_audit: audit, release_phase: phase } = d;
+  return (
+    [null, "relay", "git-build"].includes(d.transport) &&
+    [null, "awaiting_approval", "queued", "transferring", "executing", "inspection", "finished"].includes(phase) &&
+    (phase !== "awaiting_approval" || d.state === phase) &&
+    (phase !== "inspection" || d.state === "deploying") &&
+    (audit === null ||
+      (count(audit?.exposed) && typeof audit?.block === "boolean" && typeof audit.complete === "boolean")) &&
+    (retry === null ||
+      (count(retry?.failures) &&
+        typeof retry.alerted === "boolean" &&
+        typeof retry.since === "string" &&
+        typeof retry.retry_at === "string")) &&
+    (p === null ||
+      (count(p?.total) &&
+        p.total > 0 &&
+        count(p.confirmed) &&
+        p.confirmed <= p.total &&
+        count(p.resumed_at) &&
+        p.resumed_at <= p.confirmed &&
+        count(p.manifests) &&
+        typeof p.updated_at === "string" &&
+        [
+          p.rtt_us,
+          p.bytes_per_second,
+          p.estimate_ms,
+          p.elapsed_ms,
+          p.pass_estimate_ms,
+          p.pass_elapsed_ms,
+          p.remaining_ms,
+        ].every((v) => v === null || count(v))))
+  );
+}
 
-function Approval({ item, admin, api, reload }: ActionProps) {
+function denied(e: unknown) {
+  return (
+    (e instanceof MessageError && e.key === "sessionChanged") ||
+    (e instanceof ApiError && [401, 403, 404].includes(e.status))
+  );
+}
+
+type ActionProps = { item: Detail; admin: boolean; locked: boolean; submit: (action: Action) => Promise<void> };
+type Action = { decision: "approve" | "reject" } | { reason: string };
+
+async function submitAction(api: Api, item: Detail, action: Action) {
+  const path = "reason" in action ? "inspection" : "decision";
+  const signal = AbortSignal.timeout(12000);
+  try {
+    const result = await api<Detail>(
+      `/api/v1/deployments/${encodeURIComponent(item.id)}/${path}`,
+      {
+        method: "POST",
+        signal,
+        body: JSON.stringify({ server_id: item.server_id, revision: item.revision, ...action, confirm: true }),
+      },
+      200,
+    );
+    signal.throwIfAborted();
+    if (
+      validDetail(result, item.id) &&
+      result.server_id === item.server_id &&
+      result.revision === item.revision &&
+      result.run_id === item.run_id
+    ) {
+      const { state, health, release_phase: phase } = result;
+      if ("reason" in action) {
+        if (state === "failed" && health === "failed" && phase === "finished") return result;
+      } else if (action.decision === "reject") {
+        if (state === "rejected" && health === "not_checked" && phase === "finished") return result;
+      } else if (
+        (phase === "queued" && state === "queued" && health === "pending") ||
+        (["transferring", "executing", "inspection"].includes(phase ?? "") && state === "deploying") ||
+        (phase === "finished" && ["succeeded", "failed", "rolled_back"].includes(state))
+      )
+        return result;
+    }
+  } catch (error) {
+    if (
+      error instanceof MessageError ||
+      (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408)
+    )
+      throw error;
+  }
+  throw new MessageError("deploymentUnconfirmed");
+}
+
+function Approval({ item, admin, submit: send, locked }: ActionProps) {
   const { tr } = useLanguage();
   const errorText = useErrorText();
   const [decision, choose] = useState<"approve" | "reject">();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error>();
   async function submit() {
-    if (busy || !decision) return;
+    if (busy || locked || !decision) return;
     setBusy(true);
     setError(undefined);
     try {
-      await api(`/api/v1/deployments/${encodeURIComponent(item.id)}/decision`, {
-        method: "POST",
-        signal: AbortSignal.timeout(12000),
-        body: JSON.stringify({ server_id: item.server_id, revision: item.revision, decision, confirm: true }),
-      });
+      await send({ decision });
     } catch (e) {
       setError(asError(e));
     } finally {
       choose(undefined);
       setBusy(false);
-      reload();
     }
   }
   return (
@@ -69,16 +152,20 @@ function Approval({ item, admin, api, reload }: ActionProps) {
                 <button className="j-btn min-h-11" disabled={busy} onClick={() => choose(undefined)}>
                   {tr("cancel")}
                 </button>
-                <button className="j-btn j-btn-primary min-h-11" disabled={busy} onClick={() => void submit()}>
+                <button
+                  className="j-btn j-btn-primary min-h-11"
+                  disabled={busy || locked}
+                  onClick={() => void submit()}
+                >
                   {tr(busy ? "working" : decision === "approve" ? "confirmDeploy" : "confirmRejectDeployment")}
                 </button>
               </>
             ) : (
               <>
-                <button className="j-btn j-btn-primary min-h-11" onClick={() => choose("approve")}>
+                <button className="j-btn j-btn-primary min-h-11" disabled={locked} onClick={() => choose("approve")}>
                   {tr("approveDeployment")}
                 </button>
-                <button className="j-btn min-h-11" onClick={() => choose("reject")}>
+                <button className="j-btn min-h-11" disabled={locked} onClick={() => choose("reject")}>
                   {tr("rejectDeployment")}
                 </button>
               </>
@@ -90,7 +177,7 @@ function Approval({ item, admin, api, reload }: ActionProps) {
   );
 }
 
-function Inspection({ item, admin, api, reload }: ActionProps) {
+function Inspection({ item, admin, submit, locked }: ActionProps) {
   const { tr, term } = useLanguage();
   const errorText = useErrorText();
   const [reason, setReason] = useState("");
@@ -98,28 +185,18 @@ function Inspection({ item, admin, api, reload }: ActionProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error>();
   const bytes = new TextEncoder().encode(reason.trim()).length;
-  const disabled = busy || !confirmed || !bytes || bytes > 2000;
+  const disabled = busy || locked || !confirmed || !bytes || bytes > 2000;
   async function close() {
     if (disabled) return;
     setBusy(true);
     setError(undefined);
     try {
-      await api(`/api/v1/deployments/${encodeURIComponent(item.id)}/inspection`, {
-        method: "POST",
-        signal: AbortSignal.timeout(12000),
-        body: JSON.stringify({
-          server_id: item.server_id,
-          revision: item.revision,
-          reason: reason.trim(),
-          confirm: true,
-        }),
-      });
+      await submit({ reason: reason.trim() });
     } catch (e) {
       setError(asError(e));
     } finally {
       setConfirmed(false);
       setBusy(false);
-      reload();
     }
   }
   return (
@@ -156,7 +233,7 @@ function Inspection({ item, admin, api, reload }: ActionProps) {
               type="checkbox"
               className="mt-0.5 size-4 shrink-0"
               checked={confirmed}
-              disabled={busy}
+              disabled={busy || locked}
               onChange={(e) => setConfirmed(e.target.checked)}
             />
             {tr("inspectionConfirm")}
@@ -253,23 +330,63 @@ export default function DeploymentDetail({
   const [item, setItem] = useState<Detail>();
   const [error, setError] = useState<Error>();
   const [revision, refresh] = useState(0);
+  const [verified, setVerified] = useState(-1);
+  const locked = !!error || verified !== revision;
+  const polling = useRef<AbortController | null>(null);
+  const accepted = useRef<Detail | null>(null);
+  function reload() {
+    polling.current?.abort();
+    refresh((n) => n + 1);
+  }
+  async function submit(action: Action) {
+    if (!item || !admin || locked || !polling.current || polling.current.signal.aborted) return;
+    // Invalidate outstanding GETs before the POST, including a timer about to fire.
+    polling.current.abort();
+    setVerified(-1);
+    try {
+      const receipt = await submitAction(api, item, action);
+      accepted.current = receipt;
+      setItem(receipt);
+    } catch (e) {
+      if (denied(e)) {
+        setItem(undefined);
+        setError(asError(e));
+        return;
+      }
+      reload();
+      throw e;
+    }
+    reload();
+  }
   useEffect(() => {
     const controller = new AbortController();
+    polling.current = controller;
     let timer: number | undefined;
     let active = revision > 0;
     async function read() {
+      if (controller.signal.aborted) return;
       try {
-        const next = await api<Detail>(`/api/v1/deployments/${encodeURIComponent(id)}`, {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
-        });
-        if (controller.signal.aborted) return;
-        if (next.id !== id) throw new MessageError("operationFailed");
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+        const next = await api<Detail>(`/api/v1/deployments/${encodeURIComponent(id)}`, { signal }, 200);
+        signal.throwIfAborted();
+        const receipt = accepted.current;
+        if (
+          !validDetail(next, id) ||
+          (receipt &&
+            (next.server_id !== receipt.server_id ||
+              next.revision !== receipt.revision ||
+              next.release_phase === "awaiting_approval" ||
+              (receipt.release_phase === "finished" &&
+                (next.release_phase !== "finished" || next.state !== receipt.state))))
+        )
+          throw new MessageError("couldNotLoadDataTryAgain");
         setItem(next);
+        setVerified(revision);
         setError(undefined);
         active = ["awaiting_approval", "queued", "deploying", "verifying"].includes(next.state);
       } catch (e) {
         if (controller.signal.aborted) return;
-        if (e instanceof MessageError || (e instanceof ApiError && [401, 403, 404].includes(e.status))) {
+        if (denied(e)) {
           setItem(undefined);
           active = false;
         }
@@ -293,17 +410,15 @@ export default function DeploymentDetail({
           <div role="alert" className="flex flex-wrap items-center gap-3 p-4 text-sm text-[var(--warn)]">
             {item && tr("refreshFailedShowingThePreviousResultAnd")}
             {error instanceof ApiError && error.status === 404 ? tr("inboxExpired") : errorText(error)}
-            {!item && (
-              <button
-                className="j-btn"
-                onClick={() => {
-                  setError(undefined);
-                  refresh((n) => n + 1);
-                }}
-              >
-                {tr("retry")}
-              </button>
-            )}
+            <button
+              className="j-btn min-h-11"
+              onClick={() => {
+                setError(undefined);
+                reload();
+              }}
+            >
+              {tr("retry")}
+            </button>
           </div>
         )}
         {!item && !error && (
@@ -324,19 +439,19 @@ export default function DeploymentDetail({
             {item.release_phase === "awaiting_approval" && (
               <Approval
                 key={JSON.stringify([item.server_id, item.revision])}
-                api={api}
-                admin={admin && !error}
+                submit={submit}
+                admin={admin}
+                locked={locked}
                 item={item}
-                reload={() => refresh((n) => n + 1)}
               />
             )}
             {item.release_phase === "inspection" && (
               <Inspection
                 key={JSON.stringify([item.server_id, item.revision])}
-                api={api}
+                submit={submit}
                 admin={admin}
+                locked={locked}
                 item={item}
-                reload={() => refresh((n) => n + 1)}
               />
             )}
             {item.retry && <RetryNotice retry={item.retry} executing={item.release_phase === "executing"} />}

@@ -1803,9 +1803,17 @@ def check_group_history(page, directory, admin):
             snapshots[role] = api.__globals__['base'] + f'/api/v1/runs/{run}/children/diff/{i}'
     page.set_viewport_size(dict(width=1440, height=900))
     page.goto(api.__globals__['base'] + '/#/run/' + run)
+    child_path = f'runs/{run}/children'
+    coder, tester = api(child_path, token=admin)['items']
+    page.route(api.__globals__['base'] + '/api/v1/' + child_path,
+               lambda r: r.fulfill(json=dict(items=[dict(coder, run_id='wrong'), tester])))
     page.reload()
     tree = page.locator('.j-group-history')
     expect(tree.locator('details')).to_have_count(3)
+    expect(tree.get_by_role('alert')).to_contain_text(messages['zh-CN']['couldNotLoadDataTryAgain'])
+    page.unroute(api.__globals__['base'] + '/api/v1/' + child_path)
+    tree.get_by_role('button', name=messages['zh-CN']['retry'], exact=True).click()
+    expect(tree.locator('[data-role=coder] summary')).to_contain_text(messages['zh-CN']['terms']['succeeded'])
     expect(tree).to_contain_text(messages['zh-CN']['groupUsage'].format(34, 12))
     expect(tree.locator('[data-role=planner] button')).to_have_count(2)
     for role, width, tokens in [('coder', 1440, 11), ('tester', 390, 21)]:

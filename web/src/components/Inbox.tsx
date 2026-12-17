@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLanguage } from "../i18n";
 import { Icon } from "./Icon";
+import type { Api } from "./JewelApp";
+import { validInbox } from "./dashboardRead";
+import { count } from "./serverRead";
+import { PageBoundary } from "./PageBoundary";
 
-type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Item = {
   id: string;
   kind: "run" | "review" | "signature" | "job" | "deployment" | "server";
@@ -16,8 +19,8 @@ type Item = {
   unread: boolean;
 };
 export type Inbox = { total: number; unread: number; items: Item[] };
-const endpoint = "/api/v1/notifications";
-const size = 10;
+export const endpoint = "/api/v1/notifications";
+const InboxPage = lazy(() => import("./InboxPage"));
 
 function destination(item: Item) {
   const id = encodeURIComponent(item.resource);
@@ -58,35 +61,56 @@ export function useInbox(api: Api, initial: Inbox | null, open: boolean) {
   const [preview, setPreview] = useState<{ initial: Inbox; inbox: Inbox | null }>();
   const [failure, setFailure] = useState<Inbox | null>(null);
   const pending = useRef<AbortController | null>(null);
+  const current = useRef(initial);
+  useLayoutEffect(() => {
+    current.current = initial;
+    return () => {
+      current.current = null;
+      pending.current?.abort();
+    };
+  }, [initial]);
   const refresh = useCallback(async () => {
-    if (!initial) return;
+    if (!initial || current.current !== initial) return;
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
     try {
-      const inbox = await api<Inbox>(`${endpoint}?limit=5`, {
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
-      });
-      if (!controller.signal.aborted) setPreview({ initial, inbox });
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+      const inbox = await api<Inbox>(`${endpoint}?limit=5`, { signal }, 200);
+      signal.throwIfAborted();
+      if (!validInbox(inbox, 5)) throw new Error();
+      setPreview({ initial, inbox });
+      setFailure(null);
     } catch {
       if (!controller.signal.aborted) setPreview({ initial, inbox: null });
     }
   }, [api, initial]);
-  useEffect(() => () => pending.current?.abort(), [initial]);
   useRefresh(refresh, !!initial && !open);
   const read = async (ids: string[]) => {
-    if (!initial || !ids.length) return true;
+    if (!initial || current.current !== initial || !ids.length) return false;
     try {
-      await api(`${endpoint}/read`, {
-        method: "POST",
-        body: JSON.stringify({ ids }),
-        signal: AbortSignal.timeout(12000),
-      });
+      const signal = AbortSignal.timeout(12000);
+      const receipt = await api<{ changed: number }>(
+        `${endpoint}/read`,
+        {
+          method: "POST",
+          body: JSON.stringify({ ids }),
+          signal,
+        },
+        200,
+      );
+      signal.throwIfAborted();
+      if (!count(receipt?.changed) || receipt.changed > new Set(ids).size) throw new Error();
+      if (current.current !== initial) return false;
       setFailure(null);
       void refresh();
       return true;
     } catch {
-      setFailure(initial);
+      if (current.current === initial) {
+        pending.current?.abort();
+        setPreview({ initial, inbox: null });
+        setFailure(initial);
+      }
       return false;
     }
   };
@@ -177,17 +201,7 @@ export function InboxDialog({
 }) {
   const { tr } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
-  const list = useRef<HTMLDivElement>(null);
-  const [page, setPage] = useState(1);
-  const [unread, setUnread] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
-  const [result, setResult] = useState<{ url: string; inbox: Inbox }>();
-  const url = `${endpoint}?limit=${size}&page=${page}&unread=${unread}`;
-  const inbox = result?.url === url ? result.inbox : undefined;
-  const refresh = useCallback(() => setRevision((n) => n + 1), []);
-  useRefresh(refresh, enabled && !busy);
   useLayoutEffect(() => {
     const el = dialog.current!;
     const trigger = document.activeElement;
@@ -197,37 +211,6 @@ export function InboxDialog({
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
     };
   }, []);
-  useEffect(() => {
-    list.current?.scrollTo(0, 0);
-  }, [url]);
-  useEffect(() => {
-    if (!enabled) return;
-    const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
-    void api<Inbox>(url, { signal })
-      .then((inbox) => {
-        if (controller.signal.aborted) return;
-        setError(false);
-        setResult({ url, inbox });
-        const last = Math.max(1, Math.ceil((unread ? inbox.unread : inbox.total) / size));
-        if (page > last) setPage(last);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setResult(undefined);
-          setError(true);
-        }
-      });
-    return () => controller.abort();
-  }, [api, enabled, page, revision, unread, url]);
-  const pages = inbox ? Math.ceil((unread ? inbox.unread : inbox.total) / size) : 0;
-  const ids = inbox?.items.filter((i) => i.unread).map((i) => i.id) ?? [];
-  async function mark(selected: string[]) {
-    setBusy(true);
-    if (await read(selected)) refresh();
-    else setError(true);
-    setBusy(false);
-  }
   return (
     <dialog
       ref={dialog}
@@ -240,7 +223,11 @@ export function InboxDialog({
         <Icon name="bell" size={19} />
         <h2 className="flex-1 text-base font-bold">{tr("notificationsLabel")}</h2>
         {enabled && (
-          <button className="grid size-11 place-items-center" onClick={refresh} aria-label={tr("refresh")}>
+          <button
+            className="grid size-11 place-items-center"
+            onClick={() => setRevision((n) => n + 1)}
+            aria-label={tr("refresh")}
+          >
             <Icon name="rotate" size={17} />
           </button>
         )}
@@ -248,82 +235,14 @@ export function InboxDialog({
           <Icon name="x" size={20} />
         </button>
       </header>
-      {enabled && (
-        <div className="flex shrink-0 flex-wrap items-center gap-x-3 border-b border-[var(--line)] px-4 text-[13px] font-semibold">
-          {[false, true].map((filter) => (
-            <button
-              key={String(filter)}
-              aria-pressed={filter === unread}
-              className="min-h-11 border-b-2 border-transparent text-[var(--muted)] aria-pressed:border-[var(--brand)] aria-pressed:text-[var(--brand)]"
-              onClick={() => {
-                setPage(1);
-                setUnread(filter);
-              }}
-            >
-              {filter ? tr("inboxUnread", result?.inbox.unread ?? "…") : tr("inboxAll", result?.inbox.total ?? "…")}
-            </button>
-          ))}
-          <button
-            className="ml-auto min-h-11 text-xs text-[var(--brand)]"
-            disabled={busy || !ids.length}
-            onClick={() => void mark(ids)}
-          >
-            {tr("inboxPageRead")}
-          </button>
-        </div>
-      )}
-      {error && (
-        <p role="alert" className="p-4 text-sm text-[var(--bad)]">
-          {tr("inboxRefreshFailed")}
+      {enabled ? (
+        <PageBoundary>
+          <InboxPage api={api} read={read} close={close} revision={revision} />
+        </PageBoundary>
+      ) : (
+        <p role="status" className="p-8 text-center text-sm text-[var(--muted)]">
+          {tr("inboxUnavailable")}
         </p>
-      )}
-      <div ref={list} className="min-h-0 divide-y divide-[var(--line2)] overflow-y-auto overscroll-contain">
-        {inbox?.items.map((item) => (
-          <div key={item.id} className="flex items-center">
-            <InboxLink
-              item={item}
-              onOpen={() => {
-                if (item.unread) void read([item.id]);
-                close();
-              }}
-            />
-            {item.unread && (
-              <button
-                className="mr-1 grid size-11 shrink-0 place-items-center rounded-xl text-[var(--brand)] hover:bg-[var(--brand-soft)]"
-                title={tr("inboxRead")}
-                aria-label={`${tr("inboxRead")} · ${item.title}`}
-                disabled={busy}
-                onClick={() => void mark([item.id])}
-              >
-                <Icon name="check" size={18} />
-              </button>
-            )}
-          </div>
-        ))}
-        {!error && !inbox?.items.length && (
-          <p role="status" className="p-8 text-center text-sm text-[var(--muted)]">
-            {tr(
-              !enabled
-                ? "inboxUnavailable"
-                : !inbox
-                  ? "loadingDetails"
-                  : unread
-                    ? "inboxEmpty"
-                    : "noNotificationsNeedAttention",
-            )}
-          </p>
-        )}
-      </div>
-      {pages > 1 && (
-        <footer className="flex shrink-0 items-center justify-between gap-1 border-t border-[var(--line)] px-4 py-2 text-xs">
-          <button className="j-btn min-h-11" disabled={page <= 1} onClick={() => setPage(page - 1)}>
-            {tr("inboxPrevious")}
-          </button>
-          <span aria-live="polite">{tr("inboxPosition", page, pages)}</span>
-          <button className="j-btn min-h-11" disabled={page >= pages} onClick={() => setPage(page + 1)}>
-            {tr("inboxNext")}
-          </button>
-        </footer>
       )}
     </dialog>
   );

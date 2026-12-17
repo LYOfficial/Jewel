@@ -93,6 +93,7 @@
   "mergedAndHeld": "已合并 {0}，部署 {1} 等待批准",
   "deploymentApprovalHold": "代码已合并。超级管理员批准后才会传输并部署此版本。",
   "deploymentApprovalConflict": "此部署已处理、目标未就绪或已有更新的部署。请核对部署历史。",
+  "deploymentUnconfirmed": "无法确认操作结果。请先核对最新部署状态，再决定是否重试。",
   "approveDeployment": "批准部署",
   "rejectDeployment": "拒绝部署",
   "approveDeploymentHint": "请核对部署机和完整提交版本。确认后，此版本将进入部署队列。",

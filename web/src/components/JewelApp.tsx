@@ -27,7 +27,8 @@ import {
 } from "react";
 import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
-import { readServers, validProbe, validServers } from "./serverRead";
+import { readServers, validProbe } from "./serverRead";
+import { validDashboard } from "./dashboardRead";
 import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
 import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
@@ -85,7 +86,7 @@ const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default:
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
 const loadPullRequest = () => import("./PullRequestPage");
 const PullRequestPage = lazy(loadPullRequest);
-const ModelCards = lazy(() => import("./HarnessPanel"));
+const ModelsPage = lazy(() => import("./HarnessPanel"));
 const EnginePanel = lazy(() => import("./EnginePanel").then((m) => ({ default: m.EnginePanel })));
 const ProxyPanel = lazy(() => import("./ProxyPanel").then((m) => ({ default: m.ProxyPanel })));
 const ImportPage = lazy(() => import("./ImportPage").then((m) => ({ default: m.ImportPage })));
@@ -1209,11 +1210,6 @@ function RunActivity({
           ["child.started", "child.finished", "agent.published"].includes(e.info.kind),
       )?.sequence
     : undefined;
-  const children = useResource<{ items: { role: "coder" | "tester"; state: string }[] }>(
-    api,
-    group ? `${base}/children` : undefined,
-    groupRevision,
-  );
   const attempt = group
     ? activity.slice(
         Math.max(
@@ -1329,17 +1325,14 @@ function RunActivity({
       {group && (
         <section className="j-card mt-4">
           <CardHead title={tr("groupPlan")} icon="users" />
-          {children.error && (
-            <p role="alert" className="p-3 text-sm text-[var(--bad)]">
-              {children.error}
-            </p>
-          )}
           <Suspense fallback={<div aria-busy="true" className="h-40 bg-[var(--bg2)] motion-safe:animate-pulse" />}>
             <GroupHistory
               key={attempt[0]?.sequence}
               events={attempt}
               tools={allTools}
-              members={children.value?.items}
+              api={api}
+              run={run.id}
+              revision={groupRevision}
               statusKind={statusKind}
               showPatch={(sequence) => {
                 setSide(undefined);
@@ -3033,64 +3026,12 @@ function PullRequestList({ data, owner, name }: { data: DataState; owner: string
     </div>
   );
 }
-function ModelsPage({
-  api,
-  data,
-  setup,
-  onAdd,
-  reload,
-}: {
-  data: DataState;
-  setup?: string;
-  onAdd: () => void;
-  reload: () => Promise<void>;
-  api: Api;
-}) {
-  const { tr } = useLanguage();
-  const manage = !data.identity || data.identity.is_superadmin;
-  return (
-    <>
-      <PageHead
-        title={tr("modelsAndHarness")}
-        description={tr("testConnectionsAndEvaluateToolAndEditing")}
-        action={
-          manage && (
-            <button className="j-btn j-btn-primary" onClick={onAdd}>
-              <Icon name="plus" size={16} />
-              {tr("addModel")}
-            </button>
-          )
-        }
-      />
-      <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
-        {data.models.length ? (
-          <ModelCards data={data} setup={setup} available={data.servers.some(agentWorker)} api={api} reload={reload} />
-        ) : (
-          <div className="j-card col-span-full">
-            <Empty
-              title={tr("noModelsConfigured")}
-              detail={manage ? tr("addAnOpenaiCompatibleEndpointOrAnother") : tr("memberModelHint")}
-              action={
-                manage && (
-                  <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
-                    <Icon name="plus" size={15} />
-                    {tr("addModel")}
-                  </button>
-                )
-              }
-            />
-          </div>
-        )}
-      </div>
-    </>
-  );
-}
-
 function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: string }) {
+  const key = JSON.stringify([data.identity?.user.id, data.identity?.is_superadmin, id]);
   if (id)
     return (
       <DeploymentDetail
-        key={id}
+        key={key}
         api={api}
         id={id}
         admin={!!data.identity?.is_superadmin}
@@ -3098,7 +3039,7 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
         Chip={Chip}
       />
     );
-  return <DeploymentHistory key={data.identity?.user.id} api={api} servers={data.servers} />;
+  return <DeploymentHistory key={key} api={api} servers={data.servers} />;
 }
 
 function SettingsPage({
@@ -3542,9 +3483,11 @@ function Application() {
     const read = ++serverReads.current.started;
     const session = localStorage.getItem("jewel_token");
     try {
-      const snapshot = await api<DataState>("/api/v1/bootstrap", { signal: AbortSignal.timeout(12000) });
+      const signal = AbortSignal.timeout(12000);
+      const snapshot = await api<DataState>("/api/v1/bootstrap", { signal }, 200);
+      signal.throwIfAborted();
       if (version !== loadVersion.current || session !== localStorage.getItem("jewel_token")) return;
-      if (!snapshot?.status || !validServers(snapshot.servers)) {
+      if (!validDashboard(snapshot)) {
         setApiError("couldNotLoadDataTryAgain");
         return;
       }
@@ -3561,7 +3504,11 @@ function Application() {
       setApiError(null);
       if (window.location.hash === "#/login") window.location.hash = "/";
     } catch (error) {
-      if (version !== loadVersion.current) return;
+      if (version !== loadVersion.current || session !== localStorage.getItem("jewel_token")) return;
+      if (error instanceof ApiError && error.code === "unexpected_status") {
+        setApiError("couldNotLoadDataTryAgain");
+        return;
+      }
       const authenticationError = error instanceof ApiError && error.status === 401;
       const passwordChangeRequired = error instanceof ApiError && error.code === "password change required";
       if (passwordChangeRequired) {
@@ -4318,7 +4265,7 @@ function Application() {
       )}
       {modal === "notifications" && (
         <InboxDialog
-          key={data.identity?.user.id}
+          key={JSON.stringify([data.identity?.user.id, data.identity?.is_superadmin])}
           api={api}
           enabled={!!data.identity}
           read={notifications.read}

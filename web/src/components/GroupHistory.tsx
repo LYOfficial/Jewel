@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { useCallback, useState } from "react";
 import { useLanguage } from "../i18n";
 import { Icon } from "./Icon";
+import type { Api } from "./JewelApp";
+import { useResource } from "./useResource";
 import type { Tool } from "./toolHistory";
 
 type Role = "coder" | "tester";
@@ -23,7 +26,9 @@ export type GroupEventData = {
 type Props = {
   events: { sequence: number; info: { kind: string; data?: GroupEventData } }[];
   tools: Tool[];
-  members?: { role: Role; state: string }[];
+  api: Api;
+  run: string;
+  revision?: number;
   statusKind: (state: string) => string;
   select: (sequence: number, role: string) => void;
   showPatch: (sequence: number) => void;
@@ -33,8 +38,34 @@ function counts(usage?: Usage) {
   if (usage && [usage.input_tokens, usage.output_tokens].every((n) => Number.isSafeInteger(n) && n >= 0)) return usage;
 }
 
-export function GroupHistory({ events, tools, members, statusKind, select, showPatch }: Props) {
+type Children = { items: { id: string; run_id: string; role: Role; state: string }[] };
+
+export function GroupHistory({ events, tools, api, run, revision, statusKind, select, showPatch }: Props) {
   const { tr, term } = useLanguage();
+  const [retry, refresh] = useState(0);
+  const validate = useCallback(
+    (data: Children) =>
+      Array.isArray(data?.items) &&
+      data.items.length === 2 &&
+      data.items.every(
+        (m, i) =>
+          m?.run_id === run &&
+          m.role === (i ? "tester" : "coder") &&
+          typeof m.id === "string" &&
+          !!m.id &&
+          typeof m.state === "string" &&
+          !!m.state,
+      ) &&
+      data.items[0].id !== data.items[1].id,
+    [run],
+  );
+  const children = useResource<Children>(
+    api,
+    `/api/v1/runs/${encodeURIComponent(run)}/children`,
+    `${revision}:${retry}`,
+    12000,
+    validate,
+  );
   const first = events[0]?.sequence;
   const data = (kind: string, role?: string) =>
     events.find((e) => e.info.kind === kind && (!role || e.info.data?.role === role))?.info.data;
@@ -44,9 +75,17 @@ export function GroupHistory({ events, tools, members, statusKind, select, showP
   const roles = ["planner", "coder", "tester"] as const;
   return (
     <div className="j-group-history p-2.5 text-[13px] [overflow-wrap:anywhere]">
+      {children.error && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm text-[var(--bad)]">
+          {children.error}
+          <button className="j-btn min-h-11" onClick={() => refresh((n) => n + 1)}>
+            {tr("retry")}
+          </button>
+        </div>
+      )}
       {roles.map((role) => {
         const planner = role === "planner";
-        const state = members?.find((m) => m.role === role)?.state;
+        const state = children.value?.items.find((m) => m.role === role)?.state;
         const start = data("child.started", role);
         const finished = events.find((e) => e.info.kind === "child.finished" && e.info.data?.role === role);
         const report = finished?.info.data;

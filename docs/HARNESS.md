@@ -4,20 +4,29 @@ Jewel 的 Agent 内部事件使用统一结构，Harness 只负责模型边界�
 
 模型家族与候选顺序位于 `agent/jewel_agent/harness/harness-catalog.toml`。新增模型时先添加 `[[rule]]`，用 `pattern` 写模型名通配符，再按成本和可靠性填写 `profiles`。不需要改 Python 或 Rust 代码。没有命中专门规则时，通用规则会提供保守候选。
 
-离线评测使用 `BenchCase` 和 `adapt_model`。每个候选会记录通过数、工具解析失败、编辑失败、提示注入抵抗、输入输出 token 和估算费用。`selected_harness` 只表示它在这组夹具上的结果达到门槛，不代表模型的通用排名。
+## 工作机上下文
+
+更新 `jewel-node` 后，每个角色独立维护对话。`result_limit_chars` 限制单次工具结果的 JSON 字符数，含 `untrusted_data` 外壳和转义；超限时标记 `truncated`，文本按字符取前缀，搜索与目录结果只保留完整条目。不要把截断结果当成完整文件或完整命中列表。
+
+`max_context_chars` 限制工作机发送前序列化的消息数组，不含单独的原生工具定义及服务端追加的人类引导。它与提供方的词元窗口、网关的累计准入额度不同。默认档案为 64000 字符，文本工具档案为 32000 字符。超限时从最早的完整调用和结果对或已过期的纠偏提示开始压缩，保留系统指令、原始任务和待处理的纠偏提示。若仍无法容纳，停止并报告上下文超限，不截短原始任务。
+
+摘要 `untrusted_data.history_summary` 只表示已移除的轮数及最近至多八次已移除操作的工具名、成功与否、短路径、委派角色或列表条数。路径仍按不可信数据处理。文件正文、补丁、检索表达式和委派说明不进入摘要。需要细节时重新读取当前文件。压缩不调用模型，不重放操作，也不改写规范事件、检查点或已累计的用量。
+
+## 离线评测
+
+每个候选会记录通过数、工具解析失败、编辑失败、提示注入抵抗、输入输出词元。报告汇总用量及估算费用。`selected_harness` 只表示它在这组夹具上的结果达到门槛，不代表模型的通用排名。以下示例在 `agent/` 目录用 Python 3.11 及以上版本运行，使用脚本回复和一次真实的临时文件编辑：
 
 ```python
-from jewel_agent.harness import BenchCase, adapt_model, load_catalog, load_profiles
+from jewel_agent.harness import BenchCase, adapt_model, pinned_profile
+from jewel_agent.loop import MockModel
 
-profiles = load_profiles("agent/jewel_agent/harness/profiles")
-catalog = load_catalog("agent/jewel_agent/harness/harness-catalog.toml")
+case = BenchCase("patch", "Replace old with new in a.txt", {"a.txt": "old"}, {"a.txt": "new"})
 report = adapt_model(
-    "qwen-coder",
-    [BenchCase("patch", "fix the failing test", expected_edit_format="apply_patch")],
-    profiles=profiles,
-    catalog=catalog,
-    max_cost=0.05,
+    "offline", [case],
+    lambda _: MockModel([{"tool": "edit", "args": {"path": "a.txt", "old": "old", "new": "new"}}]),
+    profiles=[pinned_profile("jewel-native@1")], repeats=1,
 )
+assert report.selected_harness == "jewel-native@1"
 print(report.to_dict())
 ```
 

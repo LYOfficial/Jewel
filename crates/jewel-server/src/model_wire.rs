@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::ModelChatRequest;
-use axum::body::Body;
-use jewel_store::Store;
+use super::{metrics, store_error, ModelChatRequest};
+use axum::{
+    body::Body,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use jewel_store::{Store, StoreError};
 use serde_json::{json, Value};
+use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 pub(super) fn outbound(
@@ -13,6 +20,7 @@ pub(super) fn outbound(
 ) -> Result<reqwest::RequestBuilder, reqwest::Error> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(std::time::Duration::from_secs(120))
         .build()?;
     let base = profile
@@ -36,6 +44,114 @@ pub(super) fn outbound(
         request = request.bearer_auth(key);
     }
     Ok(request)
+}
+
+// Only retry explicit capacity rejections or failures before a connection
+// existed. A lost response to a POST is not evidence that it was rejected.
+fn retry_delay(attempt: u8, headers: &HeaderMap) -> Option<Duration> {
+    let base = match attempt {
+        0 => 250,
+        1 => 500,
+        _ => return None,
+    };
+    let mut delay = Duration::from_millis(base + u64::from(rand::random::<u8>()) / 2);
+    let mut values = headers.get_all(header::RETRY_AFTER).iter();
+    if let Some(value) = values.next() {
+        let raw = value.to_str().ok()?;
+        if values.next().is_some() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let seconds = raw.parse::<u64>().ok()?;
+        if seconds > 5 {
+            return None;
+        }
+        delay = delay.max(Duration::from_secs(seconds));
+    }
+    Some(delay)
+}
+
+pub(super) async fn send(
+    store: &Store,
+    profile: &jewel_store::ModelProfileRecord,
+    key: &str,
+    body: &Value,
+    token: &str,
+    run: &str,
+    max_tokens: u32,
+) -> Result<(reqwest::Response, String), Response> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let input_bytes = body.to_string().len() as i64;
+    let mut attempt = 0;
+    loop {
+        let request =
+            outbound(profile, key, body).map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
+        let usage_id = store
+            .reserve_gateway_request(token, run, &profile.id, input_bytes, i64::from(max_tokens))
+            .await
+            .map_err(|error| {
+                let status = match error {
+                    StoreError::Conflict | StoreError::GatewayBudgetExceeded => {
+                        StatusCode::TOO_MANY_REQUESTS
+                    }
+                    StoreError::NotFound => StatusCode::UNAUTHORIZED,
+                    _ => StatusCode::FORBIDDEN,
+                };
+                (status, Json(json!({"error": error.to_string()}))).into_response()
+            })?;
+        let start = Instant::now();
+        if start >= deadline {
+            store
+                .settle_gateway_usage(&usage_id, 0, 0)
+                .await
+                .map_err(store_error)?;
+            return Err(gateway_timeout());
+        }
+        let result = request.timeout(deadline - start).send().await;
+        metrics::observe_gateway(start.elapsed(), attempt > 0);
+        let (status, message, delay) = match result {
+            Ok(response) if response.status().is_success() => return Ok((response, usage_id)),
+            Ok(response) => {
+                let status = response.status();
+                let delay = match status.as_u16() {
+                    429 | 503 | 529 => retry_delay(attempt, response.headers()),
+                    _ => None,
+                };
+                (status, "model provider rejected request", delay)
+            }
+            Err(error) if error.is_timeout() => return Err(gateway_timeout()),
+            Err(error) if error.is_connect() => (
+                StatusCode::BAD_GATEWAY,
+                "model provider unavailable",
+                retry_delay(attempt, &HeaderMap::new()),
+            ),
+            Err(_) => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({"error":"model provider unavailable"})),
+                )
+                    .into_response())
+            }
+        };
+        // Retain the attempt for RPM and audit totals. Never hold the write
+        // transaction across a backoff, and recheck all limits after it.
+        store
+            .settle_gateway_usage(&usage_id, 0, 0)
+            .await
+            .map_err(store_error)?;
+        let Some(delay) = delay.filter(|d| Instant::now() + *d < deadline) else {
+            return Err((status, Json(json!({"error":message}))).into_response());
+        };
+        tokio::time::sleep(delay).await;
+        attempt += 1;
+    }
+}
+
+fn gateway_timeout() -> Response {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        Json(json!({"error":"model gateway timeout"})),
+    )
+        .into_response()
 }
 
 pub(super) fn provider_body(

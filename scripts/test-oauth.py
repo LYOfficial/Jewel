@@ -117,7 +117,7 @@ def api(path, data=None, token=None, status=200, *, method=None):
     with response:
         raw = response.read()
         assert response.status == status, (path, response.status, status)
-        if path.startswith('auth/'):
+        if path.startswith('auth/') or path in ('admin/audit/search', 'admin/usage'):
             assert 'no-store' in response.headers['Cache-Control']
             assert response.headers['X-Frame-Options'] == 'DENY'
             assert response.headers['X-Content-Type-Options'] == 'nosniff'
@@ -184,7 +184,8 @@ def instance(handler=Provider, *, git_host_key=None, extra_secrets=()):
         directory = Path(temp)
         ca, key, cert = (directory / name for name in ('ca.pem', 'key.pem', 'leaf.pem'))
         def openssl(*args):
-            subprocess.run(['openssl', *args], cwd=directory, check=True, stderr=subprocess.PIPE)
+            subprocess.run(['openssl', *args], cwd=directory, check=True, stdin=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, timeout=30)
         openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=Jewel Fixture',
                 '-addext', 'basicConstraints=critical,CA:TRUE', '-keyout', 'ca.key', '-out', ca)
         openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=github.com', '-keyout', key, '-out', 'csr')

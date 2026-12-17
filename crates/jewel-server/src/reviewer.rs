@@ -249,6 +249,7 @@ async fn review(store: &Store, c: &ReviewClaim) -> Result<()> {
             &c.attempt,
             &token,
             &IssueGatewayTokenInput {
+                max_cents: None,
                 run_id: &c.run_id,
                 model_id: &c.model_id,
                 ttl_seconds: 165,

@@ -18,7 +18,7 @@ import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
 import { subscribe, type ReplayState } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
-import { CardHead, Chip, Empty, Field, IconBox, shortId, statusKind, StreamNotice } from "./RunShared";
+import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
 import { useResource, type Resource } from "./useResource";
 import type { RunTab } from "./RunPanels";
 import "./run-panels.css";
@@ -49,25 +49,22 @@ const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.Person
 const PersonalKeys = lazy(loadKeys);
 const GitKeys = lazy(() => import("./GitKeys"));
 const GitTokens = lazy(() => import("./GitTokens"));
-const OrganizationMembers = lazy(() => import("./OrganizationMembers"));
+const AdminPage = lazy(() => import("./AdminPage"));
 const RepositoryMembers = lazy(() => import("./RepositoryMembers"));
 const RepoSettings = lazy(() => import("./RepoSettings"));
 const RepoRefs = lazy(() => import("./RepoRefs"));
 const IssuesPage = lazy(() => import("./IssuesPage"));
 
-const OAuthAdmin = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthAdmin })));
 const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthButtons })));
 
 const WorkflowJobs = lazy(() => import("./WorkflowJobs"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
+const DeploymentHistory = lazy(() => import("./DeploymentHistory"));
 const NodeDisk = lazy(() => import("./NodeDisk").then((m) => ({ default: m.NodeDisk })));
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
 const OffboardServer = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.OffboardServer })));
 const ServerStorage = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ServerStorage })));
-const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
-const DataDisk = lazy(() => import("./ServerAccess").then((m) => ({ default: m.DataDisk })));
-const WorkflowValues = lazy(() => import("./WorkflowValues"));
 const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ReleaseTarget })));
 const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
 const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
@@ -78,7 +75,7 @@ const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default:
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
 const loadPullRequest = () => import("./PullRequestPage");
 const PullRequestPage = lazy(loadPullRequest);
-const HarnessPanel = lazy(() => import("./HarnessPanel").then((m) => ({ default: m.HarnessPanel })));
+const ModelCards = lazy(() => import("./HarnessPanel"));
 const EnginePanel = lazy(() => import("./EnginePanel").then((m) => ({ default: m.EnginePanel })));
 const ProxyPanel = lazy(() => import("./ProxyPanel").then((m) => ({ default: m.ProxyPanel })));
 const ImportPage = lazy(() => import("./ImportPage").then((m) => ({ default: m.ImportPage })));
@@ -560,7 +557,9 @@ function Layout({
             ? "/deploys"
             : path.startsWith("/servers/")
               ? "/servers"
-              : path;
+              : path.startsWith("/admin/")
+                ? "/admin"
+                : path;
   return (
     <div className="grid min-h-screen grid-cols-[88px_minmax(0,1fr)] bg-[var(--bg)] max-[820px]:block">
       <aside
@@ -713,7 +712,7 @@ function Layout({
         <div id="view" className="mx-auto w-full max-w-[1520px] px-7 pb-16 pt-6 max-[820px]:px-4 max-[820px]:pb-36">
           {children}
         </div>
-        {showTask && (
+        {showTask && active !== "/admin" && (
           <button
             className="j-new-task fixed bottom-[76px] right-4 z-20 hidden h-12 w-12 place-items-center rounded-full bg-gradient-to-br from-[var(--brand)] to-[var(--brand2)] text-white shadow-xl max-[820px]:grid"
             onClick={onNewTask}
@@ -738,18 +737,6 @@ function Layout({
           ))}
         </nav>
       </main>
-    </div>
-  );
-}
-
-function PageHead({ title, description, action }: { title: string; description?: string; action?: ReactNode }) {
-  return (
-    <div className="mb-[18px] flex flex-wrap items-end justify-between gap-4">
-      <div>
-        <h1 className="text-[25px] font-bold tracking-tight max-[820px]:text-[23px]">{title}</h1>
-        {description && <p className="mt-0.5 text-sm text-[var(--muted)]">{description}</p>}
-      </div>
-      {action}
     </div>
   );
 }
@@ -3339,63 +3326,6 @@ function ServerCard({
   );
 }
 
-type ModelProbeResult = {
-  result: string;
-  status?: number;
-  elapsed_ms: number;
-  usage?: { input_tokens: number; output_tokens: number };
-};
-function ModelProbe({ api, id }: { api: Api; id: string }) {
-  const { tr } = useLanguage();
-  const [result, setResult] = useState<ModelProbeResult>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useFeedback();
-  async function probe() {
-    if (busy) return;
-    setBusy(true);
-    setResult(undefined);
-    setError("");
-    try {
-      setResult(await api<ModelProbeResult>(`/api/v1/models/${encodeURIComponent(id)}/probe`, { method: "POST" }));
-    } catch (e) {
-      setError(e instanceof ApiError && e.status === 429 ? "tooManyTestsTryAgainInSeconds" : asError(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  const messages: Record<string, string> = {
-    tool_call: tr("connectedValidToolCallReceived"),
-    text_only: tr("connectedTextOnly"),
-    truncated: tr("outputLimitReachedToolCallUnconfirmed"),
-    rejected: tr("providerRejected", result?.status),
-    invalid_response: tr("noValidToolCallOrTextReceived"),
-    unavailable: tr("cannotReachTheModelServiceCheckThe"),
-    timeout: tr("noResponseWithinSeconds"),
-    oversized: tr("responseExceedsKib"),
-  };
-  return (
-    <div className="space-y-2 text-xs text-[var(--muted)]">
-      <button className="j-btn j-btn-sm w-full" disabled={busy} onClick={probe}>
-        {busy ? tr("testing") : tr("testConnectionAndToolCalls")}
-      </button>
-      <p>{tr("sendsOneFixedRequestWithUpTo")}</p>
-      <div role="status" aria-live="polite">
-        {error && <p className="text-[var(--bad)]">{error}</p>}
-        {result && (
-          <>
-            <p className={result.result === "tool_call" ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
-              {messages[result.result] ?? tr("unknownResponse")}
-            </p>
-            <p>
-              {result.elapsed_ms} {tr("ms")}
-              {result.usage && tr("tokenUsage", result.usage.input_tokens, result.usage.output_tokens)}
-            </p>
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
 function ModelsPage({
   api,
   data,
@@ -3409,7 +3339,7 @@ function ModelsPage({
   reload: () => Promise<void>;
   api: Api;
 }) {
-  const { tr, term, time } = useLanguage();
+  const { tr } = useLanguage();
   const manage = !data.identity || data.identity.is_superadmin;
   return (
     <>
@@ -3427,63 +3357,7 @@ function ModelsPage({
       />
       <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
         {data.models.length ? (
-          [...data.models]
-            .sort((a, b) => Number(b.id === setup) - Number(a.id === setup))
-            .map((model) => {
-              return (
-                <div className="j-card flex min-w-0 flex-col gap-3 p-4 [overflow-wrap:anywhere]" key={model.id}>
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="flex min-w-0 items-center gap-2 text-[15px] font-bold">
-                      <Icon name="cpu" size={18} />
-                      {model.name}
-                    </h2>
-                    <span
-                      className={`j-chip shrink-0 j-chip-${model.adaptation_status === "adapted" ? "ok" : model.adaptation_status === "needs_retest" ? "warn" : "run"}`}
-                    >
-                      {model.adaptation_status === "adapted"
-                        ? tr("evaluated")
-                        : model.adaptation_status === "needs_retest"
-                          ? tr("retestNeeded")
-                          : tr("notEvaluated")}
-                    </span>
-                  </div>
-                  <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">{tr("model")}</span>
-                    <b>{model.model}</b>
-                  </div>
-                  <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">{tr("scope")}</span>
-                    <b>{term(model.scope)}</b>
-                  </div>
-                  <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">{tr("protocol")}</span>
-                    <b>{term(model.protocol)}</b>
-                  </div>
-                  <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">Harness</span>
-                    <b>{model.harness}</b>
-                  </div>
-                  {manage && (
-                    <div className="model-line flex justify-between text-xs">
-                      <span className="text-[var(--muted)]">{tr("key")}</span>
-                      <b>•••• {model.api_key_last4 || tr("notSet")}</b>
-                    </div>
-                  )}
-                  {data.identity?.is_superadmin && <ModelProbe api={api} id={model.id} />}
-                  {manage && (
-                    <HarnessPanel
-                      setup={setup === model.id}
-                      model={model}
-                      admin={!!data.identity?.is_superadmin}
-                      available={data.servers.some(agentWorker)}
-                      api={api}
-                      reload={reload}
-                      time={time}
-                    />
-                  )}
-                </div>
-              );
-            })
+          <ModelCards data={data} setup={setup} available={data.servers.some(agentWorker)} api={api} reload={reload} />
         ) : (
           <div className="j-card col-span-full">
             <Empty
@@ -3518,253 +3392,6 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
       />
     );
   return <DeploymentHistory key={data.identity?.user.id} api={api} servers={data.servers} />;
-}
-
-type DeploymentWindow = { before?: string; after?: string };
-type DeploymentPage = {
-  items: Deployment[];
-  counts: DataState["deploymentCounts"];
-  older: boolean;
-  newer: boolean;
-  missing: boolean;
-};
-
-function DeploymentHistory({ servers, api }: { servers: Server[]; api: Api }) {
-  const { tr, time } = useLanguage();
-  const heading = useRef<HTMLHeadingElement>(null);
-  const [query, go] = useState<DeploymentWindow>({});
-  const [result, setResult] = useState<{ query: DeploymentWindow; page?: DeploymentPage }>();
-  const waiting = query !== result?.query;
-  const page = waiting ? undefined : result?.page;
-  function turn(window: DeploymentWindow) {
-    heading.current?.focus({ preventScroll: true });
-    heading.current?.scrollIntoView({ block: "start" });
-    go(window);
-  }
-  useEffect(() => {
-    const controller = new AbortController();
-    const params = new URLSearchParams({ limit: "25", ...query });
-    void api<DeploymentPage>(`/api/v1/deployments?${params}`, {
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-    })
-      .then((page) => {
-        if (!page.counts || !Array.isArray(page.items)) throw new Error();
-        if (!controller.signal.aborted) setResult({ query, page });
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setResult({ query });
-      });
-    return () => controller.abort();
-  }, [api, query]);
-  return (
-    <>
-      <PageHead
-        title={tr("deploymentsLabel")}
-        description={tr("viewDeploymentTargetsHealthChecksAndRollbacks")}
-        action={
-          <button className="j-btn min-h-11" disabled={waiting} onClick={() => go({})}>
-            <Icon name="rotate" size={15} />
-            {tr(page?.newer ? "latestJobs" : "refresh")}
-          </button>
-        }
-      />
-      <div className="j-card overflow-hidden" aria-busy={waiting}>
-        <div className="j-card-head">
-          <h2 ref={heading} tabIndex={-1} className="scroll-mt-24 text-sm font-semibold">
-            {tr("deploymentHistory")}
-          </h2>
-          {page && (
-            <span className="text-xs text-[var(--muted)]">
-              {page.counts.total} {tr("records")}
-            </span>
-          )}
-        </div>
-        {page?.missing && (
-          <p role="status" className="p-4 text-sm text-[var(--warn)]">
-            {tr("inboxExpired")}
-          </p>
-        )}
-        {waiting ? (
-          <p role="status" className="j-muted p-4 text-sm">
-            {tr("loadingHistory")}
-          </p>
-        ) : !page ? (
-          <Empty
-            title={tr("couldNotLoadDataTryAgain")}
-            action={
-              <button className="j-btn min-h-11" onClick={() => go({ ...query })}>
-                {tr("retry")}
-              </button>
-            }
-          />
-        ) : page.items.length ? (
-          <>
-            <div className="hidden divide-y divide-[var(--line2)] max-[821px]:block">
-              {page.items.map((item) => (
-                <a
-                  key={item.id}
-                  href={`#/deploys/${encodeURIComponent(item.id)}`}
-                  className="block p-4 text-sm hover:bg-[var(--bg2)]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <b className="truncate">
-                      {servers.find((s) => s.id === item.server_id)?.name ?? shortId(item.server_id)}
-                    </b>
-                    <Chip value={item.state} />
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted)]">
-                    <code>{item.revision.slice(0, 12)}</code>
-                    <time>{time(item.updated_at)}</time>
-                  </div>
-                </a>
-              ))}
-            </div>
-            <div className="overflow-auto max-[821px]:hidden">
-              <table className="w-full border-collapse text-sm">
-                <thead>
-                  <tr className="text-left text-xs text-[var(--faint)]">
-                    <th className="px-[18px] py-2.5">{tr("statusLabel")}</th>
-                    <th className="px-[18px] py-2.5">{tr("runLabel")}</th>
-                    <th className="px-[18px] py-2.5">{tr("revision")}</th>
-                    <th className="px-[18px] py-2.5">{tr("health")}</th>
-                    <th className="px-[18px] py-2.5">{tr("updatedLabel")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {page.items.map((item) => (
-                    <tr
-                      className="border-t hover:bg-[var(--bg2)]"
-                      style={{ borderColor: "var(--line2)" }}
-                      key={item.id}
-                    >
-                      <td className="px-[18px] py-3">
-                        <Chip value={item.state} />
-                      </td>
-                      <td className="px-[18px] py-3 font-mono text-xs">
-                        {item.run_id ? tr("runIdPrefix") + shortId(item.run_id) : "—"}
-                      </td>
-                      <td className="px-[18px] py-3 font-mono text-xs">
-                        <a className="text-[var(--brand)]" href={`#/deploys/${encodeURIComponent(item.id)}`}>
-                          {item.revision.slice(0, 12)}
-                        </a>
-                      </td>
-                      <td className="px-[18px] py-3">
-                        <Chip value={item.health} />
-                      </td>
-                      <td className="px-[18px] py-3 text-xs text-[var(--muted)]">{time(item.updated_at)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        ) : (
-          <Empty title={tr("noDeployments")} detail={tr("targetsAndHealthAppearOnceARun")} />
-        )}
-        {page && (page.newer || page.older) && (
-          <nav
-            aria-label={tr("deploymentHistory")}
-            className="j-divider flex flex-wrap justify-between gap-2 border-t p-3"
-          >
-            <button
-              className="j-btn min-h-11"
-              disabled={!page.newer}
-              onClick={() => turn({ after: page.items[0]?.id })}
-            >
-              {tr("inboxPrevious")}
-            </button>
-            <button
-              className="j-btn min-h-11"
-              disabled={!page.older}
-              onClick={() => turn({ before: page.items.at(-1)?.id })}
-            >
-              {tr("inboxNext")}
-            </button>
-          </nav>
-        )}
-      </div>
-    </>
-  );
-}
-
-function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh: () => Promise<void> }) {
-  const { tr, term } = useLanguage();
-  return (
-    <>
-      <PageHead title={tr("admin")} description={tr("instanceSummary", data.status?.version)} />
-      <div className="mb-4 grid grid-cols-4 gap-3.5 max-[820px]:grid-cols-2">
-        <Metric icon="users" value={String(data.users.length)} label={tr("users")} delta={tr("stored")} />
-        <Metric
-          icon="book"
-          value={String(data.repositories.length)}
-          label={tr("repositories")}
-          delta={tr("instance")}
-          kind="ok"
-        />
-        <Metric
-          icon="users"
-          value={String(data.organizations.length)}
-          label={tr("organizations")}
-          delta=""
-          kind="warn"
-        />
-        <Metric icon="shield" value="GPL" label={tr("license")} delta="v3-or-later" />
-      </div>
-      {data.identity?.is_superadmin && <DataDisk api={api} />}
-      {data.identity?.is_superadmin && <MemberForm api={api} refresh={refresh} />}
-      {data.identity?.is_superadmin && (
-        <div className="mb-4">
-          <PageBoundary inline>
-            <GitTokens api={api} repositories={data.repositories} identity={{ refresh }} />
-          </PageBoundary>
-        </div>
-      )}
-      {data.identity?.is_superadmin && (
-        <WorkflowValues api={api} repositories={data.repositories} organizations={data.organizations} />
-      )}
-      <div className="grid grid-cols-2 gap-4 max-[820px]:grid-cols-1">
-        <div className="j-card">
-          <CardHead title={tr("users")} />
-          <div className="p-[18px] text-sm">
-            {data.users.length ? (
-              data.users.map((user) => (
-                <div
-                  className="flex items-center gap-3 border-b py-3 last:border-0"
-                  style={{ borderColor: "var(--line2)" }}
-                  key={user.id}
-                >
-                  <span className="grid h-8 w-8 place-items-center rounded-full bg-[var(--brand-soft)] text-[var(--brand)]">
-                    <Icon name="users" size={16} />
-                  </span>
-                  <span className="flex-1">
-                    <b className="block">{user.display_name || user.username}</b>
-                    <small className="text-xs text-[var(--muted)]">
-                      @{user.username} · {term(user.kind)}
-                    </small>
-                  </span>
-                </div>
-              ))
-            ) : (
-              <Empty title={tr("noUsers")} />
-            )}
-          </div>
-        </div>
-        <PageBoundary inline>
-          <OrganizationMembers
-            api={api}
-            organizations={data.organizations}
-            refresh={refresh}
-            manage={!!data.identity?.is_superadmin}
-          />
-        </PageBoundary>
-      </div>
-      {data.identity?.is_superadmin && (
-        <PageBoundary inline>
-          <OAuthAdmin api={api} />
-        </PageBoundary>
-      )}
-    </>
-  );
 }
 
 function SettingsPage({
@@ -5186,12 +4813,15 @@ function Application() {
     );
   else if (path === "/deploys" || path.startsWith("/deploys/"))
     content = <DeploymentsPage data={data} api={api} id={path.split("/")[2]} />;
-  else if (path === "/admin")
+  else if (["/admin", "/admin/users", "/admin/usage"].includes(path))
     content =
       data.identity?.is_superadmin === false ? (
         <Empty title={tr("superAdministratorAccessRequired")} />
       ) : (
-        <AdminPage api={api} data={data} refresh={load} />
+        <>
+          <PageHead title={tr("admin")} description={tr("instanceSummary", data.status?.version)} />
+          <AdminPage key={data.identity?.user.id} path={path} api={api} data={data} refresh={load} />
+        </>
       );
   else if (path === "/settings" || path === "/login") content = settings;
   else if (path === "/setup") content = <SetupPage onToken={() => setModal("token")} />;

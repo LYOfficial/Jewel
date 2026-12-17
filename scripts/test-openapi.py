@@ -184,6 +184,99 @@ def check_creation(directory, admin, alice, actor):
     print('Repository creation: live permissions, race, audit, deferred COMMIT, copied marker, unknown files and two restarts OK')
 
 
+def check_budget(call, directory, admin, alice, model, run, extra_secrets):
+    budget = f'models/{model}/budget'
+    tokens = f'models/{model}/tokens'
+    rates = dict(input_cents_per_million=125, output_cents_per_million=500, run_max_cents=7)
+    change = dict(expected_revision='0', enabled=True, rates=rates)
+    limit = dict(run_id=run, max_cents=1)
+    for token, status in [(None, 401), (alice, 403), (fixture['STATIC'], 403)]:
+        api(budget, token=token, status=status)
+        api(budget, change, token, status, method='PUT')
+    assert call(budget) == dict(revision='0', rates=None)
+    call(tokens, limit, 400)
+    api(tokens, dict(limit, max_cent=10), admin, 422)
+    api(tokens, dict(limit, run_id='x'*4096), admin, 413)
+    api(budget, dict(change, expected_revision='x'*4096), admin, 413, method='PUT')
+    for invalid in [dict(change, rates=None), dict(change, enabled=False),
+                    dict(change, rates=dict(rates, output_cents_per_million=0, input_cents_per_million=0)),
+                    dict(change, rates=dict(rates, run_max_cents=-1)),
+                    dict(change, rates=dict(rates, input_cents_per_million=10_000_001))]:
+        api(budget, invalid, admin, 400, method='PUT')
+    api(budget, dict(change, rates=dict(rates, extra=True)), admin, 422, method='PUT')
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.executescript('''CREATE TRIGGER reject_budget BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event'='gateway.budget'
+                            BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api(budget, change, admin, 500, method='PUT')
+        assert call(budget)['revision'] == '0'
+        db.executescript('DROP TRIGGER reject_budget;')
+        saved = call(budget, change, method='PUT')
+        assert saved['rates'] == rates and call(budget) == saved
+        call(budget, dict(change, expected_revision=saved['revision']), 409, method='PUT')
+        call(tokens, dict(limit, max_cents=8), 400)
+        assert not db.execute('SELECT 1 FROM gateway_tokens').fetchall()
+        receipt = call(tokens, limit, 201, token=fixture['STATIC'])
+        extra_secrets.append(receipt['token'])
+        call(tokens + '/' + receipt['token_id'] + '/revoke', status=204, method='POST')
+        off = call(budget, dict(expected_revision=saved['revision'], enabled=False), method='PUT')
+        assert off['rates'] is None and off['revision'] not in ('0', saved['revision'])
+        call(budget, change, 409, method='PUT')
+        events = call('admin/audit/search', dict(q='gateway.budget'))['items']
+        assert [r['resource_id'] for r in events] == [model, model]
+    print('Gateway pricing: session checks, stale writes, audit rollback, token limit and revocation OK')
+
+
+def check_audit(call, directory, admin):
+    path = 'admin/audit/search'
+    api(path, {}, None, 401)
+    api(path, {}, fixture['STATIC'], 403)
+    for before in ('', '01', '-1', '0', '9223372036854775808', '+1'):
+        call(path, dict(before=before), 400)
+    for q in ('x' * 129, '\n'):
+        api(path, dict(q=q), admin, 400)
+    api(path, dict(unknown=1), admin, 422)
+    api(path, dict(q='x' * 4096), admin, 413)
+    actor = api('auth/me', token=admin)['identity']['user']['id']
+    private = secrets.token_hex(17)
+    api('audit', dict(event='spoofed.event', actor='system', id=actor, private=private), admin, 202)
+    newest = call(path, dict(q='CLIENT.SUBMITTED'))['items'][0]
+    assert newest['event'] == 'client.submitted' and newest['username'] == 'admin'
+    assert newest['actor'] == actor and newest['resource_id'] is None
+    assert all(not call(path, dict(q=q))['items'] for q in (private, 'spoofed.event', '%'))
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        for recursive in (0, 1):
+            db.execute(f'PRAGMA recursive_triggers={recursive}')
+            for sql in ("UPDATE audit_log SET event='change' WHERE id=?", 'DELETE FROM audit_log WHERE id=?',
+                        "INSERT OR REPLACE INTO audit_log(id,event) VALUES(?,'replaced')",
+                        "INSERT INTO audit_log(id,event) VALUES(?,'upsert') ON CONFLICT DO UPDATE SET event='changed'"):
+                try:
+                    db.execute(sql, (newest['id'],))
+                    raise AssertionError('mutable audit log')
+                except sqlite3.IntegrityError as err:
+                    assert 'append only' in str(err)
+        data = json.dumps(dict(kind='audit.fixture', actor=actor, pull_request_id=actor, reason=private))
+        db.executemany('INSERT INTO audit_log(event) VALUES(?)', [(data,)] * 26)
+        db.commit()
+        first = call(path, dict(q='audit.fixture'))
+        assert len(first['items']) == 25 and first['next'] == first['items'][-1]['id']
+        assert all(i['resource_id'] == actor and i['username'] == 'admin' for i in first['items'])
+        assert private not in json.dumps(first)
+        db.execute('INSERT INTO audit_log(event) VALUES(?)', (data,))
+        db.commit()
+        second = call(path, dict(q='audit.fixture', before=first['next']))
+        assert len(second['items']) == 1 and int(second['items'][0]['id']) < int(first['next'])
+        assert call(path, dict(q='AdMiN'))['items'][0]['event'] == 'audit.fixture'
+        db.executemany('INSERT INTO audit_log(event) VALUES(?)', [('legacy',)] * 253 + [
+            (json.dumps(dict(event=123, actor=456, id=789)),), ('{broken',),
+            (json.dumps(dict(event='oversize.event', payload='x' * 65536)),)])
+        db.commit()
+        assert all(i['event'] == 'unclassified' and not i['actor'] for i in call(path, {})['items'])
+        gap = call(path, dict(q='audit.fixture'))
+        assert gap['items'] == [] and gap['next']
+        assert len(call(path, dict(q='audit.fixture', before=gap['next']))['items']) == 25
+    print('Audit: immutable rows, live roles, metadata only, client isolation, legacy data and bounded cursor OK')
+
+
 def exercise(spec, directory, admin, extra_secrets):
     api('openapi.json', status=401)
     assert api('openapi.json', token=admin) == spec
@@ -237,6 +330,12 @@ def exercise(spec, directory, admin, extra_secrets):
     alice_password = secrets.token_hex(20)
     call('auth/change-password', dict(username='alice', password=alice_password), token=alice)
     assert api('openapi.json', token=alice) == spec
+    api('admin/audit/search', {}, alice, 403)
+    for token, status in ((None, 401), (alice, 403), (fixture['STATIC'], 403)):
+        api('admin/usage', token=token, status=status)
+    empty = call('admin/usage')
+    assert len(empty['days']) == 30 and not any(day['requests'] for day in empty['days'])
+    assert not empty['models'] and not empty['repositories']
     identity = dict(username='author', display_name='Author')
     call('users', identity, 201)
     call('users', identity)
@@ -400,6 +499,19 @@ def exercise(spec, directory, admin, extra_secrets):
     call('runs')
     call('runs/' + run['id'])
     call('runs/' + run['id'] + '/models')
+    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
+    check_budget(call, directory, admin, fresh, model, run['id'], extra_secrets)
+    token_id = call(f'models/{model}/tokens', dict(run_id=run['id']), 201)['token_id']
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.executemany('''INSERT INTO gateway_usage(id,token_id,model_id,run_id,created_at,input_tokens,output_tokens)
+            VALUES(?,?,?,?,datetime('now',?),?,?)''', [(str(i), token_id, model, run['id'], date, n, n+1)
+            for i, (date, n) in enumerate([('-30 days', 100), ('-29 days', 10), ('-1 minute', 20), ('+1 day', 50)])])
+    report = call('admin/usage')
+    assert len(report['days']) == len({d['label'] for d in report['days']}) == 30
+    assert report['days'][0]['input_tokens'] == 10
+    assert sum(day['output_tokens'] for day in report['days']) == 32
+    for group, label in [('models', 'local'), ('repositories', 'admin/demo')]:
+        assert report[group] == [dict(label=label, requests=2, input_tokens=30, output_tokens=32)]
     result, = call(hooks)['items']
     assert result['id'] == hook['id'] and result['host'] == 'hooks.invalid'
     assert set(result['events']) == set(subscription['events']) and not result['paused']
@@ -476,9 +588,9 @@ def exercise(spec, directory, admin, extra_secrets):
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])
             assert schema.is_valid({}) and not schema.is_valid(None)
-    assert len(seen) == len(routes), {op['operationId'] for op in routes.values()} - seen
-    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
     check_creation(directory, admin, fresh, invite['user']['id'])
+    check_audit(call, directory, admin)
+    assert len(seen) == len(routes), {op['operationId'] for op in routes.values()} - seen
     print(f"OpenAPI {spec['openapi']}: {len(spec['paths'])} paths, {len(seen)} live operations, "
           f"{len(spec['components']['schemas'])} schemas; CLI/HTTP, roles, body limits and revisions OK")
 

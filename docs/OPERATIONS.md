@@ -336,9 +336,39 @@ comes online. The worker stores no repository data, API responses or
 application bundles in Cache Storage. It does not queue edits or handle
 OAuth callbacks, query URLs, or server-generated error responses.
 
+## Administration reports
+
+Sign in as a human superadmin and open **Admin → Audit log** (`/#/admin`).
+Search for an event code, actor, current login or resource UUID. Select an
+event to expand the timestamp and full identifiers. A search checks one
+batch at a time: continue with **Next** even if the current batch has no
+matches. **Refresh** starts at the newest entries with the submitted filter.
+Clear the search box and submit to see all events. Search terms stay out
+of the URL. Only metadata is available; client submissions cannot supply
+the top-level event code or actor.
+
+SQLite triggers reject edits, deletions, replacements and out-of-order
+inserts into `audit_log`. This protects normal SQL writes, not an attacker
+who can replace the database or drop its triggers. Keep protected offline
+backups and monitor data volume growth. There is no automatic audit expiry.
+
+**Admin → Usage** (`/#/admin/usage`) shows the last 30 UTC calendar days.
+Select a bar or use the arrow keys, Home and End for daily details. The
+rankings show the ten busiest repositories and model profiles by tokens.
+Totals include outstanding gateway reservations. They are not invoices;
+separate model evaluations have their own usage reports.
+
+### Model spending limits
+
+In **Models → Model spending limit** (`/#/models`), a human superadmin can enable a separate spending limit per Run for each model profile. Enter both prices in US cents per million tokens and the cap in US cents. Settings are off on upgrade. Use a cap of **zero** to block new gateway calls; disabling the setting removes the shared cap. Probes, evaluations and requests already sent are unaffected. Refresh after a concurrent edit or unconfirmed save. Search the audit log for `gateway.budget` to identify changes.
+
+On the next request the shared balance includes all earlier attempts and pending reservations at current prices, including usage before the policy was enabled. A token-specific cap stays at its original prices. Missing provider usage keeps the reservation. A large request may be refused even when the eventual token count would be lower. See [Gateway spending limits](API.md#gateway-spending-limits) for accounting rules. Use provider-side quotas for an invoice ceiling.
+
+`jewel_gateway_retries_total` counts extra chat attempts observed by the running process, including failures before response headers. Compare its rate with `jewel_gateway_response_headers_seconds_count`. A sustained increase can indicate provider overload or connection trouble. The durable usage page counts attempts, including rejected ones. A one-request-per-minute credential (including the independent reviewer) cannot make a second attempt during backoff. Probes and independent evaluations do not use chat retries.
+
 ## Organization membership
 
-In **Administration → Organizations**, a signed-in human superadmin can create an organization, open **Manage members**, select an existing login and confirm a role change. The role covers **all** current and future repositories whose owner equals the organization slug. Guests and reporters can read code; developers and maintainers can also push to unprotected branches. Owners can also import repositories. Only instance superadmins manage membership. These roles do not grant access to personal tasks, discussions, models or servers.
+In **Admin → Users and organizations**, a signed-in human superadmin can create an organization, open **Manage members**, select an existing login and confirm a role change. The role covers **all** current and future repositories whose owner equals the organization slug. Guests and reporters can read code; developers and maintainers can also push to unprotected branches. Owners can also import repositories. Only instance superadmins manage membership. These roles do not grant access to personal tasks, discussions, models or servers.
 
 Select **Remove** to end membership. Signed-in users keep baseline read access to public and internal repositories. Existing Git tokens stay scoped to their repository and are checked against current permissions; restoring access can make an unexpired token usable again. Revoke the token separately if needed. After a conflict or a lost response, refresh the roster and check the current role before retrying.
 
@@ -476,7 +506,7 @@ password revokes all its personal Git tokens.
 
 ## External agent Git tokens
 
-In **Administration → External agent Git tokens**, a human superadmin can
+In **Admin → Users and organizations → External agent Git tokens**, a human superadmin can
 choose a repository, a non-interactive agent username (3–40 characters), a
 scope (1–40) and a lifetime of 1–30 days (default 7). Both names must start
 with a lowercase ASCII letter and contain only lowercase letters, digits and
@@ -659,7 +689,7 @@ independent of this cleanup.
 
 Configure `JEWEL_MASTER_KEY` and set `JEWEL_PUBLIC_BASE_URL` to the exact HTTPS
 origin used by browsers (HTTP is allowed on `127.0.0.1` and `[::1]` for local
-testing). Use **管理 → 第三方登录** to copy `/oauth/github/callback` or
+testing). Use **管理 → 用户与组织 → 第三方登录** to copy `/oauth/github/callback` or
 `/oauth/gitee/callback` with that origin, register an OAuth app, then save its
 client ID and secret. Forward callback requests to Jewel without logging query
 strings. The callback must return to the initiating tab within ten minutes.
@@ -844,7 +874,7 @@ loopback publications to adjacent hosts. See [Docker port publishing](https://do
 
 ## Grant access to a server
 
-In **Admin**, create a member and deliver the displayed initial password privately.
+In **Admin → Users and organizations**, create a member and deliver the displayed initial password privately.
 After the member changes it, they can use their personal namespace. On a server
 card open **Permissions**, select the account, choose independent rights and save.
 Managers can install the node and delegate rights to non-managers. Operators can

@@ -87,6 +87,18 @@ export function Field({ label, children, full = false }: { label: string; childr
   );
 }
 
+export function PageHead({ title, description, action }: { title: string; description?: string; action?: ReactNode }) {
+  return (
+    <div className="mb-[18px] flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <h1 className="text-[25px] font-bold tracking-tight max-[820px]:text-[23px]">{title}</h1>
+        {description && <p className="mt-0.5 text-sm text-[var(--muted)]">{description}</p>}
+      </div>
+      {action}
+    </div>
+  );
+}
+
 export function CardHead({
   icon,
   title,

@@ -4,23 +4,29 @@ import { ApiError, asError, useErrorText } from "../i18n";
 import type { Api } from "./JewelApp";
 
 export type Resource<T> = { value?: T; error?: string; status?: number };
-export function useResource<T>(api: Api, url: string | undefined, revision?: string | number): Resource<T> {
+export function useResource<T>(
+  api: Api,
+  url: string | undefined,
+  revision?: string | number,
+  timeoutMs?: number,
+): Resource<T> {
   const errorText = useErrorText();
   const [snapshot, setSnapshot] = useState<{ key: string; value?: T; error?: Error }>({ key: "" });
   const key = JSON.stringify([url, revision]);
   useEffect(() => {
     if (!url) return;
     const controller = new AbortController();
-    const { signal } = controller;
+    const signal = timeoutMs ? AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]) : controller.signal;
     void api<T>(url, { signal })
       .then((value) => {
-        if (!signal.aborted) setSnapshot({ key, value });
+        signal.throwIfAborted();
+        setSnapshot({ key, value });
       })
       .catch((reason) => {
-        if (!signal.aborted) setSnapshot({ key, error: asError(reason) });
+        if (!controller.signal.aborted) setSnapshot({ key, error: asError(reason) });
       });
     return () => controller.abort();
-  }, [api, key, url]);
+  }, [api, key, url, timeoutMs]);
   if (snapshot.key !== key) return {};
   return snapshot.error
     ? {

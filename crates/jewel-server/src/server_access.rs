@@ -14,6 +14,83 @@ pub(super) fn admin<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a st
         .ok_or_else(|| store_error(StoreError::Forbidden))
 }
 
+/// Search audit metadata as a human superadmin. At most 25 results per 256 scanned rows.
+#[utoipa::path(post, path = "/api/v1/admin/audit/search", tag = "Administration",
+    request_body = jewel_store::AuditSearch,
+    responses((status = 200, body = jewel_store::AuditPage),
+              (status = 400, description = "Invalid cursor or search text"),
+              (status = 413, description = "Body exceeds 4096 bytes"),
+              (status = 422, description = "Invalid request fields")))]
+pub(super) async fn search_audit(
+    State(store): State<Store>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(request): Json<jewel_store::AuditSearch>,
+) -> Result<Json<jewel_store::AuditPage>, Response> {
+    store
+        .search_audit(admin(&auth, &headers)?, request)
+        .await
+        .map(Json)
+        .map_err(store_error)
+}
+
+/// Last 30 UTC days of gateway usage and top ten repositories and models by token count.
+#[utoipa::path(get, path = "/api/v1/admin/usage", tag = "Administration",
+    responses((status = 200, body = jewel_store::UsageReport)))]
+pub(super) async fn admin_usage(
+    State(store): State<Store>,
+    auth: Session,
+    headers: HeaderMap,
+) -> Result<Json<jewel_store::UsageReport>, Response> {
+    store
+        .admin_usage(admin(&auth, &headers)?)
+        .await
+        .map(Json)
+        .map_err(store_error)
+}
+
+/// Read the current per-Run model spending policy as a human superadmin.
+#[utoipa::path(get, path = "/api/v1/models/{id}/budget", tag = "Administration",
+    responses((status = 200, body = jewel_store::GatewayBudget), (status = 404, description = "Unknown model")))]
+pub(super) async fn gateway_budget(
+    State(store): State<Store>,
+    Path(model): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+) -> Result<Json<jewel_store::GatewayBudget>, Response> {
+    store
+        .gateway_budget(admin(&auth, &headers)?, &model)
+        .await
+        .map(Json)
+        .map_err(store_error)
+}
+
+/// Update the shared Run cap. The current rates apply to prior and reserved tokens on the next call.
+#[utoipa::path(put, path = "/api/v1/models/{id}/budget", tag = "Administration", request_body = jewel_store::GatewayBudgetChange,
+    responses((status = 200, body = jewel_store::GatewayBudget), (status = 400, description = "Invalid rates or budget"),
+        (status = 404, description = "Unknown model"), (status = 409, description = "gateway_budget_changed"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid request fields")))]
+pub(super) async fn set_gateway_budget(
+    State(store): State<Store>,
+    Path(model): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::GatewayBudgetChange>,
+) -> Result<Json<jewel_store::GatewayBudget>, Response> {
+    store
+        .set_gateway_budget(admin(&auth, &headers)?, &model, change)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"gateway_budget_changed"})),
+            )
+                .into_response(),
+            other => store_error(other),
+        })
+}
+
 /// List organization role candidates and their current revision as a superadmin.
 #[utoipa::path(get, path = "/api/v1/admin/organizations/{id}/members", tag = "Administration", responses((status = 200, body = jewel_store::Roster)))]
 pub(super) async fn roster(

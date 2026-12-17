@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { asError, useFeedback, useLanguage } from "../i18n";
+import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
 import { Icon } from "./Icon";
+import type { DataState } from "./JewelApp";
+import GatewayBudget from "./GatewayBudget";
 
 type Plan = {
   available: string[];
@@ -142,7 +144,108 @@ type Props = {
   reload: () => Promise<void>;
   time: (date: string) => string;
 };
-export function HarnessPanel({ model, admin, available, api, reload, time, setup }: Props) {
+type ModelProbeResult = {
+  result: string;
+  status?: number;
+  elapsed_ms: number;
+  usage?: { input_tokens: number; output_tokens: number };
+};
+function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
+  const { tr } = useLanguage();
+  const [result, setResult] = useState<ModelProbeResult>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useFeedback();
+  async function probe() {
+    if (busy) return;
+    setBusy(true);
+    setResult(undefined);
+    setError("");
+    try {
+      setResult(await api<ModelProbeResult>(`${base}/probe`, { method: "POST" }));
+    } catch (e) {
+      setError(e instanceof ApiError && e.status === 429 ? "tooManyTestsTryAgainInSeconds" : asError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const messages: Record<string, string> = {
+    tool_call: tr("connectedValidToolCallReceived"),
+    text_only: tr("connectedTextOnly"),
+    truncated: tr("outputLimitReachedToolCallUnconfirmed"),
+    rejected: tr("providerRejected", result?.status),
+    invalid_response: tr("noValidToolCallOrTextReceived"),
+    unavailable: tr("cannotReachTheModelServiceCheckThe"),
+    timeout: tr("noResponseWithinSeconds"),
+    oversized: tr("responseExceedsKib"),
+  };
+  return (
+    <div className="space-y-2 text-xs text-[var(--muted)]">
+      <button className="j-btn j-btn-sm w-full" disabled={busy} onClick={probe}>
+        {busy ? tr("testing") : tr("testConnectionAndToolCalls")}
+      </button>
+      <p>{tr("sendsOneFixedRequestWithUpTo")}</p>
+      <div role="status" aria-live="polite">
+        {error && <p className="text-[var(--bad)]">{error}</p>}
+        {result && (
+          <>
+            <p className={result.result === "tool_call" ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
+              {messages[result.result] ?? tr("unknownResponse")}
+            </p>
+            <p>
+              {result.elapsed_ms} {tr("ms")}
+              {result.usage && tr("tokenUsage", result.usage.input_tokens, result.usage.output_tokens)}
+            </p>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function ModelCards({
+  data,
+  setup,
+  ...props
+}: Pick<Props, "available" | "api" | "reload"> & { data: DataState; setup?: string }) {
+  const { tr, term, time } = useLanguage();
+  const admin = !!data.identity?.is_superadmin;
+  const manage = !data.identity || admin;
+  return [...data.models]
+    .sort((a, b) => Number(b.id === setup) - Number(a.id === setup))
+    .map((model) => {
+      const adapted = model.adaptation_status === "adapted";
+      const retest = model.adaptation_status === "needs_retest";
+      const lines = [
+        [tr("model"), model.model],
+        [tr("scope"), term(model.scope)],
+        [tr("protocol"), term(model.protocol)],
+        ["Harness", model.harness],
+      ];
+      if (manage) lines.push([tr("key"), `•••• ${model.api_key_last4 || tr("notSet")}`]);
+      return (
+        <div className="j-card flex min-w-0 flex-col gap-3 p-4 [overflow-wrap:anywhere]" key={model.id}>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="flex min-w-0 items-center gap-2 text-[15px] font-bold">
+              <Icon name="cpu" size={18} />
+              {model.name}
+            </h2>
+            <span className={`j-chip shrink-0 j-chip-${adapted ? "ok" : retest ? "warn" : "run"}`}>
+              {tr(adapted ? "evaluated" : retest ? "retestNeeded" : "notEvaluated")}
+            </span>
+          </div>
+          {lines.map(([label, value]) => (
+            <div className="model-line flex justify-between text-xs" key={label}>
+              <span className="text-[var(--muted)]">{label}</span>
+              <b>{value}</b>
+            </div>
+          ))}
+          {manage && <HarnessPanel {...props} setup={setup === model.id} model={model} admin={admin} time={time} />}
+        </div>
+      );
+    });
+}
+
+function HarnessPanel({ model, admin, available, api, reload, time, setup }: Props) {
   const { tr } = useLanguage();
   const base = `/api/v1/models/${encodeURIComponent(model.id)}`;
   const [reports, setReports] = useState<Report[]>([]);
@@ -232,6 +335,8 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
   const over = estimate > Number(cap);
   return (
     <div className="flex flex-col gap-2 text-xs">
+      {admin && <ModelProbe api={api} base={base} />}
+      {admin && <GatewayBudget api={api} url={`${base}/budget`} />}
       {setup && !latest && (
         <p className="font-semibold text-[var(--brand)]">{tr("modelSavedStepChooseAnEvaluationPlan")}</p>
       )}

@@ -1358,6 +1358,8 @@ struct RepositoryCommitRequest {
 #[derive(Debug, Deserialize)]
 struct RepositoryFileChange {
     path: String,
+    // A missing field is a malformed edit, not a request to delete a file.
+    #[serde(deserialize_with = "Option::deserialize")]
     content: Option<String>,
     #[serde(default)]
     create_only: bool,
@@ -1777,20 +1779,30 @@ fn commit_response(
                 Err(error) => return git_edit_error(error),
             };
             let mut remaining = 4 * 1024 * 1024;
-            let items = changes
-                .iter()
-                .map(|change| {
-                    if create_only.contains(&change.path) && jewel_git::check_new_file(path, &current_head, &change.path).is_ok() {
-                        return json!({"path":change.path,"content":null,"mode":null,"missing":true});
-                    }
-                    let (mode, content) =
-                        read_edit_snapshot(path, &current_head, &change.path, remaining)
-                            .ok()
-                            .unzip();
-                    remaining -= content.as_ref().map_or(0, String::len);
-                    json!({"path": change.path, "content": content, "mode": mode})
-                })
-                .collect::<Vec<_>>();
+            let mut snapshot = |file: &str| {
+                let (mode, content) = read_edit_snapshot(path, &current_head, file, remaining)
+                    .ok()
+                    .unzip();
+                remaining -= content.as_ref().map_or(0, String::len);
+                json!({"path": file, "content": content, "mode": mode})
+            };
+            let mut items = Vec::with_capacity(changes.len());
+            for change in &changes {
+                // A free destination is not evidence that the original file
+                // survived. Pin both checks to the same tree and byte budget.
+                let previous = change.previous_path.as_deref().map(&mut snapshot);
+                let mut item = if (previous.is_some() || create_only.contains(&change.path))
+                    && jewel_git::check_new_file(path, &current_head, &change.path).is_ok()
+                {
+                    json!({"path":change.path,"content":null,"mode":null,"missing":true})
+                } else {
+                    snapshot(&change.path)
+                };
+                if let Some(source) = previous {
+                    item["previous"] = source;
+                }
+                items.push(item);
+            }
             // A stale base skips the publication callback. Check again before
             // returning file contents from the newer, possibly private tree.
             if let Err(error) = writer.recheck() {

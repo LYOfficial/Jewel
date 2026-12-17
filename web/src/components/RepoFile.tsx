@@ -13,9 +13,14 @@ export type SourceFile = Snapshot & {
   added?: boolean;
   location?: import("./CodeSearch").Location;
 };
-type Draft = SourceFile & { draft: string };
-const modifiedFile = (file: Draft) => file.added || file.draft !== file.content;
+// Keep the original path as tab identity and as the conflict comparison key.
+type Draft = SourceFile & { draft: string; destination?: string; deleting?: boolean };
+const modifiedFile = (file: Draft) => file.added || file.destination || file.deleting || file.draft !== file.content;
+const targetPath = (file: Draft) => file.destination ?? file.path;
+type SnapshotItem = { path: string; content: string | null; mode?: string; missing?: boolean; previous?: SnapshotItem };
 type Pair = { base: Draft; latest: SourceFile };
+const initialResult = ({ base, latest }: Pair) =>
+  base.destination && base.draft === base.content ? latest.content : base.draft;
 type Conflict = { pairs: Pair[]; index: number; results: string[] };
 type Props = {
   file: SourceFile;
@@ -30,7 +35,7 @@ type Props = {
   committed: string;
   toggle: () => void;
   propose?: (draft: { source: string; target?: string; title?: string; body?: string }) => void;
-  saved: (branch: string, file: SourceFile, created: boolean) => void;
+  saved: (branch: string, file: SourceFile | null, commit: string) => void;
 };
 
 function Compare({
@@ -58,11 +63,14 @@ function Compare({
   const result = results[index];
   const setResult = (value: string) =>
     change({ ...conflict, results: results.map((s, i) => (i === index ? value : s)) });
-  const unchanged = pairs.every((pair, i) => !pair.latest.added && pair.latest.content === results[i]);
+  const [confirmed, setConfirmed] = useState(new Set<string>());
+  const unchanged = pairs.every(
+    ({ base, latest }, i) => !base.destination && !base.deleting && !latest.added && latest.content === results[i],
+  );
   const dismiss = () => {
     if (
       !busy &&
-      (results.every((s, i) => s === pairs[i].base.draft) || window.confirm(tr("discardUncommittedChanges")))
+      (results.every((s, i) => s === initialResult(pairs[i])) || window.confirm(tr("discardUncommittedChanges")))
     )
       close();
   };
@@ -99,6 +107,11 @@ function Compare({
         <p className="rounded-xl bg-[var(--warn-soft)] p-3 [overflow-wrap:anywhere]">
           {tr("editConflictHelp", branch, base.oid.slice(0, 8), latest.oid.slice(0, 8))}
         </p>
+        {base.destination && (
+          <code className="block break-all">
+            {path} → {base.destination}
+          </code>
+        )}
         <details>
           <summary className="cursor-pointer font-mono text-xs break-all">
             {tr("editBase")} · {base.oid.slice(0, 8)} · {path} {base.added && tr("editMissing")}
@@ -110,7 +123,11 @@ function Compare({
             <h3>
               {tr("editMine")} <code>{base.oid.slice(0, 8)}</code>
             </h3>
-            <CodeEditor compact path={path} text={mine} base={base.content} label={tr("editMine")} />
+            {base.deleting ? (
+              <p className="break-all p-3 text-[var(--bad)]">{tr("stagedDeletion", path)}</p>
+            ) : (
+              <CodeEditor compact path={path} text={mine} base={base.content} label={tr("editMine")} />
+            )}
           </section>
           <section>
             <h3>
@@ -123,16 +140,34 @@ function Compare({
             )}
           </section>
           <section>
-            <h3>{tr("editMerged")}</h3>
-            <CodeEditor
-              compact
-              path={path}
-              text={result}
-              base={latest.content}
-              label={tr("editMerged")}
-              onChange={setResult}
-              busy={busy}
-            />
+            <h3>{tr(base.deleting ? "delete" : "editMerged")}</h3>
+            {base.deleting ? (
+              <label className="flex items-start gap-2 p-3 text-[var(--bad)]">
+                <input
+                  type="checkbox"
+                  className="mt-1"
+                  disabled={busy}
+                  checked={confirmed.has(path)}
+                  onChange={(event) => {
+                    const next = new Set(confirmed);
+                    if (event.target.checked) next.add(path);
+                    else next.delete(path);
+                    setConfirmed(next);
+                  }}
+                />
+                <span className="break-all">{tr("confirmLatestDeletion", path)}</span>
+              </label>
+            ) : (
+              <CodeEditor
+                compact
+                path={path}
+                text={result}
+                base={latest.content}
+                label={tr("editMerged")}
+                onChange={setResult}
+                busy={busy}
+              />
+            )}
           </section>
         </div>
         {error && (
@@ -151,21 +186,38 @@ function Compare({
             {tr("editPrevFile")}
           </button>
         )}
-        <button className="j-btn j-btn-sm" disabled={busy || latest.added} onClick={() => setResult(latest.content)}>
-          {tr("useLatest")}
-        </button>
-        <button className="j-btn j-btn-sm" disabled={busy} onClick={() => setResult(mine)}>
-          {tr("useMine")}
-        </button>
+        {!base.deleting && (
+          <button className="j-btn j-btn-sm" disabled={busy || latest.added} onClick={() => setResult(latest.content)}>
+            {tr("useLatest")}
+          </button>
+        )}
+        {!base.deleting && (
+          <button className="j-btn j-btn-sm" disabled={busy} onClick={() => setResult(mine)}>
+            {tr("useMine")}
+          </button>
+        )}
         {index + 1 < pairs.length ? (
-          <button className="j-btn j-btn-sm j-btn-primary" onClick={() => change({ ...conflict, index: index + 1 })}>
+          <button
+            className="j-btn j-btn-sm j-btn-primary"
+            disabled={busy || (base.deleting && !confirmed.has(path))}
+            onClick={() => change({ ...conflict, index: index + 1 })}
+          >
             {tr("editNextFile")}
           </button>
         ) : (
           <button
             className="j-btn j-btn-sm j-btn-primary"
-            disabled={busy}
-            onClick={() => submit(pairs.map(({ latest }, i) => ({ ...latest, draft: results[i] })))}
+            disabled={busy || pairs.some(({ base }) => base.deleting && !confirmed.has(base.path))}
+            onClick={() =>
+              submit(
+                pairs.map(({ base, latest }, i) => ({
+                  ...latest,
+                  destination: base.destination,
+                  deleting: base.deleting,
+                  draft: results[i],
+                })),
+              )
+            }
           >
             {busy ? tr("committing") : unchanged ? tr("adoptLatest") : tr("submitMerged")}
           </button>
@@ -226,20 +278,23 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   const [review, setReview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [opening, setOpening] = useState("");
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState<"new" | "rename">();
   const [collision, setCollision] = useState<{ path: string; head: string }>();
   const pending = useRef<AbortController | null>(null);
   const [conflict, setConflict] = useState<Conflict>();
   const [tabs, setTabs] = useState<Draft[]>([{ ...file, draft: file.content }]);
   const [selected, select] = useState(file.path);
   const current = tabs.find((t) => t.path === selected)!;
+  const blocked = collision && tabs.find((t) => t.path === collision.path);
+  const renaming = adding === "rename" ? (blocked ?? current) : undefined;
   const changed = tabs.filter(modifiedFile);
   const dirty = new Set(changed.map((t) => t.path));
+  const treePaths = new Set([...dirty, ...changed.map(targetPath)]);
   const [preview, setPreview] = useState(false);
   const activeTab = useRef<HTMLButtonElement>(null);
   const focusTab = useRef(false);
   const [stats, setStats] = useState(new Map<string, { added: number; removed: number; precise: boolean }>());
-  const counts = changed.map((t) => stats.get(t.path));
+  const counts = changed.map((t) => (t.deleting ? undefined : stats.get(t.path)));
   const modified = !!(changed.length || message || details);
   useEffect(() => () => pending.current?.abort(), []);
   useLayoutEffect(() => {
@@ -269,6 +324,11 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   function cancel() {
     if (!busy && (!modified || window.confirm(tr("discardUncommittedChanges")))) toggle();
   }
+  function stage(tab: Draft, destination?: string, deleting = false) {
+    setTabs((prev) => prev.map((t) => (t.path === tab.path ? { ...t, destination, deleting } : t)));
+    if (collision?.path === tab.path) setCollision(undefined);
+    activate(tab.path);
+  }
   function activate(path: string) {
     pending.current?.abort();
     setOpening("");
@@ -277,8 +337,9 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
     setError("");
   }
   async function open(path: string, mode: string) {
-    if (tabs.some((t) => t.path === path)) {
-      activate(path);
+    const existing = tabs.find((t) => t.path === path || t.destination === path);
+    if (existing) {
+      activate(existing.path);
       return;
     }
     if (tabs.length >= 12) {
@@ -324,10 +385,12 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
     if (busy || !message.trim()) return;
     setError("");
     const edits = batch.filter(modifiedFile);
-    const focus = edits.find((t) => t.path === selected) ?? edits[0] ?? batch[0];
-    const view = { path: focus.path, mode: focus.mode, oid: focus.oid, content: focus.draft };
+    const focus = edits.find((t) => !t.deleting && t.path === selected) ?? edits.find((t) => !t.deleting) ?? batch[0];
+    const view = focus.deleting
+      ? null
+      : { path: targetPath(focus), mode: focus.mode, oid: focus.oid, content: focus.draft };
     if (!edits.length) {
-      saved(branch, view, false);
+      saved(branch, view, "");
       return;
     }
     const target = create ? topic.trim() : branch;
@@ -341,7 +404,12 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
       create_from: create ? branch : undefined,
       expected_head: focus.oid,
       message: message.trim() + (details.trim() ? "\n\n" + details.trim() : ""),
-      changes: edits.map(({ path, draft, added }) => ({ path, content: draft, create_only: added })),
+      changes: edits.map((t) => ({
+        path: targetPath(t),
+        previous_path: t.destination ? t.path : undefined,
+        content: t.deleting ? null : t.draft,
+        create_only: t.added,
+      })),
     });
     if (new Blob([body]).size > 2 * 1024 * 1024) {
       setError("editTooLarge");
@@ -353,7 +421,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
         method: "POST",
         body,
       });
-      saved(result.branch, { ...view, oid: result.commit_id }, true);
+      saved(result.branch, view && { ...view, oid: result.commit_id }, result.commit_id);
       if (create && review && propose)
         propose({
           source: result.branch,
@@ -367,7 +435,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
       } else if (e instanceof ApiError && e.status === 409 && e.code === "branch changed while editing") {
         const snapshot = e.details as {
           current_head?: string;
-          items?: { path: string; content: string | null; mode?: string; missing?: boolean }[];
+          items?: SnapshotItem[];
         };
         const pairs: Pair[] = [];
         // Preserve manual resolutions even if a second push occupied a new path.
@@ -376,7 +444,12 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
           setTabs((prev) => prev.map((t) => ({ ...t, draft: resolved.get(t.path) ?? t.draft })));
         }
         for (const base of edits) {
-          const item = snapshot.items?.find((i) => i.path === base.path);
+          const target = snapshot.items?.find((i) => i.path === targetPath(base));
+          const item = base.destination ? target?.previous : target;
+          if (base.destination && (item?.path !== base.path || !item.mode)) {
+            setError("theBranchChangedSaveYourDraftAnd");
+            return;
+          }
           if (base.added && snapshot.current_head && item?.missing === true && item.content === null) {
             pairs.push({
               base,
@@ -384,7 +457,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
             });
             continue;
           }
-          if (base.added) {
+          if (base.added || (base.destination && target?.missing !== true)) {
             if (!snapshot.current_head || !item) {
               setError("theBranchChangedSaveYourDraftAnd");
               return;
@@ -412,7 +485,11 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
             },
           });
         }
-        setConflict({ pairs, index: 0, results: pairs.map((p) => p.base.draft) });
+        setConflict({
+          pairs,
+          index: 0,
+          results: pairs.map(initialResult),
+        });
       } else if (create && e instanceof ApiError && e.status === 409 && e.code === "compare-and-swap update rejected") {
         setError("editChooseBranch");
       } else setError(asError(e));
@@ -423,7 +500,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   return (
     <>
       <div className="j-ed-heading mb-3 flex flex-wrap items-center gap-3">
-        <h2 className="mr-auto font-mono text-lg font-semibold break-all">{selected}</h2>
+        <h2 className="mr-auto font-mono text-lg font-semibold break-all">{targetPath(current)}</h2>
         {current.added && <span className="j-chip j-chip-ok">{tr("newFile")}</span>}
         {!editable(current) && <span className="j-chip">{tr("readOnly")}</span>}
         <code className="j-muted text-xs break-all">
@@ -442,7 +519,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
             className="j-btn mb-2 w-full"
             aria-haspopup="dialog"
             disabled={busy || !!opening || !!collision || tabs.length >= 12}
-            onClick={() => setAdding(true)}
+            onClick={() => setAdding("new")}
           >
             <Icon name="plus" size={15} />
             {tr("newFile")}
@@ -452,9 +529,10 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
             url={url}
             oid={file.oid}
             initial={file.path}
-            selected={selected}
-            dirty={dirty}
-            overlay={tabs.some((t) => t.added)}
+            selected={targetPath(current)}
+            dirty={treePaths}
+            overlay={tabs.some((t) => t.added || t.destination)}
+            removed={new Set(tabs.filter((t) => t.deleting || t.destination).map((t) => t.path))}
             open={open}
             disabled={busy}
           />
@@ -465,19 +543,26 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
             url={url}
             branch={branch}
             head={collision?.head ?? file.oid}
-            rename={collision?.path}
+            rename={renaming && targetPath(renaming)}
+            existing={!!renaming && !renaming.added}
             directory={selected.split("/").slice(0, -1).join("/")}
-            paths={tabs.filter((t) => t.path !== collision?.path).map((t) => t.path)}
-            close={() => setAdding(false)}
+            paths={tabs.flatMap((t) =>
+              t === renaming && t.added ? [] : [t.path, ...(t.destination && t !== renaming ? [t.destination] : [])],
+            )}
+            close={() => setAdding(undefined)}
             open={(path) => {
-              setAdding(false);
-              if (collision) {
+              setAdding(undefined);
+              if (renaming && !renaming.added) {
+                stage(renaming, path);
+                return;
+              }
+              if (renaming) {
                 // The latest head is for path validation only. Keep the original
                 // base for the whole batch so the next save still requests review.
-                setTabs((prev) => prev.map((t) => (t.path === collision.path ? { ...t, path } : t)));
+                setTabs((prev) => prev.map((t) => (t.path === renaming.path ? { ...t, path } : t)));
                 setStats((prev) => {
                   const next = new Map(prev);
-                  next.delete(collision.path);
+                  next.delete(renaming.path);
                   return next;
                 });
                 setCollision(undefined);
@@ -500,8 +585,8 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
                   ref={tab.path === selected ? activeTab : undefined}
                   role="tab"
                   aria-selected={tab.path === selected}
-                  aria-label={tab.path}
-                  title={tab.path}
+                  aria-label={targetPath(tab)}
+                  title={targetPath(tab)}
                   disabled={busy}
                   tabIndex={tab.path === selected ? 0 : -1}
                   onClick={() => activate(tab.path)}
@@ -520,22 +605,69 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
                     activate(tabs[next].path);
                   }}
                 >
-                  <span className="truncate">{tab.path.split("/").pop()}</span>
+                  <span className={tab.deleting ? "truncate line-through" : "truncate"}>
+                    {targetPath(tab).split("/").pop()}
+                  </span>
                   {dirty.has(tab.path) && <i className="j-ed-mod" title={tr("editModified")} />}
                 </button>
-                <button disabled={busy} aria-label={tr("editCloseFile", tab.path)} onClick={() => closeTab(tab, i)}>
+                <button
+                  disabled={busy}
+                  aria-label={tr("editCloseFile", targetPath(tab))}
+                  onClick={() => closeTab(tab, i)}
+                >
                   <Icon name="x" size={13} />
                 </button>
               </div>
             ))}
           </div>
+          {!current.added && writable && editable(current) && (
+            <div className="flex flex-wrap items-center gap-2 border-b border-[var(--line2)] p-2 text-xs">
+              {(current.destination || current.deleting) && (
+                <span role="status" className="mr-auto break-all">
+                  {current.deleting ? tr("stagedDeletion", selected) : `${selected} → ${current.destination}`}
+                </span>
+              )}
+              {!current.deleting && !collision && (
+                <button
+                  className="j-btn j-btn-sm"
+                  aria-haspopup="dialog"
+                  disabled={busy || !!opening}
+                  onClick={() => setAdding("rename")}
+                >
+                  {tr("renameFile")}
+                </button>
+              )}
+              {current.destination || current.deleting ? (
+                <button className="j-btn j-btn-sm" disabled={busy || !!opening} onClick={() => stage(current)}>
+                  <Icon name="rotate" size={14} />
+                  {tr(current.destination ? "undoRename" : "undoDeletion")}
+                </button>
+              ) : (
+                <button
+                  className="j-btn j-btn-sm"
+                  style={{ color: "var(--bad)" }}
+                  disabled={busy || !!opening || !!collision}
+                  onClick={() => {
+                    if (window.confirm(tr("stageDeletion", selected))) stage(current, undefined, true);
+                  }}
+                >
+                  {tr("delete")}
+                </button>
+              )}
+            </div>
+          )}
           {opening && (
             <p role="status" className="j-muted p-2 text-xs">
               {tr("loadingDetails")} {opening}
             </p>
           )}
           {tabs.map((tab) => (
-            <div key={tab.path} role="tabpanel" aria-label={tab.path} hidden={selected !== tab.path || preview}>
+            <div
+              key={tab.path}
+              role="tabpanel"
+              aria-label={targetPath(tab)}
+              hidden={selected !== tab.path || preview || tab.deleting}
+            >
               <CodeEditor
                 path={tab.path}
                 autoFocus={tab.added}
@@ -543,7 +675,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
                 text={tab.draft}
                 base={tab.content}
                 label={editable(tab) ? tr("editFileContents") : tab.path}
-                busy={busy}
+                busy={busy || tab.deleting}
                 onStats={(value) => setStats((prev) => new Map(prev).set(tab.path, value))}
                 onChange={
                   editable(tab)
@@ -553,26 +685,28 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
               />
             </div>
           ))}
-          {preview && (
+          {(preview || current.deleting) && (
             <CodeEditor
               key={selected}
               preview
-              path={selected}
-              text={current.draft}
+              path={targetPath(current)}
+              text={current.deleting ? "" : current.draft}
               base={current.content}
               label={tr("editPreview")}
             />
           )}
           <div className="flex items-center justify-between gap-2 border-t border-[var(--line2)] p-2 text-xs">
-            <button
-              className="j-btn j-btn-sm"
-              aria-pressed={preview}
-              disabled={!dirty.has(selected)}
-              onClick={() => setPreview(!preview)}
-            >
-              <Icon name="eye" size={15} />
-              {preview ? tr("editBack") : tr("editPreview")}
-            </button>
+            {!current.deleting && (
+              <button
+                className="j-btn j-btn-sm"
+                aria-pressed={preview}
+                disabled={!dirty.has(selected)}
+                onClick={() => setPreview(!preview)}
+              >
+                <Icon name="eye" size={15} />
+                {preview ? tr("editBack") : tr("editPreview")}
+              </button>
+            )}
             <span className="j-muted">
               {tr("editCount", changed.length)}{" "}
               {counts.every(Boolean) && (
@@ -647,11 +781,17 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
                 {tr("editPropose")}
               </label>
             )}
-            {changed.length > 1 && (
+            {(changed.length > 1 || changed.some((t) => t.destination || t.deleting)) && (
               <ul className="j-ed-changes">
                 {changed.map((t) => (
                   <li key={t.path}>
-                    <button onClick={() => activate(t.path)}>{t.path}</button>
+                    <button onClick={() => activate(t.path)}>
+                      {t.deleting
+                        ? tr("stagedDeletion", t.path)
+                        : t.destination
+                          ? `${t.path} → ${t.destination}`
+                          : t.path}
+                    </button>
                   </li>
                 ))}
               </ul>
@@ -661,18 +801,18 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
                 {error}
               </p>
             )}
-            {collision && (
+            {blocked && (
               <div className="space-y-2 rounded-lg bg-[var(--warn-soft)] p-3">
                 <p role="alert" className="break-all">
-                  {tr("draftCollision", collision.path)}
+                  {tr("draftCollision", targetPath(blocked))}
                 </p>
                 <button
                   className="j-btn w-full"
                   aria-haspopup="dialog"
                   disabled={!!opening}
-                  onClick={() => setAdding(true)}
+                  onClick={() => setAdding("rename")}
                 >
-                  {tr("renameDraft")}
+                  {tr(blocked.added ? "renameDraft" : "renameFile")}
                 </button>
               </div>
             )}

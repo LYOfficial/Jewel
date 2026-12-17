@@ -2952,6 +2952,11 @@ function RepoCode({
                 );
               })}
             </div>
+            {!file && committed && (
+              <p role="status" className="mb-3 text-sm break-all text-[var(--ok)]">
+                {tr("committed")} {committed.slice(0, 8)} {tr("to")} {refName}
+              </p>
+            )}
             <div className="j-card mb-4 overflow-hidden">
               {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
               {loading ? (
@@ -3005,12 +3010,12 @@ function RepoCode({
                 if (file.added) setFile(null);
                 setEditing(!editing);
               }}
-              saved={(branch, updated, created) => {
+              saved={(branch, updated, commit) => {
                 setRefName(branch);
                 setFile(updated);
-                setCurrentPath(updated.path.split("/").slice(0, -1).join("/"));
+                setCurrentPath(updated?.path.split("/").slice(0, -1).join("/") ?? "");
                 setEditing(false);
-                setCommitted(created ? updated.oid : "");
+                setCommitted(commit);
                 refresh((n) => n + 1);
               }}
             />

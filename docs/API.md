@@ -57,8 +57,17 @@ source or destination in the same batch. New paths are repository-relative,
 at most 1024 UTF-8 bytes and 16 components of up to 255 bytes each. A file,
 symlink or submodule cannot become an ancestor. Invalid paths return 400;
 occupied paths return 409 `file path is occupied`. A moved-base snapshot sets
-`missing:true` only for a requested addition still possible at `current_head`.
+`missing:true` only for an addition or rename destination still free at `current_head`.
 Never infer this from null content. Keep `create_only` when resubmitting.
+
+Every change must explicitly supply `content`. A JSON null deletes a file;
+omitting the field returns 422. For a rename, the corresponding conflict item
+describes the destination and includes `previous:{path,mode,content}` for the
+source. Both snapshots use `current_head` and count against the same 4 MiB
+limit. Compare the draft with `previous`, keep `previous_path` on retry and
+choose another destination if `missing` is not true. Review any deletion
+against the latest file before retrying. Do not retry automatically if the
+source is missing or unreadable.
 
 For the first commit, use the non-null `initial_branch` from `GET .../branches`.
 Send `initialize:true`, that `branch` and `expected_head:""` to both `new-file`

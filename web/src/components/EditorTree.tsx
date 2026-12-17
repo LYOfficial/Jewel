@@ -12,6 +12,7 @@ type Props = {
   selected: string;
   disabled: boolean;
   dirty: Set<string>;
+  removed?: Set<string>;
   overlay?: boolean;
   open: (path: string, mode: string) => void;
 };
@@ -103,7 +104,7 @@ function Node({ props, path, depth, entry }: { props: Props; path: string; depth
       >
         {folder ? <Icon name="chevron" size={12} /> : <span className="w-3" />}
         <Icon name={folder ? "folder" : "file"} size={15} />
-        <span className="truncate">{entry.name}</span>
+        <span className={props.removed?.has(path) ? "truncate line-through" : "truncate"}>{entry.name}</span>
         {dirty && <i className="j-ed-mod" aria-label={tr("editModified")} />}
       </button>
       {expanded && <Folder props={props} path={path} depth={depth + 1} added={entry.added} />}

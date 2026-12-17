@@ -348,6 +348,20 @@ If another user starts a push or initializes the repository, copy any drafts
 before refreshing. Check the new branch before trying again. You can also
 initialize the default branch by pushing with Git.
 
+## Moving and deleting files in the browser
+
+Open an editable text file and choose **Edit**. **Rename file** takes a path
+relative to the repository root. **Delete** marks a file for removal and shows
+the proposed deletion. Undo either operation before committing to recover
+your draft. The changes list includes the original and new paths. All changes
+are submitted together. Use a new branch when editing a protected branch.
+
+If someone pushes first, compare the latest source with your draft. For a
+rename without text edits, the result starts with the latest source. If the
+destination is taken, pick a different path. Confirm each deletion again
+after reviewing the latest file. If the source disappeared or is no longer
+editable, copy your draft before refreshing. Drafts live only in the open tab.
+
 ## Branches and tags
 
 Open **Repository → Branches** to filter branches by name or switch to **Tags**.

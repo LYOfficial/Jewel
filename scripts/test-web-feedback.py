@@ -1471,6 +1471,113 @@ def check_editor(page, directory, admin):
     assert not errors, errors
     print('New files: trilingual paths, nested drafts, empty blobs, concurrent addition and atomic branch CAS OK')
 
+    page.get_by_role('button', name='admin/editor', exact=True).click()
+    page.get_by_text('version.py', exact=True).click()
+    button('edit').click()
+    for lang, width in [('en', 360), ('zh-TW', 375), ('zh-CN', 1440)]:
+        page.set_viewport_size(dict(width=width, height=850))
+        picker.select_option(lang)
+        labels = messages[lang]
+        card.get_by_role('button', name=labels['renameFile'], exact=True).click()
+        move_dialog = page.get_by_role('dialog', name=labels['renameFile'], exact=True)
+        expect(move_dialog.get_by_label(labels['workspacePath'])).to_have_value('version.py')
+        capture('move-file-' + lang)
+        page.keyboard.press('Escape')
+        page.once('dialog', lambda d: d.dismiss())
+        card.get_by_role('button', name=labels['delete'], exact=True).click()
+        expect(field).to_contain_text('return 8')
+    button('renameFile').click()
+    dest = move_dialog.get_by_label(m['workspacePath'])
+    dest.fill('docs/mine.md')
+    dest.press('Enter')
+    expect(move_dialog.get_by_role('alert')).to_have_text(m['errors']['file path is occupied'])
+    dest.fill('docs/first.py')
+    dest.press('Enter')
+    button('undoRename').click()
+    expect(card.get_by_role('tab', name='version.py', exact=True)).to_have_attribute('aria-selected', 'true')
+    button('renameFile').click()
+    dest.fill('docs/taken.py')
+    dest.press('Enter')
+    expect(button('undoRename')).to_be_visible()
+    expect(tree.locator('[aria-current=true]')).to_contain_text('taken.py')
+    tree.get_by_text('version.py', exact=True).click()
+    tree.get_by_text('taken.py', exact=True).click()
+    expect(card.get_by_role('tab')).to_have_count(1)
+    tree.get_by_text('mine.md', exact=True).click()
+    expect(other).to_contain_text('my draft')
+    other.press('Control+End')
+    page.keyboard.insert_text(' temporary')
+    page.once('dialog', lambda d: d.accept())
+    button('delete').click()
+    expect(card.locator('.cm-deletedChunk')).to_contain_text('my draft')
+    button('undoDeletion').click()
+    expect(other).to_contain_text('temporary')
+    page.once('dialog', lambda d: d.accept())
+    button('delete').click()
+    message.fill('Move script and delete draft')
+    git('checkout', '-q', '--detach', 'FETCH_HEAD')
+    (work / 'docs/taken.py').write_bytes(b'not mine\n')
+    (work / 'docs/mine.md').write_bytes(b'changed after opening\n')
+    push(9, 'updates/checks')
+    with page.expect_response(url) as occupied:
+        button('commitToCurrentBranch').click()
+    assert occupied.value.status == 409
+    entry = occupied.value.json()['items'][0]
+    assert entry['previous']['path'] == 'version.py' and 'return 9' in entry['previous']['content']
+    assert entry['content'] == 'not mine\n' and not entry.get('missing')
+    expect(card.get_by_role('alert')).to_have_text(m['draftCollision'].format('docs/taken.py'))
+    button('renameFile').click()
+    expect(dest).to_have_value('docs/taken.py')
+    dest.fill('docs/mine.md/sub')
+    dest.press('Enter')
+    expect(move_dialog.get_by_role('alert')).to_have_text(m['errors']['file path is occupied'])
+    target = 'docs/[v2] script.py'
+    dest.fill(target)
+    dest.press('Enter')
+    expect(message).to_have_value('Move script and delete draft')
+    page.set_viewport_size(dict(width=360, height=850))
+    button('commitToCurrentBranch').click()
+    expect(dialog).to_contain_text(target)
+    expect(merged).to_contain_text('return 9')
+    button('editNextFile').click()
+    expect(dialog).to_contain_text('changed after opening')
+    expect(button('submitMerged')).to_be_disabled()
+    consent = dialog.get_by_role('checkbox', name=m['confirmLatestDeletion'].format('docs/mine.md'))
+    consent.check()
+    capture('delete-review-360')
+    (work / 'docs/mine.md').write_bytes(b'another edit\n')
+    ahead = push(10, 'updates/checks')
+    button('submitMerged').click()
+    expect(merged).to_contain_text('return 10')
+    button('editNextFile').click()
+    expect(dialog).to_contain_text('another edit')
+    expect(consent).not_to_be_checked()
+    expect(button('submitMerged')).to_be_disabled()
+    consent.check()
+    with page.expect_response(url) as organized:
+        button('submitMerged').click()
+    assert organized.value.status == 201 and organized.value.json()['previous_head'] == ahead
+    expect(card.get_by_role('heading', name=target)).to_be_visible()
+    git('fetch', '-q', repo, 'updates/checks')
+    assert git('rev-parse', 'FETCH_HEAD^') == ahead
+    assert git('ls-tree', 'FETCH_HEAD', 'version.py', 'docs/mine.md') == ''
+    assert git('show', 'FETCH_HEAD:docs/taken.py') == 'not mine'
+    assert git('rev-parse', 'FETCH_HEAD:'+target) == git('rev-parse', ahead+':version.py')
+    assert git('--literal-pathspecs', 'ls-tree', 'FETCH_HEAD', target).startswith('100755 blob ')
+    button('edit').click()
+    page.once('dialog', lambda d: d.accept())
+    button('delete').click()
+    message.fill('Remove script')
+    with page.expect_response(url) as deletion:
+        button('commitToCurrentBranch').click()
+    assert deletion.value.status == 201 and deletion.value.request.post_data_json['changes'] == [dict(path=target, content=None)]
+    expect(card).to_have_count(0)
+    expect(page.get_by_role('status').filter(has_text=deletion.value.json()['commit_id'][:8])).to_be_visible()
+    expect(page.get_by_text('docs', exact=True)).to_be_visible()
+    assert not git('-C', repo, '--literal-pathspecs', 'ls-tree', 'updates/checks', target)
+    assert not errors, errors
+    print('Editor: rename, cancel and undo, destination race, two deletion reviews, executable mode and root return OK')
+
 
 def check_code_search(page, directory, admin):
     api = fixture['api']

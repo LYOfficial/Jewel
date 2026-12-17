@@ -155,6 +155,7 @@ def web_seed(data, admin, session, role, http, remote, git):
     remove = dict(path='empty', content=None)
     batch = dict(branch='reorganize', create_from=branch, expected_head=result['commit_id'],
                  message='move and delete', changes=[move, remove])
+    api(path+'commit', dict(batch, changes=[move, dict(path='empty')]), session, 422)
     api(path+'commit', dict(batch, changes=[dict(move, path='empty')]), session, 409)
     api(path+'commit', dict(batch, changes=[move, dict(remove, path='missing')]), session, 404)
     api(path+'commit', dict(batch, changes=[move, dict(remove, path=move['previous_path'])]), session, 400)
@@ -163,6 +164,17 @@ def web_seed(data, admin, session, role, http, remote, git):
     assert git('-C', bare, 'ls-tree', '-rz', '--name-only', moved) == move['path'].encode()+b'\0'
     assert git('-C', bare, 'show', moved+':'+move['path']) == b'updated'
     assert git('-C', bare, 'rev-parse', moved+'^').strip() == result['commit_id'].encode()
+    stale = dict(batch, branch='reorganize', create_from=None)
+    conflict = api(path+'commit', stale, session, 409)
+    assert conflict['current_head'] == moved
+    occupied, deleted = conflict['items']
+    assert occupied['content'] == 'updated' and 'missing' not in occupied
+    assert occupied['previous'] == dict(path='docs/new.md', content=None, mode=None)
+    assert deleted == dict(path='empty', content=None, mode=None)
+    reverse = dict(move, path=move['previous_path'], previous_path=move['path'])
+    free, = api(path+'commit', dict(stale, changes=[reverse]), session, 409)['items']
+    assert free['missing'] and free['previous'] == dict(path=move['path'], content='updated', mode='100644')
+    assert git('-C', bare, 'rev-parse', 'reorganize').strip() == moved.encode()
     assert not (bare / 'index').exists()
     print('Web bare index: rename and deletion, missing source, occupied target and atomic batch OK')
 

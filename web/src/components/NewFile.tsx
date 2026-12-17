@@ -10,19 +10,20 @@ type Props = {
   head: string;
   directory: string;
   rename?: string;
+  existing?: boolean;
   paths?: string[];
   close: () => void;
   open: (path: string) => void;
 };
 
-export default function NewFile({ api, url, branch, head, directory, rename, paths, close, open }: Props) {
+export default function NewFile({ api, url, branch, head, directory, rename, existing, paths, close, open }: Props) {
   const { tr } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const pending = useRef<AbortController | null>(null);
   const [path, setPath] = useState(rename ?? (directory ? directory + "/" : ""));
   const [checkHead, setCheckHead] = useState(head);
-  const action = tr(rename ? "renameDraft" : "newFile");
+  const action = tr(existing ? "renameFile" : rename ? "renameDraft" : "newFile");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
   useLayoutEffect(() => {

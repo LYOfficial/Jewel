@@ -371,8 +371,12 @@ editable, copy your draft before refreshing. Drafts live only in the open tab.
 Open **Repository → Branches** to filter branches by name or switch to **Tags**.
 The tag filter searches names across pages, including nested names like
 `releases/v2`. It ignores case and treats `*` literally. Clear the field to
-return to the first page. Jewel streams the sorted results, retaining only the
-requested page. Git still sorts all tags; deep pages and rare matches can take longer.
+return to the first page. Jewel filters direct names before looking up each
+distinct matching object once. This optimization uses a per-request scan under
+4 MiB with at most 65,536 matches and 512 distinct objects. If a representative
+ref changes, or a size limit is exceeded, Jewel streams Git's full date sort
+instead. Deep pages on repositories with many distinct objects can take longer.
+Up to four tag requests run concurrently; retry a 429 after other reads finish.
 The short object ID copies the full ID. On an annotated tag this is the tag
 object itself. **Commits** expands the history of the target commit shown when
 the list was loaded. Tree and file tags have no commit history. A lightweight

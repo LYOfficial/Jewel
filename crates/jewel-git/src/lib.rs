@@ -9,6 +9,7 @@ mod handoff;
 mod linear;
 mod review_diff;
 mod tag_edit;
+mod tag_page;
 pub use handoff::{handoff_base, handoff_checkout, prepare_handoff, HandoffCommit};
 pub use linear::prepare_linear;
 pub use review_diff::{child_diff, DiffFile};
@@ -1673,11 +1674,25 @@ pub fn tags(
     limit: usize,
     query: &str,
 ) -> Result<(Vec<TagSummary>, bool), GitError> {
-    use std::io::BufReader;
-    use std::process::Stdio;
     if query.chars().count() > 128 || query.chars().any(char::is_control) {
         return Err(GitError::InvalidRef);
     }
+    let query = query.trim().to_lowercase();
+    let limit = limit.clamp(1, 100);
+    if let Some(page) = tag_page::grouped(repo, offset, limit, &query) {
+        return Ok(page);
+    }
+    sorted_tags(repo, offset, limit, &query)
+}
+
+fn sorted_tags(
+    repo: &Path,
+    offset: usize,
+    limit: usize,
+    query: &str,
+) -> Result<(Vec<TagSummary>, bool), GitError> {
+    use std::io::BufReader;
+    use std::process::Stdio;
     let format = concat!(
         "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2)%00%(objectname)%00",
         "%(objecttype)%00%(*objecttype)%00%(*objectname)%00%(creatordate:iso8601-strict)%(end)"
@@ -1699,12 +1714,7 @@ pub fn tags(
         .spawn()
         .map_err(|e| GitError::Operation(e.to_string()))?;
     let mut reader = BufReader::new(child.stdout.take().unwrap());
-    let page = read_tag_page(
-        &mut reader,
-        offset,
-        limit.clamp(1, 100),
-        &query.trim().to_lowercase(),
-    );
+    let page = read_tag_page(&mut reader, offset, limit, query);
     // When we saw EOF, require a successful exit. Otherwise we already
     // have the lookahead or a parser error; stop and reap the producer.
     let stopped = !matches!(page, Ok((_, false))) && child.kill().is_ok();
@@ -1754,23 +1764,27 @@ fn read_tag_page(
         if items.len() == limit {
             return Ok((items, true));
         }
-        let fields: Vec<_> = row.split('\0').collect();
-        let [name, oid, kind, target, peeled, date] = fields[..] else {
-            return Err(GitError::InvalidRef);
-        };
-        let commit_id = match (kind, target) {
-            ("commit", _) => Some(oid.into()),
-            ("tag", "commit") => Some(peeled.into()),
-            _ => None,
-        };
-        items.push(TagSummary {
-            name: name.into(),
-            object_id: oid.into(),
-            annotated: kind == "tag",
-            commit_id,
-            created_at: (!date.is_empty()).then(|| date.into()),
-        });
+        items.push(parse_tag(row)?);
     }
+}
+
+fn parse_tag(row: &str) -> Result<TagSummary, GitError> {
+    let fields: Vec<_> = row.split('\0').collect();
+    let [name, oid, kind, target, peeled, date] = fields[..] else {
+        return Err(GitError::InvalidRef);
+    };
+    let commit_id = match (kind, target) {
+        ("commit", _) => Some(oid.into()),
+        ("tag", "commit") => Some(peeled.into()),
+        _ => None,
+    };
+    Ok(TagSummary {
+        name: name.into(),
+        object_id: oid.into(),
+        annotated: kind == "tag",
+        commit_id,
+        created_at: (!date.is_empty()).then(|| date.into()),
+    })
 }
 
 pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {

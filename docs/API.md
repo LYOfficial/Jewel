@@ -109,7 +109,8 @@ same name. Use the full branch ref for names starting with `refs/` or looking
 like object IDs. Arbitrary revision expressions, symbolic aliases and private
 Run refs are rejected. Code reads and search recheck the human session and
 repository read permission before returning results. Up to 16 concurrent
-blocking browse requests are admitted; excess requests return 429.
+blocking browse requests are admitted, including up to four tag lists;
+excess requests return 429.
 
 For editor commits, Jewel sets both Git author and committer from the session:
 `username <username@users.noreply.jewel>`, or `Jewel [API] <api@automation.jewel>`

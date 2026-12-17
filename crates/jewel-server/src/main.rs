@@ -1489,7 +1489,12 @@ async fn repository_tags(
     Path(repo): Path<(String, String)>,
     Query(query): Query<TagQuery>,
 ) -> Response {
+    static TAG_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Ok(slot) = TAG_SLOTS.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
     browse_code(repo, move |path| {
+        let _slot = slot;
         let (items, more) =
             jewel_git::tags(path, query.offset, query.limit.unwrap_or(25), &query.q)?;
         Ok(json!(openapi::Tags { items, more }))

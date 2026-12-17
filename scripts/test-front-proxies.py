@@ -96,7 +96,8 @@ def main(root):
     tls.mkdir()
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
                     '-nodes', '-days', '1', '-subj', '/CN=' + HOST, '-addext', 'subjectAltName=DNS:' + HOST,
-                    '-keyout', tls / 'privkey.pem', '-out', tls / 'fullchain.pem'], check=True)
+                     '-keyout', tls / 'privkey.pem', '-out', tls / 'fullchain.pem'], check=True,
+                   stdin=subprocess.DEVNULL, timeout=30)
     caddy = (ROOT / 'deploy/Caddyfile').read_text().replace(HOST + ' {', HOST + ' {\n'
             '\ttls /etc/jewel/tls/fullchain.pem /etc/jewel/tls/privkey.pem')
     (root / 'Caddyfile').write_text(caddy)

@@ -533,6 +533,7 @@
   "branches": "分支",
   "tags": "標籤",
   "refFilter": "篩選分支名稱",
+  "tagFilter": "篩選標籤名稱",
   "loadingTags": "正在讀取標籤…",
   "noTags": "暫無標籤",
   "annotatedTag": "附註標籤",

@@ -20,7 +20,7 @@ Signed-in members can browse their own repositories, authorized organization rep
 
 Writers can [create the first commit in the browser](docs/OPERATIONS.md#first-commit-in-the-browser) with one or more files. The default branch is protected from subsequent direct edits.
 
-The [Branches page](docs/OPERATIONS.md#branches-and-tags) lets readers filter branches, browse lightweight and annotated tags, copy object IDs and expand the history of a selected commit.
+The [Branches page](docs/OPERATIONS.md#branches-and-tags) lets readers filter branches, search lightweight and annotated tags across pages, copy object IDs and expand the history of a selected commit.
 
 Personal repository owners and superadmins can [edit, close or reopen ordinary pull requests](docs/OPERATIONS.md#ordinary-pull-request-changes). Changes require fresh approvals and preserve the review history.
 When merging an ordinary pull request manually, choose a merge commit, squash the changes into one commit, or [rebase individual commits](docs/API.md#merge-methods) with their original authors and messages.

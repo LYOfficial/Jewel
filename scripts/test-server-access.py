@@ -600,6 +600,7 @@ def check_tag_browser(page, base, path, bare, git, user, head):
     run('tag', '-a', 'directory', head+'^{tree}', '-m', 'snapshot')
     for i in range(23):
         run('tag', f'z-{i:02}', head)
+    run('symbolic-ref', 'refs/tags/0-hidden', 'refs/tags/main')
     branch, = api(path+'branches', token=user)['items']
     assert branch['name'] == 'main' and branch['author'] == 'Demo' and branch['committed_at']
     first = api(path+'tags', token=user)
@@ -607,6 +608,12 @@ def check_tag_browser(page, base, path, bare, git, user, head):
     assert first['more'] and len(first['items']) == 25 and not last['more'] and len(last['items']) == 2
     tags = {t['name']: t for t in first['items'] + last['items']}
     assert len(tags) == 27 and tags['main']['annotated'] and tags['main']['commit_id'] == release
+    filtered = api(path+'tags?offset=20&limit=3&q=Z-', token=user)
+    assert [t['name'] for t in filtered['items']] == ['z-20', 'z-21', 'z-22'] and not filtered['more']
+    for query in ('hidden', '%2A', '--sort%3Drefname'):
+        assert api(path+'tags?q='+query, token=user) == dict(items=[], more=False)
+    for query in ('x'*129, 'v%00'):
+        api(path+'tags?q='+query, token=user, status=400)
     assert tags['main']['object_id'] == run('rev-parse', 'refs/tags/main') != release
     assert tags['v1']['commit_id'] == tags['v1']['object_id'] == head and not tags['v1']['annotated']
     assert tags['file']['created_at'] is None and tags['directory']['created_at']
@@ -631,18 +638,33 @@ def check_tag_browser(page, base, path, bare, git, user, head):
         labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         expect(main).to_contain_text(labels['annotatedTag'])
         expect(panel).to_contain_text(labels['lightweightTag'])
+        expect(panel.get_by_role('searchbox', name=labels['tagFilter'])).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     panel.get_by_role('button', name=m['inboxNext'], exact=True).click()
     expect(panel.locator('li')).to_have_count(2)
     expect(panel).to_contain_text(m['nonCommitTag'])
+    search = panel.get_by_role('searchbox', name=m['tagFilter'])
+    with page.expect_response(endpoint + '&q=Z-2') as matches:
+        search.fill('Z-2')
+    assert matches.value.status == 200
+    expect(panel.locator('li')).to_have_count(3)
+    expect(panel).to_contain_text('z-22')
+    expect(panel.get_by_role('button', name=m['inboxNext'], exact=True)).to_have_count(0)
+    search.fill('*')
+    expect(panel).to_contain_text(m['noMatches'])
+    search.fill('')
+    expect(panel.locator('li')).to_have_count(25)
+    panel.get_by_role('button', name=m['inboxNext'], exact=True).click()
+    expect(panel.locator('li')).to_have_count(2)
     panel.get_by_role('button', name=m['inboxPrevious'], exact=True).click()
     expect(panel.locator('li')).to_have_count(25)
     page.goto(base + '/#/r/shared~code/commits')
     expect(panel).to_contain_text('shared seed')
     expect(panel).not_to_contain_text('tagged release')
+    run('symbolic-ref', '--delete', 'refs/tags/0-hidden')
     run('tag', '-d', *tags)
     api(path+'commits?ref_name='+release, token=user, status=400)
-    print('Tags: read-only member, same-name branch, annotated and lightweight objects, pagination, retry and locales OK')
+    print('Tags: read-only member, same-name branch, aliases, literal search, page reset, retry and locales OK')
 
 
 def check_account_change(member, base, password):

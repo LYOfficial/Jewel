@@ -351,6 +351,10 @@ initialize the default branch by pushing with Git.
 ## Branches and tags
 
 Open **Repository → Branches** to filter branches by name or switch to **Tags**.
+The tag filter searches names across pages, including nested names like
+`releases/v2`. It ignores case and treats `*` literally. Clear the field to
+return to the first page. Jewel streams the sorted results, retaining only the
+requested page. Git still sorts all tags; deep pages and rare matches can take longer.
 The short object ID copies the full ID. On an annotated tag this is the tag
 object itself. **Commits** expands the history of the target commit shown when
 the list was loaded. Tree and file tags have no commit history. A lightweight

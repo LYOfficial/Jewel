@@ -1602,34 +1602,94 @@ pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
 /// Keep the ref object distinct from the peeled commit. Tags of blobs and
 /// trees are legitimate, but have no history to browse. A lightweight tag
 /// carries no timestamp of its own, so report its target's date if available.
-pub fn tags(repo: &Path, offset: usize, limit: usize) -> Result<(Vec<TagSummary>, bool), GitError> {
-    let limit = limit.clamp(1, 100);
+pub fn tags(
+    repo: &Path,
+    offset: usize,
+    limit: usize,
+    query: &str,
+) -> Result<(Vec<TagSummary>, bool), GitError> {
+    use std::io::BufReader;
+    use std::process::Stdio;
+    if query.chars().count() > 128 || query.chars().any(char::is_control) {
+        return Err(GitError::InvalidRef);
+    }
     let format = concat!(
         "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2)%00%(objectname)%00",
         "%(objecttype)%00%(*objecttype)%00%(*objectname)%00%(creatordate:iso8601-strict)%(end)"
     );
-    let output = git_output(
-        repo,
-        "for-each-ref",
-        &[
+    // --count includes empty records emitted for symbolic refs. Read one
+    // matching record beyond the page instead, without capturing the full list.
+    let mut child = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args([
+            "for-each-ref",
             "--sort=refname",
             "--sort=-creatordate",
             format,
             "refs/tags/",
-        ],
-    )?;
-    if !output.status.success() {
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let page = read_tag_page(
+        &mut reader,
+        offset,
+        limit.clamp(1, 100),
+        &query.trim().to_lowercase(),
+    );
+    // When we saw EOF, require a successful exit. Otherwise we already
+    // have the lookahead or a parser error; stop and reap the producer.
+    let stopped = !matches!(page, Ok((_, false))) && child.kill().is_ok();
+    drop(reader);
+    let status = child
+        .wait()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    if !stopped && !status.success() {
         return Err(GitError::Operation("cannot read tags".into()));
     }
-    let mut lines = output
-        .stdout
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.is_empty())
-        .skip(offset);
+    page
+}
+
+fn read_tag_page(
+    reader: &mut impl std::io::BufRead,
+    mut offset: usize,
+    limit: usize,
+    query: &str,
+) -> Result<(Vec<TagSummary>, bool), GitError> {
+    use std::io::{BufRead, Read};
+    let mut line = Vec::new();
     let mut items = Vec::with_capacity(limit);
-    for line in lines.by_ref().take(limit) {
-        let line = std::str::from_utf8(line).map_err(|_| GitError::InvalidRef)?;
-        let fields: Vec<_> = line.split('\0').collect();
+    loop {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(8192)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| GitError::Operation(e.to_string()))?
+            == 0
+        {
+            return Ok((items, false));
+        }
+        let row = line.strip_suffix(b"\n").ok_or(GitError::InvalidRef)?;
+        if row.is_empty() {
+            continue;
+        }
+        let row = std::str::from_utf8(row).map_err(|_| GitError::InvalidRef)?;
+        let (name, _) = row.split_once('\0').ok_or(GitError::InvalidRef)?;
+        if !query.is_empty() && !name.to_lowercase().contains(query) {
+            continue;
+        }
+        if offset > 0 {
+            offset -= 1;
+            continue;
+        }
+        if items.len() == limit {
+            return Ok((items, true));
+        }
+        let fields: Vec<_> = row.split('\0').collect();
         let [name, oid, kind, target, peeled, date] = fields[..] else {
             return Err(GitError::InvalidRef);
         };
@@ -1646,7 +1706,6 @@ pub fn tags(repo: &Path, offset: usize, limit: usize) -> Result<(Vec<TagSummary>
             created_at: (!date.is_empty()).then(|| date.into()),
         });
     }
-    Ok((items, lines.next().is_some()))
 }
 
 pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
@@ -2306,6 +2365,52 @@ mod tests {
         assert_eq!(commit_history(&repo, "main", "", 10).unwrap().len(), 1);
         assert_eq!(branches(&repo).unwrap()[0].name, "main");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tag_pages_skip_aliases_filter_before_offset_and_stop_at_lookahead() {
+        let root = std::env::temp_dir().join(format!("jewel-tags-{}", uuid::Uuid::now_v7()));
+        let repo = init_bare(&root, "alice", "demo").unwrap();
+        let blob = hash_blob(&repo, "file").unwrap();
+        let mut refs = String::new();
+        for name in [
+            "a",
+            "b/Version-01",
+            "c",
+            "d/version-02",
+            "e/vErSiOn-03",
+            "f",
+        ] {
+            refs.push_str(&format!("create refs/tags/{name} {blob}\n"));
+        }
+        let out = git_with_input(&repo, &["update-ref", "--stdin"], &refs).unwrap();
+        assert!(out.status.success());
+        run_git(
+            &repo,
+            &["symbolic-ref", "refs/tags/0/version", "refs/tags/a"],
+            None,
+        )
+        .unwrap();
+        let (items, more) = tags(&repo, 0, 2, "  VERSION ").unwrap();
+        assert!(more);
+        assert_eq!(
+            items.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["b/Version-01", "d/version-02"]
+        );
+        let (items, more) = tags(&repo, 2, 1, "/version").unwrap();
+        assert!(!more);
+        assert_eq!(items[0].name, "e/vErSiOn-03");
+        assert_eq!(tags(&repo, 0, 25, "*").unwrap(), (vec![], false));
+        assert_eq!(tags(&repo, usize::MAX, 100, "").unwrap(), (vec![], false));
+        assert!(tags(&repo, 0, 25, &"x".repeat(129)).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+
+        let record = format!("v1\0{blob}\0blob\0\0\0\n");
+        let data = format!("{record}{record}{}", "x".repeat(8193));
+        let mut input = data.as_bytes();
+        assert!(read_tag_page(&mut input, 0, 1, "").unwrap().1);
+        assert_eq!(input.len(), 8193);
+        assert!(read_tag_page(&mut input, 0, 1, "").is_err());
     }
 
     #[test]

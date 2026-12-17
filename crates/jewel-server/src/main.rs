@@ -1494,6 +1494,8 @@ struct TagQuery {
     #[serde(default)]
     offset: usize,
     limit: Option<usize>,
+    #[serde(default)]
+    q: String,
 }
 
 async fn repository_tags(
@@ -1501,7 +1503,8 @@ async fn repository_tags(
     Query(query): Query<TagQuery>,
 ) -> Response {
     browse_code(repo, move |path| {
-        let (items, more) = jewel_git::tags(path, query.offset, query.limit.unwrap_or(25))?;
+        let (items, more) =
+            jewel_git::tags(path, query.offset, query.limit.unwrap_or(25), &query.q)?;
         Ok(json!({"items": items, "more": more}))
     })
     .await

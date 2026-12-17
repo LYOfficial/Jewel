@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useLanguage } from "../i18n";
 import { Icon } from "./Icon";
 import type { Api, CommitSummary, DataState, Repository } from "./JewelApp";
@@ -130,10 +130,20 @@ export default function RepoRefs({ api, repo, pulls, history }: Props) {
   const [branch, setBranch] = useState(repo.default_branch);
   const [page, setPage] = useState(0);
   const [filter, setFilter] = useState("");
+  const [query, setQuery] = useState("");
+  const [composing, setComposing] = useState(false);
+  const waiting = tags && (composing || query !== filter.trim());
+  useEffect(() => {
+    if (!waiting || composing) return;
+    const timer = window.setTimeout(() => setQuery(filter.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [waiting, composing, filter]);
   const [revision, refresh] = useState(0);
   const base = `/api/v1/repositories/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`;
-  const url = tags ? `${base}/tags?offset=${page * 25}&limit=25` : `${base}/branches`;
-  const result = useResource<{ items: (Branch | Tag)[]; more?: boolean }>(api, url, revision);
+  const params = new URLSearchParams({ offset: String(page * 25), limit: "25" });
+  if (query) params.set("q", query);
+  const url = tags ? `${base}/tags?${params}` : `${base}/branches`;
+  const result = useResource<{ items: (Branch | Tag)[]; more?: boolean }>(api, waiting ? undefined : url, revision);
   const items = result.value?.items ?? [];
   const selected = items.find((b) => b.name === branch) ?? items[0];
   const filtered = tags ? items : items.filter((b) => b.name.toLowerCase().includes(filter.trim().toLowerCase()));
@@ -161,30 +171,34 @@ export default function RepoRefs({ api, repo, pulls, history }: Props) {
                 <button
                   key={String(value)}
                   aria-pressed={value === tags}
-                  className="min-h-10 rounded-lg px-4 text-[13px] font-semibold aria-pressed:bg-[var(--card)] aria-pressed:text-[var(--brand)] aria-pressed:shadow-sm"
+                  className="min-h-11 rounded-lg px-4 text-[13px] font-semibold aria-pressed:bg-[var(--card)] aria-pressed:text-[var(--brand)] aria-pressed:shadow-sm"
                   onClick={() => {
                     setTags(value);
                     setPage(0);
                     setFilter("");
+                    setComposing(false);
+                    setQuery("");
                   }}
                 >
                   {tr(value ? "tags" : "branches")}
                 </button>
               ))}
             </div>
-            {!tags && (
-              <input
-                className="j-input order-last min-w-0 basis-full min-[620px]:order-none min-[620px]:max-w-64"
-                type="search"
-                value={filter}
-                aria-label={tr("refFilter")}
-                placeholder={tr("refFilter")}
-                onChange={(event) => {
-                  setFilter(event.target.value);
-                  setPage(0);
-                }}
-              />
-            )}
+            <input
+              className="j-input order-last min-h-11 min-w-0 basis-full min-[620px]:order-none min-[620px]:max-w-64"
+              type="search"
+              value={filter}
+              maxLength={tags ? 128 : undefined}
+              spellCheck={false}
+              aria-label={tr(tags ? "tagFilter" : "refFilter")}
+              placeholder={tr(tags ? "tagFilter" : "refFilter")}
+              onCompositionStart={() => setComposing(true)}
+              onCompositionEnd={() => setComposing(false)}
+              onChange={(event) => {
+                setFilter(event.target.value);
+                setPage(0);
+              }}
+            />
           </>
         )}
         <button
@@ -205,6 +219,8 @@ export default function RepoRefs({ api, repo, pulls, history }: Props) {
           <p className="p-4 text-sm" role="status">
             {tr(tags ? "loadingTags" : "loadingBranches")}
           </p>
+        ) : !selected && tags && query ? (
+          <Empty title={tr("noMatches")} />
         ) : !selected ? (
           <Empty
             title={tr(tags ? "noTags" : history ? "noCommits" : "noBranches")}

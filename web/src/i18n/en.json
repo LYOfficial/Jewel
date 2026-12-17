@@ -533,6 +533,7 @@
   "branches": "Branches",
   "tags": "Tags",
   "refFilter": "Filter branch names",
+  "tagFilter": "Filter tag names",
   "loadingTags": "Loading tags…",
   "noTags": "No tags yet",
   "annotatedTag": "Annotated tag",

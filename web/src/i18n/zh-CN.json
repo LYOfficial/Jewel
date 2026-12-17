@@ -533,6 +533,7 @@
   "branches": "分支",
   "tags": "标签",
   "refFilter": "筛选分支名称",
+  "tagFilter": "筛选标签名称",
   "loadingTags": "正在读取标签…",
   "noTags": "暂无标签",
   "annotatedTag": "附注标签",

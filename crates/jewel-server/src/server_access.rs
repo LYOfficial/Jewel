@@ -339,7 +339,7 @@ pub(super) async fn authorize(
         // The store checks the exact session and repository in the access transaction.
         ["repositories", _, "members" | "visibility"] => true,
         ["jobs", id, ..] => return store.check_job_owner(id, &user.user.id).await,
-        ["repositories", namespace, name, "models"] => {
+        ["repositories", namespace, name, "models" | "coding-options"] => {
             !write && store.project_access(actor, namespace, name).await?
         }
         // Code visibility alone never grants access to project discussions.

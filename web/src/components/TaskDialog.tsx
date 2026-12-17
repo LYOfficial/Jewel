@@ -17,17 +17,33 @@ const harnesses = [
   "edit-unified-diff@1",
 ];
 const bytes = (text: string) => new TextEncoder().encode(text).length;
+type CodingOption = Omit<ModelSelection, "role"> & { name: string; scope: string };
+function validProfile(profile: Omit<ModelSelection, "role">) {
+  return [profile?.model_id, profile?.model, profile?.protocol, profile?.harness].every(
+    (value) => typeof value === "string" && value.length > 0,
+  );
+}
 type Props = {
   api: Api;
   repositories: Repository[];
   initialRepo?: string;
   initialIssue?: string;
   admin: boolean;
+  signedIn: boolean;
   close: () => void;
   refresh: () => Promise<void>;
 };
 
-export default function TaskDialog({ api, repositories, initialRepo, initialIssue, admin, close, refresh }: Props) {
+export default function TaskDialog({
+  api,
+  repositories,
+  initialRepo,
+  initialIssue,
+  admin,
+  signedIn,
+  close,
+  refresh,
+}: Props) {
   const { tr, term } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   const [repoId, setRepoId] = useState(() =>
@@ -49,6 +65,7 @@ export default function TaskDialog({ api, repositories, initialRepo, initialIssu
   const [description, setDescription] = useState("");
   const [group, setGroup] = useState(false);
   const [tester, setTester] = useState("");
+  const [choice, setChoice] = useState("");
   const [policy, setPolicy] = useState("human_required");
   const [limit, setLimit] = useState("2");
   const [revision, reload] = useState(0);
@@ -59,7 +76,37 @@ export default function TaskDialog({ api, repositories, initialRepo, initialIssu
   const key = JSON.stringify([repo?.id, repo?.default_branch, revision]);
   const url = repo && `/api/v1/repositories/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/models`;
   const current = bindings?.key === key ? bindings : undefined;
-  const models = current?.items;
+  const options = useResource<{ items: CodingOption[] }>(
+    api,
+    signedIn && url ? url.replace(/\/models$/, "/coding-options") : undefined,
+    key,
+    12000,
+  );
+  const items = options.value?.items;
+  const validOptions =
+    Array.isArray(items) &&
+    items.length <= 100 &&
+    items.every((item) => validProfile(item) && typeof item.name === "string" && typeof item.scope === "string");
+  // Invalid entries invalidate the entire order: never silently promote a lower-priority coder.
+  const candidates = validOptions ? items : [];
+  const optionError = options.error || (options.value && !validOptions ? tr("couldNotLoadDataTryAgain") : "");
+  const selected = choice === "priority" ? candidates[0] : candidates.find((m) => m.model_id === choice);
+  const bound = current?.items;
+  const models =
+    choice && selected && bound
+      ? [
+          {
+            role: "coder",
+            model_id: selected.model_id,
+            model: selected.model,
+            protocol: selected.protocol,
+            harness: selected.harness,
+          },
+          ...bound.filter((m) => m.role !== "coder"),
+        ]
+      : choice
+        ? undefined
+        : bound;
   const coder = models?.find((m) => m.role === "coder");
   const reviewer = models?.find((m) => m.role === "reviewer");
   const problem = !models
@@ -88,6 +135,7 @@ export default function TaskDialog({ api, repositories, initialRepo, initialIssu
     title ||
     description ||
     group ||
+    choice ||
     tester ||
     policy !== "human_required" ||
     limit !== "2" ||
@@ -108,7 +156,14 @@ export default function TaskDialog({ api, repositories, initialRepo, initialIssu
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
     void api<{ items: ModelSelection[] }>(url, { signal })
       .then(({ items }) => {
-        if (!signal.aborted) setBindings({ key, items });
+        signal.throwIfAborted();
+        if (
+          !Array.isArray(items) ||
+          items.length > 2 ||
+          !items.every((m, i) => validProfile(m) && m.role === (i ? "reviewer" : "coder"))
+        )
+          throw new Error();
+        setBindings({ key, items });
       })
       .catch(() => {
         if (!controller.signal.aborted) setBindings({ key });
@@ -157,6 +212,7 @@ export default function TaskDialog({ api, repositories, initialRepo, initialIssu
           repository_id: repo!.id,
           default_branch: repo!.default_branch,
           models,
+          coder_choice: choice || undefined,
           tester_harness: group && tester ? tester : null,
         },
       });
@@ -298,6 +354,7 @@ export default function TaskDialog({ api, repositories, initialRepo, initialIssu
                   value={repo?.id ?? ""}
                   onChange={(e) => {
                     setRepoId(e.target.value);
+                    setChoice("");
                     setChoosing(false);
                     setIssueId(undefined);
                     setCheckIssue(false);
@@ -405,7 +462,7 @@ export default function TaskDialog({ api, repositories, initialRepo, initialIssu
               <section aria-live="polite" className="rounded-xl bg-[var(--bg)] p-3 text-xs">
                 {!current ? (
                   tr("loadingDetails")
-                ) : !models ? (
+                ) : !bound ? (
                   <button className="j-btn" type="button" onClick={() => reload((n) => n + 1)}>
                     {tr("retry")} · {tr("modelsAndHarness")}
                   </button>
@@ -422,8 +479,38 @@ export default function TaskDialog({ api, repositories, initialRepo, initialIssu
                         {tr("refresh")}
                       </button>
                     </div>
+                    {signedIn && (choice || candidates.length > 0 || optionError) && (
+                      <label className="mt-2 min-w-0">
+                        {tr("taskCodingChoice")}
+                        <select
+                          className="j-input min-w-0 max-w-full"
+                          name="coder_choice"
+                          value={choice}
+                          onChange={(e) => {
+                            setChoice(e.target.value);
+                            setError(null);
+                          }}
+                        >
+                          <option value="">{tr("taskUseBinding")}</option>
+                          {choice && !selected && (
+                            <option disabled value={choice}>
+                              {tr(options.value || optionError ? "taskChanged" : "loadingDetails")}
+                            </option>
+                          )}
+                          {candidates.length > 0 && (
+                            <option value="priority">{tr("taskPriority", candidates[0].name)}</option>
+                          )}
+                          {candidates.map((m) => (
+                            <option key={m.model_id} value={m.model_id}>
+                              {m.name} · {term(m.scope.split(":")[0])}
+                            </option>
+                          ))}
+                        </select>
+                        <small>{optionError || tr("taskScopeOrder")}</small>
+                      </label>
+                    )}
                     {coder ? (
-                      <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+                      <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [overflow-wrap:anywhere]">
                         <dt>{group ? `${term("planner")} / ${term("coder")}` : term("coder")}</dt>
                         <dd>
                           {coder.model} · {coder.harness}
@@ -446,7 +533,7 @@ export default function TaskDialog({ api, repositories, initialRepo, initialIssu
                         )}
                       </dl>
                     ) : (
-                      !problem && <p className="mt-2">{tr("taskNoCoder")}</p>
+                      !choice && !problem && <p className="mt-2">{tr("taskNoCoder")}</p>
                     )}
                     {group && <p className="j-muted mt-2">{tr("requiresTwoFreeSlotsOnTheSame")}</p>}
                   </>

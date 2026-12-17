@@ -73,7 +73,7 @@ pub use oauth::{OAuthClient, ProviderProfile};
 pub use probes::{ProbeFailure, ProbeSample};
 mod proxy;
 pub mod pushes;
-pub use models::ModelSelection;
+pub use models::{CodingOption, ModelSelection};
 pub use proxy::ProxyRoute;
 mod release_archives;
 pub use release_archives::ReleaseArchive;
@@ -375,7 +375,7 @@ pub struct ServerRecord {
     pub permissions: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ModelProfileRecord {
     pub id: String,
     pub name: String,
@@ -2386,9 +2386,36 @@ impl Store {
         task_id: &str,
         tester_harness: Option<&str>,
     ) -> Result<RunRecord, StoreError> {
+        self.create_selected_run(id, task_id, None, tester_harness, None)
+            .await
+    }
+
+    pub async fn create_selected_run(
+        &self,
+        id: &str,
+        task_id: &str,
+        session: Option<&str>,
+        tester_harness: Option<&str>,
+        coder_choice: Option<&str>,
+    ) -> Result<RunRecord, StoreError> {
         let task = self.task(task_id).await?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let run = Self::insert_run(&mut transaction, id, &task, tester_harness).await?;
+        if let Some(session) = session {
+            issues::project_writer(&mut transaction, session, &task.repository_id).await?;
+            if coder_choice.is_some() && task.merge_policy == "auto" {
+                admin_session(&mut transaction, session).await?;
+            }
+        } else if coder_choice.is_some() {
+            return Err(StoreError::Forbidden);
+        }
+        let run =
+            Self::insert_run(&mut transaction, id, &task, tester_harness, coder_choice).await?;
+        if coder_choice.is_some() && task.merge_policy != "human_required" && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM run_models c JOIN run_models v USING(run_id)
+             WHERE c.run_id=? AND c.role='coder' AND v.role='reviewer' AND (? OR c.model_id!=v.model_id))",
+        ).bind(id).bind(task.merge_policy != "auto").fetch_one(&mut *transaction).await? {
+            return Err(StoreError::InvalidValue("task models".into()));
+        }
         transaction.commit().await?;
         Ok(run)
     }
@@ -2398,6 +2425,7 @@ impl Store {
         id: &str,
         task: &TaskRecord,
         tester_harness: Option<&str>,
+        coder_choice: Option<&str>,
     ) -> Result<RunRecord, StoreError> {
         let task_id = &task.id;
         let run = sqlx::query_as(
@@ -2417,12 +2445,15 @@ impl Store {
             )
             .execute(&mut **transaction)
             .await?;
+        sqlx::query("INSERT INTO run_creators(run_id,user_id) SELECT ?,id FROM users WHERE id=? AND kind='human'")
+            .bind(id).bind(audit_actor()).execute(&mut **transaction).await?;
         models::snapshot(
             transaction,
             id,
             &task.repository_id,
             task.mode == "group",
             tester_harness,
+            coder_choice,
         )
         .await?;
         if task.mode == "group" {
@@ -2621,6 +2652,15 @@ impl Store {
         id: &str,
         input: &CreateModelProfileInput<'_>,
     ) -> Result<ModelProfileRecord, StoreError> {
+        self.register_model_profile(id, input, None).await
+    }
+
+    pub async fn register_model_profile(
+        &self,
+        id: &str,
+        input: &CreateModelProfileInput<'_>,
+        session: Option<&str>,
+    ) -> Result<ModelProfileRecord, StoreError> {
         validate_name(input.name, "model name")?;
         validate_harness_name(input.harness)?;
         models::validate_scope(input.scope)?;
@@ -2634,6 +2674,19 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("model profile fields".into()));
         }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(session) = session {
+            admin_session(&mut tx, session).await?;
+        }
+        if let Some(user) = input.scope.strip_prefix("personal:") {
+            if session.is_none() {
+                return Err(StoreError::Forbidden);
+            }
+            if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users u JOIN auth_accounts a ON a.user_id=u.id WHERE u.id=? AND u.kind='human')")
+                .bind(user).fetch_one(&mut *tx).await? {
+                return Err(StoreError::InvalidValue("model user".into()));
+            }
+        }
         sqlx::query("INSERT INTO model_profiles (id, name, base_url, model, protocol, scope, harness, adaptation_status, api_key_last4, api_key_ciphertext) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(id)
             .bind(input.name)
@@ -2645,7 +2698,7 @@ impl Store {
             .bind(input.adaptation_status)
             .bind(input.api_key_last4)
             .bind(input.api_key_ciphertext)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|error| match error {
                 sqlx::Error::Database(database)
@@ -2655,6 +2708,10 @@ impl Store {
                 }
                 other => StoreError::Database(other),
             })?;
+        sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
+            .bind(serde_json::json!({"event":"model.created","actor":audit_actor(),"model_id":id,"scope":input.scope}).to_string())
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
         self.model_profile(id).await
     }
 
@@ -3243,10 +3300,8 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let issued = sqlx::query_as("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute)
             SELECT ?, ?, m.model_id, r.id, datetime('now', ?), ?, ?, ? FROM runs r
-            JOIN tasks t ON t.id=r.task_id JOIN eligible_models m ON m.repository_id=t.repository_id AND m.model_id=?
+            JOIN run_gateway_models m ON m.run_id=r.id AND m.model_id=?
             WHERE r.id=? AND r.state NOT IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused')
-            AND (EXISTS (SELECT 1 FROM run_models WHERE run_id=r.id AND model_id=m.model_id)
-                OR (m.scope='instance' AND NOT EXISTS (SELECT 1 FROM run_models WHERE run_id=r.id)))
             RETURNING id, model_id, run_id, expires_at, input_budget, output_budget, used_input, used_output, requests_per_minute, request_count, revoked, created_at")
             .bind(token_id)
             .bind(hash_token(token))
@@ -3300,6 +3355,16 @@ impl Store {
             .ok_or(StoreError::NotFound)?;
         if current.run_id != run_id || current.model_id != model_id {
             return Err(StoreError::InvalidValue("gateway token scope".into()));
+        }
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM run_gateway_models WHERE run_id=? AND model_id=?)",
+        )
+        .bind(run_id)
+        .bind(model_id)
+        .fetch_one(&mut *transaction)
+        .await?
+        {
+            return Err(StoreError::Forbidden);
         }
         let input_tokens =
             gateway_budget::admit(&mut transaction, &current, input_bytes, output_tokens).await?;
@@ -4944,6 +5009,7 @@ mod tests {
                 max_rework: 0,
             };
             let preview = TaskPreview {
+                coder_choice: None,
                 repository_id: "repo".into(),
                 default_branch: "main".into(),
                 models: vec![],
@@ -6191,6 +6257,7 @@ mod tests {
         };
         let key = "1234567890abcdef1234567890abcdef";
         let mut preview = TaskPreview {
+            coder_choice: None,
             issue: None,
             repository_id: "repo".into(),
             default_branch: "main".into(),
@@ -9865,6 +9932,91 @@ mod tests {
             .await
             .unwrap());
         remove_fixture(store, path).await;
+    }
+
+    #[tokio::test]
+    async fn personal_coding_grant_follows_identity_and_rechecks_live_ownership(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        store
+            .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+            .await?;
+        store.create_run("old", "task").await?;
+        sqlx::raw_sql("UPDATE users SET is_superadmin=1 WHERE id='owner';
+            INSERT INTO users(id,username,display_name,is_superadmin) VALUES('other','other','Other',1);")
+            .execute(store.pool()).await?;
+        let input = CreateModelProfileInput {
+            name: "private",
+            model: "personal-coder",
+            base_url: "http://localhost",
+            protocol: "anthropic",
+            scope: "personal:owner",
+            harness: "minimal@1",
+            adaptation_status: "unadapted",
+            api_key_last4: "",
+            api_key_ciphertext: "",
+        };
+        with_request_actor(
+            "owner".into(),
+            store.register_model_profile("private", &input, Some(&session)),
+        )
+        .await?;
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='owner'")
+            .execute(store.pool())
+            .await?;
+        with_request_actor("owner".into(), async {
+            let choices = store.coding_options(&session, "acme", "api").await?;
+            assert_eq!(
+                choices
+                    .iter()
+                    .map(|m| m.model_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["private", "model"]
+            );
+            store
+                .create_selected_run("personal", "task", Some(&session), None, Some("priority"))
+                .await?;
+            assert!(matches!(
+                store
+                    .create_selected_run(
+                        "unauthorized",
+                        "task",
+                        Some(&session),
+                        None,
+                        Some("critic")
+                    )
+                    .await,
+                Err(StoreError::Conflict)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        assert!(matches!(
+            store.enqueue_agent("personal", "other").await,
+            Err(StoreError::Forbidden)
+        ));
+        store.enqueue_agent("personal", "owner").await?;
+        let token = issue_gateway_token_for_test(&store, "private", "personal").await;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.run_models("old").await?[0].model_id, "model");
+        let pinned = store.run_models("personal").await?;
+        assert_eq!(pinned[0].model_id, "private");
+        assert_eq!(pinned[1].model_id, "critic");
+        store
+            .reserve_gateway_request(&token, "personal", "private", 4, 1)
+            .await?;
+        for change in ["UPDATE auth_accounts SET must_change_password=1 WHERE user_id='owner'",
+            "UPDATE auth_accounts SET must_change_password=0; INSERT INTO organizations(id,name,slug) VALUES('shadow','Shadow','acme')",
+            "DELETE FROM organizations; UPDATE users SET username='renamed' WHERE id='owner'"] {
+            sqlx::raw_sql(change).execute(store.pool()).await?;
+            assert!(matches!(store.reserve_gateway_request(&token,"personal","private",4,1).await,Err(StoreError::Forbidden)));
+            assert_eq!(store.gateway_token("token-1").await?.request_count,1);
+            assert_eq!(store.run_models("personal").await?,pinned);
+        }
+        remove_fixture(store, path).await;
+        Ok(())
     }
 
     #[tokio::test]

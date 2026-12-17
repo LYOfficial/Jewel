@@ -10,9 +10,12 @@ use sqlx::SqlitePool;
 pub struct TaskPreview {
     pub repository_id: String,
     pub default_branch: String,
-    /// Exact ordered bindings returned by the repository models endpoint.
+    /// Ordered coder and reviewer after applying the optional coding choice.
     #[schema(max_items = 2)]
     pub models: Vec<ModelSelection>,
+    /// Override only the coder with a permitted profile ID or `priority`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coder_choice: Option<String>,
     pub tester_harness: Option<String>,
     // Preserve the digest of requests created before issue linking shipped.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,7 +55,10 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(session) = session {
             super::issues::project_writer(&mut tx, session, &preview.repository_id).await?;
-        } else if preview.issue.is_some() {
+            if input.merge_policy == "auto" {
+                super::admin_session(&mut tx, session).await?;
+            }
+        } else if preview.issue.is_some() || preview.coder_choice.is_some() {
             return Err(StoreError::Forbidden);
         }
         // Resolve a lost response before checking bindings that may since have changed.
@@ -95,7 +101,14 @@ impl Store {
             .await?;
         }
         let id = uuid::Uuid::now_v7().to_string();
-        let run = Self::insert_run(&mut tx, &id, &task, preview.tester_harness.as_deref()).await?;
+        let run = Self::insert_run(
+            &mut tx,
+            &id,
+            &task,
+            preview.tester_harness.as_deref(),
+            preview.coder_choice.as_deref(),
+        )
+        .await?;
         let models: Vec<ModelSelection> = sqlx::query_as(
             "SELECT role,model_id,model,protocol,harness FROM run_models WHERE run_id=? AND role!='tester' ORDER BY role"
         ).bind(&id).fetch_all(&mut *tx).await?;

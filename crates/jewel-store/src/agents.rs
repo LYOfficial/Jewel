@@ -274,6 +274,19 @@ impl Store {
             plan.validate(run, member)?;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM run_models b JOIN model_profiles m ON m.id=b.model_id
+            WHERE b.run_id=?1 AND m.scope GLOB 'personal:*' AND NOT EXISTS(
+              SELECT 1 FROM run_creators c JOIN run_gateway_models g USING(run_id)
+              WHERE c.run_id=b.run_id AND c.user_id=?2 AND g.model_id=b.model_id))",
+        )
+        .bind(run)
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
         if delegated {
             super::server_access::check_run_server(&mut tx, run, actor, None, false).await?;
         }

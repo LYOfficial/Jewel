@@ -1185,6 +1185,43 @@ api_curl -fsS "$bench_api/adaptation-reports" | python3 -c 'import json,sys
 h=json.load(sys.stdin)["health"];assert h["samples"]==1 and h["steps"]>=2,h
 print("Post-selection runtime health:",h)'
 echo 'Text and native Harness wire protocols, canonical checkpoints and pinned versions OK'
+# An unbound personal repository must use the creator's profile through the
+# worker's private gateway, without issuing a credential to the HTTP caller.
+personal_repo="$BASE_URL/api/v1/repositories/admin/personal-demo"
+api_curl -fsS -H 'content-type: application/json' -d '{"owner":"admin","name":"personal-demo","visibility":"private"}' \
+  "$BASE_URL/api/v1/repositories" >/dev/null
+demo_git push -q "$BASE_URL/git/admin/personal-demo.git" main
+personal_user=$(printf '%s' "$admin" | json_field '["user"]["id"]')
+personal_id=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
+  -d '{"name":"personal-demo","base_url":"http://mock-llm:8080","model":"mock-personal","scope":"personal:'"$personal_user"'","api_key":"personal-fixture"}' \
+  "$BASE_URL/api/v1/models" | json_field '["id"]')
+test "$(curl -fsS -H "Authorization: Bearer $session" "$personal_repo/coding-options" | json_field '["items"][0]["model_id"]')" = "$personal_id"
+personal_task=$(api_curl -fsS -H 'content-type: application/json' -d '{"owner":"admin","repository":"personal-demo","title":"Runtime harness","description":"Document native tool use"}' \
+  "$BASE_URL/api/v1/tasks" | json_field '["id"]')
+personal_run=$(curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' -d '{"coder_choice":"priority"}' \
+  "$BASE_URL/api/v1/tasks/$personal_task/runs" | json_field '["id"]')
+test "$(api_curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"run_id":"'"$personal_run"'"}' "$BASE_URL/api/v1/models/$personal_id/tokens")" = 403
+dispatch "$personal_run"
+i=0
+until [ "$(api_curl -fsS "$run_api" | json_field '["state"]')" = Reviewing ]; do
+  i=$((i+1))
+  [ "$i" -lt 60 ] || fail "${LINENO:-1}"
+  sleep 1
+done
+personal_checkpoint=$(api_curl -fsS "$run_api/events" | python3 -c 'import json,sys
+events=[json.loads(e["message"]) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
+def event(kind):
+    row,=[e for e in events if e.get("kind")==kind]; return row
+selection=event("models.selected"); coder,=selection["models"]
+assert selection["coder_choice"]=="priority" and coder["model_id"]==sys.argv[1] and coder["role"]=="coder"
+assert event("agent.assigned")["worker"]==sys.argv[2] and event("agent.checkout")["data"]["sandbox"]=="bubblewrap"
+checkpoint=event("checkpoint.appended"); assert checkpoint["business_commit"]==event("agent.published")["source_oid"]
+print(checkpoint["checkpoint"])' "$personal_id" "$worker_id")
+check_harness "$personal_run" "$personal_checkpoint" jewel-native@1
+curl -fsS -H "Authorization: Bearer $session" "$BASE_URL/api/v1/models/$personal_id/usage" | python3 -c 'import json,sys
+row,=json.load(sys.stdin)["items"]
+assert row==dict(run_id=sys.argv[1],model_id=sys.argv[2],requests=4,input_tokens=92,output_tokens=4474)' "$personal_run" "$personal_id"
+echo 'Personal coder: priority, worker-only credentials, sandbox, usage and published checkpoint OK'
 i=0
 until [ "$(api_curl -fsS "$blocked_api" | json_field '["state"]')" = failed ]; do
   i=$((i+1))

@@ -215,9 +215,14 @@ export default function ModelCards({
     .map((model) => {
       const adapted = model.adaptation_status === "adapted";
       const retest = model.adaptation_status === "needs_retest";
+      const owner = model.scope.startsWith("personal:") ? model.scope.slice(9) : undefined;
+      const username =
+        owner === data.identity?.user.id
+          ? data.identity?.user.username
+          : data.users.find((u) => u.id === owner)?.username;
       const lines = [
         [tr("model"), model.model],
-        [tr("scope"), term(model.scope)],
+        [tr("scope"), term(owner && username ? `personal:${username}` : model.scope)],
         [tr("protocol"), term(model.protocol)],
         ["Harness", model.harness],
       ];

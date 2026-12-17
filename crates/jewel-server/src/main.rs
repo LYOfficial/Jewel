@@ -419,7 +419,6 @@ async fn serve() -> Result<()> {
             "/api/v1/servers/{id}/permissions",
             get(server_access::list).post(server_access::save),
         )
-        .route("/api/v1/models", get(list_models).post(create_model))
         .route(
             "/api/v1/models/{id}/adapt",
             get(adaptation::plan).post(adaptation::start),
@@ -842,7 +841,7 @@ async fn bootstrap(
         store.visible_tasks(member),
         store.visible_runs(member),
         store.visible_servers(identity.as_deref()),
-        store.visible_models(member),
+        store.visible_models(identity.as_deref()),
         store.deployment_history(identity.as_deref(), &recent),
         store.visible_pull_requests(member),
         async {
@@ -2533,7 +2532,7 @@ fn container_logs_mask_overlapping_keys_and_structured_credentials() {
     );
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct CreateModelRequest {
     name: String,
     base_url: String,
@@ -2541,6 +2540,7 @@ struct CreateModelRequest {
     #[serde(default = "default_model_protocol")]
     protocol: String,
     #[serde(default = "default_model_scope")]
+    /// instance, organization:slug, repository:owner/name or personal:user-id.
     scope: String,
     #[serde(default = "default_harness")]
     harness: String,
@@ -2586,24 +2586,25 @@ async fn superadmin_id(store: &Store, headers: &HeaderMap) -> Result<String, Res
 
 /// Replace the project's model bindings as a superadmin.
 #[utoipa::path(put, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", request_body = RepositoryModels,
-    responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>)))]
+    responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>), (status = 400, description = "Ineligible binding")))]
 async fn set_repository_models(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Json(input): Json<RepositoryModels>,
 ) -> Response {
-    let actor = match superadmin_id(&store, &headers).await {
-        Ok(id) => id,
+    let session = match server_access::admin(&auth, &headers) {
+        Ok(session) => session,
         Err(response) => return response,
     };
     match store
-        .set_repository_models(
+        .bind_repository_models(
             &owner,
             &repo,
             &input.coder,
             input.reviewer.as_deref(),
-            &actor,
+            session,
         )
         .await
     {
@@ -2633,20 +2634,79 @@ async fn run_models(State(store): State<Store>, Path(id): Path<String>) -> Respo
     }
 }
 
+/// Human accounts eligible for a personal allocation. Administrator session only.
+#[utoipa::path(get, path = "/api/v1/admin/model-recipients", tag = "Administration",
+    responses((status = 200, body = openapi::Items<jewel_store::UserRecord>)))]
+async fn model_recipients(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let items = store
+        .model_recipients(server_access::admin(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    )
+        .into_response())
+}
+
+/// First 100 eligible coding profiles, ordered by scope then name. No endpoint or credential metadata.
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/coding-options", tag = "Tasks",
+    responses((status = 200, body = openapi::Items<jewel_store::CodingOption>), (status = 404, description = "Unknown repository")))]
+async fn coding_options(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let items = store
+        .coding_options(
+            server_access::member_session(&auth, &headers)?,
+            &owner,
+            &repo,
+        )
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    )
+        .into_response())
+}
+
+/// List profiles visible to the caller. Member endpoints and key suffixes are redacted.
+#[utoipa::path(get, path = "/api/v1/models", tag = "Gateway", responses((status = 200, body = openapi::Items<jewel_store::ModelProfileRecord>)))]
 async fn list_models(
     State(store): State<Store>,
     auth: server_access::Session,
 ) -> impl IntoResponse {
-    match store.visible_models(server_access::member(&auth)).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+    match store.visible_models(auth.as_deref()).await {
+        Ok(items) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"items": items})),
+        )
+            .into_response(),
         Err(error) => store_error(error),
     }
 }
 
+/// Register a model. Personal profiles require a human administrator session.
+#[utoipa::path(post, path = "/api/v1/models", tag = "Gateway", request_body = CreateModelRequest,
+    responses((status = 201, body = jewel_store::ModelProfileRecord), (status = 400, description = "Invalid model or scope"),
+    (status = 409, description = "Model name taken")))]
 async fn create_model(
     State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<CreateModelRequest>,
 ) -> impl IntoResponse {
+    let session = match server_access::optional_session(&auth, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     if request.adaptation_status != "unadapted"
         || !adaptation::available(&request.model, &request.harness)
     {
@@ -2669,7 +2729,7 @@ async fn create_model(
         Err(error) => return store_error(error),
     };
     match store
-        .create_model_profile(
+        .register_model_profile(
             &id,
             &CreateModelProfileInput {
                 name: &request.name,
@@ -2682,10 +2742,16 @@ async fn create_model(
                 api_key_last4: &last4,
                 api_key_ciphertext: &api_key_ciphertext,
             },
+            session,
         )
         .await
     {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(StoreError::Conflict) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"record already exists"})),
+        )
+            .into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -2783,6 +2849,10 @@ async fn issue_model_token(
         Ok(profile) => profile,
         Err(error) => return store_error(error),
     };
+    // Personal allocations are only available through the pinned worker flow.
+    if profile.scope.starts_with("personal:") {
+        return store_error(StoreError::Forbidden);
+    }
     if let Err(error) = store.run(&request.run_id).await {
         return store_error(error);
     }
@@ -2833,15 +2903,43 @@ async fn issue_model_token(
     responses((status = 204), (status = 404, description = "Unknown token for this model")))]
 async fn revoke_model_token(
     State(store): State<Store>,
+    auth: server_access::Session,
     Path((model_id, token_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
+    if let Err(error) = model_management_access(&store, &auth, &model_id).await {
+        return store_error(error);
+    }
     match store.revoke_gateway_token(&model_id, &token_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => store_error(error),
     }
 }
 
-async fn model_usage(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
+async fn model_management_access(
+    store: &Store,
+    auth: &server_access::Session,
+    id: &str,
+) -> Result<(), StoreError> {
+    if !auth.as_ref().is_some_and(|a| a.is_superadmin)
+        && store
+            .model_profile(id)
+            .await?
+            .scope
+            .starts_with("personal:")
+    {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(())
+}
+
+async fn model_usage(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(error) = model_management_access(&store, &auth, &id).await {
+        return store_error(error);
+    }
     match tokio::try_join!(store.model_usage(&id), store.harness_usage(&id)) {
         Ok((items, harness)) => Json(json!({"items": items,"harness":harness})).into_response(),
         Err(error) => store_error(error),
@@ -2933,8 +3031,12 @@ async fn model_chat(
 
 async fn list_adaptation_reports(
     State(store): State<Store>,
+    auth: server_access::Session,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(error) = model_management_access(&store, &auth, &id).await {
+        return store_error(error);
+    }
     match tokio::try_join!(
         store.harness_adaptation_reports(&id),
         store.harness_health(&id)
@@ -3467,22 +3569,41 @@ async fn merge_pull_request(
 #[serde(deny_unknown_fields)]
 struct RunOptions {
     tester_harness: Option<String>,
+    /// A permitted coding profile ID or `priority`. Requires a human session.
+    coder_choice: Option<String>,
 }
 
 /// Create another run for a task. Dispatch is separate.
-#[utoipa::path(post, path = "/api/v1/tasks/{id}/runs", tag = "Tasks", request_body = RunOptions, responses((status = 201, body = jewel_store::RunRecord)))]
+#[utoipa::path(post, path = "/api/v1/tasks/{id}/runs", tag = "Tasks", request_body = RunOptions, responses((status = 201, body = jewel_store::RunRecord), (status = 409, description = "Coding profile unavailable"), (status = 400, description = "Invalid model combination")))]
 async fn create_run(
     State(store): State<Store>,
     Path(task_id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     options: Option<Json<RunOptions>>,
 ) -> impl IntoResponse {
     let id = uuid::Uuid::now_v7().to_string();
     let Json(options) = options.unwrap_or_default();
+    let session = match server_access::optional_session(&auth, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     match store
-        .create_run_with_tester(&id, &task_id, options.tester_harness.as_deref())
+        .create_selected_run(
+            &id,
+            &task_id,
+            session,
+            options.tester_harness.as_deref(),
+            options.coder_choice.as_deref(),
+        )
         .await
     {
         Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
+        Err(StoreError::Conflict) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"task_preview_changed"})),
+        )
+            .into_response(),
         Err(error) => store_error(error),
     }
 }

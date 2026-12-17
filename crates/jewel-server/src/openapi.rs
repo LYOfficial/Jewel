@@ -31,6 +31,8 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(server_access::invite))
         .routes(routes!(server_access::search_audit).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_access::admin_usage))
+        .routes(routes!(list_models, create_model))
+        .routes(routes!(model_recipients))
         .routes(
             routes!(
                 server_access::gateway_budget,
@@ -67,6 +69,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(repository_commit))
         .routes(routes!(repository_new_file).layer(DefaultBodyLimit::max(8192)))
         .routes(routes!(repository_models, set_repository_models))
+        .routes(routes!(coding_options))
         .routes(routes!(
             path_approvals::get_policy,
             path_approvals::set_policy

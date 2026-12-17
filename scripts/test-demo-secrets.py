@@ -23,7 +23,7 @@ def main(base):
     canaries = {
         'session': session, 'instance': os.environ['JEWEL_API_TOKEN'].encode(),
         'master': master, 'binary master': base64.b64decode(master, validate=True),
-        'coder': b'demo-secret', 'reviewer': b'review-fixture',
+        'coder': b'demo-secret', 'reviewer': b'review-fixture', 'personal': b'personal-fixture',
         'worker login': os.environ['DEMO_WORKER_PASSWORD'].encode(),
         'key passphrase': os.environ['DEMO_KEY_PHRASE'].encode(),
         'workflow key': os.environ['DEMO_REPORT_KEY'].encode(),
@@ -73,7 +73,8 @@ def main(base):
         assert all(row['id'] > prev['id'] for row, prev in pairwise(history))
     print('Scheduled SSH checks, ordered history and recovery after a failed node check OK')
     models = api('models')
-    assert len(models) == 2 and any(route['active'] for route in api('proxy'))
+    assert sorted(m['model'] for m in models) == ['mock-agent', 'mock-personal', 'mock-reviewer']
+    assert any(route['active'] for route in api('proxy'))
     for model in models:
         api('models/' + model['id'] + '/usage')
         api('models/' + model['id'] + '/adaptation-reports')

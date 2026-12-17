@@ -645,6 +645,111 @@ def check_administration(page, directory, admin):
     print('Gateway limit: three locales, validation, stale edit, lost receipt, zero cap, disable and denial OK')
 
 
+def check_quick_search(page, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    api('repositories', dict(owner='admin', name='palette'), admin, 201)
+    for i in range(22):
+        task = api('tasks', dict(owner='admin', repository='palette', title=f'Quickfind {i:02}'), admin, 201)['id']
+        run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    page.goto(base + '/#/')
+    page.reload()
+    picker = page.locator('main > header select').first
+    expect(page.locator('#view h1')).to_be_visible()
+    bundle, = [p.name for p in (ROOT / 'web/dist/_next/static/chunks').glob('*.js')
+               if b'aria-activedescendant' in p.read_bytes() and b'quickLimit' in p.read_bytes()]
+    assert bundle not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    assert not page.evaluate('name=>performance.getEntriesByType("resource").some(r=>r.name.includes(name))', bundle)
+    listing = page.locator('#quick-results')
+    selected = listing.locator('[aria-selected=true]')
+    options = listing.get_by_role('option')
+    unavailable = base + '/_next/static/chunks/' + bundle + '*'
+    page.route(unavailable, lambda r: r.fulfill(status=404, body=''))
+    page.locator('.j-quick input').click()
+    error = page.locator('.j-quick [role=alert]')
+    expect(error).to_be_visible(timeout=10000)
+    page.unroute(unavailable)
+    error.get_by_role('button').click()
+    expect(page.locator('#view h1')).to_be_visible()
+    for lang, width in [('en', 360), ('zh-TW', 390), ('zh-CN', 1440)]:
+        page.set_viewport_size(dict(width=width, height=844 if width < 400 else 900))
+        picker.select_option(lang)
+        picker.focus()
+        w = messages[lang]
+        search = page.get_by_role('combobox', name=w['globalSearch'])
+        page.keyboard.press('Meta+k' if lang == 'zh-TW' else 'Control+k')
+        expect(search).to_be_focused()
+        expect(search).to_have_attribute('aria-expanded', 'true')
+        expect(selected).to_contain_text(w['dashboard'])
+        search.press('ArrowUp')
+        expect(selected).to_contain_text(w['switchTheme'])
+        expect(selected).to_be_in_viewport()
+        search.press('ArrowDown')
+        expect(search).to_have_attribute('aria-activedescendant', 'quick-0')
+        search.fill('qUICKfind  admin/palette')
+        expect(options).to_have_count(20)
+        expect(page.get_by_text(w['quickLimit'].format(20, 22))).to_be_visible()
+        assert listing.evaluate('e=>e.scrollWidth<=e.clientWidth && e.getBoundingClientRect().right<=innerWidth')
+        assert options.first.bounding_box()['height'] >= 44
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(folder) / f'quick-search-{width}.png')
+        search.fill('no-such-item-81997')
+        expect(page.get_by_text(w['noMatches'], exact=True)).to_be_visible()
+        assert search.get_attribute('aria-activedescendant') is None
+        search.fill('admin/palette')
+        expect(selected).to_have_attribute('href', '#/r/admin~palette')
+        search.fill('>')
+        expect(options).to_have_count(3)
+        expect(selected).to_contain_text(w['newTask'])
+        search.dispatch_event('keydown', dict(key='Enter', isComposing=True))
+        expect(page.locator('dialog[open]')).to_have_count(0)
+        search.press('Escape')
+        expect(picker).to_be_focused()
+        expect(search).to_have_value('')
+        expect(search).to_have_attribute('aria-expanded', 'false')
+        if width < 400:
+            search.click()
+            assert search.bounding_box()['width'] > width - 90
+            page.locator('.j-quick').get_by_role('button', name=w['close']).click()
+            expect(listing).to_have_count(0)
+    theme = page.locator('html').get_attribute('data-theme')
+    for target in ['light' if theme == 'dark' else 'dark', theme]:
+        search.click()
+        search.fill('> ' + w['switchTheme'])
+        selected.click()
+        expect(page.locator('html')).to_have_attribute('data-theme', target)
+        expect(listing).to_have_count(0)
+    search.click()
+    search.fill('> ' + w['newTask'])
+    search.press('Enter')
+    title = page.locator('dialog.j-task [name=title]')
+    expect(title).to_be_focused()
+    title.press('Control+k')
+    expect(title).to_be_focused()
+    title.press('Escape')
+    expect(search).to_be_focused()
+    expect(search).to_have_attribute('aria-expanded', 'false')
+    search.click()
+    search.fill('> ' + w['notifications'])
+    selected.click()
+    inbox = page.get_by_role('dialog', name=w['notificationsLabel'])
+    expect(inbox).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(inbox).to_have_count(0)
+    expect(search).to_have_attribute('aria-expanded', 'false')
+    search.click()
+    search.fill(run)
+    expect(selected).to_have_attribute('href', '#/run/' + run)
+    search.press('Enter')
+    page.wait_for_url(base + '/#/run/' + run)
+    expect(page.locator('#view h1')).to_contain_text('Quickfind 21')
+    for path, heading in [('states', 'statusComponents'), ('setup', 'initialSetup')]:
+        page.goto(base + '/#/' + path)
+        expect(page.get_by_role('heading', name=w[heading], exact=True)).to_be_visible()
+    page.set_viewport_size(dict(width=375, height=812))
+    print('Quick search: deferred index, three locales, short list, ranking, IME, focus, commands and Run navigation OK')
+
+
 def check_lazy_routes(page):
     base = fixture['api'].__globals__['base']
     m = messages['zh-CN']
@@ -2874,6 +2979,12 @@ def check_imported_history(page, directory, admin):
         page.set_viewport_size(dict(width=360, height=820))
         page.locator('select:has(option[value="zh-TW"])').first.select_option('zh-CN')
         m = messages['zh-CN']
+        page.reload()
+        search = page.get_by_role('combobox', name=m['globalSearch'])
+        search.click()
+        search.fill('admin/archives  gone main')
+        expect(page.locator('#quick-results [aria-selected=true]')).to_have_attribute('href', '#/pr/' + pr)
+        search.press('Escape')
         retry = page.get_by_role('alert').get_by_role('button', name=m['retry'], exact=True)
         for i, result in enumerate([dict(history, pr_id=note), dict(history, items=[dict(item, pull_request_id=note)]),
                                     dict(history, items=[item, item]), dict(history, items=[dict(item, detail='{')])]):
@@ -3030,6 +3141,7 @@ if __name__ == '__main__':
             check_imported_history(page, directory, admin)
             check_webhooks(page)
             check_administration(page, directory, admin)
+            check_quick_search(page, admin)
             check_lazy_routes(page)
             check_offline_app(page)
             check_logout(page, admin)

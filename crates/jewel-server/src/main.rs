@@ -389,24 +389,6 @@ async fn serve() -> Result<()> {
             get(download_job_artifact),
         )
         .route("/api/v1/jobs/{id}/execute", post(execute_job))
-        .route("/api/v1/servers/{id}/probe", post(probes::manual))
-        .route(
-            "/api/v1/servers/{id}/revoke",
-            post(server_revocation::handle),
-        )
-        .route(
-            "/api/v1/servers/{id}/key-rotation",
-            post(server_rotation::handle),
-        )
-        .route(
-            "/api/v1/servers/{id}/install-node",
-            post(enrollment::install_node),
-        )
-        .route(
-            "/api/v1/servers/{id}/node-update",
-            post(enrollment::update_node),
-        )
-        .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route(
             "/api/v1/models/{id}/adapt",
             get(adaptation::plan).post(adaptation::start),
@@ -2212,9 +2194,12 @@ fn provided_login<'de, D: serde::Deserializer<'de>>(
     enrollment::Login::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct DockerActionRequest {
+    #[schema(
+        pattern = "^(info|df|listeners|ps|inspect|logs|stats|start|stop|restart|kill|rm|images[.](ls|prune)|volumes[.]ls|networks[.]ls)$"
+    )]
     method: String,
     resource: Option<String>,
     confirmation: Option<String>,
@@ -2328,6 +2313,19 @@ async fn create_server(
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct DockerActionReceipt {
+    /// Method-specific inventory, usage, logs, cleanup preview or action receipt.
+    #[schema(value_type = Object)]
+    docker: serde_json::Value,
+}
+
+/// Requires operator access to a ready deployment host. Check the inventory before a mutation.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/docker", tag = "Servers", request_body = DockerActionRequest,
+    responses((status = 200, body = DockerActionReceipt), (status = 400, description = "Unsupported method or host locked"),
+        (status = 404, description = "Unknown server"), (status = 409, description = "Host not ready, missing confirmation or stale inventory"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid action fields"),
+        (status = 502, description = "Connection or engine action failed; refresh inventory")))]
 async fn server_docker(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2509,7 +2507,9 @@ async fn server_docker(
         };
         return (
             [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"docker":inventory})),
+            Json(DockerActionReceipt {
+                docker: json!(inventory),
+            }),
         )
             .into_response();
     }
@@ -2539,7 +2539,7 @@ async fn server_docker(
             return store_error(e);
         }
     }
-    Json(json!({"docker":result})).into_response()
+    Json(DockerActionReceipt { docker: result }).into_response()
 }
 
 fn mask_container_logs(logs: &str, secrets: &[String]) -> String {

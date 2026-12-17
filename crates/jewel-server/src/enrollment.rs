@@ -213,19 +213,21 @@ pub(super) fn invalid_body(rejection: axum::extract::rejection::JsonRejection) -
     error(rejection.status(), "invalid_ssh_request")
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InstallNode {
     confirm: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
 pub(super) enum UpdateNode {
     Check {},
     Apply {
         confirm: bool,
+        #[schema(pattern = "^[0-9a-f]{64}$")]
         installed_sha256: String,
+        #[schema(pattern = "^[0-9a-f]{64}$")]
         bundled_sha256: String,
     },
 }
@@ -286,6 +288,55 @@ fn install_error(error: SshClientError) -> (StatusCode, &'static str) {
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct NodeComparison {
+    #[schema(pattern = "^(x86_64|aarch64)$")]
+    arch: &'static str,
+    #[schema(pattern = "^[0-9a-f]{64}$")]
+    installed_sha256: String,
+    #[schema(pattern = "^[0-9a-f]{64}$")]
+    bundled_sha256: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum NodeUpdateResult {
+    Checked(NodeComparison),
+    Updated(Box<probes::ProbeReceipt>),
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum NodeReceipt {
+    Success {
+        #[schema(minimum = 200, maximum = 200)]
+        status: u16,
+        body: Box<probes::ProbeReceipt>,
+    },
+    Failure {
+        #[schema(minimum = 400, maximum = 599)]
+        status: u16,
+        body: NodeFailure,
+    },
+}
+
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+struct NodeFailure {
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+}
+
+/// Install on a pinned server as a manager. HTTP 202 means admitted, not installed.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/install-node", tag = "Servers", request_body = InstallNode,
+    params(("X-Jewel-Node-Receipt" = Option<String>, Header, description = "Set to 1 to receive a streamed JSON receipt after admission")),
+    responses((status = 200, body = probes::ProbeReceipt),
+        (status = 202, body = NodeReceipt, description = "Leading whitespace then one final JSON object; check its status"),
+        (status = 400, description = "Confirmation or host pin required"), (status = 404, description = "Unknown server"),
+        (status = 409, description = "Existing file, host changed or inspection required"), (status = 413, description = "Body exceeds 4096 bytes"),
+        (status = 422, description = "Invalid request or incompatible node"), (status = 429, description = "Host or installer busy"),
+        (status = 502, description = "Connection, upload or probe failed"), (status = 503, description = "No matching binary"),
+        (status = 507, description = "Insufficient storage")))]
 pub(super) async fn install_node(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -295,6 +346,16 @@ pub(super) async fn install_node(
     publish_node(store, id, request.confirm, None, headers).await
 }
 
+/// Compare installed and bundled binaries as a manager, or confirm both hashes for replacement.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/node-update", tag = "Servers", request_body = UpdateNode,
+    params(("X-Jewel-Node-Receipt" = Option<String>, Header, description = "Set to 1 for streamed apply receipts. Check always returns directly.")),
+    responses((status = 200, body = NodeUpdateResult),
+        (status = 202, body = NodeReceipt, description = "Apply admitted. Read the final JSON status after any leading whitespace"),
+        (status = 400, description = "Confirmation or host pin required"), (status = 404, description = "Unknown server"),
+        (status = 409, description = "Missing node, stale hashes, host changed or inspection required"), (status = 413, description = "Body exceeds 4096 bytes"),
+        (status = 422, description = "Invalid request or incompatible node"), (status = 429, description = "Host or installer busy"),
+        (status = 502, description = "Connection, upload or probe failed, or update rolled back"), (status = 503, description = "No matching binary"),
+        (status = 507, description = "Insufficient storage")))]
 pub(super) async fn update_node(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -309,15 +370,18 @@ pub(super) async fn update_node(
 // proxy drops the request. The task owns both the host guard and upload slot.
 async fn node_receipt(
     headers: HeaderMap,
-    operation: impl Future<Output = Response> + Send + 'static,
+    operation: impl Future<Output = Result<probes::ProbeReceipt, Response>> + Send + 'static,
 ) -> Response {
     let task = tokio::spawn(operation);
     let result = async move {
         task.await
-            .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "node_transfer_interrupted"))
+            .unwrap_or_else(|_| Err(error(StatusCode::BAD_GATEWAY, "node_transfer_interrupted")))
     };
     if headers.get("x-jewel-node-receipt").is_none_or(|v| v != "1") {
-        return result.await;
+        return match result.await {
+            Ok(body) => Json(NodeUpdateResult::Updated(Box::new(body))).into_response(),
+            Err(response) => response,
+        };
     }
     // Leading JSON whitespace keeps the upstream read timeout alive. The
     // original status travels inside the receipt since headers are sent early.
@@ -332,15 +396,25 @@ async fn node_receipt(
                 _ = tick.tick() => { let _ = tx.try_send(Ok("\n".into())); }
             }
         };
-        let status = response.status().as_u16();
-        let Ok(bytes) = to_bytes(response.into_body(), 1024 * 1024).await else {
-            return;
+        let receipt = match response {
+            Ok(body) => NodeReceipt::Success {
+                status: 200,
+                body: Box::new(body),
+            },
+            Err(response) => {
+                let status = response.status().as_u16();
+                let Ok(bytes) = to_bytes(response.into_body(), 1024 * 1024).await else {
+                    return;
+                };
+                let Ok(body) = serde_json::from_slice(&bytes) else {
+                    return;
+                };
+                NodeReceipt::Failure { status, body }
+            }
         };
-        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return;
-        };
-        let receipt = json!({"status": status, "body": body});
-        let _ = tx.send(Ok(receipt.to_string().into())).await;
+        if let Ok(bytes) = serde_json::to_vec(&receipt) {
+            let _ = tx.send(Ok(bytes.into())).await;
+        }
     });
     (
         StatusCode::ACCEPTED,
@@ -472,7 +546,12 @@ async fn publish_node(
                     }
                     return store_error(e);
                 }
-                return Json(json!({"arch":arch.name(), "installed_sha256":installed, "bundled_sha256":digest})).into_response();
+                return Json(NodeUpdateResult::Checked(NodeComparison {
+                    arch: arch.name(),
+                    installed_sha256: installed,
+                    bundled_sha256: digest,
+                }))
+                .into_response();
             }
             UpdateNode::Apply {
                 installed_sha256,
@@ -542,10 +621,10 @@ async fn publish_node(
                 ))
                 .await
             {
-                return store_error(e);
+                return Err(store_error(e));
             }
             if status != StatusCode::OK {
-                return error(status, code);
+                return Err(error(status, code));
             }
             guard.received(total);
             let result = probes::run(&store, guard, Some(&operator)).await;
@@ -553,9 +632,9 @@ async fn publish_node(
                 .check_server_access(&token, &id, ServerAccess::Manage)
                 .await
             {
-                return store_error(e);
+                return Err(store_error(e));
             }
-            result.unwrap_or_else(store_error)
+            result
         }),
     )
     .await
@@ -850,7 +929,7 @@ mod node_tests {
         let response = node_receipt(headers.clone(), async move {
             wait.await.unwrap();
             done.send(()).unwrap();
-            StatusCode::OK.into_response()
+            Err(error(StatusCode::BAD_GATEWAY, "node_transfer_interrupted"))
         })
         .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
@@ -870,7 +949,7 @@ mod node_tests {
             .unwrap()
             .unwrap();
 
-        let refuse = || async { error(StatusCode::CONFLICT, "node_already_exists") };
+        let refuse = || async { Err(error(StatusCode::CONFLICT, "node_already_exists")) };
         let plain = node_receipt(HeaderMap::new(), refuse()).await;
         assert_eq!(plain.status(), StatusCode::CONFLICT);
         let streamed = node_receipt(headers, refuse()).await;

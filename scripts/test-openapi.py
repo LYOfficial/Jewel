@@ -20,6 +20,8 @@ from urllib.request import Request, urlopen
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
 
+from remote_contract import REMOTE
+
 
 fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
 api = fixture['api']
@@ -465,12 +467,54 @@ def check_server_permissions(call, directory, admin, alice, server):
     print('Server grants: live roster, scoped replacement, stale edits, revocation and audit rollback OK')
 
 
-def check_server_settings(call, directory, admin, alice):
+def check_remote_actions(call, spec, server, admin, alice):
+    # The host is unconfirmed. Reject the requests locally, before any SSH
+    # connection; successful operations are verified in the Compose fixture.
+    root = Draft202012Validator(spec)
+    cases = {'probe': (None, 409), 'install-node': (dict(confirm=True), 400),
+             'node-update': (dict(action='check'), 400), 'key-rotation': (dict(action='check'), 409),
+             'revoke': (dict(action='check'), 409), 'docker': (dict(method='info'), 409)}
+    assert cases.keys() == REMOTE
+    for name, (body, denied) in cases.items():
+        path = f'servers/{server}/{name}'
+        op = spec['paths']['/api/v1/servers/{id}/' + name]['post']
+        for token, status in [(None, 401), (fixture['STATIC'], 403), (alice, 403), (admin, denied)]:
+            call(path, body, status, token=token, method='POST')
+        if name == 'probe':
+            assert 'requestBody' not in op
+            continue
+        schema = root.evolve(schema=op['requestBody']['content']['application/json']['schema'])
+        extra = dict(body, unknown=True)
+        assert not schema.is_valid(extra)
+        api(path, extra, admin, 422)
+        api(path, dict(body, extra='x' * 4096), admin, 413)
+        if name == 'node-update':
+            update = dict(action='apply', confirm=True, installed_sha256='a' * 64, bundled_sha256='b' * 64)
+            assert schema.is_valid(update)
+            for key in ('installed_sha256', 'bundled_sha256'):
+                for bad in ('', 'a' * 63, 'B' * 64, 'c' * 65):
+                    assert not schema.is_valid(dict(update, **{key: bad}))
+            assert not schema.is_valid(dict(update, arch='x86_64'))
+        if name in ('install-node', 'node-update'):
+            header, = op['parameters']
+            assert header['in'] == 'header' and header['name'] == 'X-Jewel-Node-Receipt' and not header['required']
+            envelope = root.evolve(schema=op['responses']['202']['content']['application/json']['schema'])
+            failure = dict(status=409, body=dict(error='node_update_changed'))
+            assert envelope.is_valid(failure) and not envelope.is_valid(dict(failure, status=200))
+            assert not envelope.is_valid(dict(failure, status=202)) and not envelope.is_valid(dict(status=502, body={}))
+    rotation = root.evolve(schema=spec['components']['schemas']['KeyRotationReceipt'])
+    ready = dict(phase='ready', previous='SHA256:' + 'A'*43, next=None)
+    assert rotation.is_valid(ready) and not rotation.is_valid(dict(ready, next=ready['previous']))
+    assert not rotation.is_valid(dict(ready, phase='completed'))
+
+
+def check_server_settings(call, directory, admin, alice, spec):
     original = dict(name='worker-a', region='west', labels=['linux'], capacity=3)
     draft = dict(original, host='localhost', user='demo')
     row = call('servers', draft, 201)
     assert row['port'] == 22 and row['role'] == 'worker' and row['status'] == 'pending'
     assert call('servers')['items'] == [row] and 'permissions' not in row
+    check_remote_actions(call, spec, row['id'], admin, alice)
     assert call('servers', draft, 409)['error'] == 'server_name_taken'
     assert call('servers/identity', dict(host='unused.invalid', name=row['name'], port=22), 409)['error'] == 'server_name_taken'
     check_server_permissions(call, directory, admin, alice, row['id'])
@@ -950,12 +994,16 @@ def exercise(spec, directory, admin, extra_secrets):
             schema = root.evolve(schema=body['content']['application/json']['schema'])
             assert schema.is_valid({}) and not schema.is_valid(None)
     check_enrollment(call, spec, admin, fresh, extra_secrets)
-    check_server_settings(call, directory, admin, fresh)
+    check_server_settings(call, directory, admin, fresh, spec)
     check_creation(directory, admin, fresh, invite['user']['id'])
     check_audit(call, directory, admin)
-    assert len(seen) == len(routes), {op['operationId'] for op in routes.values()} - seen
+    ids = {op['operationId'] for op in routes.values()}
+    assert len(ids) == len(routes)
+    compose = {spec['paths']['/api/v1/servers/{id}/' + name]['post']['operationId'] for name in REMOTE}
+    assert ids - seen == compose, ids - seen
     print(f"OpenAPI {spec['openapi']}: {len(spec['paths'])} paths, {len(seen)} live operations, "
-          f"{len(spec['components']['schemas'])} schemas; CLI/HTTP, roles, body limits and revisions OK")
+          f"{len(compose)} remote denials (success requires Compose), {len(spec['components']['schemas'])} schemas; "
+          "CLI/HTTP, roles, body limits and revisions OK")
 
 
 if __name__ == '__main__':

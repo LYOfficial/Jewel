@@ -24,18 +24,31 @@ document does not grant access to the operations it describes.
 
 The Forge subset covers password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
-server listing, SSH identity discovery, registration, settings, permissions and probe history, code browsing and
+server listing, SSH identity discovery, registration, settings, permissions,
+probes and history, node installation and updates, managed key rotation,
+offboarding, the Docker action envelope, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
-including OAuth, Git transport, live events, job execution, remote node operations
+including OAuth, Git transport, live events, job execution
 and delivery, are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document and exercise each documented operation against a disposable instance.
+document, exercise the local operations and check denial paths for six remote
+operations. For the latter's successful requests and responses, install
+`jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
+on a Linux Compose host. CI runs both suites. The Compose checks use the live
+document from the same instance as the SSH and Docker operations. They validate
+both direct and streamed receipts, including a rejected second installation.
+
+`key-rotation`, `revoke`, `install-node`, `node-update` and `docker` accept up to
+4096 bytes of JSON each. `probe` requires no body. For installation and update
+apply, `X-Jewel-Node-Receipt: 1` requests HTTP 202 after admission. Read through
+the leading whitespace to the final `{status,body}`. Only an inner status of 200
+with a probe receipt indicates success. Check the installed digest if disconnected.
 
 ### Repository webhooks
 

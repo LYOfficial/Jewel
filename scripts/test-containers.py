@@ -10,6 +10,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from remote_contract import ENGINE, RemoteContract
+
 
 def compose(*args, data=None):
     return subprocess.check_output(['docker', 'compose', *args], input=data, timeout=45).decode().strip()
@@ -63,16 +65,20 @@ def preview_in_browser(base, deploy, session, old):
 
 def main(base, deploy, worker, revision):
     session = sys.stdin.readline().strip()
+    contract = RemoteContract(base, session)
 
     def api(method, *, server=deploy, token=session, expected=200, **params):
-        req = Request(f'{base}/api/v1/servers/{server}/docker', json.dumps(dict(method=method, **params)).encode(),
+        body = dict(method=method, **params)
+        req = Request(f'{base}/api/v1/servers/{server}/docker', json.dumps(body).encode(),
                       {'Content-Type': 'application/json', 'Authorization': f'Bearer {token}'})
         try:
             with urlopen(req, timeout=35) as response:
                 assert response.status == expected, (method, response.status)
                 if method == 'listeners':
                     assert response.headers.get('Cache-Control') == 'no-store'
-                return json.load(response)['docker']
+                result = json.load(response)
+                contract.check('docker', body, response.status, result)
+                return result['docker']
         except HTTPError as exc:
             assert exc.code == expected, (method, exc.code, exc.read()[:300])
 
@@ -125,7 +131,9 @@ def main(base, deploy, worker, revision):
     for attempt in range(3):
         try:
             with urlopen(Request(endpoint, b'{}', headers), timeout=45) as response:
-                sample = json.load(response)['node']
+                receipt = json.load(response)
+                contract.check('probe', {}, response.status, receipt)
+                sample = receipt['node']
             break
         except HTTPError as exc:
             if exc.code != 429 or attempt == 2:
@@ -169,6 +177,7 @@ def main(base, deploy, worker, revision):
     docker('volume', 'rm', volume)
     ids = {i['id'] for i in api('images.ls')['items']}
     assert old not in ids and {live, rebuilt, pinned, protected} <= ids
+    contract.require(ENGINE | {'probe'})
     assert docker('inspect', '--format', '{{.Id}}', original) == original
     print('Engine: masked logs, CPU/memory, restart, unmanaged rejection, stale preview and rollback pins OK', stats)
 

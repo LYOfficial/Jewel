@@ -31,6 +31,12 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(list_servers, create_server).layer(DefaultBodyLimit::max(128 * 1024)))
         .routes(routes!(enrollment::identity).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(probes::history))
+        .routes(routes!(probes::manual))
+        .routes(routes!(server_rotation::handle).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(server_revocation::handle).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(enrollment::install_node).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(enrollment::update_node).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(server_docker).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(git_tokens::list, git_tokens::issue))
         .routes(routes!(git_tokens::revoke))
         .routes(routes!(git_tokens::agents, git_tokens::issue_agent))
@@ -123,6 +129,9 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         "LinkTarget",
         "KeyInput",
         "EnrollmentLogin",
+        "KeyRotationRequest",
+        "ServerRevocationRequest",
+        "UpdateNode",
     ] {
         if let Some(RefOr::T(Schema::OneOf(variants))) = components.schemas.get_mut(name) {
             for variant in &mut variants.items {

@@ -195,6 +195,53 @@ pub(super) async fn history(
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct NodeSnapshot {
+    #[serde(flatten)]
+    info: jewel_node::NodeInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_checks: Option<jewel_ssh::WorkerChecks>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_cache: Option<BuildCacheSample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_cleanup: Option<WorkspaceCleanup>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum BuildCacheSample {
+    Measured { bytes: i64, idle_bytes: i64 },
+    Unknown { unknown: bool },
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum WorkspaceCleanup {
+    Report {
+        removed: u64,
+        errors: u64,
+        pressure: bool,
+    },
+    Failed {
+        failed: bool,
+    },
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct ProbeReceipt {
+    server: jewel_store::ServerRecord,
+    #[schema(value_type = NodeSnapshot)]
+    node: Value,
+    /// Null when the optional link measurement did not complete.
+    #[schema(value_type = Option<relay::Link>, required = true)]
+    link: Value,
+}
+
+/// Check a pinned host using management or operator access. No body is required.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/probe", operation_id = "probe_server", tag = "Servers",
+    responses((status = 200, body = ProbeReceipt), (status = 404, description = "Unknown server"),
+        (status = 409, description = "Unconfirmed or changed host identity, or server being removed"),
+        (status = 429, description = "Probe busy"), (status = 502, description = "SSH or capability check failed")))]
 pub(super) async fn manual(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -224,7 +271,10 @@ pub(super) async fn manual(
     {
         return store_error(e);
     }
-    result.unwrap_or_else(store_error)
+    match result {
+        Ok(receipt) => Json(receipt).into_response(),
+        Err(response) => response,
+    }
 }
 
 async fn measure(options: SshConnectOptions, role: &str) -> Result<(Value, Value), ProbeFailure> {
@@ -245,36 +295,39 @@ async fn measure(options: SshConnectOptions, role: &str) -> Result<(Value, Value
     // another channel. Never promote a failed sandbox based on file presence.
     if let Ok((node, _)) = &mut result {
         if worker
-            && node["os"] == "linux"
-            && (node["job_sandbox"] != 1 || (role == "worker" && node["agent_sandbox"] != 1))
+            && node.info.os == "linux"
+            && (node.info.job_sandbox != 1 || (role == "worker" && node.info.agent_sandbox != 1))
         {
             let budget = Duration::from_secs(43)
                 .saturating_sub(started.elapsed())
                 .min(Duration::from_secs(5));
             if !budget.is_zero() {
                 if let Ok(Some(checks)) = timeout(budget, session.worker_checks()).await {
-                    node["worker_checks"] = json!(checks);
+                    node.worker_checks = Some(checks);
                 }
             }
         }
     }
-    result
+    result.map(|(node, link)| (json!(node), json!(link)))
 }
 
 // Admit only consistent integer totals. A timeout or incomplete response must
 // never look like a successful cleanup or expose arbitrary fields from a node.
-fn cache_sample(report: &Value) -> Option<Value> {
+fn cache_sample(report: &Value) -> Option<BuildCacheSample> {
     let bytes = report["bytes"].as_i64()?;
     let idle = report["idle_bytes"].as_i64()?;
     (0..=bytes)
         .contains(&idle)
-        .then(|| json!({"bytes":bytes,"idle_bytes":idle}))
+        .then_some(BuildCacheSample::Measured {
+            bytes,
+            idle_bytes: idle,
+        })
 }
 
 async fn capabilities(
     session: &mut NodeSession,
     worker: bool,
-) -> Result<(Value, Value), ProbeFailure> {
+) -> Result<(NodeSnapshot, Option<relay::Link>), ProbeFailure> {
     let response = session
         .request(RpcRequest {
             id: 1,
@@ -287,7 +340,7 @@ async fn capabilities(
             SshClientError::Timeout => ProbeFailure::Timeout,
             _ => ProbeFailure::Channel,
         })?;
-    let node = response
+    let info = response
         .result
         .filter(|_| response.error.is_none())
         .and_then(|v| serde_json::from_value::<jewel_node::NodeInfo>(v).ok())
@@ -300,10 +353,15 @@ async fn capabilities(
                 && n.hostname.len() <= 255
         })
         .ok_or(ProbeFailure::Invalid)?;
-    let mut snapshot = json!(node);
-    if node.docker {
-        snapshot["build_cache"] = json!({"unknown":true});
-    }
+    let mut snapshot = NodeSnapshot {
+        build_cache: info
+            .docker
+            .then_some(BuildCacheSample::Unknown { unknown: true }),
+        workspace_cleanup: None,
+        worker_checks: None,
+        info,
+    };
+    let node = &snapshot.info;
     if worker && node.workspace_gc == 1 {
         let request = session.request(RpcRequest {
             id: 2,
@@ -317,18 +375,18 @@ async fn capabilities(
             .filter(|r| r.error.is_none())
             .and_then(|r| r.result)
             .and_then(|r| {
-                Some(json!({
-                    "removed": r["removed"].as_u64()?,
-                    "errors": r["errors"].as_u64()?,
-                    "pressure": r["pressure"].as_bool()?
-                }))
+                Some(WorkspaceCleanup::Report {
+                    removed: r["removed"].as_u64()?,
+                    errors: r["errors"].as_u64()?,
+                    pressure: r["pressure"].as_bool()?,
+                })
             });
         let Some(report) = report else {
             // A timed-out RPC may still have a reply pending on this channel.
-            snapshot["workspace_cleanup"] = json!({"failed":true});
-            return Ok((snapshot, Value::Null));
+            snapshot.workspace_cleanup = Some(WorkspaceCleanup::Failed { failed: true });
+            return Ok((snapshot, None));
         };
-        snapshot["workspace_cleanup"] = report;
+        snapshot.workspace_cleanup = Some(report);
     }
     // A slow optional link sample must not invalidate a successful capability check.
     let link = timeout(Duration::from_secs(5), relay::measure(session, None))
@@ -351,18 +409,20 @@ async fn capabilities(
             .and_then(|r| r.result)
             .and_then(|v| cache_sample(&v))
         {
-            snapshot["build_cache"] = report;
+            snapshot.build_cache = Some(report);
         }
     }
-    Ok((snapshot, json!(link)))
+    Ok((snapshot, link))
 }
 
 #[test]
 fn cache_probe_filters_untrusted_fields_and_invalid_sizes() {
     let expected = json!({"bytes":8,"idle_bytes":0});
     assert_eq!(
-        cache_sample(&json!({"bytes":8,"idle_bytes":0,"description":"private"})),
-        Some(expected)
+        json!(cache_sample(
+            &json!({"bytes":8,"idle_bytes":0,"description":"private"})
+        )),
+        expected
     );
     for report in [
         json!({"bytes":5}),
@@ -378,13 +438,13 @@ pub(super) async fn run(
     store: &Store,
     guard: Guard,
     actor: Option<&str>,
-) -> Result<Response, StoreError> {
-    let server = store.server(&guard.0).await?;
+) -> Result<ProbeReceipt, Response> {
+    let server = store.server(&guard.0).await.map_err(store_error)?;
     if server.host_key_confirmed == 0
         || server.host_key_fingerprint.trim().is_empty()
         || server.status == "revoking"
     {
-        return Ok((
+        return Err((
             StatusCode::CONFLICT,
             Json(json!({"error":"probe_unconfirmed"})),
         )
@@ -402,7 +462,7 @@ pub(super) async fn run(
         Err(StoreError::InvalidMasterKey | StoreError::InvalidValue(_)) => {
             Err(ProbeFailure::Credentials)
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(store_error(e)),
     };
     let server = store
         .record_server_probe(
@@ -410,22 +470,23 @@ pub(super) async fn run(
             actor,
             measured.as_ref().map(|(n, l)| (n, l)).map_err(|e| *e),
         )
-        .await?;
-    Ok(match measured {
-        Ok((node, link)) => Json(json!({"server":server,"node":node,"link":link})).into_response(),
+        .await
+        .map_err(store_error)?;
+    match measured {
+        Ok((node, link)) => Ok(ProbeReceipt { server, node, link }),
         Err(e) => {
             let status = if matches!(e, ProbeFailure::Identity) {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::BAD_GATEWAY
             };
-            (
+            Err((
                 status,
                 Json(json!({"error":e.code(),"status":server.status})),
             )
-                .into_response()
+                .into_response())
         }
-    })
+    }
 }
 
 pub(super) async fn scheduler(store: Store, seconds: u32) {
@@ -455,7 +516,10 @@ pub(super) async fn scheduler(store: Store, seconds: u32) {
             };
             let db = store.clone();
             active.spawn(async move {
-                if run(&db, guard, None).await.is_err() {
+                if run(&db, guard, None)
+                    .await
+                    .is_err_and(|r| r.status() == StatusCode::INTERNAL_SERVER_ERROR)
+                {
                     tracing::warn!(server_id = %id, "Cannot record scheduled server check");
                 }
             });

@@ -27,20 +27,34 @@ pub(super) fn access(id: &str) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> 
     gate(id).try_read_owned().ok()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ServerRevocationRequest)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
     Check {},
     Apply { confirm: bool, expected: Preview },
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
+#[schema(as = ServerRevocationPreview)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Preview {
     host_key: String,
     key: String,
     pending: bool,
+    #[schema(minimum = 0)]
     archives: i64,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum ServerRevocationReceipt {
+    Check(Preview),
+    Removed {
+        #[schema(pattern = "^revoked$")]
+        phase: &'static str,
+        key: String,
+    },
 }
 
 fn conflict(code: &str) -> Response {
@@ -72,6 +86,12 @@ fn remote(e: SshClientError) -> Response {
     }
 }
 
+/// Superadmin only. Echo the checked preview to remove the dedicated SSH key.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/revoke", operation_id = "revoke_server", tag = "Servers",
+    request_body = Action, responses((status = 200, body = ServerRevocationReceipt),
+        (status = 409, description = "Unavailable, blocked, changed or needs inspection"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid removal request"),
+        (status = 429, description = "Host busy"), (status = 502, description = "SSH verification interrupted; check again")))]
 pub(super) async fn handle(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -135,7 +155,9 @@ async fn revoke(
         archives,
     };
     match action {
-        Action::Check {} => return Ok(Json(preview).into_response()),
+        Action::Check {} => {
+            return Ok(Json(ServerRevocationReceipt::Check(preview)).into_response())
+        }
         Action::Apply {
             confirm: true,
             expected,
@@ -173,7 +195,11 @@ async fn revoke(
         Err(e) => return Err(remote(e)),
     }
     transition(Revocation::Finish).await.map_err(db_error)?;
-    Ok(Json(json!({"phase":"revoked","key":fingerprint})).into_response())
+    Ok(Json(ServerRevocationReceipt::Removed {
+        phase: "revoked",
+        key: fingerprint,
+    })
+    .into_response())
 }
 
 #[test]

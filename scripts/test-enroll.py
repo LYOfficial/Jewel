@@ -10,10 +10,13 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from remote_contract import RemoteContract, SSH
+
 
 def main(base, role, name, fingerprint):
     assert os.environ['COMPOSE_PROJECT_NAME'].startswith('jewel-e2e-')
     token = sys.stdin.readline().strip()
+    contract = RemoteContract(base, token)
     host = 'sshd-' + role
 
     def compose(service, *args, data=None, user=None):
@@ -49,10 +52,12 @@ def main(base, role, name, fingerprint):
                         assert progress['updating'] is False and progress['elapsed_seconds'] >= 9
                         assert progress['received'] == 262144 < progress['total']
                 envelope = json.load(response)
+                contract.check(path.rsplit('/', 1)[-1], body, response.status, envelope)
                 assert envelope['status'] == expected, (role, envelope['status'], envelope['body'].get('error'))
                 assert not {'login', 'password', 'private_key'}.intersection(envelope['body'])
                 return envelope['body']
             result = json.load(response)
+            contract.check(path.rsplit('/', 1)[-1], body, response.status, result)
             if response.status == 422 and result.get('error') == 'node_incompatible':
                 logs = subprocess.check_output(['docker', 'compose', 'logs', '--tail', '30', 'jewel'], text=True)
                 for stage in ('platform', 'digest', 'startup'):
@@ -480,6 +485,8 @@ with (root / 'artifact-quota-mib').open('x') as f: f.write('1')
                 assert row['status'] == 'degraded' and row['last_probe'] == probe['server']['last_probe']
         finally:
             compose(host, 'chmod', '700', node)
+    if role in ('worker', 'deploy'):
+        contract.require(SSH, streamed=role == 'worker')
     print(role, 'SSH login, dedicated key, non-root node installation, digest and overwrite refusal OK', file=sys.stderr)
     print(json.dumps(result))
 

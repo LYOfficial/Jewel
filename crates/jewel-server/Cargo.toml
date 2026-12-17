@@ -21,9 +21,9 @@ jewel-gateway = { path = "../jewel-gateway" }
 clap.workspace = true
 jewel-core = { path = "../jewel-core", features = ["utoipa"] }
 jewel-git = { path = "../jewel-git" }
-jewel-node = { path = "../jewel-node" }
+jewel-node = { path = "../jewel-node", features = ["utoipa"] }
 jewel-proxy = { path = "../jewel-proxy" }
-jewel-ssh = { path = "../jewel-ssh" }
+jewel-ssh = { path = "../jewel-ssh", features = ["utoipa"] }
 jewel-store = { path = "../jewel-store" }
 png = "0.18.1"
 rust-embed.workspace = true

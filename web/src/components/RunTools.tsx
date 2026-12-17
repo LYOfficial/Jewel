@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
+import { useLanguage } from "../i18n";
+import type { Api } from "./JewelApp";
+import { bytes, verifyFile } from "./fileSnapshot";
+import { useResource } from "./useResource";
 import { Icon } from "./Icon";
 import { EditorTree } from "./EditorTree";
 import type { Checkout, Tool } from "./toolHistory";
 import "./code-editor.css";
 
-type Api = <T>(url: string, options: RequestInit) => Promise<T>;
 type FileView = { text: string; previous?: string; mark?: string; ranges?: [number, number][] };
 type FileSnapshot = {
   path: string;
@@ -18,6 +20,22 @@ type FileSnapshot = {
   sha256: string;
   ranges: [number, number][];
 };
+
+type BlobView = { path: string; content: string; ref: string };
+
+function validRanges({ content, ranges }: FileSnapshot) {
+  if (content.includes("\r") || !Array.isArray(ranges) || ranges.length > 1024) return false;
+  const lines = content.split("\n").length - (content.endsWith("\n") || !content ? 1 : 0);
+  return ranges.every(
+    (pair, i) =>
+      Array.isArray(pair) &&
+      pair.length === 2 &&
+      pair.every(Number.isSafeInteger) &&
+      pair[0] >= (i ? ranges[i - 1][0] : 1) &&
+      pair[0] <= pair[1] &&
+      pair[1] <= lines,
+  );
+}
 
 function snapshot({ name, args, result, received }: Tool) {
   if (!received || typeof args?.path !== "string") return;
@@ -124,38 +142,29 @@ function FilePanel({
       : !tool && path && repo && checkout
         ? repo + "/blob?" + new URLSearchParams({ ref_name: checkout.base, path })
         : undefined;
-  const [file, setFile] = useState<FileView>();
-  const [error, setError] = useFeedback();
   const [retry, setRetry] = useState(0);
-  const [missing, setMissing] = useState(false);
   const oid = checkout?.base;
   const attempt = checkout?.attempt;
-  useEffect(() => {
-    if (!url) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    setError("");
-    void api<FileSnapshot>(url, { signal })
-      .then((data) => {
-        if (signal.aborted) return;
-        if (
-          data.path !== path ||
-          typeof data.content !== "string" ||
-          (receipt && (data.role !== role || data.attempt !== attempt || data.base !== oid || data.sha256 !== receipt))
-        ) {
-          setMissing(true);
-          return;
-        }
-        setFile({ text: data.content, ranges: data.ranges });
-      })
-      .catch((e) => {
-        if (signal.aborted) return;
-        if (receipt && e instanceof ApiError && e.status === 404) setMissing(true);
-        else setError(asError(e));
-      });
-    return () => controller.abort();
-  }, [api, url, receipt, path, role, attempt, oid, retry]);
-  if (error)
+  const validate = useCallback(
+    async (data: FileSnapshot | BlobView) => {
+      if (data?.path !== path || typeof data.content !== "string") return false;
+      if (!receipt) return "ref" in data && data.ref === oid && bytes(data.content) <= 1024 * 1024;
+      return (
+        !("ref" in data) &&
+        data.role === role &&
+        data.attempt === attempt &&
+        data.base === oid &&
+        data.sha256 === receipt &&
+        (await verifyFile(data, path)) &&
+        validRanges(data)
+      );
+    },
+    [receipt, path, role, attempt, oid],
+  );
+  const { value, error, status } = useResource(api, url, retry, 12000, validate);
+  const missing = !!receipt && status === 404;
+  const file = value && { text: value.content, ranges: "ref" in value ? undefined : value.ranges };
+  if (error && !missing)
     return (
       <p role="alert" className="p-3 text-xs">
         {error}{" "}

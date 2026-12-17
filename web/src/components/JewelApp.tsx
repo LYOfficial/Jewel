@@ -1242,13 +1242,23 @@ function RunActivity({
     : pr
       ? `/api/v1/pull-requests/${encodeURIComponent(pr)}/diff`
       : undefined;
-  const patchRef = contribution?.info.data?.patch_ref;
+  const report = contribution?.info.data;
+  const patchBase =
+    contribution &&
+    attempt.findLast(
+      (e) =>
+        e.sequence < contribution.sequence && e.info.kind === "child.started" && e.info.data?.role === report?.role,
+    )?.info.data?.base;
   const validateDiff = useCallback(
-    async (value: Pick<DiffSummary, "files" | "patch" | "source_oid" | "target_oid"> & { pr_id?: string }) => {
-      if (!value || (patchRef ? value.source_oid !== patchRef : value.pr_id !== pr)) return false;
-      return (await import("./pullRequests")).validDiffFiles(value);
+    async (
+      value: Pick<DiffSummary, "files" | "patch" | "source_oid" | "target_oid"> & { pr_id?: string; role?: string },
+    ) => {
+      const { validChildPatch, validDiffFiles } = await import("./pullRequests");
+      return (
+        !!value && (report ? validChildPatch(value, report, patchBase) : value.pr_id === pr && validDiffFiles(value))
+      );
     },
-    [pr, patchRef],
+    [pr, report, patchBase],
   );
   const diff = useResource(
     api,

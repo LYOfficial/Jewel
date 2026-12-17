@@ -439,7 +439,13 @@ pub struct GatewayTokenRecord {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ModelUsage {
+    pub items: Vec<GatewayUsageSummary>,
+    pub harness: Vec<adaptation::HarnessUsage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct GatewayUsageSummary {
     pub run_id: String,
     pub model_id: String,
@@ -3636,10 +3642,26 @@ impl Store {
     pub async fn model_usage(
         &self,
         model_id: &str,
-    ) -> Result<Vec<GatewayUsageSummary>, StoreError> {
-        self.model_profile(model_id).await?;
-        Ok(sqlx::query_as("SELECT run_id, model_id, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, COUNT(*) AS requests FROM gateway_usage WHERE model_id = ? GROUP BY run_id, model_id ORDER BY run_id")
-            .bind(model_id).fetch_all(&self.pool).await?)
+        session: Option<&str>,
+    ) -> Result<ModelUsage, StoreError> {
+        use job_control::Operator;
+        let mut tx = self.pool.begin().await?;
+        let operator = Operator::resolve(&mut tx, session).await?;
+        if operator.member().is_some() {
+            return Err(StoreError::Forbidden);
+        }
+        let scope: String = sqlx::query_scalar("SELECT scope FROM model_profiles WHERE id=?")
+            .bind(model_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if matches!(operator, Operator::Automation) && scope.starts_with("personal:") {
+            return Err(StoreError::Forbidden);
+        }
+        let items = sqlx::query_as("SELECT run_id, model_id, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, COUNT(*) AS requests FROM gateway_usage WHERE model_id = ? GROUP BY run_id, model_id ORDER BY run_id")
+            .bind(model_id).fetch_all(&mut *tx).await?;
+        let harness = Self::harness_usage(&mut tx, model_id).await?;
+        Ok(ModelUsage { items, harness })
     }
 
     pub async fn gateway_usage(
@@ -5328,6 +5350,8 @@ mod tests {
             assert!(matches!(with_request_actor(actor.into(), audit()).await, Err(StoreError::Forbidden)));
             assert!(matches!(with_request_actor(actor.into(), store.check_admin_session(&session)).await, Err(StoreError::Forbidden)));
             assert!(matches!(with_request_actor(actor.into(), store.admin_usage(&session)).await, Err(StoreError::Forbidden)));
+            assert!(matches!(with_request_actor(actor.into(), store.model_usage("model", Some(&session))).await, Err(StoreError::Forbidden)));
+            assert!(matches!(with_request_actor(actor.into(), store.submit_audit(Some(&session), serde_json::Value::Null)).await, Err(StoreError::Forbidden)));
             assert!(matches!(with_request_actor(actor.into(), store.gateway_budget(&session,"model")).await, Err(StoreError::Forbidden)));
             assert!(matches!(with_request_actor(actor.into(), store.admit_model_probe(&session,"model")).await, Err(StoreError::Forbidden)));
             let change = GatewayBudgetChange {expected_revision: "0".into(),enabled:false,rates:None};
@@ -7440,6 +7464,14 @@ mod tests {
             assert!(matches!(pending.await, Err(StoreError::Forbidden)));
             for bad in [Some(revoked.as_str()), Some(owner.as_str()), None] {
                 assert!(matches!(
+                    store.child_diff("run", 1, bad).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
+                    store.edit_snapshot("run", 1, bad).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
                     store.visible_models(bad).await,
                     Err(StoreError::Forbidden)
                 ));
@@ -7502,12 +7534,28 @@ mod tests {
         with_request_actor("owner".into(), async {
             let reader = ReplayReader::capture(Some(&owner))?;
             assert_eq!(store.read_run_models("run", &reader).await?, items);
+            assert!(matches!(
+                store.child_diff("run", 1, Some(&owner)).await,
+                Err(StoreError::NotFound)
+            ));
+            assert!(matches!(
+                store.edit_snapshot("run", 1, Some(&owner)).await,
+                Err(StoreError::NotFound)
+            ));
             let read = || store.repository_models("acme", "api", Some(&owner));
             assert_eq!(read().await?.items[1].harness, "text-tools@1");
             sqlx::query("INSERT INTO organizations(id,name,slug) VALUES('shadow','Shadow','acme')")
                 .execute(store.pool())
                 .await?;
             assert!(matches!(read().await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store.child_diff("run", 1, Some(&owner)).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.edit_snapshot("run", 1, Some(&owner)).await,
+                Err(StoreError::Forbidden)
+            ));
             assert!(matches!(
                 store.read_run_models("run", &reader).await,
                 Err(StoreError::Forbidden)
@@ -9321,7 +9369,7 @@ mod tests {
             .override_harness("model", "jewel-native@1", "admin")
             .await?;
         assert_eq!(store.harness_health("model").await?.samples, 0);
-        assert_eq!(store.harness_usage("model").await?.len(), 3);
+        assert_eq!(store.model_usage("model", None).await?.harness.len(), 3);
         store.pool().close().await;
         crate::remove_fixture_files(path);
         Ok(())
@@ -9517,10 +9565,16 @@ mod tests {
                     .agent_event_with_snapshot(&claim, &event, snapshot)
                     .await
                     .is_err());
-                assert!(store.child_diff("g", last.sequence + 1).await.is_err());
-                assert!(store.child_diff("other", last.sequence).await.is_err());
+                assert!(store
+                    .child_diff("g", last.sequence + 1, None)
+                    .await
+                    .is_err());
+                assert!(store
+                    .child_diff("other", last.sequence, None)
+                    .await
+                    .is_err());
                 assert_eq!(
-                    store.child_diff("g", last.sequence).await.ok(),
+                    store.child_diff("g", last.sequence, None).await.ok(),
                     snapshot.map(ToString::to_string)
                 );
             }
@@ -9703,11 +9757,11 @@ mod tests {
         let seq = events.last().unwrap().sequence;
         assert_eq!(events[events.len() - 2].message, "started");
         assert_eq!(
-            store.edit_snapshot(&first.run_id, seq).await?,
+            store.edit_snapshot(&first.run_id, seq, None).await?,
             edit.to_string()
         );
-        assert!(store.edit_snapshot("other", seq).await.is_err());
-        assert!(store.child_diff(&first.run_id, seq).await.is_err());
+        assert!(store.edit_snapshot("other", seq, None).await.is_err());
+        assert!(store.child_diff(&first.run_id, seq, None).await.is_err());
         store
             .acquire_checked_takeover("lock", "first", "maintainer", 60, Some(&preview))
             .await?;
@@ -12656,7 +12710,7 @@ mod tests {
         for _ in 0..2 {
             store.settle_gateway_usage(&used, 8, 2).await.unwrap();
         }
-        let actual = store.model_usage(&model.id).await.unwrap();
+        let actual = store.model_usage(&model.id, None).await.unwrap().items;
         assert_eq!((actual[0].input_tokens, actual[0].output_tokens), (8, 2));
         let session = issue_owner(&store).await;
         sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='owner'")

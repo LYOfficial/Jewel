@@ -221,7 +221,6 @@ async fn serve() -> Result<()> {
             "/api/v1/openapi.json",
             get(move || async move { ([(header::CONTENT_TYPE, "application/json")], document) }),
         )
-        .route("/api/v1/status", get(instance_status))
         .route("/_next/{*path}", get(next_asset))
         .route("/logo.svg", get(logo))
         .route("/favicon.ico", get(logo))
@@ -237,7 +236,6 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics::scrape))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route("/api/v1/audit", post(audit))
         .route("/api/v1/external-identities", get(oauth::links))
         .route(
             "/api/v1/external-identities/{provider}/unlink",
@@ -257,11 +255,6 @@ async fn serve() -> Result<()> {
         .route("/api/v1/import-jobs/{id}", get(imports::report))
         .route("/api/v1/import-jobs/{id}/cancel", post(imports::cancel))
         .route("/api/v1/import-jobs/{id}/events", get(imports::events))
-        .route("/api/v1/runs/{id}/edits/{sequence}", get(run_edit_snapshot))
-        .route(
-            "/api/v1/runs/{id}/children/diff/{sequence}",
-            get(run_child_diff),
-        )
         .route(
             "/api/v1/runs/{id}/release",
             get(releases::get).post(releases::bind),
@@ -289,7 +282,6 @@ async fn serve() -> Result<()> {
             axum::routing::put(adaptation::choose),
         )
         .route("/api/v1/models/{id}/chat", post(model_chat))
-        .route("/api/v1/models/{id}/usage", get(model_usage))
         .route(
             "/api/v1/models/{id}/adaptation-reports",
             get(list_adaptation_reports),
@@ -703,6 +695,8 @@ struct InstanceStatus {
     status: &'static str,
 }
 
+/// Read build information and the optional Git SSH endpoint.
+#[utoipa::path(get, path = "/api/v1/status", tag = "Instance", responses((status = 200, body = InstanceStatus)))]
 async fn instance_status(
     axum::Extension(status): axum::Extension<InstanceStatus>,
 ) -> Json<InstanceStatus> {
@@ -827,19 +821,29 @@ async fn auth_change_password(
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct AuditReceipt {
+    accepted: bool,
+}
+
+/// Submit JSON as the payload of a client.submitted event. Administrator or automation only.
+#[utoipa::path(post, path = "/api/v1/audit", tag = "Administration", request_body = serde_json::Value,
+    responses((status = 202, body = AuditReceipt), (status = 400, description = "Invalid JSON"),
+        (status = 413, description = "Body exceeds 16 KiB"), (status = 500, body = AuditReceipt)))]
 async fn audit(
     axum::extract::State(store): axum::extract::State<Store>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    let actor = auth.as_ref().map_or("api-token", |u| u.user.id.as_str());
-    let event = json!({"event":"client.submitted", "actor":actor, "payload":body});
-    match store.append_audit(&event.to_string()).await {
-        Ok(()) => (StatusCode::ACCEPTED, Json(json!({"accepted":true}))),
-        Err(_) => (
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::optional_session(&auth, &headers)?;
+    match store.submit_audit(session, body).await {
+        Ok(()) => Ok((StatusCode::ACCEPTED, Json(AuditReceipt { accepted: true }))),
+        Err(StoreError::Forbidden) => Err(store_error(StoreError::Forbidden)),
+        Err(_) => Ok((
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"accepted":false})),
-        ),
+            Json(AuditReceipt { accepted: false }),
+        )),
     }
 }
 
@@ -2920,18 +2924,20 @@ async fn model_management_access(
     Ok(())
 }
 
+/// Read usage and Harness counters in a single snapshot. Personal models require a human superadmin.
+#[utoipa::path(get, path = "/api/v1/models/{id}/usage", tag = "Models",
+    responses((status = 200, body = jewel_store::ModelUsage), (status = 404, description = "Unknown model")))]
 async fn model_usage(
     State(store): State<Store>,
     auth: server_access::Session,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Err(error) = model_management_access(&store, &auth, &id).await {
-        return store_error(error);
-    }
-    match tokio::try_join!(store.model_usage(&id), store.harness_usage(&id)) {
-        Ok((items, harness)) => Json(json!({"items": items,"harness":harness})).into_response(),
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    store
+        .model_usage(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map(private_json)
+        .map_err(store_error)
 }
 
 async fn model_chat(
@@ -3644,18 +3650,34 @@ async fn create_run(
     }
 }
 
+/// Read the patch attached to an exact child.finished event.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/children/diff/{sequence}", tag = "Runs",
+    responses((status = 200, body = openapi::ChildPatch), (status = 400, description = "Invalid sequence"),
+        (status = 404, description = "Run or patch not found")))]
 async fn run_child_diff(
     State(store): State<Store>,
     Path((id, sequence)): Path<(String, i64)>,
-) -> Response {
-    run_snapshot(store.child_diff(&id, sequence).await)
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let session = server_access::optional_session(&auth, &headers)?;
+    Ok(run_snapshot(store.child_diff(&id, sequence, session).await))
 }
 
+/// Read a verified full-file snapshot for an edit result event.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/edits/{sequence}", tag = "Runs",
+    responses((status = 200, body = openapi::RunEditSnapshot), (status = 400, description = "Invalid sequence"),
+        (status = 404, description = "Run or snapshot not found")))]
 async fn run_edit_snapshot(
     State(store): State<Store>,
     Path((id, sequence)): Path<(String, i64)>,
-) -> Response {
-    run_snapshot(store.edit_snapshot(&id, sequence).await)
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let session = server_access::optional_session(&auth, &headers)?;
+    Ok(run_snapshot(
+        store.edit_snapshot(&id, sequence, session).await,
+    ))
 }
 
 fn run_snapshot(snapshot: Result<String, StoreError>) -> Response {

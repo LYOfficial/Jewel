@@ -4,7 +4,7 @@ use super::{validate_harness_name, Store, StoreError};
 use serde_json::json;
 use sqlx::SqlitePool;
 
-#[derive(serde::Serialize, sqlx::FromRow)]
+#[derive(serde::Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct HarnessUsage {
     pub run_id: String,
     pub role: String,
@@ -79,11 +79,14 @@ impl Store {
         Ok(())
     }
 
-    pub async fn harness_usage(&self, model: &str) -> Result<Vec<HarnessUsage>, StoreError> {
+    pub(super) async fn harness_usage(
+        db: &mut sqlx::SqliteConnection,
+        model: &str,
+    ) -> Result<Vec<HarnessUsage>, StoreError> {
         Ok(sqlx::query_as("SELECT run_id,role,harness,count(*) attempts,sum(steps) steps,
             sum(tool_parse_failures) tool_parse_failures,sum(edit_failures) edit_failures,sum(loops) loops
             FROM harness_metrics WHERE model_id=? GROUP BY run_id,role,harness ORDER BY run_id,role")
-            .bind(model).fetch_all(&self.pool).await?)
+            .bind(model).fetch_all(db).await?)
     }
 
     pub async fn harness_health(&self, model: &str) -> Result<HarnessHealth, StoreError> {

@@ -1743,13 +1743,29 @@ def check_worktree(page, directory, admin):
     tree.locator('[title="docs"]').click()
     tree.locator(f'[title="{new}"]').click()
     expect(code).to_contain_text('new file')
+    blob = base + '/api/v1/repositories/admin/playback/blob?*'
+    page.route(blob, lambda r: r.fulfill(json={'path': 'README.md', 'ref': 'main', 'content': 'moved branch'}), times=1)
     tree.locator('[title="README.md"]').click()
+    expect(panel.get_by_role('alert')).to_contain_text(messages['zh-CN']['couldNotLoadDataTryAgain'])
+    expect(code).to_have_count(0)
+    panel.get_by_role('button', name=messages['zh-CN']['retry']).click()
     expect(code).to_contain_text('checkout README')
     expect(page.get_by_role('switch')).not_to_be_checked()
     url = base + f'/api/v1/runs/{run}/edits/{min(edits)}'
     page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
     picker.select_option(str(min(edits)-1))
     expect(panel.get_by_role('alert')).to_be_visible()
+    original = edits[min(edits)]
+    for status, change in [(202, {}), (200, dict(content=before)), (200, dict(attempt='other')),
+                           (200, dict(role='tester')), (200, dict(base='0'*40)), (200, dict(path='other')),
+                           (200, dict(sha256='e'*64)), (200, dict(ranges=[[0, 1]])),
+                           (200, dict(ranges=[[401, 403]])), (200, dict(ranges=[[401, 400]])),
+                           (200, dict(ranges=[[1, 1, 1]])), (200, dict(ranges=[[1, 1]]*1025))]:
+        page.route(url, lambda r, *, s=status, data=dict(original, **change): r.fulfill(status=s, json=data), times=1)
+        with page.expect_response(url):
+            panel.get_by_role('button', name=messages['zh-CN']['retry']).click()
+        expect(panel.get_by_role('alert')).to_be_visible()
+        expect(code).to_have_count(0)
     with page.expect_response(url) as response:
         panel.get_by_role('button', name=messages['zh-CN']['retry']).click()
     assert response.value.headers['cache-control'] == 'private, no-store'
@@ -1794,7 +1810,7 @@ def check_worktree(page, directory, admin):
         db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Queued',?)",
                    (run, seq+5, json.dumps(dict(kind='agent.queued'))))
     expect(page.get_by_role('alert').filter(has_text=messages['zh-CN']['terms']['modeloutputfiltered'])).to_have_count(0)
-    print('Pinned file tree, new folders, repeated edits, line 401, retry, fallback, roles and attempts OK')
+    print('Pinned file tree, exact digest, line bounds, repeated edits, retry, fallback, roles and attempts OK')
 
 
 def check_group_history(page, directory, admin):
@@ -1888,6 +1904,15 @@ def check_group_history(page, directory, admin):
         expect(body.locator('.j-group-filter [aria-pressed=true]')).to_be_focused()
         assert page.locator('.j-run-tabs').bounding_box()['y'] >= 62
         if role == 'coder':
+            url = snapshots[role]
+            saved = api(url.split('/api/v1/')[1], token=admin)
+            for change in [dict(role='tester'), dict(target_oid='c'*40), dict(source_oid='d'*40),
+                           dict(files=[dict(saved['files'][0], path='other')]), dict(patch='', files=[])]:
+                page.route(url, lambda r, *, data=dict(saved, **change): r.fulfill(json=data), times=1)
+                with page.expect_response(url):
+                    body.get_by_role('button', name=m['retry'], exact=True).click()
+                expect(body.get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+                expect(body.locator('.j-diff-file')).to_have_count(0)
             body.get_by_role('button', name=m['retry'], exact=True).click()
         files = body.locator('.j-diff-file')
         expect(files).to_have_count(1)

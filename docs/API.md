@@ -22,7 +22,8 @@ Use a Bearer session after the initial password change or the configured
 automation token. The document is identical across roles. Access to the
 document does not grant access to the operations it describes.
 
-The Forge subset covers dashboard bootstrap, inbox and read receipts, group Run children,
+The Forge subset covers instance status, dashboard bootstrap, inbox and read receipts, group Run children,
+child patches and edit snapshots,
 deployment lists, detail, decisions and inspections,
 password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
@@ -35,7 +36,7 @@ agent dispatch, manual and `jewel.run` workflow previews, manual launches, workf
 post-merge grant preview and revocation, UTC timers and push checks, direct workflow
 submission, full and paginated Run jobs, job details, manual execution,
 cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
-audit search, gateway spending limits, credential issuance and revocation, and usage reports.
+client audit submission and audit search, gateway spending limits, credential issuance and revocation, and instance and model usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport
 and delivery, are described separately below. Error bodies vary by endpoint;
@@ -43,7 +44,7 @@ check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for nine remote
+document, exercise the local operations and check denial paths for twelve remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -224,7 +225,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Available during initial password rotation. |
 | POST | `/api/v1/admin/members` | Superadmin session: `{username}` creates a personal login. Returns 201 `{user,initial_password}` once, with `Cache-Control: no-store`. Occupied namespace: 409. |
 | GET | `/api/v1/admin/storage` | Human superadmin session only, rechecked after measurement, `no-store`. All three fields are required: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are both `null`; the reserve is a positive whole number of MiB expressed in bytes. No host path is returned. |
-| POST | `/api/v1/audit` | Append a `client.submitted` event; the supplied JSON is nested under `payload` |
+| POST | `/api/v1/audit` | Human superadmin or automation token. Append a `client.submitted` event after rechecking the caller under the write lock. The supplied JSON (up to 16 KiB) is nested under `payload`; the server sets the actor. Returns 202 `{accepted:true}`. |
 | POST | `/api/v1/admin/audit/search` | Human superadmin session: `{q?,before?}` → `{items,next}`. Metadata only, newest first, at most 25 records. |
 | GET | `/api/v1/admin/usage` | Human superadmin session: `{days,repositories,models}`. Current UTC day and 29 previous days of model gateway usage. |
 | GET/POST | `/api/v1/users` | List or create local user records |
@@ -288,8 +289,8 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/runs/{id}/guidance` | Queue `{attempt, role, request_id, text}` for an active native role. Personal session only. Returns 202 `{sequence}`. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs. Checks the original session and parent Run in the same snapshot as the child records. |
-| GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
-| GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event, with Run read access. |
+| GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event. Both snapshot routes check the original session and parent Run in the same read transaction, use `private, no-store` and return 404 when evidence is absent. |
+| GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event. Includes `attempt,base,role,path,content,sha256` and one-based inclusive line pairs in `ranges`. |
 | POST | `/api/v1/runs/{id}/release/preview` | Preview `{"server_id":"…"}` as a signed-in superadmin or personal repository owner with deployment rights. Human superadmins may request `"transport":"git-build"` or `"auto"`. No SSH or reservation. |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true,"expected":{…}}` to one Run with the same rights. The returned `require_approval` is the effective policy (request OR repository). |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
@@ -330,7 +331,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/models/{id}/adapt` | Superadmin: reserve a ready worker slot, run the fixed fixture suite against this provider and return HTTP 202 with report `id` |
 | POST | `/api/v1/models/{id}/adapt/{report}/cancel` | Superadmin: stop further requests, preserve partial results and prevent selection |
 | GET | `/api/v1/models/{id}/adaptation-reports` | `items` newest first, plus current `health`. `checks` is a JSON string with options, progress, candidate results and usage. Legacy arrays are configuration checks only. |
-| GET | `/api/v1/models/{id}/usage` | Provider usage in `items` and `harness` counters by Run, role and pinned version, including the number of attempts |
+| GET | `/api/v1/models/{id}/usage` | Human superadmin, or automation token for non-personal profiles. Provider usage in `items` and `harness` counters by Run, role and pinned version, including attempts. Authorization and both reports share a read snapshot, `private, no-store`. |
 | GET, PUT | `/api/v1/models/{id}/budget` | Human superadmin session: read or replace the shared per-Run limit and prices. |
 | POST | `/api/v1/models/{id}/tokens` | Issue a short-lived Run credential with optional `max_cents` (201). |
 | POST | `/api/v1/models/{id}/tokens/{token_id}/revoke` | Revoke a credential (204); existing reservations and usage are retained. |

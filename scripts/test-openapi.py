@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Validate the exported contract against the actual server and disposable Git repositories."""
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
@@ -343,7 +344,9 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     api(f'models/{private}/adapt', token=admin, status=403)
     api(f'models/{private}/harness', dict(harness='minimal@1'), admin, 403, method='PUT')
     api(f'models/{private}/adaptation-reports', token=admin)
-    api(f'models/{private}/usage', token=admin)
+    assert call(f'models/{private}/usage') == dict(items=[], harness=[])
+    for token in (static, alice):
+        call(f'models/{private}/usage', token=token, status=403)
     call(f'models/{private}/budget', dict(enabled=False, expected_revision='0'), 403, method='PUT')
     event, = call('admin/audit/search', dict(q='model.revoked'))['items']
     assert event['resource_id'] == private
@@ -597,7 +600,7 @@ def check_server_settings(call, directory, admin, alice, spec):
     print('Host settings: CAS, slot/lifecycle locks, audit rollback and immutable SSH identity OK')
 
 
-def check_audit(call, directory, admin):
+def check_audit(call, directory, admin, revoked):
     path = 'admin/audit/search'
     api(path, {}, None, 401)
     api(path, {}, fixture['STATIC'], 403)
@@ -609,12 +612,24 @@ def check_audit(call, directory, admin):
     api(path, dict(q='x' * 4096), admin, 413)
     actor = api('auth/me', token=admin)['identity']['user']['id']
     private = secrets.token_hex(17)
-    api('audit', dict(event='spoofed.event', actor='system', id=actor, private=private), admin, 202)
+    for token in (None, revoked):
+        call('audit', {}, 401, token=token)
+    call('audit', dict(text='x' * 16384), 413)
+    assert call('audit', ['external', 1], 202, token=fixture['STATIC']) == dict(accepted=True)
+    assert call(path, dict(q='client.submitted'))['items'][0]['actor'] == 'api-token'
+    payload = dict(event='spoofed.event', actor='system', id=actor, private=private)
+    assert call('audit', payload, 202) == dict(accepted=True)
     newest = call(path, dict(q='CLIENT.SUBMITTED'))['items'][0]
     assert newest['event'] == 'client.submitted' and newest['username'] == 'admin'
     assert newest['actor'] == actor and newest['resource_id'] is None
     assert all(not call(path, dict(q=q))['items'] for q in (private, 'spoofed.event', '%'))
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        row, = db.execute('SELECT event FROM audit_log WHERE id=?', (newest['id'],)).fetchone()
+        assert json.loads(row) == dict(event='client.submitted', actor=actor, payload=payload)
+        db.executescript('''CREATE TRIGGER reject_client BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='client.submitted' BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        assert call('audit', {}, 500) == dict(accepted=False)
+        db.executescript('DROP TRIGGER reject_client;')
         for recursive in (0, 1):
             db.execute(f'PRAGMA recursive_triggers={recursive}')
             for sql in ("UPDATE audit_log SET event='change' WHERE id=?", 'DELETE FROM audit_log WHERE id=?',
@@ -1022,11 +1037,39 @@ def check_workflow_triggers(call, directory, admin, member, replay):
     check_pull_checks(call, admin, member, run, path, oid)
 
 
+def check_snapshots(call, directory, run, member, revoked):
+    content = 'verified\n'
+    edit = dict(attempt='first', role='coder', path='a.txt', content=content, base='a'*40,
+                ranges=[[1, 1]], sha256=hashlib.sha256(content.encode()).hexdigest())
+    patch = dict(role='tester', target_oid='a'*40, source_oid='b'*40,
+                 files=[dict(path='test', start=0, additions=1, deletions=0, binary=False)],
+                 patch='diff --git a/test b/test\n@@ -0,0 +1 @@\n+test\n')
+    with closing(sqlite3.connect(directory/'jewel.db')) as db, db:
+        db.execute('PRAGMA foreign_keys=ON')
+        seq, = db.execute('SELECT coalesce(max(sequence),0)+1 FROM run_events WHERE run_id=?', (run,)).fetchone()
+        for i, kind, data in [(seq, 'tool.result', dict(name='edit', result=dict(path=edit['path'], sha256=edit['sha256']))),
+                              (seq+1, 'child.finished', dict(role=patch['role'], patch_ref=patch['source_oid']))]:
+            db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Working',?)",
+                       (run, i, json.dumps(dict(kind=kind, data=data))))
+        db.execute('INSERT INTO edit_snapshots VALUES(?,?,?)', (run, seq, json.dumps(edit)))
+        db.execute('INSERT INTO child_diffs VALUES(?,?,?)', (run, seq+1, json.dumps(patch)))
+    for path, i, other, value in [('edits', seq, seq+1, edit), ('children/diff', seq+1, seq, patch)]:
+        prefix = f'runs/{run}/{path}/'
+        url = prefix + str(i)
+        assert call(url) == call(url, token=fixture['STATIC']) == value
+        for token, status in [(None, 401), (revoked, 401), (member, 403)]:
+            call(url, token=token, status=status)
+        call(prefix + str(other), status=404)
+        call(prefix + 'not-a-number', status=400)
+        call(f'runs/missing/{path}/{i}', status=404)
+    print('Run evidence: exact event, private responses, role boundaries and stale sessions OK')
+
+
 def check_dashboard(call, admin, member, pull):
     static = fixture['STATIC']
     for token in (admin, member, static):
         view = call('bootstrap', token=token)
-        assert view['status'] == api('status', token=token)
+        assert view['status'] == call('status', token=token)
         for name in ('repositories', 'servers', 'models', 'tasks', 'runs', 'pull-requests', 'users', 'organizations'):
             key = 'pullRequests' if name == 'pull-requests' else name
             if token == member and name in ('users', 'organizations'):
@@ -1337,6 +1380,9 @@ def exercise(spec, directory, admin, extra_secrets, password):
     for path, entry in spec['paths'].items():
         captures = set(re.findall(r'\{(\w+)\}', path))
         assert {p['name'] for p in entry.get('parameters', []) if p['required'] and p['in'] == 'path'} == captures
+        for param in entry.get('parameters', []):
+            if param['in'] == 'path':
+                assert param['schema']['type'] == ('integer' if param['name'] == 'sequence' else 'string')
         for method, op in entry.items():
             if method == 'parameters':
                 continue
@@ -1718,6 +1764,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     assert call(children) == call(children, token=fixture['STATIC']) == dict(items=[])
     call('runs/missing/children', status=404)
     call(children, token=fresh, status=403)
+    check_snapshots(call, directory, run['id'], fresh, alice)
     call('tasks/' + task['id'], token=fresh, status=403)
     for endpoint in ('bootstrap', 'notifications', 'tasks', 'tasks/'+task['id'], 'runs', children,
                      'users', 'organizations', 'servers', 'repositories', 'deployments', 'deployments?limit=4'):
@@ -1737,7 +1784,17 @@ def exercise(spec, directory, admin, extra_secrets, password):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.executemany('''INSERT INTO gateway_usage(id,token_id,model_id,run_id,created_at,input_tokens,output_tokens)
             VALUES(?,?,?,?,datetime('now',?),?,?)''', [(str(i), token_id, model, run['id'], date, n, n+1)
-            for i, (date, n) in enumerate([('-30 days', 100), ('-29 days', 10), ('-1 minute', 20), ('+1 day', 50)])])
+             for i, (date, n) in enumerate([('-30 days', 100), ('-29 days', 10), ('-1 minute', 20), ('+1 day', 50)])])
+        db.executemany('''INSERT INTO harness_metrics(model_id,run_id,attempt,role,harness,steps,tool_parse_failures,edit_failures,loops)
+            VALUES(?,?,?,'coder','minimal@1',?,0,1,0)''', [(model, run['id'], f'try-{n}', n) for n in (1, 3)])
+    usage = f'models/{model}/usage'
+    assert call(usage) == call(usage, token=fixture['STATIC']) == dict(
+        items=[dict(model_id=model, run_id=run['id'], requests=4, input_tokens=180, output_tokens=184)],
+        harness=[dict(run_id=run['id'], role='coder', harness='minimal@1', attempts=2, steps=4,
+                      tool_parse_failures=0, edit_failures=2, loops=0)])
+    call('models/missing/usage', status=404)
+    for token, status in [(None, 401), (alice, 401), (fresh, 403)]:
+        call(usage, status=status, token=token)
     report = call('admin/usage')
     assert len(report['days']) == len({d['label'] for d in report['days']}) == 30
     assert report['days'][0]['input_tokens'] == 10
@@ -1818,8 +1875,10 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_server_settings(call, directory, admin, fresh, spec)
     check_handoff(call, directory, admin, fresh, task)
     check_deployment_history(call, directory, admin, fresh, invite['user']['id'], task['id'])
+    call('audit', {}, 403, token=fresh)
+    # Creation recovery deliberately revokes all of Alice's sessions.
     check_creation(directory, admin, fresh, invite['user']['id'])
-    check_audit(call, directory, admin)
+    check_audit(call, directory, admin, fresh)
     ids = {op['operationId'] for op in routes.values()}
     assert len(ids) == len(routes)
     compose = {spec['paths'][path][verb]['operationId'] for path, verb in ROUTES.values()}

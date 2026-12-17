@@ -541,20 +541,38 @@ impl Store {
         self.agent_event_with_snapshot(claim, message, None).await
     }
 
-    pub async fn child_diff(&self, run: &str, sequence: i64) -> Result<String, StoreError> {
+    pub async fn child_diff(
+        &self,
+        run: &str,
+        sequence: i64,
+        session: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        super::ReplayReader::capture(session)?
+            .check_run(&mut tx, run)
+            .await?;
         sqlx::query_scalar("SELECT diff FROM child_diffs WHERE run_id=? AND sequence=?")
             .bind(run)
             .bind(sequence)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?
             .ok_or(StoreError::NotFound)
     }
 
-    pub async fn edit_snapshot(&self, run: &str, sequence: i64) -> Result<String, StoreError> {
+    pub async fn edit_snapshot(
+        &self,
+        run: &str,
+        sequence: i64,
+        session: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        super::ReplayReader::capture(session)?
+            .check_run(&mut tx, run)
+            .await?;
         sqlx::query_scalar("SELECT snapshot FROM edit_snapshots WHERE run_id=? AND sequence=?")
             .bind(run)
             .bind(sequence)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?
             .ok_or(StoreError::NotFound)
     }

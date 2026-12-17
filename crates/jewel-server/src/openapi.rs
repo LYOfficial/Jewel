@@ -23,7 +23,7 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(login::sign_in).layer(axum::Extension(login::Attempts::default())))
         .routes(routes!(login::sign_out))
         .routes(routes!(auth_change_password))
-        .routes(routes!(git_ssh::list, git_ssh::add))
+        .routes(routes!(git_ssh::list, git_ssh::add).layer(DefaultBodyLimit::max(16 * 1024)))
         .routes(routes!(git_ssh::remove))
         .routes(
             routes!(enrollment::list_keys, enrollment::save_key)
@@ -39,9 +39,14 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(enrollment::install_node).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(enrollment::update_node).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_docker).layer(DefaultBodyLimit::max(4096)))
-        .routes(routes!(git_tokens::list, git_tokens::issue))
+        .routes(
+            routes!(git_tokens::list, git_tokens::issue).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .routes(routes!(git_tokens::revoke))
-        .routes(routes!(git_tokens::agents, git_tokens::issue_agent))
+        .routes(
+            routes!(git_tokens::agents, git_tokens::issue_agent)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .routes(routes!(git_tokens::revoke_agent))
         .routes(routes!(list_users, create_user))
         .routes(routes!(server_access::invite))
@@ -57,6 +62,23 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
             )
             .layer(DefaultBodyLimit::max(4096)),
         )
+}
+
+fn dashboard_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
+        .routes(routes!(instance_status).layer(tower_http::compression::CompressionLayer::new()))
+        .routes(routes!(audit).layer(DefaultBodyLimit::max(16 * 1024)))
+        .routes(routes!(model_usage))
+        .routes(routes!(run_child_diff))
+        .routes(routes!(run_edit_snapshot))
+        .routes(routes!(bootstrap).layer(tower_http::compression::CompressionLayer::new()))
+        .routes(routes!(notifications))
+        .routes(routes!(read_notifications).layer(DefaultBodyLimit::max(16384)))
+        .routes(routes!(run_children))
+        .routes(routes!(list_deployments))
+        .routes(routes!(get_deployment))
+        .routes(routes!(releases::decide).layer(DefaultBodyLimit::max(16 * 1024)))
+        .routes(routes!(releases::inspect).layer(DefaultBodyLimit::max(16 * 1024)))
 }
 
 fn workflows(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
@@ -203,6 +225,7 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
 
 pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let router = accounts_and_servers(OpenApiRouter::default());
+    let router = dashboard_routes(router);
     let router = workflows(router);
     let router = gateway_and_tasks(router);
     let router = handoffs(router);
@@ -242,7 +265,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         Vec::<String>::new(),
     )]);
     for (path, item) in &mut api.paths.paths {
-        // All current route captures are opaque, required strings. Declare them once per path.
+        // Declare each required capture once per path.
         for name in path
             .split('/')
             .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
@@ -252,7 +275,11 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
                     .name(name)
                     .parameter_in(ParameterIn::Path)
                     .required(Required::True)
-                    .schema(Some(String::schema()))
+                    .schema(Some(if name == "sequence" {
+                        i64::schema()
+                    } else {
+                        String::schema()
+                    }))
                     .build()
                     .into(),
             );
@@ -354,6 +381,19 @@ pub(super) struct Invitation {
 
 #[derive(Serialize, ToSchema)]
 #[serde(untagged)]
+pub(super) enum DeploymentList {
+    Page(jewel_store::DeploymentPage),
+    Full(FullDeployments),
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FullDeployments {
+    pub items: Vec<jewel_store::DeploymentRecord<Option<String>>>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
 pub(super) enum IssueList {
     Page(jewel_store::IssuePage),
     Full(FullIssues),
@@ -405,6 +445,27 @@ pub(super) struct Tags {
 pub(super) struct TagReceipt {
     pub name: String,
     pub object_id: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct ChildPatch {
+    pub role: String,
+    pub source_oid: String,
+    pub target_oid: String,
+    pub files: Vec<jewel_git::DiffFile>,
+    pub patch: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct RunEditSnapshot {
+    pub attempt: String,
+    pub base: String,
+    pub role: String,
+    pub path: String,
+    pub content: String,
+    /// One-based inclusive line pairs in the resulting file.
+    pub ranges: Vec<[usize; 2]>,
+    pub sha256: String,
 }
 
 #[derive(Serialize, ToSchema)]

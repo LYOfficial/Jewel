@@ -376,6 +376,6 @@ async fn revisions_fence_parallel_edits_old_clients_and_revoked_sessions() -> Re
     };
     with_request_actor("owner".into(), exercise).await?;
     store.pool.close().await;
-    std::fs::remove_file(file).unwrap();
+    crate::remove_fixture_files(file);
     Ok(())
 }

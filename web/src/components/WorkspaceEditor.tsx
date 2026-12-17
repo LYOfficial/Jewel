@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { CodeEditor, lineEnding } from "./CodeEditor";
+import { bytes, snapshotText, verifyFile } from "./fileSnapshot";
 import { Icon } from "./Icon";
 import type { Api, LeaseState } from "./JewelApp";
 import { validLease } from "./replay";
@@ -45,26 +46,6 @@ function recentFiles(events: Props["events"], session: Workspace) {
     }
   }
   return [...paths].reverse().slice(0, 32);
-}
-
-const bytes = (s: string) => new TextEncoder().encode(s).length;
-
-function text(value: string) {
-  return typeof value === "string" && !value.includes("\0") && bytes(value) <= 128 * 1024;
-}
-
-async function verifyFile(file: Pick<FileSnapshot, "path" | "content" | "sha256">, path: string) {
-  if (
-    file?.path !== path ||
-    !text(file.content) ||
-    typeof file.sha256 !== "string" ||
-    !/^[a-f0-9]{64}$/.test(file.sha256)
-  )
-    return false;
-  // Plain HTTP installations lack Web Crypto. The worker and server also check the exact bytes.
-  if (!crypto.subtle) return true;
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(file.content));
-  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("") === file.sha256;
 }
 
 type ChangedFile = { path: string; binary: boolean; additions: number; deletions: number };
@@ -262,7 +243,7 @@ export default function WorkspaceEditor({
       const next = await request<FileSnapshot>("file", { path: name, compare: true });
       if (
         next?.base !== session.base ||
-        (next.original !== null && !text(next.original)) ||
+        (next.original !== null && !snapshotText(next.original)) ||
         !(await verifyFile(next, name))
       )
         throw new ApiError("workspace_changed", 409);

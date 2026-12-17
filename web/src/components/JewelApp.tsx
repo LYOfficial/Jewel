@@ -27,7 +27,8 @@ import {
 } from "react";
 import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
-import { readServers, validProbe, validServers } from "./serverRead";
+import { readServers, validProbe } from "./serverRead";
+import { validDashboard } from "./dashboardRead";
 import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
 import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
@@ -85,10 +86,12 @@ const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default:
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
 const loadPullRequest = () => import("./PullRequestPage");
 const PullRequestPage = lazy(loadPullRequest);
-const ModelCards = lazy(() => import("./HarnessPanel"));
+const ModelsPage = lazy(() => import("./HarnessPanel"));
 const EnginePanel = lazy(() => import("./EnginePanel").then((m) => ({ default: m.EnginePanel })));
 const ProxyPanel = lazy(() => import("./ProxyPanel").then((m) => ({ default: m.ProxyPanel })));
 const ImportPage = lazy(() => import("./ImportPage").then((m) => ({ default: m.ImportPage })));
+const SearchResults = lazy(() => import("./SearchResults"));
+const UtilityPage = lazy(() => import("./UtilityPage"));
 
 export type Repository = {
   id: string;
@@ -421,8 +424,8 @@ const navItems = [
   ["/admin", "shield", "admin"],
 ] as const;
 
-function navigation(data: DataState) {
-  return data.identity?.is_superadmin === false ? navItems.filter(([href]) => href !== "/admin") : navItems;
+function navigation(admin?: boolean) {
+  return admin === false ? navItems.filter(([href]) => href !== "/admin") : navItems;
 }
 
 function phaseIndex(value: string) {
@@ -452,112 +455,124 @@ function phaseIndex(value: string) {
   };
   return map[value] ?? 1;
 }
-function QuickSearch({ data }: { data: DataState }) {
-  const { tr, term } = useLanguage();
+function QuickSearch({
+  data,
+  actions,
+}: {
+  data: DataState;
+  actions: React.ComponentProps<typeof SearchResults>["actions"];
+}) {
+  const { tr } = useLanguage();
   const input = useRef<HTMLInputElement>(null);
+  const previous = useRef<HTMLElement | null>(null);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
-  const [index, setIndex] = useState(0);
+  const admin = !!data.status && data.identity?.is_superadmin !== false;
+  const links = useMemo(
+    () => navigation(admin).map(([href, icon, label]) => ({ href, icon, label: tr(label), group: tr("navigation") })),
+    [admin, tr],
+  );
   useEffect(() => {
     const shortcut = (e: KeyboardEvent) => {
       if (
         (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.defaultPrevented &&
+        !e.isComposing &&
         e.key.toLowerCase() === "k" &&
-        !document.querySelector('[role="dialog"],dialog[open]')
+        !document.querySelector('[role="dialog"],dialog[open],[role="alertdialog"]')
       ) {
         e.preventDefault();
+        if (document.activeElement !== input.current)
+          previous.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         input.current?.focus();
         input.current?.select();
+        setOpen(true);
       }
     };
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
   }, []);
-  const results = useMemo(() => {
-    const tasks = new Map(data.tasks.map((t) => [t.id, t]));
-    return [
-      ...navigation(data).map(([href, , label]) => ({ href, label: tr(label), group: tr("navigation") })),
-      { href: "/settings", label: tr("personalSettings"), group: tr("navigation") },
-      ...data.repositories.map((r) => ({
-        href: `/r/${r.owner}~${r.name}`,
-        label: `${r.owner}/${r.name}`,
-        group: tr("repositories"),
-      })),
-      ...data.runs.map((r) => ({
-        href: `/run/${r.id}`,
-        label: `${tasks.get(r.task_id)?.title ?? shortId(r.id)} · ${term(r.state)}`,
-        group: tr("runs"),
-      })),
-      ...data.pullRequests.map((p) => ({
-        href: `/pr/${p.id}`,
-        label: `${p.repository_owner}/${p.repository_name} · ${p.title}`,
-        group: tr("pullRequests"),
-      })),
-    ]
-      .filter((r) => `${r.label} ${r.href} ${r.group}`.toLowerCase().includes(query.toLowerCase().trim()))
-      .slice(0, 10);
-  }, [query, data, tr, term]);
   function close() {
     setQuery("");
     setOpen(false);
-    setIndex(0);
-    input.current?.blur();
+    previous.current = null;
   }
   return (
     <div
-      className="relative min-w-0 flex-1 max-w-[560px]"
+      className="j-quick relative min-w-0 flex-1 max-w-[560px]"
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) close();
       }}
     >
-      <label className="flex h-[38px] items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 text-[var(--faint)] focus-within:border-[var(--brand)]">
+      <label className="flex h-[38px] max-[821px]:h-11 items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 text-[var(--faint)] focus-within:border-[var(--brand)]">
         <Icon name="search" size={17} />
         <input
           ref={input}
           value={query}
+          role="combobox"
+          autoComplete="off"
+          aria-autocomplete="list"
+          aria-expanded={open}
+          aria-controls={open ? "quick-results" : undefined}
+          aria-keyshortcuts="Control+k Meta+k"
+          maxLength={256}
           aria-label={tr("globalSearch")}
-          title={tr("searchRepositoriesRunsAndPullRequests")}
-          placeholder={tr("search")}
-          className="w-0 flex-1 bg-transparent text-sm text-[var(--text)] outline-none"
-          onFocus={() => setOpen(true)}
+          title={tr("quickScope")}
+          placeholder={tr("quickPlaceholder")}
+          className="w-0 flex-1 bg-transparent text-sm text-[var(--text)] outline-none max-[820px]:text-base"
+          onFocus={(e) => {
+            if (!(e.relatedTarget instanceof Element && e.relatedTarget.closest("dialog"))) setOpen(true);
+          }}
+          onClick={() => setOpen(true)}
           onChange={(e) => {
             setQuery(e.target.value);
-            setIndex(0);
             setOpen(true);
           }}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
-            if (e.key === "Escape") close();
-            if (e.key === "Enter" && results[index]) {
-              window.location.hash = results[index].href;
-              close();
-            }
-            if (["ArrowUp", "ArrowDown"].includes(e.key) && results.length) {
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+            if (e.key === "Escape" && open) {
               e.preventDefault();
-              const next = (index + (e.key === "ArrowUp" ? -1 : 1) + results.length) % results.length;
-              setIndex(next);
-              document.getElementById(`quick-${next}`)?.scrollIntoView({ block: "nearest" });
-            }
+              previous.current?.focus({ preventScroll: true });
+              close();
+            } else if (e.key === "ArrowDown" || e.key === "ArrowUp") setOpen(true);
           }}
         />
         <kbd className="rounded-md bg-[var(--bg2)] px-1.5 py-0.5 text-[10px] max-[620px]:hidden">Ctrl K</kbd>
       </label>
       {open && (
-        <div className="j-card absolute inset-x-0 top-11 max-h-[55vh] overflow-auto p-1.5 shadow-xl max-[620px]:fixed max-[620px]:inset-x-3 max-[620px]:top-14">
-          {results.map((r, i) => (
-            <a
-              id={`quick-${i}`}
-              href={`#${r.href}`}
-              key={r.href}
-              onClick={close}
-              className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm hover:bg-[var(--bg2)] ${i === index ? "bg-[var(--brand-soft)] text-[var(--brand)]" : ""}`}
-            >
-              <small className="min-w-12 shrink-0 text-[var(--muted)]">{r.group}</small>
-              <span className="truncate">{r.label}</span>
-            </a>
-          ))}
-          {!results.length && <p className="p-3 text-sm text-[var(--muted)]">{tr("noMatches")}</p>}
-        </div>
+        <>
+          <button
+            type="button"
+            className="absolute top-3 right-3 hidden size-11 place-items-center text-[var(--muted)] max-[820px]:grid"
+            aria-label={tr("close")}
+            onClick={() => {
+              close();
+              input.current?.blur();
+            }}
+          >
+            <Icon name="x" size={18} />
+          </button>
+          <div
+            className="j-card absolute inset-x-0 top-12 shadow-xl max-[820px]:inset-x-3 max-[820px]:top-16"
+            onMouseDown={(e) => {
+              if ((e.target as Element).closest("[role=option]")) e.preventDefault();
+            }}
+          >
+            <PageBoundary inline>
+              <Suspense
+                fallback={
+                  <p className="p-3 text-sm" role="status">
+                    {tr("loadingDetails")}
+                  </p>
+                }
+              >
+                <SearchResults data={data} links={links} input={input} query={query} actions={actions} close={close} />
+              </Suspense>
+            </PageBoundary>
+          </div>
+        </>
       )}
     </div>
   );
@@ -620,7 +635,7 @@ function Layout({
           <span className="text-xs">Jewel</span>
         </a>
         <nav className="flex w-full flex-col items-center gap-1">
-          {navigation(data).map(([href, icon, label]) => (
+          {navigation(data.identity?.is_superadmin).map(([href, icon, label]) => (
             <a
               key={href}
               href={`#${href}`}
@@ -658,7 +673,15 @@ function Layout({
           <a href="#/" className="hidden shrink-0 items-center gap-1.5 font-bold max-[820px]:flex">
             <img src="/logo.svg" alt="" className="h-6 w-6 object-contain" /> Jewel
           </a>
-          <QuickSearch data={data} />
+          <QuickSearch
+            key={path}
+            data={data}
+            actions={{
+              newTask: showTask && data.status ? onNewTask : undefined,
+              notifications: onNotifications,
+              switchTheme: onTheme,
+            }}
+          />
           <div className="ml-auto">
             <LanguagePicker />
           </div>
@@ -1187,11 +1210,6 @@ function RunActivity({
           ["child.started", "child.finished", "agent.published"].includes(e.info.kind),
       )?.sequence
     : undefined;
-  const children = useResource<{ items: { role: "coder" | "tester"; state: string }[] }>(
-    api,
-    group ? `${base}/children` : undefined,
-    groupRevision,
-  );
   const attempt = group
     ? activity.slice(
         Math.max(
@@ -1224,13 +1242,23 @@ function RunActivity({
     : pr
       ? `/api/v1/pull-requests/${encodeURIComponent(pr)}/diff`
       : undefined;
-  const patchRef = contribution?.info.data?.patch_ref;
+  const report = contribution?.info.data;
+  const patchBase =
+    contribution &&
+    attempt.findLast(
+      (e) =>
+        e.sequence < contribution.sequence && e.info.kind === "child.started" && e.info.data?.role === report?.role,
+    )?.info.data?.base;
   const validateDiff = useCallback(
-    async (value: Pick<DiffSummary, "files" | "patch" | "source_oid" | "target_oid"> & { pr_id?: string }) => {
-      if (!value || (patchRef ? value.source_oid !== patchRef : value.pr_id !== pr)) return false;
-      return (await import("./pullRequests")).validDiffFiles(value);
+    async (
+      value: Pick<DiffSummary, "files" | "patch" | "source_oid" | "target_oid"> & { pr_id?: string; role?: string },
+    ) => {
+      const { validChildPatch, validDiffFiles } = await import("./pullRequests");
+      return (
+        !!value && (report ? validChildPatch(value, report, patchBase) : value.pr_id === pr && validDiffFiles(value))
+      );
     },
-    [pr, patchRef],
+    [pr, report, patchBase],
   );
   const diff = useResource(
     api,
@@ -1307,17 +1335,14 @@ function RunActivity({
       {group && (
         <section className="j-card mt-4">
           <CardHead title={tr("groupPlan")} icon="users" />
-          {children.error && (
-            <p role="alert" className="p-3 text-sm text-[var(--bad)]">
-              {children.error}
-            </p>
-          )}
           <Suspense fallback={<div aria-busy="true" className="h-40 bg-[var(--bg2)] motion-safe:animate-pulse" />}>
             <GroupHistory
               key={attempt[0]?.sequence}
               events={attempt}
               tools={allTools}
-              members={children.value?.items}
+              api={api}
+              run={run.id}
+              revision={groupRevision}
               statusKind={statusKind}
               showPatch={(sequence) => {
                 setSide(undefined);
@@ -3011,64 +3036,12 @@ function PullRequestList({ data, owner, name }: { data: DataState; owner: string
     </div>
   );
 }
-function ModelsPage({
-  api,
-  data,
-  setup,
-  onAdd,
-  reload,
-}: {
-  data: DataState;
-  setup?: string;
-  onAdd: () => void;
-  reload: () => Promise<void>;
-  api: Api;
-}) {
-  const { tr } = useLanguage();
-  const manage = !data.identity || data.identity.is_superadmin;
-  return (
-    <>
-      <PageHead
-        title={tr("modelsAndHarness")}
-        description={tr("testConnectionsAndEvaluateToolAndEditing")}
-        action={
-          manage && (
-            <button className="j-btn j-btn-primary" onClick={onAdd}>
-              <Icon name="plus" size={16} />
-              {tr("addModel")}
-            </button>
-          )
-        }
-      />
-      <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
-        {data.models.length ? (
-          <ModelCards data={data} setup={setup} available={data.servers.some(agentWorker)} api={api} reload={reload} />
-        ) : (
-          <div className="j-card col-span-full">
-            <Empty
-              title={tr("noModelsConfigured")}
-              detail={manage ? tr("addAnOpenaiCompatibleEndpointOrAnother") : tr("memberModelHint")}
-              action={
-                manage && (
-                  <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
-                    <Icon name="plus" size={15} />
-                    {tr("addModel")}
-                  </button>
-                )
-              }
-            />
-          </div>
-        )}
-      </div>
-    </>
-  );
-}
-
 function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: string }) {
+  const key = JSON.stringify([data.identity?.user.id, data.identity?.is_superadmin, id]);
   if (id)
     return (
       <DeploymentDetail
-        key={id}
+        key={key}
         api={api}
         id={id}
         admin={!!data.identity?.is_superadmin}
@@ -3076,7 +3049,7 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
         Chip={Chip}
       />
     );
-  return <DeploymentHistory key={data.identity?.user.id} api={api} servers={data.servers} />;
+  return <DeploymentHistory key={key} api={api} servers={data.servers} />;
 }
 
 function SettingsPage({
@@ -3276,52 +3249,6 @@ function LoginPage({
       </button>
       <p className="mt-4 text-center text-xs text-[var(--muted)]">{tr("tokenAccessIsIntendedForAutomationAnd")}</p>
     </form>
-  );
-}
-function SetupPage({ onToken }: { onToken: () => void }) {
-  const { tr } = useLanguage();
-  return (
-    <div className="j-card mx-auto mt-12 max-w-[720px] p-6">
-      <h1 className="text-2xl font-bold">{tr("initialSetup")}</h1>
-      <p className="mt-1 text-sm text-[var(--muted)]">{tr("createAnAdministratorAndConfirmTheMaster")}</p>
-      <div className="mt-6 grid grid-cols-3 gap-3 max-[820px]:grid-cols-1">
-        {[
-          ["1", tr("createAdministrator"), tr("setUpALocalAccount")],
-          ["2", tr("protectTheMasterKey"), tr("theMasterKeyStaysOnTheServer")],
-          ["3", tr("connectToApi"), tr("openTheDashboardWithAToken")],
-        ].map(([n, title, detail]) => (
-          <div className="rounded-xl border p-4" style={{ borderColor: "var(--line)" }} key={n}>
-            <b className="text-[var(--brand)]">{n}</b>
-            <h2 className="mt-2 font-semibold">{title}</h2>
-            <p className="mt-1 text-xs text-[var(--muted)]">{detail}</p>
-          </div>
-        ))}
-      </div>
-      <button className="j-btn j-btn-primary mt-6" onClick={onToken}>
-        {tr("startSetup")}
-      </button>
-    </div>
-  );
-}
-function StatesPage() {
-  const { tr } = useLanguage();
-  return (
-    <>
-      <PageHead title={tr("statusComponents")} description={tr("previewEmptyLoadingForbiddenErrorOfflineAnd")} />
-      <div className="grid grid-cols-3 gap-4 max-[820px]:grid-cols-1">
-        {[
-          [tr("empty"), tr("noData"), tr("yourFirstResourceWillAppearHere")],
-          ["403", tr("accessDenied"), tr("askAnAdministratorForRepositoryOrServer")],
-          [tr("offline"), tr("apiUnavailable"), tr("checkServiceStatusAndConnectivityThenRetry")],
-        ].map(([label, title, detail]) => (
-          <div className="j-card p-5" key={label}>
-            <span className="j-chip j-chip-warn">{label}</span>
-            <h2 className="mt-3 font-semibold">{title}</h2>
-            <p className="mt-1 text-sm text-[var(--muted)]">{detail}</p>
-          </div>
-        ))}
-      </div>
-    </>
   );
 }
 
@@ -3566,9 +3493,11 @@ function Application() {
     const read = ++serverReads.current.started;
     const session = localStorage.getItem("jewel_token");
     try {
-      const snapshot = await api<DataState>("/api/v1/bootstrap", { signal: AbortSignal.timeout(12000) });
+      const signal = AbortSignal.timeout(12000);
+      const snapshot = await api<DataState>("/api/v1/bootstrap", { signal }, 200);
+      signal.throwIfAborted();
       if (version !== loadVersion.current || session !== localStorage.getItem("jewel_token")) return;
-      if (!snapshot?.status || !validServers(snapshot.servers)) {
+      if (!validDashboard(snapshot)) {
         setApiError("couldNotLoadDataTryAgain");
         return;
       }
@@ -3585,7 +3514,11 @@ function Application() {
       setApiError(null);
       if (window.location.hash === "#/login") window.location.hash = "/";
     } catch (error) {
-      if (version !== loadVersion.current) return;
+      if (version !== loadVersion.current || session !== localStorage.getItem("jewel_token")) return;
+      if (error instanceof ApiError && error.code === "unexpected_status") {
+        setApiError("couldNotLoadDataTryAgain");
+        return;
+      }
       const authenticationError = error instanceof ApiError && error.status === 401;
       const passwordChangeRequired = error instanceof ApiError && error.code === "password change required";
       if (passwordChangeRequired) {
@@ -4273,8 +4206,8 @@ function Application() {
         </>
       );
   else if (path === "/settings" || path === "/login") content = settings;
-  else if (path === "/setup") content = <SetupPage onToken={() => setModal("token")} />;
-  else if (path === "/states") content = <StatesPage />;
+  else if (path === "/setup" || path === "/states")
+    content = <UtilityPage path={path} onToken={() => setModal("token")} />;
   else
     content = (
       <Empty
@@ -4342,7 +4275,7 @@ function Application() {
       )}
       {modal === "notifications" && (
         <InboxDialog
-          key={data.identity?.user.id}
+          key={JSON.stringify([data.identity?.user.id, data.identity?.is_superadmin])}
           api={api}
           enabled={!!data.identity}
           read={notifications.read}

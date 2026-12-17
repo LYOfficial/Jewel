@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { ApiError, MessageError } from "../i18n";
 import type { Api, PullRequest } from "./JewelApp";
+import type { GroupEventData } from "./GroupHistory";
 import type { DiffSummary, MergeMethod, MergePool, PrDetailState } from "./PullRequestPage";
 import type { InlineReview, Review } from "./ReviewDiff";
 import { sessionToken } from "./session";
@@ -38,6 +39,32 @@ export function validDiffFiles({
         count(file.deletions) &&
         typeof file.binary === "boolean",
     ) && unique(files.map((file) => file.path))
+  );
+}
+
+export function validChildPatch(
+  diff: Pick<DiffSummary, "files" | "patch" | "source_oid" | "target_oid"> & { role?: string; pr_id?: string },
+  report: GroupEventData,
+  base?: string,
+) {
+  const paths = report.changed_files;
+  return (
+    diff.pr_id === undefined &&
+    (diff.role === "coder" || diff.role === "tester") &&
+    diff.role === report.role &&
+    diff.source_oid === report.patch_ref &&
+    diff.target_oid === base &&
+    diff.source_oid !== base &&
+    Array.isArray(paths) &&
+    paths.length >= 1 &&
+    paths.length <= 16 &&
+    diff.files?.length === paths.length &&
+    typeof diff.patch === "string" &&
+    diff.patch.endsWith("\n") &&
+    !diff.patch.includes("\0") &&
+    new TextEncoder().encode(diff.patch).length <= 256 * 1024 &&
+    validDiffFiles(diff) &&
+    diff.files.every((file, i) => !file.binary && file.path === paths[i])
   );
 }
 

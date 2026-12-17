@@ -2,7 +2,8 @@
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
 import { Icon } from "./Icon";
-import type { DataState } from "./JewelApp";
+import { agentWorker, type Api, type DataState } from "./JewelApp";
+import { Empty, PageHead } from "./RunShared";
 import GatewayBudget from "./GatewayBudget";
 
 type Plan = {
@@ -261,7 +262,52 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
   );
 }
 
-export default function ModelCards({
+export default function ModelsPage({
+  api,
+  data,
+  setup,
+  onAdd,
+  reload,
+}: {
+  data: DataState;
+  setup?: string;
+  onAdd: () => void;
+  reload: () => Promise<void>;
+  api: Api;
+}) {
+  const { tr } = useLanguage();
+  const manage = !data.identity || data.identity.is_superadmin;
+  const add = manage && (
+    <button className="j-btn j-btn-primary min-h-11" onClick={onAdd}>
+      <Icon name="plus" size={16} />
+      {tr("addModel")}
+    </button>
+  );
+  return (
+    <>
+      <PageHead
+        title={tr("modelsAndHarness")}
+        description={tr("testConnectionsAndEvaluateToolAndEditing")}
+        action={add}
+      />
+      <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
+        {data.models.length ? (
+          <ModelCards data={data} setup={setup} available={data.servers.some(agentWorker)} api={api} reload={reload} />
+        ) : (
+          <div className="j-card col-span-full">
+            <Empty
+              title={tr("noModelsConfigured")}
+              detail={manage ? tr("addAnOpenaiCompatibleEndpointOrAnother") : tr("memberModelHint")}
+              action={add}
+            />
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+function ModelCards({
   data,
   setup,
   ...props

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Validate the exported contract against the actual server and disposable Git repositories."""
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
@@ -276,6 +277,8 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
         assert not db.execute('SELECT 1 FROM task_requests WHERE request_id=?', (request['request_id'],)).fetchone()
         db.executescript('DROP TRIGGER reject_selection;')
     run = call('task-runs', request, 201, token=alice)
+    children = call(f"runs/{run['id']}/children", token=alice)['items']
+    assert len(children) == 2 and all(row['run_id'] == run['id'] for row in children)
     url = f"tasks/{run['task_id']}/runs"
     roles = dict(coder='text-tools@1', planner='jewel-native@1', reviewer='minimal@1')
     override = dict(request_id=secrets.token_hex(16), task=task,
@@ -341,7 +344,9 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     api(f'models/{private}/adapt', token=admin, status=403)
     api(f'models/{private}/harness', dict(harness='minimal@1'), admin, 403, method='PUT')
     api(f'models/{private}/adaptation-reports', token=admin)
-    api(f'models/{private}/usage', token=admin)
+    assert call(f'models/{private}/usage') == dict(items=[], harness=[])
+    for token in (static, alice):
+        call(f'models/{private}/usage', token=token, status=403)
     call(f'models/{private}/budget', dict(enabled=False, expected_revision='0'), 403, method='PUT')
     event, = call('admin/audit/search', dict(q='model.revoked'))['items']
     assert event['resource_id'] == private
@@ -595,7 +600,7 @@ def check_server_settings(call, directory, admin, alice, spec):
     print('Host settings: CAS, slot/lifecycle locks, audit rollback and immutable SSH identity OK')
 
 
-def check_audit(call, directory, admin):
+def check_audit(call, directory, admin, revoked):
     path = 'admin/audit/search'
     api(path, {}, None, 401)
     api(path, {}, fixture['STATIC'], 403)
@@ -607,12 +612,24 @@ def check_audit(call, directory, admin):
     api(path, dict(q='x' * 4096), admin, 413)
     actor = api('auth/me', token=admin)['identity']['user']['id']
     private = secrets.token_hex(17)
-    api('audit', dict(event='spoofed.event', actor='system', id=actor, private=private), admin, 202)
+    for token in (None, revoked):
+        call('audit', {}, 401, token=token)
+    call('audit', dict(text='x' * 16384), 413)
+    assert call('audit', ['external', 1], 202, token=fixture['STATIC']) == dict(accepted=True)
+    assert call(path, dict(q='client.submitted'))['items'][0]['actor'] == 'api-token'
+    payload = dict(event='spoofed.event', actor='system', id=actor, private=private)
+    assert call('audit', payload, 202) == dict(accepted=True)
     newest = call(path, dict(q='CLIENT.SUBMITTED'))['items'][0]
     assert newest['event'] == 'client.submitted' and newest['username'] == 'admin'
     assert newest['actor'] == actor and newest['resource_id'] is None
     assert all(not call(path, dict(q=q))['items'] for q in (private, 'spoofed.event', '%'))
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        row, = db.execute('SELECT event FROM audit_log WHERE id=?', (newest['id'],)).fetchone()
+        assert json.loads(row) == dict(event='client.submitted', actor=actor, payload=payload)
+        db.executescript('''CREATE TRIGGER reject_client BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='client.submitted' BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        assert call('audit', {}, 500) == dict(accepted=False)
+        db.executescript('DROP TRIGGER reject_client;')
         for recursive in (0, 1):
             db.execute(f'PRAGMA recursive_triggers={recursive}')
             for sql in ("UPDATE audit_log SET event='change' WHERE id=?", 'DELETE FROM audit_log WHERE id=?',
@@ -644,6 +661,37 @@ def check_audit(call, directory, admin):
         assert gap['items'] == [] and gap['next']
         assert len(call(path, dict(q='audit.fixture', before=gap['next']))['items']) == 25
     print('Audit: immutable rows, live roles, metadata only, client isolation, legacy data and bounded cursor OK')
+
+
+def check_git_keys(call, alice, key):
+    endpoint = 'git-keys'
+    request = dict(title=' Work ', public_key=key.with_suffix('.pub').read_text().strip())
+    for token, status in ((None, 401), (fixture['STATIC'], 403)):
+        call(endpoint, token=token, status=status)
+        call(endpoint, request, status, token=token)
+        call(endpoint + '/unknown/remove', method='POST', token=token, status=status)
+    call(endpoint, dict(request, public_key=request['public_key'] + '\nsecond'), 400, token=alice)
+    api(endpoint, dict(request, public_key='x' * 16384), alice, 413)
+    api(endpoint, dict(request, user_id='admin'), alice, 422)
+    call(endpoint, request, 201, token=alice)
+    call(endpoint, request, 409)
+    assert not call(endpoint)['items']
+    item, = call(endpoint, token=alice)['items']
+    assert item['title'] == 'Work' and re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', item['fingerprint'])
+    remove = endpoint + '/' + item['id'] + '/remove'
+    call(remove, method='POST', status=404)
+    with closing(sqlite3.connect(key.parent / 'jewel.db')) as db:
+        db.execute("""CREATE TRIGGER fail_git_key BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind' LIKE 'git.key.%'
+                      BEGIN SELECT RAISE(ABORT,'test'); END""")
+        try:
+            api(remove, token=alice, status=500, method='POST')
+            assert call(endpoint, token=alice)['items'] == [item]
+        finally:
+            db.execute('DROP TRIGGER fail_git_key')
+    call(remove, method='POST', status=204, token=alice)
+    call(remove, method='POST', status=404, token=alice)
+    assert not call(endpoint, token=alice)['items']
+    print('Git public keys: ownership, duplicate, request limit, audit rollback and removal OK')
 
 
 def check_vault(call, spec, alice, key, extra_secrets):
@@ -989,6 +1037,142 @@ def check_workflow_triggers(call, directory, admin, member, replay):
     check_pull_checks(call, admin, member, run, path, oid)
 
 
+def check_snapshots(call, directory, run, member, revoked):
+    content = 'verified\n'
+    edit = dict(attempt='first', role='coder', path='a.txt', content=content, base='a'*40,
+                ranges=[[1, 1]], sha256=hashlib.sha256(content.encode()).hexdigest())
+    patch = dict(role='tester', target_oid='a'*40, source_oid='b'*40,
+                 files=[dict(path='test', start=0, additions=1, deletions=0, binary=False)],
+                 patch='diff --git a/test b/test\n@@ -0,0 +1 @@\n+test\n')
+    with closing(sqlite3.connect(directory/'jewel.db')) as db, db:
+        db.execute('PRAGMA foreign_keys=ON')
+        seq, = db.execute('SELECT coalesce(max(sequence),0)+1 FROM run_events WHERE run_id=?', (run,)).fetchone()
+        for i, kind, data in [(seq, 'tool.result', dict(name='edit', result=dict(path=edit['path'], sha256=edit['sha256']))),
+                              (seq+1, 'child.finished', dict(role=patch['role'], patch_ref=patch['source_oid']))]:
+            db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Working',?)",
+                       (run, i, json.dumps(dict(kind=kind, data=data))))
+        db.execute('INSERT INTO edit_snapshots VALUES(?,?,?)', (run, seq, json.dumps(edit)))
+        db.execute('INSERT INTO child_diffs VALUES(?,?,?)', (run, seq+1, json.dumps(patch)))
+    for path, i, other, value in [('edits', seq, seq+1, edit), ('children/diff', seq+1, seq, patch)]:
+        prefix = f'runs/{run}/{path}/'
+        url = prefix + str(i)
+        assert call(url) == call(url, token=fixture['STATIC']) == value
+        for token, status in [(None, 401), (revoked, 401), (member, 403)]:
+            call(url, token=token, status=status)
+        call(prefix + str(other), status=404)
+        call(prefix + 'not-a-number', status=400)
+        call(f'runs/missing/{path}/{i}', status=404)
+    print('Run evidence: exact event, private responses, role boundaries and stale sessions OK')
+
+
+def check_dashboard(call, admin, member, pull):
+    static = fixture['STATIC']
+    for token in (admin, member, static):
+        view = call('bootstrap', token=token)
+        assert view['status'] == call('status', token=token)
+        for name in ('repositories', 'servers', 'models', 'tasks', 'runs', 'pull-requests', 'users', 'organizations'):
+            key = 'pullRequests' if name == 'pull-requests' else name
+            if token == member and name in ('users', 'organizations'):
+                assert view[key] == []
+                call(name, status=403, token=token)
+            else:
+                assert view[key] == call(name, token=token)['items'], name
+        if token == static:
+            assert view['identity'] is None and view['inbox'] is None and view['servers'] == []
+        else:
+            assert view['identity']['is_superadmin'] == (token == admin)
+            assert view['inbox'] == call('notifications?limit=5', token=token)
+    page = call('notifications?page=1&limit=50&unread=true')
+    item, = [n for n in page['items'] if n['resource'] == pull]
+    receipt = dict(ids=[item['id']])
+    for token, status in [(None, 401), (static, 403)]:
+        call('notifications', status=status, token=token)
+        call('notifications/read', receipt, status, token=token)
+    assert call('notifications/read', receipt, token=member) == dict(changed=0)
+    assert call('notifications/read', receipt) == dict(changed=1)
+    assert call('notifications/read', receipt) == dict(changed=0)
+    assert call('bootstrap')['inbox']['unread'] == page['unread'] - 1
+    for query in ('limit=51', 'page=0', 'limit=0', 'unknown=1'):
+        call('notifications?' + query, status=400)
+    for ids in ([], [item['id']]*51, ['g'*32], ['abc']):
+        api('notifications/read', dict(ids=ids), admin, 400)
+    api('notifications/read', dict(ids=['a'*16384]), admin, 413)
+    api('notifications/read', dict(receipt, user='admin'), admin, 422)
+    print('Dashboard: live lists, human and automation scope, inbox receipts, limits and isolation OK')
+
+
+def check_deployment_history(call, directory, admin, member, actor, task):
+    static = fixture['STATIC']
+    assert call('deployments') == {'items': []}
+    assert not call('deployments?limit=4')['items']
+    # Prepare two held releases in the disposable instance. Neither can be
+    # scheduled or contact a server. All decisions go through the HTTP router.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        with db:
+            db.execute("""INSERT INTO servers(id,name,host,port,user,role,region)
+                VALUES('target','target','unused.invalid',22,'demo','deploy','test')""")
+            for key, state, phase, status in [('a', 'Merged', 'awaiting_approval', 'awaiting_approval'),
+                                              ('b', 'Deploying', 'inspection', 'deploying')]:
+                db.execute('INSERT INTO runs(id,task_id,state) VALUES(?,?,?)', ('run-'+key, task, state))
+                db.execute("""INSERT INTO deployments(id,run_id,server_id,revision,state,health)
+                    VALUES(?,?,'target',?,?,'pending')""", (key, 'run-'+key, key*40, status))
+                db.execute("""INSERT INTO run_releases(run_id,server_id,config_digest,deployment_id,phase,require_approval)
+                    VALUES(?,'target','digest',?,?,1)""", ('run-'+key, key, phase))
+            db.execute("INSERT INTO release_port_reports VALUES('b',1,1,0)")
+            db.execute("""INSERT INTO release_transfers(deployment_id,digest,total,confirmed,resumed_at,manifests)
+                VALUES('b','test',50,50,0,1)""")
+        assert call('deployments', token=member) == {'items': []}
+        call('deployments/b', status=404, token=member)
+        with db:
+            db.execute("INSERT INTO server_grants VALUES('target',?,0,1,0,0)", (actor,))
+        for token in (admin, member, static):
+            full = call('deployments', token=token)['items']
+            assert [row['id'] for row in full] == ['b', 'a']
+            assert all((row['run_id'] is None) == (token == member) for row in full)
+            view = call('bootstrap', token=token)
+            page = call('deployments?limit=1', token=token)
+            assert view['deployments'] == full and page['items'] == full[:1] and page['older']
+            assert view['deploymentCounts'] == page['counts'] == dict(total=2, finished=0, succeeded=0)
+            assert call('deployments?before=b', token=token)['items'] == full[1:]
+            assert call('deployments?after=a', token=token)['items'] == full[:1]
+            assert call('deployments?before=gone', token=token)['missing']
+            item = call('deployments/b', token=token)
+            assert item['run_id'] == full[0]['run_id'] and item['transfer']['confirmed'] == 50
+            assert item['port_audit'] == dict(block=True, complete=True, exposed=0)
+        for query in ('limit=0', 'limit=101', 'before=b&after=a', 'after=', 'unknown=1'):
+            call('deployments?' + query, status=400)
+        for key, action, fields, state in [('a', 'decision', dict(decision='reject'), 'rejected'),
+                                           ('b', 'inspection', dict(reason='verified target'), 'failed')]:
+            path = 'deployments/' + key
+            endpoint = path + '/' + action
+            body = dict(fields, server_id='target', revision=key*40, confirm=True)
+            for token, status in [(None, 401), (member, 403), (static, 403)]:
+                call(endpoint, body, status, token=token)
+            api(endpoint, dict(body, padding='x'*16384), admin, 413)
+            api(endpoint, dict(body, actor='admin'), admin, 422)
+            call(endpoint, dict(body, confirm=False), 400)
+            call(endpoint, dict(body, revision='stale'), 409)
+            call(endpoint, dict(body, server_id='wrong'), 409)
+            if action == 'inspection':
+                call(endpoint, dict(body, reason='界'*667), 400)
+            before = call(path)
+            db.executescript("""CREATE TRIGGER fail_decision BEFORE INSERT ON audit_log
+                WHEN NEW.event->>'$.event' IN ('release.inspected','release.rejected')
+                BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+            api(endpoint, body, admin, 500)
+            assert call(path) == before
+            db.executescript('DROP TRIGGER fail_decision;')
+            receipt = call(endpoint, body)
+            assert receipt == call(path) and receipt['state'] == state and receipt['release_phase'] == 'finished'
+            call(endpoint, body, 409)
+        assert call('runs/run-b')['state'] == 'NeedsHuman'
+        with db:
+            db.execute("DELETE FROM server_grants WHERE server_id='target'")
+        call('deployments/a', token=member, status=404)
+        assert not call('bootstrap', token=member)['deployments']
+    print('Deployment history: cursors, hidden run links, revocation, audited rejection and inspection OK')
+
+
 def check_outer_limit(path, admin):
     # The outer limit rejects Content-Length before reading any body. Sending
     # the entire 2 MiB can race the early close and hide the 413 on Windows.
@@ -1196,6 +1380,9 @@ def exercise(spec, directory, admin, extra_secrets, password):
     for path, entry in spec['paths'].items():
         captures = set(re.findall(r'\{(\w+)\}', path))
         assert {p['name'] for p in entry.get('parameters', []) if p['required'] and p['in'] == 'path'} == captures
+        for param in entry.get('parameters', []):
+            if param['in'] == 'path':
+                assert param['schema']['type'] == ('integer' if param['name'] == 'sequence' else 'string')
         for method, op in entry.items():
             if method == 'parameters':
                 continue
@@ -1367,8 +1554,10 @@ def exercise(spec, directory, admin, extra_secrets, password):
     key = directory / 'contract-key'
     subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True, timeout=10)
     check_vault(call, spec, alice, key, extra_secrets)
+    check_git_keys(call, alice, key)
     call('auth/logout', method='POST', token=alice, status=204)
     call('ssh-keys', token=alice, status=401)
+    call('git-keys', token=alice, status=401)
     api('openapi.json', token=alice, status=401)
     target = 'https://hooks.invalid/' + secrets.token_hex(24)
     subscription = dict(url=target, events=['pr', 'review', 'deploy', 'push', 'run'])
@@ -1384,14 +1573,25 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call(action, dict(action='resume'), 409)
     api(action, dict(action='remove'), fixture['STATIC'], 403)
 
-    call('git-keys', dict(title='key', public_key=key.with_suffix('.pub').read_text().strip()), 201)
-    call('git-keys/' + call('git-keys')['items'][0]['id'] + '/remove', method='POST', status=204)
     for endpoint, grant in [('git-tokens', dict(title='pull', writable=False)),
                             ('admin/agent-git-tokens', dict(username='assistant', scope='test'))]:
-        receipt = call(endpoint, dict(grant, repository_id=repo['id'], days=1), 201)
+        request = dict(grant, repository_id=repo['id'], days=1)
+        for token, status in ((None, 401), (fixture['STATIC'], 403), (alice, 401)):
+            call(endpoint, token=token, status=status)
+            call(endpoint, request, status, token=token)
+            call(endpoint + '/missing/revoke', method='POST', status=status, token=token)
+        api(endpoint, dict(request, days=0), admin, 400)
+        api(endpoint, dict(request, repository_id='x' * 16384), admin, 413)
+        api(endpoint, dict(request, issuer='admin'), admin, 422)
+        receipt = call(endpoint, request, 201)
+        extra_secrets.append(receipt['token'])
+        call(endpoint, request, 409)
         api('openapi.json', token=receipt['token'], status=401)
         assert call(endpoint)['items'] == [receipt['item']]
-        call(endpoint + '/' + receipt['item']['id'] + '/revoke', method='POST', status=204)
+        revoke = endpoint + '/' + receipt['item']['id'] + '/revoke'
+        call(revoke, method='POST', status=204)
+        call(revoke, method='POST', status=404)
+        assert not call(endpoint)['items']
 
     code = 'repositories/admin/demo/'
     call(code + 'tree')
@@ -1443,6 +1643,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     print('Path approvals: original admin, bounded rules, audit rollback, canonical receipt and stale revision OK')
     project = dict(owner='admin', repository='demo', title='Contract')
     pull = call('pull-requests', dict(project, source_branch='topic'), 201)
+    check_dashboard(call, admin, fresh, pull['id'])
     pr = 'pull-requests/' + pull['id']
     call('pull-requests')
     call(pr)
@@ -1559,6 +1760,18 @@ def exercise(spec, directory, admin, extra_secrets, password):
     assert run == call('task-runs', request, 201)
     call('runs')
     call('runs/' + run['id'])
+    children = 'runs/' + run['id'] + '/children'
+    assert call(children) == call(children, token=fixture['STATIC']) == dict(items=[])
+    call('runs/missing/children', status=404)
+    call(children, token=fresh, status=403)
+    check_snapshots(call, directory, run['id'], fresh, alice)
+    call('tasks/' + task['id'], token=fresh, status=403)
+    for endpoint in ('bootstrap', 'notifications', 'tasks', 'tasks/'+task['id'], 'runs', children,
+                     'users', 'organizations', 'servers', 'repositories', 'deployments', 'deployments?limit=4'):
+        req = Request(api.__globals__['base'] + '/api/v1/' + endpoint, headers={'Authorization': 'Bearer ' + admin})
+        with urlopen(req, timeout=10) as response:
+            assert response.headers['Cache-Control'] == 'private, no-store', endpoint
+        api(endpoint, token=alice, status=401)
     pins = 'runs/' + run['id'] + '/models'
     assert call(pins) == call(pins, token=fixture['STATIC']) == dict(run_id=run['id'], items=models)
     for endpoint in (pins, code+'models'):
@@ -1571,7 +1784,17 @@ def exercise(spec, directory, admin, extra_secrets, password):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.executemany('''INSERT INTO gateway_usage(id,token_id,model_id,run_id,created_at,input_tokens,output_tokens)
             VALUES(?,?,?,?,datetime('now',?),?,?)''', [(str(i), token_id, model, run['id'], date, n, n+1)
-            for i, (date, n) in enumerate([('-30 days', 100), ('-29 days', 10), ('-1 minute', 20), ('+1 day', 50)])])
+             for i, (date, n) in enumerate([('-30 days', 100), ('-29 days', 10), ('-1 minute', 20), ('+1 day', 50)])])
+        db.executemany('''INSERT INTO harness_metrics(model_id,run_id,attempt,role,harness,steps,tool_parse_failures,edit_failures,loops)
+            VALUES(?,?,?,'coder','minimal@1',?,0,1,0)''', [(model, run['id'], f'try-{n}', n) for n in (1, 3)])
+    usage = f'models/{model}/usage'
+    assert call(usage) == call(usage, token=fixture['STATIC']) == dict(
+        items=[dict(model_id=model, run_id=run['id'], requests=4, input_tokens=180, output_tokens=184)],
+        harness=[dict(run_id=run['id'], role='coder', harness='minimal@1', attempts=2, steps=4,
+                      tool_parse_failures=0, edit_failures=2, loops=0)])
+    call('models/missing/usage', status=404)
+    for token, status in [(None, 401), (alice, 401), (fresh, 403)]:
+        call(usage, status=status, token=token)
     report = call('admin/usage')
     assert len(report['days']) == len({d['label'] for d in report['days']}) == 30
     assert report['days'][0]['input_tokens'] == 10
@@ -1651,8 +1874,11 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_enrollment(call, spec, admin, fresh, extra_secrets)
     check_server_settings(call, directory, admin, fresh, spec)
     check_handoff(call, directory, admin, fresh, task)
+    check_deployment_history(call, directory, admin, fresh, invite['user']['id'], task['id'])
+    call('audit', {}, 403, token=fresh)
+    # Creation recovery deliberately revokes all of Alice's sessions.
     check_creation(directory, admin, fresh, invite['user']['id'])
-    check_audit(call, directory, admin)
+    check_audit(call, directory, admin, fresh)
     ids = {op['operationId'] for op in routes.values()}
     assert len(ids) == len(routes)
     compose = {spec['paths'][path][verb]['operationId'] for path, verb in ROUTES.values()}

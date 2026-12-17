@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{RepositoryRecord, SqlitePool, Store, StoreError};
+use super::{human_session, RepositoryRecord, SqlitePool, Store, StoreError};
 use jewel_core::policy::RepositoryAccess;
 use serde::Serialize;
 
@@ -93,27 +93,30 @@ impl Store {
         .await?)
     }
 
-    pub async fn git_keys(&self, user: &str) -> Result<Vec<GitKey>, StoreError> {
+    pub async fn git_keys(&self, session: &str) -> Result<Vec<GitKey>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let user = human_session(&mut tx, session, false).await?;
         Ok(sqlx::query_as("SELECT id,title,fingerprint,created_at FROM git_keys WHERE user_id=? ORDER BY rowid DESC")
-            .bind(user).fetch_all(&self.pool).await?)
+            .bind(user).fetch_all(&mut *tx).await?)
     }
 
     pub async fn add_git_key(
         &self,
-        user: &str,
+        session: &str,
         title: &str,
         fingerprint: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = human_session(&mut tx, session, false).await?;
         let result = sqlx::query(
             "INSERT OR IGNORE INTO git_keys(id,user_id,title,fingerprint)
             SELECT ?,?,?,? WHERE (SELECT count(*) FROM git_keys WHERE user_id=?) < 32",
         )
         .bind(uuid::Uuid::now_v7().to_string())
-        .bind(user)
+        .bind(&user)
         .bind(title)
         .bind(fingerprint)
-        .bind(user)
+        .bind(&user)
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() != 1 {
@@ -125,12 +128,13 @@ impl Store {
         Ok(())
     }
 
-    pub async fn remove_git_key(&self, user: &str, id: &str) -> Result<(), StoreError> {
+    pub async fn remove_git_key(&self, session: &str, id: &str) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = human_session(&mut tx, session, false).await?;
         let fp: String = sqlx::query_scalar(
             "DELETE FROM git_keys WHERE user_id=? AND id=? RETURNING fingerprint",
         )
-        .bind(user)
+        .bind(&user)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -149,14 +153,13 @@ impl Store {
             WHERE k.fingerprint=? AND a.must_change_password=0 AND u.kind='human'").bind(fp).fetch_optional(&self.pool).await?)
     }
 
-    pub async fn visible_repositories(
-        &self,
+    pub(super) async fn repositories_for(
+        db: &mut sqlx::SqliteConnection,
         user: Option<&str>,
     ) -> Result<Vec<VisibleRepository>, StoreError> {
         let Some(user) = user else {
             // Static API automation has no user row.
-            return Ok(self
-                .repositories()
+            return Ok(Self::repositories_in(db)
                 .await?
                 .into_iter()
                 .map(|repository| VisibleRepository {
@@ -171,7 +174,7 @@ impl Store {
             "SELECT * FROM repository_code_access WHERE user_id=? AND (git_role <> 'none' OR direct_role IS NOT NULL) ORDER BY created_at DESC, id DESC"
         )
         .bind(user)
-        .fetch_all(&self.pool)
+        .fetch_all(db)
         .await?;
         Ok(rows
             .into_iter()
@@ -222,6 +225,12 @@ impl Store {
     }
 }
 
+impl super::DashboardRead {
+    pub async fn repositories(&mut self) -> Result<Vec<VisibleRepository>, StoreError> {
+        Store::repositories_for(&mut self.tx, self.user.as_deref()).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,11 +269,12 @@ mod tests {
             .await
             .unwrap();
         assert!(store.git_access("a", "team", "site", true).await.unwrap());
-        assert!(store
-            .visible_repositories(Some("b"))
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            Store::repositories_for(&mut store.pool.acquire().await.unwrap(), Some("b"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         for (name, read, write) in [
             ("guest", true, false),
             ("read", true, false),
@@ -281,7 +291,10 @@ mod tests {
                 .execute(&store.pool)
                 .await
                 .unwrap();
-            let repos = store.visible_repositories(Some("a")).await.unwrap();
+            let repos =
+                Store::repositories_for(&mut store.pool.acquire().await.unwrap(), Some("a"))
+                    .await
+                    .unwrap();
             let team = repos.iter().find(|r| r.repository.id == "2");
             assert_eq!(team.is_some(), read);
             assert_eq!(team.is_some_and(|r| r.can_push), write);
@@ -296,6 +309,6 @@ mod tests {
             );
         }
         store.pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        crate::remove_fixture_files(path);
     }
 }

@@ -94,7 +94,7 @@ pub(super) async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ReleaseRetry {
     pub failures: i64,
     pub since: String,
@@ -102,7 +102,7 @@ pub struct ReleaseRetry {
     pub alerted: bool,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct TransferProgress {
     pub total: i64,
     pub confirmed: i64,
@@ -119,14 +119,14 @@ pub struct TransferProgress {
 }
 
 // Repository readers can see the finding, never other tenants' addresses or PIDs.
-#[derive(Clone, Copy, Debug, Serialize, sqlx::FromRow, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, sqlx::FromRow, PartialEq, Eq, utoipa::ToSchema)]
 pub struct PortReport {
     pub block: bool,
     pub complete: bool,
     pub exposed: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DeploymentDetail {
     pub port_audit: Option<PortReport>,
     #[serde(flatten)]
@@ -239,7 +239,7 @@ impl Store {
     pub async fn close_interrupted_release(
         &self,
         id: &str,
-        actor: &str,
+        session: &str,
         server: &str,
         revision: &str,
         reason: &str,
@@ -249,15 +249,7 @@ impl Store {
             return Err(StoreError::InvalidValue("inspection reason".into()));
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)",
-        )
-        .bind(actor)
-        .fetch_one(&mut *tx)
-        .await?
-        {
-            return Err(StoreError::Forbidden);
-        }
+        let actor = super::admin_session(&mut tx, session).await?;
         // Re-enter the normal failure path inside this transaction only. Neither
         // scheduling nor a late result can observe an executable intermediate state.
         let run = sqlx::query_scalar::<_,String>("UPDATE run_releases SET phase='executing'
@@ -612,21 +604,13 @@ impl Store {
     pub async fn decide_release(
         &self,
         id: &str,
-        actor: &str,
+        session: &str,
         server: &str,
         revision: &str,
         approve: bool,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)",
-        )
-        .bind(actor)
-        .fetch_one(&mut *tx)
-        .await?
-        {
-            return Err(StoreError::Forbidden);
-        }
+        let actor = super::admin_session(&mut tx, session).await?;
         let binding: ManagedRelease = sqlx::query_as(
             "SELECT b.* FROM run_releases b JOIN deployments d ON b.deployment_id=d.id
              AND b.run_id=d.run_id AND b.server_id=d.server_id JOIN runs r ON r.id=b.run_id
@@ -660,7 +644,7 @@ impl Store {
         } else {
             "release.rejected"
         };
-        Self::resolve_release_in(&mut tx, id, actor, event).await?;
+        Self::resolve_release_in(&mut tx, id, &actor, event).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -993,6 +977,11 @@ mod tests {
         CreateUserInput,
     };
 
+    async fn session_for(store: &Store, user: &str) -> Result<String, StoreError> {
+        sqlx::query("INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES(?,'test',0)").bind(user).execute(store.pool()).await?;
+        store.issue_password_session(user, "test").await
+    }
+
     #[tokio::test]
     async fn interrupted_release_holds_queue_until_audited_inspection() -> Result<(), StoreError> {
         let path =
@@ -1040,35 +1029,54 @@ mod tests {
         assert_ne!(alert.id, pending.id);
         assert_eq!(pending.state, "release_interrupted");
         assert_eq!(store.notifications("op", 1, 10, true).await?.total, 0);
-        assert!(matches!(
-            store
-                .close_interrupted_release("d1", "op", "s", "a", "checked")
-                .await,
-            Err(StoreError::Forbidden)
-        ));
-        for (server, revision, reason) in [
-            ("wrong", "a", "checked"),
-            ("s", "b", "checked"),
-            ("s", "a", " "),
-        ] {
-            assert!(store
-                .close_interrupted_release("d1", "admin", server, revision, reason)
-                .await
-                .is_err());
-        }
-        assert_eq!(store.release("one").await?.phase, "inspection");
-        assert!(store.pending_releases().await?.is_empty());
-        assert!(matches!(
-            store.claim_deployment("d2").await,
-            Err(StoreError::Conflict)
-        ));
-        let close =
-            || store.close_interrupted_release("d1", "admin", "s", "a", "verified old revision");
-        let (a, b) = tokio::join!(close(), close());
-        assert!(matches!(
-            (a, b),
-            (Ok(()), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(()))
-        ));
+        let session = session_for(&store, "admin").await?;
+        let op = session_for(&store, "op").await?;
+        let expired = store.issue_password_session("admin", "test").await?;
+        store.revoke_session(&expired).await?;
+        crate::with_request_actor("op".into(), async {
+            assert!(matches!(
+                store
+                    .close_interrupted_release("d1", &op, "s", "a", "checked")
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+        })
+        .await;
+        crate::with_request_actor("admin".into(), async {
+            assert!(matches!(
+                store
+                    .close_interrupted_release("d1", &expired, "s", "a", "checked")
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+
+            for (server, revision, reason) in [
+                ("wrong", "a", "checked"),
+                ("s", "b", "checked"),
+                ("s", "a", " "),
+            ] {
+                assert!(store
+                    .close_interrupted_release("d1", &session, server, revision, reason)
+                    .await
+                    .is_err());
+            }
+            assert_eq!(store.release("one").await?.phase, "inspection");
+            assert!(store.pending_releases().await?.is_empty());
+            assert!(matches!(
+                store.claim_deployment("d2").await,
+                Err(StoreError::Conflict)
+            ));
+            let close = || {
+                store.close_interrupted_release("d1", &session, "s", "a", "verified old revision")
+            };
+            let (a, b) = tokio::join!(close(), close());
+            assert!(matches!(
+                (a, b),
+                (Ok(()), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(()))
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         assert_eq!(store.run("one").await?.state, "NeedsHuman");
         assert_eq!(store.tasks().await?.len(), 2);
         assert_eq!(store.deployment("d1").await?.state, "failed");
@@ -1081,7 +1089,7 @@ mod tests {
         assert_eq!(store.pending_releases().await?[0].run_id, "two");
         store.claim_deployment("d2").await?;
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1193,7 +1201,7 @@ mod tests {
         assert_eq!(store.activity_counts().await?.release_archive_receipts, 0);
         assert_eq!(sqlx::query_as::<_,(String,String)>("SELECT t.digest,g.archive_digest FROM release_transfers t JOIN release_git_sources g USING(deployment_id) WHERE deployment_id='d1'").fetch_one(store.pool()).await?,(bundle,tar));
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1236,7 +1244,7 @@ mod tests {
             assert!(!store.check_release_archive(&item,30).await?);
         }
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1302,7 +1310,7 @@ mod tests {
         );
         assert!(store.protected_revisions("other", 100).await?.is_empty());
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1354,7 +1362,7 @@ mod tests {
             .await?;
         assert_eq!(store.pin_git_base("d1", Some("b")).await?, None);
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1467,7 +1475,7 @@ mod tests {
             Err(StoreError::InvalidTransition(_))
         ));
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1505,33 +1513,49 @@ mod tests {
             .any(|r| r == "old"));
         assert!(store.claim_deployment(&new).await.is_err());
         assert!(store.update_deployment_state(&new, "queued").await.is_err());
-        assert!(matches!(
-            store.decide_release(&new, "op", "s", "new", true).await,
-            Err(StoreError::Forbidden)
-        ));
-        for (server, revision) in [("wrong", "new"), ("s", "old")] {
+        let session = session_for(&store, "admin").await?;
+        let op = session_for(&store, "op").await?;
+        let expired = store.issue_password_session("admin", "test").await?;
+        store.revoke_session(&expired).await?;
+        crate::with_request_actor("op".into(), async {
             assert!(matches!(
-                store
-                    .decide_release(&new, "admin", server, revision, true)
-                    .await,
+                store.decide_release(&new, &op, "s", "new", true).await,
+                Err(StoreError::Forbidden)
+            ));
+        })
+        .await;
+        crate::with_request_actor("admin".into(), async {
+            assert!(matches!(
+                store.decide_release(&new, &expired, "s", "new", true).await,
+                Err(StoreError::Forbidden)
+            ));
+
+            for (server, revision) in [("wrong", "new"), ("s", "old")] {
+                assert!(matches!(
+                    store
+                        .decide_release(&new, &session, server, revision, true)
+                        .await,
+                    Err(StoreError::Conflict)
+                ));
+            }
+            assert_eq!(store.deployment(&new).await?.state, "awaiting_approval");
+            let approve = || store.decide_release(&new, &session, "s", "new", true);
+            let (a, b) = tokio::join!(approve(), approve());
+            assert!(matches!(
+                (a, b),
+                (Ok(()), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(()))
+            ));
+            assert_eq!(store.pending_releases().await?.len(), 2);
+            assert!(matches!(
+                store.decide_release(&old, &session, "s", "old", true).await,
                 Err(StoreError::Conflict)
             ));
-        }
-        assert_eq!(store.deployment(&new).await?.state, "awaiting_approval");
-        let approve = || store.decide_release(&new, "admin", "s", "new", true);
-        let (a, b) = tokio::join!(approve(), approve());
-        assert!(matches!(
-            (a, b),
-            (Ok(()), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(()))
-        ));
-        assert_eq!(store.pending_releases().await?.len(), 2);
-        assert!(matches!(
-            store.decide_release(&old, "admin", "s", "old", true).await,
-            Err(StoreError::Conflict)
-        ));
-        store
-            .decide_release(&old, "admin", "s", "old", false)
-            .await?;
+            store
+                .decide_release(&old, &session, "s", "old", false)
+                .await?;
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         assert_eq!(store.run("old").await?.state, "Merged");
         let rejected = store.deployment(&old).await?;
         assert_eq!(rejected.state, "rejected");
@@ -1543,7 +1567,7 @@ mod tests {
         assert_eq!(claimed.rollback_revision.as_deref(), Some("a"));
         assert_eq!(store.run("new").await?.state, "Deploying");
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1583,9 +1607,11 @@ mod tests {
         assign(false).await?;
         assign(true).await?;
         assert!(matches!(
-            store
-                .decide_release(&id, "admin", "s", "revision", true)
-                .await,
+            crate::with_request_actor(
+                "admin".into(),
+                store.decide_release(&id, &session, "s", "revision", true)
+            )
+            .await,
             Err(StoreError::Conflict)
         ));
         assert_eq!(store.deployment(&id).await?.state, "rejected");
@@ -1597,7 +1623,7 @@ mod tests {
         assert!(store.start_release_plan("d1", &[], false).await.is_err());
         assert!(store.pending_releases().await?.is_empty());
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1682,7 +1708,7 @@ mod tests {
             (None, None, None)
         );
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -1830,7 +1856,7 @@ mod tests {
             }
         }
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 
@@ -2282,7 +2308,7 @@ mod tests {
             .any(|v| v == "next"));
         assert!(store.protected_revisions("other", 1).await?.is_empty());
         store.pool.close().await;
-        let _ = std::fs::remove_file(path);
+        crate::remove_fixture_files(path);
         Ok(())
     }
 }

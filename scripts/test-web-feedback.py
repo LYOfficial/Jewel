@@ -254,6 +254,14 @@ def check_git_keys(page, base, key):
     page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
     alert.get_by_role('button', name=m['refresh']).click()
     card = page.get_by_role('region', name=m['sshPublicKeys'])
+    expect(card.get_by_role('alert')).to_contain_text('503')
+    invalid = dict(key, title='bad', id='../other')
+    for rows in ([invalid], [key, key], [dict(key, fingerprint='bad')]):
+        page.route(url, lambda r, *, items=rows: r.fulfill(json=dict(items=items)), times=1)
+        with page.expect_response(url):
+            card.get_by_role('button', name=m['retry']).click()
+        expect(card.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+        expect(card.get_by_role('button', name=m['remove'], exact=True)).to_have_count(0)
     card.get_by_role('button', name=m['retry']).click()
     card.get_by_role('button', name=m['addPublicKey']).click()
     card.locator('[name=title]').fill('test-key')
@@ -281,7 +289,47 @@ def check_git_keys(page, base, key):
         remove.click()
     assert refreshed.value.json()['items'] == []
     expect(fingerprint).to_have_count(0)
-    print('Git SSH keys: deferred script failure, isolated refresh, list retry, mobile locales, add and remove OK')
+    posts = []
+
+    def lost(route):
+        assert route.request.method == 'POST'
+        posts.append(route.fetch(timeout=10000).status)
+        route.abort('connectionreset')
+
+    card.get_by_role('button', name=m['addPublicKey']).click()
+    card.locator('[name=title]').fill('check fingerprint')
+    field.fill(key['public_key'])
+    page.route(url, lambda r: r.fulfill(status=200, json={}), times=1)
+    with page.expect_response(lambda r: r.url == url and r.request.method == 'GET') as unchanged:
+        save.click()
+    assert unchanged.value.json()['items'] == []
+    expect(card.get_by_role('alert')).to_have_text(m['gitKeyUnconfirmed'])
+    card.get_by_role('button', name=m['addPublicKey']).click()
+    expect(card.locator('[name=title]')).to_have_value('check fingerprint')
+    expect(field).to_have_value(key['public_key'].strip())
+    page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
+    page.route(url, lost, times=1)
+    save.click()
+    expect(card.get_by_role('button', name=m['retry'])).to_be_visible()
+    expect(card.get_by_role('button', name=m['addPublicKey'])).to_have_count(0)
+    with page.expect_response(url) as listed:
+        card.get_by_role('button', name=m['retry']).click()
+    assert listed.value.headers['cache-control'] == 'private, no-store'
+    item, = listed.value.json()['items']
+    for lang, catalog in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        localized = page.get_by_role('region', name=catalog['sshPublicKeys'])
+        expect(localized.get_by_role('alert')).to_have_text(catalog['gitKeyUnconfirmed'])
+        expect(localized.get_by_text(key['fingerprint'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.once('dialog', lambda d: d.accept())
+    page.route(url + '/' + item['id'] + '/remove', lost, times=1)
+    with page.expect_response(url) as listed:
+        remove.click()
+    assert listed.value.json()['items'] == [] and posts == [201, 204]
+    expect(card.get_by_role('alert')).to_have_text(m['gitKeyUnconfirmed'])
+    expect(fingerprint).to_have_count(0)
+    print('Git SSH keys: deferred script, invalid lists, lost receipts, read retry, mobile locales, add and remove OK')
 
 
 def check_engine(page, admin):
@@ -643,6 +691,111 @@ def check_administration(page, directory, admin):
     expect(form).to_have_count(0)
     expect(page.get_by_role('alert').filter(has_text=m['superAdministratorAccessRequired'])).to_be_visible()
     print('Gateway limit: three locales, validation, stale edit, lost receipt, zero cap, disable and denial OK')
+
+
+def check_quick_search(page, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    api('repositories', dict(owner='admin', name='palette'), admin, 201)
+    for i in range(22):
+        task = api('tasks', dict(owner='admin', repository='palette', title=f'Quickfind {i:02}'), admin, 201)['id']
+        run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    page.goto(base + '/#/')
+    page.reload()
+    picker = page.locator('main > header select').first
+    expect(page.locator('#view h1')).to_be_visible()
+    bundle, = [p.name for p in (ROOT / 'web/dist/_next/static/chunks').glob('*.js')
+               if b'aria-activedescendant' in p.read_bytes() and b'quickLimit' in p.read_bytes()]
+    assert bundle not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    assert not page.evaluate('name=>performance.getEntriesByType("resource").some(r=>r.name.includes(name))', bundle)
+    listing = page.locator('#quick-results')
+    selected = listing.locator('[aria-selected=true]')
+    options = listing.get_by_role('option')
+    unavailable = base + '/_next/static/chunks/' + bundle + '*'
+    page.route(unavailable, lambda r: r.fulfill(status=404, body=''))
+    page.locator('.j-quick input').click()
+    error = page.locator('.j-quick [role=alert]')
+    expect(error).to_be_visible(timeout=10000)
+    page.unroute(unavailable)
+    error.get_by_role('button').click()
+    expect(page.locator('#view h1')).to_be_visible()
+    for lang, width in [('en', 360), ('zh-TW', 390), ('zh-CN', 1440)]:
+        page.set_viewport_size(dict(width=width, height=844 if width < 400 else 900))
+        picker.select_option(lang)
+        picker.focus()
+        w = messages[lang]
+        search = page.get_by_role('combobox', name=w['globalSearch'])
+        page.keyboard.press('Meta+k' if lang == 'zh-TW' else 'Control+k')
+        expect(search).to_be_focused()
+        expect(search).to_have_attribute('aria-expanded', 'true')
+        expect(selected).to_contain_text(w['dashboard'])
+        search.press('ArrowUp')
+        expect(selected).to_contain_text(w['switchTheme'])
+        expect(selected).to_be_in_viewport()
+        search.press('ArrowDown')
+        expect(search).to_have_attribute('aria-activedescendant', 'quick-0')
+        search.fill('qUICKfind  admin/palette')
+        expect(options).to_have_count(20)
+        expect(page.get_by_text(w['quickLimit'].format(20, 22))).to_be_visible()
+        assert listing.evaluate('e=>e.scrollWidth<=e.clientWidth && e.getBoundingClientRect().right<=innerWidth')
+        assert options.first.bounding_box()['height'] >= 44
+        if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            page.screenshot(path=Path(folder) / f'quick-search-{width}.png')
+        search.fill('no-such-item-81997')
+        expect(page.get_by_text(w['noMatches'], exact=True)).to_be_visible()
+        assert search.get_attribute('aria-activedescendant') is None
+        search.fill('admin/palette')
+        expect(selected).to_have_attribute('href', '#/r/admin~palette')
+        search.fill('>')
+        expect(options).to_have_count(3)
+        expect(selected).to_contain_text(w['newTask'])
+        search.dispatch_event('keydown', dict(key='Enter', isComposing=True))
+        expect(page.locator('dialog[open]')).to_have_count(0)
+        search.press('Escape')
+        expect(picker).to_be_focused()
+        expect(search).to_have_value('')
+        expect(search).to_have_attribute('aria-expanded', 'false')
+        if width < 400:
+            search.click()
+            assert search.bounding_box()['width'] > width - 90
+            page.locator('.j-quick').get_by_role('button', name=w['close']).click()
+            expect(listing).to_have_count(0)
+    theme = page.locator('html').get_attribute('data-theme')
+    for target in ['light' if theme == 'dark' else 'dark', theme]:
+        search.click()
+        search.fill('> ' + w['switchTheme'])
+        selected.click()
+        expect(page.locator('html')).to_have_attribute('data-theme', target)
+        expect(listing).to_have_count(0)
+    search.click()
+    search.fill('> ' + w['newTask'])
+    search.press('Enter')
+    title = page.locator('dialog.j-task [name=title]')
+    expect(title).to_be_focused()
+    title.press('Control+k')
+    expect(title).to_be_focused()
+    title.press('Escape')
+    expect(search).to_be_focused()
+    expect(search).to_have_attribute('aria-expanded', 'false')
+    search.click()
+    search.fill('> ' + w['notifications'])
+    selected.click()
+    inbox = page.get_by_role('dialog', name=w['notificationsLabel'])
+    expect(inbox).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(inbox).to_have_count(0)
+    expect(search).to_have_attribute('aria-expanded', 'false')
+    search.click()
+    search.fill(run)
+    expect(selected).to_have_attribute('href', '#/run/' + run)
+    search.press('Enter')
+    page.wait_for_url(base + '/#/run/' + run)
+    expect(page.locator('#view h1')).to_contain_text('Quickfind 21')
+    for path, heading in [('states', 'statusComponents'), ('setup', 'initialSetup')]:
+        page.goto(base + '/#/' + path)
+        expect(page.get_by_role('heading', name=w[heading], exact=True)).to_be_visible()
+    page.set_viewport_size(dict(width=375, height=812))
+    print('Quick search: deferred index, three locales, short list, ranking, IME, focus, commands and Run navigation OK')
 
 
 def check_lazy_routes(page):
@@ -1590,13 +1743,29 @@ def check_worktree(page, directory, admin):
     tree.locator('[title="docs"]').click()
     tree.locator(f'[title="{new}"]').click()
     expect(code).to_contain_text('new file')
+    blob = base + '/api/v1/repositories/admin/playback/blob?*'
+    page.route(blob, lambda r: r.fulfill(json={'path': 'README.md', 'ref': 'main', 'content': 'moved branch'}), times=1)
     tree.locator('[title="README.md"]').click()
+    expect(panel.get_by_role('alert')).to_contain_text(messages['zh-CN']['couldNotLoadDataTryAgain'])
+    expect(code).to_have_count(0)
+    panel.get_by_role('button', name=messages['zh-CN']['retry']).click()
     expect(code).to_contain_text('checkout README')
     expect(page.get_by_role('switch')).not_to_be_checked()
     url = base + f'/api/v1/runs/{run}/edits/{min(edits)}'
     page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
     picker.select_option(str(min(edits)-1))
     expect(panel.get_by_role('alert')).to_be_visible()
+    original = edits[min(edits)]
+    for status, change in [(202, {}), (200, dict(content=before)), (200, dict(attempt='other')),
+                           (200, dict(role='tester')), (200, dict(base='0'*40)), (200, dict(path='other')),
+                           (200, dict(sha256='e'*64)), (200, dict(ranges=[[0, 1]])),
+                           (200, dict(ranges=[[401, 403]])), (200, dict(ranges=[[401, 400]])),
+                           (200, dict(ranges=[[1, 1, 1]])), (200, dict(ranges=[[1, 1]]*1025))]:
+        page.route(url, lambda r, *, s=status, data=dict(original, **change): r.fulfill(status=s, json=data), times=1)
+        with page.expect_response(url):
+            panel.get_by_role('button', name=messages['zh-CN']['retry']).click()
+        expect(panel.get_by_role('alert')).to_be_visible()
+        expect(code).to_have_count(0)
     with page.expect_response(url) as response:
         panel.get_by_role('button', name=messages['zh-CN']['retry']).click()
     assert response.value.headers['cache-control'] == 'private, no-store'
@@ -1641,7 +1810,7 @@ def check_worktree(page, directory, admin):
         db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Queued',?)",
                    (run, seq+5, json.dumps(dict(kind='agent.queued'))))
     expect(page.get_by_role('alert').filter(has_text=messages['zh-CN']['terms']['modeloutputfiltered'])).to_have_count(0)
-    print('Pinned file tree, new folders, repeated edits, line 401, retry, fallback, roles and attempts OK')
+    print('Pinned file tree, exact digest, line bounds, repeated edits, retry, fallback, roles and attempts OK')
 
 
 def check_group_history(page, directory, admin):
@@ -1698,9 +1867,17 @@ def check_group_history(page, directory, admin):
             snapshots[role] = api.__globals__['base'] + f'/api/v1/runs/{run}/children/diff/{i}'
     page.set_viewport_size(dict(width=1440, height=900))
     page.goto(api.__globals__['base'] + '/#/run/' + run)
+    child_path = f'runs/{run}/children'
+    coder, tester = api(child_path, token=admin)['items']
+    page.route(api.__globals__['base'] + '/api/v1/' + child_path,
+               lambda r: r.fulfill(json=dict(items=[dict(coder, run_id='wrong'), tester])))
     page.reload()
     tree = page.locator('.j-group-history')
     expect(tree.locator('details')).to_have_count(3)
+    expect(tree.get_by_role('alert')).to_contain_text(messages['zh-CN']['couldNotLoadDataTryAgain'])
+    page.unroute(api.__globals__['base'] + '/api/v1/' + child_path)
+    tree.get_by_role('button', name=messages['zh-CN']['retry'], exact=True).click()
+    expect(tree.locator('[data-role=coder] summary')).to_contain_text(messages['zh-CN']['terms']['succeeded'])
     expect(tree).to_contain_text(messages['zh-CN']['groupUsage'].format(34, 12))
     expect(tree.locator('[data-role=planner] button')).to_have_count(2)
     for role, width, tokens in [('coder', 1440, 11), ('tester', 390, 21)]:
@@ -1727,6 +1904,15 @@ def check_group_history(page, directory, admin):
         expect(body.locator('.j-group-filter [aria-pressed=true]')).to_be_focused()
         assert page.locator('.j-run-tabs').bounding_box()['y'] >= 62
         if role == 'coder':
+            url = snapshots[role]
+            saved = api(url.split('/api/v1/')[1], token=admin)
+            for change in [dict(role='tester'), dict(target_oid='c'*40), dict(source_oid='d'*40),
+                           dict(files=[dict(saved['files'][0], path='other')]), dict(patch='', files=[])]:
+                page.route(url, lambda r, *, data=dict(saved, **change): r.fulfill(json=data), times=1)
+                with page.expect_response(url):
+                    body.get_by_role('button', name=m['retry'], exact=True).click()
+                expect(body.get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+                expect(body.locator('.j-diff-file')).to_have_count(0)
             body.get_by_role('button', name=m['retry'], exact=True).click()
         files = body.locator('.j-diff-file')
         expect(files).to_have_count(1)
@@ -2874,6 +3060,12 @@ def check_imported_history(page, directory, admin):
         page.set_viewport_size(dict(width=360, height=820))
         page.locator('select:has(option[value="zh-TW"])').first.select_option('zh-CN')
         m = messages['zh-CN']
+        page.reload()
+        search = page.get_by_role('combobox', name=m['globalSearch'])
+        search.click()
+        search.fill('admin/archives  gone main')
+        expect(page.locator('#quick-results [aria-selected=true]')).to_have_attribute('href', '#/pr/' + pr)
+        search.press('Escape')
         retry = page.get_by_role('alert').get_by_role('button', name=m['retry'], exact=True)
         for i, result in enumerate([dict(history, pr_id=note), dict(history, items=[dict(item, pull_request_id=note)]),
                                     dict(history, items=[item, item]), dict(history, items=[dict(item, detail='{')])]):
@@ -3030,6 +3222,7 @@ if __name__ == '__main__':
             check_imported_history(page, directory, admin)
             check_webhooks(page)
             check_administration(page, directory, admin)
+            check_quick_search(page, admin)
             check_lazy_routes(page)
             check_offline_app(page)
             check_logout(page, admin)

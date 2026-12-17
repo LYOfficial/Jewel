@@ -2,7 +2,8 @@
 //! Grants are per human and per host. A manager can delegate operational
 //! rights, but only the instance administrator can appoint another manager.
 use super::{
-    AuthUserRecord, DeploymentRecord, ServerRecord, SqlitePool, Store, StoreError, UserRecord,
+    job_control::Operator, DashboardRead, DeploymentRecord, ServerRecord, SqlitePool, Store,
+    StoreError, UserRecord,
 };
 use serde::{Deserialize, Serialize};
 
@@ -334,23 +335,17 @@ impl Store {
         Ok((self.user(&id).await?, password))
     }
 
-    pub async fn visible_runs(
-        &self,
-        member: Option<&AuthUserRecord>,
-    ) -> Result<Vec<super::RunRecord>, StoreError> {
-        let Some(user) = member else {
-            return self.runs().await;
-        };
-        Ok(sqlx::query_as("SELECT r.* FROM runs r JOIN personal_runs p ON p.run_id=r.id WHERE p.user_id=? ORDER BY r.created_at DESC").bind(&user.user.id).fetch_all(&self.pool).await?)
-    }
-
     pub async fn visible_models(
         &self,
         session: Option<&str>,
     ) -> Result<Vec<super::ModelProfileRecord>, StoreError> {
-        use super::job_control::Operator;
-        let mut tx = self.pool.begin().await?;
-        let query = match Operator::resolve(&mut tx, session).await? {
+        self.dashboard(session).await?.models().await
+    }
+}
+
+impl DashboardRead {
+    pub async fn models(&mut self) -> Result<Vec<super::ModelProfileRecord>, StoreError> {
+        let query = match &self.operator {
             Operator::Automation => sqlx::query_as("SELECT id,name,base_url,model,protocol,scope,harness,adaptation_status,api_key_last4
                 FROM model_profiles WHERE scope NOT GLOB 'personal:*' ORDER BY name"),
             Operator::Admin => sqlx::query_as("SELECT * FROM model_profile_details ORDER BY name"),
@@ -362,32 +357,29 @@ impl Store {
             JOIN eligible_models e USING(repository_id,model_id) WHERE b.model_id=m.id AND r.user_id=?1 AND r.project_access) ORDER BY m.name")
             .bind(user),
         };
-        Ok(query.fetch_all(&mut *tx).await?)
+        Ok(query.fetch_all(&mut *self.tx).await?)
     }
-    pub async fn visible_servers(
-        &self,
-        auth: Option<&AuthUserRecord>,
-    ) -> Result<Vec<ServerRecord>, StoreError> {
-        let Some(user) = auth else { return Ok(vec![]) };
-        if user.is_superadmin {
-            return self.servers().await;
-        }
+    pub async fn servers(&mut self) -> Result<Vec<ServerRecord>, StoreError> {
+        let user = match &self.operator {
+            Operator::Automation => return Ok(vec![]),
+            Operator::Admin => return Store::servers_in(&mut self.tx).await,
+            Operator::Member(user) => user,
+        };
         Ok(sqlx::query_as("SELECT s.*,CASE WHEN g.manage OR g.operate THEN p.last_probe ELSE json_remove(p.last_probe,'$.node.build_cache','$.node.worker_checks') END AS last_probe,
             p.probed_at,json_object('user_id',g.user_id,'manage',json(iif(g.manage,'true','false')),'operate',json(iif(g.operate,'true','false')),'can_use',json(iif(g.can_use,'true','false')),'deploy',json(iif(g.deploy,'true','false'))) AS permissions
             FROM server_grants g JOIN servers s ON s.id=g.server_id LEFT JOIN server_probes p ON p.server_id=s.id
-            WHERE g.user_id=? AND s.role<>'trusted' ORDER BY s.name").bind(&user.user.id).fetch_all(&self.pool).await?)
+            WHERE g.user_id=? AND s.role<>'trusted' AND s.status!='revoked' ORDER BY s.name").bind(user).fetch_all(&mut *self.tx).await?)
     }
 
-    pub async fn visible_deployments(
-        &self,
-        auth: Option<&AuthUserRecord>,
+    pub async fn deployments(
+        &mut self,
     ) -> Result<Vec<DeploymentRecord<Option<String>>>, StoreError> {
         // The instance automation token retains read access for release monitoring.
-        let Some(user) = auth.filter(|u| !u.is_superadmin) else {
+        let Some(user) = self.operator.member() else {
             return Ok(sqlx::query_as(
                 "SELECT * FROM deployments ORDER BY created_at DESC,id DESC",
             )
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.tx)
             .await?);
         };
         Ok(sqlx::query_as(
@@ -395,25 +387,28 @@ impl Store {
             FROM deployments d JOIN authorized_deployments a ON a.deployment_id=d.id
             WHERE a.user_id=? ORDER BY d.created_at DESC,d.id DESC",
         )
-        .bind(&user.user.id)
-        .fetch_all(&self.pool)
+        .bind(user)
+        .fetch_all(&mut *self.tx)
         .await?)
     }
+}
 
+impl Store {
     pub async fn visible_deployment(
         &self,
         id: &str,
-        auth: Option<&AuthUserRecord>,
+        session: Option<&str>,
     ) -> Result<super::releases::DeploymentDetail, StoreError> {
         let mut tx = self.pool.begin().await?;
-        let record = if let Some(user) = auth.filter(|u| !u.is_superadmin) {
+        let operator = Operator::resolve(&mut tx, session).await?;
+        let record = if let Some(user) = operator.member() {
             sqlx::query_as(
                 "SELECT d.id,a.visible_run AS run_id,d.server_id,d.revision,d.state,d.health,
                         d.rollback_revision,d.created_at,d.updated_at
                  FROM deployments d JOIN authorized_deployments a ON a.deployment_id=d.id
                  WHERE a.user_id=? AND d.id=?",
             )
-            .bind(&user.user.id)
+            .bind(user)
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?

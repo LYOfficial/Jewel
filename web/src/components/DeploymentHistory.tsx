@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useLanguage } from "../i18n";
 import { Icon } from "./Icon";
+import { validDeployments } from "./dashboardRead";
 import type { Api, DataState, Deployment, Server } from "./JewelApp";
 import { Chip, Empty, PageHead, shortId } from "./RunShared";
 
@@ -29,11 +30,25 @@ export default function DeploymentHistory({ servers, api }: { servers: Server[];
   useEffect(() => {
     const controller = new AbortController();
     const params = new URLSearchParams({ limit: "25", ...query });
-    void api<DeploymentPage>(`/api/v1/deployments?${params}`, {
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-    })
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    void api<DeploymentPage>(`/api/v1/deployments?${params}`, { signal }, 200)
       .then((page) => {
-        if (!page.counts || !Array.isArray(page.items)) throw new Error();
+        signal.throwIfAborted();
+        const cursor = query.before ?? query.after;
+        if (
+          !validDeployments(page.items, page.counts, 25) ||
+          ![page.older, page.newer, page.missing].every((flag) => typeof flag === "boolean") ||
+          (!cursor && page.missing) ||
+          (!cursor || page.missing
+            ? page.newer ||
+              page.older !== page.counts.total > 25 ||
+              page.items.length !== Math.min(25, page.counts.total)
+            : !(query.before ? page.newer : page.older) ||
+              page.items.length >= page.counts.total ||
+              (page.older && page.newer && page.items.length !== 25)) ||
+          page.items.some((item) => item.id === cursor)
+        )
+          throw new Error();
         if (!controller.signal.aborted) setResult({ query, page });
       })
       .catch(() => {
@@ -149,14 +164,14 @@ export default function DeploymentHistory({ servers, api }: { servers: Server[];
             <button
               className="j-btn min-h-11"
               disabled={!page.newer}
-              onClick={() => turn({ after: page.items[0]?.id })}
+              onClick={() => turn(page.items.length ? { after: page.items[0].id } : {})}
             >
               {tr("inboxPrevious")}
             </button>
             <button
               className="j-btn min-h-11"
               disabled={!page.older}
-              onClick={() => turn({ before: page.items.at(-1)?.id })}
+              onClick={() => turn(page.items.length ? { before: page.items.at(-1)!.id } : {})}
             >
               {tr("inboxNext")}
             </button>

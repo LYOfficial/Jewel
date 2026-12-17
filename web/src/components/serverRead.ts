@@ -107,7 +107,7 @@ export function validServers(items: Server[]) {
 // Server pool refreshes and storage links both replace the shared list. Only
 // publish a complete response, including during a node transfer.
 export async function readServers(api: Api, signal: AbortSignal) {
-  const result = await api<{ items: Server[] }>("/api/v1/servers", { signal });
+  const result = await api<{ items: Server[] }>("/api/v1/servers", { signal }, 200);
   signal.throwIfAborted();
   const items = result?.items;
   if (!validServers(items)) throw new MessageError("couldNotLoadDataTryAgain");

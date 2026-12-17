@@ -53,6 +53,27 @@ pub struct AuditEntry {
 }
 
 impl Store {
+    pub async fn submit_audit(
+        &self,
+        session: Option<&str>,
+        payload: serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let reader = ReplayReader::capture(session)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if reader.operator(&mut tx).await?.member().is_some() {
+            return Err(StoreError::Forbidden);
+        }
+        schedules::audit(
+            &mut tx,
+            serde_json::json!({
+                "event":"client.submitted", "actor":reader.actor(), "payload":payload
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn search_audit(
         &self,
         session: &str,

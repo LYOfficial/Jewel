@@ -57,14 +57,14 @@ pub(super) struct Preview {
     transport: Preference,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum Decision {
     Approve,
     Reject,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReleaseDecision {
     server_id: String,
@@ -73,68 +73,73 @@ pub(super) struct ReleaseDecision {
     confirm: bool,
 }
 
+/// A human administrator approves or rejects one pinned deployment.
+#[utoipa::path(post, path = "/api/v1/deployments/{id}/decision", tag = "Deployments", request_body = ReleaseDecision,
+    responses((status = 200, body = jewel_store::DeploymentDetail), (status = 400, description = "Confirmation required"),
+    (status = 409, description = "Deployment or target changed"), (status = 413, description = "Body exceeds 16 KiB")))]
 pub(super) async fn decide(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(body): Json<ReleaseDecision>,
-) -> Response {
-    let Some(actor) = auth.filter(|a| a.is_superadmin) else {
-        return store_error(StoreError::Forbidden);
-    };
+) -> Result<Response, Response> {
+    let session = server_access::admin(&auth, &headers)?;
     if !body.confirm {
-        return store_error(StoreError::InvalidValue("deployment confirmation".into()));
+        return Err(store_error(StoreError::InvalidValue(
+            "deployment confirmation".into(),
+        )));
     }
     match store
         .decide_release(
             &id,
-            &actor.user.id,
+            session,
             &body.server_id,
             &body.revision,
             matches!(body.decision, Decision::Approve),
         )
         .await
     {
-        Ok(()) => get_deployment(State(store), Some(actor), Path(id)).await,
-        Err(StoreError::Conflict) => StatusCode::CONFLICT.into_response(),
-        Err(e) => store_error(e),
+        Ok(()) => get_deployment(State(store), auth, headers, Path(id)).await,
+        Err(StoreError::Conflict) => Err(StatusCode::CONFLICT.into_response()),
+        Err(e) => Err(store_error(e)),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Inspection {
     server_id: String,
     revision: String,
+    /// Nonempty after trimming, up to 2000 UTF-8 bytes.
     reason: String,
     confirm: bool,
 }
 
+/// A human administrator closes an inspected, interrupted deployment as failed.
+#[utoipa::path(post, path = "/api/v1/deployments/{id}/inspection", tag = "Deployments", request_body = Inspection,
+    responses((status = 200, body = jewel_store::DeploymentDetail), (status = 400, description = "Invalid confirmation or reason"),
+    (status = 409, description = "Deployment or target changed"), (status = 413, description = "Body exceeds 16 KiB")))]
 pub(super) async fn inspect(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(body): Json<Inspection>,
-) -> Response {
-    let Some(actor) = auth.filter(|a| a.is_superadmin) else {
-        return store_error(StoreError::Forbidden);
-    };
+) -> Result<Response, Response> {
+    let session = server_access::admin(&auth, &headers)?;
     if !body.confirm {
-        return store_error(StoreError::InvalidValue("inspection confirmation".into()));
+        return Err(store_error(StoreError::InvalidValue(
+            "inspection confirmation".into(),
+        )));
     }
     match store
-        .close_interrupted_release(
-            &id,
-            &actor.user.id,
-            &body.server_id,
-            &body.revision,
-            &body.reason,
-        )
+        .close_interrupted_release(&id, session, &body.server_id, &body.revision, &body.reason)
         .await
     {
-        Ok(()) => get_deployment(State(store), Some(actor), Path(id)).await,
-        Err(StoreError::Conflict) => StatusCode::CONFLICT.into_response(),
-        Err(e) => store_error(e),
+        Ok(()) => get_deployment(State(store), auth, headers, Path(id)).await,
+        Err(StoreError::Conflict) => Err(StatusCode::CONFLICT.into_response()),
+        Err(e) => Err(store_error(e)),
     }
 }
 

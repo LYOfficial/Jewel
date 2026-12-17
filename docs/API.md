@@ -22,7 +22,10 @@ Use a Bearer session after the initial password change or the configured
 automation token. The document is identical across roles. Access to the
 document does not grant access to the operations it describes.
 
-The Forge subset covers password sessions, identities, organization and
+The Forge subset covers instance status, dashboard bootstrap, inbox and read receipts, group Run children,
+child patches and edit snapshots,
+deployment lists, detail, decisions and inspections,
+password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
 server listing, SSH identity discovery, registration, settings, permissions,
 probes and history, node installation and updates, managed key rotation,
@@ -33,7 +36,7 @@ agent dispatch, manual and `jewel.run` workflow previews, manual launches, workf
 post-merge grant preview and revocation, UTC timers and push checks, direct workflow
 submission, full and paginated Run jobs, job details, manual execution,
 cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
-audit search, gateway spending limits, credential issuance and revocation, and usage reports.
+client audit submission and audit search, gateway spending limits, credential issuance and revocation, and instance and model usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport
 and delivery, are described separately below. Error bodies vary by endpoint;
@@ -41,7 +44,7 @@ check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for nine remote
+document, exercise the local operations and check denial paths for twelve remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -204,14 +207,14 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/readyz` | Reads the Run table via the SQLite pool. Returns `{"status":"ready"}` or HTTP 503 `{"status":"unavailable"}` on error or a two-second timeout. |
 | GET | `/metrics` | Public Prometheus text: [activity, queues, readiness, disk pressure, workspace cleanup errors, deployment outcomes and gateway latency and usage](OPERATIONS.md#diagnostics). Returns 503 if the SQLite snapshot fails. |
 | GET | `/api/v1/status` | Build status and `git_ssh`: `null` or `{port,fingerprint}` |
-| GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity, resource lists, the four newest visible `deployments` with full `deploymentCounts`, and `inbox` (first five items with counts, or `null` for automation). |
+| GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity, resource lists, the four newest visible `deployments` with full `deploymentCounts`, and `inbox` (first five items with counts, or `null` for automation). Identity, grants and stored lists share one SQLite read snapshot. Live upload progress is added only for authorized managers and superadmins. |
 | GET | `/api/v1/notifications?page=1&limit=12&unread=false` | Human session. Returns `{total,unread,items}` newest first. One-based page, limit 1–50. Counts cover all currently visible items before pagination and filtering. |
-| POST | `/api/v1/notifications/read` | Human session. `{ids:[...]}` with 1–50 notification IDs (32 hexadecimal characters each). Returns `{changed}`. Already read, retired or inaccessible occurrences are ignored. |
-| GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |
-| POST | `/api/v1/git-keys` | `{title,public_key}` with a single OpenSSH Ed25519 public key. Returns 201, or 409 for duplicate fingerprint or 32-key limit. |
-| POST | `/api/v1/git-keys/{id}/remove` | Remove own key (204); unknown or other user's key returns 404. |
-| GET | `/api/v1/git-tokens` | Own active `items` with `id,title,owner,name,writable,expires_at`. |
-| POST | `/api/v1/git-tokens` | `{title,repository_id,writable,days}`. Single repository, 1–365 days, up to 32 active per user. Requires current read or push access. |
+| POST | `/api/v1/notifications/read` | Human session. Up to 16 KiB of JSON: `{ids:[...]}` with 1–50 notification IDs (32 hexadecimal characters each). Rechecks the original session under the write lock. Returns `{changed}`. Already read, retired or inaccessible occurrences are ignored. |
+| GET | `/api/v1/git-keys` | Rechecks the original human session in the read snapshot; own `items` with `id,title,fingerprint,created_at`, `private, no-store`. |
+| POST | `/api/v1/git-keys` | `{title,public_key}` (16 KiB JSON) with a single OpenSSH Ed25519 public key. Returns 201, or 409 for duplicate fingerprint or 32-key limit. Both writes recheck the original human session under the write lock and commit with their audit record. |
+| POST | `/api/v1/git-keys/{id}/remove` | Remove own key (204); unknown or other user's key returns 404. After an uncertain write, reload the list and check the fingerprint before retrying. |
+| GET | `/api/v1/git-tokens` | Own active `items` with `id,title,owner,name,writable,expires_at`. Both token lists use `private, no-store`; list, issue and revoke recheck the original human session in the transaction. |
+| POST | `/api/v1/git-tokens` | `{title,repository_id,writable,days}`. Single repository, 1–365 days, up to 32 active per user. Requires current read or push access. Both token issuance routes accept at most 16 KiB JSON and return the secret once (201). |
 | POST | `/api/v1/git-tokens/{id}/revoke` | Revoke own token (204). |
 | GET | `/api/v1/admin/agent-git-tokens` | Human superadmin: active `items` with `id,username,owner,name,prefix,expires_at`. |
 | POST | `/api/v1/admin/agent-git-tokens` | Human superadmin: `{username,repository_id,scope,days}`. Read the repository, push only under `agent/external/{username}/{scope}/` subject to branch protection. 1–30 days, 256 active per instance. |
@@ -222,7 +225,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Available during initial password rotation. |
 | POST | `/api/v1/admin/members` | Superadmin session: `{username}` creates a personal login. Returns 201 `{user,initial_password}` once, with `Cache-Control: no-store`. Occupied namespace: 409. |
 | GET | `/api/v1/admin/storage` | Human superadmin session only, rechecked after measurement, `no-store`. All three fields are required: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are both `null`; the reserve is a positive whole number of MiB expressed in bytes. No host path is returned. |
-| POST | `/api/v1/audit` | Append a `client.submitted` event; the supplied JSON is nested under `payload` |
+| POST | `/api/v1/audit` | Human superadmin or automation token. Append a `client.submitted` event after rechecking the caller under the write lock. The supplied JSON (up to 16 KiB) is nested under `payload`; the server sets the actor. Returns 202 `{accepted:true}`. |
 | POST | `/api/v1/admin/audit/search` | Human superadmin session: `{q?,before?}` → `{items,next}`. Metadata only, newest first, at most 25 records. |
 | GET | `/api/v1/admin/usage` | Human superadmin session: `{days,repositories,models}`. Current UTC day and 29 previous days of model gateway usage. |
 | GET/POST | `/api/v1/users` | List or create local user records |
@@ -285,9 +288,9 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/runs/{id}/workflow-grant/revoke` | Signed-in human superadmin only. Revoke `{branch,revision,path}` for this Run. Returns `{revoked:true}` or 409 for a mismatched or already revoked grant. |
 | POST | `/api/v1/runs/{id}/guidance` | Queue `{attempt, role, request_id, text}` for an active native role. Personal session only. Returns 202 `{sequence}`. |
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
-| GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs |
-| GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event |
-| GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event, with Run read access. |
+| GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs. Checks the original session and parent Run in the same snapshot as the child records. |
+| GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event. Both snapshot routes check the original session and parent Run in the same read transaction, use `private, no-store` and return 404 when evidence is absent. |
+| GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event. Includes `attempt,base,role,path,content,sha256` and one-based inclusive line pairs in `ranges`. |
 | POST | `/api/v1/runs/{id}/release/preview` | Preview `{"server_id":"…"}` as a signed-in superadmin or personal repository owner with deployment rights. Human superadmins may request `"transport":"git-build"` or `"auto"`. No SSH or reservation. |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true,"expected":{…}}` to one Run with the same rights. The returned `require_approval` is the effective policy (request OR repository). |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
@@ -328,7 +331,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/models/{id}/adapt` | Superadmin: reserve a ready worker slot, run the fixed fixture suite against this provider and return HTTP 202 with report `id` |
 | POST | `/api/v1/models/{id}/adapt/{report}/cancel` | Superadmin: stop further requests, preserve partial results and prevent selection |
 | GET | `/api/v1/models/{id}/adaptation-reports` | `items` newest first, plus current `health`. `checks` is a JSON string with options, progress, candidate results and usage. Legacy arrays are configuration checks only. |
-| GET | `/api/v1/models/{id}/usage` | Provider usage in `items` and `harness` counters by Run, role and pinned version, including the number of attempts |
+| GET | `/api/v1/models/{id}/usage` | Human superadmin, or automation token for non-personal profiles. Provider usage in `items` and `harness` counters by Run, role and pinned version, including attempts. Authorization and both reports share a read snapshot, `private, no-store`. |
 | GET, PUT | `/api/v1/models/{id}/budget` | Human superadmin session: read or replace the shared per-Run limit and prices. |
 | POST | `/api/v1/models/{id}/tokens` | Issue a short-lived Run credential with optional `max_cents` (201). |
 | POST | `/api/v1/models/{id}/tokens/{token_id}/revoke` | Revoke a credential (204); existing reservations and usage are retained. |
@@ -342,8 +345,8 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/deployments/{id}/status` | Reconcile deployment state from the target node journal |
 | POST | `/api/v1/deployments/{id}/cancel` | Cancel a running node deployment |
 | POST | `/api/v1/deployments/{id}/renew` | Renew the node deployment lease |
-| POST | `/api/v1/deployments/{id}/decision` | A signed-in human superadmin can approve or reject a held deployment once. Returns the updated detail. |
-| POST | `/api/v1/deployments/{id}/inspection` | Signed-in human superadmin only. Close a managed inspection hold as failed after checking the target. Returns the updated deployment detail. |
+| POST | `/api/v1/deployments/{id}/decision` | A signed-in human superadmin can approve or reject a held deployment once. JSON limit: 16 KiB. The write transaction rechecks the original administrator session. The updated detail requires a separately authorized read. |
+| POST | `/api/v1/deployments/{id}/inspection` | Signed-in human superadmin only. Close a managed inspection hold as failed after checking the target. JSON limit: 16 KiB. Rechecks the original administrator session under the write lock and reads the updated detail with current permissions. |
 | GET | `/api/v1/deployments/{id}/expose` | Read permitted `{host, port, tls}` entries from the current healthy managed release |
 | GET/POST | `/api/v1/proxy` | List targets and domain status or approve one deployment declaration |
 | POST | `/api/v1/proxy/{host}` | Enable, disable or delete an approved hostname by generation |

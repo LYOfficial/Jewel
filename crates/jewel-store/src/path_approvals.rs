@@ -262,7 +262,7 @@ async fn platform_and_tree_rules_accumulate_and_recheck_revisions() -> Result<()
     ));
     assert_eq!(read().await?.revision, 1);
     store.pool.close().await;
-    let _ = std::fs::remove_file(file);
+    crate::remove_fixture_files(file);
     Ok(())
 }
 

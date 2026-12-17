@@ -18,6 +18,13 @@ Superadmins can issue [external agent Git tokens](docs/OPERATIONS.md#external-ag
 
 Signed-in members can browse their own repositories, authorized organization repositories, and public and internal code. The web editor and personal Git token options follow Git read and push permissions.
 
+Writers can [create the first commit in the browser](docs/OPERATIONS.md#first-commit-in-the-browser) with one or more files. The default branch is protected from subsequent direct edits.
+
+The [Branches page](docs/OPERATIONS.md#branches-and-tags) lets readers filter branches, browse lightweight and annotated tags, copy object IDs and expand the history of a selected commit.
+
+Personal repository owners and superadmins can [edit, close or reopen ordinary pull requests](docs/OPERATIONS.md#ordinary-pull-request-changes). Changes require fresh approvals and preserve the review history.
+When merging an ordinary pull request manually, choose a merge commit, squash the changes into one commit, or [rebase individual commits](docs/API.md#merge-methods) with their original authors and messages.
+
 Superadmins can create organizations and [manage organization-wide Git roles](docs/OPERATIONS.md#organization-membership) in the administration page. Organization owners can also import repositories.
 
 Personal owners and superadmins can [grant access to one repository](docs/OPERATIONS.md#repository-members) by username. Repository admins can manage read and write access. The roster shows what access would remain after removing each direct grant.

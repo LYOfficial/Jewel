@@ -61,6 +61,20 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   global credential helpers and hooks, and never checks out imported code.
   Archived reviews are not Jewel approvals. Review imported code before
   binding models or arranging execution on workers.
+* Ordinary PR edits require a human project session. The write transaction
+  rechecks the original session and project access for edits, human reviews
+  and session-initiated merge reservations. A reservation freezes the decision
+  through publication or recovery. Editing or closing invalidates existing
+  review decisions, including path signatures. A database trigger rejects
+  older servers' revision-zero reservations for edited PRs. Use a matching
+  backup and binary for downgrades: older clients can display obsolete reviews.
+* Squash and rebase require an ordinary PR, a human session and the two
+  reviewed tips. Agent and automated merges retain both parents. Replay
+  checks the final tree and rejects intermediate paths outside the reviewed
+  changes. Review individual commits before choosing rebase: a reviewed file
+  can have different intermediate contents. Rewritten commits retain the
+  original author information, not the original cryptographic signature.
+  The reviewed source is pinned privately in the same ref transaction.
 * The optional Git SSH listener accepts signed Ed25519 authentication as `git`.
   It stores unique SHA-256 fingerprints, audits changes, and rechecks key ownership
   and repository access before starting a single Git command. Removal does not
@@ -74,8 +88,17 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   members. Returning to private affects subsequent authorization checks; it
   cannot recall transferred data or interrupt an already authorized download.
   The deployment credential remains instance-wide.
-  Both transports hide `refs/jewel/` and block direct changes to an initialized
+  Both transports hide `refs/jewel/` and `refs/replace/` and block direct changes to an initialized
   default branch and `main`. Hidden refs are not an object confidentiality boundary.
+  Browser initialization shares the per-repository first-push reservation with
+  both transports. It accepts only new files, creates the exact default ref
+  without dereferencing aliases and rechecks the empty ref namespace, disk
+  reserve and writer while Git holds the ref lock. Do not write to the bare
+  repository outside Jewel: the reservation covers only Jewel's own writers.
+  Internal publications reject symbolic refs, including same-object aliases,
+  after Git prepares the entire ref transaction. Recovery rejects symbolic
+  receipts, including dangling ones. Reviews, merge trees, Git transport and
+  deployment archives ignore replacement objects.
   The web tree, file and history handlers resolve a direct branch, a direct tag
   that peels to a commit, or a full commit ID reachable from one of those roots.
   They ignore replacement objects and do not traverse submodule commits. Code

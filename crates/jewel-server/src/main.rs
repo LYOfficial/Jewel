@@ -14,12 +14,11 @@ use axum::{
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use jewel_actions::{build_job_plan, parse_deployment_config, parse_workflow, DeployCommandConfig};
-use jewel_core::{ExternalProvider, RunState};
+use jewel_core::{ExternalProvider, MergeMethod, RunState};
 use jewel_git::{
     append_checkpoint_checked, bare_repo_path, branch_head, branches, checkpoint_head,
-    checkpoint_history, commit_edit_cas, commit_history, create_branch_cas, diff_branches,
-    init_bare_with_branch, list_tree, read_blob, read_edit_snapshot, EditTarget, FileChange,
-    GitError,
+    commit_edit_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
+    list_tree, read_blob, read_edit_snapshot, EditTarget, FileChange, GitError,
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, DeployIdRequest, DeployPlanRequest,
@@ -322,6 +321,10 @@ async fn serve() -> Result<()> {
             get(repository_branches).post(repository_branch),
         )
         .route(
+            "/api/v1/repositories/{owner}/{repo}/tags",
+            get(repository_tags),
+        )
+        .route(
             "/api/v1/repositories/{owner}/{repo}/commit",
             post(repository_commit),
         )
@@ -344,7 +347,12 @@ async fn serve() -> Result<()> {
             "/api/v1/pull-requests",
             get(list_pull_requests).post(create_pull_request),
         )
-        .route("/api/v1/pull-requests/{id}", get(get_pull_request))
+        .route(
+            "/api/v1/pull-requests/{id}",
+            get(get_pull_request)
+                .patch(update_pull_request)
+                .layer(axum::extract::DefaultBodyLimit::max(640 * 1024)),
+        )
         .route("/api/v1/pull-requests/{id}/diff", get(pull_request_diff))
         .route(
             "/api/v1/pull-requests/{id}/checks",
@@ -362,7 +370,10 @@ async fn serve() -> Result<()> {
             "/api/v1/pull-requests/{id}/reviews",
             get(list_reviews).post(create_review),
         )
-        .route("/api/v1/pull-requests/{id}/merge", post(merge_pull_request))
+        .route(
+            "/api/v1/pull-requests/{id}/merge",
+            post(merge_pull_request).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/v1/pull-requests/{id}/merge-pool",
             get(merge_pool::status),
@@ -1336,6 +1347,8 @@ struct GitBrowseQuery {
 #[derive(Debug, Deserialize)]
 struct RepositoryCommitRequest {
     branch: String,
+    #[serde(default)]
+    initialize: bool,
     create_from: Option<String>,
     expected_head: String,
     message: String,
@@ -1356,6 +1369,8 @@ struct RepositoryFileChange {
 #[serde(deny_unknown_fields)]
 struct NewFileRequest {
     branch: String,
+    #[serde(default)]
+    initialize: bool,
     expected_head: String,
     path: String,
 }
@@ -1458,7 +1473,38 @@ async fn repository_commits(
 }
 
 async fn repository_branches(Path(repo): Path<(String, String)>) -> Response {
-    browse_code(repo, |path| Ok(json!({"items": branches(path)?}))).await
+    browse_code(repo, |path| {
+        let items = branches(path)?;
+        let initial_branch = if items.is_empty() {
+            git_ssh::default_ref(path).ok().and_then(|head| {
+                let branch = head.strip_prefix("refs/heads/")?;
+                jewel_git::check_initial_branch(path, branch).ok()?;
+                Some(branch.to_owned())
+            })
+        } else {
+            None
+        };
+        Ok(json!({"items": items, "initial_branch": initial_branch}))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct TagQuery {
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
+async fn repository_tags(
+    Path(repo): Path<(String, String)>,
+    Query(query): Query<TagQuery>,
+) -> Response {
+    browse_code(repo, move |path| {
+        let (items, more) = jewel_git::tags(path, query.offset, query.limit.unwrap_or(25))?;
+        Ok(json!({"items": items, "more": more}))
+    })
+    .await
 }
 
 // Body extraction may have taken arbitrarily long since middleware authorization.
@@ -1562,18 +1608,30 @@ async fn repository_new_file(
     headers: HeaderMap,
     Json(request): Json<NewFileRequest>,
 ) -> Response {
-    if let Err(response) = WebWriter::authorize(store, &auth, &headers, &owner, &repo).await {
-        return response;
-    }
+    let writer = match WebWriter::authorize(store, &auth, &headers, &owner, &repo).await {
+        Ok(writer) => writer,
+        Err(response) => return response,
+    };
     let Ok(repo) = browse_repository_path(&owner, &repo) else {
         return git_edit_error(GitError::NotFound);
     };
     match tokio::task::spawn_blocking(move || {
+        if request.initialize {
+            if !request.expected_head.is_empty() {
+                return Err(GitError::InvalidRef);
+            }
+            jewel_git::validate_new_path(&request.path)?;
+            jewel_git::check_initial_branch(&repo, &request.branch)?;
+            writer.recheck()?;
+            return Ok(None);
+        }
         let head = branch_head(&repo, &request.branch)?;
         if head != request.expected_head {
+            writer.recheck()?;
             return Ok(Some(head));
         }
         jewel_git::check_new_file(&repo, &head, &request.path)?;
+        writer.recheck()?;
         Ok(None)
     })
     .await
@@ -1630,7 +1688,14 @@ fn commit_response(
     email: &str,
     writer: &WebWriter,
 ) -> Response {
-    if git_ssh::default_ref(path)
+    if request.initialize {
+        if !request.expected_head.is_empty()
+            || request.create_from.is_some()
+            || request.changes.iter().any(|change| !change.create_only)
+        {
+            return git_edit_error(GitError::InvalidRef);
+        }
+    } else if git_ssh::default_ref(path)
         .ok()
         .is_none_or(|head| head == format!("refs/heads/{}", request.branch))
     {
@@ -1667,6 +1732,28 @@ fn commit_response(
         .collect();
     if let Err(error) = data_disk::changes(path, &changes) {
         return git_edit_error(error);
+    }
+    if request.initialize {
+        // Hold the receive-pack reservation until the Git transaction exits,
+        // even if the HTTP client disconnects during the blocking work.
+        let Ok(_seed) = git_ssh::Seed::reserve(path) else {
+            return git_edit_error(GitError::CasRejected);
+        };
+        return match jewel_git::commit_initial_cas(
+            path,
+            &request.branch,
+            &request.message,
+            author,
+            email,
+            &changes,
+            |repo| {
+                data_disk::publish(repo)?;
+                writer.recheck()
+            },
+        ) {
+            Ok(result) => (StatusCode::CREATED, Json(result)).into_response(),
+            Err(error) => git_edit_error(error),
+        };
     }
     match commit_edit_cas(
         path,
@@ -2851,6 +2938,31 @@ async fn get_pull_request(State(store): State<Store>, Path(id): Path<String>) ->
     Json(item).into_response()
 }
 
+fn pr_change_error(error: StoreError) -> Response {
+    match error {
+        StoreError::Conflict => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"pull_request_changed"})),
+        )
+            .into_response(),
+        other => store_error(other),
+    }
+}
+
+async fn update_pull_request(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::PullRequestChange>,
+) -> Result<Json<jewel_store::PullRequestRecord>, Response> {
+    store
+        .change_pull_request(server_access::member_session(&auth, &headers)?, &id, change)
+        .await
+        .map(Json)
+        .map_err(pr_change_error)
+}
+
 async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
     match store.reviews(&id).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
@@ -2893,7 +3005,7 @@ async fn pull_request_diff(
     match tokio::task::spawn_blocking(move || {
         let source = &pull_request.source_branch;
         let target = &pull_request.target_branch;
-        if let Some((before, base, merged)) = revisions {
+        if let Some((before, base, merged, method)) = revisions {
             let diff = jewel_git::diff_revisions(
                 &repository_path,
                 source,
@@ -2902,7 +3014,7 @@ async fn pull_request_diff(
                 base,
                 PR_DIFF_LIMIT,
             )?;
-            Ok((diff, Some(merged), repository_path))
+            Ok((diff, Some((merged, method)), repository_path))
         } else {
             diff_branches(&repository_path, source, target, PR_DIFF_LIMIT)
                 .map(|diff| (diff, None, repository_path))
@@ -2912,8 +3024,9 @@ async fn pull_request_diff(
     {
         Ok(Ok((diff, merged, repo))) => {
             let mut value = json!(diff);
-            if let Some(merged) = merged {
+            if let Some((merged, method)) = merged {
                 value["merge_oid"] = json!(merged);
+                value["merge_method"] = json!(method);
             } else {
                 value["path_approvals"] =
                     match path_approvals::preview(&store, &id, repo, &diff).await {
@@ -2930,6 +3043,8 @@ async fn pull_request_diff(
 
 #[derive(Debug, Deserialize)]
 struct CreateReviewRequest {
+    #[serde(default)]
+    expected_revision: i64,
     source_oid: String,
     target_oid: String,
     decision: String,
@@ -3009,11 +3124,13 @@ async fn create_review(
                 body: &request.body,
             },
             request.anchor.as_ref(),
+            request.expected_revision,
+            bearer_token(&headers).unwrap_or_default(),
         )
         .await
     {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
-        Err(error) => store_error(error),
+        Err(error) => pr_change_error(error),
     }
 }
 
@@ -3032,15 +3149,54 @@ async fn pull_request_heads(
     Ok((pr, path, source, target))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct MergeRequest {
+    expected_revision: i64,
+    method: MergeMethod,
+    source_oid: Option<String>,
+    target_oid: Option<String>,
+}
+
 async fn merge_pull_request(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    // Only a genuinely empty POST selects legacy defaults. Never silently
+    // discard a requested method or pins due to a missing content type.
+    let request = if body.is_empty() {
+        MergeRequest::default()
+    } else {
+        match Json::<MergeRequest>::from_bytes(&body) {
+            Ok(Json(input)) => input,
+            Err(error) => return error.into_response(),
+        }
+    };
     let (pr, path, source, target) = match pull_request_heads(&store, &id).await {
         Ok(heads) => heads,
         Err(response) => return response,
     };
-    match path_approvals::merge(&store, pr, path, source, target).await {
+    let pinned = match (&request.source_oid, &request.target_oid) {
+        (Some(s), Some(t)) => s == &source && t == &target,
+        (None, None) => request.method == MergeMethod::Merge,
+        _ => false,
+    };
+    if pr.edit_revision != request.expected_revision || !pinned {
+        return pr_change_error(StoreError::Conflict);
+    }
+    let session = auth.map(|_| bearer_token(&headers).unwrap_or_default());
+    if request.method != MergeMethod::Merge
+        && (session.is_none() || pr.source_branch.starts_with("agent/"))
+    {
+        return store_error(StoreError::Forbidden);
+    }
+    if pr.state != "open" {
+        return pr_change_error(StoreError::Conflict);
+    }
+    match path_approvals::merge(&store, pr, path, source, target, session, request.method).await {
         Ok(item) => (StatusCode::OK, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
@@ -5253,7 +5409,7 @@ async fn list_run_checkpoints(
         }
         Err(error) => return git_edit_error(error),
     };
-    match checkpoint_history(&repository, &id, query.limit.unwrap_or(50) as usize) {
+    match commit_history(&repository, &head, "", query.limit.unwrap_or(50) as usize) {
         Ok(items) => (StatusCode::OK, Json(json!({"head": head, "items": items}))).into_response(),
         Err(error) => git_edit_error(error),
     }
@@ -5556,7 +5712,10 @@ fn store_error(error: StoreError) -> Response {
         StoreError::Forbidden => StatusCode::FORBIDDEN,
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
-        StoreError::InvalidTransition(_) | StoreError::PathApprovalRequired => StatusCode::CONFLICT,
+        StoreError::InvalidTransition(_)
+        | StoreError::RebaseUnavailable
+        | StoreError::PathApprovalRequired
+        | StoreError::PullRequestChanged => StatusCode::CONFLICT,
         StoreError::MergeConflict(paths) => {
             return (
                 StatusCode::CONFLICT,

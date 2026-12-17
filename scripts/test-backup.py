@@ -153,14 +153,46 @@ def exercise(root):
                  source_branch=branch, target_branch='main'), admin, 201)['id']
         path = 'pull-requests/' + pr
         api(path + '/reviews', dict(source_oid=source, target_oid=target, decision='approve'), admin, 201)
+        api(path + '/merge', dict(method='rebase', source_oid=source, target_oid=target), admin, 403)
+        # A divergent target and two different authors require an actual replay.
+        git('checkout', '-q', '--detach', target, cwd=work)
+        (work / 'other.txt').write_text('target only\n')
+        git('add', '.', cwd=work)
+        git('-c', 'user.name=Base', '-c', 'user.email=b@example.org', 'commit', '-qm', 'target', cwd=work)
+        git('push', '-q', str(repo), 'HEAD:refs/heads/stable', cwd=work)
+        stable = git('rev-parse', 'stable').decode().strip()
+        git('checkout', '-q', '--detach', target, cwd=work)
+        for who in ('First', 'Second'):
+            (work / 'hello.txt').write_text(who+'\n')
+            git('-c', 'user.name='+who, '-c', 'user.email=author@example.org', 'commit', '-qam', who+'\n\nBody', cwd=work)
+        git('push', '-q', str(repo), 'HEAD:refs/heads/linear', cwd=work)
+        linear = git('rev-parse', 'linear').decode().strip()
+        linear_pr = api('pull-requests', dict(owner='admin', repository='demo', title='Replay',
+                        source_branch='linear', target_branch='stable'), admin, 201)['id']
+        replay = 'pull-requests/' + linear_pr
+        pins = dict(source_oid=linear, target_oid=stable)
+        api(replay + '/reviews', dict(pins, decision='approve'), admin, 201)
         with closing(sqlite3.connect(data / 'jewel.db')) as db:
             actor = db.execute("SELECT id FROM users WHERE username='admin'").fetchone()[0]
             db.execute("CREATE TRIGGER fail_merge BEFORE INSERT ON merge_revisions BEGIN SELECT RAISE(ABORT,'fail merge'); END")
             db.commit()
             api(path + '/merge', {}, admin, 500)
+            api(replay + '/merge', dict(pins, method='rebase'), admin, 500)
             db.execute('DROP TRIGGER fail_merge')
             db.commit()
-            attempt, merged = db.execute('SELECT attempt,merge_oid FROM merge_intents').fetchone()
+            attempt, merged = db.execute("SELECT attempt,merge_oid FROM merge_intents WHERE method='merge'").fetchone()
+            replay_id, tip = db.execute("SELECT attempt,merge_oid FROM merge_intents WHERE method='rebase'").fetchone()
+            pin = 'refs/jewel/reviewed/rebase/' + replay_id
+            assert git('rev-parse', pin).strip() == linear.encode()
+            assert git('rev-parse', 'stable').strip() == tip.encode()
+            assert git('rev-parse', 'stable~2').strip() == stable.encode()
+            assert git('show', 'stable:other.txt').strip() == b'target only'
+            assert git('show', 'stable~1:hello.txt').strip() == b'First'
+            assert git('show', 'stable:hello.txt').strip() == b'Second'
+            for suffix in ('', '^'):
+                fmt = ['show', '-s', '--format=%an %ae %at %B']
+                assert git(*fmt, 'stable' + suffix) == git(*fmt, 'linear' + suffix)
+            git('update-ref', '-d', 'refs/heads/linear', linear)
             assert git('rev-parse', 'main').strip() == git('rev-parse', 'refs/jewel/merges/' + attempt).strip() == merged.encode()
             assert git('show', '-s', '--format=%P', merged).decode().strip() == f'{target} {source}'
             assert api(path, token=admin)['state'] == 'open'
@@ -222,6 +254,9 @@ def exercise(root):
     git('update-ref', receipt, source, merged)
     cli('serve', error='reconcile interrupted PR merges')
     git('update-ref', receipt, merged, source)
+    git('update-ref', pin, target, linear)
+    cli('serve', error='reconcile interrupted PR merges')
+    git('update-ref', pin, linear, target)
     for _ in range(2):
         server = serve()
         try:
@@ -230,12 +265,19 @@ def exercise(root):
             assert api(f'runs/{run}', token=token)['state'] == 'Paused'
             assert len(api('repositories', token=token)['items']) == 2
             assert api(path, token=admin)['state'] == 'merged'
+            replayed = api(replay + '/diff', token=admin)
+            assert replayed['merge_method'] == 'rebase' and replayed['merge_oid'] == tip
+            assert all(replayed[k] == v for k, v in pins.items())
             assert api(f'runs/{reviewed}', token=admin)['state'] == 'Merged'
             with closing(sqlite3.connect(data / 'jewel.db')) as db:
                 assert db.execute('SELECT * FROM merge_intents').fetchall() == []
-                assert db.execute('SELECT * FROM merge_revisions').fetchall() == [(pr, source, target, merged)]
+                assert set(db.execute('SELECT * FROM merge_revisions')) == {
+                    (pr, source, target, merged, 'merge'), (linear_pr, linear, stable, tip, 'rebase')}
                 events = [json.loads(row[0]) for row in db.execute('SELECT event FROM audit_log WHERE json_valid(event)')]
-                entry, = [e for e in events if e.get('event') == 'pull_request.merged']
+                entries = [e for e in events if e.get('event') == 'pull_request.merged']
+                entry, = [e for e in entries if e['method'] == 'merge']
+                restored, = [e for e in entries if e['method'] == 'rebase']
+                assert restored['recovered'] and restored['attempt'] == replay_id and restored['actor'] == actor
                 assert entry['actor'] == actor and entry['recovered'] and entry['attempt'] == attempt
                 assert entry['path_approvals'] == [dict(pattern='*', username='admin', approved=True, platform=False)]
                 assert [(e['to'], e['actor']) for e in events if e.get('run_id') == reviewed and
@@ -244,7 +286,7 @@ def exercise(root):
         finally:
             server.terminate()
             server.wait(timeout=10)
-    print('Git CAS + SQLite abort, backup, mismatched receipt refusal, two restarts, original approvals and actor OK')
+    print('Merge and rebase CAS + SQLite abort, divergent replay, deleted source, wrong pins, two restarts and actor OK')
     print('Offline lock, WAL snapshot, checksum rejection, fresh restore, migration, Git refs and Run replay OK')
     del manifest['sha256'][snapshot]
     (backup / snapshot).unlink()

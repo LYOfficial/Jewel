@@ -149,6 +149,17 @@ pub fn default_ref(repo: &FsPath) -> Result<String> {
 // is exclusively locked by the server, so this reservation is process-local.
 static SEEDING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 pub struct Seed(PathBuf);
+impl Seed {
+    pub(super) fn reserve(repo: &FsPath) -> Result<Self> {
+        let path = repo.canonicalize()?;
+        ensure!(
+            SEEDING.lock().unwrap().insert(path.clone()),
+            "repository initialization in progress"
+        );
+        Ok(Self(path))
+    }
+}
+
 impl Drop for Seed {
     fn drop(&mut self) {
         SEEDING.lock().unwrap().remove(&self.0);
@@ -165,6 +176,7 @@ pub async fn pack(
     let mut guard = None;
     let mut git = TokioCommand::new("git");
     git.args([
+        "--no-replace-objects",
         "-c",
         "transfer.hideRefs=refs/jewel/",
         "-c",
@@ -194,12 +206,7 @@ pub async fn pack(
             Ok::<bool, anyhow::Error>(output.success())
         };
         if !exists().await? {
-            let path = repo.canonicalize()?;
-            ensure!(
-                SEEDING.lock().unwrap().insert(path.clone()),
-                "repository initialization in progress"
-            );
-            let lock = Seed(path);
+            let lock = Seed::reserve(repo)?;
             if !exists().await? {
                 guard = Some(lock);
             }

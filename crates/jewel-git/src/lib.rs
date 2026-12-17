@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Safe foundations for bare Git repository management.
+use jewel_core::MergeMethod;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
 mod handoff;
+mod linear;
 mod review_diff;
 pub use handoff::{handoff_base, handoff_checkout, prepare_handoff, HandoffCommit};
+pub use linear::prepare_linear;
 pub use review_diff::{child_diff, DiffFile};
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -28,6 +31,8 @@ pub enum GitError {
     AgentBranch,
     #[error("merge conflicts in {0:?}")]
     MergeConflict(Vec<String>),
+    #[error("rebase_unavailable")]
+    RebaseUnavailable,
     #[error("compare-and-swap update rejected")]
     CasRejected,
     #[error("invalid repository path")]
@@ -65,7 +70,18 @@ pub struct CommitSummary {
 pub struct BranchSummary {
     pub name: String,
     pub object_id: String,
+    pub author: String,
+    pub committed_at: String,
     pub subject: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TagSummary {
+    pub name: String,
+    pub object_id: String,
+    pub annotated: bool,
+    pub commit_id: Option<String>,
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -208,24 +224,20 @@ pub fn update_ref_cas(
     {
         return Err(GitError::InvalidRef);
     }
-    let mut command = Command::new("git");
-    command.args(["update-ref", ref_name, new_oid]);
-    if let Some(expected_old) = expected_old {
-        command.arg(expected_old);
-    }
-    let output = command
-        .current_dir(repo)
-        .output()
-        .map_err(|e| GitError::Operation(e.to_string()))?;
-    if output.status.success() {
-        Ok(())
-    } else if String::from_utf8_lossy(&output.stderr).contains("cannot lock ref") {
-        Err(GitError::CasRejected)
-    } else {
-        Err(GitError::Operation(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ))
-    }
+    check_oid(new_oid)?;
+    let current = match expected_old {
+        None => optional_ref(repo, ref_name)?,
+        Some("") => None,
+        Some(old) => {
+            check_oid(old)?;
+            Some(old.to_owned())
+        }
+    };
+    let commands = match current {
+        Some(old) => format!("update {ref_name} {new_oid} {old}\n"),
+        None => format!("create {ref_name} {new_oid}\n"),
+    };
+    publish_refs(repo, &commands, |_| Ok(()))
 }
 
 /// Append a redacted Agent checkpoint to a private, non-business ref.
@@ -267,39 +279,34 @@ pub fn append_checkpoint_checked(
         return Err(GitError::InvalidValue("invalid checkpoint input".into()));
     }
     let ref_name = format!("refs/jewel/runs/{run_id}");
-    let current = match rev_parse(repo, &ref_name) {
-        Ok(head) => Some(head),
-        Err(GitError::NotFound) => None,
-        Err(error) => return Err(error),
-    };
+    let current = optional_ref(repo, &ref_name)?;
     if current.as_deref() != expected_old
         || branch_head(repo, &format!("agent/{run_id}"))? != business_commit
     {
         return Err(GitError::CasRejected);
     }
     let result = prepare_checkpoint(repo, ref_name, current, files, message)?;
-    before_publish(repo)?;
     result.publish(
         repo,
         &format!("verify refs/heads/agent/{run_id} {business_commit}"),
+        before_publish,
     )?;
     Ok(result)
 }
 
 impl CheckpointResult {
-    fn publish(&self, repo: &Path, business_command: &str) -> Result<(), GitError> {
+    fn publish(
+        &self,
+        repo: &Path,
+        business_command: &str,
+        before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
         let write = match &self.previous_commit {
             Some(old) => format!("update {} {} {old}", self.ref_name, self.commit_id),
             None => format!("create {} {}", self.ref_name, self.commit_id),
         };
         let commands = format!("{business_command}\n{write}\n");
-        if !git_with_input(repo, &["update-ref", "--stdin"], &commands)?
-            .status
-            .success()
-        {
-            return Err(GitError::CasRejected);
-        }
-        Ok(())
+        publish_refs(repo, &commands, before_publish)
     }
 }
 
@@ -346,6 +353,7 @@ fn prepare_checkpoint(
         }
         args.extend(["-m", message]);
         let commit = Command::new("git")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .args(args)
             .current_dir(repo)
             .env("GIT_AUTHOR_NAME", "Jewel Agent")
@@ -407,10 +415,7 @@ pub struct EditTarget<'a> {
     pub before_publish: &'a dyn Fn(&Path) -> Result<(), GitError>,
 }
 
-/// Check an immutable tree, including every ancestor. A missing leaf alone is
-/// not sufficient: Git must never replace a file, symlink or submodule by a directory.
-pub fn check_new_file(repo: &Path, head: &str, path: &str) -> Result<(), GitError> {
-    check_oid(head)?;
+pub fn validate_new_path(path: &str) -> Result<(), GitError> {
     validate_relative_path(path)?;
     if path.is_empty()
         || path.len() > 1024
@@ -427,6 +432,14 @@ pub fn check_new_file(repo: &Path, head: &str, path: &str) -> Result<(), GitErro
     {
         return Err(GitError::InvalidPath);
     }
+    Ok(())
+}
+
+/// Check an immutable tree, including every ancestor. A missing leaf alone is
+/// not sufficient: Git must never replace a file, symlink or submodule by a directory.
+pub fn check_new_file(repo: &Path, head: &str, path: &str) -> Result<(), GitError> {
+    check_oid(head)?;
+    validate_new_path(path)?;
     // -t reports exactly the existing ancestor trees, but omits a blocking
     // non-directory parent. Check the first unresolved component explicitly.
     let entries = run_git(
@@ -460,36 +473,7 @@ pub fn check_new_file(repo: &Path, head: &str, path: &str) -> Result<(), GitErro
     Ok(())
 }
 
-/// For a protected source, create only the finished topic branch, in the
-/// same Git transaction that verifies the editor's original base.
-pub fn commit_edit_cas(
-    repo: &Path,
-    target: EditTarget<'_>,
-    expected_head: &str,
-    message: &str,
-    author_name: &str,
-    author_email: &str,
-    changes: &[FileChange],
-) -> Result<CommitResult, GitError> {
-    let EditTarget {
-        branch,
-        create_from,
-        create_only,
-        before_publish,
-    } = target;
-    check_oid(expected_head)?;
-    if message.trim().is_empty()
-        || author_name.trim().is_empty()
-        || author_email.trim().is_empty()
-        || changes.is_empty()
-    {
-        return Err(GitError::Operation("invalid commit input".into()));
-    }
-    validate_push_ref(&format!("refs/heads/{branch}"), false, &["main"])?;
-    let current_head = branch_head(repo, create_from.unwrap_or(branch))?;
-    if current_head != expected_head {
-        return Err(GitError::CasRejected);
-    }
+fn check_additions(create_only: &[String], changes: &[FileChange]) -> Result<(), GitError> {
     for path in create_only {
         let overlaps = |other: &str| {
             other == path
@@ -510,11 +494,113 @@ pub fn commit_edit_cas(
         {
             return Err(GitError::InvalidPath);
         }
+    }
+    Ok(())
+}
+
+/// An absent default branch alone is insufficient: another branch or tag may
+/// already contain history. Check again while holding the target ref lock.
+pub fn check_initial_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
+    check_empty_refs(repo, branch, false)
+}
+
+fn check_empty_refs(repo: &Path, branch: &str, prepared: bool) -> Result<(), GitError> {
+    validate_branch(branch)?;
+    if branch.starts_with("agent/")
+        || run_git(repo, &["symbolic-ref", "--no-recurse", "HEAD"], None)?
+            .trim_end_matches(['\r', '\n'])
+            != format!("refs/heads/{branch}")
+    {
+        return Err(GitError::ProtectedBranch);
+    }
+    reject_symbolic_ref(repo, &format!("refs/heads/{branch}"))?;
+    let refs = git_output(repo, "for-each-ref", &["--count=1", "--format=%(refname)"])?;
+    if !refs.status.success() || !refs.stdout.is_empty() || !refs.stderr.is_empty() {
+        return Err(GitError::CasRejected);
+    }
+    // for-each-ref silently omits dangling symbolic refs. In our files
+    // backend the only loose file allowed during prepare is our own lock.
+    let lock = repo.join(format!("refs/heads/{branch}.lock"));
+    let mut dirs = vec![repo.join("refs")];
+    let mut remaining = 4096;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).map_err(|_| GitError::CasRejected)? {
+            if remaining == 0 {
+                return Err(GitError::CasRejected);
+            }
+            remaining -= 1;
+            let entry = entry.map_err(|_| GitError::CasRejected)?;
+            let kind = entry.file_type().map_err(|_| GitError::CasRejected)?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if !prepared || !kind.is_file() || entry.path() != lock {
+                return Err(GitError::CasRejected);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Caller holds the same per-repository reservation as receive-pack.
+pub fn commit_initial_cas(
+    repo: &Path,
+    branch: &str,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+    changes: &[FileChange],
+    before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
+) -> Result<CommitResult, GitError> {
+    check_initial_branch(repo, branch)?;
+    let mut paths = Vec::with_capacity(changes.len());
+    for change in changes {
+        validate_new_path(&change.path)?;
+        paths.push(change.path.clone());
+    }
+    check_additions(&paths, changes)?;
+    let commit_id = prepare_commit(repo, None, message, author_name, author_email, changes)?;
+    let commands = format!("create refs/heads/{branch} {commit_id}\n");
+    publish_refs(repo, &commands, |locked| {
+        check_empty_refs(locked, branch, true)?;
+        before_publish(locked)
+    })?;
+    Ok(CommitResult {
+        commit_id,
+        branch: branch.to_owned(),
+        previous_head: String::new(),
+    })
+}
+
+/// For a protected source, create only the finished topic branch, in the
+/// same Git transaction that verifies the editor's original base.
+pub fn commit_edit_cas(
+    repo: &Path,
+    target: EditTarget<'_>,
+    expected_head: &str,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+    changes: &[FileChange],
+) -> Result<CommitResult, GitError> {
+    let EditTarget {
+        branch,
+        create_from,
+        create_only,
+        before_publish,
+    } = target;
+    check_oid(expected_head)?;
+    validate_push_ref(&format!("refs/heads/{branch}"), false, &["main"])?;
+    let current_head = branch_head(repo, create_from.unwrap_or(branch))?;
+    if current_head != expected_head {
+        return Err(GitError::CasRejected);
+    }
+    check_additions(create_only, changes)?;
+    for path in create_only {
         check_new_file(repo, expected_head, path)?;
     }
     let commit_id = prepare_commit(
         repo,
-        expected_head,
+        Some(expected_head),
         message,
         author_name,
         author_email,
@@ -527,7 +613,7 @@ pub fn commit_edit_cas(
     } else {
         format!("update refs/heads/{branch} {commit_id} {expected_head}\n")
     };
-    publish_branch(repo, branch, &commands, before_publish)?;
+    publish_refs(repo, &commands, before_publish)?;
     Ok(CommitResult {
         commit_id,
         branch: branch.to_owned(),
@@ -588,13 +674,26 @@ impl AgentPublication {
     /// The receipt is armed only by the live publisher under the SQLite writer
     /// lock. A surviving update-ref cannot commit after recovery removes it.
     pub fn publish(&self, attempt: &str) -> Result<(), GitError> {
+        self.publish_checked(attempt, |_| Ok(()))
+    }
+
+    pub fn publish_checked(
+        &self,
+        attempt: &str,
+        before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
         let receipt = publication_ref(attempt)?;
-        run_git(&self.repo, &["update-ref", &receipt, &self.base, ""], None)?;
+        publish_refs(
+            &self.repo,
+            &format!("create {receipt} {}\n", self.base),
+            |_| Ok(()),
+        )?;
         let command = format!(
             "{}\nupdate {receipt} {} {}",
             self.business_command, self.revision, self.base
         );
-        self.checkpoint.publish(&self.repo, &command)
+        self.checkpoint
+            .publish(&self.repo, &command, before_publish)
     }
 }
 
@@ -606,8 +705,12 @@ fn publication_ref(attempt: &str) -> Result<String, GitError> {
 fn optional_ref(repo: &Path, name: &str) -> Result<Option<String>, GitError> {
     let out = git_output(repo, "show-ref", &["--verify", "--hash", "--quiet", name])?;
     match out.status.code() {
-        Some(1) => Ok(None),
-        Some(0) => rev_parse(repo, name).map(Some),
+        Some(1) => {
+            // show-ref also reports a dangling symbolic receipt as missing.
+            reject_symbolic_ref(repo, name)?;
+            Ok(None)
+        }
+        Some(0) => direct_ref(repo, name).map(Some),
         _ => Err(GitError::InvalidRef),
     }
 }
@@ -631,7 +734,7 @@ pub fn reconcile_publication(
     let published = match optional_ref(repo, &receipt)?.as_deref() {
         Some(oid) if oid == revision => true,
         Some(oid) if oid == base => {
-            run_git(repo, &["update-ref", "-d", &receipt, base], None)?;
+            publish_refs(repo, &format!("delete {receipt} {base}\n"), |_| Ok(()))?;
             false
         }
         None => false,
@@ -693,7 +796,7 @@ pub fn prepare_agent_publication(
     }
     let revision = prepare_commit(
         repo,
-        base,
+        Some(base),
         &format!("Apply Agent changes for {run}"),
         "Jewel Agent",
         "agent@localhost",
@@ -730,7 +833,7 @@ pub fn prepare_agent_publication(
     })
 }
 
-fn edit_mode(repo: &Path, head: &str, path: &str) -> Result<&'static str, GitError> {
+fn existing_mode(repo: &Path, head: &str, path: &str) -> Result<Option<&'static str>, GitError> {
     if path.is_empty() {
         return Err(GitError::InvalidPath);
     }
@@ -740,24 +843,39 @@ fn edit_mode(repo: &Path, head: &str, path: &str) -> Result<&'static str, GitErr
         None,
     )?;
     match entry.split(' ').next() {
-        Some("" | "100644") => Ok("100644"),
-        Some("100755") => Ok("100755"),
+        Some("") => Ok(None),
+        Some("100644") => Ok(Some("100644")),
+        Some("100755") => Ok(Some("100755")),
         _ => Err(GitError::NotText),
     }
 }
 
 fn prepare_commit(
     repo: &Path,
-    expected_head: &str,
+    parent: Option<&str>,
     message: &str,
     author_name: &str,
     author_email: &str,
     changes: &[FileChange],
 ) -> Result<String, GitError> {
+    if message.trim().is_empty()
+        || author_name.trim().is_empty()
+        || author_email.trim().is_empty()
+        || changes.is_empty()
+    {
+        return Err(GitError::Operation("invalid commit input".into()));
+    }
+    let mut touched = std::collections::BTreeSet::new();
     for change in changes {
         validate_relative_path(&change.path)?;
+        if change.path.is_empty() || !touched.insert(change.path.as_str()) {
+            return Err(GitError::InvalidPath);
+        }
         if let Some(previous_path) = &change.previous_path {
             validate_relative_path(previous_path)?;
+            if change.content.is_none() || !touched.insert(previous_path.as_str()) {
+                return Err(GitError::InvalidPath);
+            }
         }
         if let Some(content) = &change.content {
             if content.len() > 4 * 1024 * 1024 {
@@ -768,50 +886,51 @@ fn prepare_commit(
     let index_path = std::env::temp_dir().join(format!("jewel-index-{}", uuid::Uuid::now_v7()));
     let index = index_path.to_string_lossy().into_owned();
     let result = (|| {
-        run_git(repo, &["read-tree", expected_head], Some((&index, "")))?;
+        run_git(
+            repo,
+            &["read-tree", parent.unwrap_or("--empty")],
+            Some((&index, "")),
+        )?;
         for change in changes {
-            let mode = edit_mode(
-                repo,
-                expected_head,
-                change.previous_path.as_deref().unwrap_or(&change.path),
-            )?;
-            if let Some(previous_path) = &change.previous_path {
-                edit_mode(repo, expected_head, &change.path)?;
+            let old = change.previous_path.as_deref().unwrap_or(&change.path);
+            let mode = parent
+                .map(|head| existing_mode(repo, head, old))
+                .transpose()?
+                .flatten();
+            // --force-remove still requires a worktree on some Git versions.
+            // Mode zero removes a literal NUL-delimited path from the index.
+            if change.previous_path.is_some() || change.content.is_none() {
+                let head = parent.ok_or(GitError::InvalidPath)?;
+                mode.ok_or(GitError::NotFound)?;
+                if change.previous_path.is_some() {
+                    check_new_file(repo, head, &change.path)?;
+                }
+                let removal = format!("0 {}\t{old}\0", "0".repeat(head.len()));
                 run_git(
                     repo,
-                    &["update-index", "--force-remove", "--", previous_path],
+                    &["update-index", "-z", "--index-info"],
+                    Some((&index, &removal)),
+                )?;
+            }
+            if let Some(content) = &change.content {
+                let blob = hash_blob(repo, content)?;
+                let cache_info = format!("{},{blob},{}", mode.unwrap_or("100644"), change.path);
+                run_git(
+                    repo,
+                    &["update-index", "--add", "--cacheinfo", &cache_info],
                     Some((&index, "")),
                 )?;
             }
-            match &change.content {
-                Some(content) => {
-                    let blob = hash_blob(repo, content)?;
-                    let cache_info = format!("{mode},{blob},{}", change.path);
-                    run_git(
-                        repo,
-                        &["update-index", "--add", "--cacheinfo", &cache_info],
-                        Some((&index, "")),
-                    )?;
-                }
-                None => {
-                    run_git(
-                        repo,
-                        &["update-index", "--force-remove", "--", &change.path],
-                        Some((&index, "")),
-                    )?;
-                }
-            }
         }
         let tree = run_git(repo, &["write-tree"], Some((&index, "")))?;
-        let commit = Command::new("git")
-            .args([
-                "commit-tree",
-                tree.trim(),
-                "-p",
-                expected_head,
-                "-m",
-                message,
-            ])
+        let mut command = Command::new("git");
+        command.args(["commit-tree", tree.trim()]);
+        if let Some(head) = parent {
+            command.args(["-p", head]);
+        }
+        let commit = command
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args(["-m", message])
             .current_dir(repo)
             .env("GIT_AUTHOR_NAME", author_name)
             .env("GIT_AUTHOR_EMAIL", author_email)
@@ -843,20 +962,30 @@ pub fn merge_tree(
     validate_branch(target_branch)?;
     let source_ref = format!("refs/heads/{source_branch}");
     let target_ref = format!("refs/heads/{target_branch}");
-    let source = rev_parse(repo, &source_ref)?;
-    let target = rev_parse(repo, &target_ref)?;
+    let source = direct_ref(repo, &source_ref)?;
+    let target = direct_ref(repo, &target_ref)?;
     if source != expected_source || target != expected_target || source == target {
         return Err(GitError::CasRejected);
     }
+    let result = merge_objects(repo, &target, &source);
+    if matches!(result, Err(GitError::MergeConflict(_))) {
+        let verify = format!("verify {source_ref} {source}\nverify {target_ref} {target}\n");
+        publish_refs(repo, &verify, |_| Ok(()))?;
+    }
+    result
+}
+
+fn merge_objects(repo: &Path, target: &str, source: &str) -> Result<String, GitError> {
     let preview = Command::new("git")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args([
             "merge-tree",
             "--write-tree",
             "--name-only",
             "--no-messages",
             "-z",
-            &target,
-            &source,
+            target,
+            source,
         ])
         .current_dir(repo)
         .output()
@@ -875,13 +1004,6 @@ pub fn merge_tree(
         return Err(GitError::Operation("invalid merge-tree result".into()));
     }
     if !preview.status.success() {
-        let verify = format!("verify {source_ref} {source}\nverify {target_ref} {target}\n");
-        if !git_with_input(repo, &["update-ref", "--stdin"], &verify)?
-            .status
-            .success()
-        {
-            return Err(GitError::CasRejected);
-        }
         let paths = fields
             .take_while(|path| !path.is_empty())
             .take(64)
@@ -910,12 +1032,12 @@ pub fn merge_bare_ref(
     let commit = prepare_merge(repo, expected_source, expected_target, &tree, message)?;
     publish_merge(
         repo,
-        source_branch,
-        target_branch,
+        (source_branch, target_branch),
         expected_source,
         expected_target,
         &commit,
         None,
+        |_| Ok(()),
     )?;
     Ok(commit)
 }
@@ -931,17 +1053,20 @@ pub fn prepare_merge(
     for oid in [source, target, tree] {
         check_oid(oid)?;
     }
+    commit_tree(repo, tree, &[target, source], message)
+}
+
+fn commit_tree(
+    repo: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+) -> Result<String, GitError> {
     let commit = Command::new("git")
-        .args([
-            "commit-tree",
-            tree,
-            "-p",
-            target,
-            "-p",
-            source,
-            "-m",
-            message,
-        ])
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args(["commit-tree", tree])
+        .args(parents.iter().flat_map(|parent| ["-p", *parent]))
+        .args(["-m", message])
         .current_dir(repo)
         .env("GIT_AUTHOR_NAME", "Jewel")
         .env("GIT_AUTHOR_EMAIL", "jewel@localhost")
@@ -969,15 +1094,13 @@ fn receipt_ref(attempt: &str) -> Result<String, GitError> {
 pub fn arm_merge(repo: &Path, attempt: &str, target: &str) -> Result<(), GitError> {
     check_oid(target)?;
     let name = receipt_ref(attempt)?;
-    run_git(repo, &["update-ref", &name, target, ""], None)?;
-    Ok(())
+    publish_refs(repo, &format!("create {name} {target}\n"), |_| Ok(()))
 }
 
 fn disarm_merge(repo: &Path, attempt: &str, target: &str) -> Result<(), GitError> {
     check_oid(target)?;
     let name = receipt_ref(attempt)?;
-    run_git(repo, &["update-ref", "-d", &name, target], None)?;
-    Ok(())
+    publish_refs(repo, &format!("delete {name} {target}\n"), |_| Ok(()))
 }
 
 fn merge_receipt(repo: &Path, attempt: &str) -> Result<Option<String>, GitError> {
@@ -988,7 +1111,7 @@ fn merge_receipt(repo: &Path, attempt: &str) -> Result<Option<String>, GitError>
 /// target requires operator inspection, never a new merge or deployment.
 pub fn reconcile_merge(
     repo: &Path,
-    attempt: &str,
+    (attempt, method): (&str, MergeMethod),
     branch: &str,
     commit: &str,
     tree: &str,
@@ -1007,6 +1130,12 @@ pub fn reconcile_merge(
         None => false,
         _ => return Err(GitError::CasRejected),
     };
+    if method != MergeMethod::Merge {
+        let pin = optional_ref(repo, &linear::source_ref(attempt, method)?)?;
+        if pin.as_deref() != published.then_some(source) {
+            return Err(GitError::CasRejected);
+        }
+    }
     let head = branch_head(repo, branch)?;
     if !published && head == target {
         return Ok(false);
@@ -1023,7 +1152,12 @@ pub fn reconcile_merge(
         ],
         None,
     )?;
-    if actual.trim() != format!("{tree} {target} {source}") {
+    let parents = match method {
+        MergeMethod::Merge => format!("{target} {source}"),
+        MergeMethod::Squash => target.to_owned(),
+        MergeMethod::Rebase => linear::verify_replay(repo, source, target, commit)?,
+    };
+    if actual.trim() != format!("{tree} {parents}") {
         return Err(GitError::CasRejected);
     }
     let contains = git_output(
@@ -1041,12 +1175,12 @@ pub fn reconcile_merge(
 /// The PR receipt, reviewed source and target are locked in one transaction.
 pub fn publish_merge(
     repo: &Path,
-    source_branch: &str,
-    target_branch: &str,
+    (source_branch, target_branch): (&str, &str),
     source: &str,
     target: &str,
     new_oid: &str,
-    attempt: Option<&str>,
+    attempt: Option<(&str, MergeMethod)>,
+    before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
 ) -> Result<(), GitError> {
     validate_branch(source_branch)?;
     validate_branch(target_branch)?;
@@ -1057,14 +1191,14 @@ pub fn publish_merge(
     let target_ref = format!("refs/heads/{target_branch}");
     let mut commands =
         format!("verify {source_ref} {source}\nupdate {target_ref} {new_oid} {target}\n");
-    if let Some(id) = attempt {
+    if let Some((id, method)) = attempt {
         commands.push_str(&format!("update {} {new_oid} {target}\n", receipt_ref(id)?));
+        if method != MergeMethod::Merge {
+            let pin = linear::source_ref(id, method)?;
+            commands.push_str(&format!("create {pin} {source}\n"));
+        }
     }
-    let update = git_with_input(repo, &["update-ref", "--stdin"], &commands)?;
-    if !update.status.success() {
-        return Err(GitError::CasRejected);
-    }
-    Ok(())
+    publish_refs(repo, &commands, before_publish)
 }
 
 /// Read policy only from an exact Git object. Absence is distinct from a
@@ -1117,6 +1251,7 @@ pub fn merge_paths(repo: &Path, base: &str, tree: &str) -> Result<Vec<String>, G
     check_oid(tree)?;
     let mut child = Command::new("git")
         .current_dir(repo)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args([
             "diff",
             "--name-only",
@@ -1366,7 +1501,7 @@ pub fn read_edit_snapshot(
 ) -> Result<(&'static str, String), GitError> {
     check_oid(head)?;
     validate_relative_path(path)?;
-    let mode = edit_mode(repo, head, path)?;
+    let mode = existing_mode(repo, head, path)?.ok_or(GitError::NotFound)?;
     Ok((mode, read_blob(repo, head, path, max_bytes)?))
 }
 
@@ -1439,8 +1574,10 @@ pub fn commit_history(
 }
 
 pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
-    let format =
-        "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2) %(objectname) %(subject)%(end)";
+    let format = concat!(
+        "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2)%00%(objectname)%00",
+        "%(authorname)%00%(committerdate:iso8601-strict)%00%(subject)%(end)"
+    );
     let output = git_output(repo, "for-each-ref", &[format, "refs/heads/"])?;
     if !output.status.success() {
         return Err(GitError::Operation(
@@ -1448,16 +1585,68 @@ pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
         ));
     }
     parse_lines(&output.stdout, |line| {
-        let fields: Vec<_> = line.splitn(3, ' ').collect();
-        if fields.len() != 3 {
+        let fields: Vec<_> = line.splitn(5, '\0').collect();
+        if fields.len() != 5 {
             return Err(GitError::Operation("invalid git branch output".into()));
         }
         Ok(BranchSummary {
             name: fields[0].into(),
             object_id: fields[1].into(),
-            subject: fields[2].into(),
+            author: fields[2].into(),
+            committed_at: fields[3].into(),
+            subject: fields[4].into(),
         })
     })
+}
+
+/// Keep the ref object distinct from the peeled commit. Tags of blobs and
+/// trees are legitimate, but have no history to browse. A lightweight tag
+/// carries no timestamp of its own, so report its target's date if available.
+pub fn tags(repo: &Path, offset: usize, limit: usize) -> Result<(Vec<TagSummary>, bool), GitError> {
+    let limit = limit.clamp(1, 100);
+    let format = concat!(
+        "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2)%00%(objectname)%00",
+        "%(objecttype)%00%(*objecttype)%00%(*objectname)%00%(creatordate:iso8601-strict)%(end)"
+    );
+    let output = git_output(
+        repo,
+        "for-each-ref",
+        &[
+            "--sort=refname",
+            "--sort=-creatordate",
+            format,
+            "refs/tags/",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(GitError::Operation("cannot read tags".into()));
+    }
+    let mut lines = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .skip(offset);
+    let mut items = Vec::with_capacity(limit);
+    for line in lines.by_ref().take(limit) {
+        let line = std::str::from_utf8(line).map_err(|_| GitError::InvalidRef)?;
+        let fields: Vec<_> = line.split('\0').collect();
+        let [name, oid, kind, target, peeled, date] = fields[..] else {
+            return Err(GitError::InvalidRef);
+        };
+        let commit_id = match (kind, target) {
+            ("commit", _) => Some(oid.into()),
+            ("tag", "commit") => Some(peeled.into()),
+            _ => None,
+        };
+        items.push(TagSummary {
+            name: name.into(),
+            object_id: oid.into(),
+            annotated: kind == "tag",
+            commit_id,
+            created_at: (!date.is_empty()).then(|| date.into()),
+        });
+    }
+    Ok((items, lines.next().is_some()))
 }
 
 pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
@@ -1529,7 +1718,7 @@ pub fn browse_commit(repo: &Path, reference: &str) -> Result<String, GitError> {
 
 pub fn checkpoint_head(repo: &Path, run_id: &str) -> Result<String, GitError> {
     validate_checkpoint_run_id(run_id)?;
-    rev_parse(repo, &format!("refs/jewel/runs/{run_id}"))
+    optional_ref(repo, &format!("refs/jewel/runs/{run_id}"))?.ok_or(GitError::NotFound)
 }
 
 fn full_oid(value: &str) -> bool {
@@ -1557,8 +1746,7 @@ pub fn checkpoint_history(
     run_id: &str,
     limit: usize,
 ) -> Result<Vec<CommitSummary>, GitError> {
-    validate_checkpoint_run_id(run_id)?;
-    commit_history(repo, &format!("refs/jewel/runs/{run_id}"), "", limit)
+    commit_history(repo, &checkpoint_head(repo, run_id)?, "", limit)
 }
 
 fn validate_checkpoint_run_id(run_id: &str) -> Result<(), GitError> {
@@ -1573,26 +1761,38 @@ fn validate_checkpoint_run_id(run_id: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-fn reject_symbolic_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
-    let name = format!("refs/heads/{branch}");
-    let symbolic = git_output(repo, "symbolic-ref", &["-q", "--no-recurse", &name])?;
+fn reject_symbolic_ref(repo: &Path, name: &str) -> Result<(), GitError> {
+    let symbolic = git_output(repo, "symbolic-ref", &["-q", "--no-recurse", name])?;
     if symbolic.status.code() != Some(1) {
         return Err(GitError::ProtectedBranch);
     }
     Ok(())
 }
 
-/// Keep the branch locks from verification through the final policy check.
+/// Keep all ref locks from verification through the final policy check.
+/// Only internal, unquoted full names and object IDs are accepted. Git's
+/// --no-deref alone may still allow replacing an alias with a direct ref.
 /// An explicit `start` makes EOF abort, including on callback error or panic.
-fn publish_branch(
+fn publish_refs(
     repo: &Path,
-    branch: &str,
     commands: &str,
     before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
 ) -> Result<(), GitError> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
+    let mut refs = Vec::new();
+    for line in commands.lines() {
+        let fields: Vec<_> = line.split(' ').collect();
+        let name = match fields.as_slice() {
+            ["create" | "delete" | "verify", name, oid] if full_oid(oid) => *name,
+            ["update", name, new, old] if full_oid(new) && full_oid(old) => *name,
+            _ => return Err(GitError::InvalidRef),
+        };
+        validate_branch(name.strip_prefix("refs/").ok_or(GitError::InvalidRef)?)?;
+        refs.push(name);
+    }
     let mut child = Command::new("git")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args(["update-ref", "--no-deref", "--stdin"])
         .current_dir(repo)
         .stdin(Stdio::piped())
@@ -1618,7 +1818,9 @@ fn publish_branch(
         // them for replacement. Classify both consistently; never skip the
         // locked check when prepare succeeds.
         let prepared = step(&format!("{commands}prepare"), "prepare: ok");
-        reject_symbolic_branch(repo, branch)?;
+        for name in refs {
+            reject_symbolic_ref(repo, name)?;
+        }
         prepared?;
         before_publish(repo)?;
         step("commit", "commit: ok")
@@ -1648,7 +1850,7 @@ pub fn create_branch_cas(
     check_oid(&head)?;
     let commands =
         format!("verify refs/heads/{from_head} {head}\ncreate refs/heads/{branch} {head}\n");
-    publish_branch(repo, branch, &commands, before_publish)?;
+    publish_refs(repo, &commands, before_publish)?;
     branches(repo)?
         .into_iter()
         .find(|item| item.name == branch)
@@ -1672,9 +1874,13 @@ fn run_git(repo: &Path, args: &[&str], index: Option<(&str, &str)>) -> Result<St
     if let Some((index_path, _)) = index {
         command.env("GIT_INDEX_FILE", index_path);
     }
-    let output = command
-        .output()
-        .map_err(|error| GitError::Operation(error.to_string()))?;
+    let output = if let Some((_, input)) = index.filter(|(_, input)| !input.is_empty()) {
+        with_input(&mut command, input)?
+    } else {
+        command
+            .output()
+            .map_err(|error| GitError::Operation(error.to_string()))?
+    };
     if !output.status.success() {
         return Err(GitError::Operation(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -1688,21 +1894,27 @@ fn git_with_input(
     args: &[&str],
     content: &str,
 ) -> Result<std::process::Output, GitError> {
-    Command::new("git")
-        .args(args)
-        .current_dir(repo)
+    with_input(
+        Command::new("git")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args(args)
+            .current_dir(repo),
+        content,
+    )
+}
+
+fn with_input(command: &mut Command, content: &str) -> Result<std::process::Output, GitError> {
+    command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .and_then(|mut child| {
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                stdin
-                    .write_all(content.as_bytes())
-                    .map_err(std::io::Error::other)?;
-            }
-            child.wait_with_output()
+            use std::io::Write;
+            let sent = child.stdin.take().unwrap().write_all(content.as_bytes());
+            let output = child.wait_with_output()?;
+            sent?;
+            Ok(output)
         })
         .map_err(|error| GitError::Operation(error.to_string()))
 }
@@ -1832,7 +2044,11 @@ mod tests {
                 }],
                 "interrupted checkpoint",
                 None,
-                |_| Err(GitError::StorageFull),
+                |locked| {
+                    assert!(locked.join("refs/heads/agent/run-1.lock").exists());
+                    assert!(locked.join("refs/jewel/runs/run-1.lock").exists());
+                    Err(GitError::StorageFull)
+                },
             ),
             Err(GitError::StorageFull)
         ));
@@ -1930,8 +2146,33 @@ mod tests {
             "{}\nupdate {receipt} {} {business}",
             late.business_command, late.revision
         );
-        assert!(late.checkpoint.publish(&repo, &command).is_err());
+        assert!(late
+            .checkpoint
+            .publish(&repo, &command, |_| Ok(()))
+            .is_err());
         let initial = prepare(business, None, "v1");
+        assert!(matches!(
+            initial.publish_checked("full", |locked| {
+                assert!(locked.join("refs/jewel/publications/full.lock").exists());
+                Err(GitError::StorageFull)
+            }),
+            Err(GitError::StorageFull)
+        ));
+        assert!(!inspect(&initial, "full").unwrap());
+        let alias = "refs/jewel/runs/run-2";
+        run_git(
+            &repo,
+            &["symbolic-ref", alias, "refs/jewel/runs/run-1"],
+            None,
+        )
+        .unwrap();
+        assert!(checkpoint_history(&repo, "run-2", 10).is_err());
+        assert!(verify_checkpoint(&repo, "run-2", &first.commit_id).is_err());
+        assert!(initial.publish("alias").is_err());
+        assert!(inspect(&initial, "alias").is_err());
+        assert_eq!(checkpoint_head(&repo, "run-1").unwrap(), second.commit_id);
+        assert!(branch_head(&repo, "agent/run-2").is_err());
+        run_git(&repo, &["symbolic-ref", "--delete", alias], None).unwrap();
         initial.publish("initial").unwrap();
         let (source, snapshot) = (
             initial.revision.clone(),
@@ -2262,22 +2503,90 @@ mod tests {
         .unwrap();
         let source = &diff.source_oid;
         let base = &diff.target_oid;
+        // A replacement that hides the entire proposal must affect neither
+        // the displayed patch nor the tested tree and approval paths.
+        let git = |args: &[&str]| run_git(&repo, args, None).unwrap().trim().to_owned();
+        git(&["update-ref", &format!("refs/replace/{source}"), base]);
+        assert_eq!(
+            diff_branches(&repo, "agent/run-1", "main", 1024).unwrap(),
+            diff
+        );
+        assert_eq!(
+            pull_request_paths(&repo, base, source).unwrap(),
+            ["README.md"]
+        );
         let tree = merge_tree(&repo, "agent/run-1", "main", source, base).unwrap();
+        assert_eq!(tree, git(&["rev-parse", &format!("{source}^{{tree}}")]));
         let merged = prepare_merge(&repo, source, base, &tree, "reviewed").unwrap();
         let publish = |attempt: &str| {
             publish_merge(
                 &repo,
-                "agent/run-1",
-                "main",
+                ("agent/run-1", "main"),
                 source,
                 base,
                 &merged,
-                Some(attempt),
+                Some((attempt, MergeMethod::Merge)),
+                |_| Ok(()),
             )
         };
-        let recover =
-            |attempt: &str| reconcile_merge(&repo, attempt, "main", &merged, &tree, source, base);
+        let recover = |attempt: &str| {
+            reconcile_merge(
+                &repo,
+                (attempt, MergeMethod::Merge),
+                "main",
+                &merged,
+                &tree,
+                source,
+                base,
+            )
+        };
         assert!(!recover("never-armed").unwrap());
+        let receipt = "refs/jewel/merges/alias";
+        for target in ["refs/heads/main", "refs/heads/missing"] {
+            git(&["symbolic-ref", receipt, target]);
+            assert!(arm_merge(&repo, "alias", base).is_err());
+            assert!(publish("alias").is_err());
+            assert!(recover("alias").is_err());
+            assert_eq!(git(&["symbolic-ref", receipt]), target);
+            git(&["symbolic-ref", "--delete", receipt]);
+        }
+        assert!(branch_head(&repo, "missing").is_err());
+        arm_merge(&repo, "held", base).unwrap();
+        for (name, oid) in [
+            ("refs/heads/agent/run-1", source),
+            ("refs/heads/main", base),
+            ("refs/jewel/merges/held", base),
+        ] {
+            git(&["update-ref", "refs/heads/same-id", oid]);
+            git(&["symbolic-ref", name, "refs/heads/same-id"]);
+            if name.starts_with("refs/heads/") {
+                assert!(merge_tree(&repo, "agent/run-1", "main", source, base).is_err());
+            }
+            assert!(publish("held").is_err());
+            assert_eq!(git(&["symbolic-ref", name]), "refs/heads/same-id");
+            assert_eq!(git(&["rev-parse", "refs/heads/same-id"]), *oid);
+            git(&["update-ref", "--no-deref", name, oid]);
+        }
+        let denied = publish_merge(
+            &repo,
+            ("agent/run-1", "main"),
+            source,
+            base,
+            &merged,
+            Some(("held", MergeMethod::Merge)),
+            |locked| {
+                for name in [
+                    "refs/heads/agent/run-1",
+                    "refs/heads/main",
+                    "refs/jewel/merges/held",
+                ] {
+                    assert!(locked.join(format!("{name}.lock")).exists());
+                }
+                Err(GitError::StorageFull)
+            },
+        );
+        assert!(matches!(denied, Err(GitError::StorageFull)));
+        assert!(!recover("held").unwrap());
         arm_merge(&repo, "old", base).unwrap();
         assert!(!recover("old").unwrap());
         arm_merge(&repo, "next", base).unwrap();
@@ -2286,12 +2595,20 @@ mod tests {
         publish("next").unwrap();
         assert!(recover("next").unwrap());
         assert!(recover("no-proof").is_err());
-        assert!(reconcile_merge(&repo, "next", "main", &merged, &tree, base, source).is_err());
-        assert!(reconcile_merge(&repo, "next", "main", &merged, base, source, base).is_err());
-        assert!(reconcile_merge(&repo, "next", "parallel", &merged, &tree, source, base).is_err());
-        assert!(
-            !reconcile_merge(&repo, "no-proof", "parallel", &merged, &tree, source, base).unwrap()
-        );
+        let next = ("next", MergeMethod::Merge);
+        assert!(reconcile_merge(&repo, next, "main", &merged, &tree, base, source).is_err());
+        assert!(reconcile_merge(&repo, next, "main", &merged, base, source, base).is_err());
+        assert!(reconcile_merge(&repo, next, "parallel", &merged, &tree, source, base).is_err());
+        assert!(!reconcile_merge(
+            &repo,
+            ("no-proof", MergeMethod::Merge),
+            "parallel",
+            &merged,
+            &tree,
+            source,
+            base
+        )
+        .unwrap());
         assert_eq!(
             diff_revisions(
                 &repo,
@@ -2316,6 +2633,87 @@ mod tests {
                 .trim(),
             format!("{} {}", diff.target_oid, diff.source_oid)
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn initial_commit_requires_an_empty_repo_and_creates_one_root() {
+        let root = std::env::temp_dir().join(format!("jewel-initial-{}", uuid::Uuid::now_v7()));
+        let repo = init_bare_with_branch(&root, "owner", "demo", "release/start").unwrap();
+        let branch = "release/start";
+        let changes = ["docs/empty", "README.md"].map(|path| FileChange {
+            path: path.into(),
+            content: Some(String::new()),
+            previous_path: None,
+        });
+        let seed = |guard: &dyn Fn(&Path) -> Result<(), GitError>| {
+            commit_initial_cas(
+                &repo,
+                branch,
+                "initial",
+                "Editor",
+                "user@localhost",
+                &changes,
+                guard,
+            )
+        };
+        let allow = |_: &Path| Ok(());
+        run_git(
+            &repo,
+            &["symbolic-ref", "HEAD", "refs/heads/agent/reserved"],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_initial_branch(&repo, "agent/reserved"),
+            Err(GitError::ProtectedBranch)
+        ));
+        run_git(
+            &repo,
+            &["symbolic-ref", "HEAD", "refs/heads/release/start"],
+            None,
+        )
+        .unwrap();
+        run_git(
+            &repo,
+            &["symbolic-ref", "refs/heads/other", "refs/heads/missing"],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(seed(&allow), Err(GitError::CasRejected)));
+        run_git(
+            &repo,
+            &["symbolic-ref", "--delete", "refs/heads/other"],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_initial_branch(&repo, "main"),
+            Err(GitError::ProtectedBranch)
+        ));
+        let tag = hash_blob(&repo, "tag").unwrap();
+        run_git(&repo, &["tag", "data", &tag], None).unwrap();
+        assert!(matches!(seed(&allow), Err(GitError::CasRejected)));
+        run_git(&repo, &["tag", "-d", "data"], None).unwrap();
+        assert!(matches!(
+            seed(&|_| Err(GitError::StorageFull)),
+            Err(GitError::StorageFull)
+        ));
+        assert!(branches(&repo).unwrap().is_empty());
+        let result = seed(&allow).unwrap();
+        assert!(result.previous_head.is_empty());
+        assert_eq!(
+            run_git(&repo, &["rev-list", "--parents", "HEAD"], None)
+                .unwrap()
+                .trim(),
+            result.commit_id
+        );
+        assert_eq!(
+            read_blob(&repo, &result.commit_id, "docs/empty", 8).unwrap(),
+            ""
+        );
+        assert!(matches!(seed(&allow), Err(GitError::CasRejected)));
+        assert_eq!(branch_head(&repo, branch).unwrap(), result.commit_id);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2456,11 +2854,58 @@ mod tests {
             ));
         }
         check_new_file(&repo, &added, "docs/[v1]/another.md").unwrap();
+        let rename = |destination: &str| FileChange {
+            path: destination.into(),
+            previous_path: Some("run".into()),
+            content: Some("executable\n".into()),
+        };
+        let apply = |changes: &[FileChange]| {
+            commit_files_cas(
+                &repo,
+                "new-files",
+                &added,
+                "reorganize",
+                "User",
+                "user@localhost",
+                changes,
+            )
+        };
+        let delete = |file: &str| FileChange {
+            path: file.into(),
+            content: None,
+            previous_path: None,
+        };
+        assert!(matches!(
+            apply(&[rename(new_path)]),
+            Err(GitError::PathOccupied)
+        ));
+        assert!(matches!(
+            apply(&[rename("new"), delete("missing")]),
+            Err(GitError::NotFound)
+        ));
+        assert!(matches!(
+            apply(&[rename("new"), delete("run")]),
+            Err(GitError::InvalidPath)
+        ));
+        assert_eq!(branch_head(&repo, "new-files").unwrap(), added);
+        let dest = "bin/[run] 新";
+        let moved = apply(&[rename(dest), delete(new_path)]).unwrap().commit_id;
+        assert_eq!(
+            read_edit_snapshot(&repo, &moved, dest, 32).unwrap(),
+            ("100755", "executable\n".into())
+        );
+        for old in [new_path, "run"] {
+            assert_eq!(existing_mode(&repo, &moved, old).unwrap(), None);
+        }
+        assert!(!repo.join("index").exists());
         assert!(branch_head(&repo, "topic").is_err());
         let first = edit("topic", "run").unwrap();
         assert_eq!(branch_head(&repo, "main").unwrap(), base);
         assert_eq!(rev_parse(&repo, "refs/heads/topic^").unwrap(), base);
-        assert_eq!(edit_mode(&repo, &first.commit_id, "run").unwrap(), "100755");
+        assert_eq!(
+            existing_mode(&repo, &first.commit_id, "run").unwrap(),
+            Some("100755")
+        );
         assert_eq!(
             read_edit_snapshot(&repo, &first.commit_id, "run", 7).unwrap(),
             ("100755", "second\n".to_owned())
@@ -2542,7 +2987,7 @@ mod tests {
         let stale =
             format!("verify refs/heads/agent/editor {head}\ncreate refs/heads/topic {head}\n");
         assert!(matches!(
-            publish_branch(&repo, "topic", &stale, |_| panic!("stale source locked")),
+            publish_refs(&repo, &stale, |_| panic!("stale source locked")),
             Err(GitError::CasRejected)
         ));
         assert!(branch_head(&repo, "topic").is_err());

@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
+    #[serde(default)]
+    expected_revision: i64,
     run_id: String,
     path: String,
     source_oid: String,
@@ -90,6 +92,7 @@ pub(crate) async fn start(
     let snapshot = Snapshot::load(&store, &id).await?;
     if snapshot.pr.source_branch.starts_with("agent/")
         || snapshot.pr.state != "open"
+        || snapshot.pr.edit_revision != body.expected_revision
         || snapshot.source != body.source_oid
         || snapshot.target != body.target_oid
     {

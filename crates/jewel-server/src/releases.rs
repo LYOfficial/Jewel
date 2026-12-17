@@ -456,7 +456,7 @@ impl std::error::Error for ArchiveTooLarge {}
 
 async fn archive(path: PathBuf, revision: &str) -> Result<Vec<u8>> {
     let mut child = TokioCommand::new("git")
-        .args(["archive", "--format=tar", revision])
+        .args(["--no-replace-objects", "archive", "--format=tar", revision])
         .current_dir(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

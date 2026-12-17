@@ -1575,6 +1575,7 @@ dependencies = [
 name = "jewel-git"
 version = "0.1.0"
 dependencies = [
+ "jewel-core",
  "serde",
  "thiserror",
  "uuid",

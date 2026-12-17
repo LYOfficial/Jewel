@@ -60,6 +60,16 @@ occupied paths return 409 `file path is occupied`. A moved-base snapshot sets
 `missing:true` only for a requested addition still possible at `current_head`.
 Never infer this from null content. Keep `create_only` when resubmitting.
 
+For the first commit, use the non-null `initial_branch` from `GET .../branches`.
+Send `initialize:true`, that `branch` and `expected_head:""` to both `new-file`
+and `commit`. Omit `create_from` and use `create_only:true` for every file.
+The preflight reserves nothing. Publication requires write access, an empty
+ref namespace and the exact symbolic default branch outside `agent/`. Success
+returns 201 with `previous_head:""` and the ID of a parentless commit. A busy
+initialization or existing ref returns 409 without a replacement snapshot.
+Keep drafts and check the repository again. Omitting `initialize` retains the
+normal protected-branch policy, including for an empty `expected_head`.
+
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/healthz` | Process health JSON |
@@ -107,10 +117,11 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |
-| POST | `/api/v1/repositories/{owner}/{repo}/new-file` | Write permission. `{branch,expected_head,path}` (8 KiB body) → 204 if the path can be created. Read-only preflight; reserves nothing. Branch movement returns 409 with `current_head`. |
-| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,message,changes:[{path,content,previous_path?,create_only?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes; null content deletes a path. Existing regular files retain executable mode. `create_only` defaults to false. |
+| POST | `/api/v1/repositories/{owner}/{repo}/new-file` | Write permission. `{branch,expected_head,initialize?,path}` (8 KiB body) → 204 if the path can be created. Read-only preflight; reserves nothing. Movement of an existing branch returns 409 with `current_head`. |
+| POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,initialize?,message,changes:[{path,content,previous_path?,create_only?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes. Null content deletes an existing file. To rename, supply `previous_path`, a free destination `path` and the resulting text. Each path can occur only once across the batch. Existing regular files retain executable mode. `create_only` and `initialize` default to false. |
 | GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
-| GET | `/api/v1/repositories/{owner}/{repo}/branches` | List branch heads |
+| GET | `/api/v1/repositories/{owner}/{repo}/branches` | Direct branch heads: `{items:[{name,object_id,subject,author,committed_at}],initial_branch}`. The author and timestamp are from the tip commit. `initial_branch` is a candidate default branch for web initialization or null, not a write grant. |
+| GET | `/api/v1/repositories/{owner}/{repo}/tags?offset=0&limit=25` | Read permission. Direct tags: `{items:[{name,object_id,annotated,commit_id,created_at}],more}`. Limit clamped to 1–100, sorted by descending Git creator date then ref name. `object_id` is the actual ref value, `commit_id` the peeled commit or null. The date is the tagger date for annotated tags and the commit date or null for lightweight tags. The list can change between pages. |
 | POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch}` creates a new branch from an existing branch. |
 | GET/PUT | `/api/v1/repositories/{owner}/{repo}/models` | Read or replace Agent role bindings. PUT requires a superadmin session after password rotation. |
 | GET | `/api/v1/tasks` | List Tasks |
@@ -120,10 +131,11 @@ Never infer this from null content. Keep `create_only` when resubmitting.
 | GET | `/api/v1/pull-requests` | List persisted Pull Requests |
 | POST | `/api/v1/pull-requests` | Create a Pull Request |
 | GET | `/api/v1/pull-requests/{id}` | Read a Pull Request; a verified Agent publication adds `publication: {run_id, source_oid, checkpoint}` for the latest published revision |
-| GET | `/api/v1/pull-requests/{id}/diff` | Read the bounded Git diff. Open PRs compare live branch heads. Merged PRs replay the reviewed `source_oid` and `target_oid` and include `merge_oid`; 404 `reviewed_revisions_unavailable` if the pair was not recorded |
+| PATCH | `/api/v1/pull-requests/{id}` | [Edit, close or reopen an ordinary pull request](#ordinary-pull-request-changes) |
+| GET | `/api/v1/pull-requests/{id}/diff` | Read the bounded Git diff. Open PRs compare live branch heads. Merged PRs replay the reviewed `source_oid` and `target_oid` and include `merge_oid` and `merge_method`; 404 `reviewed_revisions_unavailable` if the pair was not recorded |
 | GET | `/api/v1/pull-requests/{id}/reviews` | List Pull Request reviews |
 | POST | `/api/v1/pull-requests/{id}/reviews` | Submit a revision-bound decision or [inline comment](#review-and-conflict-handling) |
-| POST | `/api/v1/pull-requests/{id}/merge` | Merge after an approving review |
+| POST | `/api/v1/pull-requests/{id}/merge` | Merge after approval. Supply `{expected_revision,source_oid,target_oid,method}`. [Merge methods](#merge-methods). An empty request selects `merge` at revision zero. |
 | GET, PUT | `/api/v1/repositories/{owner}/{repo}/path-approvals` | Superadministrator session only. Read or replace versioned [path approval rules](#path-approvals) |
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | Auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
 | GET/POST | `/api/v1/runs/{id}/auto-merge` | Read `{configuration: null \| {command, held}}` or confirm automatic merge and pin the required command before dispatch (superadmin session) |
@@ -411,6 +423,12 @@ Open PR `/diff` includes `path_approvals.items` with `pattern`, `username`, `pla
 
 Automatic candidates awaiting signatures retain their tested tree and report `awaiting_signatures:true`, `position:null`. They yield to other candidates until a decision, policy update, merge into the same target or retest wakes them. A changed base requires fresh review and testing. Use `/retest` for changes made outside the platform.
 
+### Merge methods
+
+Send the current `expected_revision` and both full Git IDs from the reviewed diff. `method` defaults to `merge` (ordered target and source parents). A human session on an ordinary local PR can also select `squash` (one commit with the PR title) or `rebase` (replay each commit onto the target). Both require the two IDs. Only `merge` accepts omission of both IDs for legacy callers. The request body limit is 4 KiB. Unknown methods or fields return 422. A stale revision, incomplete pair or changed head returns 409. The method is recorded in the intent and the merge audit. An approval covers the exact reviewed changes and PR version, not a particular history layout.
+
+Rebase accepts 1–64 linear commits with UTF-8 commit objects up to 64 KiB each, including the rewritten versions. It preserves author, author date and message, replacing the committer and dropping signatures. Each step is a three-way merge. It must stay within the final reviewed paths and may only change `.jewel/owners` when producing the final tree. A conflict returns 409 with `paths`; unsupported history or a different final tree returns 409 `rebase_unavailable`. Two concurrent replay preparations are allowed. Jewel never switches methods on failure.
+
 ### Interrupted merges
 
 The final approval check reserves the PR and target before Git publication. During this interval Jewel rejects competing merges into that target, review changes on the PR, Run controls, new deployment bindings and repository policy changes. If a merge request is interrupted, read the PR and `/diff` again after [reconciliation](OPERATIONS.md#interrupted-pr-merges). A recovered `pull_request.merged` audit retains the original `actor`, `source_oid`, `target_oid`, `tree_oid`, `merge_oid`, `path_approvals` and optional required `job_id`, with `recovered:true` and a unique `attempt`. An unpublished attempt produces `pull_request.merge_aborted`.
@@ -435,7 +453,7 @@ Discovery rechecks both branch tips and queues matching `pull_request` definitio
 
 `dispatch` is `closed`, `unlinked` (no eligible Run), `forbidden` (no current grant), `available` (implicit agent Run) or `select_run` (explicit history destination). It does not guarantee worker capacity. Use `?results_only=true` for status updates: it skips discovery, returns `workflows: []` and omits `workflow_changed` and `runs`. Only reuse a preview if both commit IDs still match. A merged PR reads its recorded revision pair. Imported PRs return 409.
 
-`POST` to the same endpoint with `{path,source_oid,target_oid,runner_server_id?,run_id?}` manually schedules one matching target definition for an open PR targeting the repository default branch. The caller must have the corresponding Job permission.
+`POST` to the same endpoint with `{path,source_oid,target_oid,expected_revision?,runner_server_id?,run_id?}` manually schedules one matching target definition for an open PR targeting the repository default branch. The caller must have the corresponding Job permission. Match `expected_revision` to the displayed PR and the preview's `edit_revision` as well as both commit IDs.
 
 - For `agent/<run>` omit `run_id`. The branch must match the associated Run; there is no fallback to a manually chosen Run.
 - For an ordinary branch, sign in as a human superadmin or a personal repository owner with worker use permission. `select_run` includes `runs` with the latest 50 `{id,title,state}` entries from this repository. Supply an explicit `run_id` from the same repository. This only selects where to store jobs and logs; it does not start an agent, change Run state, subscribe to events or bind a merge candidate. Changing the destination does not bypass duplicate detection.
@@ -446,7 +464,7 @@ The entire graph, check bindings and `workflow.requested` audit commit together.
 
 ### Ordinary PR watches
 
-`POST /api/v1/pull-requests/{id}/checks/watch` takes exactly `{run_id,path,source_oid,target_oid}` and returns the new watch (201). Use the same human identity, same-repository history destination and current pair required for manual ordinary checks. The PR must be open, local, from a non-`agent/` branch and target the default branch. Select one valid target `pull_request` definition; an initially filtered path is allowed. No implicit subscriptions. Stale previews, duplicate watches and the 32-watch per actor limit return 409. Only one watch per PR, including paused watches.
+`POST /api/v1/pull-requests/{id}/checks/watch` takes exactly `{run_id,path,source_oid,target_oid,expected_revision?}` and returns the new watch (201). Use the same human identity, same-repository history destination, edit revision and current pair required for manual ordinary checks. The PR must be open, local, from a non-`agent/` branch and target the default branch. Select one valid target `pull_request` definition; an initially filtered path is allowed. No implicit subscriptions. Stale previews, duplicate watches and the 32-watch per actor limit return 409. Only one watch per PR, including paused watches.
 
 `GET` on the same URL returns `{watch}` without reading Git, even if a branch disappears. The watch is visible to its creator and human superadmins, otherwise null within the caller's namespace. `dispatch: select_run` includes this field in both full and results-only check responses. A watch contains `id,pr_id,run_id,path,digest,source_branch,target_branch,source_oid,target_oid,outcome,due,failures`. The digest pins the target definition (SHA-256). The nullable pair describes the last processed revision, not necessarily today's branch tips. On a lost POST response, reread before taking another action.
 
@@ -550,7 +568,25 @@ For a failed or cancelled job with `grouped:true` in paged history, GET `/api/v1
 
 POST `{"expected":[...]}` to the same URL with the exact vector from the preview. A missing entry, reordered vector, changed sibling, expired workflow or exhausted target returns 409 with no changes. Every member must still be authorized (403); a group containing trusted jobs requires a signed-in human superadmin and live bindings. Success returns `{"queued":[{"id":"…","state_version":3},...]}` for the retried jobs only. Individual `job.retry` and collective `workflow.retry` audit entries commit with the updates. Plans, pinned commits, logs, dependency gates, remaining attempts and deadlines are preserved. Successful, skipped, queued and running siblings are left alone. A new invocation of the same workflow has a separate graph.
 
+### Ordinary pull request changes
+
+Read `edit_revision` from the PR. A signed-in human personal owner or instance superadmin who has completed the initial password change can PATCH `/api/v1/pull-requests/{id}` using one of these JSON bodies:
+
+```json
+{"action":"edit","expected_revision":0,"title":"Handle empty files","body":"Include a regression test."}
+```
+```json
+{"action":"close","expected_revision":1}
+```
+```json
+{"action":"reopen","expected_revision":2}
+```
+
+Edit and close require `open`; reopen requires `closed`. Edit replaces both fields. The title must be nonblank and at most 200 UTF-8 bytes, the body at most 100,000 bytes. Unknown fields are rejected. Success returns the updated PR (200) with an incremented revision. Stale revisions, no change, invalid state, import history, `agent/` sources, Agent bindings and pending merges return 409 `pull_request_changed`. Fetch the latest PR before deciding whether to resubmit. Closing removes the automatic check watch; reopening does not restore it. Existing jobs stay associated with the original Git pair.
+
 ### Review and conflict handling
+
+Send the displayed PR's `edit_revision` as `expected_revision` on reviews (including inline comments), merges, manual checks and new watches. For these POSTs, omission means zero for compatibility. PATCH always needs an explicit revision. Migrated PRs and reviews start at zero. Only decisions with the current edit revision **and** the current source and target commit IDs count for general and path approval. Old reviews remain visible in history. An edit or close/reopen invalidates both approvals and requests for changes even if neither branch moved.
 
 `GET /api/v1/pull-requests/{id}/diff` returns the unified `patch` (up to 2 MiB) and ordered `files` with `{path,start,additions,deletions,binary}`. `path` is the unquoted UTF-8 Git path. `start` is the zero-based line index in `patch`; stop before the next file's `start` or at the end. Renames appear as deletion and addition. A file type change can include two Git headers in one entry. Empty diffs have no entries. The reader rejects oversized output rather than returning a partial patch.
 

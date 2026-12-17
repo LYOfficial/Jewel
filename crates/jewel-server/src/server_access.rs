@@ -48,7 +48,10 @@ pub(super) async fn set_role(
         })
 }
 
-fn member_session<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a str, Response> {
+pub(super) fn member_session<'a>(
+    auth: &Session,
+    headers: &'a HeaderMap,
+) -> Result<&'a str, Response> {
     bearer_token(headers)
         .filter(|_| {
             auth.as_ref()
@@ -243,7 +246,7 @@ pub(super) async fn authorize(
                 .git_access(&user.user.id, namespace, name, false)
                 .await?
         }
-        ["repositories", namespace, name, "tree" | "blob" | "commits" | "branches" | "commit" | "new-file"] => {
+        ["repositories", namespace, name, "tree" | "blob" | "commits" | "branches" | "tags" | "commit" | "new-file"] => {
             store
                 .git_access(&user.user.id, namespace, name, write)
                 .await?

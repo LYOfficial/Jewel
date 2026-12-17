@@ -7,6 +7,7 @@ import "./review-diff.css";
 export type Anchor = { path: string; side: "source" | "target"; line: number };
 export type DiffFile = { path: string; start: number; additions: number; deletions: number; binary: boolean };
 export type Review = {
+  edit_revision: number;
   id: string;
   pull_request_id: string;
   reviewer: string;

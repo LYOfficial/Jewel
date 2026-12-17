@@ -60,6 +60,9 @@ const GitTokens = lazy(() => import("./GitTokens"));
 const OrganizationMembers = lazy(() => import("./OrganizationMembers"));
 const RepositoryMembers = lazy(() => import("./RepositoryMembers"));
 const RepoSettings = lazy(() => import("./RepoSettings"));
+const RepoRefs = lazy(() => import("./RepoRefs"));
+const IssuesPage = lazy(() => import("./IssuesPage"));
+const PullRequestActions = lazy(() => import("./PullRequestActions"));
 const OAuthAdmin = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthAdmin })));
 const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthButtons })));
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
@@ -131,7 +134,13 @@ type Probe = {
   };
   link: { rtt_us: number; bytes_per_second: number } | null;
 };
-type CommitSummary = { id: string; author_name: string; author_email: string; authored_at: string; subject: string };
+export type CommitSummary = {
+  id: string;
+  author_name: string;
+  author_email: string;
+  authored_at: string;
+  subject: string;
+};
 type BranchSummary = { name: string; object_id: string; subject: string };
 type Task = {
   id: string;
@@ -302,7 +311,8 @@ export type Deployment = {
   created_at: string;
   updated_at: string;
 };
-type PullRequest = Origin & {
+export type PullRequest = Origin & {
+  edit_revision: number;
   publication?: { run_id: string; source_oid: string; checkpoint: string };
   id: string;
   repository_id: string;
@@ -316,20 +326,11 @@ type PullRequest = Origin & {
   created_at: string;
   updated_at: string;
 };
-type Issue = Origin & {
-  id: string;
-  repository_id: string;
-  repository_owner: string;
-  repository_name: string;
-  title: string;
-  body: string;
-  state: string;
-  author: string;
-  created_at: string;
-  updated_at: string;
-};
-type IssueComment = Origin & { id: string; issue_id: string; author: string; body: string; created_at: string };
+const mergeLabels = { merge: "mergeCommit", squash: "squashMerge", rebase: "rebaseMerge" } as const;
+const mergeHints = { merge: "mergeHint", squash: "squashHint", rebase: "rebaseHint" } as const;
+type MergeMethod = keyof typeof mergeLabels;
 type DiffSummary = {
+  merge_method?: MergeMethod;
   path_approvals?: {
     invalid?: boolean;
     error?: string;
@@ -2567,11 +2568,13 @@ function RepositoryPage({
           )}
         </div>
       ) : tab === "issues" ? (
-        <IssuesPage api={api} owner={owner} name={name} />
-      ) : tab === "commits" ? (
-        <RepositoryCommits api={api} owner={owner} name={name} defaultBranch={repo.default_branch} />
-      ) : tab === "branches" ? (
-        <RepositoryBranches api={api} owner={owner} name={name} />
+        <PageBoundary key={repo.id} inline>
+          <IssuesPage api={api} owner={owner} name={name} />
+        </PageBoundary>
+      ) : tab === "commits" || tab === "branches" ? (
+        <PageBoundary key={`${repo.id}:${tab}`} inline>
+          <RepoRefs api={api} repo={repo} pulls={data.pullRequests} history={tab === "commits"} />
+        </PageBoundary>
       ) : (
         <RepoCode
           repo={repo}
@@ -2734,6 +2737,7 @@ function RepoCode({
   const [currentPath, setCurrentPath] = useState("");
   const [entries, setEntries] = useState<TreeEntry[]>([]);
   const [branchItems, setBranchItems] = useState<BranchSummary[]>([]);
+  const [initialBranch, setInitialBranch] = useState<string | null>(null);
   const [file, setFile] = useState<import("./RepoFile").SourceFile | null>(null);
   const [adding, setAdding] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -2746,6 +2750,8 @@ function RepoCode({
   const pendingFile = useRef<AbortController | null>(null);
   const repositoryUrl = "/api/v1/repositories/" + encodeURIComponent(owner) + "/" + encodeURIComponent(name);
   const protectedRef = refName === defaultRef || refName === "main" || refName.startsWith("agent/");
+  const initial = !loading && !error && !head && initialBranch === refName && refName === defaultRef;
+  const canAdd = repo.can_push && (!!head || initial);
   const author = data.identity?.user.username ?? "api";
   useEffect(() => {
     const controller = new AbortController();
@@ -2755,15 +2761,17 @@ function RepoCode({
     setEntries([]);
     setHead("");
     void (async () => {
-      const { items } = await api<{ items: BranchSummary[] }>(repositoryUrl + "/branches", { signal });
+      const { items, initial_branch } = await api<{ items: BranchSummary[]; initial_branch: string | null }>(
+        repositoryUrl + "/branches",
+        { signal },
+      );
       if (signal.aborted) return;
       setBranchItems(items);
+      setInitialBranch(initial_branch);
       const branch = items.find((b) => b.name === refName);
       if (!branch) {
-        if (items.length) {
-          setRefName(items[0].name);
-          setCurrentPath("");
-        }
+        setRefName(items[0]?.name ?? defaultRef);
+        setCurrentPath("");
         return;
       }
       const tree = await api<{ items: TreeEntry[] }>(
@@ -2785,7 +2793,7 @@ function RepoCode({
       controller.abort();
       pendingFile.current?.abort();
     };
-  }, [api, repositoryUrl, refName, currentPath, reload]);
+  }, [api, repositoryUrl, refName, defaultRef, currentPath, reload]);
   function goToPath(path: string) {
     if (editing) return false;
     pendingFile.current?.abort();
@@ -2855,9 +2863,9 @@ function RepoCode({
                   {tr("codeSearch")}
                 </button>
               )}
-              {head && repo.can_push && (
+              {canAdd && (
                 <button
-                  className="j-btn j-btn-sm max-[820px]:min-h-11"
+                  className={`j-btn j-btn-sm max-[820px]:min-h-11 ${initial ? "j-btn-primary" : ""}`}
                   aria-haspopup="dialog"
                   onClick={() => {
                     pendingFile.current?.abort();
@@ -2868,7 +2876,7 @@ function RepoCode({
                   {tr("newFile")}
                 </button>
               )}
-              {adding && head && repo.can_push && (
+              {adding && canAdd && (
                 <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
                   <NewFile
                     key={head}
@@ -2965,8 +2973,14 @@ function RepoCode({
                 ))
               ) : (
                 <Empty
-                  title={error ? tr("cannotReadFileTree") : head ? tr("emptyDirectory") : tr("noCommitsYet")}
-                  detail={!head && !error && repo.can_push ? tr("useTheCloneUrlAboveToPush") : undefined}
+                  title={
+                    error
+                      ? tr("cannotReadFileTree")
+                      : head
+                        ? tr("emptyDirectory")
+                        : tr(initial ? "noCommitsYet" : "noBranches")
+                  }
+                  detail={initial && canAdd ? tr("useTheCloneUrlAboveToPush", refName) : undefined}
                 />
               )}
             </div>
@@ -3037,125 +3051,6 @@ function RepoCode({
   );
 }
 
-function RepositoryCommits({
-  api,
-  owner,
-  name,
-  defaultBranch,
-}: {
-  defaultBranch: string;
-  api: <T>(path: string, init?: RequestInit) => Promise<T>;
-  owner: string;
-  name: string;
-}) {
-  const { tr, time } = useLanguage();
-  const [refName, setRefName] = useState(defaultBranch);
-  const [branches, setBranches] = useState<BranchSummary[]>([]);
-  const [items, setItems] = useState<CommitSummary[]>([]);
-  const [error, setError] = useFeedback();
-  const base = `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
-  useEffect(() => {
-    void api<{ items: BranchSummary[] }>(`${base}/branches`)
-      .then((result) => {
-        setBranches(result.items);
-        if (result.items[0] && !result.items.some((b) => b.name === defaultBranch)) setRefName(result.items[0].name);
-      })
-      .catch((reason) => setError(asError(reason)));
-  }, [api, base, defaultBranch]);
-  useEffect(() => {
-    if (!branches.length) return;
-    const controller = new AbortController();
-    setError(null);
-    setItems([]);
-    void api<{ items: CommitSummary[] }>(`${base}/commits?ref_name=${encodeURIComponent(refName)}`, {
-      signal: controller.signal,
-    })
-      .then((result) => {
-        if (!controller.signal.aborted) setItems(result.items);
-      })
-      .catch((reason) => {
-        if (controller.signal.aborted) return;
-        setItems([]);
-        setError(asError(reason));
-      });
-    return () => controller.abort();
-  }, [api, base, refName, branches]);
-  return (
-    <>
-      <div className="mb-3 flex items-center gap-3">
-        <select className="j-input max-w-[220px]" value={refName} onChange={(event) => setRefName(event.target.value)}>
-          {branches.length ? (
-            branches.map((branch) => <option key={branch.name}>{branch.name}</option>)
-          ) : (
-            <option>{defaultBranch}</option>
-          )}
-        </select>
-        <span className="text-xs text-[var(--muted)]">{tr("viewCommitHistoryByBranch")}</span>
-      </div>
-      <div className="j-card">
-        {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
-        {items.length ? (
-          items.map((item) => (
-            <div
-              className="border-b px-[18px] py-3 last:border-0"
-              style={{ borderColor: "var(--line2)" }}
-              key={item.id}
-            >
-              <b className="block text-sm">{item.subject}</b>
-              <small className="font-mono text-xs text-[var(--muted)]">
-                {item.id.slice(0, 12)} · {item.author_name} &lt;
-                {item.author_email}&gt; · {time(item.authored_at)}
-              </small>
-            </div>
-          ))
-        ) : (
-          <Empty title={tr("noCommits")} detail={tr("historyWillAppearAfterYouPushCommits")} />
-        )}
-      </div>
-    </>
-  );
-}
-function RepositoryBranches({
-  api,
-  owner,
-  name,
-}: {
-  api: <T>(path: string, init?: RequestInit) => Promise<T>;
-  owner: string;
-  name: string;
-}) {
-  const { tr } = useLanguage();
-  const [items, setItems] = useState<BranchSummary[]>([]);
-  const [error, setError] = useFeedback();
-  useEffect(() => {
-    void api<{ items: BranchSummary[] }>(
-      `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/branches`,
-    )
-      .then((result) => setItems(result.items))
-      .catch((reason) => setError(asError(reason)));
-  }, [api, owner, name]);
-  if (error) return <Empty title={tr("cannotLoadBranches")} detail={error} />;
-  return (
-    <div className="j-card">
-      {items.length ? (
-        items.map((item) => (
-          <div
-            className="flex items-center gap-3 border-b px-[18px] py-3 last:border-0"
-            style={{ borderColor: "var(--line2)" }}
-            key={item.name}
-          >
-            <Icon name="branch" size={16} />
-            <b className="min-w-0 flex-1 break-all">{item.name}</b>
-            <span className="font-mono text-xs text-[var(--muted)]">{item.object_id.slice(0, 12)}</span>
-          </div>
-        ))
-      ) : (
-        <Empty title={tr("noBranches")} detail={tr("branchesWillAppearAfterYouPushCommits")} />
-      )}
-    </div>
-  );
-}
-
 function PullRequestList({ data, owner, name }: { data: DataState; owner: string; name: string }) {
   const { tr, time } = useLanguage();
   const items = data.pullRequests.filter((pr) => pr.repository_owner === owner && pr.repository_name === name);
@@ -3191,297 +3086,6 @@ function PullRequestList({ data, owner, name }: { data: DataState; owner: string
     </div>
   );
 }
-function IssuesPage({
-  api,
-  owner,
-  name,
-}: {
-  api: <T>(path: string, init?: RequestInit) => Promise<T>;
-  owner: string;
-  name: string;
-}) {
-  const { tr, time } = useLanguage();
-  const [items, setItems] = useState<Issue[]>([]);
-  const [selected, setSelected] = useState<Issue | null>(null);
-  const [comments, setComments] = useState<IssueComment[]>([]);
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const [comment, setComment] = useState("");
-  const [open, setOpen] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [draftTitle, setDraftTitle] = useState("");
-  const [draftBody, setDraftBody] = useState("");
-  const commentsVersion = useRef(0);
-  const [error, setError] = useFeedback();
-  const base = `/api/v1/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues`;
-  const load = useCallback(() => {
-    setError(null);
-    void api<{ items: Issue[] }>(base)
-      .then((result) => setItems(result.items))
-      .catch((reason) => setError(asError(reason)));
-  }, [api, base]);
-  const loadComments = useCallback(
-    (issue: Issue) => {
-      const version = ++commentsVersion.current;
-      setComments([]);
-      setComment("");
-      setEditing(false);
-      setSelected(issue);
-      setTitle(issue.title);
-      setBody(issue.body);
-      void api<{ items: IssueComment[] }>(`/api/v1/issues/${encodeURIComponent(issue.id)}/comments`)
-        .then((result) => {
-          if (version === commentsVersion.current) setComments(result.items);
-        })
-        .catch((reason) => {
-          if (version === commentsVersion.current) setError(asError(reason));
-        });
-    },
-    [api],
-  );
-  useEffect(() => {
-    load();
-  }, [load]);
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    try {
-      const issued = await api<Issue>(base, {
-        method: "POST",
-        body: JSON.stringify({ title: draftTitle, body: draftBody }),
-      });
-      setDraftTitle("");
-      setDraftBody("");
-      loadComments(issued);
-      setOpen(false);
-      load();
-    } catch (reason) {
-      setError(asError(reason));
-    }
-  };
-  const saveIssue = async () => {
-    if (!selected) return;
-    try {
-      const updated = await api<Issue>(`/api/v1/issues/${encodeURIComponent(selected.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ title, body, state: selected.state }),
-      });
-      setSelected(updated);
-      setEditing(false);
-      load();
-    } catch (reason) {
-      setError(asError(reason));
-    }
-  };
-  const toggleState = async () => {
-    if (!selected) return;
-    try {
-      const updated = await api<Issue>(`/api/v1/issues/${encodeURIComponent(selected.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          title: selected.title,
-          body: selected.body,
-          state: selected.state === "open" ? "closed" : "open",
-        }),
-      });
-      setSelected(updated);
-      load();
-    } catch (reason) {
-      setError(asError(reason));
-    }
-  };
-  const submitComment = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!selected || !comment.trim()) return;
-    try {
-      await api<IssueComment>(`/api/v1/issues/${encodeURIComponent(selected.id)}/comments`, {
-        method: "POST",
-        body: JSON.stringify({ body: comment }),
-      });
-      setComment("");
-      loadComments(selected);
-    } catch (reason) {
-      setError(asError(reason));
-    }
-  };
-  return (
-    <>
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <div className="text-sm text-[var(--muted)]">
-          {tr("issuesHeading")} {items.length} {tr("totalSuffix")}
-        </div>
-        <button
-          className="j-btn j-btn-primary j-btn-sm"
-          onClick={() => {
-            setError(null);
-            setOpen(true);
-          }}
-        >
-          <Icon name="plus" size={15} />
-          {tr("newIssue")}
-        </button>
-      </div>
-      <div className="grid grid-cols-[minmax(0,1fr)_minmax(320px,0.9fr)] gap-4 max-[900px]:grid-cols-1">
-        <div className="j-card overflow-hidden">
-          {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
-          {items.length ? (
-            items.map((issue) => (
-              <button
-                className={`block w-full border-b px-[18px] py-4 text-left last:border-0 hover:bg-[var(--bg2)] ${selected?.id === issue.id ? "bg-[var(--brand-soft)]" : ""}`}
-                style={{ borderColor: "var(--line2)" }}
-                key={issue.id}
-                onClick={() => loadComments(issue)}
-              >
-                <div className="flex items-center gap-2">
-                  <Chip value={issue.state} />
-                  <b className="min-w-0 break-words">
-                    {issue.original_number && `#${issue.original_number} · `}
-                    {issue.title}
-                  </b>
-                  <span className="ml-auto text-xs text-[var(--muted)]">{time(issue.created_at)}</span>
-                </div>
-                <p className="mt-2 line-clamp-2 text-sm text-[var(--muted)]">{issue.body || tr("noDescription")}</p>
-                <small className="mt-2 block text-xs text-[var(--faint)]">
-                  {tr("issueAuthor", attribution(issue, tr))}
-                </small>
-              </button>
-            ))
-          ) : (
-            <Empty title={tr("noIssues")} detail={tr("trackBugsRequestsOrContextForAgent")} />
-          )}
-        </div>
-        {selected && (
-          <div className="j-card overflow-hidden">
-            <div
-              className="flex items-center justify-between border-b px-[18px] py-4"
-              style={{ borderColor: "var(--line2)" }}
-            >
-              <div>
-                <Chip value={selected.state} />
-                <small className="ml-2 text-xs text-[var(--muted)]">{time(selected.updated_at)}</small>
-              </div>
-              {selected.source_provider ? (
-                <a className="j-btn j-btn-sm" href={selected.source_url} target="_blank" rel="noreferrer">
-                  {tr("viewOriginal")}
-                </a>
-              ) : (
-                <div className="flex gap-2">
-                  <button className="j-btn j-btn-sm" onClick={() => setEditing((value) => !value)}>
-                    {editing ? tr("cancelEdit") : tr("edit")}
-                  </button>
-                  <button className="j-btn j-btn-sm" onClick={toggleState}>
-                    {selected.state === "open" ? tr("closeIssue") : tr("reopen")}
-                  </button>
-                </div>
-              )}
-            </div>
-            <div className="space-y-3 p-[18px]">
-              <h2 className="text-lg font-bold">
-                {editing ? (
-                  <input className="j-input" value={title} onChange={(event) => setTitle(event.target.value)} />
-                ) : (
-                  selected.title
-                )}
-              </h2>
-              {editing ? (
-                <textarea
-                  className="j-input min-h-28 py-2"
-                  value={body}
-                  onChange={(event) => setBody(event.target.value)}
-                />
-              ) : (
-                <p className="whitespace-pre-wrap text-sm text-[var(--muted)]">
-                  {selected.body || tr("noDescription")}
-                </p>
-              )}
-              {editing && (
-                <button className="j-btn j-btn-primary j-btn-sm" onClick={saveIssue}>
-                  {tr("saveChanges")}
-                </button>
-              )}
-              <div className="border-t pt-3" style={{ borderColor: "var(--line2)" }}>
-                <h3 className="text-sm font-semibold">
-                  {tr("comments")} {comments.length}
-                </h3>
-                {comments.map((item) => (
-                  <div className="mt-2 rounded-lg bg-[var(--bg2)] p-3 text-sm" key={item.id}>
-                    <b>{attribution(item, tr)}</b>
-                    <small className="ml-2 text-xs text-[var(--muted)]">{time(item.created_at)}</small>
-                    <p className="mt-1 whitespace-pre-wrap text-[var(--muted)]">{item.body}</p>
-                  </div>
-                ))}
-                <form className="mt-3 flex gap-2" onSubmit={submitComment}>
-                  <input
-                    className="j-input"
-                    value={comment}
-                    onChange={(event) => setComment(event.target.value)}
-                    placeholder={tr("writeAComment")}
-                  />
-                  <button className="j-btn j-btn-sm" type="submit">
-                    {tr("send")}
-                  </button>
-                </form>
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-      {open && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
-          <form
-            role="dialog"
-            aria-label={tr("newIssue")}
-            className="j-card max-h-[90dvh] w-full max-w-[560px] overflow-auto"
-            onSubmit={submit}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") setOpen(false);
-            }}
-          >
-            <div
-              className="flex items-center justify-between border-b px-6 py-[18px]"
-              style={{ borderColor: "var(--line2)" }}
-            >
-              <h2 className="text-[17px] font-bold">{tr("newIssue")}</h2>
-              <button type="button" className="text-xl text-[var(--muted)]" onClick={() => setOpen(false)}>
-                ×
-              </button>
-            </div>
-            <div className="space-y-4 p-6">
-              {error && (
-                <p role="alert" className="text-sm text-[var(--bad)]">
-                  {error}
-                </p>
-              )}
-              <Field label={tr("title")}>
-                <input
-                  className="j-input"
-                  required
-                  value={draftTitle}
-                  onChange={(event) => setDraftTitle(event.target.value)}
-                  autoFocus
-                />
-              </Field>
-              <Field label={tr("description")}>
-                <textarea
-                  className="j-input min-h-32 py-2"
-                  value={draftBody}
-                  onChange={(event) => setDraftBody(event.target.value)}
-                />
-              </Field>
-            </div>
-            <div className="flex justify-end gap-2 border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
-              <button type="button" className="j-btn" onClick={() => setOpen(false)}>
-                {tr("cancel")}
-              </button>
-              <button className="j-btn j-btn-primary" type="submit">
-                {tr("create")}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-    </>
-  );
-}
 function PullRequestPage({
   detail,
   admin,
@@ -3495,8 +3099,8 @@ function PullRequestPage({
   admin: boolean;
   username?: string;
   reload: (id: string) => Promise<void>;
-  onReview: (id: string, decision: string, body: string, revision: DiffSummary, anchor?: Anchor) => Promise<void>;
-  onMerge: (id: string) => Promise<void>;
+  onReview: (pr: PullRequest, decision: string, body: string, revision: DiffSummary, anchor?: Anchor) => Promise<void>;
+  onMerge: (pr: PullRequest, diff: DiffSummary, method: MergeMethod) => Promise<void>;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
 }) {
   const { tr, term, diagnostic } = useLanguage();
@@ -3505,10 +3109,12 @@ function PullRequestPage({
   const [diffError, setDiffError] = useFeedback();
   const [jump, setJump] = useState<Anchor>();
   const [editing, setEditing] = useState(false);
+  const [changing, setChanging] = useState(false);
   const pullRequestId = detail?.pullRequest.source_provider ? undefined : detail?.pullRequest.id;
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const [comment, setComment] = useState("");
+  const [method, setMethod] = useState<MergeMethod>("merge");
   const pool = detail?.pool;
   const auto = !!pool?.run_id;
   const candidate = pool?.candidate;
@@ -3542,6 +3148,7 @@ function PullRequestPage({
     pullRequestId,
     revision,
     open,
+    detail?.pullRequest.edit_revision,
     candidate?.source_oid,
     candidate?.target_oid,
     candidate?.awaiting_signatures,
@@ -3552,21 +3159,26 @@ function PullRequestPage({
   if (pr.source_provider) return <HistoricalPull api={api} pr={pr} key={pr.id} />;
   const publication = pr.publication;
   const runLink = publication && `#/run/${encodeURIComponent(publication.run_id)}`;
-  const current = (r: Review) => !!diff && r.source_oid === diff.source_oid && r.target_oid === diff.target_oid;
+  const current = (r: Review) =>
+    !!diff &&
+    r.edit_revision === pr.edit_revision &&
+    r.source_oid === diff.source_oid &&
+    r.target_oid === diff.target_oid;
   const gate = diff?.path_approvals;
   const requirements = gate?.items ?? [];
   const pending = requirements.filter((r) => !r.approved);
   const signatureOnly = auto || pending.some((r) => r.username !== username);
+  const chooseMethod = !signatureOnly && !publication && !pr.source_branch.startsWith("agent/");
   const canSign = pending.some((r) => r.username === username);
   const decide = async (decision: string, command?: string) => {
-    if (!diff || busy || editing) return;
+    if (!diff || busy || editing || changing) return;
     setBusy(true);
     try {
       setDiffError(null);
-      await onReview(pr.id, decision, command ?? comment, diff);
+      await onReview(pr, decision, command ?? comment, diff);
       if (!command) setComment("");
       if (decision === "approve") {
-        if (!signatureOnly) await onMerge(pr.id);
+        if (!signatureOnly) await onMerge(pr, diff, chooseMethod ? method : "merge");
         else refresh((n) => n + 1);
       }
     } catch (error) {
@@ -3617,6 +3229,21 @@ function PullRequestPage({
       {!publication && pr.body && (
         <p className="mb-4 whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{pr.body}</p>
       )}
+      {!publication &&
+        !auto &&
+        !pr.source_branch.startsWith("agent/") &&
+        (changing || open || pr.state === "closed") && (
+          <PageBoundary inline>
+            <PullRequestActions
+              api={api}
+              pr={pr}
+              reload={reload}
+              locked={busy || editing || !!comment}
+              setBusy={setBusy}
+              setChanging={setChanging}
+            />
+          </PageBoundary>
+        )}
       {detail.refreshError && (
         <p role="alert" className="mb-3 text-sm text-[var(--warn)]">
           {tr("refreshFailedShowingPreviousStatus")}
@@ -3660,14 +3287,14 @@ function PullRequestPage({
               diff={diff}
               reviews={reviews.filter(current)}
               jump={jump}
-              busy={busy}
+              busy={busy || changing}
               onEditing={setEditing}
               send={
                 open
                   ? async (anchor, body) => {
                       setBusy(true);
                       try {
-                        await onReview(pr.id, "comment", body, diff, anchor);
+                        await onReview(pr, "comment", body, diff, anchor);
                       } finally {
                         setBusy(false);
                       }
@@ -3692,7 +3319,7 @@ function PullRequestPage({
               )}
               {diff?.merge_oid && (
                 <p title={diff.merge_oid}>
-                  {tr("mergeCommit")} <code>{shortId(diff.merge_oid)}</code>
+                  {tr(mergeLabels[diff.merge_method ?? "merge"])} <code>{shortId(diff.merge_oid)}</code>
                 </p>
               )}
               {gate?.invalid && (
@@ -3784,12 +3411,13 @@ function PullRequestPage({
           {(diff || (diffError && open && !pr.source_branch.startsWith("agent/") && pullRequestId)) && (
             <Suspense fallback={<p className="j-muted p-4 text-sm">{tr("loadingDetails")}</p>}>
               <RepositoryChecks
-                key={`${pr.id}:${diff?.source_oid}:${diff?.target_oid}:${pr.state}`}
+                key={`${pr.id}:${diff?.source_oid}:${diff?.target_oid}:${pr.state}:${pr.edit_revision}`}
                 api={api}
                 id={pr.id}
+                editRevision={pr.edit_revision}
                 source={diff?.source_oid ?? ""}
                 target={diff?.target_oid ?? ""}
-                locked={busy || editing}
+                locked={busy || editing || changing}
                 refreshDiff={() => {
                   void reload(pr.id);
                   refresh((n) => n + 1);
@@ -3823,11 +3451,31 @@ function PullRequestPage({
               <textarea
                 className="j-input min-h-24 py-2 text-sm"
                 aria-label={tr("reviews")}
+                disabled={changing || busy}
                 placeholder={tr("writeAReview")}
                 value={comment}
                 onChange={(event) => setComment(event.target.value)}
               />
-              <fieldset disabled={editing} className="j-review-actions flex min-w-0 gap-2">
+              {chooseMethod && (
+                <label className="grid min-w-0 gap-1 text-[13px]">
+                  {tr("mergeMethod")}
+                  <select
+                    className="j-input"
+                    aria-label={tr("mergeMethod")}
+                    value={method}
+                    disabled={editing || changing || busy || !diff}
+                    onChange={(e) => setMethod(e.target.value as MergeMethod)}
+                  >
+                    {Object.entries(mergeLabels).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {tr(label)}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-xs text-[var(--muted)]">{tr(mergeHints[method])}</span>
+                </label>
+              )}
+              <fieldset disabled={editing || changing} className="j-review-actions flex min-w-0 gap-2">
                 <button
                   className="j-btn j-btn-danger flex-1"
                   disabled={!diff || busy}
@@ -5886,7 +5534,7 @@ function Application() {
     }
   };
   const review = async (
-    id: string,
+    { id, edit_revision }: PullRequest,
     decision: string,
     body: string,
     { source_oid, target_oid }: DiffSummary,
@@ -5894,12 +5542,19 @@ function Application() {
   ) => {
     await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/reviews`, {
       method: "POST",
-      body: JSON.stringify({ source_oid, target_oid, decision, body, anchor }),
+      body: JSON.stringify({ source_oid, target_oid, decision, body, anchor, expected_revision: edit_revision }),
     });
     await loadPr(id);
   };
-  const merge = async (id: string) => {
-    await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/merge`, { method: "POST", body: "{}" });
+  const merge = async (
+    { id, edit_revision }: PullRequest,
+    { source_oid, target_oid }: DiffSummary,
+    method: MergeMethod,
+  ) => {
+    await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/merge`, {
+      method: "POST",
+      body: JSON.stringify({ expected_revision: edit_revision, source_oid, target_oid, method }),
+    });
     await load();
     await loadPr(id);
   };

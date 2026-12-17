@@ -338,6 +338,26 @@ In **Administration → Organizations**, a signed-in human superadmin can create
 
 Select **Remove** to end membership. Signed-in users keep baseline read access to public and internal repositories. Existing Git tokens stay scoped to their repository and are checked against current permissions; restoring access can make an unexpired token usable again. Revoke the token separately if needed. After a conflict or a lost response, refresh the roster and check the current role before retrying.
 
+## First commit in the browser
+
+In an empty repository, choose **New file** on the Code page, enter a path
+such as `README.md` and write the content. Add other files if needed, enter
+a commit message and choose **Create first commit**. This creates the default
+branch and protects it from subsequent direct edits. An empty file is valid.
+If another user starts a push or initializes the repository, copy any drafts
+before refreshing. Check the new branch before trying again. You can also
+initialize the default branch by pushing with Git.
+
+## Branches and tags
+
+Open **Repository → Branches** to filter branches by name or switch to **Tags**.
+The short object ID copies the full ID. On an annotated tag this is the tag
+object itself. **Commits** expands the history of the target commit shown when
+the list was loaded. Tree and file tags have no commit history. A lightweight
+tag has no creation timestamp; the date shown is its target's commit date.
+Refresh after a branch or tag is moved or deleted. History is available only
+while a direct branch or tag still reaches that commit.
+
 ## Repository members
 
 Open **Repository → Settings → Repository members**. Enter an existing member's exact username, select a role and confirm the repository and account. Personal owners and instance superadmins may grant administrator access. A repository administrator can manage other members' read and write access, but cannot change administrators, grant instance privileges, or access project models and deployments through this role.
@@ -471,7 +491,8 @@ below the reserve; HTTP fetch negotiations over 64 KiB need scratch space.
 Internal Git writes require an additional 1 MiB above the reserve for metadata,
 plus the supplied file content for edits, checkpoints and workspace returns.
 Creation checks the nearest existing parent before `git init`. The editor,
-checkpoint, agent and merge paths check again before publishing refs. A late
+checkpoint, workspace return, agent and merge paths check again while Git
+holds the prepared transaction's ref locks. A late
 refusal can leave unreachable objects for normal Git maintenance. These checks
 do not bound the size of a merge tree. Under pressure, automatic merge
 candidates wait; opening a PR still returns the diff but skips `merge-tree`
@@ -1165,18 +1186,49 @@ with its intent, receipt and both Git histories. Restore a consistent backup
 if necessary. Never delete intents, move refs or fabricate receipts to bypass
 reconciliation. This protocol cannot reconstruct pre-upgrade interruptions.
 
+## Ordinary pull request changes
+
+Open an ordinary local pull request as the personal repository owner or a
+superadmin. Choose **Edit pull request** to replace the title and description.
+Saving requires fresh reviews, including all required path signatures. If
+someone else saved first, copy your draft before cancelling and comparing
+with the new version. A page reload discards the draft.
+
+**Close pull request** keeps both branches, review history and queued jobs.
+It stops the automatic check subscription. After **Reopen pull request**,
+subscribe again if needed. Check results still refer to the Git commits they
+tested. A new review is required even if both branches are unchanged.
+Imported, Agent-managed, merged and currently merging requests cannot be
+changed this way. Audit events `pull_request.edited`, `pull_request.closed`
+and `pull_request.reopened` identify the actor and revision; they do not
+contain the replaced title or body.
+
+When you can approve and merge an ordinary request, choose **Merge method**
+above the approval buttons. **Merge commit** preserves both histories.
+**Squash and merge** uses the PR title for one new commit. **Rebase and merge**
+keeps the individual authors and messages on a linear history. Check the
+[replay limits](API.md#merge-methods) if an intermediate commit conflicts or
+changes paths outside the final diff. Review and merge are separate requests:
+an approval can succeed even when the merge fails. Refresh before retrying.
+
 ## Interrupted PR merges
 
 Before publication, Jewel saves a `merge_intents` row in SQLite. Each attempt
 has a private `refs/jewel/merges/<attempt>` receipt. The publishing Git
 transaction verifies the source and advances both the target and the receipt
 from the old target to the prepared merge. Successful receipts remain in the
-bare repository. Back up the database and repositories together.
+bare repository. Squash and rebase also create a private
+`refs/jewel/reviewed/<method>/<attempt>` pointing at the reviewed source in
+that transaction. Keep this ref even after deleting the source branch; the
+new history may not otherwise retain the original commits. Back up the
+database and repositories together. Resolve pending attempts before downgrading.
 
 `serve` reconciles pending attempts before accepting traffic or starting
 schedulers. The merge scheduler also checks attempts at least 30 seconds old.
 Recovery never repeats a branch update. It verifies the receipt, ordered
-parents, tree and reachability from the target, then commits the PR, Run
+parents, tree and reachability from the target. For linear methods it also
+checks the reviewed source pin; for rebase it compares both chains, including
+the original authors and messages. It then commits the PR, Run
 events, audit and any bound deployment together. An unpublished attempt is
 retired with `pull_request.merge_aborted`; the PR stays open. A temporary
 error during merge can therefore precede a successful recorded merge. Check

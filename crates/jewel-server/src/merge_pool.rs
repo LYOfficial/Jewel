@@ -203,7 +203,7 @@ async fn advance(store: &Store, c: &Candidate) -> Result<()> {
         };
         let result = store
             .prepare_checked(
-                &pr.id,
+                (&pr.id, pr.edit_revision, None),
                 &c.source_oid,
                 &c.target_oid,
                 Some(&tree),
@@ -236,6 +236,7 @@ pub(super) fn prepare(
 ) -> Result<jewel_store::PreparedMerge, StoreError> {
     data_disk::journal(dir)?;
     Ok(jewel_store::PreparedMerge {
+        method: MergeMethod::Merge,
         tree_oid: tree.into(),
         merge_oid: jewel_git::prepare_merge(dir, source, target, tree, title).map_err(git_error)?,
     })
@@ -244,7 +245,7 @@ pub(super) fn prepare(
 fn inspect(dir: &FsPath, m: &jewel_store::MergeIntent) -> Result<bool, StoreError> {
     jewel_git::reconcile_merge(
         dir,
-        &m.attempt,
+        (&m.attempt, m.method),
         &m.target_branch,
         &m.merge_oid,
         &m.tree_oid,
@@ -268,14 +269,19 @@ pub(super) async fn publish(store: &Store, attempt: &str) -> Result<(), StoreErr
             jewel_git::arm_merge(&dir, attempt, &m.target_oid).map_err(git_error)?;
             match jewel_git::publish_merge(
                 &dir,
-                &m.source_branch,
-                &m.target_branch,
+                (&m.source_branch, &m.target_branch),
                 &m.source_oid,
                 &m.target_oid,
                 &m.merge_oid,
-                Some(attempt),
+                Some((attempt, m.method)),
+                data_disk::publish,
             ) {
                 Ok(()) => Ok(true),
+                Err(GitError::StorageFull) => {
+                    let observed = inspect(&dir, m)?;
+                    full = !observed;
+                    Ok(observed)
+                }
                 Err(_) => inspect(&dir, m),
             }
         })

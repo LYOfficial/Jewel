@@ -20,6 +20,7 @@ type Watch = {
   target_oid: string | null;
 };
 type Preview = {
+  edit_revision: number;
   watch?: Watch | null;
   source_oid: string;
   target_oid: string;
@@ -30,7 +31,15 @@ type Preview = {
   workflows: Workflow[];
   items: Check[];
 };
-type Props = { api: Api; id: string; source: string; target: string; locked: boolean; refreshDiff: () => void };
+type Props = {
+  api: Api;
+  id: string;
+  editRevision: number;
+  source: string;
+  target: string;
+  locked: boolean;
+  refreshDiff: () => void;
+};
 
 const active = (job: Check) => job.state === "queued" || job.state === "running";
 
@@ -53,7 +62,7 @@ function Instance({ name }: { name: string }) {
 
 // The parent remounts this card for every new revision pair. Refresh checks
 // independently so a long-running job cannot discard a review draft.
-export default function RepositoryChecks({ api, id, source, target, locked, refreshDiff }: Props) {
+export default function RepositoryChecks({ api, id, editRevision, source, target, locked, refreshDiff }: Props) {
   const { tr, term } = useLanguage();
   const url = `/api/v1/pull-requests/${encodeURIComponent(id)}/checks`;
   const [preview, setPreview] = useState<Preview>();
@@ -68,7 +77,9 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
   const run = manual ? preview.runs?.find((r) => r.id === selected) : undefined;
   const [loading, setLoading] = useState(true);
   const reading = useRef<AbortController | null>(null);
-  const stale = preview && (preview.source_oid !== source || preview.target_oid !== target);
+  const stale =
+    preview &&
+    (preview.source_oid !== source || preview.target_oid !== target || preview.edit_revision !== editRevision);
   const watch = preview ? preview.watch : fallback;
 
   useEffect(() => {
@@ -96,7 +107,8 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
         });
         if (controller.signal.aborted) return;
-        const same = result.source_oid === source && result.target_oid === target;
+        const same =
+          result.source_oid === source && result.target_oid === target && result.edit_revision === editRevision;
         current =
           current && same && result.dispatch !== "closed"
             ? {
@@ -143,7 +155,7 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [api, url, revision, pending, source, target]);
+  }, [api, url, revision, pending, source, target, editRevision]);
 
   async function start(path: string, subscribe = false) {
     if (
@@ -162,7 +174,13 @@ export default function RepositoryChecks({ api, id, source, target, locked, refr
     try {
       await api(subscribe ? `${url}/watch` : url, {
         method: "POST",
-        body: JSON.stringify({ path, source_oid: source, target_oid: target, run_id: run?.id }),
+        body: JSON.stringify({
+          path,
+          source_oid: source,
+          target_oid: target,
+          run_id: run?.id,
+          expected_revision: editRevision || undefined,
+        }),
         signal: AbortSignal.timeout(30000),
       });
     } catch (e) {

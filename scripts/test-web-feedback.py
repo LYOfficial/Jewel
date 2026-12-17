@@ -411,6 +411,7 @@ def check_administration(page, directory, admin):
     page.get_by_role('button', name=m['probeStart'], exact=True).click()
     expect(page.get_by_text(m['tooManyTestsTryAgainInSeconds'])).to_be_visible()
     for locale, capability, label in [('en', 'streaming', 'probeStream'), ('zh-TW', 'parallel', 'probeParallel'),
+                                      ('zh-CN', 'reasoning', 'probeReasoning'),
                                       ('zh-CN', 'vision', 'probeVision')]:
         picker.select_option(locale)
         t = messages[locale]
@@ -428,11 +429,31 @@ def check_administration(page, directory, admin):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         choices.select_option('tools')
         expect(passed).to_have_count(0)
+    for locale in ['en', 'zh-TW', 'zh-CN']:
+        picker.select_option(locale)
+        t = messages[locale]
+        choices = page.get_by_role('combobox', name=t['probeCapability'])
+        choices.select_option('context')
+        expect(page.get_by_text(t['probeContextHint'])).to_be_visible()
+        for limits in [dict(context_tokens=131072, input_tokens=120000), dict(input_tokens=120000), {},
+                       dict(input_tokens=120000, context_tokens=8192)]:
+            page.route(probe, lambda r: pending.append(r), times=1)
+            with page.expect_request(probe) as req:
+                page.get_by_role('button', name=t['probeStart'], exact=True).click()
+            assert req.value.post_data_json == {'capability': 'context'}
+            pending.pop().fulfill(json=dict(capability='context', result='context', limits=limits, elapsed_ms=40))
+            valid = limits and limits.get('context_tokens', 131072) >= 120000
+            expect(page.get_by_text(t['probeAdvertised' if valid else 'probeUnconfirmed'], exact=True)).to_be_visible()
+            expect(page.get_by_text(t['probeTotalTokens'].format('131,072'))).to_have_count(int('context_tokens' in limits and valid))
+            expect(page.get_by_text(t['probeInputTokens'].format('120,000'))).to_have_count(int(bool(valid)))
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        choices.select_option('tools')
+        expect(page.get_by_text(t['probeUnconfirmed'])).to_have_count(0)
     page.route(probe, lambda r: r.fulfill(json=dict(result='tool_call', elapsed_ms=1)), times=1)
     choices.select_option('vision')
     page.get_by_role('button', name=m['probeStart'], exact=True).click()
     expect(page.get_by_text(m['probeUnconfirmed'])).to_be_visible()
-    print('Capability selection: three locales, pending lock, cooldown, stale report and mismatched receipt OK')
+    print('Capability selection: three locales, reasoning, total vs input limits, pending lock, cooldown and invalid receipts OK')
     print('Admin: three locales, audit pagination, timeout recovery, revoked view, empty and 30 selectable days OK')
     path = f'models/{model}/budget'
     endpoint = base + '/api/v1/' + path

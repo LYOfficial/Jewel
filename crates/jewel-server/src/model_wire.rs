@@ -13,28 +13,27 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
-pub(super) fn outbound(
-    profile: &jewel_store::ModelProfileRecord,
-    key: &str,
-    body: &Value,
-) -> Result<reqwest::RequestBuilder, reqwest::Error> {
-    let client = reqwest::Client::builder()
+fn client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .timeout(std::time::Duration::from_secs(120))
-        .build()?;
-    let base = profile
+        .build()
+}
+
+fn base(profile: &jewel_store::ModelProfileRecord) -> &str {
+    profile
         .base_url
         .trim()
         .trim_end_matches('/')
-        .trim_end_matches("/v1");
-    let anthropic = profile.protocol == "anthropic";
-    let route = if anthropic {
-        "messages"
-    } else {
-        "chat/completions"
-    };
-    let mut request = client.post(format!("{base}/v1/{route}")).json(body);
+        .trim_end_matches("/v1")
+}
+
+fn authenticate(
+    mut request: reqwest::RequestBuilder,
+    key: &str,
+    anthropic: bool,
+) -> reqwest::RequestBuilder {
     if anthropic {
         if !key.is_empty() {
             request = request.header("x-api-key", key);
@@ -43,7 +42,53 @@ pub(super) fn outbound(
     } else if !key.is_empty() {
         request = request.bearer_auth(key);
     }
-    Ok(request)
+    request
+}
+
+pub(super) fn outbound(
+    profile: &jewel_store::ModelProfileRecord,
+    key: &str,
+    body: &Value,
+) -> Result<reqwest::RequestBuilder, reqwest::Error> {
+    let anthropic = profile.protocol == "anthropic";
+    let route = if anthropic {
+        "messages"
+    } else {
+        "chat/completions"
+    };
+    let request = client()?
+        .post(format!("{}/v1/{route}", base(profile)))
+        .json(body);
+    Ok(authenticate(request, key, anthropic))
+}
+
+// Resolve just the configured model, never enumerate other models. A model
+// such as "org/name" must occupy a single encoded path segment.
+pub(super) fn model_metadata(
+    profile: &jewel_store::ModelProfileRecord,
+    key: &str,
+) -> Option<reqwest::RequestBuilder> {
+    let mut url = reqwest::Url::parse(base(profile)).ok()?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || matches!(profile.model.as_str(), "" | "." | "..")
+        || profile.model.len() > 512
+        || profile.model.chars().any(char::is_control)
+    {
+        return None;
+    }
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(["v1", "models", &profile.model]);
+    Some(authenticate(
+        client().ok()?.get(url),
+        key,
+        profile.protocol == "anthropic",
+    ))
 }
 
 // Only retry explicit capacity rejections or failures before a connection

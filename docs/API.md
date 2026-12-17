@@ -303,7 +303,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/servers/{id}/node-update` | Same permissions and limits as installation. `{"action":"check"}` returns `{arch,installed_sha256,bundled_sha256}` without changing the node. If different, send `{"action":"apply","confirm":true,"installed_sha256":"…","bundled_sha256":"…"}` using both full digests. Backs up the old executable before replacement, then returns the probe response. 409 `node_update_changed` for a stale or identical pair, an unavailable target, lock contention or a conflicting backup. A failed startup at the final path returns 502 `node_update_rolled_back` after verified restoration, or 409 `node_update_inspection` if the installed version cannot be confirmed. After an interrupted update, check again before retrying. |
 | POST | `/api/v1/servers/{id}/docker` | Superadmin or member with `operate`. On a ready deployment node, submit a typed operation and receive `{ "docker": ... }`. See [container operations](#container-operations). |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
-| POST | `/api/v1/models/{id}/probe` | Human superadmin session after password rotation; send one server-generated tools, streaming, vision or parallel-call challenge to an active profile |
+| POST | `/api/v1/models/{id}/probe` | Human superadmin session after password rotation; send one fixed capability challenge or query the active model's advertised limits |
 | GET | `/api/v1/models/{id}/adapt` | Superadmin: available versions, recommended order, fixture count, limits and instance cost ceiling |
 | POST | `/api/v1/models/{id}/adapt` | Superadmin: reserve a ready worker slot, run the fixed fixture suite against this provider and return HTTP 202 with report `id` |
 | POST | `/api/v1/models/{id}/adapt/{report}/cancel` | Superadmin: stop further requests, preserve partial results and prevent selection |
@@ -482,10 +482,14 @@ For `probe`, omit the body or send `{}` for `tools`, or select one challenge wit
 
 | `capability` | Success `result` | Evidence checked |
 |---|---|---|
-| `tools` | `tool_call` | A structured `jewel_ping` call with the expected argument |
+| `tools` | `tool_call` | Exactly one structured `jewel_ping` call with the expected argument, nonblank ID and completed tool-call finish reason |
 | `streaming` | `streaming` | A complete SSE text response with the expected word, finish reason and provider terminal event |
 | `vision` | `vision` | Exact order of six randomly shuffled color bands in a Jewel-generated inline PNG |
 | `parallel` | `parallel` | Two distinct `jewel_ping` call IDs with opposite arguments in one completed turn |
+| `reasoning` | `reasoning` | Correct completed arithmetic answer with a separate nonempty `reasoning_content` field or `thinking` block in the default reply. No explicit thinking mode is requested. |
+| `context` | `context` | Exact matching model ID and positive integer `limits.context_tokens` (total window) and/or `limits.input_tokens` (maximum input) |
+
+`context` sends one GET to the provider's `/v1/models/{model}` with the configured model encoded as a single path segment. It does not enumerate models, generate tokens or send a long prompt. `context_length`, `context_window` and `max_model_len` must agree if present. `max_input_tokens` is kept separate and cannot exceed the total. Missing, inconsistent or unrecognized evidence gives `invalid_response`; only verified fields are returned in `limits`, with `usage: null`. These advertised limits are not measured capacity and do not change Run budgets. Metadata requests reject base URLs with user information, query strings or fragments.
 
 Each test uses the configured provider format and credentials, sends no repository data, never executes tools and permits one request per profile per 30 seconds, 256 output tokens, 30 seconds and 128 KiB of response data. A 200 report may also indicate `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. Failure to confirm a capability does not prove it is unsupported. The `model.probed` audit record and response include `capability`, `result`, `elapsed_ms` and `usage` (input/output token counts or null), never the raw reply. Tests may incur provider charges and are separate from Run usage and benchmarks.
 

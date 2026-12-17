@@ -282,7 +282,7 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     assert call('task-runs', request, 201, token=alice) == run
     assert call(f"runs/{run['id']}/models")['items'] == [coder, bindings[1], dict(coder, role='tester')]
     call(url, dict(coder_choice=private), 409, token=alice)
-    for capability in ('tools', 'streaming', 'vision', 'parallel'):
+    for capability in ('tools', 'streaming', 'vision', 'parallel', 'reasoning', 'context'):
         call(f'models/{private}/probe', dict(capability=capability), 403)
     api(f'models/{private}/adapt', token=admin, status=403)
     api(f'models/{private}/harness', dict(harness='minimal@1'), admin, 403, method='PUT')
@@ -607,7 +607,8 @@ def exercise(spec, directory, admin, extra_secrets):
                                     api_key=secrets.token_hex(16)), 201)['id']
         probe = f'models/{model}/probe'
         for token in (fixture['STATIC'], fresh):
-            call(probe, dict(capability='vision'), 403, token=token)
+            for mode in ('vision', 'reasoning', 'context'):
+                call(probe, dict(capability=mode), 403, token=token)
         call('models/missing/probe', {}, 404)
         for invalid in (dict(capability='unknown'), dict(prompt='custom'), dict(image_url='file:///private')):
             api(probe, invalid, admin, 422)
@@ -615,6 +616,7 @@ def exercise(spec, directory, admin, extra_secrets):
         report = call(probe, method='POST')
         assert report['result'] == 'unavailable' and report['capability'] == 'tools'
         call(probe, dict(capability='streaming'), 429)
+        call(probe, dict(capability='context'), 429)
     call(code + 'models', dict(coder=model), method='PUT')
     models = call(code + 'models')['items']
     task = call('tasks', project, 201)

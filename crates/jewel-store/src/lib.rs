@@ -38,6 +38,8 @@ mod handoff;
 pub use guidance::Guidance;
 pub use handoff::{PendingHandoff, WorkspaceReturn};
 pub mod imports;
+mod issues;
+pub use issues::{IssueLink, IssuePin, IssueQuery};
 mod job_control;
 mod job_history;
 mod job_retention;
@@ -239,6 +241,12 @@ pub struct IssueRecord {
     pub body: String,
     pub state: String,
     pub author: String,
+    pub edit_revision: i64,
+    #[sqlx(json)]
+    pub task_ids: Vec<String>,
+    #[sqlx(json)]
+    pub pull_request_ids: Vec<String>,
+    pub comment_count: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -549,11 +557,13 @@ pub struct CreateIssueInput<'a> {
     pub repository: &'a str,
     pub title: &'a str,
     pub body: &'a str,
-    pub author: &'a str,
+    pub session: &'a str,
 }
 
 #[derive(Debug, Clone)]
 pub struct UpdateIssueInput<'a> {
+    pub session: &'a str,
+    pub expected_revision: i64,
     pub title: &'a str,
     pub body: &'a str,
     pub state: &'a str,
@@ -562,7 +572,7 @@ pub struct UpdateIssueInput<'a> {
 #[derive(Debug, Clone)]
 pub struct CreateIssueCommentInput<'a> {
     pub issue_id: &'a str,
-    pub author: &'a str,
+    pub session: &'a str,
     pub body: &'a str,
 }
 
@@ -985,6 +995,7 @@ impl Store {
         workflow_checks::migrate(&pool).await?;
         pr_watches::migrate(&pool).await?;
         pr_changes::migrate(&pool).await?;
+        issues::migrate(&pool).await?;
         workflow_values::migrate(&pool).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS jobs_by_run_time ON jobs(run_id,created_at,id)")
             .execute(&pool)
@@ -1889,99 +1900,8 @@ impl Store {
             .bind(member.map(|u| &u.user.id)).fetch_all(&self.pool).await?)
     }
 
-    pub async fn create_issue(
-        &self,
-        id: &str,
-        input: &CreateIssueInput<'_>,
-    ) -> Result<IssueRecord, StoreError> {
-        if input.title.trim().is_empty()
-            || input.title.len() > 200
-            || input.body.len() > 100_000
-            || input.author.trim().is_empty()
-            || input.author.len() > 200
-        {
-            return Err(StoreError::InvalidValue("issue fields".into()));
-        }
-        let repository_id: String =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE owner = ? AND name = ?")
-                .bind(input.owner)
-                .bind(input.repository)
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or(StoreError::NotFound)?;
-        sqlx::query(
-            "INSERT INTO issues (id, repository_id, title, body, author) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(id)
-        .bind(repository_id)
-        .bind(input.title)
-        .bind(input.body)
-        .bind(input.author)
-        .execute(&self.pool)
-        .await?;
-        self.issue(id).await
-    }
-
     pub async fn issue(&self, id: &str) -> Result<IssueRecord, StoreError> {
-        sqlx::query_as("SELECT * FROM forge_issues WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(StoreError::NotFound)
-    }
-
-    pub async fn update_issue(
-        &self,
-        id: &str,
-        input: &UpdateIssueInput<'_>,
-    ) -> Result<IssueRecord, StoreError> {
-        if input.title.trim().is_empty()
-            || input.title.len() > 200
-            || input.body.len() > 100_000
-            || !matches!(input.state, "open" | "closed")
-        {
-            return Err(StoreError::InvalidValue("issue fields".into()));
-        }
-        let result = sqlx::query(
-            "UPDATE issues SET title = ?, body = ?, state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND id NOT IN (SELECT local_id FROM import_origins)",
-        )
-        .bind(input.title)
-        .bind(input.body)
-        .bind(input.state)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound);
-        }
-        self.issue(id).await
-    }
-
-    pub async fn create_issue_comment(
-        &self,
-        id: &str,
-        input: &CreateIssueCommentInput<'_>,
-    ) -> Result<IssueCommentRecord, StoreError> {
-        if input.author.trim().is_empty()
-            || input.author.len() > 200
-            || input.body.trim().is_empty()
-            || input.body.len() > 100_000
-        {
-            return Err(StoreError::InvalidValue("issue comment fields".into()));
-        }
-        sqlx::query_scalar::<_, String>("SELECT id FROM issues WHERE id = ?")
-            .bind(input.issue_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        sqlx::query("INSERT INTO issue_comments (id, issue_id, author, body) VALUES (?, ?, ?, ?)")
-            .bind(id)
-            .bind(input.issue_id)
-            .bind(input.author)
-            .bind(input.body)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query_as("SELECT * FROM forge_comments WHERE id = ?")
+        sqlx::query_as("SELECT * FROM issue_details WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -2010,7 +1930,7 @@ impl Store {
         owner: &str,
         repository: &str,
     ) -> Result<Vec<IssueRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT * FROM forge_issues WHERE repository_owner = ? AND repository_name = ? ORDER BY created_at DESC")
+        Ok(sqlx::query_as("SELECT * FROM issue_details WHERE repository_owner = ? AND repository_name = ? ORDER BY created_at DESC, id DESC")
             .bind(owner)
             .bind(repository)
             .fetch_all(&self.pool)
@@ -4777,19 +4697,22 @@ mod tests {
             .create_repository("repo-1", "acme", "api", "main", "private")
             .await
             .unwrap();
-        let issue = store
-            .create_issue(
+        let session = issue_owner(&store).await;
+        let issue = with_request_actor(
+            "owner".into(),
+            store.create_issue(
                 "issue-1",
                 &CreateIssueInput {
                     owner: "acme",
                     repository: "api",
                     title: "Handle empty payload",
                     body: "Add a regression test.",
-                    author: "maintainer",
+                    session: &session,
                 },
-            )
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .unwrap();
         assert_eq!(issue.state, "open");
         assert_eq!(issue.repository_name, "api");
         assert_eq!(
@@ -4808,6 +4731,151 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    async fn issue_owner(store: &Store) -> String {
+        sqlx::raw_sql("INSERT INTO users(id,username,display_name) VALUES('owner','acme','Alice');
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('owner','fixture',0);")
+            .execute(&store.pool).await.unwrap();
+        store
+            .issue_password_session("owner", "fixture")
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn issue_upgrade_links_and_receipts_require_a_live_session() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        // Restore the previous schema with an existing issue, then run the actual upgrade.
+        sqlx::raw_sql("DROP TRIGGER issue_legacy_revision; DROP VIEW issue_details; DROP TABLE issue_links;
+            ALTER TABLE issues DROP COLUMN edit_revision;
+            INSERT INTO issues(id,repository_id,title,body,author) VALUES('old','repo','Before','Context','acme');")
+            .execute(&store.pool).await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let old = store.issue("old").await?;
+        assert_eq!(
+            (old.edit_revision, old.task_ids.len(), old.comment_count),
+            (0, 0, 0)
+        );
+        sqlx::query("UPDATE issues SET title='Legacy write' WHERE id='old'")
+            .execute(&store.pool)
+            .await?;
+        let link = |expected_revision, linked| IssueLink {
+            expected_revision,
+            linked,
+            target: issues::LinkTarget::Task("task".into()),
+        };
+        let exercise = async {
+            assert!(matches!(
+                store
+                    .change_issue_link(&session, "old", link(0, true))
+                    .await,
+                Err(StoreError::Conflict)
+            ));
+            let (a, b) = tokio::join!(
+                store.change_issue_link(&session, "old", link(1, true)),
+                store.change_issue_link(&session, "old", link(1, true))
+            );
+            assert!(matches!(
+                (a, b),
+                (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))
+            ));
+            assert!(matches!(
+                store
+                    .change_issue_link(&session, "old", link(2, true))
+                    .await,
+                Err(StoreError::Conflict)
+            ));
+            let input = CreateTaskInput {
+                owner: "acme",
+                repository: "api",
+                title: "Explicit task",
+                description: "",
+                mode: "single",
+                merge_policy: "human_required",
+                max_rework: 0,
+            };
+            let preview = TaskPreview {
+                repository_id: "repo".into(),
+                default_branch: "main".into(),
+                models: vec![],
+                tester_harness: None,
+                issue: Some(IssuePin {
+                    id: "old".into(),
+                    expected_revision: 2,
+                }),
+            };
+            let key = "1234567890abcdef1234567890abcdef";
+            assert!(matches!(
+                store.create_task_run(None, key, &input, &preview).await,
+                Err(StoreError::Forbidden)
+            ));
+            let run = store
+                .create_task_run(Some(&session), key, &input, &preview)
+                .await?;
+            assert!(store.issue("old").await?.task_ids.contains(&run.task_id));
+            store.revoke_session(&session).await?;
+            assert!(matches!(
+                store
+                    .create_task_run(Some(&session), key, &input, &preview)
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .change_issue_link(&session, "old", link(3, false))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            let fresh = store.issue_password_session("owner", "fixture").await?;
+            assert_eq!(
+                store
+                    .create_task_run(Some(&fresh), key, &input, &preview)
+                    .await?
+                    .id,
+                run.id
+            );
+            sqlx::raw_sql("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<62)
+                INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework)
+                SELECT 'extra-'||i,'repo','extra','','single','human_required',0 FROM n;
+                INSERT INTO issue_links(issue_id,task_id) SELECT 'old',id FROM tasks WHERE id LIKE 'extra-%';")
+                .execute(&store.pool).await?;
+            let mut next = preview;
+            next.issue.as_mut().unwrap().expected_revision = 3;
+            assert!(matches!(
+                store
+                    .create_task_run(
+                        Some(&fresh),
+                        "0123456789abcdef0123456789abcdef",
+                        &input,
+                        &next
+                    )
+                    .await,
+                Err(StoreError::Conflict)
+            ));
+            assert_eq!(store.issue("old").await?.task_ids.len(), 64);
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tasks")
+                    .fetch_one(&store.pool)
+                    .await?,
+                64
+            );
+            assert_eq!(
+                store
+                    .change_issue_link(&fresh, "old", link(3, false))
+                    .await?
+                    .task_ids
+                    .len(),
+                63
+            );
+            Ok::<_, StoreError>(())
+        };
+        with_request_actor("owner".into(), exercise).await?;
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn issues_support_updates_state_and_comments() {
         let path =
@@ -4817,59 +4885,69 @@ mod tests {
             .create_repository("repo-1", "acme", "api", "main", "private")
             .await
             .unwrap();
-        let issue = store
-            .create_issue(
-                "issue-1",
-                &CreateIssueInput {
-                    owner: "acme",
-                    repository: "api",
-                    title: "Initial title",
-                    body: "Initial body",
-                    author: "alice",
-                },
-            )
-            .await
-            .unwrap();
-        let updated = store
-            .update_issue(
-                &issue.id,
-                &UpdateIssueInput {
-                    title: "Updated title",
-                    body: "Updated body",
-                    state: "closed",
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(updated.title, "Updated title");
-        assert_eq!(updated.state, "closed");
-        store
-            .create_issue_comment(
-                "comment-1",
-                &CreateIssueCommentInput {
-                    issue_id: &issue.id,
-                    author: "bob",
-                    body: "Confirmed fixed.",
-                },
-            )
-            .await
-            .unwrap();
-        let comments = store.issue_comments(&issue.id).await.unwrap();
-        assert_eq!(comments.len(), 1);
-        assert_eq!(comments[0].body, "Confirmed fixed.");
-        assert!(matches!(
-            store
+        let session = issue_owner(&store).await;
+        with_request_actor("owner".into(), async {
+            let issue = store
+                .create_issue(
+                    "issue-1",
+                    &CreateIssueInput {
+                        owner: "acme",
+                        repository: "api",
+                        title: "Initial title",
+                        body: "Initial body",
+                        session: &session,
+                    },
+                )
+                .await
+                .unwrap();
+            let updated = store
                 .update_issue(
                     &issue.id,
                     &UpdateIssueInput {
+                        session: &session,
+                        expected_revision: 0,
                         title: "Updated title",
                         body: "Updated body",
-                        state: "invalid",
+                        state: "closed",
                     },
                 )
-                .await,
-            Err(StoreError::InvalidValue(_))
-        ));
+                .await
+                .unwrap();
+            assert_eq!(updated.title, "Updated title");
+            assert_eq!(updated.state, "closed");
+            store
+                .create_issue_comment(
+                    "comment-1",
+                    &CreateIssueCommentInput {
+                        issue_id: &issue.id,
+                        session: &session,
+                        body: "Confirmed fixed.",
+                    },
+                )
+                .await
+                .unwrap();
+            let comments = store.issue_comments(&issue.id).await.unwrap();
+            assert_eq!(comments.len(), 1);
+            assert_eq!(comments[0].body, "Confirmed fixed.");
+            assert_eq!(comments[0].author, "acme");
+            assert_eq!(store.issue(&issue.id).await.unwrap().edit_revision, 1);
+            assert!(matches!(
+                store
+                    .update_issue(
+                        &issue.id,
+                        &UpdateIssueInput {
+                            session: &session,
+                            expected_revision: 1,
+                            title: "Updated title",
+                            body: "Updated body",
+                            state: "invalid",
+                        },
+                    )
+                    .await,
+                Err(StoreError::InvalidValue(_))
+            ));
+        })
+        .await;
         let _ = std::fs::remove_file(path);
     }
 
@@ -5795,6 +5873,7 @@ mod tests {
         };
         let key = "1234567890abcdef1234567890abcdef";
         let mut preview = TaskPreview {
+            issue: None,
             repository_id: "repo".into(),
             default_branch: "main".into(),
             models: store
@@ -5803,35 +5882,38 @@ mod tests {
             tester_harness: Some("jewel-native@1".into()),
         };
         assert!(matches!(
-            store.create_task_run(key, &input, &preview).await,
+            store.create_task_run(None, key, &input, &preview).await,
             Err(StoreError::InvalidValue(_))
         ));
         let bindings = store
             .set_repository_models("acme", "api", "model", Some("critic"), "admin")
             .await?;
         assert!(matches!(
-            store.create_task_run(key, &input, &preview).await,
+            store.create_task_run(None, key, &input, &preview).await,
             Err(StoreError::Conflict)
         ));
         preview.models = bindings;
         preview.default_branch = "moved".into();
         assert!(matches!(
-            store.create_task_run(key, &input, &preview).await,
+            store.create_task_run(None, key, &input, &preview).await,
             Err(StoreError::Conflict)
         ));
         assert_eq!(store.tasks().await?.len(), 1);
         assert!(store.runs().await?.is_empty());
         preview.default_branch = "main".into();
         let (a, b) = tokio::join!(
-            store.create_task_run(key, &input, &preview),
-            store.create_task_run(key, &input, &preview)
+            store.create_task_run(None, key, &input, &preview),
+            store.create_task_run(None, key, &input, &preview)
         );
         let run = a?;
         assert_eq!(run, b?);
         store
             .set_repository_models("acme", "api", "critic", None, "admin")
             .await?;
-        assert_eq!(run, store.create_task_run(key, &input, &preview).await?);
+        assert_eq!(
+            run,
+            store.create_task_run(None, key, &input, &preview).await?
+        );
         assert_eq!(store.task_for_run(&run.id).await?.max_rework, 0);
         assert_eq!(store.run_children(&run.id).await?.len(), 2);
         assert_eq!(store.run_events(&run.id).await?.len(), 2);
@@ -5842,6 +5924,7 @@ mod tests {
         assert!(matches!(
             store
                 .create_task_run(
+                    None,
                     key,
                     &CreateTaskInput {
                         max_rework: 1,
@@ -5855,7 +5938,7 @@ mod tests {
         assert!(matches!(
             with_request_actor(
                 "another".into(),
-                store.create_task_run(key, &input, &preview)
+                store.create_task_run(None, key, &input, &preview)
             )
             .await,
             Err(StoreError::Conflict)

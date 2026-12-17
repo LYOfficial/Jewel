@@ -341,6 +341,7 @@ async fn serve() -> Result<()> {
             get(list_issues).post(create_issue),
         )
         .route("/api/v1/issues/{id}", get(get_issue).patch(update_issue))
+        .route("/api/v1/issues/{id}/links", post(change_issue_link))
         .route(
             "/api/v1/issues/{id}/comments",
             get(list_issue_comments).post(create_issue_comment),
@@ -1311,9 +1312,10 @@ struct CreateIssueRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateIssueRequest {
+    expected_revision: i64,
     title: String,
-    #[serde(default)]
     body: String,
     state: String,
 }
@@ -2024,7 +2026,18 @@ async fn create_repository(
 async fn list_issues(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
+    Query(query): Query<jewel_store::IssueQuery>,
 ) -> impl IntoResponse {
+    if query.summary == Some(true)
+        || query.state.is_some()
+        || query.q.is_some()
+        || query.offset.is_some()
+    {
+        return match store.issue_page(&owner, &repo, query).await {
+            Ok(page) => Json(page).into_response(),
+            Err(error) => store_error(error),
+        };
+    }
     match store.issues_for_repository(&owner, &repo).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(error) => store_error(error),
@@ -2034,15 +2047,12 @@ async fn list_issues(
 async fn create_issue(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Json(request): Json<CreateIssueRequest>,
-) -> impl IntoResponse {
-    let actor = match imports::actor(&store, &headers).await {
-        Ok(actor) => actor,
-        Err(e) => return e,
-    };
+) -> Result<impl IntoResponse, Response> {
     let id = uuid::Uuid::now_v7().to_string();
-    match store
+    store
         .create_issue(
             &id,
             &CreateIssueInput {
@@ -2050,14 +2060,12 @@ async fn create_issue(
                 repository: &repo,
                 title: &request.title,
                 body: &request.body,
-                author: &actor.username,
+                session: server_access::member_session(&auth, &headers)?,
             },
         )
         .await
-    {
-        Ok(issue) => (StatusCode::CREATED, Json(issue)).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map(|issue| (StatusCode::CREATED, Json(issue)))
+        .map_err(store_error)
 }
 
 async fn get_issue(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
@@ -2070,22 +2078,47 @@ async fn get_issue(State(store): State<Store>, Path(id): Path<String>) -> impl I
 async fn update_issue(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<UpdateIssueRequest>,
-) -> impl IntoResponse {
-    match store
+) -> Result<Json<jewel_store::IssueRecord>, Response> {
+    store
         .update_issue(
             &id,
             &UpdateIssueInput {
+                session: server_access::member_session(&auth, &headers)?,
+                expected_revision: request.expected_revision,
                 title: &request.title,
                 body: &request.body,
                 state: &request.state,
             },
         )
         .await
-    {
-        Ok(issue) => (StatusCode::OK, Json(issue)).into_response(),
-        Err(error) => store_error(error),
+        .map(Json)
+        .map_err(issue_error)
+}
+
+fn issue_error(error: StoreError) -> Response {
+    match error {
+        StoreError::Conflict => {
+            (StatusCode::CONFLICT, Json(json!({"error":"issue_changed"}))).into_response()
+        }
+        other => store_error(other),
     }
+}
+
+async fn change_issue_link(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::IssueLink>,
+) -> Result<Json<jewel_store::IssueRecord>, Response> {
+    store
+        .change_issue_link(server_access::member_session(&auth, &headers)?, &id, change)
+        .await
+        .map(Json)
+        .map_err(issue_error)
 }
 
 async fn list_issue_comments(
@@ -2101,28 +2134,23 @@ async fn list_issue_comments(
 async fn create_issue_comment(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Json(request): Json<CreateIssueCommentRequest>,
-) -> impl IntoResponse {
-    let actor = match imports::actor(&store, &headers).await {
-        Ok(actor) => actor,
-        Err(e) => return e,
-    };
+) -> Result<impl IntoResponse, Response> {
     let comment_id = uuid::Uuid::now_v7().to_string();
-    match store
+    store
         .create_issue_comment(
             &comment_id,
             &CreateIssueCommentInput {
                 issue_id: &id,
-                author: &actor.username,
+                session: server_access::member_session(&auth, &headers)?,
                 body: &request.body,
             },
         )
         .await
-    {
-        Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map(|comment| (StatusCode::CREATED, Json(comment)))
+        .map_err(store_error)
 }
 
 #[derive(Deserialize)]
@@ -2953,15 +2981,21 @@ struct CreateTaskRunRequest {
 async fn create_task_run(
     State(store): State<Store>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<CreateTaskRunRequest>,
 ) -> Response {
     if !server_access::owns_namespace(&store, &auth, &request.task.owner).await
-        || (request.task.merge_policy == "auto" && !auth.is_some_and(|u| u.is_superadmin))
+        || (request.task.merge_policy == "auto" && !auth.as_ref().is_some_and(|u| u.is_superadmin))
     {
         return store_error(StoreError::Forbidden);
     }
     match store
-        .create_task_run(&request.request_id, &request.task.input(), &request.preview)
+        .create_task_run(
+            auth.as_ref().and_then(|_| bearer_token(&headers)),
+            &request.request_id,
+            &request.task.input(),
+            &request.preview,
+        )
         .await
     {
         Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),

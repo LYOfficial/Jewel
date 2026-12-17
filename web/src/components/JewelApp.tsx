@@ -321,7 +321,7 @@ type Status = { name: string; status: string; version: string; git_ssh?: { port:
 type User = { id: string; username: string; display_name: string; kind: string; created_at: string };
 type AuthResult = { token: string; user: User; is_superadmin: boolean; must_change_password: boolean };
 type FormModalName = "repo" | "server" | "model";
-type ModalName = FormModalName | "task" | "token" | "clone" | "notifications";
+type ModalName = FormModalName | "task" | "issue-task" | "token" | "clone" | "notifications";
 
 export type DataState = {
   inbox: Inbox | null;
@@ -2380,7 +2380,8 @@ function RepositoryPage({
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
 }) {
   const { tr, term } = useLanguage();
-  const [repoSlug, tab = ""] = slug.split("/");
+  const [repoSlug, section = "", issueId] = slug.split("/");
+  const tab = section === "issue" ? "issues" : section;
   const [owner, name] = decodeURIComponent(repoSlug).split("~");
   const [filter, setFilter] = useState("");
   const [proposed, setProposed] = useState<PullDraft>();
@@ -2474,7 +2475,13 @@ function RepositoryPage({
         </div>
       ) : tab === "issues" ? (
         <PageBoundary key={repo.id} inline>
-          <IssuesPage api={api} owner={owner} name={name} />
+          <IssuesPage
+            api={api}
+            repo={repo}
+            data={data}
+            id={section === "issue" ? issueId : undefined}
+            newTask={() => onModal("issue-task")}
+          />
         </PageBoundary>
       ) : tab === "commits" || tab === "branches" ? (
         <PageBoundary key={`${repo.id}:${tab}`} inline>
@@ -4878,7 +4885,8 @@ function Application() {
       return;
     }
     const dismiss = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving && modal !== "notifications" && modal !== "task") setModal(null);
+      if (e.key === "Escape" && !saving && modal !== "notifications" && modal !== "task" && modal !== "issue-task")
+        setModal(null);
     };
     document.body.style.overflow = "hidden";
     window.addEventListener("keydown", dismiss);
@@ -5277,13 +5285,14 @@ function Application() {
       )}
       <PageBoundary key={path.startsWith("/r/") ? "/r" : path}>{content}</PageBoundary>
       {tokenDialog}
-      {modal === "task" && (
+      {(modal === "task" || modal === "issue-task") && (
         <PageBoundary>
           <TaskDialog
             api={api}
             repositories={data.repositories.filter((r) => r.project_access)}
             admin={!!data.identity?.is_superadmin}
             initialRepo={path.startsWith("/r/") ? decodeURIComponent(path.split("/")[2]).replace("~", "/") : undefined}
+            initialIssue={modal === "issue-task" ? path.split("/")[4] : undefined}
             close={() => setModal(null)}
             refresh={load}
           />

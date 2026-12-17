@@ -134,6 +134,10 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/repositories/{owner}/{repo}/tags` | Human session with code write access. Create (201) with `{action:"create",name,branch,expected_head,message?}` or delete (200) with `{action:"delete",name,expected_object}`. Returns `{name,object_id}`. Full IDs required. Missing `message` creates a lightweight tag; annotations must be nonblank, NUL-free and ≤4096 UTF-8 bytes. New names ≤128 bytes, no leading `-` or `refs/`. Existing direct tag names up to 4096 bytes. JSON limit 32 KiB. Changed tip, occupied name or changed/missing tag: 409 `tag_changed`. Authorization journal unavailable: 503; insufficient space: 507. |
 | POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch}` creates a new branch from an existing branch. |
 | GET/PUT | `/api/v1/repositories/{owner}/{repo}/models` | Read or replace Agent role bindings. PUT requires a superadmin session after password rotation. |
+| GET/POST | `/api/v1/repositories/{owner}/{repo}/issues` | [List issues or create one](#issue-revisions-and-links) with `{title,body?}` (201). |
+| GET/PATCH | `/api/v1/issues/{id}` | Read details or update a local issue with `{expected_revision,title,body,state}`. |
+| GET/POST | `/api/v1/issues/{id}/comments` | List `{items}` oldest first or add `{body}` (201). |
+| POST | `/api/v1/issues/{id}/links` | Add or remove one same-repository link using `{expected_revision,target,linked}`. |
 | GET | `/api/v1/tasks` | List Tasks |
 | GET | `/api/v1/tasks/{id}` | Read a Task, including deployment failure context for a follow-up |
 | POST | `/api/v1/tasks` | Create a Task |
@@ -342,13 +346,21 @@ Creating a Run snapshots the bindings and records a `models.selected` event. Reb
 
 `health` counts `samples`, `steps`, `tool_parse_failures`, `edit_failures` and `loops` for up to 50 role attempts with the current Harness since the last selection. More than 10% parse failures over at least 20 steps flags `needs_retest`. Selection resets the window, not the usage history. A report with `usage.unsettled` may omit provider charges for an unanswered request.
 
+### Issue revisions and links
+
+Use `?summary=true&state=open&q=release&offset=0` for 25 summaries per page, newest first (creation time, then ID). `open` and `closed` counts cover the full title search, `items` respects the state filter (`open`, `closed` or empty), and `more` indicates another page. Search is a literal substring with ASCII case folding, trimmed to a maximum of 128 characters without controls. Any filter or offset also selects summaries. An unfiltered request without `summary=true` retains the original full `{items}` response. Pages can shift between requests.
+
+Writes require a human session with project access. The server supplies the author. Titles are nonblank and at most 200 UTF-8 bytes. Descriptions and nonblank comments are each at most 100000 bytes. `GET` details include `edit_revision`, `task_ids`, `pull_request_ids` and `comment_count`. `PATCH` replaces title, body and state (`open` or `closed`); imported issues allow local comments and links only. Set `target` to exactly one of `{"task":"<id>"}` or `{"pull_request":"<id>"}` and `linked` to `true` to add or `false` to remove. Edits and link changes increment the same revision and return the new details. Comments leave the revision unchanged. A stale revision, no change, invalid target repository, missing target, duplicate link or more than 64 links yields 409 `issue_changed`. Refresh before resubmitting.
+
 ### Atomic Task creation
 
 `POST /api/v1/task-runs` takes `{request_id,task,preview}`. Use a fresh 32-character hexadecimal request ID per submission. `task` contains `owner`, `repository`, `title` (1–200 UTF-8 bytes, nonblank), optional `description` (≤100000 bytes), `mode` (`single` by default or `group`), `merge_policy` (`human_required` by default, `agent_plus_human` or `auto`) and `max_rework` (0–20, default 2). Members can only create tasks on personal repositories.
 
 Send `preview` with `repository_id`, `default_branch` and `models` (the ordered `items` from the repository models endpoint, including an empty array if unbound). A group requires a coder and may set `preview.tester_harness` to override the tester's inherited Harness. Both `agent_plus_human` and `auto` need a coder and reviewer. `auto` requires a superadmin session and distinct profiles; confirming the test command and dispatching remain separate actions. The branch name is checked at creation; this does not reserve a Git revision.
 
-Success returns 201 with the Run, including its `task_id`. The initial Run, model snapshots, child records, events and Task commit together. Retry an unconfirmed submission with the same ID and fields as the same actor to read the original Run, even after model changes. A mismatched preview or reusing the ID with different fields returns 409 `task_preview_changed`; check the latest settings before a fresh submission.
+Optionally add `preview.issue` as `{"id":"<issue-id>","expected_revision":0}` using the reviewed revision. This requires a human session. The link, its audit event and the issue revision increment commit with the Task. An issue is a reference only; its text is not added to the Task.
+
+Success returns 201 with the Run, including its `task_id`. The initial Run, model snapshots, child records, events and Task commit together. Retry an unconfirmed submission with the same ID and fields as the same actor to read the original Run, even after model or issue changes. A mismatched preview or reusing the ID with different fields returns 409 `task_preview_changed`; check the latest settings and linked issue before a fresh submission.
 
 ### Native Agent dispatch
 

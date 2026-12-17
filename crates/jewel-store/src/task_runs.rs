@@ -12,6 +12,9 @@ pub struct TaskPreview {
     pub default_branch: String,
     pub models: Vec<ModelSelection>,
     pub tester_harness: Option<String>,
+    // Preserve the digest of requests created before issue linking shipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<super::IssuePin>,
 }
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
@@ -29,6 +32,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
 impl Store {
     pub async fn create_task_run(
         &self,
+        session: Option<&str>,
         request_id: &str,
         input: &CreateTaskInput<'_>,
         preview: &TaskPreview,
@@ -44,6 +48,11 @@ impl Store {
             serde_json::to_vec(&(input, preview)).expect("serializable task fields"),
         );
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(session) = session {
+            super::issues::project_writer(&mut tx, session, &preview.repository_id).await?;
+        } else if preview.issue.is_some() {
+            return Err(StoreError::Forbidden);
+        }
         // Resolve a lost response before checking bindings that may since have changed.
         if let Some((previous, run)) = sqlx::query_as::<_, (Vec<u8>, String)>(
             "SELECT digest,run_id FROM task_requests WHERE actor=? AND request_id=?",
@@ -69,6 +78,19 @@ impl Store {
                 .await?;
         if task.repository_id != preview.repository_id || branch != preview.default_branch {
             return Err(StoreError::Conflict);
+        }
+        if let Some(pin) = &preview.issue {
+            super::issues::apply_link(
+                &mut tx,
+                &task.repository_id,
+                &pin.id,
+                super::IssueLink {
+                    expected_revision: pin.expected_revision,
+                    target: super::issues::LinkTarget::Task(task_id),
+                    linked: true,
+                },
+            )
+            .await?;
         }
         let id = uuid::Uuid::now_v7().to_string();
         let run = Self::insert_run(&mut tx, &id, &task, preview.tester_harness.as_deref()).await?;

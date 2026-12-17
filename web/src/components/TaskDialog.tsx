@@ -3,6 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, asError, LanguagePicker, MessageError, useFeedback, useLanguage } from "../i18n";
 import type { Api, ModelSelection, Repository } from "./JewelApp";
 import { Icon } from "./Icon";
+import { IssuePicker, type IssueSummary } from "./IssuePicker";
+import { useResource } from "./useResource";
 import { requestId } from "./requestId";
 import "./task-dialog.css";
 
@@ -19,18 +21,30 @@ type Props = {
   api: Api;
   repositories: Repository[];
   initialRepo?: string;
+  initialIssue?: string;
   admin: boolean;
   close: () => void;
   refresh: () => Promise<void>;
 };
 
-export default function TaskDialog({ api, repositories, initialRepo, admin, close, refresh }: Props) {
+export default function TaskDialog({ api, repositories, initialRepo, initialIssue, admin, close, refresh }: Props) {
   const { tr, term } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   const [repoId, setRepoId] = useState(() =>
     initialRepo ? repositories.find((r) => `${r.owner}/${r.name}` === initialRepo)?.id : repositories[0]?.id,
   );
   const repo = repositories.find((r) => r.id === repoId);
+  const [issueId, setIssueId] = useState(initialIssue);
+  const [choosing, setChoosing] = useState(false);
+  const [checkIssue, setCheckIssue] = useState(false);
+  const [issueRevision, reloadIssue] = useState(0);
+  const detail = useResource<IssueSummary & { repository_id: string; task_ids: string[]; pull_request_ids: string[] }>(
+    api,
+    issueId && `/api/v1/issues/${encodeURIComponent(issueId)}`,
+    issueRevision,
+  );
+  const issue = detail.value?.repository_id === repo?.id ? detail.value : undefined;
+  const full = issue && issue.task_ids.length + issue.pull_request_ids.length >= 64;
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [group, setGroup] = useState(false);
@@ -60,6 +74,7 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
   const titleSize = bytes(title.trim());
   const descriptionSize = bytes(description);
   const invalid =
+    (!!issueId && (!issue || full || checkIssue)) ||
     !repo ||
     !models ||
     !!problem ||
@@ -69,7 +84,15 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
     !/^(?:[0-9]|1[0-9]|20)$/.test(limit);
   const locked = busy || !!retryBody;
   const discard = tr(retryBody ? "taskLeaveUnconfirmed" : "taskDiscard");
-  const dirty = !!(title || description || group || tester || policy !== "human_required" || limit !== "2");
+  const dirty = !!(
+    title ||
+    description ||
+    group ||
+    tester ||
+    policy !== "human_required" ||
+    limit !== "2" ||
+    issueId !== initialIssue
+  );
   const submitted = useRef(false);
 
   useLayoutEffect(() => {
@@ -130,6 +153,7 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
           max_rework: Number(limit),
         },
         preview: {
+          issue: issue ? { id: issue.id, expected_revision: issue.edit_revision } : undefined,
           repository_id: repo!.id,
           default_branch: repo!.default_branch,
           models,
@@ -156,7 +180,11 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
         setError(e);
       } else if (e instanceof ApiError && e.status === 409 && e.code === "task_preview_changed") {
         setRetryBody("");
-        setError("taskChanged");
+        setError(issueId ? "issueStale" : "taskChanged");
+        if (issueId) {
+          setCheckIssue(true);
+          reloadIssue((n) => n + 1);
+        }
         reload((n) => n + 1);
         void refresh();
       } else if (!retryBody && e instanceof ApiError && [400, 403, 404, 413, 422].includes(e.status)) {
@@ -270,6 +298,9 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
                   value={repo?.id ?? ""}
                   onChange={(e) => {
                     setRepoId(e.target.value);
+                    setChoosing(false);
+                    setIssueId(undefined);
+                    setCheckIssue(false);
                     setError(null);
                   }}
                 >
@@ -291,6 +322,80 @@ export default function TaskDialog({ api, repositories, initialRepo, admin, clos
                 </div>
               </div>
             </div>
+            {repo && (
+              <div className="space-y-2">
+                {issueId ? (
+                  <section className="space-y-2 rounded-xl bg-[var(--bg)] p-3 text-sm break-all">
+                    <b>{tr("linkIssue")}</b>
+                    {issue ? (
+                      <>
+                        <p>
+                          {issue.title} · {term(issue.state)} · {tr("revision")} {issue.edit_revision}
+                        </p>
+                        <code className="j-muted text-xs">{issue.id}</code>
+                        <p className="j-muted text-xs">{tr("issueTaskHint")}</p>
+                        {full && <p role="alert">{tr("issueLimit")}</p>}
+                      </>
+                    ) : (
+                      <p>{detail.error ?? tr(detail.value ? "issueMissing" : "loadingDetails")}</p>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        className="j-btn j-btn-sm"
+                        onClick={() => {
+                          setIssueId(undefined);
+                          setCheckIssue(false);
+                          setError(null);
+                        }}
+                      >
+                        {tr("unlink")}
+                      </button>
+                      {detail.error && (
+                        <button type="button" className="j-btn j-btn-sm" onClick={() => reloadIssue((n) => n + 1)}>
+                          {tr("retry")}
+                        </button>
+                      )}
+                      {issue && checkIssue && !full && (
+                        <button
+                          type="button"
+                          className="j-btn j-btn-sm"
+                          onClick={() => {
+                            setCheckIssue(false);
+                            setError(null);
+                          }}
+                        >
+                          {tr("issueCheck")}
+                        </button>
+                      )}
+                    </div>
+                  </section>
+                ) : (
+                  <>
+                    <button
+                      className="j-btn j-btn-sm"
+                      type="button"
+                      aria-expanded={choosing}
+                      onClick={() => setChoosing(!choosing)}
+                    >
+                      {tr(choosing ? "cancel" : "linkIssue")}
+                    </button>
+                    {choosing && (
+                      <IssuePicker
+                        key={repo.id}
+                        api={api}
+                        repo={repo}
+                        select={(id) => {
+                          setIssueId(id);
+                          setChoosing(false);
+                          reloadIssue((n) => n + 1);
+                        }}
+                      />
+                    )}
+                  </>
+                )}
+              </div>
+            )}
             {!repositories.length && (
               <a href="#/repos" className="underline">
                 {tr("goToRepositories")}

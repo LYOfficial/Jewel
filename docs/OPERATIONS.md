@@ -1225,6 +1225,14 @@ with its intent, receipt and both Git histories. Restore a consistent backup
 if necessary. Never delete intents, move refs or fabricate receipts to bypass
 reconciliation. This protocol cannot reconstruct pre-upgrade interruptions.
 
+## Issues and linked work
+
+Open **Issues** as the personal repository owner or a superadmin. Search by title and switch between open and closed results. Open an issue to share its URL, comment, or link existing tasks and pull requests in the same repository. Removing a link keeps the target and its history. Imported issues retain their original author, text and state.
+
+**Create task for issue** shows the selected issue and its revision. Write the task instructions yourself. Changing repositories clears the selection. Creating a task also creates its first Run; dispatch is separate. After a lost response, use **Retry** in the same dialog to retrieve the existing Run.
+
+An edit, close, reopen or link change invalidates older previews. Compare the latest version and copy any draft text you need before cancelling an edit. Drafts do not survive reload. Comments do not invalidate edits. The audit events `issue.created`, `issue.updated`, `issue.commented`, `issue.linked` and `issue.unlinked` record the actor and revision without copying discussion text.
+
 ## Ordinary pull request changes
 
 Open an ordinary local pull request as the personal repository owner or a

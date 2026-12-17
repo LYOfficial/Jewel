@@ -153,6 +153,127 @@ def check_task_dialog(base, page, member, admin, user, model):
     print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
 
 
+def check_issues(directory, base, member, admin, user):
+    path = 'repositories/alice/draft/issues'
+    project = dict(owner='alice', repository='draft', title='Linked project')
+    pr = api('pull-requests', dict(project, source_branch='issue-pr', target_branch='trunk'), user, 201)['id']
+    other = api('tasks', dict(project, repository='demo'), user, 201)['id']
+    for i in range(27):
+        api(path, dict(title=f'Item {i:02}'+(' [%_]' if not i else ''), body='private discussion'), user, 201)
+    first = api(path+'?summary=true&state=open', token=user)
+    last = api(path+'?offset=25&state=open', token=user)
+    assert first['open'] == 27 and first['more'] and len(first['items']) == 25 and not last['more']
+    assert len({v['id'] for v in first['items']+last['items']}) == 27 and 'body' not in first['items'][0]
+    api(path+'?state=invalid', token=user, status=400)
+    api(path+'?q='+'x'*129, token=user, status=400)
+    member.goto(base+'/#/r/alice~draft/issues')
+    member.reload()
+    panel = member.locator('#issue-list')
+    expect(panel.locator('li')).to_have_count(25)
+    panel.get_by_role('button', name=m['inboxNext']).click()
+    expect(panel.locator('li')).to_have_count(2)
+    panel.get_by_role('searchbox').fill(' iTem 00 [%_] ')
+    expect(panel.locator('li')).to_have_count(1)
+    expect(panel.get_by_role('button', name=m['inboxPrevious'])).to_have_count(0)
+    panel.get_by_role('button', name=m['newIssue']).click()
+    dialog = member.get_by_role('dialog', name=m['newIssue'])
+    title = dialog.get_by_label(m['title'], exact=True)
+    title.fill('界'*67)
+    expect(dialog.get_by_role('button', name=m['create'], exact=True)).to_be_disabled()
+    title.fill('Review release')
+    dialog.locator('textarea').fill('Do not copy these instructions into the task')
+    with member.expect_response(base+'/api/v1/'+path) as created:
+        dialog.get_by_role('button', name=m['create'], exact=True).click()
+    issue = created.value.json()
+    assert issue['author'] == 'alice' and issue['edit_revision'] == 0
+    url = base+'/#/r/alice~draft/issue/'+issue['id']
+    member.wait_for_url(url, timeout=5000)
+    member.reload()
+    detail = member.locator('#issue-detail')
+    def button(key):
+        return detail.get_by_role('button', name=m[key], exact=True)
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        words = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        member.set_viewport_size(dict(width=width, height=820))
+        member.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        expect(detail.get_by_role('button', name=words['issueTask'])).to_be_visible()
+        assert member.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    item = 'issues/'+issue['id']
+    edit = dict(title='Another change', body='New body', state='open', expected_revision=0)
+    api(item, edit, fixture['STATIC'], 403, method='PATCH')
+    api(item, dict(edit, author='alice'), user, 422, method='PATCH')
+    api(item, dict(title='old', body='', state='open'), user, 422, method='PATCH')
+    api(item+'/comments', dict(author='alice', body='forged'), user, 422)
+    link = dict(target={'task': other}, linked=True, expected_revision=0)
+    api(item+'/links', link, user, 409)
+    api(item+'/links', link, fixture['STATIC'], 403)
+    button('edit').click()
+    draft = detail.get_by_label(m['title'], exact=True)
+    draft.fill('Local edit')
+    note = detail.get_by_label(m['writeAComment'])
+    note.fill('First line\nSecond line')
+    button('send').click()
+    expect(note).to_have_value('')
+    expect(draft).to_have_value('Local edit')
+    assert api(item, token=user)['comment_count'] == 1
+    assert api(item, edit, admin, method='PATCH')['edit_revision'] == 1
+    button('saveChanges').click()
+    expect(detail.get_by_text(m['issueDraftStale'])).to_be_visible()
+    expect(detail.locator('h2')).to_have_text(edit['title'])
+    expect(draft).to_have_value('Local edit')
+    expect(button('saveChanges')).to_be_disabled()
+    button('cancelEdit').click()
+    button('closeIssue').click()
+    button('reopen').click()
+    expect(button('closeIssue')).to_be_enabled()
+    link.update(target={'pull_request': pr}, expected_revision=3)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.execute("CREATE TRIGGER reject_link BEFORE INSERT ON audit_log WHEN NEW.event LIKE '%issue.linked%' BEGIN SELECT RAISE(ABORT,'interrupt'); END")
+        db.commit()
+        api(item+'/links', link, user, 500)
+        db.execute('DROP TRIGGER reject_link')
+        db.commit()
+    assert not api(item, token=user)['pull_request_ids']
+    detail.get_by_role('combobox').select_option(json.dumps(link['target'], separators=(',', ':')))
+    button('link').click()
+    expect(detail.locator(f'a[href="#/pr/{pr}"]')).to_be_visible()
+    api(item+'/links', link, admin, 409)
+    detail.get_by_role('button', name=m['unlink']+' · Linked project').click()
+    expect(detail.locator(f'a[href="#/pr/{pr}"]')).to_have_count(0)
+    assert api(item, token=user)['edit_revision'] == 5
+    before = api('bootstrap', token=user)
+    button('issueTask').click()
+    task = member.locator('dialog.j-task')
+    expect(task.get_by_text(m['issueTaskHint'])).to_be_visible()
+    expect(task.locator('textarea')).to_have_value('')
+    task.get_by_role('button', name=m['unlink'], exact=True).click()
+    task.get_by_role('button', name=m['linkIssue']).click()
+    task.get_by_role('searchbox').fill('another change')
+    task.get_by_role('button', name='Another change').click()
+    task.locator('[name=title]').fill('Verify this release')
+    submit = task.locator('[type=submit]')
+    expect(submit).to_be_enabled()
+    api(item, dict(edit, title='Recheck before linking', expected_revision=5), admin, method='PATCH')
+    endpoint = base+'/api/v1/task-runs'
+    with member.expect_response(endpoint) as rejected:
+        submit.click()
+    assert rejected.value.status == 409 and api('bootstrap', token=user)['tasks'] == before['tasks']
+    expect(submit).to_be_disabled()
+    task.get_by_role('button', name=m['issueCheck']).click()
+    with member.expect_response(endpoint) as accepted:
+        submit.click()
+    run = accepted.value.json()
+    member.wait_for_url(base+'/#/run/'+run['id'])
+    body = accepted.value.request.post_data_json
+    assert body['preview']['issue'] == dict(id=issue['id'], expected_revision=6)
+    assert api('task-runs', body, user, 201) == run
+    assert api(item, token=user)['task_ids'] == [run['task_id']]
+    assert api(item, token=user)['edit_revision'] == 7
+    member.goto(url)
+    expect(detail.locator(f'a[href="#/run/{run["id"]}"]')).to_have_text('Verify this release')
+    print('Issues: trilingual 25+2, literal search, comments, draft conflict, PR links, atomic Task and replay OK')
+
+
 def check_repository_visibility(directory, base, member, admin, user, alice, page):
     page.set_viewport_size(dict(width=375, height=812))
     page.goto(base + '/#/admin')
@@ -3618,6 +3739,7 @@ def exercise(directory, admin, password, browser):
     assert not errors, errors
     print('Server-specific check history, 375px expansion and three localized failure states OK')
     check_task_dialog(base, page, member, admin, user, model)
+    check_issues(directory, base, member, admin, user)
     check_repository_visibility(directory, base, member, admin, user, alice, page)
     check_account_change(member, base, password)
     assert not errors, errors

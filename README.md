@@ -34,6 +34,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 - **首次提交**：可在空仓库[直接新建文件并提交](docs/OPERATIONS.md#first-commit-in-the-browser)，支持一次创建多个文件；首次提交后默认分支受保护
 - **在线编辑**：可在一次提交中[改名、移动和删除文本文件](docs/OPERATIONS.md#moving-and-deleting-files-in-the-browser)。提交前可撤销；分支更新后，删除须重新核对最新内容
 - **分支与标签**：可按名称筛选分支、[查找、创建和删除轻量或附注标签](docs/OPERATIONS.md#branches-and-tags)，复制对象编号，按文件或目录分页查看固定版本的提交历史
+- **议题**：可按标题和状态查找议题，评论、关联同仓库拉取请求和任务，或[从议题创建任务](docs/OPERATIONS.md#issues-and-linked-work)。任务指令由你单独填写
 - **普通拉取请求**：个人仓库所有者和超级管理员可[编辑、关闭或重开](docs/OPERATIONS.md#ordinary-pull-request-changes)。修改后须重新审批，旧审校记录仍可查看
 - **审校**：可单独发表评论，或从冲突列表跳转到对应文件差异；普通拉取请求存在合并冲突时会暂停网页批准并合并操作
 - **合并方式**：人工合并普通拉取请求时，可保留两个分支的历史、压缩为一次提交，或[逐个变基](docs/API.md#merge-methods)并保留原作者和提交说明

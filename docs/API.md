@@ -32,7 +32,7 @@ merge, webhooks, repository model selection, capability probes, basic task and r
 agent dispatch, manual and `jewel.run` workflow previews, manual launches, workflow values,
 post-merge grant preview and revocation, UTC timers and push checks, direct workflow
 submission, full and paginated Run jobs, job details,
-cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists,
+cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport, job execution
@@ -41,7 +41,7 @@ check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for six remote
+document, exercise the local operations and check denial paths for eight remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -915,6 +915,16 @@ To flag a specific problem, add `"annotation":{"severity":"warning","suggestion"
 The created review and history expose `findings:[{severity,file,line,message,suggestion}]`. For human annotations there is one entry: `file` and `line` come from the verified anchor, `message` from `body`, and the side from `anchor.side`. The audit includes severity but omits the suggestion. Ordinary comments omit `findings`. Valid independent reviewer reports expose up to 32 source-side findings and `confidence` (0–1), retaining their original JSON `body`. Never infer an independent report from comment text.
 
 For a PR from `agent/<run_id>` into the same repository's default branch, a `request_changes` review while `Reviewing` sends the Run to `Rework`. Its event references the review and both Git revisions. Concurrent rejections in the same review round spend one attempt. A reviewed merge that conflicts returns HTTP 409 with `{"error":"merge conflict","paths":[...]}` (up to 64 paths, 512 characters each). Both branches and the open PR are preserved. Run events record `MergeConflict` and then `Rework`, or `NeedsHuman` if the Task's shared rework budget is exhausted. A changed branch requires fresh approval.
+
+### Job artifact transfers
+
+POST one JSON chunk at a time to `/api/v1/jobs/{id}/artifacts`. The outer request limit is 2 MiB **including** Base64 and JSON. `encoding` is `identity` (default) or `zstd` before Base64. Each decoded chunk must contain 1–4194304 bytes within `total_size` (1–4294967296 bytes). `offset` starts at zero. `name` is a nonblank basename of at most 255 UTF-8 bytes. `media_type` defaults to `application/octet-stream` and `retention_days` to 30 (1–3650). Send `complete:true` to request verification and publication; the default is false. A 200 returns `{artifact,transfer:{digest,received,complete}}`. `received` is the staged file length, not proof that all earlier ranges were received. Only final verification publishes a binding.
+
+The server rechecks the original session, delegation, runner and Job version when recording the upload intent and when accepting the reply. A rejected or missing receipt cannot grant download access. On `409 artifact_job_changed`, reread the Job and its artifact list before deciding whether to upload again. A lost reply may leave a file on the worker until cleanup.
+
+GET `/api/v1/jobs/{id}/artifacts/{digest}?offset=0&length=262144` returns `{digest,offset,total_size,data,complete}`. `length` defaults to 4194304 bytes (range 1–4194304). At EOF the response has empty Base64 `data` and `complete:true`. The controller rechecks access to the original worker before and after the read and rejects changed bindings (`409 artifact_source_changed`) and invalid replies (502). Successful transfers use `Cache-Control: private, no-store`.
+
+Verify SHA-256 over all decoded bytes before using a file. The controller can check the entire hash only when a single response contains the entire file. In a secure browser context, the Job panel downloads files up to 32 MiB in 256 KiB ranges, verifies the full hash and saves `jewel-<digest>.bin`. An interrupted transfer can resume in the open panel. Cancellation, refreshing the list or leaving the panel discards the in-memory bytes.
 
 ### Event replay
 

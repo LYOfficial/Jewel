@@ -329,11 +329,6 @@ async fn serve() -> Result<()> {
             post(release_run_takeover),
         )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
-        .route("/api/v1/jobs/{id}/artifacts", post(upload_job_artifact))
-        .route(
-            "/api/v1/jobs/{id}/artifacts/{digest}",
-            get(download_job_artifact),
-        )
         .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route(
             "/api/v1/models/{id}/adapt",
@@ -4048,22 +4043,37 @@ struct ReplayQuery {
     after: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct UploadJobArtifactRequest {
+    #[schema(pattern = "^[0-9a-fA-F]{64}$")]
     digest: String,
+    #[schema(min_length = 1, max_length = 255)]
     name: String,
+    #[schema(minimum = 1, maximum = 4294967296u64)]
     total_size: u64,
     #[serde(default = "default_artifact_media_type")]
+    #[schema(min_length = 1, max_length = 255, default = "application/octet-stream")]
     media_type: String,
     #[serde(default = "default_artifact_retention_days")]
+    #[schema(minimum = 1, maximum = 3650, default = 30)]
     retention_days: i64,
     #[serde(default)]
     offset: u64,
     #[serde(default)]
     complete: bool,
+    /// Base64 of a raw or zstd-compressed chunk. Decoded length: 1 to 4194304 bytes.
+    #[schema(min_length = 1, write_only)]
     data: String,
     #[serde(default)]
+    #[schema(pattern = "^(identity|zstd)$")]
     encoding: Option<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct ArtifactTransfer {
+    artifact: jewel_store::ArtifactRecord,
+    transfer: jewel_node::ArtifactPutChunkResponse,
 }
 
 fn default_artifact_media_type() -> String {
@@ -4074,11 +4084,15 @@ const fn default_artifact_retention_days() -> i64 {
     30
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 struct DownloadJobArtifactQuery {
     #[serde(default)]
+    #[param(required = false, default = 0)]
     offset: u64,
     #[serde(default = "default_artifact_chunk_size")]
+    #[param(required = false, minimum = 1, maximum = 4194304, default = 4194304)]
     length: u64,
 }
 
@@ -4141,22 +4155,22 @@ fn artifact_gate(digest: &str) -> &'static tokio::sync::Mutex<()> {
     &GATES[usize::from(index)]
 }
 
+/// Relay one chunk to the current runner. Only a verified final receipt binds the digest.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/artifacts", tag = "Jobs", request_body = UploadJobArtifactRequest,
+    responses((status = 200, body = ArtifactTransfer), (status = 400), (status = 404),
+        (status = 409, description = "Missing or changed runner, changed job or incompatible node"),
+        (status = 413, description = "JSON body exceeds 2 MiB"), (status = 422), (status = 502), (status = 507)))]
 async fn upload_job_artifact(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<UploadJobArtifactRequest>,
 ) -> impl IntoResponse {
-    match base64::engine::general_purpose::STANDARD.decode(request.data.as_bytes()) {
-        Ok(_) => {}
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
-        }
-    }
+    let session = match server_access::optional_session(&auth, &headers) {
+        Ok(session) => session,
+        Err(error) => return error,
+    };
     let total_size = match i64::try_from(request.total_size) {
         Ok(size) => size,
         Err(_) => {
@@ -4179,8 +4193,20 @@ async fn upload_job_artifact(
     if let Err(error) = Store::validate_artifact_name(&request.name) {
         return store_error(error);
     }
+    let chunk = ArtifactPutChunkRequest {
+        digest: request.digest.to_ascii_lowercase(),
+        offset: request.offset,
+        total_size: request.total_size,
+        data: request.data,
+        encoding: request.encoding,
+        complete: request.complete,
+    };
+    let end = match chunk.checked_end() {
+        Ok(end) => end,
+        Err(_) => return store_error(StoreError::InvalidValue("artifact chunk".into())),
+    };
     let _gate = artifact_gate(&request.digest).lock().await;
-    let job = match store.job(&id).await {
+    let job = match store.job_detail(&id, session).await {
         Ok(job) => job,
         Err(error) => return store_error(error),
     };
@@ -4194,14 +4220,6 @@ async fn upload_job_artifact(
                 .into_response()
         }
     };
-    if let Some(user) = server_access::member(&auth) {
-        if let Err(error) = store
-            .check_run_server(&job.run_id, &user.user.id, Some(server_id), false)
-            .await
-        {
-            return store_error(error);
-        }
-    }
     match store.artifact(&request.digest).await {
         Ok(record) if record.size != total_size => {
             return store_error(StoreError::InvalidValue("artifact size mismatch".into()));
@@ -4209,21 +4227,7 @@ async fn upload_job_artifact(
         Ok(_) | Err(StoreError::NotFound) => (),
         Err(error) => return store_error(error),
     }
-    let result = relay_artifact_chunk(
-        &store,
-        &job,
-        auth.as_deref(),
-        &input,
-        ArtifactPutChunkRequest {
-            digest: request.digest.clone(),
-            offset: request.offset,
-            total_size: request.total_size,
-            data: request.data,
-            encoding: request.encoding,
-            complete: request.complete,
-        },
-    )
-    .await;
+    let result = relay_artifact_chunk(&store, &job, session, &input, chunk, end).await;
     match result {
         Ok((value, receipt)) => {
             let artifact = match store
@@ -4237,11 +4241,21 @@ async fn upload_job_artifact(
                 .await
             {
                 Ok(artifact) => artifact,
+                Err(StoreError::Conflict) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({"error":"artifact_job_changed"})),
+                    )
+                        .into_response()
+                }
                 Err(error) => return store_error(error),
             };
             (
-                StatusCode::OK,
-                Json(json!({"artifact": artifact, "transfer": value})),
+                [(header::CACHE_CONTROL, "private, no-store")],
+                Json(ArtifactTransfer {
+                    artifact,
+                    transfer: value,
+                }),
             )
                 .into_response()
         }
@@ -4249,33 +4263,70 @@ async fn upload_job_artifact(
     }
 }
 
+/// Read a verified binding from the original worker, even if a retry moved the job.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/artifacts/{digest}", tag = "Jobs", params(DownloadJobArtifactQuery),
+    responses((status = 200, body = jewel_node::ArtifactGetChunkResponse), (status = 400), (status = 404),
+        (status = 409, description = "Artifact source changed"), (status = 502)))]
 async fn download_job_artifact(
     State(store): State<Store>,
     Path((id, digest)): Path<(String, String)>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Query(query): Query<DownloadJobArtifactQuery>,
-) -> impl IntoResponse {
-    let digest = digest.to_ascii_lowercase();
-    let member = server_access::member(&auth).map(|user| user.user.id.as_str());
-    let (server_id, tracked) = match store.artifact_source(&id, &digest, member).await {
-        Ok(source) => source,
-        Err(error) => return store_error(error),
-    };
-    match relay_artifact_get_chunk(
-        &store,
-        &server_id,
-        tracked,
-        ArtifactGetChunkRequest {
-            digest,
-            offset: query.offset,
-            length: query.length,
-        },
-    )
-    .await
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::optional_session(&auth, &headers)?;
+    if digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || !(1..=default_artifact_chunk_size()).contains(&query.length)
     {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({"error": error}))).into_response(),
+        return Err(store_error(StoreError::InvalidValue(
+            "artifact range or digest".into(),
+        )));
     }
+    let digest = digest.to_ascii_lowercase();
+    let source = || store.artifact_source(&id, &digest, session);
+    let original = source().await.map_err(store_error)?;
+    let size = u64::try_from(original.size).map_err(|_| artifact_relay_failed())?;
+    if query.offset > size {
+        return Err(store_error(StoreError::InvalidValue(
+            "artifact offset".into(),
+        )));
+    }
+    let request = ArtifactGetChunkRequest {
+        digest: digest.clone(),
+        offset: query.offset,
+        length: query.length,
+    };
+    let _access =
+        server_revocation::access(&original.server_id).ok_or_else(artifact_relay_failed)?;
+    let mut node = node_session_for_server(&store, &original.server_id)
+        .await
+        .map_err(|_| artifact_relay_failed())?;
+    let changed = || {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"artifact_source_changed"})),
+        )
+            .into_response()
+    };
+    if source().await.map_err(store_error)? != original {
+        return Err(changed());
+    }
+    let value = relay_artifact_get_chunk(&mut node, original.receipt.is_some(), &request, size)
+        .await
+        .ok_or_else(artifact_relay_failed)?;
+    if source().await.map_err(store_error)? != original {
+        return Err(changed());
+    }
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(value)))
+}
+
+fn artifact_relay_failed() -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error":"artifact relay failed"})),
+    )
+        .into_response()
 }
 
 async fn node_session_for_server(store: &Store, server_id: &str) -> Result<NodeSession, String> {
@@ -4314,10 +4365,17 @@ async fn trusted_job_session(store: &Store, server_id: &str) -> Result<NodeSessi
 async fn relay_artifact_chunk(
     store: &Store,
     job: &jewel_store::JobRecord,
-    actor: Option<&jewel_store::AuthUserRecord>,
+    token: Option<&str>,
     input: &CreateArtifactInput<'_>,
     request: ArtifactPutChunkRequest,
-) -> Result<(jewel_node::ArtifactPutChunkResponse, String), (StatusCode, &'static str)> {
+    end: u64,
+) -> Result<
+    (
+        jewel_node::ArtifactPutChunkResponse,
+        jewel_store::ArtifactUpload,
+    ),
+    (StatusCode, &'static str),
+> {
     let failed = (StatusCode::BAD_GATEWAY, "artifact relay failed");
     let server_id = job.runner_server_id.as_deref().ok_or(failed)?;
     let _access = server_revocation::access(server_id).ok_or(failed)?;
@@ -4326,14 +4384,14 @@ async fn relay_artifact_chunk(
         .map_err(|_| failed)?;
     let mut params = serde_json::to_value(&request).map_err(|_| failed)?;
     let receipt = store
-        .begin_artifact_upload(input, job, actor)
+        .begin_artifact_upload(input, job, token)
         .await
         .map_err(|error| match error {
             StoreError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             StoreError::Conflict => (StatusCode::CONFLICT, "artifact_job_changed"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "artifact intent failed"),
         })?;
-    params["receipt"] = json!(receipt);
+    params["receipt"] = json!(receipt.receipt());
     let response = session
         .request(RpcRequest {
             id: 1,
@@ -4343,12 +4401,15 @@ async fn relay_artifact_chunk(
         .await
         .map_err(|_| failed)?;
     let _ = session.close().await;
+    if response.result.is_some() && response.error.is_some() {
+        return Err(failed);
+    }
     if let Some(error) = response.error {
         // Only these errors prove the node never started writing. A generic
         // failure may have happened after rename (e.g. directory fsync).
         if matches!(error.code, jewel_node::STORAGE_FULL | -32601) {
             if let Err(e) = store
-                .dismiss_artifact_upload(input.digest, server_id, &receipt)
+                .dismiss_artifact_upload(input.digest, server_id, receipt.receipt())
                 .await
             {
                 tracing::warn!(error=%e, "could not retire rejected artifact upload");
@@ -4363,14 +4424,14 @@ async fn relay_artifact_chunk(
         });
     }
     let mut result = response.result.ok_or(failed)?;
-    if result["receipt"] != receipt {
+    if result["receipt"] != receipt.receipt() {
         return Err(failed);
     }
     let ack: jewel_node::ArtifactPutChunkResponse =
         serde_json::from_value(result["transfer"].take()).map_err(|_| failed)?;
-    if !ack.digest.eq_ignore_ascii_case(&request.digest)
+    if ack.digest != request.digest
         || ack.complete != request.complete
-        || ack.received <= request.offset
+        || ack.received < end
         || ack.received > request.total_size
         || (ack.complete && ack.received != request.total_size)
     {
@@ -4380,13 +4441,12 @@ async fn relay_artifact_chunk(
 }
 
 async fn relay_artifact_get_chunk(
-    store: &Store,
-    server_id: &str,
+    session: &mut NodeSession,
     tracked: bool,
-    request: ArtifactGetChunkRequest,
-) -> Result<serde_json::Value, String> {
-    let _access = server_revocation::access(server_id).ok_or("worker unavailable")?;
-    let mut session = node_session_for_server(store, server_id).await?;
+    request: &ArtifactGetChunkRequest,
+    size: u64,
+) -> Option<jewel_node::ArtifactGetChunkResponse> {
+    use sha2::{Digest, Sha256};
     let response = session
         .request(RpcRequest {
             id: 1,
@@ -4396,16 +4456,34 @@ async fn relay_artifact_get_chunk(
                 "artifact.get_chunk"
             }
             .into(),
-            params: serde_json::to_value(request).map_err(|error| error.to_string())?,
+            params: serde_json::to_value(request).ok()?,
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .ok()?;
     let _ = session.close().await;
-    response.result.ok_or_else(|| {
-        response
-            .error
-            .map_or_else(|| "artifact relay failed".into(), |error| error.message)
-    })
+    if response.error.is_some() {
+        return None;
+    }
+    let value: jewel_node::ArtifactGetChunkResponse =
+        serde_json::from_value(response.result?).ok()?;
+    let length = request.length.min(size.checked_sub(request.offset)?);
+    if value.digest != request.digest
+        || value.offset != request.offset
+        || value.total_size != size
+        || value.complete != (request.offset + length == size)
+        || value.data.len() as u64 != length.div_ceil(3) * 4
+    {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&value.data)
+        .ok()?;
+    if bytes.len() as u64 != length
+        || (length == size && hex::encode(Sha256::digest(&bytes)) != request.digest)
+    {
+        return None;
+    }
+    Some(value)
 }
 
 async fn relay_artifact_remove(

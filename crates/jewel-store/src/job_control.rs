@@ -66,7 +66,10 @@ impl ReplayReader {
         })
     }
 
-    async fn operator(&self, tx: &mut Transaction<'_, Sqlite>) -> Result<Operator, StoreError> {
+    pub(super) async fn operator(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> Result<Operator, StoreError> {
         let Some(hash) = &self.token_hash else {
             return Ok(Operator::Automation);
         };
@@ -133,7 +136,11 @@ impl Operator {
         }
     }
 
-    async fn check(&self, tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<(), StoreError> {
+    pub(super) async fn check(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+    ) -> Result<(), StoreError> {
         if let Some(user) = self.member() {
             let allowed: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM authorized_jobs WHERE id=? AND delegated_by=?)",

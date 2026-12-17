@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
 
-from remote_contract import REMOTE
+from remote_contract import REMOTE, ROUTES
 
 
 fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
@@ -997,7 +997,28 @@ def exercise(spec, directory, admin, extra_secrets, password):
             assert item['digest'] == digest and item['size'] == 42
             with urlopen(Request(base+artifacts, headers={'Authorization': 'Bearer '+token}), timeout=5) as response:
                 assert 'private, no-store' in response.headers['Cache-Control'] and json.load(response)['items'] == [item]
-            api(artifacts, {}, admin, 422)
+            download = artifacts + '/' + digest
+            upload = dict(name='test.txt', digest=digest, total_size=42, data='YQ==')
+            for caller, status in ((None, 401), (member, 403)):
+                call(artifacts, upload, status, token=caller)
+                call(download, token=caller, status=status)
+            for caller in (admin, fixture['STATIC']):
+                call(artifacts, upload, 409, token=caller)
+                call(download, token=caller, status=404)
+            call('jobs/missing/artifacts', upload, 404)
+            call(artifacts, dict(upload, data='invalid'), 400)
+            call(artifacts, dict(upload, offset=42), 400)
+            call(artifacts, dict(upload, encoding='zstd'), 400)
+            call(artifacts, dict(upload, name='../invalid'), 400)
+            for changes in [dict(total_size=0), dict(retention_days=3651), dict(encoding='gzip'), dict(digest='bad')]:
+                api(artifacts, dict(upload, **changes), admin, 400)
+            for body in [{}, dict(upload, receipt='forged')]:
+                api(artifacts, body, admin, 422)
+            check_outer_limit(artifacts, admin)
+            for suffix in ['?offset=-1', '?length=0', '?length=4194305', '?length=1&length=2', '?unknown=1']:
+                call(download + suffix, status=400)
+            call(artifacts + '/bad', status=400)
+            assert not db.execute('SELECT 1 FROM artifact_uploads WHERE job_id=?', (job,)).fetchall()
             streams = []
             for path in ['runs/'+run+'/events', 'jobs/'+job+'/logs']:
                 live = path + '/stream'
@@ -1330,7 +1351,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_audit(call, directory, admin)
     ids = {op['operationId'] for op in routes.values()}
     assert len(ids) == len(routes)
-    compose = {spec['paths']['/api/v1/servers/{id}/' + name]['post']['operationId'] for name in REMOTE}
+    compose = {spec['paths'][path][verb]['operationId'] for path, verb in ROUTES.values()}
     assert ids - seen == compose, ids - seen
     print(f"OpenAPI {spec['openapi']}: {len(spec['paths'])} paths, {len(seen)} live operations, "
           f"{len(compose)} remote denials (success requires Compose), {len(spec['components']['schemas'])} schemas; "

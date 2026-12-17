@@ -15,13 +15,13 @@ import {
 import { CardHead, Chip, Empty, IconBox, shortId, statusKind, StreamNotice } from "./RunShared";
 import { subscribe, type ReplayState } from "./replay";
 import { requestId } from "./requestId";
+import ArtifactList, { type JobArtifact } from "./ArtifactList";
 import { useResource } from "./useResource";
 import { VirtualLog } from "./VirtualLog";
 
 const RetryGroup = lazy(() => import("./RetryGroup"));
 
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
-type JobArtifact = { digest: string; size: number; media_type: string; retention_until: string; created_at: string };
 
 function validArtifacts(list: { items: JobArtifact[] }) {
   const seen = new Set<string>();
@@ -47,7 +47,7 @@ function validArtifacts(list: { items: JobArtifact[] }) {
 }
 
 function JobArtifacts({ api, job }: { api: Api; job: Job }) {
-  const { tr, time } = useLanguage();
+  const { tr } = useLanguage();
   const [revision, reload] = useState(0);
   const { value, error } = useResource<{ items: JobArtifact[] }>(
     api,
@@ -81,17 +81,7 @@ function JobArtifacts({ api, job }: { api: Api; job: Job }) {
           {tr("loadingDetails")}
         </p>
       ) : value.items.length ? (
-        <ul className="mt-1 space-y-2">
-          {value.items.map((artifact) => (
-            <li className="flex flex-wrap gap-x-2 gap-y-1" key={artifact.digest}>
-              <code title={artifact.digest}>{artifact.digest.slice(0, 12)}…</code>
-              <span className="break-all">{artifact.media_type}</span>
-              <span className="text-[var(--muted)]">
-                {Math.ceil(artifact.size / 1024)} {tr("retentionUntil")} {time(artifact.retention_until)}
-              </span>
-            </li>
-          ))}
-        </ul>
+        <ArtifactList api={api} job={job.id} items={value.items} />
       ) : (
         <p className="j-muted mt-1">{tr("noLinkedArtifacts")}</p>
       )}

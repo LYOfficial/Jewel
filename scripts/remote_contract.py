@@ -11,6 +11,9 @@ from urllib.request import Request, urlopen
 SSH = {'probe', 'install-node', 'node-update', 'key-rotation', 'revoke'}
 ENGINE = {'docker'}
 REMOTE = SSH | ENGINE
+ARTIFACTS = {'upload': ('/api/v1/jobs/{id}/artifacts', 'post'),
+             'download': ('/api/v1/jobs/{id}/artifacts/{digest}', 'get')}
+ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS
 
 
 class RemoteContract:
@@ -23,11 +26,11 @@ class RemoteContract:
         with urlopen(req, timeout=10) as response:
             spec = json.load(response)
         self.validator = Draft202012Validator(spec)
-        self.operations = {name: spec['paths']['/api/v1/servers/{id}/' + name]['post'] for name in REMOTE}
+        self.operations = {name: spec['paths'][path][verb] for name, (path, verb) in ROUTES.items()}
         self.successes = set()
 
     def check(self, name, body, status, result):
-        if not self.enabled or name not in REMOTE:
+        if not self.enabled or name not in ROUTES:
             return
         op = self.operations[name]
 
@@ -37,7 +40,7 @@ class RemoteContract:
             if issue:
                 raise AssertionError((name, status, list(issue.path), list(issue.schema_path)))
 
-        if name != 'probe':
+        if name not in ('probe', 'download'):
             validate(op['requestBody'], body)
         response = op['responses'][str(status)]
         if status in (200, 202):

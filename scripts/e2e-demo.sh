@@ -475,7 +475,7 @@ wait_job() {
 wait_job
 api_curl -fsS "$job_api/logs" | grep -q 'health version OK'
 artifact_job=$job_api
-python3 scripts/test-job-artifacts.py "$artifact_job"
+printf '%s\n' "$account" | python3 scripts/test-job-artifacts.py "$artifact_job"
 jobs=$(api_curl -fsS "$run_api/jobs" | python3 -c 'import json,sys
 rows=[j for j in json.load(sys.stdin)["items"] if j.get("run_oid")]
 assert len(rows)==3 and all(j["run_oid"]==sys.argv[1] and j["trust_level"]=="presubmit" for j in rows),rows

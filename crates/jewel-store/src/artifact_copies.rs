@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A retry can move a job to a different worker. Only a successful upload
 //! receipt identifies a copy; neither the current runner nor the pool does.
-use super::{ArtifactRecord, AuthUserRecord, CreateArtifactInput, JobRecord, Store, StoreError};
+use super::{
+    audit_actor, job_control::Operator, ArtifactRecord, CreateArtifactInput, JobRecord,
+    ReplayReader, Store, StoreError,
+};
 use sqlx::SqlitePool;
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
@@ -35,22 +38,25 @@ pub struct ArtifactCleanup {
     pub pending: bool,
 }
 
-// The same predicate gates the send and the receipt. Never hold a SQLite
-// transaction across SSH, or use a cached grant after waiting for the node.
-async fn authorize_upload(
-    tx: &mut sqlx::SqliteConnection,
-    receipt: &str,
-) -> Result<(), StoreError> {
-    let permitted: bool = sqlx::query_scalar(
-        "SELECT u.actor IS NULL OR (u.admin AND EXISTS(SELECT 1 FROM users WHERE id=u.actor AND is_superadmin))
-           OR (NOT u.admin AND j.delegated_by IS u.actor AND EXISTS(SELECT 1 FROM authorized_jobs a WHERE a.id=j.id))
-         FROM artifact_uploads u JOIN jobs j ON j.id=u.job_id
-         WHERE u.receipt=? AND j.runner_server_id=u.server_id AND j.state_version=u.job_version",
-    ).bind(receipt).fetch_optional(tx).await?.ok_or(StoreError::Conflict)?;
-    if !permitted {
-        return Err(StoreError::Forbidden);
+/// Only the live request can publish a copy. On restart the persistent receipt
+/// may be used for cleanup, but cannot reconstruct the caller's session.
+pub struct ArtifactUpload {
+    receipt: String,
+    reader: ReplayReader,
+}
+
+impl ArtifactUpload {
+    pub fn receipt(&self) -> &str {
+        &self.receipt
     }
-    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct ArtifactSource {
+    pub server_id: String,
+    pub size: i64,
+    // A legacy copy has no receipt and uses the original artifact RPC.
+    pub receipt: Option<String>,
 }
 
 impl Store {
@@ -60,34 +66,37 @@ impl Store {
         &self,
         input: &CreateArtifactInput<'_>,
         job: &JobRecord,
-        actor: Option<&AuthUserRecord>,
-    ) -> Result<String, StoreError> {
+        session: Option<&str>,
+    ) -> Result<ArtifactUpload, StoreError> {
         input.validate()?;
         let worker = job
             .runner_server_id
             .as_deref()
             .ok_or(StoreError::Conflict)?;
+        let reader = ReplayReader::capture(session)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let operator = reader.operator(&mut tx).await?;
+        operator.check(&mut tx, &job.id).await?;
         let receipt = uuid::Uuid::now_v7().simple().to_string();
         let written = sqlx::query(
             "INSERT INTO artifact_uploads(receipt,digest,job_id,job_version,actor,admin,server_id)
-             SELECT ?,?,?,?,?,?,id FROM servers WHERE id=? AND role='worker' AND host_key_confirmed=1 AND status='ready'",
+             SELECT ?,?,j.id,j.state_version,?,?,s.id FROM servers s JOIN jobs j ON j.runner_server_id=s.id
+             WHERE j.id=? AND j.state_version=? AND s.id=? AND s.role='worker' AND s.host_key_confirmed=1 AND s.status='ready'",
         )
         .bind(&receipt)
         .bind(input.digest.to_ascii_lowercase())
+        .bind(session.map(|_| audit_actor()))
+        .bind(matches!(operator, Operator::Admin))
         .bind(&job.id)
         .bind(job.state_version)
-        .bind(actor.map(|a| &a.user.id))
-        .bind(actor.is_some_and(|a| a.is_superadmin))
         .bind(worker)
         .execute(&mut *tx)
         .await?;
         if written.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
-        authorize_upload(&mut tx, &receipt).await?;
         tx.commit().await?;
-        Ok(receipt)
+        Ok(ArtifactUpload { receipt, reader })
     }
 
     pub async fn dismiss_artifact_upload(
@@ -111,25 +120,34 @@ impl Store {
         input: &CreateArtifactInput<'_>,
         job: &str,
         worker: &str,
-        receipt: &str,
+        upload: &ArtifactUpload,
         completed_name: Option<&str>,
     ) -> Result<ArtifactRecord, StoreError> {
         input.validate()?;
-        if receipt.len() != 32
-            || receipt == "00000000000000000000000000000000"
-            || !receipt
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return Err(StoreError::InvalidValue("artifact receipt".into()));
-        }
+        let receipt = upload.receipt();
         if let Some(name) = completed_name {
             Self::validate_artifact_name(name)?;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let digest = input.digest.to_ascii_lowercase();
-        authorize_upload(&mut tx, receipt).await?;
-        if sqlx::query("DELETE FROM artifact_uploads WHERE digest=? AND server_id=? AND receipt=? AND job_id=? AND due>unixepoch()")
+        let operator = upload.reader.operator(&mut tx).await?;
+        operator.check(&mut tx, job).await?;
+        let actor = (!matches!(operator, Operator::Automation)).then(audit_actor);
+        let admin = matches!(operator, Operator::Admin);
+        let permitted: bool = sqlx::query_scalar(
+            "SELECT actor IS ? AND admin=? FROM artifact_uploads WHERE receipt=?",
+        )
+        .bind(actor)
+        .bind(admin)
+        .bind(receipt)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::Conflict)?;
+        if !permitted {
+            return Err(StoreError::Forbidden);
+        }
+        if sqlx::query("DELETE FROM artifact_uploads WHERE digest=? AND server_id=? AND receipt=? AND job_id=? AND due>unixepoch()
+             AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=artifact_uploads.job_id AND j.runner_server_id=artifact_uploads.server_id AND j.state_version=artifact_uploads.job_version)")
             .bind(&digest)
             .bind(worker)
             .bind(receipt)
@@ -157,7 +175,7 @@ impl Store {
         .ok_or_else(|| StoreError::InvalidValue("artifact size mismatch".into()))?;
         if sqlx::query(
             "INSERT INTO artifact_copies(digest,server_id,receipt)
-            SELECT ?,id,? FROM servers WHERE id=? AND role='worker' AND host_key_confirmed=1
+            SELECT ?,id,? FROM servers WHERE id=? AND role='worker' AND host_key_confirmed=1 AND status='ready'
             ON CONFLICT(digest,server_id) DO UPDATE SET touched=0,receipt=excluded.receipt",
         )
         .bind(&digest)
@@ -191,18 +209,27 @@ impl Store {
         &self,
         job: &str,
         digest: &str,
-        member: Option<&str>,
-    ) -> Result<(String, bool), StoreError> {
+        session: Option<&str>,
+    ) -> Result<ArtifactSource, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let operator = Operator::resolve(&mut tx, session).await?;
+        operator.check(&mut tx, job).await?;
         // A retry may have moved the job to an authorized worker while the
         // grant for the original source has since been revoked.
-        sqlx::query_as("SELECT coalesce(s.server_id,j.runner_server_id),s.server_id IS NOT NULL
+        let source = sqlx::query_as("SELECT coalesce(s.server_id,j.runner_server_id) server_id,m.size,c.receipt
             FROM job_artifacts a JOIN jobs j ON j.id=a.job_id
+            JOIN artifacts m ON m.digest=a.digest
             LEFT JOIN artifact_sources s ON s.job_id=a.job_id AND s.digest=a.digest
-            WHERE a.job_id=?1 AND a.digest=?2 AND coalesce(s.server_id,j.runner_server_id) IS NOT NULL
+            LEFT JOIN artifact_copies c ON c.server_id=s.server_id AND c.digest=s.digest
+            JOIN servers w ON w.id=coalesce(s.server_id,j.runner_server_id)
+            WHERE a.job_id=?1 AND a.digest=?2 AND w.role='worker' AND w.host_key_confirmed=1 AND w.status='ready'
+            AND (s.server_id IS NULL OR c.receipt IS NOT NULL)
             AND (?3 IS NULL OR (j.delegated_by=?3 AND EXISTS(
                 SELECT 1 FROM authorized_run_servers g WHERE g.user_id=?3 AND g.run_id=j.run_id
                 AND g.can_use AND g.server_id=coalesce(s.server_id,j.runner_server_id)))) LIMIT 1")
-            .bind(job).bind(digest).bind(member).fetch_optional(&self.pool).await?.ok_or(StoreError::NotFound)
+            .bind(job).bind(digest).bind(operator.member()).fetch_optional(&mut *tx).await?.ok_or(StoreError::NotFound)?;
+        tx.commit().await?;
+        Ok(source)
     }
 
     /// Rotate failed hosts behind other work and recheck expiry under the digest gate.

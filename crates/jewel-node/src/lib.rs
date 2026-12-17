@@ -526,6 +526,7 @@ pub struct ArtifactPutChunkRequest {
     pub complete: bool,
 }
 
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactPutChunkResponse {
     pub digest: String,
@@ -541,6 +542,7 @@ pub struct ArtifactGetChunkRequest {
     pub length: u64,
 }
 
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactGetChunkResponse {
     pub digest: String,
@@ -2056,6 +2058,13 @@ fn artifact_put_chunk(
         Publication::Archive(receipt),
     )
     .map_err(NodeRequestError::Deployment)
+}
+
+impl ArtifactPutChunkRequest {
+    /// Validate the same bounded decoded range at both sides of the relay.
+    pub fn checked_end(&self) -> Result<u64, String> {
+        decode_chunk(self).map(|data| self.offset + data.len() as u64)
+    }
 }
 
 fn decode_chunk(request: &ArtifactPutChunkRequest) -> Result<Vec<u8>, String> {

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise locale changes against a disposable Jewel instance and Chromium."""
+import base64
 import hashlib
 import json
 import os
@@ -1049,6 +1050,70 @@ def check_log_retention(page, directory, admin, run):
     print('Job log expiry: trilingual notice, active reader reset, restart, exclusive JSON/SSE cursors and fresh replay OK')
 
 
+def check_artifact_download(page, files, panel, item):
+    m = messages['zh-CN']
+    data = bytes(range(256)) * 1024 + b'\x00\xff\n'
+    digest = hashlib.sha256(data).hexdigest()
+    artifact = dict(item, digest=digest, size=len(data), media_type='text/html')
+    page.route(files, lambda r: r.fulfill(json={'items': [artifact, dict(item, size=2**25+1)]}), times=1)
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel.get_by_text(m['artifactLimit'])).to_be_visible()
+    first = files + '/' + digest + '?offset=0&length=262144'
+    second = files + '/' + digest + '?offset=262144&length=3'
+    block = dict(digest=digest, total_size=len(data), data=base64.b64encode(data[:-3]).decode(), offset=0, complete=False)
+    tail = dict(block, offset=262144, data=base64.b64encode(data[-3:]).decode(), complete=True)
+    seen, downloads, held = [], [], []
+
+    def receive(route):
+        assert route.request.headers['authorization'].startswith('Bearer ')
+        seen.append(route.request.url)
+        if len(seen) == 1:
+            held.append(route)
+        elif len(seen) == 2:
+            route.fulfill(json=dict(block, offset=1))
+        elif route.request.url == first:
+            route.fulfill(json=block)
+        elif len(seen) == 4:
+            route.fulfill(json=dict(tail, data='AAAA'))
+        elif len(seen) == 6:
+            route.abort()
+        else:
+            route.fulfill(json=tail)
+
+    page.on('download', downloads.append)
+    page.route(first, receive)
+    page.route(second, receive)
+    start = panel.get_by_role('button', name=m['artifactDownload'], exact=True)
+    with page.expect_request(first):
+        start.click()
+    panel.get_by_role('button', name=m['cancel'], exact=True).click()
+    held.pop().fulfill(json=block)
+    start.click()
+    for _ in range(2):
+        expect(panel.get_by_text(m['artifactInvalid'])).to_be_visible()
+        assert not downloads
+        panel.get_by_role('button', name=m['retry'], exact=True).click()
+    expect(panel.get_by_text(m['artifactInterrupted'])).to_be_visible()
+    assert not downloads and seen == [first, first, first, second, first, second]
+    for lang, labels in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        region = page.get_by_role('region', name=labels['artifacts'], exact=True)
+        expect(region.get_by_text(labels['artifactInterrupted'])).to_be_visible()
+        expect(region.get_by_role('progressbar')).to_have_attribute('value', '262144')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with page.expect_download(timeout=10000) as download:
+        panel.get_by_role('button', name=m['resume'], exact=True).click()
+    expect(panel.get_by_text(m['artifactVerified'])).to_be_visible()
+    assert len(seen) == 7 and seen[-1] == second and len(downloads) == 1
+    assert download.value.suggested_filename == 'jewel-' + digest + '.bin'
+    assert download.value.path().read_bytes() == data
+    download.value.delete()
+    page.remove_listener('download', downloads.append)
+    page.unroute(first, receive)
+    page.unroute(second, receive)
+    print('Artifact download: cancel, offset, SHA-256, trilingual resume without duplicate bytes and binary save OK')
+
+
 def check_reconnect(page, directory, admin, run):
     api = fixture['api']
     base = api.__globals__['base'] + '/api/v1/'
@@ -1125,6 +1190,7 @@ def check_reconnect(page, directory, admin, run):
         localized = page.get_by_role('region', name=labels['artifacts'], exact=True)
         expect(localized).to_contain_text('3 '+labels['retentionUntil'])
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    check_artifact_download(page, files, panel, item)
     panel.get_by_role('button', name=m['refresh']).click()
     expect(panel.get_by_text(m['noLinkedArtifacts'])).to_be_visible()
     expect(job_log).to_be_visible()

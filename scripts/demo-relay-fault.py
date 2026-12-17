@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
 def main():
@@ -26,7 +27,19 @@ def main():
             if method == 'deploy.proxy_result' and (json.loads(reply).get('result') or {}).get('proxy_verified'):
                 (home / 'dropped-verdict').touch()
                 break
-            if method == 'job_artifact.upload' and 'receipt' in (json.loads(reply).get('result') or {}):
+            if method in ('job_artifact.upload', 'job_artifact.get_chunk') and (home / 'hold-artifact').exists():
+                assert json.loads(reply)['result']
+                (home / 'artifact-ready').touch(exist_ok=False)
+                deadline = time.monotonic() + 12
+                while (home / 'hold-artifact').exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(.05)
+            elif method == 'job_artifact.get_chunk' and (home / 'corrupt-artifact').exists():
+                envelope = json.loads(reply)
+                chunk = envelope['result']['data']
+                envelope['result']['data'] = ('B' if chunk.startswith('A') else 'A') + chunk[1:]
+                reply = json.dumps(envelope).encode() + b'\n'
+            elif method == 'job_artifact.upload' and 'receipt' in (json.loads(reply).get('result') or {}):
                 (home / 'dropped-upload').touch()
                 break
             if method == 'deploy.plan' and (json.loads(reply).get('result') or {}).get('state') == 'succeeded':

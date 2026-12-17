@@ -26,7 +26,7 @@ mod adaptation;
 mod agents;
 mod artifact_copies;
 mod audit;
-pub use artifact_copies::ArtifactCleanup;
+pub use artifact_copies::{ArtifactCleanup, ArtifactSource, ArtifactUpload};
 pub use audit::{AuditPage, AuditSearch};
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
@@ -11809,7 +11809,7 @@ mod tests {
             1
         );
         store
-            .dismiss_artifact_upload(digest, "one", invalid)
+            .dismiss_artifact_upload(digest, "one", invalid.receipt())
             .await
             .unwrap();
         assert_eq!(store.artifact(digest).await.unwrap(), original);
@@ -11833,34 +11833,39 @@ mod tests {
             .unwrap();
         assert!(extended.retention_until > original.retention_until);
         assert_eq!(extended.media_type, original.media_type);
-        assert_eq!(
-            store.artifact_source(&job.id, digest, None).await.unwrap(),
-            ("one".into(), true)
-        );
+        let source = store.artifact_source(&job.id, digest, None).await.unwrap();
+        assert_eq!(source.server_id, "one");
+        assert_eq!(source.size, 12);
+        assert_eq!(source.receipt.as_deref(), Some(second.receipt()));
+        let owner = issue_owner(&store).await;
         sqlx::raw_sql(
-            "INSERT INTO users(id,username,display_name) VALUES('owner','acme','Owner');
-            UPDATE jobs SET delegated_by='owner';
+            "UPDATE jobs SET delegated_by='owner';
             INSERT INTO server_grants VALUES('two','owner',0,0,1,0);",
         )
         .execute(store.pool())
         .await
         .unwrap();
         store.check_job_owner(&job.id, "owner").await.unwrap();
-        assert!(matches!(
-            store.artifact_source(&job.id, digest, Some("owner")).await,
-            Err(StoreError::NotFound)
-        ));
+        let download = || {
+            with_request_actor(
+                "owner".into(),
+                store.artifact_source(&job.id, digest, Some(&owner)),
+            )
+        };
+        assert!(matches!(download().await, Err(StoreError::NotFound)));
         sqlx::query("INSERT INTO server_grants VALUES('one','owner',0,0,1,0)")
             .execute(store.pool())
             .await
             .unwrap();
-        assert_eq!(
-            store
-                .artifact_source(&job.id, digest, Some("owner"))
-                .await
-                .unwrap(),
-            ("one".into(), true)
-        );
+        assert_eq!(download().await.unwrap(), source);
+        store.update_server_status("one", "offline").await.unwrap();
+        assert!(matches!(download().await, Err(StoreError::NotFound)));
+        store.update_server_status("one", "ready").await.unwrap();
+        sqlx::query("DELETE FROM server_grants WHERE server_id='two'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(matches!(download().await, Err(StoreError::Forbidden)));
         assert_eq!(store.artifacts_for_job(&job.id).await.unwrap().len(), 1);
         store.update_server_status("two", "offline").await.unwrap();
         sqlx::query(
@@ -11875,43 +11880,42 @@ mod tests {
             [ArtifactCleanup {
                 digest: digest.into(),
                 server_id: "one".into(),
-                receipt: second.clone(),
+                receipt: second.receipt().into(),
                 pending: false
             }]
         );
         assert!(store
-            .check_expired_copy(digest, "one", second)
+            .check_expired_copy(digest, "one", second.receipt())
             .await
             .unwrap());
         sqlx::query("UPDATE jobs SET runner_server_id='one'")
             .execute(store.pool())
             .await
             .unwrap();
-        let owner = AuthUserRecord {
-            user: store.user("owner").await.unwrap(),
-            is_superadmin: false,
-            must_change_password: false,
-        };
-        let revoked = store
-            .begin_artifact_upload(&input, &job, Some(&owner))
-            .await
-            .unwrap();
+        let revoked = with_request_actor(
+            "owner".into(),
+            store.begin_artifact_upload(&input, &job, Some(&owner)),
+        )
+        .await
+        .unwrap();
         sqlx::query("DELETE FROM server_grants WHERE server_id='one'")
             .execute(store.pool())
             .await
             .unwrap();
         assert!(matches!(
-            store
-                .record_artifact_copy(&input, &job.id, "one", &revoked, Some("late.zip"))
-                .await,
+            with_request_actor(
+                "owner".into(),
+                store.record_artifact_copy(&input, &job.id, "one", &revoked, Some("late.zip"))
+            )
+            .await,
             Err(StoreError::Forbidden)
         ));
         assert!(store
-            .check_expired_copy(digest, "one", second)
+            .check_expired_copy(digest, "one", second.receipt())
             .await
             .unwrap());
         store
-            .dismiss_artifact_upload(digest, "one", &revoked)
+            .dismiss_artifact_upload(digest, "one", revoked.receipt())
             .await
             .unwrap();
         let last = &store
@@ -11923,11 +11927,11 @@ mod tests {
             .await
             .unwrap();
         assert!(!store
-            .check_expired_copy(digest, "one", second)
+            .check_expired_copy(digest, "one", second.receipt())
             .await
             .unwrap());
         assert!(!store
-            .forget_expired_copy(digest, "one", last)
+            .forget_expired_copy(digest, "one", last.receipt())
             .await
             .unwrap());
         sqlx::query("UPDATE artifacts SET retention_until=CURRENT_TIMESTAMP")
@@ -11935,15 +11939,14 @@ mod tests {
             .await
             .unwrap();
         assert!(!store
-            .forget_expired_copy(digest, "one", second)
+            .forget_expired_copy(digest, "one", second.receipt())
             .await
             .unwrap());
-        assert_eq!(
-            store.artifact_source(&job.id, digest, None).await.unwrap(),
-            ("one".into(), true)
-        );
+        let renewed = store.artifact_source(&job.id, digest, None).await.unwrap();
+        assert_ne!(renewed, source);
+        assert_eq!(renewed.receipt.as_deref(), Some(last.receipt()));
         assert!(store
-            .forget_expired_copy(digest, "one", last)
+            .forget_expired_copy(digest, "one", last.receipt())
             .await
             .unwrap());
         assert!(store.artifacts_for_job(&job.id).await.unwrap().is_empty());
@@ -11955,12 +11958,12 @@ mod tests {
             [ArtifactCleanup {
                 digest: digest.into(),
                 server_id: "two".into(),
-                receipt: other.clone(),
+                receipt: other.receipt().into(),
                 pending: false
             }]
         );
         assert!(store
-            .forget_expired_copy(digest, "two", other)
+            .forget_expired_copy(digest, "two", other.receipt())
             .await
             .unwrap());
         assert!(matches!(
@@ -11977,14 +11980,14 @@ mod tests {
         let (store, path) = dispatch_fixture().await?;
         ready_worker(&store, "worker", 1).await;
         store.create_run("run", "task").await?;
-        sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1);
-            INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,runner_server_id)
-            VALUES('job','run','CI','report','presubmit','worker')").execute(store.pool()).await?;
-        let admin = AuthUserRecord {
-            user: store.user("admin").await?,
-            is_superadmin: true,
-            must_change_password: false,
-        };
+        let admin = trigger_admin(&store).await?;
+        let live = store.issue_password_session("admin", "unused").await?;
+        sqlx::raw_sql(
+            "INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,runner_server_id)
+            VALUES('job','run','CI','report','presubmit','worker')",
+        )
+        .execute(store.pool())
+        .await?;
         let job = store.job("job").await?;
         let input = CreateArtifactInput {
             digest: &"a".repeat(64),
@@ -11992,25 +11995,73 @@ mod tests {
             media_type: "text/plain",
             retention_days: 1,
         };
-        let first = store
-            .begin_artifact_upload(&input, &job, Some(&admin))
-            .await?;
-        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
-            .execute(store.pool())
-            .await?;
-        assert!(matches!(
-            store
-                .record_artifact_copy(&input, "job", "worker", &first, Some("report"))
-                .await,
-            Err(StoreError::Forbidden)
-        ));
-        assert!(matches!(
-            store
+        with_request_actor("admin".into(), async {
+            let pending = store
                 .begin_artifact_upload(&input, &job, Some(&admin))
-                .await,
-            Err(StoreError::Forbidden)
-        ));
+                .await?;
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&admin))
+                .execute(&mut *lock)
+                .await?;
+            let publish =
+                store.record_artifact_copy(&input, "job", "worker", &pending, Some("report"));
+            tokio::pin!(publish);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut publish)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(publish.await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store
+                    .artifact_source("job", input.digest, Some(&admin))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .begin_artifact_upload(&input, &job, Some(&admin))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.begin_artifact_upload(&input, &job, None).await,
+                Err(StoreError::Forbidden)
+            ));
+            let first = store
+                .begin_artifact_upload(&input, &job, Some(&live))
+                .await?;
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(
+                store
+                    .record_artifact_copy(&input, "job", "worker", &first, Some("report"))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.begin_artifact_upload(&input, &job, Some(&live)).await,
+                Err(StoreError::Forbidden)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         let second = store.begin_artifact_upload(&input, &job, None).await?;
+        store.update_server_status("worker", "offline").await?;
+        assert!(matches!(
+            store
+                .record_artifact_copy(&input, "job", "worker", &second, Some("report"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            store.artifact(input.digest).await,
+            Err(StoreError::NotFound)
+        ));
+        store.update_server_status("worker", "ready").await?;
         sqlx::query("UPDATE jobs SET attempts=attempts+1,state_version=state_version+1")
             .execute(store.pool())
             .await?;
@@ -12023,7 +12074,7 @@ mod tests {
         let counts = store.activity_counts().await?;
         assert_eq!(
             (counts.pending_artifact_uploads, counts.artifact_copies),
-            (2, 0)
+            (3, 0)
         );
         assert!(store.artifacts_for_job("job").await?.is_empty());
         store.pool().close().await;
@@ -12079,7 +12130,7 @@ mod tests {
         let pending = ArtifactCleanup {
             digest: digest.clone(),
             server_id: "worker".into(),
-            receipt: lost.clone(),
+            receipt: lost.receipt().into(),
             pending: true,
         };
         assert_eq!(
@@ -12114,17 +12165,17 @@ mod tests {
         );
         assert_eq!(store.expired_copies().await?.len(), 2);
         store
-            .dismiss_artifact_upload(&digest, "worker", &lost)
+            .dismiss_artifact_upload(&digest, "worker", lost.receipt())
             .await?;
         assert!(!store.check_abandoned_upload(&pending).await?);
         assert!(
             store
-                .check_expired_copy(&digest, "worker", &renewed)
+                .check_expired_copy(&digest, "worker", renewed.receipt())
                 .await?
         );
         assert!(
             store
-                .forget_expired_copy(&digest, "worker", &renewed)
+                .forget_expired_copy(&digest, "worker", renewed.receipt())
                 .await?
         );
         assert!(store.expired_copies().await?.is_empty());

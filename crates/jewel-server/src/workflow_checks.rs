@@ -9,6 +9,8 @@ pub(super) mod watch;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Dispatch {
+    #[serde(default)]
+    expected_revision: i64,
     path: String,
     source_oid: String,
     target_oid: String,
@@ -131,6 +133,7 @@ impl Snapshot {
         }
         let check = CheckSource {
             pr_id: self.pr.id.clone(),
+            edit_revision: self.pr.edit_revision,
             source_oid: self.source.clone(),
             target_oid: self.target.clone(),
             path: path.to_owned(),
@@ -297,7 +300,7 @@ pub(super) async fn list(
         .workflow_checks(&id, &snapshot.source, &snapshot.target, member)
         .await
         .map_err(store_error)?;
-    let mut response = json!({"source_oid":snapshot.source,"target_oid":snapshot.target,"items":checks,"workflows":[],"dispatch":"closed","discovery_pending":pending && snapshot.pr.state == "open"});
+    let mut response = json!({"edit_revision":snapshot.pr.edit_revision,"source_oid":snapshot.source,"target_oid":snapshot.target,"items":checks,"workflows":[],"dispatch":"closed","discovery_pending":pending && snapshot.pr.state == "open"});
     if snapshot.pr.state == "open" {
         let human = auth.as_ref().is_some_and(|a| a.user.kind == "human");
         let (dispatch, runs) = store
@@ -342,6 +345,7 @@ pub(super) async fn dispatch(
 ) -> Result<Response, Response> {
     let snapshot = Snapshot::load(&store, &id).await?;
     if snapshot.pr.state != "open"
+        || input.expected_revision != snapshot.pr.edit_revision
         || input.source_oid != snapshot.source
         || input.target_oid != snapshot.target
     {

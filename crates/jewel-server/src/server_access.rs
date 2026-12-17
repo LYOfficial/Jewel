@@ -48,7 +48,10 @@ pub(super) async fn set_role(
         })
 }
 
-fn member_session<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a str, Response> {
+pub(super) fn member_session<'a>(
+    auth: &Session,
+    headers: &'a HeaderMap,
+) -> Result<&'a str, Response> {
     bearer_token(headers)
         .filter(|_| {
             auth.as_ref()

@@ -183,6 +183,7 @@ pub struct MergeCheck {
 #[derive(Serialize)]
 pub struct CheckSource {
     pub pr_id: String,
+    pub edit_revision: i64,
     pub source_oid: String,
     pub target_oid: String,
     pub path: String,
@@ -352,8 +353,8 @@ impl CheckSource {
             ("pull_request", "open")
         };
         let event = serde_json::json!({"event":"workflow.requested","trigger":trigger,"actor":actor,"run_id":first.run_id,"check":self});
-        let inserted=sqlx::query("INSERT INTO audit_log(event) SELECT ? FROM forge_pulls WHERE id=? AND state=? AND imported_at IS NULL")
-            .bind(event.to_string()).bind(&self.pr_id).bind(state).execute(&mut **tx).await?;
+        let inserted=sqlx::query("INSERT INTO audit_log(event) SELECT ? FROM forge_pulls WHERE id=? AND state=? AND edit_revision=? AND imported_at IS NULL")
+            .bind(event.to_string()).bind(&self.pr_id).bind(state).bind(self.edit_revision).execute(&mut **tx).await?;
         if inserted.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }

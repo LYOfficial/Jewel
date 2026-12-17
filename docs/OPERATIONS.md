@@ -1185,6 +1185,23 @@ with its intent, receipt and both Git histories. Restore a consistent backup
 if necessary. Never delete intents, move refs or fabricate receipts to bypass
 reconciliation. This protocol cannot reconstruct pre-upgrade interruptions.
 
+## Ordinary pull request changes
+
+Open an ordinary local pull request as the personal repository owner or a
+superadmin. Choose **Edit pull request** to replace the title and description.
+Saving requires fresh reviews, including all required path signatures. If
+someone else saved first, copy your draft before cancelling and comparing
+with the new version. A page reload discards the draft.
+
+**Close pull request** keeps both branches, review history and queued jobs.
+It stops the automatic check subscription. After **Reopen pull request**,
+subscribe again if needed. Check results still refer to the Git commits they
+tested. A new review is required even if both branches are unchanged.
+Imported, Agent-managed, merged and currently merging requests cannot be
+changed this way. Audit events `pull_request.edited`, `pull_request.closed`
+and `pull_request.reopened` identify the actor and revision; they do not
+contain the replaced title or body.
+
 ## Interrupted PR merges
 
 Before publication, Jewel saves a `merge_intents` row in SQLite. Each attempt

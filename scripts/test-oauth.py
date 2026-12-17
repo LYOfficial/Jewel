@@ -105,11 +105,11 @@ class Provider(BaseHTTPRequestHandler):
         self.reply(dict(id=account, login=login, email='unverified@example.org'))
 
 
-def api(path, data=None, token=None, status=200):
+def api(path, data=None, token=None, status=200, *, method=None):
     headers = {'Content-Type': 'application/json'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
-    req = Request(base + '/api/v1/' + path, None if data is None else json.dumps(data).encode(), headers)
+    req = Request(base + '/api/v1/' + path, None if data is None else json.dumps(data).encode(), headers, method=method)
     try:
         response = urlopen(req, timeout=15)
     except HTTPError as exc:

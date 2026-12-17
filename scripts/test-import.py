@@ -444,6 +444,7 @@ def exercise(directory, admin):
         assert sorted((p['original_number'], p['state']) for p in pulls) == [('8', 'merged')]*2 + [('9', 'open')]*2
         assert api('notifications', token=admin)['total'] == 0
         for pull in pulls:
+            api('pull-requests/' + pull['id'], dict(action='close', expected_revision=0), admin, 409, method='PATCH')
             check = 'pull-requests/' + pull['id'] + '/checks'
             api(check, token=admin, status=409)
             api(check, dict(path='.github/workflows/ci.yml', source_oid='1'*40, target_oid='2'*40), admin, 409)

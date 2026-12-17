@@ -101,6 +101,7 @@ pub(super) async fn merge(
     repo: PathBuf,
     source: String,
     target: String,
+    session: Option<&str>,
 ) -> Result<jewel_store::PullRequestRecord, StoreError> {
     // Compute once outside SQLite's write lock. Publish this same tree under
     // dual-ref CAS; conflicts must still enter the existing Run conflict flow.
@@ -128,13 +129,20 @@ pub(super) async fn merge(
     .await
     .map_err(|_| StoreError::Conflict)??;
     let attempt = store
-        .prepare_checked(&pr.id, &source, &target, None, &paths, || {
-            let tree = tree.map_err(|err| match err {
-                GitError::MergeConflict(paths) => StoreError::MergeConflict(paths),
-                other => StoreError::InvalidTransition(other.to_string()),
-            })?;
-            merge_pool::prepare(&repo, &pr.title, &source, &target, &tree)
-        })
+        .prepare_checked(
+            (&pr.id, pr.edit_revision, session),
+            &source,
+            &target,
+            None,
+            &paths,
+            || {
+                let tree = tree.map_err(|err| match err {
+                    GitError::MergeConflict(paths) => StoreError::MergeConflict(paths),
+                    other => StoreError::InvalidTransition(other.to_string()),
+                })?;
+                merge_pool::prepare(&repo, &pr.title, &source, &target, &tree)
+            },
+        )
         .await?;
     merge_pool::publish(store, &attempt).await?;
     store.pull_request(&pr.id).await

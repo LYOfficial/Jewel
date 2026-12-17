@@ -339,6 +339,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         api('repositories', dict(owner='alice', name='collision'), user, 403)
         api('tasks', personal, user, 403)
         api('pull-requests', dict(pr, source_branch='other'), user, 403)
+        api('pull-requests/'+pid, dict(action='close', expected_revision=0), user, 403, method='PATCH')
     finally:
         with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
             db.execute("DELETE FROM organization_memberships WHERE organization_id='legacy'")
@@ -1108,6 +1109,84 @@ def check_takeover(directory, base, admin_page, member, path, admin, user, stati
     print('Mobile takeover, forced release reason, paused reacquisition, stale lock and return OK')
 
 
+def check_pull_changes(directory, base, member, admin, user, path, diff):
+    endpoint = base + '/api/v1/' + path
+    review = dict(source_oid=diff['source_oid'], target_oid=diff['target_oid'], decision='approve')
+    edit = dict(action='edit', title='Revised plan', body='proposal details', expected_revision=0)
+    api(path, edit, fixture['STATIC'], 403, method='PATCH')
+    api(path, dict(edit, source_branch='unexpected'), user, 422, method='PATCH')
+    api(path, dict(edit, title='界'*67), user, 400, method='PATCH')
+    api(path, dict(edit, title='Move files', body=''), user, 409, method='PATCH')
+    api(path + '/reviews', review, user, 201)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.execute("CREATE TRIGGER reject_edit BEFORE INSERT ON audit_log WHEN NEW.event LIKE '%pull_request.edited%' BEGIN SELECT RAISE(ABORT,'interrupt'); END")
+        db.commit()
+        api(path, edit, user, 500, method='PATCH')
+        db.execute('DROP TRIGGER reject_edit')
+        db.commit()
+        assert api(path, token=user)['edit_revision'] == 0
+    member.reload()
+    picker = member.locator('select:has(option[value="zh-TW"])').first
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        words = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        member.set_viewport_size(dict(width=width, height=820))
+        picker.select_option(lang)
+        button = member.get_by_role('button', name=words['editPull'], exact=True)
+        button.click()
+        form = member.get_by_role('form', name=words['editPull'])
+        expect(form.get_by_text(words['editPullHint'])).to_be_visible()
+        expect(form.get_by_role('button', name=words['saveChanges'])).to_be_disabled()
+        assert member.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        form.get_by_role('button', name=words['cancel']).click()
+    button.click()
+    title = form.get_by_label(m['title'], exact=True)
+    title.fill('Keep my draft')
+    assert api(path, edit, admin, method='PATCH')['edit_revision'] == 1
+    save = form.get_by_role('button', name=m['saveChanges'])
+    save.click()
+    expect(form.get_by_text(m['pullDraftStale'])).to_be_visible()
+    expect(title).to_have_value('Keep my draft')
+    expect(save).to_be_disabled()
+    form.get_by_role('button', name=m['cancel']).click()
+    button.click()
+    expect(title).to_have_value(edit['title'])
+    title.fill('Move protected files')
+    form.get_by_role('textbox', name=m['description'], exact=True).fill('updated description')
+    with member.expect_response(lambda r: r.url == endpoint and r.request.method == 'PATCH') as saved:
+        save.click()
+    assert saved.value.status == 200 and saved.value.json()['edit_revision'] == 2
+    expect(member.get_by_text('updated description', exact=True)).to_be_visible()
+    assert not any(r['approved'] for r in api(path + '/diff', token=user)['path_approvals']['items'])
+    api(path + '/reviews', dict(review, expected_revision=2), user, 201)
+    for key, revision in [('closePull', 3), ('reopenPull', 4)]:
+        action = member.get_by_role('button', name=m[key], exact=True)
+        action.click()
+        confirm = member.get_by_role('form', name=m[key])
+        expect(confirm.get_by_text(m[key+'Hint'])).to_be_visible()
+        with member.expect_response(lambda r: r.url == endpoint and r.request.method == 'PATCH') as changed:
+            confirm.get_by_role('button', name=m[key]).click()
+        assert changed.value.status == 200 and changed.value.json()['edit_revision'] == revision
+        if revision == 3:
+            expect(member.get_by_role('button', name=m['reopenPull'], exact=True)).to_be_visible()
+            expect(member.get_by_role('textbox', name=m['reviews'])).to_have_count(0)
+            api(path + '/reviews', dict(review, expected_revision=3), user, 409)
+            api(path, dict(edit, expected_revision=3), user, 409, method='PATCH')
+    expect(button).to_be_enabled()
+    expect(member.get_by_text(m['olderVersion'].strip(), exact=False)).to_have_count(2)
+    api(path + '/reviews', review, user, 409)
+    api(path + '/reviews', dict(review, expected_revision=2), user, 409)
+    api(path + '/merge', {}, user, 409)
+    assert 'human approval' in api(path + '/merge', dict(expected_revision=4), user, 409)['error']
+    assert not any(r['approved'] for r in api(path + '/diff', token=user)['path_approvals']['items'])
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        events = [json.loads(e) for e, in db.execute('SELECT event FROM audit_log WHERE event LIKE ? ORDER BY id',
+                  ('%'+path.split('/')[-1]+'%',)) if 'pull_request.reviewed' not in e and 'edit_revision' in e]
+        assert [e['event'] for e in events] == ['pull_request.edited']*2 + ['pull_request.closed', 'pull_request.reopened']
+        assert [e['edit_revision'] for e in events] == [1, 2, 3, 4]
+        assert events[0]['actor'] != events[1]['actor'] and 'updated description' not in str(events)
+    print('Ordinary PR: mobile edits, three locales, stale draft, audit rollback, close/reopen and expired approvals OK')
+
+
 def check_path_approvals(directory, base, page, member, admin, user):
     route = 'repositories/alice/demo/path-approvals'
     api(route, token=user, status=403)
@@ -1163,10 +1242,11 @@ def check_path_approvals(directory, base, page, member, admin, user):
     assert denied['dispatch'] == 'forbidden' and 'runs' not in denied
     api(path + '/checks', dict(path='.github/workflows/ci.yml', source_oid=diff['source_oid'],
                                target_oid=diff['target_oid']), user, 409)
+    check_pull_changes(directory, base, member, admin, user, path, diff)
     with member.expect_response(base + '/api/v1/' + path + '/reviews') as review:
         member.get_by_role('button', name=m['terms']['approve'], exact=True).click()
     assert review.value.status == 201
-    assert api(path + '/merge', {}, user, 409)['error'] == 'path_approval_required'
+    assert api(path + '/merge', dict(expected_revision=4), user, 409)['error'] == 'path_approval_required'
     assert git('--git-dir=' + str(repo), 'rev-parse', 'main') == before
     page.goto(url)
     for lang in ('en', 'zh-TW', 'zh-CN'):
@@ -1181,10 +1261,11 @@ def check_path_approvals(directory, base, page, member, admin, user):
     expect(page.locator('.j-diff-file h3').filter(has_text=m['binaryFile'])).to_have_count(2)
     expect(page.locator('.j-diff-line[data-side=target] code')).to_have_text('-unrelated/ @alice')
     assert git('--git-dir=' + str(repo), 'rev-parse', 'main^1') == before
+    api(path, dict(action='close', expected_revision=4), admin, 409, method='PATCH')
     assert all(i['resource'] != pr for i in api('notifications', token=user)['items'])
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         entry = json.loads(db.execute("SELECT event FROM audit_log WHERE event LIKE '%pull_request.merged%' ORDER BY id DESC LIMIT 1").fetchone()[0])
-        assert entry['id'] == pr and len(entry['path_approvals']) == 2
+        assert entry['id'] == pr and entry['edit_revision'] == 4 and len(entry['path_approvals']) == 2
         assert all(r['approved'] for r in entry['path_approvals'])
     print('Mobile path approvals: binary rename, rule deletion, missing approval, two signatures and merge audit OK')
 
@@ -1219,6 +1300,7 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     pr = api('pull-requests', dict(owner='alice', repository='demo', title='Verify checks',
              source_branch=branch, target_branch='main'), user, 201)['id']
     path = 'pull-requests/' + pr + '/checks'
+    api('pull-requests/' + pr, dict(action='close', expected_revision=0), admin, 409, method='PATCH')
     body = dict(source_oid=source, target_oid=target, path=ci)
     api(path, token=manager, status=403)
     api(path, body, manager, 403)
@@ -1478,6 +1560,15 @@ def check_repository_checks(directory, base, member, admin, user, manager, task,
     print('Ordinary PR: explicit same-repository Run, exact pins, no agent binding, trilingual UI and revocation OK')
     api(permissions, grant(alice, can_use=True), admin)
     assert api(watch, token=user)['watch'] is None
+    api(watch, dict(request, source_oid=head, target_oid=target, path='.github/workflows/docs.yml'), user, 201)
+    api('pull-requests/' + ordinary, dict(action='close', expected_revision=0), user, method='PATCH')
+    api('pull-requests/' + ordinary, dict(action='reopen', expected_revision=1), user, method='PATCH')
+    assert api(watch, token=user)['watch'] is None
+    old = dict(request, source_oid=head, target_oid=target, path='.github/workflows/docs.yml')
+    api(watch, old, user, 409)
+    api(route, old, user, 409)
+    current = api(watch, dict(old, expected_revision=2), user, 201)
+    api(watch + '/' + current['id'] + '/stop', {}, user)
     print('Ordinary PR watch: lost receipt, deduplication, both heads, digest pause, mobile stop and final grant removal OK')
     auto = api(f'tasks/{task}/runs', {}, user, 201)['id']
     dispatch = f'runs/{auto}/dispatch'

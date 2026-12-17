@@ -203,7 +203,7 @@ async fn advance(store: &Store, c: &Candidate) -> Result<()> {
         };
         let result = store
             .prepare_checked(
-                &pr.id,
+                (&pr.id, pr.edit_revision, None),
                 &c.source_oid,
                 &c.target_oid,
                 Some(&tree),

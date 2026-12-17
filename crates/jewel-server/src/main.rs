@@ -348,7 +348,12 @@ async fn serve() -> Result<()> {
             "/api/v1/pull-requests",
             get(list_pull_requests).post(create_pull_request),
         )
-        .route("/api/v1/pull-requests/{id}", get(get_pull_request))
+        .route(
+            "/api/v1/pull-requests/{id}",
+            get(get_pull_request)
+                .patch(update_pull_request)
+                .layer(axum::extract::DefaultBodyLimit::max(640 * 1024)),
+        )
         .route("/api/v1/pull-requests/{id}/diff", get(pull_request_diff))
         .route(
             "/api/v1/pull-requests/{id}/checks",
@@ -2931,6 +2936,31 @@ async fn get_pull_request(State(store): State<Store>, Path(id): Path<String>) ->
     Json(item).into_response()
 }
 
+fn pr_change_error(error: StoreError) -> Response {
+    match error {
+        StoreError::Conflict => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"pull_request_changed"})),
+        )
+            .into_response(),
+        other => store_error(other),
+    }
+}
+
+async fn update_pull_request(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::PullRequestChange>,
+) -> Result<Json<jewel_store::PullRequestRecord>, Response> {
+    store
+        .change_pull_request(server_access::member_session(&auth, &headers)?, &id, change)
+        .await
+        .map(Json)
+        .map_err(pr_change_error)
+}
+
 async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
     match store.reviews(&id).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
@@ -3010,6 +3040,8 @@ async fn pull_request_diff(
 
 #[derive(Debug, Deserialize)]
 struct CreateReviewRequest {
+    #[serde(default)]
+    expected_revision: i64,
     source_oid: String,
     target_oid: String,
     decision: String,
@@ -3089,11 +3121,13 @@ async fn create_review(
                 body: &request.body,
             },
             request.anchor.as_ref(),
+            request.expected_revision,
+            bearer_token(&headers).unwrap_or_default(),
         )
         .await
     {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
-        Err(error) => store_error(error),
+        Err(error) => pr_change_error(error),
     }
 }
 
@@ -3112,15 +3146,28 @@ async fn pull_request_heads(
     Ok((pr, path, source, target))
 }
 
+#[derive(Deserialize, Default)]
+struct MergeRequest {
+    #[serde(default)]
+    expected_revision: i64,
+}
+
 async fn merge_pull_request(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    request: Option<Json<MergeRequest>>,
 ) -> impl IntoResponse {
     let (pr, path, source, target) = match pull_request_heads(&store, &id).await {
         Ok(heads) => heads,
         Err(response) => return response,
     };
-    match path_approvals::merge(&store, pr, path, source, target).await {
+    if pr.edit_revision != request.unwrap_or_default().0.expected_revision {
+        return pr_change_error(StoreError::Conflict);
+    }
+    let session = auth.map(|_| bearer_token(&headers).unwrap_or_default());
+    match path_approvals::merge(&store, pr, path, source, target, session).await {
         Ok(item) => (StatusCode::OK, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
@@ -5636,7 +5683,9 @@ fn store_error(error: StoreError) -> Response {
         StoreError::Forbidden => StatusCode::FORBIDDEN,
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
-        StoreError::InvalidTransition(_) | StoreError::PathApprovalRequired => StatusCode::CONFLICT,
+        StoreError::InvalidTransition(_)
+        | StoreError::PathApprovalRequired
+        | StoreError::PullRequestChanged => StatusCode::CONFLICT,
         StoreError::MergeConflict(paths) => {
             return (
                 StatusCode::CONFLICT,

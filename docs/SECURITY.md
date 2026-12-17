@@ -61,6 +61,13 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   global credential helpers and hooks, and never checks out imported code.
   Archived reviews are not Jewel approvals. Review imported code before
   binding models or arranging execution on workers.
+* Ordinary PR edits require a human project session. The write transaction
+  rechecks the original session and project access for edits, human reviews
+  and session-initiated merge reservations. A reservation freezes the decision
+  through publication or recovery. Editing or closing invalidates existing
+  review decisions, including path signatures. A database trigger rejects
+  older servers' revision-zero reservations for edited PRs. Use a matching
+  backup and binary for downgrades: older clients can display obsolete reviews.
 * The optional Git SSH listener accepts signed Ed25519 authentication as `git`.
   It stores unique SHA-256 fingerprints, audits changes, and rechecks key ownership
   and repository access before starting a single Git command. Removal does not

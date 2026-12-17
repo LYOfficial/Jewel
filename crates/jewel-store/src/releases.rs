@@ -1951,7 +1951,7 @@ mod tests {
                 };
                 let paths = crate::empty_paths();
                 let attempt = store
-                    .prepare_checked(run, "source", "target", None, &paths, prepare)
+                    .prepare_checked((run, 0, None), "source", "target", None, &paths, prepare)
                     .await?;
                 assert!(!store.run_allows_control(&store.run(run).await?).await?);
                 assert!(store
@@ -1976,7 +1976,7 @@ mod tests {
                 assert!(store.run_allows_control(&store.run(run).await?).await?);
                 assert!(store.pending_releases().await?.is_empty());
                 let next = store
-                    .prepare_checked(run, "source", "target", None, &paths, prepare)
+                    .prepare_checked((run, 0, None), "source", "target", None, &paths, prepare)
                     .await?;
                 assert!(store
                     .resolve_merge(&attempt, false, |_| panic!("stale publisher"))

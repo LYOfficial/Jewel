@@ -24,6 +24,7 @@ pub struct PreparedMerge {
 #[derive(sqlx::FromRow)]
 pub struct MergeIntent {
     pub attempt: String,
+    edit_revision: i64,
     pub pr_id: String,
     pub owner: String,
     pub repository: String,
@@ -84,7 +85,7 @@ impl Store {
         let intent:Option<MergeIntent>=sqlx::query_as("SELECT m.*,r.owner,r.name repository,p.source_branch
             FROM merge_intents m JOIN repositories r ON r.id=m.repository_id
             JOIN pull_requests p ON p.id=m.pr_id AND p.repository_id=m.repository_id AND p.target_branch=m.target_branch
-            WHERE m.attempt=? AND p.state='open'")
+            WHERE m.attempt=? AND p.state='open' AND p.edit_revision=m.edit_revision")
             .bind(attempt).fetch_optional(&mut *tx).await?;
         let Some(m) = intent else {
             if recovery
@@ -135,7 +136,7 @@ impl Store {
             "pull_request.merge_aborted"
         };
         sqlx::query("INSERT INTO audit_log(event) VALUES(?)").bind(json!({"event":event,"id":m.pr_id,
-            "actor":m.actor,"attempt":attempt,"recovered":recovery,"source_oid":m.source_oid,"target_oid":m.target_oid,
+            "actor":m.actor,"attempt":attempt,"recovered":recovery,"edit_revision":m.edit_revision,"source_oid":m.source_oid,"target_oid":m.target_oid,
             "tree_oid":m.tree_oid,"merge_oid":m.merge_oid,"path_approvals":m.approvals.0,"job_id":m.job_id}).to_string())
             .execute(&mut *tx).await?;
         tx.commit().await?;

@@ -22,6 +22,8 @@ Writers can [create the first commit in the browser](docs/OPERATIONS.md#first-co
 
 The [Branches page](docs/OPERATIONS.md#branches-and-tags) lets readers filter branches, browse lightweight and annotated tags, copy object IDs and expand the history of a selected commit.
 
+Personal repository owners and superadmins can [edit, close or reopen ordinary pull requests](docs/OPERATIONS.md#ordinary-pull-request-changes). Changes require fresh approvals and preserve the review history.
+
 Superadmins can create organizations and [manage organization-wide Git roles](docs/OPERATIONS.md#organization-membership) in the administration page. Organization owners can also import repositories.
 
 Personal owners and superadmins can [grant access to one repository](docs/OPERATIONS.md#repository-members) by username. Repository admins can manage read and write access. The roster shows what access would remain after removing each direct grant.

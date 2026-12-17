@@ -90,10 +90,11 @@ impl Store {
             super::schedules::admin(&mut tx).await?;
         }
         let inserted = sqlx::query("INSERT INTO pr_watches(id,pr_id,run_id,actor,delegated_by,path,digest,source_branch,target_branch)
-            SELECT ?1,?2,r.id,?3,?4,?5,?6,?7,?8 FROM runs r WHERE r.id=?9
+            SELECT ?1,?2,r.id,?3,?4,?5,?6,?7,?8 FROM runs r JOIN pull_requests p ON p.id=?2 WHERE r.id=?9
+            AND p.state='open' AND p.edit_revision=?10
             AND (SELECT count(*) FROM pr_watches WHERE actor=?3)<32 ON CONFLICT DO NOTHING")
             .bind(&id).bind(&pr.id).bind(&actor).bind(delegated.then_some(&actor)).bind(path).bind(digest)
-            .bind(&pr.source_branch).bind(&pr.target_branch).bind(run).execute(&mut *tx).await?;
+            .bind(&pr.source_branch).bind(&pr.target_branch).bind(run).bind(pr.edit_revision).execute(&mut *tx).await?;
         if inserted.rows_affected() != 1 {
             return Err(StoreError::InvalidTransition(
                 "watch exists or limit reached".into(),

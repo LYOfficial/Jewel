@@ -347,8 +347,8 @@ impl Store {
         }
         let users = eligible(tx, &repo).await?;
         let approved:Vec<String>=sqlx::query_scalar("WITH latest AS (
-            SELECT v.reviewer_id,r.decision,row_number() OVER (PARTITION BY v.reviewer_id ORDER BY r.rowid DESC) AS pos
-            FROM reviews r JOIN review_revisions v ON v.review_id=r.id WHERE r.pull_request_id=? AND v.source_oid=? AND v.target_oid=? AND r.decision!='comment')
+            SELECT reviewer_id,decision,row_number() OVER (PARTITION BY reviewer_id ORDER BY sequence DESC) AS pos
+            FROM current_pr_decisions WHERE pull_request_id=? AND source_oid=? AND target_oid=?)
             SELECT reviewer_id FROM latest WHERE pos=1 AND decision='approve'")
             .bind(pr).bind(source).bind(target).fetch_all(&mut **tx).await?;
         let mut result = Vec::new();

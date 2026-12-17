@@ -3,7 +3,7 @@
 use super::*;
 use jewel_store::{ManualWorkflow, WorkflowSource};
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, utoipa::ToSchema)]
 pub(super) enum Event {
     #[default]
     #[serde(rename = "workflow_dispatch")]
@@ -12,11 +12,33 @@ pub(super) enum Event {
     Run,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Preview {
-    #[serde(default)]
-    event: Event,
+    /// Defaults to workflow_dispatch.
+    #[param(inline)]
+    event: Option<Event>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct WorkflowReceipt {
+    pub workflow: String,
+    pub items: Vec<jewel_store::JobRecord>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub(super) enum WorkflowCandidate {
+    Ready { path: String, jobs: usize },
+    Invalid { path: String, reason: String },
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct WorkflowPreview {
+    branch: String,
+    revision: String,
+    items: Vec<WorkflowCandidate>,
 }
 
 #[derive(Serialize, Deserialize, utoipa::ToSchema)]
@@ -194,46 +216,80 @@ async fn access<'a>(
     Ok(Some(&user.user.id))
 }
 
+/// Preview manual or agent-start workflows on the current default branch.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/workflows", operation_id = "preview_workflows", tag = "Workflows",
+    params(Preview), responses((status = 200, body = WorkflowPreview), (status = 400, description = "Invalid event"),
+    (status = 404, description = "Run or branch missing"), (status = 413, description = "Too many definitions"),
+    (status = 422, description = "Git read failed")))]
 pub(super) async fn list(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Query(preview): Query<Preview>,
-) -> Result<Json<serde_json::Value>, Response> {
-    access(&store, &run, &auth).await?;
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::member_session(&auth, &headers)?;
+    let member = access(&store, &run, &auth).await?;
+    let event = preview.event.unwrap_or_default();
     let target = Target::load(&store, &run).await?;
-    tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         let mut items = Vec::new();
         let mut budget = WorkflowBudget::default();
         for path in &target.files {
             let batch = uuid::Uuid::now_v7().to_string();
-            match target.plan(path, &batch, &preview.event) {
+            match target.plan(path, &batch, &event) {
                 Ok(rows) => {
-                    if matches!(preview.event, Event::Run) && !budget.accepts(path, &rows) {
-                        items.push(json!({"path":path,"reason":"run_workflow_limit"}));
+                    if matches!(event, Event::Run) && !budget.accepts(path, &rows) {
+                        items.push(WorkflowCandidate::Invalid {
+                            path: path.clone(),
+                            reason: "run_workflow_limit".into(),
+                        });
                         break;
                     }
-                    items.push(json!({"path":path,"jobs":rows.len()}));
+                    items.push(WorkflowCandidate::Ready {
+                        path: path.clone(),
+                        jobs: rows.len(),
+                    });
                 }
                 Err(e) if e == "event_mismatch" => (),
-                Err(reason) => items.push(json!({"path":path,"reason":reason})),
+                Err(reason) => items.push(WorkflowCandidate::Invalid {
+                    path: path.clone(),
+                    reason,
+                }),
             }
         }
-        Json(json!({"branch":target.branch,"revision":target.revision,"items":items}))
+        WorkflowPreview {
+            branch: target.branch,
+            revision: target.revision,
+            items,
+        }
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    store
+        .check_workflow_access(&run, member, session)
+        .await
+        .map_err(store_error)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
 }
 
+/// Start a pinned manual graph or return this caller's original job IDs on exact replay.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/workflows", operation_id = "dispatch_workflow", tag = "Workflows",
+    request_body = ManualWorkflow, responses((status = 201, body = WorkflowReceipt),
+    (status = 400, description = "Invalid workflow, event or request ID"), (status = 404, description = "Run, branch or file missing"),
+    (status = 409, description = "Stale revision or reused request ID"), (status = 413, description = "Request or workflow limit exceeded"),
+    (status = 422, description = "Invalid fields or Git read failed")))]
 pub(super) async fn start(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<ManualWorkflow>,
 ) -> Result<Response, Response> {
+    let session = server_access::member_session(&auth, &headers)?;
     let member = access(&store, &run, &auth).await?;
     if let Some(items) = request
-        .receipt(&store, &run, member)
+        .receipt(&store, &run, member, session)
         .await
         .map_err(|e| match e {
             StoreError::Conflict => StatusCode::CONFLICT.into_response(),
@@ -242,7 +298,11 @@ pub(super) async fn start(
     {
         return Ok((
             StatusCode::CREATED,
-            Json(json!({"workflow":request.path,"items":items})),
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(WorkflowReceipt {
+                workflow: request.path,
+                items,
+            }),
         )
             .into_response());
     }
@@ -270,7 +330,11 @@ pub(super) async fn start(
         rows,
         trust: "presubmit",
         runner: None,
-        source: Some(WorkflowSource::Manual(&request, &batch)),
+        source: Some(WorkflowSource::Manual {
+            request: &request,
+            batch: &batch,
+            session,
+        }),
     }
     .enqueue(&store, &run, member)
     .await)

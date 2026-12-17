@@ -610,6 +610,7 @@
   "singleAgent": "Single agent",
   "updated": "· Updated ",
   "dispatchAgent": "Dispatch agent",
+  "dispatchUnconfirmed": "Dispatch not confirmed. Check the run status before retrying.",
   "autoChecks": "Run repository checks when the agent opens or updates the pull request",
   "postMergeChecks": "Check the merge commit automatically without blocking deployment",
   "noPostMergeChecks": "The target branch had no post-merge checks configured before the merge.",

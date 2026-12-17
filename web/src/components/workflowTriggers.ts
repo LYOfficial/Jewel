@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import type { WorkflowTarget } from "./JewelApp";
+import type { GrantPreview, JobList, WorkflowPreview, WorkflowTarget } from "./JewelApp";
 
 type Candidate = { path: string; jobs?: number; cron?: string; reason?: string };
 type Discovery =
@@ -28,18 +28,12 @@ const oid = (s: string) => text(s) && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s);
 const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
 const slot = (n: number | null) => n === null || (count(n) && n <= 8640000000000);
 const unique = (keys: string[]) => new Set(keys).size === keys.length;
-const file = (s: string) => text(s) && /^\.(jewel|github|gitea)\/workflows\/[^/]+\.ya?ml$/.test(s);
+const file = (s: string) => text(s) && /^\.(jewel|github|gitea)\/workflows\/[^/]*\.ya?ml$/.test(s);
+const uuid = (s: string) => text(s) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(s);
+const variable = (s: string) => text(s) && /^(?!JEWEL_)[A-Z_][A-Z0-9_]{0,63}$/.test(s);
 
 function validTrigger(s: Trigger, run: string) {
-  return (
-    s?.run_id === run &&
-    text(s.id) &&
-    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(s.id) &&
-    text(s.actor) &&
-    text(s.branch) &&
-    oid(s.revision) &&
-    file(s.path)
-  );
+  return s?.run_id === run && uuid(s.id) && text(s.actor) && text(s.branch) && oid(s.revision) && file(s.path);
 }
 
 function validSchedule(s: Schedule, run: string) {
@@ -64,7 +58,12 @@ function validGrant(s: PushGrant, run: string) {
     s.watch !== s.branch &&
     typeof s.paused === "boolean" &&
     (s.last_oid === null || oid(s.last_oid)) &&
-    (s.outcome === null || text(s.outcome)) &&
+    (s.paused
+      ? s.outcome === "changed" || s.outcome === "revoked"
+      : s.outcome === null
+        ? s.last_oid === null
+        : s.last_oid !== null &&
+          ["queued", "filtered", "limit_exceeded", "unconfirmed", "unavailable"].includes(s.outcome)) &&
     count(s.pending) &&
     count(s.retrying) &&
     count(s.unconfirmed) &&
@@ -87,6 +86,66 @@ function validDiscovery(v: Discovery, timer: boolean) {
           : count(f.jobs!) && f.jobs! > 0 && f.jobs! <= 256 && (timer ? text(f.cron!) : f.cron === undefined)),
     ) &&
     unique(v.items.map((f) => f.path))
+  );
+}
+
+export function validManual(v: WorkflowPreview) {
+  return validDiscovery(v, false) && !("unavailable" in v);
+}
+
+export function validBaseline(v: WorkflowPreview) {
+  return validManual(v) && v.items.reduce((sum, item) => sum + (item.jobs ?? 0), 0) <= 256;
+}
+
+export function validGrantPreview(v: GrantPreview) {
+  if (!text(v?.branch) || !oid(v.revision) || !Array.isArray(v.items) || v.items.length > 32) return false;
+  return (
+    v.items.every((item) => {
+      if (!item) return false;
+      const { path, reason, bindings } = item;
+      if (!file(path)) return false;
+      if (reason !== undefined)
+        return bindings === undefined && (reason === "invalid_definition" || reason === "unavailable");
+      if (!Array.isArray(bindings) || !bindings.length || bindings.length > 128) return false;
+      return (
+        bindings.every(
+          (b) =>
+            text(b?.job) &&
+            /^[a-zA-Z0-9_.-]+$/.test(b.job) &&
+            Object.keys(b).length === 6 &&
+            variable(b.env) &&
+            variable(b.name) &&
+            (b.kind === "secret" || b.kind === "variable") &&
+            uuid(b.revision) &&
+            text(b.scope) &&
+            (b.scope === "instance" || /^(organization|repository):[^:]+$/.test(b.scope)),
+        ) && unique(bindings.map((b) => `${b.job}:${b.env}`))
+      );
+    }) && unique(v.items.map((f) => f.path))
+  );
+}
+
+export function matchesManual(
+  result: JobList & { workflow: string },
+  run: string,
+  preview: WorkflowPreview,
+  path: string,
+) {
+  return (
+    result?.workflow === path &&
+    Array.isArray(result.items) &&
+    result.items.length === preview.items.find((f) => f.path === path)?.jobs &&
+    result.items.every(
+      (j) =>
+        j?.run_id === run &&
+        uuid(j.id) &&
+        text(j.job_key) &&
+        j.trust_level === "presubmit" &&
+        j.dispatch_oid === preview.revision &&
+        j.workflow_name === path,
+    ) &&
+    unique(result.items.map((j) => j.id)) &&
+    unique(result.items.map((j) => j.job_key))
   );
 }
 

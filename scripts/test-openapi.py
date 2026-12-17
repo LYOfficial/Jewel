@@ -670,7 +670,7 @@ def check_workflow_triggers(call, directory, admin, member):
     root = 'runs/'+run+'/'
     path = '.jewel/workflows/trigger.yml'
     cron = '13 04 * * *'
-    definition = (f"on:\n  push:\n  schedule:\n    - cron: '{cron}'\n"
+    definition = (f"on:\n  workflow_dispatch:\n  jewel.run:\n  push:\n  schedule:\n    - cron: '{cron}'\n"
                   'jobs:\n  verify:\n    steps:\n      - run: echo ok\n')
     bad = '.jewel/workflows/bad.yml'
     change = dict(branch='main', expected_head='', initialize=True, message='Verify triggers',
@@ -714,6 +714,38 @@ def check_workflow_triggers(call, directory, admin, member):
             subprocess.run([*ref, 'refs/heads/main', oid, '0'*40], check=True, timeout=10)
         assert call(url) == preview
     print('Workflow triggers: exact revisions, UTC timers, push grants, unavailable Git and stop receipts OK')
+    url = root+'workflows'
+    preview = call(url)
+    assert preview == call(url+'?event=workflow_dispatch') == call(url+'?event=jewel.run')
+    assert preview['branch'] == 'main' and preview['revision'] == oid
+    invalid, valid = sorted(preview['items'], key=lambda row: row['path'])
+    assert invalid['path'] == bad and invalid['reason'] and valid == dict(path=path, jobs=1)
+    call(url+'?event=push', status=400)
+    call(url+'?extra=1', status=400)
+    request = dict(target, request_id=secrets.token_hex(16))
+    call(url, dict(request, path=bad), 400)
+    call(url, dict(request, path='missing'), 404)
+    call(url, dict(request, branch='a'*16384), 413)
+    call(url, dict(request, revision='0'*40), 409)
+    api(url, dict(request, request_id='bad'), admin, 400)
+    api(url, dict(request, trust_level='postsubmit'), admin, 422)
+    receipt = call(url, request, 201)
+    job, = receipt['items']
+    assert receipt['workflow'] == job['workflow_name'] == path
+    assert job['run_id'] == run and job['dispatch_oid'] == oid and job['trust_level'] == 'presubmit'
+    for token, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+        call(url, token=token, status=status)
+        call(url, request, status, token=token)
+    call(url, dict(request, path=bad), 409)
+    # The authorization is live, but replay is independent of the current default tip.
+    subprocess.run([*ref, '-d', 'refs/heads/main', oid], check=True, timeout=10)
+    try:
+        call(url, status=404)
+        assert call(url, request, 201)['items'][0]['id'] == job['id']
+        call(url, dict(request, request_id=secrets.token_hex(16)), 404)
+    finally:
+        subprocess.run([*ref, 'refs/heads/main', oid, '0'*40], check=True, timeout=10)
+    print('Manual workflows: preview events, immutable job identity, authorization and replay without Git OK')
 
 
 def check_workflow_values(call, spec, admin, member, org, model, extra_secrets):

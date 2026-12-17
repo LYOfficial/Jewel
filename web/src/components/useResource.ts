@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useState } from "react";
-import { ApiError, asError, useErrorText } from "../i18n";
+import { ApiError, asError, MessageError, useErrorText } from "../i18n";
 import type { Api } from "./JewelApp";
 
 export type Resource<T> = { value?: T; error?: string; status?: number };
@@ -9,6 +9,7 @@ export function useResource<T>(
   url: string | undefined,
   revision?: string | number,
   timeoutMs?: number,
+  validate?: (value: T) => boolean | Promise<boolean>,
 ): Resource<T> {
   const errorText = useErrorText();
   const [snapshot, setSnapshot] = useState<{ key: string; value?: T; error?: Error }>({ key: "" });
@@ -18,7 +19,8 @@ export function useResource<T>(
     const controller = new AbortController();
     const signal = timeoutMs ? AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]) : controller.signal;
     void api<T>(url, { signal })
-      .then((value) => {
+      .then(async (value) => {
+        if (validate && !(await validate(value))) throw new MessageError("couldNotLoadDataTryAgain");
         signal.throwIfAborted();
         setSnapshot({ key, value });
       })
@@ -26,7 +28,7 @@ export function useResource<T>(
         if (!controller.signal.aborted) setSnapshot({ key, error: asError(reason) });
       });
     return () => controller.abort();
-  }, [api, key, url, timeoutMs]);
+  }, [api, key, url, timeoutMs, validate]);
   if (snapshot.key !== key) return {};
   return snapshot.error
     ? {

@@ -610,6 +610,7 @@
   "singleAgent": "单智能体",
   "updated": "· 更新于",
   "dispatchAgent": "派发智能体",
+  "dispatchUnconfirmed": "未收到派发回执，请先核对运行状态再决定是否重试。",
   "autoChecks": "提交合并请求和返工后自动运行仓库检查",
   "postMergeChecks": "合并后自动检查合并提交（不阻止部署）",
   "noPostMergeChecks": "合并前的目标分支没有配置合并后检查。",

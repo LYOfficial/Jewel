@@ -41,6 +41,7 @@ pub(super) async fn dispatch(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<StatusCode, Response> {
+    let session = server_access::member_session(&auth, &headers)?;
     let actor = auth
         .as_ref()
         .ok_or_else(|| store_error(StoreError::Forbidden))?;
@@ -57,9 +58,9 @@ pub(super) async fn dispatch(
         if !options.post_merge_checks {
             return Err(StatusCode::BAD_REQUEST.into_response());
         }
-        let session = server_access::admin(&auth, &headers)?;
+        server_access::admin(&auth, &headers)?;
         workflow_values::verify(&store, &id, approval).await?;
-        PostMerge::Trusted { approval, session }
+        PostMerge::Trusted(approval)
     } else {
         PostMerge::from(options.post_merge_checks)
     };
@@ -86,7 +87,7 @@ pub(super) async fn dispatch(
     store
         .dispatch_agent(
             &id,
-            &actor.user.id,
+            session,
             !actor.is_superadmin,
             options.auto_checks,
             post_merge,

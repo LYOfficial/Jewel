@@ -9,7 +9,7 @@ use std::{
     io::{BufRead, Read},
     sync::OnceLock,
 };
-use workflow_dispatch::{Target, WorkflowStopped};
+use workflow_dispatch::{Target, WorkflowCandidate as PushCandidate, WorkflowStopped};
 
 static HOOKS: OnceLock<PathBuf> = OnceLock::new();
 
@@ -536,13 +536,6 @@ fn plan(
 ) -> Result<Vec<WorkflowRow>, String> {
     let batch = uuid::Uuid::now_v7().to_string();
     workflow_rows(workflow, path, &[], Some((&batch, branch, oid)))
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-#[serde(untagged)]
-enum PushCandidate {
-    Ready { path: String, jobs: usize },
-    Invalid { path: String, reason: String },
 }
 
 #[derive(Serialize, utoipa::ToSchema)]

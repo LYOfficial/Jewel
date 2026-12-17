@@ -1,5 +1,12 @@
 # Jewel 状态
 
+## 2026-12-17 M0/M3/M6 · 手动工作流与智能体派发
+
+- **已实现**：手动工作流和 `jewel.run` 预览、手动提交接入 OpenAPI，提交限 16 KiB，预览和回执禁止缓存。Git 发现后、幂等回执读取和取得写锁时复核原会话及授权。普通、可信和附带检查的智能体派发共用事务入口。网页校验预览、授权与批次身份，智能体派发仅接受 202，超时或回执不确定时重读运行状态。
+- **未实现与已知问题**：手动工作流可用同一请求编号找回回执；智能体派发尚无相同的幂等回执，客户端不自动重发。首屏 gzip 299411 字节，接近 300000 字节预算。
+- **测试结果**：工作区构建、262 项 Rust 测试、Clippy、fmt、Ruff、258 项许可头、TypeScript、Prettier、Next.js 及 Worker 语法通过。OpenAPI 80 条路径、211 个模型、104 个本机成功操作、六个远端拒绝。完整 Chrome 回归通过，覆盖重复绑定、错误撤销结果、损坏的作业身份与数量、基线超限、异常 200 派发及刷新恢复。前序 `3388226` CI 50084933172、Compose 50084933463 通过，含真实 SSH、Docker、16/16 和零高危、严重镜像发现。
+- **演示命令**：`cargo test -p jewel-store manual_workflow_receipt_survives_races_and_restart`、`cargo test -p jewel-store run_checks_commit_once_with_dispatch_and_survive_restart`、`python scripts/test-openapi.py`、`python scripts/test-server-access.py`。
+
 ## 2026-12-17 M0/M3/M6 · 定时计划和推送检查
 
 - **已实现**：预览、启用、停止共六项操作接入 OpenAPI。Git 发现后在读取授权的事务中核验原管理员会话，写入时在取得写锁后复核。启用请求上限 16 KiB，预览禁止缓存。网页读取限时 15 秒，核对运行、版本、时间、数量及启停回执，异常时提供三语重读入口。

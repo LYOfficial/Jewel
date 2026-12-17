@@ -2198,8 +2198,13 @@ def check_post_merge(directory, base, admin_page, admin, user, task):
     page.goto(base + '/#/run/' + run)
     toggle = page.get_by_role('checkbox', name=m['postMergeChecks'])
     expect(toggle).not_to_be_checked()
+    invalid_grant = dict(branch='main', revision=target, items=[dict(path=path, bindings=[binding, binding])])
+    page.route(base + '/api/v1/' + preview, lambda route: route.fulfill(json=invalid_grant), times=1)
     toggle.check()
     panel = page.get_by_role('region', name=m['grantTitle'])
+    expect(panel.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+    expect(page.get_by_role('button', name=m['dispatchAgent'])).to_be_disabled()
+    panel.get_by_role('button', name=m['refresh']).click()
     choice = panel.get_by_role('combobox')
     expect(choice).to_have_value('')
     choice.select_option(path)
@@ -2313,6 +2318,10 @@ def check_post_merge(directory, base, admin_page, admin, user, task):
     page.once('dialog', lambda d: d.dismiss())
     button.click()
     assert not api(history, token=admin)['workflow_grant']['revoked']
+    page.route(base + '/api/v1/' + revoke, lambda route: route.fulfill(json={'revoked': False}), times=1)
+    page.once('dialog', lambda d: d.accept())
+    button.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['jobUnconfirmed'])
     page.once('dialog', lambda d: d.accept())
     with page.expect_response(base + '/api/v1/' + revoke) as revoked:
         button.click()
@@ -2372,7 +2381,12 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     page = member.context.new_page()
     page.goto(base + '/#/run/' + run)
     panel = page.locator('.j-manual-workflow')
+    page.route(url, lambda route: route.fulfill(json=dict(preview, items=[valid, valid])), times=1)
     panel.get_by_role('button', name=m['manualWorkflow']).click()
+    expect(panel.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+    with page.expect_response(url) as repaired:
+        panel.get_by_role('button', name=m['refresh']).click()
+    assert repaired.value.headers['cache-control'] == 'no-store'
     expect(panel).to_contain_text(original)
     for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
@@ -2408,8 +2422,17 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     page.route(url, lambda route: route.fulfill(status=403, json={}), times=1)
     retry.click()
     expect(panel.get_by_role('alert')).to_have_text(m['workflowUncertain'])
+    for bad in (dict(workflow=invalid), dict(items=rows[:2]), dict(items=[rows[0], *rows[:2]]),
+                *(dict(items=[dict(rows[0], **change), *rows[1:]]) for change in
+                  [dict(run_id='wrong'), dict(id='bad'), dict(job_key=rows[1]['job_key']), dict(trust_level='postsubmit')])):
+        page.route(url, lambda route, _request, data=bad: route.fulfill(status=201, json=dict(result, **data)), times=1)
+        with page.expect_response(url) as damaged:
+            retry.click()
+        assert damaged.value.request.post_data_json == request
+        expect(panel.get_by_role('alert')).to_have_text(m['workflowUncertain'])
     with page.expect_response(url) as received:
         retry.click()
+    assert received.value.headers['cache-control'] == 'no-store'
     assert received.value.request.post_data_json == request
     assert [j['id'] for j in received.value.json()['items']] == [j['id'] for j in rows]
     expect(panel.get_by_role('status')).to_contain_text(path)
@@ -2475,6 +2498,11 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     git('add', extra)
     target['revision'] = advance()
     assert api(initial + '/workflows', token=user)['items'] == [valid]
+    oversized = dict(target, items=[valid, dict(path=extra, jobs=254)])
+    page.route(base + '/api/v1/' + preview_url, lambda route: route.fulfill(json=oversized), times=1)
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+    expect(start).to_be_disabled()
     panel.get_by_role('button', name=m['refresh']).click()
     expect(panel).to_contain_text(target['revision'])
     for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
@@ -2490,6 +2518,11 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     assert stale.value.status == 409 and not api(initial + '/jobs', token=user)['items']
     panel.get_by_role('button', name=m['refresh']).click()
     expect(panel).to_contain_text(target['revision'])
+    page.route(base + '/api/v1/' + dispatch, lambda route: route.fulfill(status=200, json={}), times=1)
+    with page.expect_response(base + '/api/v1/' + initial):
+        start.click()
+    expect(page.get_by_text(m['dispatchUnconfirmed'], exact=True)).to_be_visible()
+    assert api(initial, token=user)['state'] == 'Created'
     with page.expect_response(base + '/api/v1/' + dispatch) as accepted:
         start.click()
     assert accepted.value.status == 202 and accepted.value.request.post_data_json == dict(auto_checks=False, run_checks=target)

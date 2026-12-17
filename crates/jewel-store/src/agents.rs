@@ -15,6 +15,12 @@ pub struct RunChecks<'a> {
     pub graphs: Vec<Vec<(&'a str, CreateJobInput<'a>)>>,
 }
 
+struct Dispatch<'a> {
+    auto_checks: bool,
+    post_merge: PostMerge<'a>,
+    checks: Option<RunChecks<'a>>,
+}
+
 impl RunChecks<'_> {
     fn validate(&self, run: &str, member: Option<&str>) -> Result<(), StoreError> {
         if self.graphs.is_empty()
@@ -253,30 +259,70 @@ impl Store {
         }))
     }
 
-    pub async fn enqueue_agent(&self, run: &str, actor: &str) -> Result<(), StoreError> {
+    #[cfg(test)]
+    pub(super) async fn enqueue_agent(&self, run: &str, actor: &str) -> Result<(), StoreError> {
         self.enqueue_agent_for(run, actor, false).await
     }
 
-    pub async fn enqueue_agent_for(
+    #[cfg(test)]
+    pub(super) async fn enqueue_agent_for(
         &self,
         run: &str,
         actor: &str,
         delegated: bool,
     ) -> Result<(), StoreError> {
-        self.dispatch_agent(run, actor, delegated, false, false, None)
-            .await
+        let tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::dispatch_in(
+            tx,
+            run,
+            actor,
+            delegated,
+            Dispatch {
+                auto_checks: false,
+                post_merge: PostMerge::Off,
+                checks: None,
+            },
+        )
+        .await
     }
 
     pub async fn dispatch_agent<'a>(
         &self,
         run: &str,
-        actor: &str,
+        session: &str,
         delegated: bool,
         auto_checks: bool,
         post_merge: impl Into<PostMerge<'a>>,
-        checks: Option<RunChecks<'_>>,
+        checks: Option<RunChecks<'a>>,
     ) -> Result<(), StoreError> {
         let post_merge = post_merge.into();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = super::human_session(&mut tx, session, !delegated).await?;
+        Self::dispatch_in(
+            tx,
+            run,
+            &actor,
+            delegated,
+            Dispatch {
+                auto_checks,
+                post_merge,
+                checks,
+            },
+        )
+        .await
+    }
+
+    async fn dispatch_in(
+        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        run: &str,
+        actor: &str,
+        delegated: bool,
+        Dispatch {
+            auto_checks,
+            post_merge,
+            checks,
+        }: Dispatch<'_>,
+    ) -> Result<(), StoreError> {
         let post_merge_checks = !matches!(post_merge, PostMerge::Off);
         if delegated && post_merge_checks {
             return Err(StoreError::Forbidden);
@@ -285,7 +331,6 @@ impl Store {
         if let Some(plan) = &checks {
             plan.validate(run, member)?;
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM run_models b JOIN model_profiles m ON m.id=b.model_id
             WHERE b.run_id=?1 AND m.scope GLOB 'personal:*' AND NOT EXISTS(
@@ -348,15 +393,10 @@ impl Store {
         {
             return Err(StoreError::Forbidden);
         }
-        if let PostMerge::Trusted { approval, session } = post_merge {
-            approval.grant(&mut tx, run, actor, session).await?;
+        if let PostMerge::Trusted(approval) = post_merge {
+            approval.grant(&mut tx, run, actor).await?;
         }
         if let Some(plan) = &checks {
-            let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.kind='human' AND (? OR u.is_superadmin))")
-                .bind(actor).bind(delegated).fetch_one(&mut *tx).await?;
-            if !allowed {
-                return Err(StoreError::Forbidden);
-            }
             let current:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs r JOIN tasks t ON t.id=r.task_id JOIN repositories p ON p.id=t.repository_id WHERE r.id=? AND p.default_branch=?)")
                 .bind(run).bind(plan.branch).fetch_one(&mut *tx).await?;
             if !current {

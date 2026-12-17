@@ -29,7 +29,8 @@ probes and history, node installation and updates, managed key rotation,
 offboarding, control-plane storage, the Docker action envelope, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
-agent dispatch, workflow values, post-merge grant preview and revocation, UTC timers and push checks,
+agent dispatch, manual and `jewel.run` workflow previews, manual launches, workflow values,
+post-merge grant preview and revocation, UTC timers and push checks,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport, live events, job execution
@@ -784,17 +785,19 @@ Only pushes by the enabling account via Git SSH or session-authenticated Smart H
 
 ### Dispatch-time checks
 
+Every agent dispatch, including an empty POST, requires the original human session to remain valid when the database writer lock is acquired. The server rechecks administrator status or delegated worker access in that transaction. HTTP 202 with an empty body indicates acceptance. The web client waits up to 30 seconds and re-reads the Run on an uncertain response instead of repeating the dispatch.
+
 Preview `GET /api/v1/runs/{id}/workflows?event=jewel.run` using the same credentials and response format as manual workflows below. Pass only the returned `branch` and `revision` in `run_checks` on the initial `POST /api/v1/runs/{id}/dispatch`. Omitting `run_checks` skips discovery. The server re-reads the default branch, builds all matching graphs and rechecks the tip before opening the write transaction. A stale preview or repeat dispatch returns 409. An unreadable or invalid definition, no match, or a combined plan above 256 jobs or 8 MiB prevents dispatch. Refresh the preview to see affected files.
 
 The agent reservation, subscriptions, graphs and one `workflow.requested` audit per definition commit together. `agent.queued` records `run_checks` and `run_oid`. Jobs carry `run_oid`, are secret-free `presubmit` jobs, and cannot use `/execute` overrides. Checkout uses the previewed commit even if the agent later starts on a newer tip. These checks are independent of PR and deployment gates. Rework, resuming and restarting do not trigger another batch. If the response is lost, inspect the Run and its jobs.
 
 ### Manual repository workflows
 
-`GET /api/v1/runs/{id}/workflows` requires a signed-in human superadmin or the personal repository owner with worker use rights. It reads the Run repository's default branch, using the same three directories and file limits as PR discovery. Returns `{branch,revision,items}`. Entries with `on: workflow_dispatch` include `{path,jobs}` (expanded count including skipped jobs). Invalid definitions show `{path,reason}`; valid unrelated triggers are omitted.
+`GET /api/v1/runs/{id}/workflows` requires a signed-in human superadmin or the personal repository owner with worker use rights. It reads the Run repository's default branch, using the same three directories and file limits as PR discovery. Returns `{branch,revision,items}`. Entries with `on: workflow_dispatch` include `{path,jobs}` (expanded count including skipped jobs). Invalid definitions show `{path,reason}`; valid unrelated triggers are omitted. The only query parameter is `event`: `workflow_dispatch` (default) or `jewel.run`. The original session and access are rechecked after Git discovery. Previews and launch receipts use `Cache-Control: no-store`.
 
 `POST` to that endpoint with `{branch,revision,path,request_id}`. Use the preview's exact values and a fresh 32-digit hexadecimal ID for each intentional launch. A changed branch tip returns 409; refresh before resubmitting. A missing file returns 404. The server reads the definition from that revision, pins any checkout to it and enqueues a separate `presubmit` graph. No caller-supplied inputs, secrets, runner selection or `/execute` overrides. The Run is the log container; its state and PR checks do not change.
 
-Returns 201 `{workflow,items}`. Jobs carry `dispatch_oid` here and on subsequent job detail and Run job list reads. After a lost response, repeat the same request as the same user. The stored receipt returns the original job IDs in submission order with current states, even after the branch moves. Access is rechecked. Reusing the ID for different fields or another Run returns 409. Job creation, the receipt and `workflow.requested` audit (`trigger: workflow_dispatch`) commit together.
+Requests over 16 KiB return 413. Success returns 201 `{workflow,items}`. Jobs carry `dispatch_oid` here and on subsequent job detail and Run job list reads. After a lost response, repeat the same request as the same user. The stored receipt returns the original job IDs in submission order with current states, even after the branch moves or disappears. Each request's session is checked in the receipt read and again inside the enqueue transaction if needed. Reusing the ID for different fields or another Run returns 409. Job creation, the receipt and `workflow.requested` audit (`trigger: workflow_dispatch`) commit together.
 
 ### Scheduled repository workflows
 

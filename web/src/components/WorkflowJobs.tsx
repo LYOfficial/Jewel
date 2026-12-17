@@ -4,7 +4,9 @@ import { ApiError, type Message, type Translator, useFeedback, useLanguage } fro
 import { Icon } from "./Icon";
 import type { Api, Job, JobHistory, JobList, JobPage, WorkflowPreview } from "./JewelApp";
 import {
+  matchesManual,
   matchesTrigger,
+  validManual,
   validPushes,
   validSchedules,
   type PushPreview,
@@ -383,7 +385,11 @@ function ManualWorkflows({ api, run, refresh }: { api: Api; run: string; refresh
   const [error, setError] = useFeedback();
   const [receipt, setReceipt] = useState<{ path: string; count: number }>();
   const url = `/api/v1/runs/${encodeURIComponent(run)}/workflows`;
-  const { value, error: readError, status } = useResource<WorkflowPreview>(api, open ? url : undefined, version);
+  const {
+    value,
+    error: readError,
+    status,
+  } = useResource<WorkflowPreview>(api, open ? url : undefined, version, 15000, validManual);
   async function launch(path: string) {
     if (!value || busy || (retry && retry.path !== path)) return;
     const body =
@@ -392,17 +398,15 @@ function ManualWorkflows({ api, run, refresh }: { api: Api; run: string; refresh
     setError(null);
     setReceipt(undefined);
     try {
-      const result = await api<JobList>(url, { method: "POST", body, signal: AbortSignal.timeout(30000) });
-      if (
-        !result.items?.length ||
-        !result.items.every((j) => j.dispatch_oid === value.revision && j.workflow_name === path)
-      )
-        throw new Error();
+      const signal = AbortSignal.timeout(30000);
+      const result = await api<JobList & { workflow: string }>(url, { method: "POST", body, signal });
+      signal.throwIfAborted();
+      if (!matchesManual(result, run, value, path)) throw new Error();
       setReceipt({ path, count: result.items.length });
       setRetry(undefined);
       void refresh();
     } catch (e) {
-      if (!retry && e instanceof ApiError && [400, 403, 404, 409, 422].includes(e.status)) {
+      if (!retry && e instanceof ApiError && [400, 403, 404, 409, 413, 422].includes(e.status)) {
         if (e.status === 409 || e.status === 404) {
           setError("workflowChanged");
           reload((v) => v + 1);
@@ -524,11 +528,14 @@ function GrantReceipt({
     setBusy(true);
     setFailed(false);
     try {
-      await api(`/api/v1/runs/${encodeURIComponent(run)}/workflow-grant/revoke`, {
+      const signal = AbortSignal.timeout(15000);
+      const result = await api<{ revoked: boolean }>(`/api/v1/runs/${encodeURIComponent(run)}/workflow-grant/revoke`, {
         method: "POST",
         body: JSON.stringify({ branch, revision, path }),
-        signal: AbortSignal.timeout(15000),
+        signal,
       });
+      signal.throwIfAborted();
+      if (result?.revoked !== true) throw new Error();
     } catch {
       setFailed(true);
     } finally {

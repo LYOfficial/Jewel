@@ -1051,9 +1051,12 @@ type WorkflowGrant = WorkflowTarget & {
   path: string;
   bindings: { job: string; env: string; kind: string; name: string; scope: string; revision: string }[];
 };
-type GrantPreview = WorkflowTarget & {
+export type GrantPreview = WorkflowTarget & {
   items: { path: string; bindings?: WorkflowGrant["bindings"]; reason?: string }[];
 };
+
+const validateBaseline = async (v: WorkflowPreview) => (await import("./workflowTriggers")).validBaseline(v);
+const validateGrant = async (v: GrantPreview) => (await import("./workflowTriggers")).validGrantPreview(v);
 
 type Activity = {
   kind: string;
@@ -1756,6 +1759,8 @@ function RunDetailPage({
     api,
     canDispatch && runChecks ? `/api/v1/runs/${encodeURIComponent(run.id)}/workflows?event=jewel.run` : undefined,
     checkVersion,
+    15000,
+    validateBaseline,
   );
   const target =
     runChecks && baseline.value?.items.length && baseline.value.items.every((item) => item.jobs && !item.reason)
@@ -1775,6 +1780,8 @@ function RunDetailPage({
     api,
     showGrants ? `/api/v1/runs/${encodeURIComponent(run.id)}/workflow-grant` : undefined,
     grantVersion,
+    15000,
+    validateGrant,
   );
   const bindings = grants.value?.items.find((item) => item.path === grantPath)?.bindings;
   const grant = showGrants && confirmedGrant?.bindings === bindings ? confirmedGrant : undefined;
@@ -1900,7 +1907,7 @@ function RunDetailPage({
                 </div>
                 <button
                   className="j-btn j-btn-sm j-btn-primary"
-                  disabled={busy || (runChecks && !target) || (!!grantPath && !grant)}
+                  disabled={busy || (runChecks && !target) || (showGrants && !grants.value) || (!!grantPath && !grant)}
                   onClick={() =>
                     act(() => onTransition(run.id, "dispatch", autoChecks, admin && postMergeChecks, target, grant))
                   }
@@ -3516,40 +3523,45 @@ function Application() {
     setFilter("");
   }, []);
 
-  const api = useCallback(async <T,>(endpoint: string, options: RequestInit = {}): Promise<T> => {
-    const headers = new Headers(options.headers);
-    headers.set("accept", "application/json");
-    if (options.body) headers.set("content-type", "application/json");
-    const currentToken = sessionToken();
-    if (currentToken) headers.set("authorization", `Bearer ${currentToken}`);
-    let early: Promise<Response | null> | null | undefined;
-    if (endpoint === "/api/v1/bootstrap") {
-      early = window.jewelBootstrap?.(currentToken);
-      delete window.jewelBootstrap;
-    }
-    const response =
-      (await early) ??
-      (await fetch(endpoint, { ...options, headers }).catch((error) => {
-        if (error instanceof TypeError) throw new ApiError("Failed to fetch", 0);
-        if (error?.name === "TimeoutError") throw new ApiError("signal timed out", 0);
-        throw error;
-      }));
-    const body = await response.json().catch(() => ({}));
-    if (currentToken !== sessionToken()) throw new MessageError("sessionChanged");
-    if (!response.ok) {
-      if (response.status === 401 && body.error === "authentication required") {
-        setData(EMPTY_DATA);
-        setModal(null);
-        setDetail(null);
-        setPrDetail(null);
-        setToken("");
-        if (currentToken) saveSession(null);
-        window.location.hash = "/login";
+  const api = useCallback(
+    async <T,>(endpoint: string, options: RequestInit = {}, expectedStatus?: number): Promise<T> => {
+      const headers = new Headers(options.headers);
+      headers.set("accept", "application/json");
+      if (options.body) headers.set("content-type", "application/json");
+      const currentToken = sessionToken();
+      if (currentToken) headers.set("authorization", `Bearer ${currentToken}`);
+      let early: Promise<Response | null> | null | undefined;
+      if (endpoint === "/api/v1/bootstrap") {
+        early = window.jewelBootstrap?.(currentToken);
+        delete window.jewelBootstrap;
       }
-      throw new ApiError(body.error, response.status, response.status === 409 ? body : undefined);
-    }
-    return body as T;
-  }, []);
+      const response =
+        (await early) ??
+        (await fetch(endpoint, { ...options, headers }).catch((error) => {
+          if (error instanceof TypeError) throw new ApiError("Failed to fetch", 0);
+          if (error?.name === "TimeoutError") throw new ApiError("signal timed out", 0);
+          throw error;
+        }));
+      const body = await response.json().catch(() => ({}));
+      if (currentToken !== sessionToken()) throw new MessageError("sessionChanged");
+      if (!response.ok) {
+        if (response.status === 401 && body.error === "authentication required") {
+          setData(EMPTY_DATA);
+          setModal(null);
+          setDetail(null);
+          setPrDetail(null);
+          setToken("");
+          if (currentToken) saveSession(null);
+          window.location.hash = "/login";
+        }
+        throw new ApiError(body.error, response.status, response.status === 409 ? body : undefined);
+      }
+      if (expectedStatus && response.status !== expectedStatus)
+        throw new ApiError("unexpected_status", response.status);
+      return body as T;
+    },
+    [],
+  );
 
   const notifications = useInbox(api, data.inbox, modal === "notifications");
   const updateVisibility = useCallback((id: string, visibility: string) => {
@@ -3963,24 +3975,38 @@ function Application() {
   ) => {
     try {
       if (state === "Cancelled" && !window.confirm(tr("cancelThisRunThisCannotBeUndone"))) return;
-      if (state === "dispatch")
-        await api(`/api/v1/runs/${encodeURIComponent(id)}/dispatch`, {
-          method: "POST",
-          body: JSON.stringify({
-            auto_checks: autoChecks,
-            post_merge_checks: postMergeChecks || undefined,
-            run_checks: target,
-            workflow_grant: grant,
-          }),
-        });
-      else
+      if (state === "dispatch") {
+        await api(
+          `/api/v1/runs/${encodeURIComponent(id)}/dispatch`,
+          {
+            method: "POST",
+            signal: AbortSignal.timeout(30000),
+            body: JSON.stringify({
+              auto_checks: autoChecks,
+              post_merge_checks: postMergeChecks || undefined,
+              run_checks: target,
+              workflow_grant: grant,
+            }),
+          },
+          202,
+        );
+      } else
         await api(`/api/v1/runs/${encodeURIComponent(id)}/transition`, {
           method: "POST",
           body: JSON.stringify({ state, message: JSON.stringify({ kind: "ui.transition", state }) }),
         });
       await load();
-      await loadRun(id);
+      await loadRun(id, AbortSignal.timeout(15000));
     } catch (error) {
+      if (
+        state === "dispatch" &&
+        !(error instanceof MessageError) &&
+        (!(error instanceof ApiError) || error.status < 400 || error.status >= 500 || error.status === 408)
+      ) {
+        setApiError("dispatchUnconfirmed");
+        await loadRun(id, AbortSignal.timeout(15000));
+        return;
+      }
       setApiError(error instanceof Error ? error : "couldNotUpdateStatus");
     }
   };

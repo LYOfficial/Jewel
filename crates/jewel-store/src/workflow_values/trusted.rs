@@ -110,10 +110,7 @@ pub struct Approval {
 pub enum PostMerge<'a> {
     Off,
     Checks,
-    Trusted {
-        approval: &'a Approval,
-        session: &'a str,
-    },
+    Trusted(&'a Approval),
 }
 
 impl From<bool> for PostMerge<'_> {
@@ -161,11 +158,7 @@ impl Approval {
         tx: &mut Transaction<'_, Sqlite>,
         run: &str,
         actor: &str,
-        session: &str,
     ) -> Result<(), StoreError> {
-        if admin_session(tx, session).await? != actor {
-            return Err(StoreError::Forbidden);
-        }
         let refs: Vec<_> = self.bindings.iter().map(Binding::reference).collect();
         if resolve(tx, run, &refs).await? != self.bindings {
             return Err(stale());

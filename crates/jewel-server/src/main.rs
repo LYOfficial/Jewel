@@ -332,10 +332,6 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
         .route(
-            "/api/v1/runs/{id}/workflows",
-            get(workflow_dispatch::list).post(workflow_dispatch::start),
-        )
-        .route(
             "/api/v1/runs/{id}/jobs",
             get(list_run_jobs).post(create_run_jobs),
         )
@@ -3974,7 +3970,11 @@ impl WorkflowBatch<'_> {
         match self.persist(store, run_id, delegated_by).await {
             Ok(created) => (
                 StatusCode::CREATED,
-                Json(json!({"workflow": self.name, "items": created})),
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(workflow_dispatch::WorkflowReceipt {
+                    workflow: self.name.to_owned(),
+                    items: created,
+                }),
             )
                 .into_response(),
             Err(StoreError::Conflict) => (

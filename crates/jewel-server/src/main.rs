@@ -1215,8 +1215,10 @@ fn git_error(status: StatusCode) -> Response {
 struct CreateRepositoryRequest {
     owner: String,
     name: String,
+    /// Initial branch name, up to 128 characters and 250 UTF-8 bytes per path segment.
+    /// The agent namespace is reserved for Run publications.
     #[serde(default = "default_branch")]
-    #[schema(default = "main")]
+    #[schema(default = "main", min_length = 1, max_length = 128)]
     default_branch: String,
     #[serde(default = "default_visibility")]
     #[schema(default = "private", pattern = "^(private|internal|public)$")]
@@ -1263,9 +1265,8 @@ struct RepositoryResponse {
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 struct GitBrowseQuery {
-    /// Branch, tag or reachable full commit ID. Defaults to `main`.
-    #[serde(default = "default_branch")]
-    ref_name: String,
+    /// Branch, tag or reachable full commit ID. Omit for the repository default branch.
+    ref_name: Option<String>,
     /// Literal repository-relative file or directory path.
     #[serde(default)]
     path: String,
@@ -1315,8 +1316,22 @@ struct NewFileRequest {
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct RepositoryBranchRequest {
     name: String,
-    #[serde(default = "default_branch")]
-    from_branch: String,
+    /// Omit to branch from the repository default. Explicit null is invalid.
+    #[serde(default, deserialize_with = "provided_branch")]
+    #[schema(value_type = String, required = false, min_length = 1)]
+    from_branch: Option<String>,
+}
+
+fn provided_branch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn browse_reference(path: &FsPath, requested: Option<String>) -> Result<String, GitError> {
+    if let Some(reference) = requested {
+        return Ok(reference);
+    }
+    let head = git_ssh::default_ref(path).map_err(|_| GitError::InvalidRef)?;
+    Ok(jewel_git::browse_branch_name(&head)?.to_owned())
 }
 
 fn default_history_limit() -> usize {
@@ -1371,23 +1386,27 @@ async fn browse_code(
 
 /// List a directory. The initial branch of an empty repository has an empty root.
 #[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/tree", tag = "Code",
-    params(("ref_name" = Option<String>, Query, description = "Defaults to main"), ("path" = Option<String>, Query)),
+    params(("ref_name" = Option<String>, Query, description = "Defaults to the repository default branch"), ("path" = Option<String>, Query)),
     responses((status = 200, body = openapi::Tree), (status = 429, description = "Browse capacity reached")))]
 async fn repository_tree(
     Path(repo): Path<(String, String)>,
     Query(query): Query<GitBrowseQuery>,
 ) -> Response {
     browse_code(repo, move |path| {
-        let oid = match jewel_git::browse_commit(path, &query.ref_name) {
+        let reference = browse_reference(path, query.ref_name)?;
+        let oid = match jewel_git::browse_commit(path, &reference) {
             Err(GitError::NotFound)
                 if query.path.is_empty()
-                    && branches(path)?.is_empty()
-                    && git_ssh::default_ref(path)
-                        .is_ok_and(|r| r == format!("refs/heads/{}", query.ref_name)) =>
+                    && !reference.starts_with("refs/tags/")
+                    && jewel_git::check_initial_branch(
+                        path,
+                        reference.strip_prefix("refs/heads/").unwrap_or(&reference),
+                    )
+                    .is_ok() =>
             {
                 return Ok(json!(openapi::Tree {
                     items: vec![],
-                    r#ref: query.ref_name,
+                    r#ref: reference,
                     path: query.path,
                     empty_repository: Some(true)
                 }));
@@ -1397,7 +1416,7 @@ async fn repository_tree(
         let items = list_tree(path, &oid, &query.path)?;
         Ok(json!(openapi::Tree {
             items,
-            r#ref: query.ref_name,
+            r#ref: reference,
             path: query.path,
             empty_repository: None
         }))
@@ -1407,18 +1426,19 @@ async fn repository_tree(
 
 /// Read a text file of at most 1 MiB.
 #[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/blob", tag = "Code",
-    params(("ref_name" = Option<String>, Query, description = "Defaults to main"), ("path" = String, Query)),
+    params(("ref_name" = Option<String>, Query, description = "Defaults to the repository default branch"), ("path" = String, Query)),
     responses((status = 200, body = openapi::Blob), (status = 429, description = "Browse capacity reached")))]
 async fn repository_blob(
     Path(repo): Path<(String, String)>,
     Query(query): Query<GitBrowseQuery>,
 ) -> Response {
     browse_code(repo, move |path| {
-        let oid = jewel_git::browse_commit(path, &query.ref_name)?;
+        let reference = browse_reference(path, query.ref_name)?;
+        let oid = jewel_git::browse_commit(path, &reference)?;
         let content = read_blob(path, &oid, &query.path, 1024 * 1024)?;
         Ok(json!(openapi::Blob {
             content,
-            r#ref: query.ref_name,
+            r#ref: reference,
             path: query.path
         }))
     })
@@ -1433,7 +1453,8 @@ async fn repository_commits(
     Query(query): Query<GitBrowseQuery>,
 ) -> Response {
     browse_code(repo, move |path| {
-        let oid = jewel_git::browse_commit(path, &query.ref_name)?;
+        let reference = browse_reference(path, query.ref_name)?;
+        let oid = jewel_git::browse_commit(path, &reference)?;
         let (items, more) =
             jewel_git::commit_page(path, &oid, &query.path, query.offset, query.limit)?;
         Ok(json!(openapi::History {
@@ -1680,17 +1701,26 @@ async fn repository_branch(
             return (status, Json(json!({"error":"repository not found"}))).into_response()
         }
     };
-    if git_ssh::default_ref(&path)
-        .ok()
-        .is_none_or(|head| head == format!("refs/heads/{}", request.name))
-    {
+    let Ok(head) = git_ssh::default_ref(&path) else {
+        return git_edit_error(GitError::ProtectedBranch);
+    };
+    if head == format!("refs/heads/{}", request.name) {
         return git_edit_error(GitError::ProtectedBranch);
     }
     if let Err(error) = data_disk::publish(&path) {
         return git_edit_error(error);
     }
     match tokio::task::spawn_blocking(move || {
-        create_branch_cas(&path, &request.name, &request.from_branch, |repo| {
+        let source = request.from_branch.as_deref().unwrap_or(
+            head.strip_prefix("refs/heads/")
+                .ok_or(GitError::InvalidRef)?,
+        );
+        create_branch_cas(&path, &request.name, source, |repo| {
+            if request.from_branch.is_none()
+                && git_ssh::default_ref(repo).ok().as_ref() != Some(&head)
+            {
+                return Err(GitError::CasRejected);
+            }
             writer.publish(repo, &request.name)
         })
     })
@@ -1984,6 +2014,19 @@ async fn create_repository(
 ) -> impl IntoResponse {
     if !server_access::owns_namespace(&store, &auth, &request.owner).await {
         return store_error(StoreError::Forbidden);
+    }
+    let branch = &request.default_branch;
+    if branch.chars().count() > 128
+        // Leave room for the loose ref's .lock suffix on a 255-byte filesystem.
+        || branch.split('/').any(|segment| segment.len() > 250)
+        || branch.chars().any(char::is_whitespace)
+        || branch.starts_with('-')
+        || branch == "HEAD"
+        || branch == "agent"
+        || branch.starts_with("agent/")
+        || jewel_git::validate_branch(branch).is_err()
+    {
+        return store_error(StoreError::InvalidValue("default branch".into()));
     }
     let _guard = imports::INSTALL.lock().await;
     let id = uuid::Uuid::now_v7().to_string();
@@ -3092,8 +3135,10 @@ struct CreatePullRequestRequest {
     #[serde(default)]
     body: String,
     source_branch: String,
-    #[serde(default = "default_branch")]
-    target_branch: String,
+    /// Omit for the repository default branch. Explicit null is invalid.
+    #[serde(default, deserialize_with = "provided_branch")]
+    #[schema(value_type = String, required = false, min_length = 1)]
+    target_branch: Option<String>,
 }
 
 /// List pull requests visible to this account.
@@ -3117,22 +3162,40 @@ async fn list_pull_requests(
 async fn create_pull_request(
     State(store): State<Store>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<CreatePullRequestRequest>,
 ) -> impl IntoResponse {
     if !server_access::owns_namespace(&store, &auth, &request.owner).await {
         return store_error(StoreError::Forbidden);
     }
+    let session = if auth.is_some() {
+        match server_access::member_session(&auth, &headers) {
+            Ok(session) => Some(session),
+            Err(response) => return response,
+        }
+    } else {
+        None // Static API token.
+    };
+    if jewel_git::validate_branch(&request.source_branch).is_err()
+        || request
+            .target_branch
+            .as_deref()
+            .is_some_and(|b| jewel_git::validate_branch(b).is_err())
+    {
+        return store_error(StoreError::InvalidValue("pull request fields".into()));
+    }
     let id = uuid::Uuid::now_v7().to_string();
     match store
         .create_pull_request(
             &id,
+            session,
             &CreatePullRequestInput {
                 owner: &request.owner,
                 repository: &request.repository,
                 title: &request.title,
                 body: &request.body,
                 source_branch: &request.source_branch,
-                target_branch: &request.target_branch,
+                target_branch: request.target_branch.as_deref(),
             },
         )
         .await

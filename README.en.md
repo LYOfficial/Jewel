@@ -22,7 +22,7 @@ Superadmins can configure [signed HTTPS webhooks](docs/API.md#repository-webhook
 
 Signed-in members can browse their own repositories, authorized organization repositories, and public and internal code. The web editor and personal Git token options follow Git read and push permissions.
 
-Writers can [create the first commit in the browser](docs/OPERATIONS.md#first-commit-in-the-browser) with one or more files. The default branch is protected from subsequent direct edits.
+Choose the default branch when creating a repository. Writers can [create the first commit in the browser](docs/OPERATIONS.md#first-commit-in-the-browser) with one or more files. The default branch is protected from subsequent direct edits.
 
 The editor lets writers [rename, move and delete text files](docs/OPERATIONS.md#moving-and-deleting-files-in-the-browser) in one commit. Undo changes before committing or review the latest contents if someone pushes first.
 

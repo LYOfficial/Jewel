@@ -1714,6 +1714,7 @@
     "invalid value: password must contain at least 12 characters": "密码至少需要 12 个字符。",
     "invalid value: username": "用户名无效。",
     "invalid value: repository name": "仓库名无效。",
+    "invalid value: default branch": "请输入有效的分支名，例如 main 或 release/start。不能使用智能体保留的名称。",
     "invalid value: owner": "仓库所有者无效。",
     "invalid value: task title or description": "任务标题或描述无效。",
     "invalid value: model profile fields": "模型配置无效。",

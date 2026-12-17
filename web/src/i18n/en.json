@@ -1714,6 +1714,7 @@
     "invalid value: password must contain at least 12 characters": "Password must contain at least 12 characters.",
     "invalid value: username": "Invalid username.",
     "invalid value: repository name": "Invalid repository name.",
+    "invalid value: default branch": "Enter a valid branch such as main or release/start. The name agent and prefix agent/ are reserved.",
     "invalid value: owner": "Invalid repository owner.",
     "invalid value: task title or description": "Invalid task title or description.",
     "invalid value: model profile fields": "Invalid model configuration.",

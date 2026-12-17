@@ -116,6 +116,11 @@ def web_seed(data, admin, session, role, http, remote, git):
     edit = dict(spec, message='first', changes=[file, dict(file, path='empty', content='')])
     check = dict(spec, path=file['path'])
     assert api(path+'branches', token=session)['initial_branch'] == branch
+    empty = api(path+'tree', token=session)
+    assert empty['ref'] == branch and empty['empty_repository'] and not empty['items']
+    assert api(path+'tree?ref_name=refs/heads/'+branch, token=session)['empty_repository']
+    for ref in ['main', '', 'refs/tags/'+branch]:
+        api(path+'tree?ref_name='+ref, token=session, status=400)
     api(path+'new-file', check, session, 204)
     api(path+'new-file', dict(check, path='.git/config'), session, 400)
     api(path+'commit', dict(edit, branch='main'), session, 403)
@@ -178,6 +183,25 @@ def web_seed(data, admin, session, role, http, remote, git):
     free, = api(path+'commit', dict(stale, changes=[reverse]), session, 409)['items']
     assert free['missing'] and free['previous'] == dict(path=move['path'], content='updated', mode='100644')
     assert git('-C', bare, 'rev-parse', 'reorganize').strip() == moved.encode()
+    git('-C', bare, 'update-ref', 'refs/heads/main', moved)
+    git('-C', bare, 'update-ref', 'refs/tags/'+branch, moved)
+    assert api(path+'commits', token=session)['head'] == result['commit_id']
+    assert api(path+'commits?ref_name=main', token=session)['head'] == moved
+    assert api(path+'commits?ref_name=refs/tags/'+branch, token=session)['head'] == moved
+    assert api(path+'tree', token=session)['ref'] == branch
+    assert api(path+'blob?path=docs/new.md', token=session)['content'] == 'initial text'
+    assert api(path+'branches', dict(name='implicit'), session, 201)['object_id'] == result['commit_id']
+    assert api(path+'branches', dict(name='explicit', from_branch='main'), session, 201)['object_id'] == moved
+    draft = dict(owner='engineering', repository='seed', title='Check defaults', source_branch='reorganize')
+    for value, code in [('', 400), (None, 422)]:
+        api(path+'branches', dict(name='invalid', from_branch=value), session, code)
+        api('pull-requests', dict(draft, target_branch=value), admin, code)
+    api('pull-requests', draft, session, 403)
+    api('pull-requests', dict(draft, source_branch=branch), admin, 400)
+    assert api('pull-requests', draft, admin, 201)['target_branch'] == branch
+    assert api('pull-requests', dict(draft, source_branch='implicit', target_branch='main'),
+               fixture['STATIC'], 201)['target_branch'] == 'main'
+    print('Nested default: empty root, tree, blob, commits, tags, explicit main, branches and PR targets OK')
     assert not (bare / 'index').exists()
     print('Web bare index: rename and deletion, missing source, occupied target and atomic batch OK')
 
@@ -555,8 +579,15 @@ def personal_tokens(data, admin, repository, root, http, sha, git):
     push('HEAD:' + branch + 'late')
     push(':' + branch + 'late')
     print('Agent Git tokens: actor audit, no delegated workflow, locked same-prefix replacement rejected OK')
-    # Even a never-initialized default branch inside the prefix stays protected.
-    empty = api('repositories', dict(owner='admin', name='empty-bot', default_branch=bot['item']['prefix'] + 'seed'), admin, 201)
+    # New repositories reject the reserved namespace. Reproduce a pre-existing
+    # empty repository to keep exercising the independent receive-pack guard.
+    legacy = bot['item']['prefix'] + 'seed'
+    empty_spec = dict(owner='admin', name='empty-bot')
+    api('repositories', dict(empty_spec, default_branch=legacy), admin, 400)
+    empty = api('repositories', empty_spec, admin, 201)
+    git('-C', data / 'repos/admin/empty-bot.git', 'symbolic-ref', 'HEAD', 'refs/heads/'+legacy)
+    with closing(sqlite3.connect(data / 'jewel.db')) as db, db:
+        db.execute('UPDATE repositories SET default_branch=? WHERE id=?', (legacy, empty['repository']['id']))
     seed = api(bots, dict(spec, repository_id=empty['repository']['id']), admin, 201)
     client(seed['token'], 'push', http.replace('demo.git', 'empty-bot.git'), 'HEAD:' + branch + 'seed',
            fail=True, user=spec['username'])

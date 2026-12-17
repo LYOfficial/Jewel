@@ -1069,7 +1069,30 @@ def check_first_commit(page, directory, admin):
     api = fixture['api']
     base = api.__globals__['base']
     branch = 'release/start'
-    api('repositories', dict(owner='admin', name='initial', default_branch=branch), admin, 201)
+    page.goto(base + '/#/repos')
+    page.set_viewport_size(dict(width=360, height=820))
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+    picker.select_option('zh-CN')
+    page.locator('#view').get_by_role('button', name=messages['zh-CN']['newRepository'], exact=True).first.click()
+    form = page.get_by_role('dialog')
+    form.get_by_label(messages['zh-CN']['repositoryName'], exact=True).fill('initial')
+    default = form.get_by_label(messages['zh-CN']['defaultBranchLabel'], exact=True)
+    expect(default).to_have_value('main')
+    default.fill('agent/reserved')
+    with page.expect_response(base + '/api/v1/repositories') as rejected:
+        form.locator('[type=submit]').click()
+    assert rejected.value.status == 400 and not (directory / 'repos/admin/initial.git').exists()
+    for lang in ['en', 'zh-TW', 'zh-CN']:
+        picker.select_option(lang, force=True)
+        m = messages[lang]
+        expect(form.get_by_role('alert')).to_have_text(m['errors']['invalid value: default branch'])
+        expect(form.get_by_label(m['defaultBranchLabel'], exact=True)).to_have_value('agent/reserved')
+        assert form.evaluate('el => el.scrollWidth <= el.clientWidth')
+    default.fill(branch)
+    with page.expect_response(base + '/api/v1/repositories') as created:
+        form.locator('[type=submit]').click()
+    assert created.value.status == 201 and created.value.json()['repository']['default_branch'] == branch
+    expect(page).to_have_url(base + '/#/r/admin~initial')
     api('repositories', dict(owner='admin', name='initial-race'), admin, 201)
     page.goto(base + '/#/r/admin~initial')
     page.reload()
@@ -1088,6 +1111,12 @@ def check_first_commit(page, directory, admin):
         picker.select_option(lang)
         m = messages[lang]
         expect(page.get_by_text(m['noCommitsYet'], exact=True)).to_be_visible()
+        page.get_by_role('button', name=m['clone'], exact=True).click()
+        clone = page.get_by_role('dialog', name=m['cloneRepository'])
+        expect(clone).to_contain_text(branch)
+        expect(clone.get_by_label('Git Smart HTTP')).to_have_value(base + '/git/admin/initial.git')
+        clone.get_by_role('button', name=m['close'], exact=True).press('Escape')
+        expect(clone).to_have_count(0)
         page.get_by_role('button', name=m['newFile'], exact=True).click()
         path = page.get_by_role('dialog').get_by_label(m['workspacePath'])
         path.fill('README.md')

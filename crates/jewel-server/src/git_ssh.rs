@@ -147,8 +147,9 @@ pub async fn remove(
 
 pub fn default_ref(repo: &FsPath) -> Result<String> {
     let head = std::fs::read_to_string(repo.join("HEAD"))?;
+    // Only remove the line ending: Unicode whitespace can be part of a Git ref.
     let branch = head
-        .trim_end()
+        .trim_end_matches(['\r', '\n'])
         .strip_prefix("ref: refs/heads/")
         .context("expected symbolic HEAD")?;
     jewel_git::validate_branch(branch)?;

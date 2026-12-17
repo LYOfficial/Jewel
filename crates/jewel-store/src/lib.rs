@@ -607,7 +607,7 @@ pub struct CreatePullRequestInput<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub source_branch: &'a str,
-    pub target_branch: &'a str,
+    pub target_branch: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -1901,26 +1901,35 @@ impl Store {
     pub async fn create_pull_request(
         &self,
         id: &str,
+        session: Option<&str>,
         input: &CreatePullRequestInput<'_>,
     ) -> Result<PullRequestRecord, StoreError> {
         if input.title.trim().is_empty()
             || input.title.len() > 200
             || input.body.len() > 100_000
             || input.source_branch.is_empty()
-            || input.target_branch.is_empty()
-            || input.source_branch == input.target_branch
             || input.source_branch.contains(' ')
-            || input.target_branch.contains(' ')
         {
             return Err(StoreError::InvalidValue("pull request fields".into()));
         }
-        let repository_id: String =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE owner = ? AND name = ?")
-                .bind(input.owner)
-                .bind(input.repository)
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or(StoreError::NotFound)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (repository_id, default): (String, String) = sqlx::query_as(
+            "SELECT id, default_branch FROM repositories WHERE owner = ? AND name = ?",
+        )
+        .bind(input.owner)
+        .bind(input.repository)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        if let Some(token) = session {
+            issues::project_writer(&mut tx, token, &repository_id).await?;
+        } else if !matches!(audit_actor().as_str(), "api-token" | "system") {
+            return Err(StoreError::Forbidden);
+        }
+        let target = input.target_branch.unwrap_or(&default);
+        if target.is_empty() || target.contains(' ') || target == input.source_branch {
+            return Err(StoreError::InvalidValue("pull request fields".into()));
+        }
         let inserted=sqlx::query("INSERT INTO pull_requests (id, repository_id, title, body, source_branch, target_branch)
             SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
                 SELECT 1 FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
@@ -1930,10 +1939,10 @@ impl Store {
             .bind(input.title)
             .bind(input.body)
             .bind(input.source_branch)
-            .bind(input.target_branch)
+            .bind(target)
             .bind(&repository_id)
             .bind(input.source_branch)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|error| match error {
                 sqlx::Error::Database(database)
@@ -1946,7 +1955,16 @@ impl Store {
         if inserted.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
-        self.pull_request(id).await
+        let result = sqlx::query_as("SELECT * FROM forge_pulls WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        schedules::audit(&mut tx, serde_json::json!({
+            "event":"pull_request.created", "actor":audit_actor(), "repository_id":repository_id,
+            "pull_request_id":id, "edit_revision":0
+        })).await?;
+        tx.commit().await?;
+        Ok(result)
     }
 
     pub async fn pull_request(&self, id: &str) -> Result<PullRequestRecord, StoreError> {
@@ -4558,13 +4576,14 @@ mod tests {
         store
             .create_pull_request(
                 "pr",
+                None,
                 &CreatePullRequestInput {
                     owner: "acme",
                     repository: "api",
                     title: "Change",
                     body: "",
                     source_branch: "agent/r",
-                    target_branch: "main",
+                    target_branch: None,
                 },
             )
             .await?;
@@ -4633,13 +4652,14 @@ mod tests {
         let pull_request = store
             .create_pull_request(
                 "pr-1",
+                None,
                 &CreatePullRequestInput {
                     owner: "acme",
                     repository: "api",
                     title: "Add health version",
                     body: "Expose a version from healthz",
                     source_branch: "feature/health",
-                    target_branch: "main",
+                    target_branch: Some("main"),
                 },
             )
             .await
@@ -8908,13 +8928,14 @@ mod tests {
         let pr = store
             .create_pull_request(
                 "pr",
+                None,
                 &CreatePullRequestInput {
                     owner: "acme",
                     repository: "api",
                     title: "test",
                     body: "",
                     source_branch: "topic",
-                    target_branch: "main",
+                    target_branch: None,
                 },
             )
             .await?;

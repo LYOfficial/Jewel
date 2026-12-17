@@ -102,6 +102,14 @@ An open PR diff remains readable; `path_approvals` reports
 `{"invalid":true,"error":"git_storage_full"}` when the merge preview would
 need to write Git objects. Refresh the diff after restoring space.
 
+New repositories use `default_branch` (default `main`). Use a valid branch
+name of 1–128 characters with no whitespace, at most 250 UTF-8 bytes per
+component, and no leading dash. `HEAD`, `agent` and `agent/*` are reserved.
+Omitting `ref_name` on `tree`, `blob` and `commits` selects the repository
+default branch. The same default applies to omitted `from_branch` on branch
+creation and `target_branch` on PR creation. Explicit `main` still means that
+branch. Empty strings and explicit JSON nulls are invalid.
+
 For `tree`, `blob` and `commits`, use a branch name, `refs/heads/<name>`,
 `refs/tags/<name>` pointing to a commit, or a full commit ID reachable from
 a direct branch or tag. Short names select branches, even if a tag has the
@@ -205,7 +213,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/import-jobs/{id}/cancel` | Stop unpublished work and discard the job credential |
 | GET | `/api/v1/pull-requests/{id}/history` | Archived comments, inline notes and provider reviews, separate from Jewel review decisions |
 | GET | `/api/v1/repositories` | `{items}` contains the same readable repositories and capability flags as `bootstrap.repositories`. Responses are `private, no-store`. |
-| POST | `/api/v1/repositories` | Create a repository record |
+| POST | `/api/v1/repositories` | `{owner,name,default_branch?,visibility?}` creates an empty bare repository. Defaults: `main`, `private`. |
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |
@@ -215,7 +223,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/repositories/{owner}/{repo}/branches` | Direct branch heads: `{items:[{name,object_id,subject,author,committed_at}],initial_branch}`. The author and timestamp are from the tip commit. `initial_branch` is a candidate default branch for web initialization or null, not a write grant. |
 | GET | `/api/v1/repositories/{owner}/{repo}/tags?offset=0&limit=25&q=` | Read permission. Direct tags: `{items:[{name,object_id,annotated,commit_id,created_at}],more}`. `q` is an optional literal name substring (trimmed, lowercased, at most 128 Unicode characters, no controls). Offset counts matching direct tags only. Limit clamped to 1–100, sorted by descending Git creator date then ref name. `object_id` is the actual ref value, `commit_id` the peeled commit or null. The date is the tagger date for annotated tags and the commit date or null for lightweight tags. The list can change between pages. |
 | POST | `/api/v1/repositories/{owner}/{repo}/tags` | Human session with code write access. Create (201) with `{action:"create",name,branch,expected_head,message?}` or delete (200) with `{action:"delete",name,expected_object}`. Returns `{name,object_id}`. Full IDs required. Missing `message` creates a lightweight tag; annotations must be nonblank, NUL-free and ≤4096 UTF-8 bytes. New names ≤128 bytes, no leading `-` or `refs/`. Existing direct tag names up to 4096 bytes. JSON limit 32 KiB. Changed tip, occupied name or changed/missing tag: 409 `tag_changed`. Authorization journal unavailable: 503; insufficient space: 507. |
-| POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch}` creates a new branch from an existing branch. |
+| POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch?}` creates a new branch from an existing branch. |
 | GET/PUT | `/api/v1/repositories/{owner}/{repo}/models` | Read or replace Agent role bindings. PUT requires a superadmin session after password rotation. |
 | GET/POST | `/api/v1/repositories/{owner}/{repo}/issues` | [List issues or create one](#issue-revisions-and-links) with `{title,body?}` (201). |
 | GET/PATCH | `/api/v1/issues/{id}` | Read details or update a local issue with `{expected_revision,title,body,state}`. |
@@ -226,7 +234,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/tasks` | Create a Task |
 | POST | `/api/v1/task-runs` | [Create a Task with its first Run](#atomic-task-creation), checking the displayed repository and role bindings. |
 | GET | `/api/v1/pull-requests` | List persisted Pull Requests |
-| POST | `/api/v1/pull-requests` | Create a Pull Request |
+| POST | `/api/v1/pull-requests` | `{owner,repository,title,body?,source_branch,target_branch?}`. Human session and project access are rechecked in the transaction that resolves the target, creates the PR, queues subscribed events and writes `pull_request.created`. The static API token can also create PRs. |
 | GET | `/api/v1/pull-requests/{id}` | Read a Pull Request; a verified Agent publication adds `publication: {run_id, source_oid, checkpoint}` for the latest published revision |
 | PATCH | `/api/v1/pull-requests/{id}` | [Edit, close or reopen an ordinary pull request](#ordinary-pull-request-changes) |
 | GET | `/api/v1/pull-requests/{id}/diff` | Read the bounded Git diff. Open PRs compare live branch heads. Merged PRs replay the reviewed `source_oid` and `target_oid` and include `merge_oid` and `merge_method`; 404 `reviewed_revisions_unavailable` if the pair was not recorded |

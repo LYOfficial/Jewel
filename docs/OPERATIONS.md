@@ -344,6 +344,11 @@ Select **Remove** to end membership. Signed-in users keep baseline read access t
 
 ## First commit in the browser
 
+Under **Repositories → New repository**, keep `main` or enter another default
+branch such as `release/start`. Open **Clone** to check the branch name and
+copy the Git URL. Creating the repository sets its symbolic `HEAD`; the branch
+itself appears after the first commit.
+
 In an empty repository, choose **New file** on the Code page, enter a path
 such as `README.md` and write the content. Add other files if needed, enter
 a commit message and choose **Create first commit**. This creates the default

@@ -258,10 +258,24 @@ async fn revisions_fence_parallel_edits_old_clients_and_revoked_sessions() -> Re
             .await?;
         // Legacy data can have an organization that shadows the personal
         // namespace. A still-valid session then loses its project rights.
+        let draft = CreatePullRequestInput {
+            owner: "alice",
+            repository: "demo",
+            title: "another",
+            body: "",
+            source_branch: "another",
+            target_branch: None,
+        };
         sqlx::query("INSERT INTO organizations(id,name,slug) VALUES('org','Alice','alice')")
             .execute(store.pool())
             .await?;
         assert!(matches!(reserve(1).await, Err(StoreError::Forbidden)));
+        assert!(matches!(
+            store
+                .create_pull_request("another", Some(&session), &draft)
+                .await,
+            Err(StoreError::Forbidden)
+        ));
         assert!(matches!(
             store
                 .create_review_at("no-project", &input, None, 1, &session)
@@ -287,6 +301,20 @@ async fn revisions_fence_parallel_edits_old_clients_and_revoked_sessions() -> Re
         assert!(!store.resolve_merge(&fresh, true, |_| Ok(false)).await?);
         store.revoke_session(&session).await?;
         let _replacement = store.issue_password_session("owner", "fixture").await?;
+        assert!(matches!(
+            store
+                .create_pull_request("another", Some(&session), &draft)
+                .await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.create_pull_request("another", None, &draft).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.pull_request("another").await,
+            Err(StoreError::NotFound)
+        ));
         assert!(matches!(reserve(1).await, Err(StoreError::Forbidden)));
         assert!(matches!(
             store
@@ -310,6 +338,6 @@ async fn revisions_fence_parallel_edits_old_clients_and_revoked_sessions() -> Re
     };
     with_request_actor("owner".into(), exercise).await?;
     store.pool.close().await;
-    let _ = std::fs::remove_file(file);
+    std::fs::remove_file(file).unwrap();
     Ok(())
 }

@@ -1817,6 +1817,19 @@ fn direct_ref(repo: &Path, name: &str) -> Result<String, GitError> {
     Ok(oid.into())
 }
 
+/// Shorten a direct branch only when `browse_commit` will still read the same ref.
+pub fn browse_branch_name(head: &str) -> Result<&str, GitError> {
+    let branch = head
+        .strip_prefix("refs/heads/")
+        .ok_or(GitError::InvalidRef)?;
+    validate_branch(branch)?;
+    Ok(if branch.starts_with("refs/") || full_oid(branch) {
+        head
+    } else {
+        branch
+    })
+}
+
 /// Resolve only code visible on a direct branch or tag. A known object ID
 /// alone grants no access to a Run's private checkpoint or a dangling commit.
 pub fn browse_commit(repo: &Path, reference: &str) -> Result<String, GitError> {

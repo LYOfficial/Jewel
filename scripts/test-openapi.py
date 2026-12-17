@@ -257,6 +257,15 @@ def exercise(spec, directory, admin):
     db = sqlite3.connect(directory / 'jewel.db')
     try:
         rows = list(db.execute('SELECT event,payload FROM webhook_deliveries ORDER BY seq'))
+        db.execute("""CREATE TRIGGER reject_creation BEFORE INSERT ON audit_log
+                      WHEN NEW.event->>'$.event'='pull_request.created'
+                      BEGIN SELECT RAISE(ABORT,'interrupt'); END""")
+        db.commit()
+        api('pull-requests', dict(project, source_branch='audit-failure'), admin, 500)
+        assert not db.execute("SELECT id FROM pull_requests WHERE source_branch='audit-failure'").fetchall()
+        assert rows == list(db.execute('SELECT event,payload FROM webhook_deliveries ORDER BY seq'))
+        db.execute('DROP TRIGGER reject_creation')
+        db.commit()
         assert rows[0] == ('ping', '{}') and sum(json.loads(p).get('id') == run['id'] for _, p in rows) == 1
         assert all('body' not in json.loads(p) and 'suggestion' not in json.loads(p) for _, p in rows)
         assert not any(v in json.dumps(result) or any(v.encode() in f.read_bytes() for f in directory.glob('jewel.db*'))
@@ -266,6 +275,28 @@ def exercise(spec, directory, admin):
     call(action, dict(action='remove'), 204)
     call(action, dict(action='test'), 404)
     assert not call(hooks)['items']
+    for key, field in [('RepositoryBranchRequest', 'from_branch'), ('CreatePullRequestRequest', 'target_branch')]:
+        model = spec['components']['schemas'][key]
+        assert field not in model['required'] and model['properties'][field]['type'] == 'string'
+        assert 'default' not in model['properties'][field]
+    for invalid in ['HEAD', '-option', 'agent', 'agent/run', 'bad..name', 'test\u3000', '界'*84]:
+        call('repositories', dict(owner='admin', name='invalid', default_branch=invalid), 400)
+    assert not (directory / 'repos/admin/invalid.git').exists()
+    for field in ['source_branch', 'target_branch']:
+        api('pull-requests', {**project, 'source_branch': 'topic', field: 'bad..branch'}, admin, 400)
+    for i, default in enumerate(['next/start', 'refs/tags/v1', 'a'*40]):
+        name = f'custom-{i}'
+        call('repositories', dict(owner='admin', name=name, default_branch=default), 201)
+        custom = f'repositories/admin/{name}/'
+        reference = default if not i else 'refs/heads/'+default
+        empty = call(custom+'tree')
+        assert empty['empty_repository'] and empty['ref'] == reference
+        oid = call(custom+'commit', dict(seed, branch=default, message='initial', changes=[file]), 201)['commit_id']
+        assert call(custom+'tree')['ref'] == reference
+        assert call(custom+'blob?path=demo.txt')['content'] == 'base\n'
+        assert call(custom+'commits')['head'] == call(custom+'commits?ref_name='+reference)['head'] == oid
+        assert call(custom+'branches', dict(name='topic'), 201)['object_id'] == oid
+        assert call('pull-requests', dict(project, repository=name, source_branch='topic'), 201)['target_branch'] == default
     for route, size, method in [(code + 'search', 8192, 'POST'), (code + 'tags', 32768, 'POST'),
                                 (code + 'new-file', 8192, 'POST'), (members, 4096, 'POST'),
                                  (prefix + '/visibility', 4096, 'POST'), (hooks, 4096, 'POST'),

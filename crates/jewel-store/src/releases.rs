@@ -1913,13 +1913,14 @@ mod tests {
             store
                 .create_pull_request(
                     run,
+                    None,
                     &CreatePullRequestInput {
                         owner: "acme",
                         repository: "api",
                         title: "Release",
                         body: "",
                         source_branch: &format!("agent/{run}"),
-                        target_branch: "main",
+                        target_branch: None,
                     },
                 )
                 .await?;

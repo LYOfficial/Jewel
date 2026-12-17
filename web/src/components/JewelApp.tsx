@@ -44,6 +44,7 @@ const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTo
 const RunGuidance = lazy(() => import("./RunGuidance"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
+const CloneModal = lazy(() => import("./CloneModal"));
 const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
 const PersonalKeys = lazy(loadKeys);
 const GitKeys = lazy(() => import("./GitKeys"));
@@ -2334,7 +2335,7 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
                 <b className="block break-all text-sm">
                   {repo.owner} / {repo.name}
                 </b>
-                <small className="text-xs text-[var(--muted)]">
+                <small className="break-all text-xs text-[var(--muted)]">
                   {!repo.project_access && <>{tr(repo.can_push ? "gitTokenWrite" : "readOnly")} · </>}
                   {term(repo.visibility)} {tr("defaultBranch")} {repo.default_branch} {tr("created")}{" "}
                   {time(repo.created_at)}
@@ -4064,83 +4065,6 @@ function TokenModal({
   );
 }
 
-function CloneModal({ data, path, onClose }: { data: DataState; path: string; onClose: () => void }) {
-  const { tr } = useLanguage();
-  const [owner, repository] = decodeURIComponent(path.split("/")[2]).split("~");
-  const canPush = data.repositories.some((r) => r.owner === owner && r.name === repository && r.can_push);
-  const clonePath =
-    owner && repository
-      ? `/git/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}.git`
-      : "/git/<owner>/<repository>.git";
-  const cloneUrl = typeof window === "undefined" ? clonePath : `${window.location.origin}${clonePath}`;
-  const ssh = data.status?.git_ssh;
-  const title = tr("cloneRepository");
-  return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
-      <div role="dialog" aria-label={title} className="j-card max-h-[90dvh] w-full max-w-[520px] overflow-auto">
-        <div
-          className="flex items-center justify-between border-b px-6 py-[18px]"
-          style={{ borderColor: "var(--line2)" }}
-        >
-          <h2 className="text-[17px] font-bold">{title}</h2>
-          <button className="text-xl text-[var(--muted)]" onClick={onClose} aria-label={tr("close")}>
-            ×
-          </button>
-        </div>
-        <div className="space-y-4 p-6">
-          <p className="text-sm text-[var(--muted)]">
-            {tr(canPush ? "afterTheFirstPushUpdateTheDefault" : "readOnly")}
-          </p>
-          <div>
-            <label className="mb-1.5 block text-xs font-semibold text-[var(--muted)]">
-              Git Smart HTTP
-              <input
-                className="j-input mt-2 font-mono text-xs"
-                readOnly
-                value={cloneUrl}
-                onFocus={(e) => e.target.select()}
-              />
-            </label>
-          </div>
-          <p className="text-xs text-[var(--muted)]">
-            {tr("gitTokenLogin")}{" "}
-            {data.identity && (
-              <a href="#/settings" onClick={onClose} className="text-[var(--brand)]">
-                {tr("gitTokens")}
-              </a>
-            )}
-          </p>
-          {ssh && owner && repository && (
-            <div className="space-y-2">
-              <label className="block text-xs font-semibold text-[var(--muted)]">
-                Git SSH
-                <input
-                  readOnly
-                  className="j-input mt-2 font-mono text-xs"
-                  value={`ssh://git@${location.hostname}:${ssh.port}/${owner}/${repository}.git`}
-                  onFocus={(e) => e.target.select()}
-                />
-              </label>
-              <p className="break-all text-xs text-[var(--muted)]">
-                {tr("hostFingerprint")}
-                {ssh.fingerprint}
-              </p>
-              <a href="#/settings" className="text-xs text-[var(--brand)]">
-                {tr("manageSshPublicKeys")}
-              </a>
-            </div>
-          )}
-        </div>
-        <div className="flex justify-end border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
-          <button className="j-btn j-btn-primary" onClick={onClose}>
-            {tr("done")}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 type FormPayload = Record<string, string | number | boolean | { method: string; password?: string; key_id?: string }>;
 function FormModal({
   type,
@@ -4272,6 +4196,17 @@ function FormModal({
                   required
                   value={String(values.name)}
                   onChange={(event) => set("name", event.target.value)}
+                />
+              </Field>
+              <Field label={tr("defaultBranchLabel")}>
+                <input
+                  className="j-input font-mono"
+                  required
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  maxLength={128}
+                  value={String(values.default_branch ?? "main")}
+                  onChange={(event) => set("default_branch", event.target.value)}
                 />
               </Field>
               <Field label={tr("visibility")}>
@@ -4954,7 +4889,7 @@ function Application() {
             owner: payload.owner,
             name: payload.name,
             visibility: payload.visibility || "private",
-            default_branch: "main",
+            default_branch: payload.default_branch ?? "main",
           }),
         });
       if (type === "server") {
@@ -5309,7 +5244,11 @@ function Application() {
           onSubmit={(payload) => void submit(modal as FormModalName, payload)}
         />
       )}
-      {modal === "clone" && <CloneModal data={data} path={path} onClose={() => setModal(null)} />}
+      {modal === "clone" && (
+        <PageBoundary>
+          <CloneModal data={data} path={path} onClose={() => setModal(null)} />
+        </PageBoundary>
+      )}
       {modal === "notifications" && (
         <InboxDialog
           key={data.identity?.user.id}

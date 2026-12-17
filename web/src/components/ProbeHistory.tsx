@@ -10,7 +10,7 @@ type Sample = DiskSample & {
   id: number;
   checked_at: string;
   automatic: boolean;
-  status: "ready" | "degraded" | "offline";
+  status: "ready" | "degraded" | "offline" | "pending";
   error: string | null;
   rtt_us: number | null;
   bytes_per_second: number | null;

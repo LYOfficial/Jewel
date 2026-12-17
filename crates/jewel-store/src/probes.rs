@@ -136,6 +136,9 @@ impl Store {
         let id = &server.id;
         let (status, error, node, link) = match result {
             Ok((node, link)) => ("ready", None, node, link),
+            Err(e @ ProbeFailure::Missing) if server.last_probe.is_none() => {
+                ("pending", Some(e.code()), &Value::Null, &Value::Null)
+            }
             Err(e) => (e.status(), Some(e.code()), &Value::Null, &Value::Null),
         };
         let mut tx = self.pool.begin().await?;

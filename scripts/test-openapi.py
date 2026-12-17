@@ -342,6 +342,54 @@ def check_budget(call, directory, admin, alice, model, run, extra_secrets):
     print('Gateway pricing: session checks, stale writes, audit rollback, token limit and revocation OK')
 
 
+def check_server_settings(call, directory, admin, alice):
+    original = dict(name='worker-a', region='west', labels=['linux'], capacity=3)
+    row = api('servers', dict(original, host='localhost', user='demo'), admin, 201)
+    path = 'servers/' + row['id'] + '/settings'
+    changed = dict(name='worker-b', region='east', labels=['gpu', 'linux'], capacity=2)
+    request = dict(expected=original, settings=changed)
+    for token, status in [(None, 401), (fixture['STATIC'], 403), (alice, 403)]:
+        api(path, request, token, status, method='PUT')
+    for field in ('role', 'user', 'host', 'port', 'host_key_fingerprint', 'id', 'login', 'status'):
+        api(path, dict(request, settings={**changed, field: 'other'}), admin, 422, method='PUT')
+    for invalid in (dict(capacity=0), dict(capacity=1025), dict(labels=[' ']), dict(name='..')):
+        call(path, dict(request, settings={**changed, **invalid}), 400, method='PUT')
+    api(path, dict(request, padding=' ' * 16384), admin, 413, method='PUT')
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO server_keys VALUES(?,x'00')", (row['id'],))
+        db.execute("INSERT INTO server_rotations VALUES(?,x'01',0)", (row['id'],))
+        db.commit()
+        assert call(path, request, 409, method='PUT')['error'] == 'server_settings_changed'
+        db.execute('DELETE FROM server_rotations WHERE server_id=?', (row['id'],))
+        for status in ('revoking', 'revoked', 'pending'):
+            db.execute('UPDATE servers SET status=? WHERE id=?', (status, row['id']))
+            db.commit()
+            if status != 'pending':
+                call(path, request, 409, method='PUT')
+        db.execute("""INSERT INTO agent_dispatch(run_id,phase,worker)
+                      SELECT id,'running',? FROM runs WHERE id NOT IN (SELECT run_id FROM agent_dispatch) LIMIT 2""",
+                   (row['id'],))
+        assert db.execute('SELECT sum(slots) FROM worker_slots WHERE worker=?', (row['id'],)).fetchone()[0] >= 2
+        db.commit()
+        lower = dict(request, settings=dict(changed, capacity=1))
+        assert call(path, lower, 409, method='PUT')['error'] == 'server_capacity_busy'
+        db.execute('DELETE FROM agent_dispatch WHERE worker=?', (row['id'],))
+        db.execute("""CREATE TRIGGER fail_edit BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event'='server.edited'
+                      BEGIN SELECT RAISE(ABORT,'test'); END""")
+        db.commit()
+        api(path, request, admin, 500, method='PUT')
+        db.execute('DROP TRIGGER fail_edit')
+        db.commit()
+    assert call(path, request, method='PUT') == changed
+    assert call(path, request, 409, method='PUT')['error'] == 'server_settings_changed'
+    assert call(path, dict(expected=changed, settings=changed), method='PUT') == changed
+    event, = call('admin/audit/search', dict(q='server.edited'))['items']
+    assert event['resource_id'] == row['id'] and event['username'] == 'admin'
+    current = next(s for s in api('bootstrap', token=admin)['servers'] if s['id'] == row['id'])
+    assert current == {**row, **changed, 'labels': '["gpu","linux"]'}
+    print('Host settings: CAS, slot/lifecycle locks, audit rollback and immutable SSH identity OK')
+
+
 def check_audit(call, directory, admin):
     path = 'admin/audit/search'
     api(path, {}, None, 401)
@@ -720,6 +768,7 @@ def exercise(spec, directory, admin, extra_secrets):
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])
             assert schema.is_valid({}) and not schema.is_valid(None)
+    check_server_settings(call, directory, admin, fresh)
     check_creation(directory, admin, fresh, invite['user']['id'])
     check_audit(call, directory, admin)
     assert len(seen) == len(routes), {op['operationId'] for op in routes.values()} - seen

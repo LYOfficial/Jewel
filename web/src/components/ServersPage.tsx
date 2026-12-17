@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { lazy, useState } from "react";
-import { asError, useFeedback, useLanguage } from "../i18n";
+import { lazy, useLayoutEffect, useRef, useState } from "react";
+import { ApiError, asError, useErrorText, useFeedback, useLanguage } from "../i18n";
+import { CreateDialog } from "./JewelApp";
 import { Icon } from "./Icon";
 import type { Api, DataState, NodeUpdate, Probe, ProbeAction, Server } from "./JewelApp";
 import { NodeDisk } from "./NodeDisk";
 import { PageBoundary } from "./PageBoundary";
-import { Chip, Empty, PageHead, statusKind } from "./RunShared";
+import { Chip, Empty, Field, PageHead, statusKind } from "./RunShared";
 
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
@@ -59,6 +60,7 @@ export default function ServersPage({
             <ServerCard
               api={api}
               server={server}
+              refresh={refresh}
               admin={!!data.identity?.is_superadmin}
               onProbe={(action) => onProbe(server.id, action)}
               onOffboard={(done) => {
@@ -92,12 +94,14 @@ export default function ServersPage({
 }
 function ServerCard({
   api,
+  refresh,
   server,
   onProbe,
   onOffboard,
   admin,
 }: {
   api: Api;
+  refresh: () => Promise<void>;
   server: Server;
   onProbe: (action: ProbeAction) => Promise<Probe>;
   onOffboard: (done: boolean) => void;
@@ -108,6 +112,8 @@ function ServerCard({
   const manage = !pending && (admin || server.permissions?.manage);
   const operate = !pending && (admin || server.permissions?.operate);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
+  const [editing, setEditing] = useState<Server>();
+  const [saved, setSaved] = useState(false);
   const [expanded, setExpanded] = useState(pending);
   const [latest, setLatest] = useState<Probe | null>(null);
   const result = server.last_probe ?? latest;
@@ -150,8 +156,40 @@ function ServerCard({
           <span className={`h-2 w-2 rounded-full ${online ? "bg-[var(--ok)]" : "bg-[var(--faint)]"}`} />
           {server.name}
         </h2>
-        <Chip value={server.status || "pending"} />
+        <div className="flex shrink-0 items-center gap-1">
+          <Chip value={server.status || "pending"} />
+          {manage && (
+            <button
+              className="j-btn j-btn-sm"
+              aria-haspopup="dialog"
+              disabled={!!busy}
+              onClick={() => {
+                setSaved(false);
+                setEditing(server);
+              }}
+            >
+              <Icon name="gear" size={14} />
+              {tr("editServer")}
+            </button>
+          )}
+        </div>
       </div>
+      {editing && manage && (
+        <EditServer
+          api={api}
+          server={editing}
+          refresh={refresh}
+          close={(done) => {
+            setSaved(done);
+            setEditing(undefined);
+          }}
+        />
+      )}
+      {saved && (
+        <p className="text-xs text-[var(--ok)]" role="status">
+          {tr("serverSaved")}
+        </p>
+      )}
       <div className="font-mono text-xs text-[var(--muted)]">
         {server.user}@{server.host}:{server.port}
       </div>
@@ -309,6 +347,9 @@ function ServerCard({
           )}
         </div>
       )}
+      {manage && !!server.host_key_confirmed && !result && server.status === "pending" && (
+        <p className="text-xs text-[var(--muted)]">{tr("nodeFirstInstall")}</p>
+      )}
       <div className="grid grid-cols-2 gap-2 [&_.j-btn]:h-auto [&_.j-btn]:min-h-8 [&_.j-btn]:whitespace-normal [&_.j-btn]:py-1 max-[620px]:[&_.j-btn]:min-h-11">
         <button
           className="j-btn j-btn-sm"
@@ -324,7 +365,11 @@ function ServerCard({
           </button>
         )}
         {manage && !!server.host_key_confirmed && !online && (
-          <button className="j-btn j-btn-sm col-span-full" disabled={!!busy} onClick={() => probe("install")}>
+          <button
+            className={`j-btn j-btn-sm col-span-full ${server.status === "pending" ? "j-btn-primary" : ""}`}
+            disabled={!!busy}
+            onClick={() => probe("install")}
+          >
             {busy === "install" ? tr("nodeInstalling") : tr("installNode")}
           </button>
         )}
@@ -350,5 +395,180 @@ function ServerCard({
         </PageBoundary>
       )}
     </div>
+  );
+}
+
+function EditServer({
+  api,
+  server,
+  refresh,
+  close,
+}: {
+  api: Api;
+  server: Server;
+  refresh: () => Promise<void>;
+  close: (saved: boolean) => void;
+}) {
+  const { tr, term } = useLanguage();
+  const errorText = useErrorText();
+  const expected = {
+    name: server.name,
+    region: server.region,
+    labels: JSON.parse(server.labels) as string[],
+    capacity: server.capacity,
+  };
+  const [name, setName] = useState(expected.name);
+  const [region, setRegion] = useState(expected.region);
+  const [labels, setLabels] = useState(expected.labels.join(", "));
+  const [capacity, setCapacity] = useState(String(server.role === "deploy" ? 1 : expected.capacity));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<Error>();
+  const nameField = useRef<HTMLInputElement>(null);
+  const alert = useRef<HTMLParagraphElement>(null);
+  const conflict = error instanceof ApiError && error.code === "server_name_taken";
+  const stale =
+    error instanceof ApiError && (error.code === "server_settings_changed" || error.code === "server_edit_unknown");
+  useLayoutEffect(() => {
+    if (!saving) (error && !conflict ? alert : nameField).current?.focus();
+  }, [error, conflict, saving]);
+  const settings = {
+    name,
+    region,
+    capacity: Number(capacity),
+    labels:
+      labels === expected.labels.join(", ")
+        ? expected.labels
+        : [
+            ...new Set(
+              labels
+                .split(/[,，]/)
+                .map((s) => s.trim())
+                .filter(Boolean),
+            ),
+          ],
+  };
+  async function submit() {
+    if (saving || stale) return;
+    setSaving(true);
+    setError(undefined);
+    try {
+      const reply = await api<typeof settings>(`/api/v1/servers/${encodeURIComponent(server.id)}/settings`, {
+        method: "PUT",
+        body: JSON.stringify({ expected, settings }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (
+        reply?.name !== name ||
+        reply.region !== region ||
+        reply.capacity !== settings.capacity ||
+        JSON.stringify(reply.labels) !== JSON.stringify(settings.labels)
+      )
+        throw new ApiError("server_edit_unknown", 0);
+      close(true);
+      void refresh();
+    } catch (e) {
+      const failure =
+        e instanceof ApiError && (!e.status || e.status >= 500) ? new ApiError("server_edit_unknown", 0) : asError(e);
+      setError(failure);
+      if (failure.message === "server_settings_changed" || failure.message === "server_edit_unknown") void refresh();
+      setSaving(false);
+    }
+  }
+  return (
+    <CreateDialog type="editServer" saving={saving} close={() => close(false)}>
+      <form
+        className="flex min-h-0 flex-col"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <fieldset
+          disabled={saving || stale}
+          className="grid min-w-0 grid-cols-2 gap-4 overflow-y-auto overscroll-contain p-5 max-[620px]:grid-cols-1 max-[620px]:p-4 max-[620px]:[&_.j-input]:h-11 max-[620px]:[&_.j-input]:text-base"
+        >
+          <div className="col-span-full space-y-1 rounded-lg bg-[var(--bg2)] p-3 text-xs text-[var(--muted)]">
+            <p className="font-mono text-[var(--text)]">
+              {server.user}@{server.host}:{server.port} · {term(server.role)}
+            </p>
+            <p>{tr("serverIdentityHint")}</p>
+          </div>
+          <Field label={tr("name")}>
+            <input
+              className="j-input"
+              required
+              ref={nameField}
+              autoCapitalize="none"
+              spellCheck={false}
+              pattern="(?!\.{1,2}$)[A-Za-z0-9_.\-]{1,100}"
+              title={tr("useOnlyLettersNumbersUnderscoresDotsAnd")}
+              aria-invalid={conflict}
+              aria-describedby={conflict ? "server-edit-error" : undefined}
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                if (conflict) setError(undefined);
+              }}
+            />
+          </Field>
+          <Field label={tr("region")}>
+            <input className="j-input" value={region} onChange={(e) => setRegion(e.target.value)} />
+          </Field>
+          {server.role !== "deploy" && (
+            <Field label={tr("concurrencyLabel")}>
+              <input
+                className="j-input"
+                type="number"
+                min="1"
+                max="1024"
+                required
+                value={capacity}
+                onChange={(e) => setCapacity(e.target.value)}
+              />
+            </Field>
+          )}
+          <Field label={tr("serverLabels")} full={server.role === "deploy"}>
+            <input
+              className="j-input"
+              autoCapitalize="none"
+              spellCheck={false}
+              maxLength={512}
+              placeholder="linux, x86_64"
+              value={labels}
+              onChange={(e) => setLabels(e.target.value)}
+            />
+          </Field>
+        </fieldset>
+        {error && (
+          <p
+            role="alert"
+            tabIndex={-1}
+            ref={alert}
+            id="server-edit-error"
+            className="px-5 pb-2 text-sm text-[var(--bad)]"
+          >
+            {errorText(error)}
+          </p>
+        )}
+        <footer className="flex shrink-0 justify-end gap-2 border-t border-[var(--line)] p-4">
+          <button className="j-btn" type="button" disabled={saving} onClick={() => close(false)}>
+            {tr("cancel")}
+          </button>
+          <button
+            className="j-btn j-btn-primary"
+            disabled={
+              saving ||
+              stale ||
+              (name === expected.name &&
+                region === expected.region &&
+                settings.capacity === expected.capacity &&
+                JSON.stringify(settings.labels) === JSON.stringify(expected.labels))
+            }
+          >
+            {tr(saving ? "working" : "saveChanges")}
+          </button>
+        </footer>
+      </form>
+    </CreateDialog>
   );
 }

@@ -600,7 +600,13 @@ impl NodeSession {
                 ChannelMsg::ExitStatus { exit_status } => {
                     return Err(SshClientError::RemoteExit(exit_status));
                 }
-                ChannelMsg::Eof | ChannelMsg::Close => return Err(SshClientError::ChannelClosed),
+                // OpenSSH can send EOF before the process exit status. In
+                // particular we need 127 to distinguish a new host from an
+                // interrupted RPC. The enclosing request bounds this wait.
+                ChannelMsg::Eof => continue,
+                ChannelMsg::Close | ChannelMsg::Failure => {
+                    return Err(SshClientError::ChannelClosed)
+                }
                 _ => {}
             }
         }

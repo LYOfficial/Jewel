@@ -209,7 +209,23 @@ def main(base, role, name, fingerprint):
         assert exc.code == 422
         exc.close()
     compose(host, 'test', '!', '-e', node)
-    probe = post(install, dict(confirm=True), 200)
+    assert post('/' + result['id'] + '/probe', {}, 502) == dict(
+        error='remote node exited with status 127', status='pending')
+    assert post('/' + result['id'] + '/node-update', dict(action='check'), 409)['error'] == 'node_not_installed'
+    if role == 'worker':
+        # Stall consumption past the SSH handshake deadline in this disposable
+        # fixture. Fill the SSH window without changing host networking.
+        wrapper = '/usr/local/bin/head'
+        compose(host, 'sh', '-ec', 'set -C; cat > "$1"; chmod 755 "$1"', 'sh', wrapper,
+                data='#!/bin/sh\nif [ "$1" = -c ]; then touch "$HOME/.stalled"; sleep 17; fi\nexec /usr/bin/head "$@"\n')
+        try:
+            probe = post(install, dict(confirm=True), 200)
+            compose(host, 'test', '-e', '/home/jewel/.stalled')
+            print('SSH node upload survived a 17s reader stall OK', file=sys.stderr)
+        finally:
+            compose(host, 'unlink', wrapper)
+    else:
+        probe = post(install, dict(confirm=True), 200)
     assert probe['server']['status'] == 'ready' and probe['node']['version'] and probe['node']['git']
     info = probe['node']
     assert info['os'] == 'linux' and info['arch'] == compose(host, 'uname', '-m').strip()

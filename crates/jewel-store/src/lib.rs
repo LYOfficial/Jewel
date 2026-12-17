@@ -87,7 +87,7 @@ mod reviewer;
 mod server_access;
 mod server_revocation;
 mod server_rotation;
-pub use server_access::ServerGrant;
+pub use server_access::{ServerGrant, ServerSettings, ServerSettingsChange};
 pub use server_revocation::Revocation;
 pub use server_rotation::ServerRotation;
 mod schedules;

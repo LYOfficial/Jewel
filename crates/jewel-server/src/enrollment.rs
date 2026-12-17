@@ -223,6 +223,15 @@ fn install_error(error: SshClientError) -> (StatusCode, &'static str) {
         SshClientError::RemoteExit(76) => (StatusCode::INSUFFICIENT_STORAGE, "node_storage_full"),
         SshClientError::RemoteExit(77) => (StatusCode::BAD_GATEWAY, "node_update_rolled_back"),
         SshClientError::RemoteExit(78) => (StatusCode::CONFLICT, "node_update_inspection"),
+        SshClientError::RemoteExit(127) => (StatusCode::CONFLICT, "node_not_installed"),
+        SshClientError::RemoteExit(80) => (StatusCode::BAD_GATEWAY, "node_upload_incomplete"),
+        SshClientError::Timeout | SshClientError::ChannelClosed | SshClientError::Ssh(_) => {
+            (StatusCode::BAD_GATEWAY, "node_transfer_interrupted")
+        }
+        SshClientError::Authentication
+        | SshClientError::PublicKeyRejected
+        | SshClientError::Decryption
+        | SshClientError::Key(_) => (StatusCode::BAD_GATEWAY, "probe_credentials"),
         _ => (StatusCode::BAD_GATEWAY, "node_install_failed"),
     }
 }

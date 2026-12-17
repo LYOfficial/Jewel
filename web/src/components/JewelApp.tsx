@@ -3372,13 +3372,13 @@ export type FormPayload = Record<
 >;
 
 // Keep the dialog and its close button usable even if an old tab loses a lazy chunk.
-function CreateDialog({
+export function CreateDialog({
   type,
   saving,
   close,
   children,
 }: {
-  type: FormModalName;
+  type: FormModalName | "editServer";
   saving: boolean;
   close: () => void;
   children: ReactNode;
@@ -3403,7 +3403,15 @@ function CreateDialog({
       <div className="flex max-h-[calc(94dvh-2px)] flex-col">
         <header className="j-card-head shrink-0 max-[420px]:gap-2 max-[420px]:px-3 max-[420px]:py-2">
           <h2 id="create-title" className="mr-auto text-[17px] font-bold">
-            {tr(type === "repo" ? "newRepository" : type === "server" ? "addServer" : "addModel")}
+            {tr(
+              type === "repo"
+                ? "newRepository"
+                : type === "server"
+                  ? "addServer"
+                  : type === "editServer"
+                    ? "editServer"
+                    : "addModel",
+            )}
           </h2>
           <LanguagePicker />
           <button
@@ -3896,8 +3904,9 @@ function Application() {
         await load();
         try {
           await probeServer(row.id);
-        } catch {
-          setApiError("serverAddedButTheCapabilityCheckFailed");
+        } catch (e) {
+          if (!(e instanceof ApiError && e.code === "remote node exited with status 127"))
+            setApiError("serverAddedButTheCapabilityCheckFailed");
         }
         return;
       }

@@ -904,6 +904,21 @@ the separate Git SSH listener is only for cloning and pushing repositories.
 Sign in once. The browser then requests a
 capability check. Only ready nodes run work.
 
+**Edit server** lets a host manager or superadmin rename a server or adjust
+region, scheduling labels and concurrency. Changes apply to subsequent
+scheduling decisions. A lower limit must cover running jobs and reserved
+agent and evaluation slots. Save compares all four original values and records
+`server.edited` in the same transaction. To change the SSH endpoint, account
+or role, remove and re-enroll the host under the trust rules below.
+
+An initial SSH exit status 127 leaves the server pending. Choose **Install node**;
+checking for updates before installation returns 409 `node_not_installed`.
+The initial SSH and platform check has a 15-second deadline. Installation
+uses keepalives and a separate 180-second deadline, including up to 130 seconds
+for the host to receive the binary. A 502 `node_upload_incomplete` means the
+candidate failed transfer or verification. After `node_transfer_interrupted`
+the outcome is uncertain: check capabilities and the installed digest first.
+
 Enrollment and key rotation require `flock`, `awk`, GNU `find`, `sed` and
 coreutils on the SSH host. Jewel locks the `.ssh` directory, checks ownership
 and permissions and atomically replaces `authorized_keys` with a mode 0600
@@ -973,7 +988,7 @@ or 0 to disable. The scheduler checks for due hosts every five seconds, with
 up to four automatic checks at once. Checks and installation share eight slots
 and exclude one another on the same host. Each check has a 45-second SSH
 deadline; an unavailable link measurement alone does not mark the node down.
-Connection failures mark it offline; a missing or invalid node marks it degraded.
+Connection failures mark it offline; a missing or invalid previously working node marks it degraded.
 Successful checks restore readiness. The last successful snapshot is retained.
 Managers and operators can expand **Details** for the latest 96 checks, including
 manual failures. The visible pool refreshes every 30 seconds. Audit entries

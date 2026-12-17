@@ -14,6 +14,37 @@ pub(super) fn admin<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a st
         .ok_or_else(|| store_error(StoreError::Forbidden))
 }
 
+/// Edit display and scheduling settings as a human host manager or superadmin.
+#[utoipa::path(put, path = "/api/v1/servers/{id}/settings", tag = "Servers",
+    request_body = jewel_store::ServerSettingsChange,
+    responses((status = 200, body = jewel_store::ServerSettings),
+        (status = 400, description = "Invalid settings"), (status = 404, description = "Unknown server"),
+        (status = 409, description = "Settings changed, name taken, lifecycle locked or capacity in use"),
+        (status = 413, description = "Body exceeds 16 KiB"), (status = 422, description = "Invalid request fields")))]
+pub(super) async fn edit_server(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::ServerSettingsChange>,
+) -> Result<Json<jewel_store::ServerSettings>, Response> {
+    store
+        .edit_server(member_session(&auth, &headers)?, &id, change)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"server_settings_changed"})),
+            )
+                .into_response(),
+            StoreError::InvalidTransition(code) => {
+                (StatusCode::CONFLICT, Json(json!({"error":code}))).into_response()
+            }
+            other => store_error(other),
+        })
+}
+
 /// Search audit metadata as a human superadmin. At most 25 results per 256 scanned rows.
 #[utoipa::path(post, path = "/api/v1/admin/audit/search", tag = "Administration",
     request_body = jewel_store::AuditSearch,
@@ -349,11 +380,11 @@ pub(super) async fn authorize(
     let parts: Vec<_> = route.split('/').collect();
     match parts.as_slice() {
         ["servers", id, action @ ("probe" | "probe-history" | "install-node" | "node-update" | "key-rotation"
-        | "docker")] => {
+        | "docker" | "settings")] => {
             let user = auth.ok_or(StoreError::Forbidden)?;
             let grant = store.server_grant(id, &user.user.id).await?;
             let ok = match *action {
-                "install-node" | "node-update" | "key-rotation" => grant.manage,
+                "install-node" | "node-update" | "key-rotation" | "settings" => grant.manage,
                 "docker" => grant.operate,
                 _ => grant.manage || grant.operate,
             };

@@ -620,6 +620,7 @@
   "workspaceLimit": "每次最多提交 16 個檔案，每個檔案不超過 128 KiB。",
   "workspaceTruncated": "目錄過大，僅檢查了前 2048 項。可直接輸入路徑。",
   "workspaceCommit": "提交並歸還",
+  "workspaceStopped": "派發已停止，無法提交。請在歸還前複製需要保留的修改。",
   "workspaceConfirm": "以你的身分提交以下 {0} 個檔案？智能代理將從該提交繼續。未選取的變更將捨棄。",
   "workspaceConflict": "工作區或基準已變更。草稿已保留，請複製後重新讀取並核對。",
   "workspaceUnavailable": "無法使用此檔案或目錄。請選擇支援的一般文字檔案，並檢查是否含有敏感內容。",

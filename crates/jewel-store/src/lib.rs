@@ -10162,6 +10162,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn personal_revocation_stops_resume_but_preserves_human_return_and_review(
+    ) -> Result<(), StoreError> {
+        use jewel_core::RunState;
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        ready_worker(&store, "worker", 1).await;
+        sqlx::raw_sql(
+            "UPDATE users SET is_superadmin=1 WHERE id='owner';
+            UPDATE model_profiles SET scope='personal:owner' WHERE id='model';",
+        )
+        .execute(store.pool())
+        .await?;
+        store
+            .set_repository_models("acme", "api", "critic", Some("critic"), "owner")
+            .await?;
+        for id in ["review", "paused", "live"] {
+            with_request_actor(
+                "owner".into(),
+                store.create_selected_run(id, "task", Some(&session), None, Some("model")),
+            )
+            .await?;
+            store.enqueue_agent(id, "owner").await?;
+            if id == "review" {
+                let agent = store.claim_agent().await?.unwrap();
+                publish_fixture(&store, &agent, "one", "snap").await?;
+            }
+            if id != "live" {
+                store
+                    .transition_run(id, RunState::Paused, "inspect")
+                    .await?;
+                assert!(store.can_resume_run(id).await?);
+            }
+        }
+        let stale = store.takeover_preview("paused").await?.unwrap();
+        let claim = store.claim_agent().await?.unwrap();
+        let preview = store.takeover_preview("live").await?.unwrap();
+        with_request_actor(
+            "owner".into(),
+            store.acquire_checked_takeover("lease", "live", "acme", 60, Some(&preview)),
+        )
+        .await?;
+        assert_eq!(
+            store.retain_workspace(&claim).await?.as_deref(),
+            Some("lease")
+        );
+        with_request_actor(
+            "owner".into(),
+            store.revoke_personal_model(&session, "model", "owner"),
+        )
+        .await?;
+        assert!(!store.can_resume_run("paused").await?);
+        assert!(matches!(
+            store
+                .transition_run("paused", RunState::Queued, "retry")
+                .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            store
+                .acquire_checked_takeover("late", "paused", "acme", 60, Some(&stale))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.run("paused").await?.state, "Paused");
+        assert!(store.can_resume_run("review").await?);
+        assert_eq!(
+            store
+                .transition_run("review", RunState::Queued, "resume")
+                .await?
+                .state,
+            "Reviewing"
+        );
+        assert_eq!(store.claim_review().await?.unwrap().model_id, "critic");
+        assert_eq!(
+            store.takeover_preview("live").await?.unwrap().return_state,
+            RunState::NeedsHuman
+        );
+        // The holder can still recover their edits. No unadoptable private ref.
+        assert_eq!(
+            store
+                .workspace_attempt("live", "lease", "owner")
+                .await?
+                .as_ref(),
+            Some(&claim.attempt)
+        );
+        let handoff = WorkspaceReturn {
+            lease: "lease",
+            holder: "acme",
+            note: "save",
+            base: "start",
+            revision: "human",
+            summary: "updated",
+        };
+        assert!(matches!(
+            with_request_actor(
+                "owner".into(),
+                store.return_workspace(&claim, handoff, |_, _| panic!("unexpected pin"))
+            )
+            .await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(store.pending_handoff("live").await?.is_none());
+        with_request_actor(
+            "owner".into(),
+            store.return_run_takeover("live", "lease", "acme", "copied", None, ""),
+        )
+        .await?;
+        assert_eq!(store.run("live").await?.state, "NeedsHuman");
+        assert!(store.retain_workspace(&claim).await?.is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_slots")
+                .fetch_one(store.pool())
+                .await?,
+            1
+        );
+        store.fail_agent(&claim, "detached").await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_slots")
+                .fetch_one(store.pool())
+                .await?,
+            0
+        );
+        assert!(store.claim_agent().await?.is_none());
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn personal_revocation_fences_old_work_and_preserves_settlement() -> Result<(), StoreError>
     {
         let (store, path) = dispatch_fixture().await?;
@@ -10190,6 +10318,15 @@ mod tests {
         store.enqueue_agent("active", "owner").await?;
         let claim = store.claim_agent().await?.unwrap();
         store.enqueue_agent("queued", "owner").await?;
+        let admin = store.session_auth_user(&session).await?.unwrap();
+        let mut guide = Guidance {
+            attempt: claim.attempt.clone(),
+            role: "coder".into(),
+            request_id: "initial".into(),
+            text: "check".into(),
+        };
+        let seq = store.guide_agent("active", &admin, &guide).await?;
+        let working = store.takeover_preview("active").await?.unwrap();
         store.start_trial("model", "bench", "owner", "{}").await?;
         let token = issue_gateway_token_for_test(&store, "model", "active").await;
         let usage = store
@@ -10222,6 +10359,38 @@ mod tests {
         assert!(!store.trial_active("bench").await?);
         assert!(!store.gateway_token_is_valid(&token).await?);
         assert!(store.agent_heartbeat(&claim).await.is_err());
+        assert!(store.agent_event(&claim, "late").await.is_err());
+        assert!(store.guidance_targets("active").await?.is_empty());
+        assert_eq!(store.guide_agent("active", &admin, &guide).await?, seq);
+        guide.request_id = "late".into();
+        assert!(matches!(
+            store.guide_agent("active", &admin, &guide).await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(store
+            .model_guidance("active", &claim.attempt, "coder")
+            .await?
+            .is_empty());
+        store
+            .acknowledge_guidance("active", &claim.attempt, "coder", seq)
+            .await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT acknowledged FROM agent_guidance WHERE run_id='active'"
+            )
+            .fetch_one(store.pool())
+            .await?,
+            0
+        );
+        assert!(matches!(
+            store
+                .acquire_checked_takeover("stale", "active", "acme", 60, Some(&working))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        let stopped = store.takeover_preview("active").await?.unwrap();
+        assert_eq!(stopped.return_state, jewel_core::RunState::NeedsHuman);
+        assert!(stopped.attempt.is_none());
         assert!(store
             .prepare_publication(&claim, "base", None, "rev", "checkpoint", 0)
             .await

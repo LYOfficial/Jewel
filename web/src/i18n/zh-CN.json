@@ -625,6 +625,7 @@
   "workspaceUnavailable": "无法使用此文件或目录。请选择支持的普通文本文件，并检查是否含有敏感内容。",
   "workspaceReopen": "重新读取",
   "workspaceLost": "已失去工作区连接或接管权限。请复制需要保留的草稿。",
+  "workspaceStopped": "派发已停止，无法提交。请在归还前复制需要保留的修改。",
   "workspaceReceipt": "此工作区已归还，提交为 {0}。请核对提交内容。",
   "workspaceUncertain": "未收到提交回执。请保留草稿，核对交接记录后再重新打开工作区。",
   "workspaceReview": "核对所选修改",

@@ -621,6 +621,7 @@
   "workspaceTruncated": "Only the first 2048 entries were checked. Enter the path to open another file.",
   "workspaceCommit": "Commit and return",
   "workspaceConfirm": "Commit these {0} files as yourself? The agent will resume from this commit. Unselected edits will be discarded.",
+  "workspaceStopped": "Dispatch stopped. You can no longer commit. Copy any edits you want to keep before returning the workspace.",
   "workspaceConflict": "The workspace or base changed. Your draft is preserved. Copy it before reloading and reviewing the file.",
   "workspaceUnavailable": "File or directory unavailable. Choose a supported plain text file and check for sensitive content.",
   "workspaceReopen": "Reload file",

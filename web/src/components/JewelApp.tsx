@@ -2255,6 +2255,7 @@ function RunDetailPage({
           <WorkspaceEditor
             session={editing}
             current={workspace}
+            stopped={preview?.previous_lease === editing.takeover_id && preview.return_state === "NeedsHuman"}
             receipt={
               takeover?.id === editing.takeover_id && takeover.workspace_attempt === editing.attempt
                 ? verifiedCommit || undefined

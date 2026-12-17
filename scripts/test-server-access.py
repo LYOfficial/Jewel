@@ -1360,6 +1360,41 @@ def check_workspace_editor(member, base, lease, first):
     page.reload()
     page.locator('summary').filter(has_text='alice').click()
     expect(page.locator('details pre').filter(has_text=receipt['commit_id'])).to_have_count(0)
+    # A revocation may win while the operator is reviewing a human handoff.
+    # The failed CAS refreshes the Run without closing the original checkout.
+    state.update(takeover=first, workspace=active)
+    page.reload()
+    page.get_by_role('button', name=m['workspaceEdit']).click()
+    dialog.get_by_role('button', name='说明.md').click()
+    include.check()
+    title.fill('保留手动修改')
+    button('workspaceReview').click()
+
+    def stopped(route):
+        detail = route.fetch().json()
+        detail['takeover_preview']['return_state'] = 'NeedsHuman'
+        route.fulfill(json=detail)
+
+    def refuse(route):
+        page.route(endpoint.removesuffix('/takeover'), stopped)
+        route.fulfill(status=409, json={'error': 'workspace_changed'})
+
+    page.route(endpoint + '/commit', refuse, times=1)
+    button('workspaceCommit').click()
+    expect(button('workspaceCommit')).to_be_disabled()
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        page.evaluate('lang=>window.dispatchEvent(new StorageEvent("storage",{key:"jewel_locale",newValue:lang}))', lang)
+        catalog = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(dialog.get_by_role('alert')).to_have_text(catalog['workspaceStopped'])
+        expect(dialog.get_by_role('button', name=catalog['workspaceCommit'])).to_be_disabled()
+        expect(dialog).not_to_contain_text(catalog['workspaceConfirm'].format(1))
+        snap(375, 812)
+    button('editBack').click()
+    expect(title).to_have_value('保留手动修改')
+    expect(field).to_contain_text('已确认修改')
+    expect(button('workspaceReview')).to_be_disabled()
+    page.once('dialog', lambda d: d.accept())
+    button('close').click()
     page.close()
     assert not errors, errors
     print('Workspace UI: changed and new files, CRLF, 409 drafts, selection, review, lost lease and three locales OK')

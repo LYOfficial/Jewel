@@ -290,7 +290,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/runs/{id}/models` | Read the role, profile ID, model, protocol and Harness pinned at Run creation |
 | GET | `/api/v1/runs/{id}/children` | Read group-mode child Runs. Checks the original session and parent Run in the same snapshot as the child records. |
 | GET | `/api/v1/runs/{id}/children/diff/{sequence}` | Read the worker diff saved with a specific `child.finished` event. Both snapshot routes check the original session and parent Run in the same read transaction, use `private, no-store` and return 404 when evidence is absent. |
-| GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event. Includes `attempt,base,role,path,content,sha256` and one-based inclusive line pairs in `ranges`. |
+| GET | `/api/v1/runs/{id}/edits/{sequence}` | Read a verified file snapshot for the exact `edit` **result** event. Includes `attempt,base,role,path,content,sha256` and up to 1024 one-based inclusive `[first,last]` line pairs in `ranges` (empty for an empty file). |
 | POST | `/api/v1/runs/{id}/release/preview` | Preview `{"server_id":"…"}` as a signed-in superadmin or personal repository owner with deployment rights. Human superadmins may request `"transport":"git-build"` or `"auto"`. No SSH or reservation. |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true,"expected":{…}}` to one Run with the same rights. The returned `require_approval` is the effective policy (request OR repository). |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |

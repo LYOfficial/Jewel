@@ -2052,6 +2052,21 @@ def check_group_history(page, directory, admin):
         expect(files).to_have_count(1)
         expect(files).to_contain_text(code[role].splitlines()[-1])
         expect(body).to_contain_text(f"{base[:8]} → {reports[role]['patch_ref'][:8]}")
+        if role == 'coder':
+            # A live page causes a debounced detail refresh. It must not
+            # invalidate the already verified patch for this immutable event.
+            duplicates = []
+            def monitor(request, *, target=snapshots[role], seen=duplicates):
+                if request.url == target:
+                    seen.append(request.url)
+            page.on('request', monitor)
+            with page.expect_response(api.__globals__['base'] + f'/api/v1/runs/{run}'), \
+                    closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+                db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Working','still active')",
+                           (run, len(events)+1))
+            expect(files).to_contain_text(code[role].splitlines()[-1])
+            page.remove_listener('request', monitor)
+            assert not duplicates
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         if os.getenv('JEWEL_UI_SCREENSHOTS'):
             page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'child-diff-{width}.png')
@@ -2095,7 +2110,7 @@ def check_group_history(page, directory, admin):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute("UPDATE run_children SET state='Rework' WHERE run_id=?", (run,))
         db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Rework','rework')",
-                   (run, len(events)+1))
+                   (run, len(events)+2))
     expect(tree.locator('button')).to_have_count(0)
     expect(tree).not_to_contain_text('check dependencies')
     page.locator('.j-run-tabs').get_by_role('button', name=m['changes'], exact=True).click()

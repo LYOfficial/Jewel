@@ -468,8 +468,24 @@ pub(super) struct RunEditSnapshot {
     pub path: String,
     pub content: String,
     /// One-based inclusive line pairs in the resulting file.
+    #[schema(schema_with = line_ranges)]
     pub ranges: Vec<[usize; 2]>,
     pub sha256: String,
+}
+
+fn line_ranges() -> utoipa::openapi::schema::Array {
+    use utoipa::openapi::schema::{ArrayBuilder, ObjectBuilder, Type};
+    let line = ObjectBuilder::new()
+        .schema_type(Type::Integer)
+        .minimum(Some(1));
+    let pair = ArrayBuilder::new()
+        .items(line)
+        .min_items(Some(2))
+        .max_items(Some(2));
+    ArrayBuilder::new()
+        .items(pair)
+        .max_items(Some(1024))
+        .build()
 }
 
 #[derive(Serialize, ToSchema)]

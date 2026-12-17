@@ -37,6 +37,10 @@ def export():
     validate(document)
     assert document['openapi'].startswith('3.1.') and document['security'] == [{'session': []}]
     assert document['components']['securitySchemes']['session']['scheme'].lower() == 'bearer'
+    ranges = Draft202012Validator(document['components']['schemas']['RunEditSnapshot']['properties']['ranges'])
+    assert ranges.is_valid([]) and ranges.is_valid([[1, 2]] * 1024)
+    for invalid in ([[1]], [[1, 2, 3]], [[0, 1]], [[1, 1.5]], [[1, 2]] * 1025):
+        assert not ranges.is_valid(invalid)
     # Check even references inside optional branches not selected by the samples below.
     for ref in re.findall(r'"\$ref": "([^"]+)"', json.dumps(document)):
         assert ref.startswith('#/components/schemas/') and ref.split('/')[-1] in document['components']['schemas'], ref

@@ -390,7 +390,7 @@ export type LeaseState = { takeover: RunTakeover | null; workspace?: Workspace }
 type DetailState =
   | (LeaseState & {
       run: Run;
-      events: RunEvent[];
+      events: ActivityEvent[];
       stream?: ReplayState;
       refreshError?: Error;
     })
@@ -1122,6 +1122,12 @@ type Activity = {
     result?: unknown;
   };
 };
+type ActivityEvent = RunEvent & { info: Activity };
+// Preserve the parsed report of each immutable event across later SSE pages.
+// Replacing it would invalidate the selected child patch on every update.
+function activityEvent(event: RunEvent): ActivityEvent {
+  return { ...event, info: parseActivity(event) };
+}
 function parseActivity(event: RunEvent): Activity {
   try {
     const payload = JSON.parse(event.message);
@@ -1151,7 +1157,7 @@ function RunActivity({
   api,
   models,
 }: {
-  activity: (RunEvent & { info: Activity })[];
+  activity: ActivityEvent[];
   task?: Task;
   worker?: string;
   seek?: { index: number };
@@ -1685,7 +1691,7 @@ function RunDetailPage({
   const errorText = useErrorText();
   const { run, events, takeover } = detail;
   const history = useJobHistory(api, run, initialJob);
-  const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
+  const activity = events;
   const assignment = activity.findLast((e) => e.info.kind === "agent.assigned")?.info;
   const worker = assignment?.worker;
   const [busy, setBusy] = useState(false);
@@ -3538,7 +3544,7 @@ function Application() {
             throw new ApiError("Failed to fetch", 0);
           setDetail({
             run,
-            events: items,
+            events: items.map(activityEvent),
             takeover: takeover.takeover,
             workspace: takeover.workspace,
           });
@@ -3546,8 +3552,9 @@ function Application() {
             `${url}/events/stream`,
             items.at(-1)?.sequence ?? -1,
             (rows) => {
+              const incoming = rows.map(activityEvent);
               setDetail((current) =>
-                current?.run.id === id ? { ...current, events: current.events.concat(rows) } : current,
+                current?.run.id === id ? { ...current, events: current.events.concat(incoming) } : current,
               );
               if (refresh === undefined)
                 refresh = window.setTimeout(() => {

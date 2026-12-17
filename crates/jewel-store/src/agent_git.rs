@@ -2,7 +2,7 @@
 //! External agents get a Git identity, never an interactive login or a Run's branch.
 use super::*;
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct AgentGitToken {
     id: String,
     username: String,

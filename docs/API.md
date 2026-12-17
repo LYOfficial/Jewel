@@ -8,6 +8,35 @@ OAuth provider listing and the OAuth login handshake are public.
 a human session. Job credentials are limited to their repository's Git fetches;
 gateway credentials apply only to the model chat endpoint for the bound Run.
 
+### OpenAPI
+
+Export the OpenAPI 3.1 JSON for the installed binary without starting a server,
+loading the server configuration or opening its data directory:
+
+```sh
+jewel-server openapi > jewel-forge.json
+```
+
+`GET /api/v1/openapi.json` serves the same document from a running instance.
+Use a Bearer session after the initial password change or the configured
+automation token. The document is identical across roles. Access to the
+document does not grant access to the operations it describes.
+
+The Forge subset covers password sessions, identities, organization and
+repository membership, visibility, Git keys and tokens, code browsing and
+editing, branches, tags, issues, pull requests, reviews, path approvals,
+merge, repository model selection and basic task and run operations.
+The handlers and document share route registrations. Other endpoints,
+including OAuth, Git transport, live events, job execution, server management
+and delivery, are described separately below. Error bodies vary by endpoint;
+check HTTP status and content type before decoding them.
+
+After `cargo build --workspace --locked`, run `uv run --no-project --with
+openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
+document and exercise each documented operation against a disposable instance.
+
+### Git credentials and repository writes
+
 Personal and external agent Git tokens work only on `/git/` via Basic (matching
 username and token) or Bearer. They do not authorize API calls. Use a human
 session after the initial password change for token management. Issuance

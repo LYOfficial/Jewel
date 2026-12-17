@@ -43,6 +43,9 @@ fn human(auth: &Session) -> Result<&str, Response> {
         .ok_or_else(|| store_error(StoreError::Forbidden))
 }
 
+/// List active personal Git credentials without secrets.
+#[utoipa::path(get, path = "/api/v1/git-tokens", operation_id = "list_git_tokens", tag = "Git credentials",
+    responses((status = 200, body = openapi::Items<jewel_store::GitToken>)))]
 pub(super) async fn list(
     State(store): State<Store>,
     auth: Session,
@@ -51,15 +54,21 @@ pub(super) async fn list(
     Ok(Json(json!({"items": items})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = GitTokenRequest)]
 pub(super) struct Issue {
+    #[schema(min_length = 1, max_length = 80)]
     title: String,
     repository_id: String,
     writable: bool,
+    #[schema(minimum = 1, maximum = 365)]
     days: u16,
 }
 
+/// Issue a personal Git token for a single repository. Store the token immediately.
+#[utoipa::path(post, path = "/api/v1/git-tokens", operation_id = "issue_git_token", tag = "Git credentials", request_body = Issue,
+    responses((status = 201, body = openapi::TokenReceipt<jewel_store::GitToken>), (status = 409, description = "git_token_conflict")))]
 pub(super) async fn issue(
     State(store): State<Store>,
     auth: Session,
@@ -86,11 +95,13 @@ pub(super) async fn issue(
         })?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({"item": item,"token":token})),
+        Json(openapi::TokenReceipt { item, token }),
     )
         .into_response())
 }
 
+/// Revoke one personal Git token.
+#[utoipa::path(post, path = "/api/v1/git-tokens/{id}/revoke", operation_id = "revoke_git_token", tag = "Git credentials", responses((status = 204)))]
 pub(super) async fn revoke(
     State(store): State<Store>,
     auth: Session,
@@ -103,15 +114,21 @@ pub(super) async fn revoke(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AgentIssue {
+    #[schema(pattern = "^[a-z][a-z0-9-]{2,39}$")]
     username: String,
     repository_id: String,
+    #[schema(pattern = "^[a-z][a-z0-9-]{0,39}$")]
     scope: String,
+    #[schema(minimum = 1, maximum = 30)]
     days: u16,
 }
 
+/// List active external agent Git grants as a superadmin.
+#[utoipa::path(get, path = "/api/v1/admin/agent-git-tokens", operation_id = "list_agent_git_tokens", tag = "Git credentials",
+    responses((status = 200, body = openapi::Items<jewel_store::AgentGitToken>)))]
 pub(super) async fn agents(
     State(store): State<Store>,
     auth: Session,
@@ -124,6 +141,9 @@ pub(super) async fn agents(
     Ok(Json(json!({"items":items})))
 }
 
+/// Issue a Git credential restricted to agent/external/{username}/{scope}/ for pushes.
+#[utoipa::path(post, path = "/api/v1/admin/agent-git-tokens", tag = "Git credentials", request_body = AgentIssue,
+    responses((status = 201, body = openapi::TokenReceipt<jewel_store::AgentGitToken>), (status = 409, description = "agent_git_conflict")))]
 pub(super) async fn issue_agent(
     State(store): State<Store>,
     auth: Session,
@@ -149,11 +169,13 @@ pub(super) async fn issue_agent(
         })?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({"item":item,"token":token})),
+        Json(openapi::TokenReceipt { item, token }),
     )
         .into_response())
 }
 
+/// Revoke one external agent Git token as a superadmin.
+#[utoipa::path(post, path = "/api/v1/admin/agent-git-tokens/{id}/revoke", tag = "Git credentials", responses((status = 204)))]
 pub(super) async fn revoke_agent(
     State(store): State<Store>,
     auth: Session,

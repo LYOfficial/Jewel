@@ -49,12 +49,18 @@ pub(super) fn limited(wait: Duration, code: &str) -> Response {
         .into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub(super) struct Credentials {
+    #[schema(min_length = 1, max_length = 100)]
     username: String,
+    #[schema(write_only)]
     password: String,
 }
 
+/// Sign in with a local password. Change the initial password before other operations.
+#[utoipa::path(post, path = "/api/v1/auth/login", tag = "Session", request_body = Credentials,
+    responses((status = 200, body = openapi::LoginReceipt), (status = 401, description = "Invalid credentials"),
+        (status = 429, description = "Retry after the indicated delay", headers(("Retry-After" = u64)))))]
 pub(super) async fn sign_in(
     State(store): State<Store>,
     axum::Extension(attempts): axum::Extension<Attempts>,
@@ -83,10 +89,10 @@ pub(super) async fn sign_in(
                 .lock()
                 .unwrap()
                 .retain(|(_, name)| name != &request.username);
-            Json(
-                json!({"token": token, "user": user.user, "is_superadmin":user.is_superadmin,
-                "must_change_password": user.must_change_password}),
-            )
+            Json(openapi::LoginReceipt {
+                token,
+                identity: user,
+            })
             .into_response()
         }
         Err(StoreError::PasswordBusy) => store_error(StoreError::PasswordBusy),
@@ -94,6 +100,8 @@ pub(super) async fn sign_in(
     }
 }
 
+/// Revoke the current session.
+#[utoipa::path(post, path = "/api/v1/auth/logout", tag = "Session", responses((status = 204)))]
 pub(super) async fn sign_out(
     State(store): State<Store>,
     headers: HeaderMap,

@@ -65,6 +65,9 @@ async fn human(store: &Store, headers: &HeaderMap) -> Result<String, Response> {
     }
 }
 
+/// List the current user's Git public key fingerprints.
+#[utoipa::path(get, path = "/api/v1/git-keys", operation_id = "list_git_keys", tag = "Git credentials",
+    responses((status = 200, body = openapi::Items<jewel_store::GitKey>)))]
 pub async fn list(
     State(store): State<Store>,
     headers: HeaderMap,
@@ -74,13 +77,18 @@ pub async fn list(
     Ok(Json(json!({"items":items})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AddKey {
+    #[schema(min_length = 1, max_length = 80)]
     title: String,
+    /// One OpenSSH Ed25519 public key line.
     public_key: String,
 }
 
+/// Register a personal Git SSH public key.
+#[utoipa::path(post, path = "/api/v1/git-keys", operation_id = "add_git_key", tag = "Git credentials", request_body = AddKey,
+    responses((status = 201), (status = 409, description = "Duplicate key or limit reached")))]
 pub async fn add(
     State(store): State<Store>,
     headers: HeaderMap,
@@ -122,6 +130,8 @@ pub async fn add(
     Ok(StatusCode::CREATED)
 }
 
+/// Remove a personal Git SSH public key.
+#[utoipa::path(post, path = "/api/v1/git-keys/{id}/remove", operation_id = "remove_git_key", tag = "Git credentials", responses((status = 204)))]
 pub async fn remove(
     State(store): State<Store>,
     headers: HeaderMap,

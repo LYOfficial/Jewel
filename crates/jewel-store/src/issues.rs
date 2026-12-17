@@ -39,22 +39,28 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssuePin {
     pub id: String,
     pub expected_revision: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct IssueQuery {
+    /// Return 25 summaries per page. Any filter or offset also enables this mode.
     pub summary: Option<bool>,
+    /// `open`, `closed`, or empty for both.
     pub state: Option<String>,
+    /// Literal title substring, case-insensitive for ASCII.
+    #[param(max_length = 128)]
     pub q: Option<String>,
     pub offset: Option<u32>,
 }
 
-#[derive(sqlx::FromRow, Serialize)]
+#[derive(sqlx::FromRow, Serialize, utoipa::ToSchema)]
+#[schema(as = IssueSummary)]
 pub struct Summary {
     pub id: String,
     pub title: String,
@@ -68,7 +74,7 @@ pub struct Summary {
     pub origin: imports::Origin,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct IssuePage {
     items: Vec<Summary>,
     open: i64,
@@ -76,7 +82,7 @@ pub struct IssuePage {
     more: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssueLink {
     pub expected_revision: i64,
@@ -84,7 +90,7 @@ pub struct IssueLink {
     pub linked: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkTarget {
     Task(String),

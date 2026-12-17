@@ -28,7 +28,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 struct Collaborator {
     username: String,
     role: String,
@@ -38,7 +38,7 @@ struct Collaborator {
     inherited: Access,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct RepositoryRoster {
     revision: String,
     visibility: String,
@@ -46,17 +46,19 @@ pub struct RepositoryRoster {
     items: Vec<Collaborator>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryRoleChange {
     pub username: String,
     pub expected_revision: String,
+    #[schema(value_type = Access)]
     pub role: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VisibilityChange {
+    #[schema(pattern = "^(private|internal|public)$")]
     pub visibility: String,
     pub expected_revision: String,
 }

@@ -18,7 +18,7 @@ jewel-actions = { path = "../jewel-actions" }
 jewel-agent-bridge = { path = "../jewel-agent-bridge" }
 jewel-gateway = { path = "../jewel-gateway" }
 clap.workspace = true
-jewel-core = { path = "../jewel-core" }
+jewel-core = { path = "../jewel-core", features = ["utoipa"] }
 jewel-git = { path = "../jewel-git" }
 jewel-node = { path = "../jewel-node" }
 jewel-proxy = { path = "../jewel-proxy" }
@@ -31,6 +31,8 @@ russh.workspace = true
 same-file = "1.0"
 jiff.workspace = true
 serde.workspace = true
+utoipa.workspace = true
+utoipa-axum = "0.3"
 serde_json.workspace = true
 sha2.workspace = true
 tempfile = "3"

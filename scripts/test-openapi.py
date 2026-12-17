@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Validate the exported contract against the actual server and disposable Git repositories."""
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import subprocess
+import tempfile
+
+from jsonschema import Draft202012Validator
+from openapi_spec_validator import validate
+
+
+fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
+api = fixture['api']
+
+
+def export():
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {k: v for k, v in os.environ.items() if not k.startswith('JEWEL_')}
+        env.update(JEWEL_DATA_DIR=tmp, JEWEL_CONFIG=str(Path(tmp) / 'missing.toml'), JEWEL_MASTER_KEY='invalid')
+        document = json.loads(subprocess.check_output([fixture['JEWEL'], 'openapi'], env=env, timeout=15))
+        assert not list(Path(tmp).iterdir())
+    validate(document)
+    assert document['openapi'].startswith('3.1.') and document['security'] == [{'session': []}]
+    assert document['components']['securitySchemes']['session']['scheme'].lower() == 'bearer'
+    # Check even references inside optional branches not selected by the samples below.
+    for ref in re.findall(r'"\$ref": "([^"]+)"', json.dumps(document)):
+        assert ref.startswith('#/components/schemas/') and ref.split('/')[-1] in document['components']['schemas'], ref
+    return document
+
+
+def exercise(spec, directory, admin):
+    api('openapi.json', status=401)
+    assert api('openapi.json', token=admin) == spec
+    assert api('openapi.json', token=fixture['STATIC']) == spec
+    api('openapi.json', {}, admin, 405)
+    routes = {}
+    for path, entry in spec['paths'].items():
+        captures = set(re.findall(r'\{(\w+)\}', path))
+        assert {p['name'] for p in entry.get('parameters', []) if p['required'] and p['in'] == 'path'} == captures
+        for method, op in entry.items():
+            if method == 'parameters':
+                continue
+            public = path in ('/api/v1/auth/status', '/api/v1/auth/login')
+            assert op.get('security', spec['security']) == ([] if public else spec['security'])
+            assert public or {'401', '403'} <= op['responses'].keys()
+            pattern = re.sub(r'\{\w+\}', '[^/]+', path.removeprefix('/api/v1/'))
+            routes[method, pattern] = op
+    seen = set()
+    root = Draft202012Validator(spec)
+
+    def check(schema, value, label):
+        problem = next(root.evolve(schema=schema).iter_errors(value), None)
+        # Do not print request or response contents (including temporary credentials).
+        if problem:
+            raise AssertionError((label, list(problem.path), list(problem.schema_path)))
+
+    def call(path, body=None, status=200, *, method=None, token=admin):
+        verb = method or ('GET' if body is None else 'POST')
+        op, = [op for (m, pattern), op in routes.items()
+               if m == verb.lower() and re.fullmatch(pattern, path.partition('?')[0])]
+        label = op['operationId']
+        if body is not None:
+            check(op['requestBody']['content']['application/json']['schema'], body, label + ' request')
+        else:
+            assert not op.get('requestBody', {}).get('required'), label
+        value = api(path, body, token, status, method=verb)
+        response = op['responses'][str(status)]
+        if 'content' in response:
+            check(response['content']['application/json']['schema'], value, label + ' response')
+        elif status < 300:
+            assert value is None, label
+        if status < 300:
+            seen.add(label)
+        return value
+
+    call('auth/status', token=None)
+    call('auth/me')
+    invite = call('admin/members', dict(username='alice'), 201)
+    alice = call('auth/login', dict(username='alice', password=invite['initial_password']), token=None)['token']
+    api('openapi.json', token=alice, status=403)
+    call('auth/change-password', dict(username='alice', password=secrets.token_hex(20)), token=alice)
+    assert api('openapi.json', token=alice) == spec
+    call('auth/logout', method='POST', token=alice, status=204)
+    api('openapi.json', token=alice, status=401)
+    identity = dict(username='author', display_name='Author')
+    call('users', identity, 201)
+    call('users', identity)
+    call('users')
+    org = call('organizations', dict(name='Team', slug='team'), 201)
+    call('organizations')
+    members = 'admin/organizations/' + org['id'] + '/members'
+    call(members, dict(role='guest', user_id=invite['user']['id'], expected_revision=call(members)['revision']))
+    repo = call('repositories', dict(owner='admin', name='demo'), 201)['repository']
+    call('repositories')
+    prefix = 'repositories/' + repo['id']
+    members = prefix + '/members'
+    role = dict(username='alice', role='read', expected_revision=call(members)['revision'])
+    roster = call(members, role)
+    call(members, role, 409)
+    call(prefix + '/visibility', dict(visibility='internal', expected_revision=roster['revision']))
+
+    key = directory / 'contract-key'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True, timeout=10)
+    call('git-keys', dict(title='key', public_key=key.with_suffix('.pub').read_text().strip()), 201)
+    call('git-keys/' + call('git-keys')['items'][0]['id'] + '/remove', method='POST', status=204)
+    for endpoint, grant in [('git-tokens', dict(title='pull', writable=False)),
+                            ('admin/agent-git-tokens', dict(username='assistant', scope='test'))]:
+        receipt = call(endpoint, dict(grant, repository_id=repo['id'], days=1), 201)
+        api('openapi.json', token=receipt['token'], status=401)
+        assert call(endpoint)['items'] == [receipt['item']]
+        call(endpoint + '/' + receipt['item']['id'] + '/revoke', method='POST', status=204)
+
+    code = 'repositories/admin/demo/'
+    call(code + 'tree')
+    seed = dict(branch='main', initialize=True, expected_head='')
+    call(code + 'new-file', dict(seed, path='demo.txt'), 204)
+    file = dict(path='demo.txt', content='base\n', create_only=True)
+    base = call(code + 'commit', dict(seed, message='initial', changes=[file]), 201)['commit_id']
+    call(code + 'tree')
+    call(code + 'blob?path=demo.txt')
+    call(code + 'search', dict(branch='main', expected_head=base, query='base'))
+    call(code + 'commits?limit=1&path=demo.txt')
+    call(code + 'branches', dict(name='topic'), 201)
+    call(code + 'branches', dict(name='parallel'), 201)
+    call(code + 'branches')
+    tag = call(code + 'tags', dict(action='create', name='v1', branch='main', expected_head=base), 201)
+    call(code + 'tags?q=v1')
+    call(code + 'tags', dict(action='delete', name='v1', expected_object=tag['object_id']))
+    edit = dict(branch='topic', expected_head=base, message='edit', changes=[dict(path='demo.txt', content='new\n')])
+    head = call(code + 'commit', edit, 201)['commit_id']
+    call(code + 'commit', edit, 409)
+    rename = dict(path='moved.txt', previous_path='demo.txt', content='base\n')
+    stale = call(code + 'commit', dict(edit, changes=[rename]), 409)
+    item, = stale['items']
+    assert stale['current_head'] == head and item['missing'] and item['previous']['content'] == 'new\n'
+    call(code + 'new-file', dict(branch='topic', expected_head=base, path='other'), 409)
+    policy = code + 'path-approvals'
+    call(policy, dict(revision=call(policy)['revision'], rules='demo.txt @admin'), method='PUT')
+    project = dict(owner='admin', repository='demo', title='Contract')
+    pull = call('pull-requests', dict(project, source_branch='topic'), 201)
+    pr = 'pull-requests/' + pull['id']
+    call('pull-requests')
+    call(pr)
+    revision = call(pr, dict(action='edit', expected_revision=0, title='Review', body=''), method='PATCH')['edit_revision']
+    pins = dict(expected_revision=revision, source_oid=head, target_oid=base)
+    call(pr + '/diff')
+    anchor = dict(path='demo.txt', side='source', line=1)
+    call(pr + '/reviews', dict(pins, decision='comment', body='line', anchor=anchor), 201)
+    call(pr + '/reviews', dict(pins, decision='approve'), 201)
+    call(pr + '/reviews')
+    call(pr + '/merge', method='POST', status=409)
+    call(pr + '/merge', dict(pins, method='squash'))
+    call(pr + '/diff')
+    change = dict(path='demo.txt', content='incompatible\n')
+    call(code + 'commit', dict(edit, branch='parallel', changes=[change]), 201)
+    other = 'pull-requests/' + call('pull-requests', dict(project, source_branch='parallel'), 201)['id']
+    diff = call(other + '/diff')
+    assert diff['path_approvals'] == dict(conflict=True, paths=['demo.txt'])
+    tips = {key: diff[key] for key in ('source_oid', 'target_oid')}
+    call(other + '/reviews', dict(tips, decision='approve'), 201)
+    assert call(other + '/merge', tips, 409)['paths'] == ['demo.txt']
+
+    issues = code + 'issues'
+    call(issues + '?summary=true')
+    issue = call(issues, dict(title='Contract'), 201)
+    call(issues)
+    call(issues + '?state=open')
+    path = 'issues/' + issue['id']
+    call(path)
+    update = dict(title='Change', body='Details', expected_revision=0, state='open')
+    updated = call(path, update, method='PATCH')
+    call(path, update, 409, method='PATCH')
+    call(path + '/comments', dict(body='Comment'), 201)
+    call(path + '/comments')
+    link = dict(expected_revision=updated['edit_revision'], target=dict(pull_request=pull['id']), linked=True)
+    for name, value, url, method in [
+        ('TagRequest', dict(action='delete', name='v1', expected_object=tag['object_id']), code + 'tags', 'POST'),
+        ('PullRequestChange', dict(action='close', expected_revision=0), other, 'PATCH'),
+        ('LinkTarget', link['target'], path + '/links', 'POST'),
+    ]:
+        schema = root.evolve(schema=spec['components']['schemas'][name])
+        invalid = dict(value, unknown=True)
+        assert schema.is_valid(value) and not schema.is_valid(invalid), name
+        if name == 'LinkTarget':
+            # serde_json treats a second external enum key as trailing input.
+            api(url, dict(link, target=invalid), admin, 400, method=method)
+        else:
+            api(url, invalid, admin, 422, method=method)
+    linked = call(path + '/links', link)
+    model = api('models', dict(name='local', model='demo', base_url='https://fixture.invalid/v1',
+                               api_key=secrets.token_hex(16)), admin, 201)['id']
+    call(code + 'models', dict(coder=model), method='PUT')
+    models = call(code + 'models')['items']
+    task = call('tasks', project, 201)
+    call('tasks')
+    call('tasks/' + task['id'])
+    call('tasks/' + task['id'] + '/runs', {}, 201)
+    preview = dict(repository_id=repo['id'], default_branch='main', models=models,
+                   issue=dict(id=issue['id'], expected_revision=linked['edit_revision']))
+    request = dict(request_id=secrets.token_hex(16), task=project, preview=preview)
+    run = call('task-runs', request, 201)
+    assert run == call('task-runs', request, 201)
+    call('runs')
+    call('runs/' + run['id'])
+    call('runs/' + run['id'] + '/models')
+    for route, size, method in [(code + 'search', 8192, 'POST'), (code + 'tags', 32768, 'POST'),
+                                (code + 'new-file', 8192, 'POST'), (members, 4096, 'POST'),
+                                (prefix + '/visibility', 4096, 'POST'), (code + 'commit', 2 * 1024 * 1024, 'POST'),
+                                (pr, 640 * 1024, 'PATCH'), (pr + '/merge', 4096, 'POST')]:
+        api(route, dict(payload='x' * size), admin, 413, method=method)
+    file_schema = root.evolve(schema=spec['components']['schemas']['RepositoryFileChange'])
+    assert file_schema.is_valid(dict(path='a', content=None)) and not file_schema.is_valid(dict(path='a'))
+    for op in routes.values():
+        if op['operationId'] in ('create_run', 'merge_pull_request'):
+            body = op['requestBody']
+            assert not body.get('required')
+            schema = root.evolve(schema=body['content']['application/json']['schema'])
+            assert schema.is_valid({}) and not schema.is_valid(None)
+    assert len(seen) == len(routes), {op['operationId'] for op in routes.values()} - seen
+    print(f"OpenAPI {spec['openapi']}: {len(spec['paths'])} paths, {len(seen)} live operations, "
+          f"{len(spec['components']['schemas'])} schemas; CLI/HTTP, roles, body limits and revisions OK")
+
+
+if __name__ == '__main__':
+    contract = export()
+    with fixture['instance']() as (directory, admin, _):
+        exercise(contract, directory, admin)

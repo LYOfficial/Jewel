@@ -5,11 +5,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskPreview {
     pub repository_id: String,
     pub default_branch: String,
+    /// Exact ordered bindings returned by the repository models endpoint.
+    #[schema(max_items = 2)]
     pub models: Vec<ModelSelection>,
     pub tester_harness: Option<String>,
     // Preserve the digest of requests created before issue linking shipped.

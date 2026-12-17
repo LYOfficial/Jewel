@@ -69,6 +69,7 @@ mod metrics;
 mod model_probe;
 mod model_wire;
 mod oauth;
+mod openapi;
 mod path_approvals;
 mod probes;
 mod proxy;
@@ -105,6 +106,9 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Serve,
+    /// Write the OpenAPI JSON for this build without opening a data directory.
+    #[command(name = "openapi")]
+    OpenApi,
     Migrate,
     Doctor,
     GenMasterKey,
@@ -129,8 +133,12 @@ async fn main() -> Result<()> {
     if let Ok(value) = std::env::var("JEWEL_IMPORT_ASKPASS") {
         return imports::askpass(value);
     }
-    logging::init();
     let command = Cli::parse().command;
+    if matches!(command, Command::OpenApi) {
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &openapi::routes().1)?;
+        return Ok(());
+    }
+    logging::init();
     if !matches!(command, Command::GenMasterKey) {
         config::init()?;
     }
@@ -148,6 +156,7 @@ async fn main() -> Result<()> {
         Command::Backup { output } => backup::create(&output).await?,
         Command::Restore { input } => backup::restore(&input).await?,
         Command::Serve => serve().await?,
+        Command::OpenApi => unreachable!(),
     }
     Ok(())
 }
@@ -196,7 +205,13 @@ async fn serve() -> Result<()> {
     let proxy = proxy::start(&store).await?;
     let status = json!({"name":"Jewel", "git_ssh":git_ssh::start(store.clone()).await?,
                        "version":env!("CARGO_PKG_VERSION"), "status":"early-development"});
+    let (forge, contract) = openapi::routes();
+    let document = axum::body::Bytes::from(serde_json::to_vec(&contract)?);
     let app = Router::new()
+        .route(
+            "/api/v1/openapi.json",
+            get(move || async move { ([(header::CONTENT_TYPE, "application/json")], document) }),
+        )
         .route(
             "/api/v1/bootstrap",
             get(bootstrap).layer(axum::Extension(status.clone())),
@@ -209,6 +224,7 @@ async fn serve() -> Result<()> {
         .route("/favicon.ico", get(logo))
         .fallback(get(index))
         .layer(tower_http::compression::CompressionLayer::new())
+        .merge(forge)
         .route("/api/v1/proxy", get(proxy::list).post(proxy::create))
         .route("/api/v1/proxy/{host}", post(proxy::change))
         .route("/api/v1/deployments/{id}/expose", get(proxy::proposals))
@@ -217,53 +233,13 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics::scrape))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route("/api/v1/auth/status", get(auth_status))
-        .route("/api/v1/auth/me", get(auth_me))
-        .route("/api/v1/git-keys", get(git_ssh::list).post(git_ssh::add))
-        .route("/api/v1/git-keys/{id}/remove", post(git_ssh::remove))
-        .route(
-            "/api/v1/git-tokens",
-            get(git_tokens::list).post(git_tokens::issue),
-        )
-        .route("/api/v1/git-tokens/{id}/revoke", post(git_tokens::revoke))
-        .route(
-            "/api/v1/admin/agent-git-tokens",
-            get(git_tokens::agents).post(git_tokens::issue_agent),
-        )
-        .route(
-            "/api/v1/admin/agent-git-tokens/{id}/revoke",
-            post(git_tokens::revoke_agent),
-        )
         .route(
             "/api/v1/ssh-keys",
             get(enrollment::list_keys).post(enrollment::save_key),
         )
         .route("/api/v1/ssh-keys/{id}/remove", post(enrollment::remove_key))
-        .route(
-            "/api/v1/auth/login",
-            post(login::sign_in).layer(axum::Extension(login::Attempts::default())),
-        )
-        .route("/api/v1/auth/logout", post(login::sign_out))
-        .route("/api/v1/auth/change-password", post(auth_change_password))
         .route("/api/v1/audit", post(audit))
-        .route("/api/v1/users", get(list_users).post(create_user))
-        .route("/api/v1/admin/members", post(server_access::invite))
-        .route(
-            "/api/v1/admin/organizations/{id}/members",
-            get(server_access::roster).post(server_access::set_role),
-        )
         .route("/api/v1/admin/storage", get(data_disk::report))
-        .route(
-            "/api/v1/repositories/{id}/visibility",
-            post(server_access::set_repository_visibility)
-                .layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
-        .route(
-            "/api/v1/repositories/{id}/members",
-            get(server_access::repository_members)
-                .post(server_access::set_repository_role)
-                .layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
         .route(
             "/api/v1/admin/workflow-values/{scope}",
             get(workflow_values::list).post(workflow_values::write),
@@ -293,71 +269,6 @@ async fn serve() -> Result<()> {
         .route("/api/v1/import-jobs/{id}/events", get(imports::events))
         .route("/api/v1/pull-requests/{id}/history", get(imports::history))
         .route(
-            "/api/v1/organizations",
-            get(list_organizations).post(create_organization),
-        )
-        .route(
-            "/api/v1/repositories",
-            get(list_repositories).post(create_repository),
-        )
-        .route(
-            "/api/v1/repositories/{owner}/{repo}/tree",
-            get(repository_tree),
-        )
-        .route(
-            "/api/v1/repositories/{owner}/{repo}/blob",
-            get(repository_blob),
-        )
-        .route(
-            "/api/v1/repositories/{owner}/{repo}/search",
-            post(code_search::search).layer(axum::extract::DefaultBodyLimit::max(8192)),
-        )
-        .route(
-            "/api/v1/repositories/{owner}/{repo}/commits",
-            get(repository_commits),
-        )
-        .route(
-            "/api/v1/repositories/{owner}/{repo}/branches",
-            get(repository_branches).post(repository_branch),
-        )
-        .route(
-            "/api/v1/repositories/{owner}/{repo}/tags",
-            get(repository_tags)
-                .post(repository_tag_edit)
-                .layer(axum::extract::DefaultBodyLimit::max(32768)),
-        )
-        .route(
-            "/api/v1/repositories/{owner}/{repo}/commit",
-            post(repository_commit),
-        )
-        .route(
-            "/api/v1/repositories/{owner}/{repo}/new-file",
-            post(repository_new_file).layer(axum::extract::DefaultBodyLimit::max(8192)),
-        )
-        .route("/api/v1/tasks", get(list_tasks).post(create_task))
-        .route("/api/v1/task-runs", post(create_task_run))
-        .route(
-            "/api/v1/repositories/{owner}/{repo}/issues",
-            get(list_issues).post(create_issue),
-        )
-        .route("/api/v1/issues/{id}", get(get_issue).patch(update_issue))
-        .route("/api/v1/issues/{id}/links", post(change_issue_link))
-        .route(
-            "/api/v1/issues/{id}/comments",
-            get(list_issue_comments).post(create_issue_comment),
-        )
-        .route(
-            "/api/v1/pull-requests",
-            get(list_pull_requests).post(create_pull_request),
-        )
-        .route(
-            "/api/v1/pull-requests/{id}",
-            get(get_pull_request)
-                .patch(update_pull_request)
-                .layer(axum::extract::DefaultBodyLimit::max(640 * 1024)),
-        )
-        .route("/api/v1/pull-requests/{id}/diff", get(pull_request_diff))
-        .route(
             "/api/v1/pull-requests/{id}/checks",
             get(workflow_checks::list).post(workflow_checks::dispatch),
         )
@@ -370,14 +281,6 @@ async fn serve() -> Result<()> {
             post(workflow_checks::watch::stop),
         )
         .route(
-            "/api/v1/pull-requests/{id}/reviews",
-            get(list_reviews).post(create_review),
-        )
-        .route(
-            "/api/v1/pull-requests/{id}/merge",
-            post(merge_pull_request).layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
-        .route(
             "/api/v1/pull-requests/{id}/merge-pool",
             get(merge_pool::status),
         )
@@ -385,10 +288,6 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/auto-merge",
             get(merge_pool::configuration).post(merge_pool::confirm),
         )
-        .route("/api/v1/tasks/{id}", get(get_task))
-        .route("/api/v1/tasks/{id}/runs", post(create_run))
-        .route("/api/v1/runs", get(list_runs))
-        .route("/api/v1/runs/{id}", get(get_run))
         .route(
             "/api/v1/runs/{id}/pushes",
             get(pushes::list).post(pushes::start),
@@ -407,7 +306,6 @@ async fn serve() -> Result<()> {
             "/api/v1/runs/{id}/guidance",
             post(agents::guide).layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
-        .route("/api/v1/runs/{id}/models", get(run_models))
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/edits/{sequence}", get(run_edit_snapshot))
         .route(
@@ -518,14 +416,6 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/models", get(list_models).post(create_model))
         .route(
-            "/api/v1/repositories/{owner}/{repo}/path-approvals",
-            get(path_approvals::get_policy).put(path_approvals::set_policy),
-        )
-        .route(
-            "/api/v1/repositories/{owner}/{repo}/models",
-            get(repository_models).put(set_repository_models),
-        )
-        .route(
             "/api/v1/models/{id}/adapt",
             get(adaptation::plan).post(adaptation::start),
         )
@@ -618,6 +508,17 @@ async fn serve() -> Result<()> {
     Ok(())
 }
 
+fn public_api(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/auth/status"
+            | "/api/v1/auth/login"
+            | "/api/v1/oauth/providers"
+            | "/api/v1/oauth/start"
+            | "/api/v1/oauth/finish"
+    )
+}
+
 async fn require_api_token(
     State(store): State<Store>,
     mut request: Request<Body>,
@@ -626,14 +527,7 @@ async fn require_api_token(
     let protected =
         request.uri().path().starts_with("/api/") || request.uri().path().starts_with("/git/");
     if protected {
-        if matches!(
-            request.uri().path(),
-            "/api/v1/auth/status"
-                | "/api/v1/auth/login"
-                | "/api/v1/oauth/providers"
-                | "/api/v1/oauth/start"
-                | "/api/v1/oauth/finish"
-        ) {
+        if public_api(request.uri().path()) {
             return next.run(request).await;
         }
         {
@@ -837,9 +731,10 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct AuthChangePasswordRequest {
     username: String,
+    #[schema(write_only, min_length = 12)]
     password: String,
 }
 
@@ -850,23 +745,27 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.strip_prefix("Bearer "))
 }
 
+/// Check local login availability.
+#[utoipa::path(get, path = "/api/v1/auth/status", tag = "Session", responses((status = 200, body = openapi::AuthStatus)))]
 async fn auth_status(State(store): State<Store>) -> impl IntoResponse {
     match store.users().await {
-        Ok(users) => Json(json!({
-            "setup_required": users.is_empty(),
-            "login_available": true
-        }))
+        Ok(users) => Json(openapi::AuthStatus {
+            setup_required: users.is_empty(),
+            login_available: true,
+        })
         .into_response(),
         Err(error) => store_error(error),
     }
 }
 
+/// Read the current identity. An automation credential has no user identity.
+#[utoipa::path(get, path = "/api/v1/auth/me", tag = "Session", responses((status = 200, body = openapi::Identity)))]
 async fn auth_me(State(store): State<Store>, headers: HeaderMap) -> Response {
     match store
         .session_auth_user(bearer_token(&headers).unwrap_or_default())
         .await
     {
-        Ok(identity) => Json(json!({"identity":identity})).into_response(),
+        Ok(identity) => Json(openapi::Identity { identity }).into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -997,6 +896,9 @@ async fn bootstrap(
     }
 }
 
+/// Change the password and invalidate other sessions.
+#[utoipa::path(post, path = "/api/v1/auth/change-password", tag = "Session", request_body = AuthChangePasswordRequest,
+    responses((status = 200, body = openapi::PasswordReceipt), (status = 409, description = "Username taken")))]
 async fn auth_change_password(
     State(store): State<Store>,
     headers: HeaderMap,
@@ -1029,7 +931,10 @@ async fn auth_change_password(
     {
         Ok(user) => (
             StatusCode::OK,
-            Json(json!({"user": user, "must_change_password": false})),
+            Json(openapi::PasswordReceipt {
+                user,
+                must_change_password: false,
+            }),
         )
             .into_response(),
         Err(StoreError::Conflict) => (
@@ -1057,7 +962,7 @@ async fn audit(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct CreateUserRequest {
     username: String,
     display_name: String,
@@ -1069,6 +974,8 @@ fn default_user_kind() -> String {
     "human".into()
 }
 
+/// List identities as an administrator.
+#[utoipa::path(get, path = "/api/v1/users", tag = "Administration", responses((status = 200, body = openapi::Items<jewel_store::UserRecord>)))]
 async fn list_users(State(store): State<Store>) -> impl IntoResponse {
     match store.users().await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
@@ -1076,6 +983,9 @@ async fn list_users(State(store): State<Store>) -> impl IntoResponse {
     }
 }
 
+/// Create an identity without password credentials, or return the matching identity.
+#[utoipa::path(post, path = "/api/v1/users", tag = "Administration", request_body = CreateUserRequest,
+    responses((status = 201, body = jewel_store::UserRecord), (status = 200, body = jewel_store::UserRecord)))]
 async fn create_user(
     State(store): State<Store>,
     Json(request): Json<CreateUserRequest>,
@@ -1102,12 +1012,14 @@ async fn create_user(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct CreateOrganizationRequest {
     name: String,
     slug: String,
 }
 
+/// List organizations as an administrator.
+#[utoipa::path(get, path = "/api/v1/organizations", tag = "Administration", responses((status = 200, body = openapi::Items<jewel_store::OrganizationRecord>)))]
 async fn list_organizations(State(store): State<Store>) -> impl IntoResponse {
     match store.organizations().await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
@@ -1115,6 +1027,9 @@ async fn list_organizations(State(store): State<Store>) -> impl IntoResponse {
     }
 }
 
+/// Reserve an organization namespace.
+#[utoipa::path(post, path = "/api/v1/organizations", tag = "Administration", request_body = CreateOrganizationRequest,
+    responses((status = 201, body = jewel_store::OrganizationRecord), (status = 400, description = "Invalid or occupied namespace")))]
 async fn create_organization(
     State(store): State<Store>,
     Json(request): Json<CreateOrganizationRequest>,
@@ -1293,34 +1208,38 @@ fn git_error(status: StatusCode) -> Response {
         .into_response()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct CreateRepositoryRequest {
     owner: String,
     name: String,
     #[serde(default = "default_branch")]
+    #[schema(default = "main")]
     default_branch: String,
     #[serde(default = "default_visibility")]
+    #[schema(default = "private", pattern = "^(private|internal|public)$")]
     visibility: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct CreateIssueRequest {
+    /// Nonblank. Maximum 200 UTF-8 bytes.
     title: String,
     #[serde(default)]
     body: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct UpdateIssueRequest {
     expected_revision: i64,
     title: String,
     body: String,
+    #[schema(pattern = "^(open|closed)$")]
     state: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct CreateIssueCommentRequest {
     body: String,
@@ -1333,24 +1252,29 @@ fn default_visibility() -> String {
     "private".into()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 struct RepositoryResponse {
     repository: jewel_store::RepositoryRecord,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct GitBrowseQuery {
+    /// Branch, tag or reachable full commit ID. Defaults to `main`.
     #[serde(default = "default_branch")]
     ref_name: String,
+    /// Literal repository-relative file or directory path.
     #[serde(default)]
     path: String,
+    /// Page size, clamped to 1–100.
     #[serde(default = "default_history_limit")]
+    #[param(default = 20)]
     limit: usize,
     #[serde(default)]
     offset: usize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct RepositoryCommitRequest {
     branch: String,
     #[serde(default)]
@@ -1358,14 +1282,16 @@ struct RepositoryCommitRequest {
     create_from: Option<String>,
     expected_head: String,
     message: String,
+    #[schema(max_items = 100)]
     changes: Vec<RepositoryFileChange>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct RepositoryFileChange {
     path: String,
-    // A missing field is a malformed edit, not a request to delete a file.
+    /// Required. Use null to delete, an empty string to write an empty file.
     #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
     content: Option<String>,
     #[serde(default)]
     create_only: bool,
@@ -1373,7 +1299,7 @@ struct RepositoryFileChange {
     previous_path: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct NewFileRequest {
     branch: String,
@@ -1383,7 +1309,7 @@ struct NewFileRequest {
     path: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct RepositoryBranchRequest {
     name: String,
     #[serde(default = "default_branch")]
@@ -1440,23 +1366,46 @@ async fn browse_code(
     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// List a directory. The initial branch of an empty repository has an empty root.
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/tree", tag = "Code",
+    params(("ref_name" = Option<String>, Query, description = "Defaults to main"), ("path" = Option<String>, Query)),
+    responses((status = 200, body = openapi::Tree), (status = 429, description = "Browse capacity reached")))]
 async fn repository_tree(
     Path(repo): Path<(String, String)>,
     Query(query): Query<GitBrowseQuery>,
 ) -> Response {
     browse_code(repo, move |path| {
         let oid = match jewel_git::browse_commit(path, &query.ref_name) {
-            Err(GitError::NotFound) if query.path.is_empty() && branches(path)?.is_empty()
-                && git_ssh::default_ref(path).is_ok_and(|r| r == format!("refs/heads/{}", query.ref_name)) => {
-                return Ok(json!({"items": [], "ref": query.ref_name, "path": query.path, "empty_repository": true}));
+            Err(GitError::NotFound)
+                if query.path.is_empty()
+                    && branches(path)?.is_empty()
+                    && git_ssh::default_ref(path)
+                        .is_ok_and(|r| r == format!("refs/heads/{}", query.ref_name)) =>
+            {
+                return Ok(json!(openapi::Tree {
+                    items: vec![],
+                    r#ref: query.ref_name,
+                    path: query.path,
+                    empty_repository: Some(true)
+                }));
             }
             result => result?,
         };
         let items = list_tree(path, &oid, &query.path)?;
-        Ok(json!({"items": items, "ref": query.ref_name, "path": query.path}))
-    }).await
+        Ok(json!(openapi::Tree {
+            items,
+            r#ref: query.ref_name,
+            path: query.path,
+            empty_repository: None
+        }))
+    })
+    .await
 }
 
+/// Read a text file of at most 1 MiB.
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/blob", tag = "Code",
+    params(("ref_name" = Option<String>, Query, description = "Defaults to main"), ("path" = String, Query)),
+    responses((status = 200, body = openapi::Blob), (status = 429, description = "Browse capacity reached")))]
 async fn repository_blob(
     Path(repo): Path<(String, String)>,
     Query(query): Query<GitBrowseQuery>,
@@ -1464,11 +1413,18 @@ async fn repository_blob(
     browse_code(repo, move |path| {
         let oid = jewel_git::browse_commit(path, &query.ref_name)?;
         let content = read_blob(path, &oid, &query.path, 1024 * 1024)?;
-        Ok(json!({"content": content, "ref": query.ref_name, "path": query.path}))
+        Ok(json!(openapi::Blob {
+            content,
+            r#ref: query.ref_name,
+            path: query.path
+        }))
     })
     .await
 }
 
+/// Page through history. Pass the returned head as ref_name on subsequent pages.
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/commits", tag = "Code", params(GitBrowseQuery),
+    responses((status = 200, body = openapi::History), (status = 429, description = "Browse capacity reached")))]
 async fn repository_commits(
     Path(repo): Path<(String, String)>,
     Query(query): Query<GitBrowseQuery>,
@@ -1477,11 +1433,18 @@ async fn repository_commits(
         let oid = jewel_git::browse_commit(path, &query.ref_name)?;
         let (items, more) =
             jewel_git::commit_page(path, &oid, &query.path, query.offset, query.limit)?;
-        Ok(json!({"items":items,"more":more,"head":oid}))
+        Ok(json!(openapi::History {
+            items,
+            more,
+            head: oid
+        }))
     })
     .await
 }
 
+/// List visible branches and the initial branch when the repository is empty.
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/branches", tag = "Code",
+    responses((status = 200, body = openapi::Branches), (status = 429, description = "Browse capacity reached")))]
 async fn repository_branches(Path(repo): Path<(String, String)>) -> Response {
     browse_code(repo, |path| {
         let items = branches(path)?;
@@ -1494,20 +1457,31 @@ async fn repository_branches(Path(repo): Path<(String, String)>) -> Response {
         } else {
             None
         };
-        Ok(json!({"items": items, "initial_branch": initial_branch}))
+        Ok(json!(openapi::Branches {
+            items,
+            initial_branch
+        }))
     })
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct TagQuery {
     #[serde(default)]
     offset: usize,
+    /// Page size, clamped to 1–100.
+    #[param(default = 25)]
     limit: Option<usize>,
+    /// Literal tag name substring.
     #[serde(default)]
+    #[param(max_length = 128)]
     q: String,
 }
 
+/// List tags in descending creator date order.
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/tags", tag = "Code", params(TagQuery),
+    responses((status = 200, body = openapi::Tags), (status = 429, description = "Browse capacity reached")))]
 async fn repository_tags(
     Path(repo): Path<(String, String)>,
     Query(query): Query<TagQuery>,
@@ -1515,12 +1489,12 @@ async fn repository_tags(
     browse_code(repo, move |path| {
         let (items, more) =
             jewel_git::tags(path, query.offset, query.limit.unwrap_or(25), &query.q)?;
-        Ok(json!({"items": items, "more": more}))
+        Ok(json!(openapi::Tags { items, more }))
     })
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum TagRequest {
     Create {
@@ -1535,6 +1509,10 @@ enum TagRequest {
     },
 }
 
+/// Create a tag at a reviewed branch tip or delete the exact tag object. Requires a human writer.
+#[utoipa::path(post, path = "/api/v1/repositories/{owner}/{repo}/tags", tag = "Code", request_body = TagRequest,
+    responses((status = 201, description = "Tag created", body = openapi::TagReceipt), (status = 200, description = "Tag deleted", body = openapi::TagReceipt),
+        (status = 409, description = "tag_changed"), (status = 503, description = "tag_authorization_unavailable"), (status = 507, description = "git_storage_full")))]
 async fn repository_tag_edit(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
@@ -1603,7 +1581,10 @@ async fn repository_tag_edit(
                 } else {
                     StatusCode::OK
                 },
-                Json(json!({"name":name,"object_id":oid})),
+                Json(openapi::TagReceipt {
+                    name: name.clone(),
+                    object_id: oid,
+                }),
             )
                 .into_response(),
             Err(GitError::CasRejected | GitError::NotFound) => {
@@ -1671,6 +1652,9 @@ impl WebWriter {
     }
 }
 
+/// Create a branch from an existing direct branch.
+#[utoipa::path(post, path = "/api/v1/repositories/{owner}/{repo}/branches", tag = "Code", request_body = RepositoryBranchRequest,
+    responses((status = 201, body = jewel_git::BranchSummary), (status = 409, description = "Branch changed or occupied"), (status = 507, description = "git_storage_full")))]
 async fn repository_branch(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
@@ -1710,6 +1694,9 @@ async fn repository_branch(
     }
 }
 
+/// Check availability of a new file path without reserving it.
+#[utoipa::path(post, path = "/api/v1/repositories/{owner}/{repo}/new-file", tag = "Code", request_body = NewFileRequest,
+    responses((status = 204), (status = 409, description = "Branch changed or path occupied", body = openapi::EditConflict)))]
 async fn repository_new_file(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
@@ -1749,7 +1736,11 @@ async fn repository_new_file(
         Ok(Ok(Some(head))) => (
             StatusCode::CONFLICT,
             [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"error":"branch changed while editing", "current_head":head})),
+            Json(openapi::EditConflict {
+                error: "branch changed while editing",
+                current_head: Some(head),
+                items: None,
+            }),
         )
             .into_response(),
         Ok(Err(error)) => git_edit_error(error),
@@ -1757,6 +1748,10 @@ async fn repository_new_file(
     }
 }
 
+/// Commit text edits atomically. The first commit requires initialize, an empty expected_head and create_only changes.
+#[utoipa::path(post, path = "/api/v1/repositories/{owner}/{repo}/commit", tag = "Code", request_body = RepositoryCommitRequest,
+    responses((status = 201, body = jewel_git::CommitResult), (status = 409, description = "Branch or path changed; compare current_head and snapshots if supplied", body = openapi::EditConflict),
+        (status = 507, description = "git_storage_full")))]
 async fn repository_commit(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
@@ -1888,24 +1883,33 @@ fn commit_response(
                     .ok()
                     .unzip();
                 remaining -= content.as_ref().map_or(0, String::len);
-                json!({"path": file, "content": content, "mode": mode})
+                openapi::EditSnapshot {
+                    path: file.into(),
+                    content,
+                    mode,
+                }
             };
             let mut items = Vec::with_capacity(changes.len());
             for change in &changes {
                 // A free destination is not evidence that the original file
                 // survived. Pin both checks to the same tree and byte budget.
                 let previous = change.previous_path.as_deref().map(&mut snapshot);
-                let mut item = if (previous.is_some() || create_only.contains(&change.path))
-                    && jewel_git::check_new_file(path, &current_head, &change.path).is_ok()
-                {
-                    json!({"path":change.path,"content":null,"mode":null,"missing":true})
+                let missing = (previous.is_some() || create_only.contains(&change.path))
+                    && jewel_git::check_new_file(path, &current_head, &change.path).is_ok();
+                let destination = if missing {
+                    openapi::EditSnapshot {
+                        path: change.path.clone(),
+                        content: None,
+                        mode: None,
+                    }
                 } else {
                     snapshot(&change.path)
                 };
-                if let Some(source) = previous {
-                    item["previous"] = source;
-                }
-                items.push(item);
+                items.push(openapi::EditConflictItem {
+                    destination,
+                    missing: missing.then_some(true),
+                    previous,
+                });
             }
             // A stale base skips the publication callback. Check again before
             // returning file contents from the newer, possibly private tree.
@@ -1915,11 +1919,11 @@ fn commit_response(
             (
                 StatusCode::CONFLICT,
                 [(header::CACHE_CONTROL, "private, no-store")],
-                Json(json!({
-                    "error": "branch changed while editing",
-                    "current_head": current_head,
-                    "items": items,
-                })),
+                Json(openapi::EditConflict {
+                    error: "branch changed while editing",
+                    current_head: Some(current_head),
+                    items: Some(items),
+                }),
             )
                 .into_response()
         }
@@ -1943,6 +1947,8 @@ fn git_edit_error(error: GitError) -> Response {
     (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
+/// List accessible repositories with the caller's code and project permissions.
+#[utoipa::path(get, path = "/api/v1/repositories", tag = "Repositories", responses((status = 200, body = openapi::Items<jewel_store::VisibleRepository>)))]
 async fn list_repositories(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -1960,6 +1966,9 @@ async fn list_repositories(
     }
 }
 
+/// Create a bare repository in an authorized namespace.
+#[utoipa::path(post, path = "/api/v1/repositories", tag = "Repositories", request_body = CreateRepositoryRequest,
+    responses((status = 201, body = RepositoryResponse), (status = 400, description = "Invalid or occupied repository"), (status = 507, description = "git_storage_full")))]
 async fn create_repository(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -2023,6 +2032,9 @@ async fn create_repository(
     }
 }
 
+/// List full issues, or summaries with title counts if summary=true or a filter is present.
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/issues", tag = "Issues", params(jewel_store::IssueQuery),
+    responses((status = 200, body = openapi::IssueList), (status = 400, description = "Invalid issue query")))]
 async fn list_issues(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
@@ -2034,16 +2046,19 @@ async fn list_issues(
         || query.offset.is_some()
     {
         return match store.issue_page(&owner, &repo, query).await {
-            Ok(page) => Json(page).into_response(),
+            Ok(page) => Json(openapi::IssueList::Page(page)).into_response(),
             Err(error) => store_error(error),
         };
     }
     match store.issues_for_repository(&owner, &repo).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Ok(items) => Json(openapi::IssueList::Full(openapi::FullIssues { items })).into_response(),
         Err(error) => store_error(error),
     }
 }
 
+/// Open a local issue as the current user.
+#[utoipa::path(post, path = "/api/v1/repositories/{owner}/{repo}/issues", tag = "Issues", request_body = CreateIssueRequest,
+    responses((status = 201, body = jewel_store::IssueRecord)))]
 async fn create_issue(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
@@ -2068,6 +2083,8 @@ async fn create_issue(
         .map_err(store_error)
 }
 
+/// Read an issue, its revision and linked work.
+#[utoipa::path(get, path = "/api/v1/issues/{id}", tag = "Issues", responses((status = 200, body = jewel_store::IssueRecord), (status = 404, description = "Issue not found")))]
 async fn get_issue(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
     match store.issue(&id).await {
         Ok(issue) => (StatusCode::OK, Json(issue)).into_response(),
@@ -2075,6 +2092,9 @@ async fn get_issue(State(store): State<Store>, Path(id): Path<String>) -> impl I
     }
 }
 
+/// Replace a local issue's title, description and state at the reviewed revision.
+#[utoipa::path(patch, path = "/api/v1/issues/{id}", tag = "Issues", request_body = UpdateIssueRequest,
+    responses((status = 200, body = jewel_store::IssueRecord), (status = 409, description = "issue_changed")))]
 async fn update_issue(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2107,6 +2127,9 @@ fn issue_error(error: StoreError) -> Response {
     }
 }
 
+/// Add or remove one same-repository link. Each issue can have up to 64 links.
+#[utoipa::path(post, path = "/api/v1/issues/{id}/links", tag = "Issues", request_body = jewel_store::IssueLink,
+    responses((status = 200, body = jewel_store::IssueRecord), (status = 409, description = "issue_changed")))]
 async fn change_issue_link(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2121,6 +2144,8 @@ async fn change_issue_link(
         .map_err(issue_error)
 }
 
+/// Read local and imported comments, oldest first.
+#[utoipa::path(get, path = "/api/v1/issues/{id}/comments", tag = "Issues", responses((status = 200, body = openapi::Items<jewel_store::IssueCommentRecord>)))]
 async fn list_issue_comments(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2131,6 +2156,9 @@ async fn list_issue_comments(
     }
 }
 
+/// Append a local comment without changing the issue revision.
+#[utoipa::path(post, path = "/api/v1/issues/{id}/comments", tag = "Issues", request_body = CreateIssueCommentRequest,
+    responses((status = 201, body = jewel_store::IssueCommentRecord)))]
 async fn create_issue_comment(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2530,7 +2558,7 @@ fn default_adaptation_status() -> String {
     "unadapted".into()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct RepositoryModels {
     coder: String,
@@ -2548,6 +2576,9 @@ async fn superadmin_id(store: &Store, headers: &HeaderMap) -> Result<String, Res
     }
 }
 
+/// Replace the project's model bindings as a superadmin.
+#[utoipa::path(put, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", request_body = RepositoryModels,
+    responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>)))]
 async fn set_repository_models(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
@@ -2573,6 +2604,8 @@ async fn set_repository_models(
     }
 }
 
+/// Read the ordered model bindings for a task preview.
+#[utoipa::path(get, path = "/api/v1/repositories/{owner}/{repo}/models", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>)))]
 async fn repository_models(
     State(store): State<Store>,
     Path((owner, repo)): Path<(String, String)>,
@@ -2583,6 +2616,8 @@ async fn repository_models(
     }
 }
 
+/// Read the model snapshot retained for a run.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/models", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::ModelSelection>)))]
 async fn run_models(State(store): State<Store>, Path(id): Path<String>) -> Response {
     match store.run_models(&id).await {
         Ok(items) => Json(json!({"items":items})).into_response(),
@@ -2917,7 +2952,7 @@ async fn list_adaptation_reports(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct CreateTaskRequest {
     owner: String,
     repository: String,
@@ -2925,10 +2960,16 @@ struct CreateTaskRequest {
     #[serde(default)]
     description: String,
     #[serde(default = "default_mode")]
+    #[schema(pattern = "^(single|group)$", default = "single")]
     mode: String,
     #[serde(default = "default_merge_policy")]
+    #[schema(
+        pattern = "^(human_required|agent_plus_human|auto)$",
+        default = "human_required"
+    )]
     merge_policy: String,
     #[serde(default = "default_rework")]
+    #[schema(maximum = 20, default = 2)]
     max_rework: u8,
 }
 
@@ -2942,6 +2983,8 @@ fn default_rework() -> u8 {
     2
 }
 
+/// List tasks visible to this account.
+#[utoipa::path(get, path = "/api/v1/tasks", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::TaskRecord>)))]
 async fn list_tasks(State(store): State<Store>, auth: server_access::Session) -> impl IntoResponse {
     match store.visible_tasks(server_access::member(&auth)).await {
         Ok(tasks) => Json(json!({"items":tasks})).into_response(),
@@ -2949,6 +2992,8 @@ async fn list_tasks(State(store): State<Store>, auth: server_access::Session) ->
     }
 }
 
+/// Read a task and its merge policy.
+#[utoipa::path(get, path = "/api/v1/tasks/{id}", tag = "Tasks", responses((status = 200, body = jewel_store::TaskRecord)))]
 async fn get_task(State(store): State<Store>, Path(id): Path<String>) -> Response {
     match store.task(&id).await {
         Ok(task) => Json(task).into_response(),
@@ -2970,14 +3015,19 @@ impl CreateTaskRequest {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct CreateTaskRunRequest {
+    /// Use the same ID and fields to retrieve an unconfirmed response.
+    #[schema(pattern = "^[0-9a-fA-F]{32}$")]
     request_id: String,
     task: CreateTaskRequest,
     preview: jewel_store::TaskPreview,
 }
 
+/// Create a task and its first run together. An optional issue link requires a human session. Dispatch is separate.
+#[utoipa::path(post, path = "/api/v1/task-runs", tag = "Tasks", request_body = CreateTaskRunRequest,
+    responses((status = 201, body = jewel_store::RunRecord), (status = 409, description = "task_preview_changed")))]
 async fn create_task_run(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -3008,6 +3058,8 @@ async fn create_task_run(
     }
 }
 
+/// Create a task without a run.
+#[utoipa::path(post, path = "/api/v1/tasks", tag = "Tasks", request_body = CreateTaskRequest, responses((status = 201, body = jewel_store::TaskRecord)))]
 async fn create_task(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -3023,7 +3075,7 @@ async fn create_task(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct CreatePullRequestRequest {
     owner: String,
@@ -3036,6 +3088,8 @@ struct CreatePullRequestRequest {
     target_branch: String,
 }
 
+/// List pull requests visible to this account.
+#[utoipa::path(get, path = "/api/v1/pull-requests", tag = "Pull requests", responses((status = 200, body = openapi::Items<jewel_store::PullRequestRecord>)))]
 async fn list_pull_requests(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -3049,6 +3103,9 @@ async fn list_pull_requests(
     }
 }
 
+/// Open a pull request between branches of the same repository.
+#[utoipa::path(post, path = "/api/v1/pull-requests", tag = "Pull requests", request_body = CreatePullRequestRequest,
+    responses((status = 201, body = jewel_store::PullRequestRecord)))]
 async fn create_pull_request(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -3077,17 +3134,16 @@ async fn create_pull_request(
     }
 }
 
-async fn get_pull_request(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    let mut item = match store.pull_request(&id).await {
-        Ok(item) => json!(item),
-        Err(error) => return store_error(error),
-    };
-    match store.pull_publication(&id).await {
-        Ok(Some(publication)) => item["publication"] = publication,
-        Ok(None) => (),
-        Err(error) => return store_error(error),
-    }
-    Json(item).into_response()
+/// Read a pull request. Agent publications may include additional publication metadata.
+#[utoipa::path(get, path = "/api/v1/pull-requests/{id}", tag = "Pull requests", responses((status = 200, body = openapi::PullDetail)))]
+async fn get_pull_request(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> Result<Json<openapi::PullDetail>, Response> {
+    Ok(Json(openapi::PullDetail {
+        pull: store.pull_request(&id).await.map_err(store_error)?,
+        publication: store.pull_publication(&id).await.map_err(store_error)?,
+    }))
 }
 
 fn pr_change_error(error: StoreError) -> Response {
@@ -3101,6 +3157,9 @@ fn pr_change_error(error: StoreError) -> Response {
     }
 }
 
+/// Edit, close or reopen a local pull request. Old approvals remain historical.
+#[utoipa::path(patch, path = "/api/v1/pull-requests/{id}", tag = "Pull requests", request_body = jewel_store::PullRequestChange,
+    responses((status = 200, body = jewel_store::PullRequestRecord), (status = 409, description = "pull_request_changed")))]
 async fn update_pull_request(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -3115,6 +3174,8 @@ async fn update_pull_request(
         .map_err(pr_change_error)
 }
 
+/// List review history including decisions on previous revisions.
+#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/reviews", tag = "Pull requests", responses((status = 200, body = openapi::Items<jewel_store::ReviewRecord>)))]
 async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
     match store.reviews(&id).await {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
@@ -3124,6 +3185,8 @@ async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> imp
 
 const PR_DIFF_LIMIT: usize = 2 * 1024 * 1024;
 
+/// Read the patch with its exact source and target IDs. Merged requests retain the reviewed pair.
+#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/diff", tag = "Pull requests", responses((status = 200, body = openapi::PullDiff)))]
 async fn pull_request_diff(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -3175,36 +3238,44 @@ async fn pull_request_diff(
     .await
     {
         Ok(Ok((diff, merged, repo))) => {
-            let mut value = json!(diff);
-            if let Some((merged, method)) = merged {
-                value["merge_oid"] = json!(merged);
-                value["merge_method"] = json!(method);
+            let path_approvals = if merged.is_none() {
+                match path_approvals::preview(&store, &id, repo, &diff).await {
+                    Ok(v) => Some(v),
+                    Err(err) => return store_error(err),
+                }
             } else {
-                value["path_approvals"] =
-                    match path_approvals::preview(&store, &id, repo, &diff).await {
-                        Ok(v) => v,
-                        Err(err) => return store_error(err),
-                    };
-            }
-            Json(value).into_response()
+                None
+            };
+            let (merge_oid, merge_method) = merged.unzip();
+            Json(openapi::PullDiff {
+                diff,
+                path_approvals,
+                merge_oid,
+                merge_method,
+            })
+            .into_response()
         }
         Ok(Err(error)) => git_edit_error(error),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct CreateReviewRequest {
     #[serde(default)]
     expected_revision: i64,
     source_oid: String,
     target_oid: String,
+    #[schema(pattern = "^(approve|request_changes|comment)$")]
     decision: String,
     #[serde(default)]
     body: String,
     anchor: Option<jewel_store::ReviewAnchor>,
 }
 
+/// Review both exact commits and the current revision as a human. Anchors require a nonempty comment.
+#[utoipa::path(post, path = "/api/v1/pull-requests/{id}/reviews", tag = "Pull requests", request_body = CreateReviewRequest,
+    responses((status = 201, body = jewel_store::ReviewRecord), (status = 409, description = "Pull request or commit changed"), (status = 422, description = "Invalid anchor")))]
 async fn create_review(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -3301,7 +3372,7 @@ async fn pull_request_heads(
     Ok((pr, path, source, target))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(default, deny_unknown_fields)]
 struct MergeRequest {
     expected_revision: i64,
@@ -3310,6 +3381,10 @@ struct MergeRequest {
     target_oid: Option<String>,
 }
 
+/// Merge a reviewed pull request. Squash and rebase require a human, both commit IDs and a local non-agent source.
+#[utoipa::path(post, path = "/api/v1/pull-requests/{id}/merge", tag = "Pull requests", request_body = MergeRequest,
+    responses((status = 200, body = jewel_store::PullRequestRecord), (status = 409, description = "Stale revision, conflict or missing approval. Imported pull requests return an empty body.", body = openapi::MergeConflict),
+        (status = 507, description = "git_storage_full")))]
 async fn merge_pull_request(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -3354,12 +3429,14 @@ async fn merge_pull_request(
     }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct RunOptions {
     tester_harness: Option<String>,
 }
 
+/// Create another run for a task. Dispatch is separate.
+#[utoipa::path(post, path = "/api/v1/tasks/{id}/runs", tag = "Tasks", request_body = RunOptions, responses((status = 201, body = jewel_store::RunRecord)))]
 async fn create_run(
     State(store): State<Store>,
     Path(task_id): Path<String>,
@@ -3411,6 +3488,8 @@ async fn run_children(State(store): State<Store>, Path(id): Path<String>) -> imp
     }
 }
 
+/// List visible runs.
+#[utoipa::path(get, path = "/api/v1/runs", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::RunRecord>)))]
 async fn list_runs(State(store): State<Store>, auth: server_access::Session) -> impl IntoResponse {
     match store.visible_runs(server_access::member(&auth)).await {
         Ok(runs) => (StatusCode::OK, Json(json!({"items": runs}))).into_response(),
@@ -3418,6 +3497,8 @@ async fn list_runs(State(store): State<Store>, auth: server_access::Session) -> 
     }
 }
 
+/// Read a run with state-dependent controls for the caller.
+#[utoipa::path(get, path = "/api/v1/runs/{id}", tag = "Tasks", responses((status = 200, body = openapi::RunDetail)))]
 async fn get_run(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -3425,17 +3506,17 @@ async fn get_run(
 ) -> impl IntoResponse {
     match store.run(&id).await {
         Ok(run) => {
-            let mut detail = json!(run);
             let allowed = match server_access::member(&auth) {
                 Some(user) => store.check_dispatch_owner(&id, &user.user.id).await.is_ok(),
                 None => true,
             };
             let control = allowed && store.run_allows_control(&run).await.unwrap_or(false);
-            detail["can_control"] = json!(control);
+            let mut takeover_preview = None;
+            let mut guidance = None;
             if control && auth.is_some() && run.state != "Created" {
                 match store.takeover_preview(&id).await {
                     Ok(Some(preview)) if preview.state == run.state => {
-                        detail["takeover_preview"] = json!(preview)
+                        takeover_preview = Some(preview)
                     }
                     Ok(_) => (),
                     Err(error) => return store_error(error),
@@ -3444,17 +3525,28 @@ async fn get_run(
             if control && auth.is_some() && run.state == "Working" {
                 match store.guidance_targets(&id).await {
                     Ok(targets) if !targets.is_empty() => {
-                        detail["guidance"] = json!({"attempt": targets[0].0, "roles": targets.iter().map(|t|&t.1).collect::<Vec<_>>()});
+                        guidance = Some(openapi::GuidanceTargets {
+                            attempt: targets[0].0.clone(),
+                            roles: targets.into_iter().map(|(_, role)| role).collect(),
+                        });
                     }
                     Ok(_) => (),
                     Err(error) => return store_error(error),
                 }
             }
-            if run.state == "Paused" {
-                detail["can_resume"] =
-                    json!(control && store.can_resume_run(&id).await.unwrap_or(false));
-            }
-            Json(detail).into_response()
+            let can_resume = if run.state == "Paused" {
+                Some(control && store.can_resume_run(&id).await.unwrap_or(false))
+            } else {
+                None
+            };
+            Json(openapi::RunDetail {
+                run,
+                can_control: control,
+                can_resume,
+                takeover_preview,
+                guidance,
+            })
+            .into_response()
         }
         Err(error) => store_error(error),
     }
@@ -5871,7 +5963,10 @@ fn store_error(error: StoreError) -> Response {
         StoreError::MergeConflict(paths) => {
             return (
                 StatusCode::CONFLICT,
-                Json(json!({"error":"merge conflict", "paths":paths})),
+                Json(openapi::MergeConflict {
+                    error: "merge conflict",
+                    paths: Some(paths),
+                }),
             )
                 .into_response();
         }

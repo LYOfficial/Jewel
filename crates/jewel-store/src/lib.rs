@@ -39,11 +39,13 @@ pub use guidance::Guidance;
 pub use handoff::{PendingHandoff, WorkspaceReturn};
 pub mod imports;
 mod issues;
-pub use issues::{IssueLink, IssuePin, IssueQuery};
+pub use issues::{IssueLink, IssuePage, IssuePin, IssueQuery};
 mod job_control;
 mod job_history;
 mod job_retention;
-pub use agents::{AgentClaim, PublicationIntent, PublicationSnapshot, RunChecks, TakeoverPreview};
+pub use agents::{
+    AgentClaim, PublicationIntent, PublicationSnapshot, PullPublication, RunChecks, TakeoverPreview,
+};
 pub use git_access::{GitKey, VisibleRepository};
 pub use job_control::{JobAction, JobVersion, RetryGroup};
 pub use job_history::{JobHistory, JobQuery};
@@ -127,7 +129,7 @@ pub enum StoreError {
     RebaseUnavailable,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct RepositoryRecord {
     pub id: String,
     pub owner: String,
@@ -137,7 +139,7 @@ pub struct RepositoryRecord {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct UserRecord {
     pub id: String,
     pub username: String,
@@ -146,14 +148,14 @@ pub struct UserRecord {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct AuthUserRecord {
     pub user: UserRecord,
     pub is_superadmin: bool,
     pub must_change_password: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct OrganizationRecord {
     pub id: String,
     pub name: String,
@@ -161,7 +163,7 @@ pub struct OrganizationRecord {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct TaskRecord {
     pub id: String,
     pub repository_id: String,
@@ -175,10 +177,11 @@ pub struct TaskRecord {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct RunRecord {
     pub id: String,
     pub task_id: String,
+    #[schema(value_type = jewel_core::RunState)]
     pub state: String,
     pub rework_count: i64,
     pub created_at: String,
@@ -209,7 +212,7 @@ pub struct RunTakeoverRecord {
     pub workspace_attempt: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct PullRequestRecord {
     #[sqlx(flatten)]
     #[serde(flatten)]
@@ -228,7 +231,7 @@ pub struct PullRequestRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct IssueRecord {
     #[sqlx(flatten)]
     #[serde(flatten)]
@@ -251,7 +254,7 @@ pub struct IssueRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct IssueCommentRecord {
     #[sqlx(flatten)]
     #[serde(flatten)]
@@ -263,15 +266,17 @@ pub struct IssueCommentRecord {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewAnchor {
     pub path: String,
+    /// `source` or `target`.
     pub side: String,
+    #[schema(minimum = 1)]
     pub line: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ReviewRecord {
     pub id: String,
     pub pull_request_id: String,
@@ -283,6 +288,7 @@ pub struct ReviewRecord {
     pub source_oid: Option<String>,
     pub target_oid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<ReviewAnchor>)]
     pub anchor: Option<sqlx::types::Json<ReviewAnchor>>,
 }
 
@@ -7042,7 +7048,11 @@ mod tests {
         let review = store.claim_review().await?.unwrap();
         assert!(store.claim_review().await?.is_none());
         assert_eq!(
-            store.pull_publication(&review.pr_id).await?.unwrap()["source_oid"],
+            store
+                .pull_publication(&review.pr_id)
+                .await?
+                .unwrap()
+                .source_oid,
             "first"
         );
         let verdict = serde_json::json!({"verdict":"request_changes","findings":[{"message":"missing tests"}],"confidence":0.9});
@@ -7074,7 +7084,11 @@ mod tests {
         let next = store.claim_review().await?.unwrap();
         assert_eq!(review.pr_id, next.pr_id);
         assert_eq!(
-            store.pull_publication(&next.pr_id).await?.unwrap()["source_oid"],
+            store
+                .pull_publication(&next.pr_id)
+                .await?
+                .unwrap()
+                .source_oid,
             "second"
         );
         assert!(store.pending_publications(true).await?.is_empty());
@@ -7848,8 +7862,8 @@ mod tests {
                 .fetch_one(store.pool())
                 .await?;
         assert_eq!(
-            store.pull_publication(&pr).await?,
-            Some(serde_json::json!({"run_id":"first","source_oid":"one","checkpoint":"snapshot"}))
+            serde_json::json!(store.pull_publication(&pr).await?),
+            serde_json::json!({"run_id":"first","source_oid":"one","checkpoint":"snapshot"})
         );
         assert!(store.pull_publication("unrelated").await?.is_none());
         store

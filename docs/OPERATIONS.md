@@ -1058,6 +1058,16 @@ manual failures. The visible pool refreshes every 30 seconds, or every five
 seconds during a visible node upload. Audit entries
 are retained separately.
 
+For a failed login, use the last completed stage in **Check history**:
+`probe_connection` covers address lookup and TCP connection (and older,
+unclassified SSH failures). `probe_handshake` means the port responded but SSH
+negotiation failed. `probe_login_incomplete` means no conclusive login result
+was received; check the host's SSH logs before replacing keys. With
+`probe_node_channel`, login succeeded but opening the session or sending the
+node command failed. Check SSH session limits and command permissions. Timeouts,
+changed host keys and explicit credential failures have separate diagnostics.
+These codes do not include remote error messages or credentials.
+
 The server card shows the last successful sample and its time, including
 when a later check failed. **Node disk** measures the filesystem containing
 the node state directory, before workspace cleanup. The bar represents

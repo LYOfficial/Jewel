@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Periodic checks and operator-triggered checks share a per-host exclusion guard.
 use super::*;
-use jewel_ssh::SshClientError;
+use jewel_ssh::{ConnectStage, SshClientError};
 use jewel_store::ProbeFailure;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Mutex, time::Instant};
@@ -352,9 +352,26 @@ async fn scheduled_probe_retries_a_dropped_banner_but_not_credentials_or_identit
     use std::sync::Arc;
     use tokio::io::AsyncReadExt;
 
-    struct Host;
+    enum Host {
+        Interrupt,
+        Reject,
+        Accept,
+    }
     impl server::Handler for Host {
         type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: server::VerifiedPublicKey<'_>,
+        ) -> Result<server::Auth, Self::Error> {
+            match self {
+                Self::Interrupt => Err(russh::Error::Disconnect),
+                Self::Reject => Ok(server::Auth::reject()),
+                // Authentication succeeds but the default handler denies channels.
+                Self::Accept => Ok(server::Auth::Accept),
+            }
+        }
     }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -378,9 +395,15 @@ async fn scheduled_probe_retries_a_dropped_banner_but_not_credentials_or_identit
             stream.read_exact(&mut id).await.unwrap();
             assert_eq!(&id, b"SSH-");
         }
-        for _ in 0..2 {
+        for host in [
+            Host::Accept,
+            Host::Accept,
+            Host::Interrupt,
+            Host::Reject,
+            Host::Accept,
+        ] {
             let (stream, _) = listener.accept().await.unwrap();
-            let (handle, session) = server::start_stream(config.clone(), stream, Host)
+            let (handle, session) = server::start_stream(config.clone(), stream, host)
                 .await
                 .unwrap();
             let _ = session.await;
@@ -396,7 +419,7 @@ async fn scheduled_probe_retries_a_dropped_banner_but_not_credentials_or_identit
         for scheduled in [false, true] {
             assert!(matches!(
                 measure(options.clone(), "worker", scheduled).await,
-                Err(ProbeFailure::Connection)
+                Err(ProbeFailure::Handshake)
             ));
         }
         // Reaching the credential loader requires a successful, pinned handshake.
@@ -404,17 +427,41 @@ async fn scheduled_probe_retries_a_dropped_banner_but_not_credentials_or_identit
             measure(options.clone(), "worker", true).await,
             Err(ProbeFailure::Credentials)
         ));
-        options.server.host_key_fingerprint = "SHA256:wrong".into();
+        let mut wrong = options.clone();
+        wrong.server.host_key_fingerprint = "SHA256:wrong".into();
         assert!(matches!(
-            measure(options, "worker", true).await,
+            measure(wrong, "worker", true).await,
             Err(ProbeFailure::Identity)
         ));
+        options = SshConnectOptions::managed(
+            options.server,
+            vec![],
+            Arc::new(|| Ok(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap())),
+        );
+        assert!(matches!(
+            measure(options.clone(), "worker", true).await,
+            Err(ProbeFailure::LoginIncomplete)
+        ));
+        assert!(matches!(
+            measure(options.clone(), "worker", true).await,
+            Err(ProbeFailure::Credentials)
+        ));
+        assert!(matches!(
+            measure(options.clone(), "worker", false).await,
+            Err(ProbeFailure::NodeChannel)
+        ));
+        options
     };
-    timeout(Duration::from_secs(10), async {
+    let (_, options) = timeout(Duration::from_secs(10), async {
         tokio::join!(peer, client)
     })
     .await
     .unwrap();
+    drop(listener);
+    assert!(matches!(
+        measure(options, "worker", true).await,
+        Err(ProbeFailure::Connection)
+    ));
 }
 
 async fn measure(
@@ -424,22 +471,21 @@ async fn measure(
 ) -> Result<(Value, Value), ProbeFailure> {
     let budget = ProbeBudget::start();
     let mut session = budget
-        .required(async {
-            if scheduled {
-                NodeSession::connect_scheduled_probe(options).await
-            } else {
-                NodeSession::connect(options).await
-            }
-        })
+        .required(NodeSession::connect_probe(options, scheduled))
         .await?
-        .map_err(|e| match e {
+        .map_err(|(stage, e)| match e {
             SshClientError::FingerprintMismatch { .. } => ProbeFailure::Identity,
             SshClientError::Key(_)
             | SshClientError::Authentication
             | SshClientError::PublicKeyRejected
             | SshClientError::Decryption => ProbeFailure::Credentials,
             SshClientError::Timeout => ProbeFailure::Timeout,
-            _ => ProbeFailure::Connection,
+            _ => match stage {
+                ConnectStage::Connect => ProbeFailure::Connection,
+                ConnectStage::Handshake => ProbeFailure::Handshake,
+                ConnectStage::Login => ProbeFailure::LoginIncomplete,
+                ConnectStage::NodeChannel => ProbeFailure::NodeChannel,
+            },
         })?;
     let worker = matches!(role, "worker" | "trusted");
     let result = capabilities(&mut session, worker, budget).await;

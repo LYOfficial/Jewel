@@ -294,17 +294,30 @@ pub struct NodeSession {
     forward: Forward,
 }
 
+/// Where a probe stopped, without any address, key or remote error text.
+#[derive(Clone, Copy, Debug)]
+pub enum ConnectStage {
+    Connect,
+    Handshake,
+    Login,
+    NodeChannel,
+}
+
 impl NodeSession {
     pub async fn connect(options: SshConnectOptions) -> Result<Self, SshClientError> {
-        Self::open(options, Transport::Short).await
+        Self::open(options, Transport::Short, &mut ConnectStage::Connect).await
     }
 
     /// Periodic checks may retry one lost handshake. The caller bounds the
     /// whole probe, including both attempts and the capability request.
-    pub async fn connect_scheduled_probe(
+    pub async fn connect_probe(
         options: SshConnectOptions,
-    ) -> Result<Self, SshClientError> {
-        Self::open(options, Transport::ScheduledProbe).await
+        scheduled: bool,
+    ) -> Result<Self, (ConnectStage, SshClientError)> {
+        let mut stage = ConnectStage::Connect;
+        Self::open(options, Transport::Probe { scheduled }, &mut stage)
+            .await
+            .map_err(|error| (stage, error))
     }
 
     /// A deployment can remain silent for longer than the handshake timeout.
@@ -312,7 +325,7 @@ impl NodeSession {
     pub async fn connect_deployment(options: SshConnectOptions) -> Result<Self, SshClientError> {
         tokio::time::timeout(
             options.connect_timeout,
-            Self::open(options, Transport::Persistent),
+            Self::open(options, Transport::Persistent, &mut ConnectStage::Connect),
         )
         .await
         .map_err(|_| SshClientError::Timeout)?
@@ -321,8 +334,10 @@ impl NodeSession {
     async fn open(
         options: SshConnectOptions,
         transport: Transport,
+        stage: &mut ConnectStage,
     ) -> Result<Self, SshClientError> {
-        let (session, forward) = authenticate(options, transport).await?;
+        let (session, forward) = authenticate_at(options, transport, stage).await?;
+        *stage = ConnectStage::NodeChannel;
         let channel = session.channel_open_session().await?;
         channel.exec(true, b"~/.jewel/bin/jewel-node").await?;
         Ok(Self {
@@ -395,11 +410,16 @@ async fn connect_transport(
     config: Arc<client::Config>,
     address: (&str, u16),
     handler: ClientHandler,
+    stage: &mut ConnectStage,
 ) -> Result<client::Handle<ClientHandler>, russh::Error> {
+    *stage = ConnectStage::Connect;
+    let socket = tokio::net::TcpStream::connect(address).await?;
+    *stage = ConnectStage::Handshake;
+    if config.nodelay {
+        let _ = socket.set_nodelay(true);
+    }
     #[cfg(target_os = "linux")]
     if config.nodelay {
-        let socket = tokio::net::TcpStream::connect(address).await?;
-        let _ = socket.set_nodelay(true);
         let (reader, writer) = socket.into_split();
         let stream = tokio::io::join(
             ForwardReader {
@@ -410,12 +430,12 @@ async fn connect_transport(
         );
         return client::connect_stream(config, stream, handler).await;
     }
-    client::connect(config, address, handler).await
+    client::connect_stream(config, socket, handler).await
 }
 
 enum Transport {
     Short,
-    ScheduledProbe,
+    Probe { scheduled: bool },
     Persistent,
     Installer,
 }
@@ -443,6 +463,14 @@ async fn authenticate(
     options: SshConnectOptions,
     transport: Transport,
 ) -> Result<(client::Handle<ClientHandler>, Forward), SshClientError> {
+    authenticate_at(options, transport, &mut ConnectStage::Connect).await
+}
+
+async fn authenticate_at(
+    options: SshConnectOptions,
+    transport: Transport,
+    stage: &mut ConnectStage,
+) -> Result<(client::Handle<ClientHandler>, Forward), SshClientError> {
     options.server.validate()?;
     let expected_fingerprint = normalize_fingerprint(&options.server.host_key_fingerprint);
     let forward = Arc::new(Mutex::new(None));
@@ -463,7 +491,7 @@ async fn authenticate(
         ..Default::default()
     });
     let address = (options.server.host.as_str(), options.server.port);
-    let mut retry = matches!(transport, Transport::ScheduledProbe);
+    let mut retry = matches!(transport, Transport::Probe { scheduled: true });
     let mut session = loop {
         let observed_fingerprint = Arc::new(Mutex::new(None));
         let handler = ClientHandler {
@@ -473,7 +501,7 @@ async fn authenticate(
         };
         let result = tokio::time::timeout(
             options.connect_timeout,
-            connect_transport(config.clone(), address, handler),
+            connect_transport(config.clone(), address, handler, stage),
         )
         .await;
         let (error, transient) = match result {
@@ -504,6 +532,7 @@ async fn authenticate(
         retry = false;
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
+    *stage = ConnectStage::Login;
     let user = options.server.user;
     match options.credential {
         Credential::Password(password) => {
@@ -522,10 +551,23 @@ async fn authenticate(
                 Credential::Key(key) => key,
                 Credential::Password(_) => unreachable!(),
             };
-            let hash = session.best_supported_rsa_hash().await?.flatten();
+            // Waiting for server-sig-algs can cost a second on older peers.
+            // Managed Ed25519 keys never negotiate an RSA signature hash.
+            let hash = if matches!(key.algorithm(), keys::Algorithm::Rsa { .. }) {
+                session.best_supported_rsa_hash().await?.flatten()
+            } else {
+                None
+            };
             let result = session
                 .authenticate_publickey(user, keys::PrivateKeyWithHashAlg::new(key, hash))
                 .await?;
+            // An empty method list can mean the peer disconnected before
+            // replying. Do not diagnose that as a rejected credential.
+            if matches!(transport, Transport::Probe { .. })
+                && matches!(&result, client::AuthResult::Failure { remaining_methods, partial_success: false } if remaining_methods.is_empty())
+            {
+                return Err(SshClientError::ChannelClosed);
+            }
             check_public_key(result)?;
         }
     }

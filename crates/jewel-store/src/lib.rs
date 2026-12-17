@@ -2521,6 +2521,14 @@ impl Store {
         Self::check_isolation_in(&mut *self.pool.acquire().await?, input).await
     }
 
+    /// Revalidate the requesting administrator after an external read.
+    pub async fn check_admin_session(&self, session: &str) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        admin_session(&mut tx, session).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn check_server_identity(
         &self,
         session: &str,
@@ -5038,6 +5046,7 @@ mod tests {
             .await?
             .items
             .is_empty());
+        with_request_actor("owner".into(), store.check_admin_session(&session)).await?;
         for (actor, change) in [
             ("other", "SELECT 1"),
             ("owner", "UPDATE users SET is_superadmin=0 WHERE id='owner'"),
@@ -5047,6 +5056,7 @@ mod tests {
         ] {
             sqlx::raw_sql(change).execute(store.pool()).await?;
             assert!(matches!(with_request_actor(actor.into(), audit()).await, Err(StoreError::Forbidden)));
+            assert!(matches!(with_request_actor(actor.into(), store.check_admin_session(&session)).await, Err(StoreError::Forbidden)));
             assert!(matches!(with_request_actor(actor.into(), store.admin_usage(&session)).await, Err(StoreError::Forbidden)));
             assert!(matches!(with_request_actor(actor.into(), store.gateway_budget(&session,"model")).await, Err(StoreError::Forbidden)));
             assert!(matches!(with_request_actor(actor.into(), store.admit_model_probe(&session,"model")).await, Err(StoreError::Forbidden)));

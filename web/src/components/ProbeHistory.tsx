@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useCallback, useEffect, useState } from "react";
-import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
+import { ApiError, asError, parseDate, useFeedback, useLanguage } from "../i18n";
 import { useRefresh } from "./Inbox";
 import type { Api, Server } from "./JewelApp";
 import { Chip } from "./RunShared";
 import { NodeDisk, type DiskSample } from "./NodeDisk";
 import { sshFingerprint } from "./sshFingerprint";
+import { count, validDisk } from "./serverRead";
 
 type Sample = DiskSample & {
   id: number;
@@ -17,6 +18,31 @@ type Sample = DiskSample & {
   bytes_per_second: number | null;
 };
 type History = { items: Sample[]; interval_seconds: number };
+
+function validHistory(data: History) {
+  return (
+    count(data?.interval_seconds) &&
+    data.interval_seconds <= 0xffffffff &&
+    Array.isArray(data.items) &&
+    data.items.length <= 96 &&
+    data.items.every(
+      (s, index, rows) =>
+        count(s?.id) &&
+        s.id > 0 &&
+        (!index || s.id < rows[index - 1].id) &&
+        typeof s.checked_at === "string" &&
+        Number.isFinite(parseDate(s.checked_at).getTime()) &&
+        typeof s.automatic === "boolean" &&
+        (s.status === "ready"
+          ? s.error === null
+          : ["degraded", "pending", "offline"].includes(s.status) && typeof s.error === "string" && !!s.error) &&
+        (s.rtt_us === null || count(s.rtt_us)) &&
+        (s.bytes_per_second === null || count(s.bytes_per_second)) &&
+        s.reserve_bytes === undefined &&
+        validDisk(s),
+    )
+  );
+}
 
 type Rotation = { phase: "ready" | "staging" | "retiring" | "completed"; previous: string; next: string | null };
 
@@ -272,16 +298,20 @@ export function ServerStorage({
   id,
   admin,
   probe,
-  updateServers,
+  servers,
+  refreshServers,
 }: {
   api: Api;
   id: string;
   admin: boolean;
   probe: (id: string) => Promise<unknown>;
-  updateServers: (servers: Server[]) => void;
+  servers: Server[];
+  refreshServers: (signal: AbortSignal) => Promise<void>;
 }) {
   const { tr, term, time } = useLanguage();
-  const [server, setServer] = useState<Server | null>();
+  const [loaded, setLoaded] = useState(false);
+  const host = servers.find((s) => s.id === id);
+  const server = host && (admin || host.permissions?.operate || host.permissions?.manage) ? host : null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
   const [checkError, setCheckError] = useFeedback();
@@ -292,24 +322,21 @@ export function ServerStorage({
     if (busy) return;
     // Inbox updates can arrive long after bootstrap, even for a newly granted host.
     const controller = new AbortController();
-    api<{ items: Server[] }>("/api/v1/servers", {
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
-    })
-      .then(({ items }) => {
-        if (controller.signal.aborted) return;
-        updateServers(items);
-        const host = items.find((s) => s.id === id);
-        setServer(host && (admin || host.permissions?.operate || host.permissions?.manage) ? host : null);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+    refreshServers(signal)
+      .then(() => {
+        if (signal.aborted) return;
+        setLoaded(true);
         setError("");
       })
-      .catch((reason) => {
+      .catch(() => {
         if (!controller.signal.aborted) {
-          setServer(undefined);
-          setError(asError(reason));
+          setLoaded(false);
+          setError("couldNotLoadDataTryAgain");
         }
       });
     return () => controller.abort();
-  }, [api, id, admin, busy, revision, setError, updateServers]);
+  }, [id, busy, revision, setError, refreshServers]);
 
   async function check() {
     setBusy(true);
@@ -336,10 +363,10 @@ export function ServerStorage({
       </div>
       {error ? (
         <p role="alert">{error}</p>
-      ) : server === null ? (
-        <p role="alert">{tr("inboxExpired")}</p>
-      ) : !server ? (
+      ) : !loaded ? (
         <p role="status">{tr("loadingDetails")}</p>
+      ) : !server ? (
+        <p role="alert">{tr("inboxExpired")}</p>
       ) : (
         <div className="j-card min-w-0 space-y-4 p-4">
           <div className="flex flex-wrap items-center gap-2">
@@ -382,29 +409,47 @@ export function ServerStorage({
 export function ProbeHistory({ api, server }: { api: Api; server: { id: string } }) {
   const { tr, term, time, diagnostic, locale } = useLanguage();
   const [history, setHistory] = useState<History>();
-  const [error, setError] = useFeedback();
+  const [failed, setFailed] = useState(false);
+  const [revision, retry] = useState(0);
   const [all, setAll] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
-    api<History>(`/api/v1/servers/${encodeURIComponent(server.id)}/probe-history`, {
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
-    })
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+    api<History>(`/api/v1/servers/${encodeURIComponent(server.id)}/probe-history`, { signal })
       .then((data) => {
-        if (!controller.signal.aborted) {
-          setHistory(data);
-          setError("");
-        }
+        signal.throwIfAborted();
+        if (!validHistory(data)) throw new Error();
+        setHistory(data);
+        setFailed(false);
       })
-      .catch((reason) => {
+      .catch(() => {
         if (!controller.signal.aborted) {
           setHistory(undefined);
-          setError(asError(reason));
+          setFailed(true);
+          setAll(false);
         }
       });
     return () => controller.abort();
-  }, [api, server, setError]);
-  if (error) return <p role="alert">{error}</p>;
-  if (!history) return <p>{tr("loadingHistory")}</p>;
+  }, [api, server, revision]);
+  if (failed)
+    return (
+      <section className="space-y-2 border-t border-[var(--line)] pt-3" aria-label={tr("probeHistory")}>
+        <h3 className="font-semibold">{tr("probeHistory")}</h3>
+        <p role="alert" className="text-[var(--bad)]">
+          {tr("couldNotLoadDataTryAgain")}
+        </p>
+        <button
+          className="j-btn j-btn-sm max-sm:min-h-11"
+          onClick={() => {
+            setFailed(false);
+            retry((n) => n + 1);
+          }}
+        >
+          {tr("retry")}
+        </button>
+      </section>
+    );
+  if (!history) return <p role="status">{tr("loadingHistory")}</p>;
   const { items, interval_seconds } = history;
   const count = items.filter((sample) => sample.status === "ready").length;
   const peak = Math.max(1, ...items.map((sample) => sample.rtt_us ?? 0));

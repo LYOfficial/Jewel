@@ -2,10 +2,14 @@
 //! Measure the volume holding SQLite, independently of the SSH server pool.
 use super::*;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = DataVolume)]
 pub(super) struct Sample {
+    #[schema(required = true)]
     disk_available_bytes: Option<u64>,
+    #[schema(required = true)]
     disk_total_bytes: Option<u64>,
+    #[schema(minimum = 1048576)]
     reserve_bytes: u64,
 }
 
@@ -99,11 +103,21 @@ pub(super) fn journal(repo: &FsPath) -> Result<(), StoreError> {
     publish(repo).map_err(|_| StoreError::GitStorageFull)
 }
 
-pub(super) async fn report(auth: server_access::Session) -> Response {
-    if !schedules::authorized(&auth) {
-        return store_error(StoreError::Forbidden);
-    }
-    ([(header::CACHE_CONTROL, "no-store")], Json(sample())).into_response()
+/// Human superadmin only. A failed measurement returns null capacities, never a host path.
+#[utoipa::path(get, path = "/api/v1/admin/storage", operation_id = "admin_storage", tag = "Administration",
+    responses((status = 200, body = Sample)))]
+pub(super) async fn report(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let token = server_access::admin(&auth, &headers)?;
+    let volume = sample();
+    store
+        .check_admin_session(token)
+        .await
+        .map_err(store_error)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(volume)).into_response())
 }
 
 #[cfg(test)]

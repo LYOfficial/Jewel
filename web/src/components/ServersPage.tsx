@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { lazy, useLayoutEffect, useRef, useState } from "react";
+import { lazy, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ApiError, asError, useErrorText, useFeedback, useLanguage } from "../i18n";
 import { agentWorker, CreateDialog, jobWorker } from "./JewelApp";
@@ -22,15 +22,50 @@ export default function ServersPage({
   onAdd,
   onProbe,
   refresh,
+  transferring,
+  refreshServers,
 }: {
   api: Api;
   data: DataState;
   onAdd: () => void;
   onProbe: (id: string, action: ProbeAction) => Promise<Probe>;
   refresh: () => Promise<void>;
+  transferring: boolean;
+  refreshServers: (signal: AbortSignal) => Promise<void>;
 }) {
   const { tr } = useLanguage();
   const [removed, setRemoved] = useState("");
+  const [failed, setFailed] = useState(false);
+  const retry = useRef<() => void>(() => {});
+  const servers = data.servers;
+  useEffect(() => setFailed(false), [servers]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const uploading = transferring || servers.some((s) => s.node_upload);
+    let pending = false;
+    async function read() {
+      if (pending || document.hidden) return;
+      pending = true;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+      try {
+        await refreshServers(signal);
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      } finally {
+        pending = false;
+      }
+    }
+    const timer = window.setInterval(read, uploading ? 5000 : 30000);
+    window.addEventListener("online", read);
+    document.addEventListener("visibilitychange", read);
+    retry.current = read;
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      window.removeEventListener("online", read);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [servers, transferring, refreshServers]);
   return (
     <>
       <PageHead
@@ -50,6 +85,14 @@ export default function ServersPage({
           )
         }
       />
+      {failed && (
+        <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-[var(--bad)]">
+          {tr("serverRefreshFailed")}
+          <button className="j-btn j-btn-sm max-sm:min-h-11" onClick={() => retry.current()}>
+            {tr("retry")}
+          </button>
+        </div>
+      )}
       {removed && !data.servers.some((server) => server.name === removed) && (
         <p className="mb-3 text-sm text-[var(--ok)]" role="status">
           {tr("offboardDone", removed)}
@@ -68,7 +111,7 @@ export default function ServersPage({
                 if (done) setRemoved(server.name);
                 void refresh();
               }}
-              key={server.id}
+              key={`${server.id}:${!!data.identity?.is_superadmin}:${!!server.permissions?.manage}:${!!server.permissions?.operate}`}
             />
           ))
         ) : (
@@ -450,7 +493,7 @@ function ServerCard({
       <div className="grid grid-cols-2 gap-2 [&_.j-btn]:h-auto [&_.j-btn]:min-h-8 [&_.j-btn]:whitespace-normal [&_.j-btn]:py-1 max-[620px]:[&_.j-btn]:min-h-11">
         <button
           className="j-btn j-btn-sm"
-          disabled={busy === "offboard"}
+          disabled={busy === "offboard" || busy === "key"}
           aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}
         >

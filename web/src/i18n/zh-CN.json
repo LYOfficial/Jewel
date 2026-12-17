@@ -989,6 +989,7 @@
   "nodeNotDetected": "未检测到",
   "lastSuccessfulProbe": "上次探测成功：{0}",
   "probeHistory": "探测历史",
+  "serverRefreshFailed": "服务器列表刷新失败，当前显示上次读取的状态。",
   "automaticProbe": "自动探测",
   "manualProbe": "手动探测",
   "probeInterval": "自动探测间隔：{0} 秒",

@@ -26,7 +26,7 @@ The Forge subset covers password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
 server listing, SSH identity discovery, registration, settings, permissions,
 probes and history, node installation and updates, managed key rotation,
-offboarding, the Docker action envelope, code browsing and
+offboarding, control-plane storage, the Docker action envelope, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
@@ -217,7 +217,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/auth/change-password` | `{username,password}` with current session. Members retain their username. On success, other sessions are revoked. Password work at capacity: 429 and `Retry-After`. |
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Available during initial password rotation. |
 | POST | `/api/v1/admin/members` | Superadmin session: `{username}` creates a personal login. Returns 201 `{user,initial_password}` once, with `Cache-Control: no-store`. Occupied namespace: 409. |
-| GET | `/api/v1/admin/storage` | Human superadmin session only, `no-store`. Current data volume: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are `null`; no host path is returned. |
+| GET | `/api/v1/admin/storage` | Human superadmin session only, rechecked after measurement, `no-store`. All three fields are required: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are both `null`; the reserve is a positive whole number of MiB expressed in bytes. No host path is returned. |
 | POST | `/api/v1/audit` | Append a `client.submitted` event; the supplied JSON is nested under `payload` |
 | POST | `/api/v1/admin/audit/search` | Human superadmin session: `{q?,before?}` → `{items,next}`. Metadata only, newest first, at most 25 records. |
 | GET | `/api/v1/admin/usage` | Human superadmin session: `{days,repositories,models}`. Current UTC day and 29 previous days of model gateway usage. |

@@ -720,6 +720,15 @@ def exercise(spec, directory, admin, extra_secrets):
     api('admin/audit/search', {}, alice, 403)
     for token, status in ((None, 401), (alice, 403), (fixture['STATIC'], 403)):
         api('admin/usage', token=token, status=status)
+        call('admin/storage', token=token, status=status)
+    volume = call('admin/storage')
+    assert volume.keys() == {'reserve_bytes', 'disk_available_bytes', 'disk_total_bytes'}
+    assert volume['reserve_bytes'] == 1 << 30 and 0 <= volume['disk_available_bytes'] <= volume['disk_total_bytes']
+    storage = root.evolve(schema=spec['components']['schemas']['DataVolume'])
+    assert storage.is_valid(dict(volume, disk_available_bytes=None, disk_total_bytes=None))
+    assert not storage.is_valid(dict(volume, reserve_bytes=0))
+    for key in volume:
+        assert not storage.is_valid({k: v for k, v in volume.items() if k != key})
     empty = call('admin/usage')
     assert len(empty['days']) == 30 and not any(day['requests'] for day in empty['days'])
     assert not empty['models'] and not empty['repositories']

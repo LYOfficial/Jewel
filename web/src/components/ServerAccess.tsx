@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { useRefresh } from "./Inbox";
 import { NodeDisk, type DiskSample } from "./NodeDisk";
+import { count, validDisk } from "./serverRead";
 
 type Api = <T>(url: string, init?: RequestInit) => Promise<T>;
 type User = { id: string; username: string };
@@ -32,14 +33,25 @@ export function DataDisk({ api }: { api: Api }) {
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
     void api<DataVolume>("/api/v1/admin/storage", { signal })
       .then((next) => {
-        if (controller.signal.aborted) return;
+        signal.throwIfAborted();
+        if (
+          !validDisk(next) ||
+          !count(next.reserve_bytes) ||
+          next.reserve_bytes < 2 ** 20 ||
+          next.reserve_bytes % 2 ** 20 !== 0 ||
+          next.disk_available_bytes === undefined ||
+          next.disk_total_bytes === undefined ||
+          (next.disk_available_bytes === null) !== (next.disk_total_bytes === null)
+        )
+          throw new Error();
         setError("");
-        setSample(next);
+        const { reserve_bytes, disk_available_bytes, disk_total_bytes } = next;
+        setSample({ reserve_bytes, disk_available_bytes, disk_total_bytes });
       })
-      .catch((e) => {
+      .catch(() => {
         if (controller.signal.aborted) return;
         setSample(undefined);
-        setError(asError(e));
+        setError("couldNotLoadDataTryAgain");
       });
     return () => controller.abort();
   }, [api, revision, setError]);

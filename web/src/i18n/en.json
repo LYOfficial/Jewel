@@ -989,6 +989,7 @@
   "nodeNotDetected": "Not detected",
   "lastSuccessfulProbe": "Last successful check: {0}",
   "probeHistory": "Check history",
+  "serverRefreshFailed": "Could not refresh the server list. Showing the last known status.",
   "automaticProbe": "Automatic check",
   "manualProbe": "Manual check",
   "probeInterval": "Automatic check interval: {0} seconds",

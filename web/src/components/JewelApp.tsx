@@ -27,6 +27,7 @@ import {
 } from "react";
 import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
+import { readServers, validProbe, validServers } from "./serverRead";
 import { subscribe, type ReplayState } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
 import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
@@ -3480,6 +3481,9 @@ function Application() {
   const [saving, setSaving] = useState(false);
   const [nodeTransfers, setNodeTransfers] = useState(0);
   const loadVersion = useRef(0);
+  // Bootstrap, the pool and notification deep links share one list. Order
+  // successful reads by request start, even when the user changes pages.
+  const serverReads = useRef({ started: 0, applied: 0 });
   const runVersion = useRef(0);
   const prVersion = useRef(0);
   const [filter, setFilter] = useState("");
@@ -3556,15 +3560,24 @@ function Application() {
   }, []);
   const load = useCallback(async () => {
     const version = ++loadVersion.current;
+    const read = ++serverReads.current.started;
     const session = localStorage.getItem("jewel_token");
     try {
       const snapshot = await api<DataState>("/api/v1/bootstrap", { signal: AbortSignal.timeout(12000) });
       if (version !== loadVersion.current || session !== localStorage.getItem("jewel_token")) return;
-      if (!snapshot.status) {
+      if (!snapshot?.status || !validServers(snapshot.servers)) {
         setApiError("couldNotLoadDataTryAgain");
         return;
       }
-      setData(snapshot);
+      const newerList = serverReads.current.applied > read;
+      if (!newerList) serverReads.current.applied = read;
+      setData((current) =>
+        newerList &&
+        current.identity?.user.id === snapshot.identity?.user.id &&
+        current.identity?.is_superadmin === snapshot.identity?.is_superadmin
+          ? { ...snapshot, servers: current.servers }
+          : snapshot,
+      );
       setMustChangePassword(false);
       setApiError(null);
       if (window.location.hash === "#/login") window.location.hash = "/";
@@ -3598,9 +3611,16 @@ function Application() {
     }
   }, [api]);
 
-  const updateServers = useCallback((servers: Server[]) => {
-    setData((current) => ({ ...current, servers }));
-  }, []);
+  const refreshServers = useCallback(
+    async (signal: AbortSignal) => {
+      const read = ++serverReads.current.started;
+      const servers = await readServers(api, signal);
+      if (signal.aborted || serverReads.current.applied > read) return;
+      serverReads.current.applied = read;
+      setData((current) => ({ ...current, servers }));
+    },
+    [api],
+  );
   const loadRun = useCallback(
     async (id: string, signal?: AbortSignal) => {
       const version = ++runVersion.current;
@@ -3692,33 +3712,6 @@ function Application() {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("jewel_theme", theme);
   }, [theme, loaded, token]);
-  useEffect(() => {
-    if (!token || !data.status || path !== "/servers") return;
-    const controller = new AbortController();
-    const uploading = nodeTransfers > 0 || data.servers.some((s) => s.node_upload);
-    let pending = false;
-    const timer = window.setInterval(
-      async () => {
-        if (document.hidden || pending) return;
-        pending = true;
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
-        try {
-          const { items } = await api<{ items: Server[] }>("/api/v1/servers", { signal });
-          if (!signal.aborted)
-            setData((current) => (current.servers === data.servers ? { ...current, servers: items } : current));
-        } catch (error) {
-          if (!controller.signal.aborted) setApiError(asError(error));
-        } finally {
-          pending = false;
-        }
-      },
-      uploading ? 5000 : 30000,
-    );
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [api, path, token, !!data.status, data.servers, nodeTransfers]);
   useEffect(() => {
     if (token && data.status && path.startsWith("/run/")) {
       void loadPanels().catch(() => {});
@@ -4058,6 +4051,7 @@ function Application() {
       if (
         receipt?.server?.id !== id ||
         receipt.server.status !== "ready" ||
+        !validProbe(receipt) ||
         typeof receipt.node?.version !== "string" ||
         !receipt.node.version.trim() ||
         (typeof action === "object" && receipt.node.arch !== action.arch)
@@ -4208,7 +4202,15 @@ function Application() {
       );
   else if (path === "/servers")
     content = (
-      <ServersPage api={api} data={data} onAdd={() => setModal("server")} onProbe={probeServer} refresh={load} />
+      <ServersPage
+        api={api}
+        data={data}
+        onAdd={() => setModal("server")}
+        onProbe={probeServer}
+        refresh={load}
+        transferring={nodeTransfers > 0}
+        refreshServers={refreshServers}
+      />
     );
   else if (/^\/servers\/[^/]+\/storage$/.test(path))
     content = (
@@ -4217,7 +4219,8 @@ function Application() {
         id={path.split("/")[2]}
         admin={!!data.identity?.is_superadmin}
         probe={probeServer}
-        updateServers={updateServers}
+        servers={data.servers}
+        refreshServers={refreshServers}
       />
     );
   else if (path === "/servers/proxy")

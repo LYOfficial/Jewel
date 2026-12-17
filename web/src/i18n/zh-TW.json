@@ -989,6 +989,7 @@
   "nodeNotDetected": "未偵測到",
   "lastSuccessfulProbe": "上次探測成功：{0}",
   "probeHistory": "探測歷程",
+  "serverRefreshFailed": "伺服器清單重新整理失敗，目前顯示上次讀取的狀態。",
   "automaticProbe": "自動探測",
   "manualProbe": "手動探測",
   "probeInterval": "自動探測間隔：{0} 秒",

@@ -239,7 +239,6 @@ async fn serve() -> Result<()> {
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
         .route("/api/v1/audit", post(audit))
-        .route("/api/v1/admin/storage", get(data_disk::report))
         .route(
             "/api/v1/admin/workflow-values/{scope}",
             get(workflow_values::list).post(workflow_values::write),

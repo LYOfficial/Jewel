@@ -955,9 +955,13 @@ permissions as for rotation, then **Resume server removal** with a fresh
 preview. Check `jewel_servers_revocations_pending` and `server.revoke` audit
 events. Do not restore an old database to resume scheduling on the host.
 
-Removal preserves the server name, host fingerprint, deployment history and
+After removal completes you can **Add server** with the same name and host,
+including for servers removed before this upgrade. While `revoking`, the name
+is still in use. Verify the SSH host fingerprint again. Jewel issues a new
+registration ID and dedicated key; check capabilities and grant access again.
+The original ID retains its name, host fingerprint, deployment history and
 archive receipts. Remote programs, services, files and archives remain on the
-host; plan their cleanup separately. Re-enroll under a new name. A formerly
+host; plan their cleanup separately. A formerly
 trusted host cannot become an ordinary worker or deployment host, or vice
 versa, by removing and re-adding its hostname or SSH host key.
 

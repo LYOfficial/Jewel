@@ -3,6 +3,108 @@
 //! row for historical references and the envelope until SSH rejects it.
 use super::{schedules, ServerRecord, Store, StoreError};
 use serde_json::json;
+use sqlx::{Connection, SqlitePool};
+
+const SERVERS: &str = "CREATE TABLE IF NOT EXISTS servers (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
+    user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0,
+    host_key_fingerprint TEXT NOT NULL DEFAULT '', labels TEXT NOT NULL DEFAULT '[]',
+    capacity INTEGER NOT NULL DEFAULT 1)";
+const LIVE_NAMES: &str =
+    "CREATE UNIQUE INDEX IF NOT EXISTS live_server_names ON servers(name) WHERE status!='revoked'";
+
+pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+    // The original inline UNIQUE cannot be dropped separately. Never return
+    // a connection with relaxed FK/rename settings to the shared pool.
+    let legacy = "SELECT EXISTS(SELECT 1 FROM pragma_index_list('servers') i
+        WHERE origin='u' AND (SELECT group_concat(name) FROM pragma_index_info(i.name))='name')";
+    if !sqlx::query_scalar::<_, bool>(legacy)
+        .fetch_one(pool)
+        .await?
+    {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(SERVERS).execute(&mut *tx).await?;
+        sqlx::query(LIVE_NAMES).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(());
+    }
+    let mut db = pool.acquire().await?.detach();
+    // Keep existing views, triggers on other tables and child FKs pointing at
+    // `servers`. DROP must not cascade to keys, probes or historical evidence.
+    sqlx::raw_sql("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
+        .execute(&mut db)
+        .await?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if sqlx::query_scalar::<_, bool>(legacy)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        // Only the three storage retirement triggers belong to this table.
+        // notifications::migrate reinstalls them before serving any traffic.
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+            WHERE tbl_name='servers' AND type IN ('index','trigger') AND sql IS NOT NULL
+            AND NOT (type='trigger' AND name IN ('retire_storage_v1','retire_artifacts_v1','retire_build_cache_v1')))
+            OR EXISTS(SELECT 1 FROM pragma_table_xinfo('servers') WHERE name NOT IN
+                ('id','name','host','port','user','role','region','status','host_key_confirmed',
+                 'host_key_fingerprint','labels','capacity'))",
+        )
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::InvalidValue("unexpected server schema".into()));
+        }
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('servers')")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (column, migration) in [
+            (
+                "host_key_fingerprint",
+                "ALTER TABLE servers ADD COLUMN host_key_fingerprint TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "labels",
+                "ALTER TABLE servers ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "capacity",
+                "ALTER TABLE servers ADD COLUMN capacity INTEGER NOT NULL DEFAULT 1",
+            ),
+        ] {
+            if !columns.iter().any(|name| name == column) {
+                sqlx::query(migration).execute(&mut *tx).await?;
+            }
+        }
+        sqlx::query("ALTER TABLE servers RENAME TO servers_before_name_reuse")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(SERVERS).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO servers SELECT id,name,host,port,user,role,region,status,
+            host_key_confirmed,host_key_fingerprint,labels,capacity FROM servers_before_name_reuse",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DROP TABLE servers_before_name_reuse")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(LIVE_NAMES).execute(&mut *tx).await?;
+        if sqlx::query("PRAGMA foreign_key_check")
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+        {
+            return Err(StoreError::InvalidValue(
+                "server migration foreign keys".into(),
+            ));
+        }
+    }
+    tx.commit().await?;
+    db.close().await?;
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Revocation {
@@ -116,7 +218,152 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{with_request_actor, CreateDeploymentInput, ProbeFailure};
+    use crate::{with_request_actor, CreateDeploymentInput, CreateServerInput, ProbeFailure};
+
+    fn machine() -> CreateServerInput<'static> {
+        CreateServerInput {
+            name: "machine",
+            host: "host",
+            port: 22,
+            user: "runner",
+            role: "worker",
+            region: "east",
+            host_key_confirmed: true,
+            host_key_fingerprint: "pin",
+            labels: "[]",
+            capacity: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_migration_fails_closed_and_rolls_back_rebuild() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("revoke-{}.db", uuid::Uuid::now_v7()));
+        let pool = SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await?;
+        sqlx::raw_sql("CREATE TABLE servers(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+            host TEXT, port INTEGER, user TEXT, role TEXT, region TEXT, status TEXT,
+            host_key_confirmed INTEGER, custom TEXT);
+            INSERT INTO servers VALUES('s','machine','host',22,'runner','worker','west','ready',1,'keep');
+            CREATE TABLE child(id TEXT REFERENCES servers(id));
+            INSERT INTO child VALUES('s');")
+            .execute(&pool).await?;
+        assert!(
+            matches!(migrate(&pool).await, Err(StoreError::InvalidValue(code)) if code == "unexpected server schema")
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT custom FROM servers")
+                .fetch_one(&pool)
+                .await?,
+            "keep"
+        );
+        // Inject a pre-existing orphan. The FK check is after DROP TABLE, so
+        // this exercises rollback of the copy, rename, added columns and index.
+        let mut db = pool.acquire().await?.detach();
+        sqlx::raw_sql(
+            "ALTER TABLE servers DROP COLUMN custom;
+            PRAGMA foreign_keys=OFF; INSERT INTO child VALUES('missing');",
+        )
+        .execute(&mut db)
+        .await?;
+        db.close().await?;
+        assert!(
+            matches!(migrate(&pool).await, Err(StoreError::InvalidValue(code)) if code == "server migration foreign keys")
+        );
+        assert!(sqlx::query_scalar::<_, bool>("SELECT (SELECT name FROM servers WHERE id='s')='machine'
+            AND (SELECT count(*) FROM pragma_table_info('servers'))=9
+            AND EXISTS(SELECT 1 FROM pragma_index_list('servers') WHERE origin='u')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('servers_before_name_reuse','live_server_names'))
+            AND (SELECT count(*) FROM child)=2").fetch_one(&pool).await?);
+        sqlx::query("DELETE FROM child WHERE id='missing'")
+            .execute(&pool)
+            .await?;
+        migrate(&pool).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT host_key_fingerprint FROM servers JOIN child USING(id)"
+            )
+            .fetch_one(&pool)
+            .await?,
+            ""
+        );
+        pool.close().await;
+        std::fs::remove_file(path).unwrap();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_names_migrate_without_detaching_keys_or_history() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("revoke-{}.db", uuid::Uuid::now_v7()));
+        let mut db = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await?;
+        sqlx::raw_sql("CREATE TABLE servers(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+            host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL,
+            region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0,
+            host_key_fingerprint TEXT NOT NULL DEFAULT '');
+            INSERT INTO servers VALUES('old','machine','host',22,'runner','worker','east','revoked',0,'pin'),
+            ('active','other','other',22,'runner','worker','west','ready',1,'other-pin');
+            CREATE TABLE server_keys(server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,ciphertext BLOB NOT NULL);
+            INSERT INTO server_keys VALUES('active',x'03');
+            CREATE TABLE server_probes(server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,last_probe TEXT NOT NULL,probed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            INSERT INTO server_probes(server_id,last_probe) VALUES('old','{}');
+            CREATE VIEW old_inventory AS SELECT id,name FROM servers;
+            CREATE TRIGGER retire_storage_v1 AFTER DELETE ON servers BEGIN SELECT 1; END;")
+            .execute(&mut db).await?;
+        db.close().await?;
+        Store::preflight_migrations(&path).await?;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.server_key("active").await?, Some(vec![3]));
+        assert_eq!(store.server("active").await?.capacity, 1);
+        let old = store.server("old").await?;
+        assert_eq!(old.name, "machine");
+        assert_eq!(old.last_probe, Some(json!({})));
+        assert_eq!(old.host_key_fingerprint, "pin");
+        assert!(
+            matches!(store.check_server_isolation(&CreateServerInput {role:"trusted",..machine()}).await,
+            Err(StoreError::InvalidTransition(code)) if code=="dedicated_worker_required")
+        );
+        let input = machine();
+        let enroll = |id| store.register_server(id, &input, Some((&[2], "admin")));
+        let new = match tokio::join!(enroll("left"), enroll("right")) {
+            (Ok(row), Err(StoreError::ServerNameTaken))
+            | (Err(StoreError::ServerNameTaken), Ok(row)) => row,
+            other => panic!("expected exactly one registration: {other:?}"),
+        };
+        assert_eq!(new.status, "pending");
+        assert_eq!(new.last_probe, None);
+        assert!(store.server_key("old").await.is_err());
+        assert_eq!(store.server_key(&new.id).await?, Some(vec![2]));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM old_inventory WHERE name='machine'")
+                .fetch_one(store.pool())
+                .await?,
+            2
+        );
+        assert!(
+            sqlx::query("UPDATE servers SET status='ready' WHERE id='old'")
+                .execute(store.pool())
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("INSERT INTO server_keys VALUES('missing',x'01')")
+                .execute(store.pool())
+                .await
+                .is_err()
+        );
+        store.pool.close().await;
+        Store::preflight_migrations(&path).await?;
+        std::fs::remove_file(path).unwrap();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn revocation_survives_interruption_and_fences_late_operations() -> Result<(), StoreError>
@@ -204,6 +451,12 @@ mod tests {
             Err(StoreError::Database(_))
         ));
         assert_eq!(store.server_rotation("s").await?.current, [1]);
+        let input = machine();
+        let enroll = |id| store.register_server(id, &input, Some((&[2], "a")));
+        assert!(matches!(
+            enroll("new").await,
+            Err(StoreError::ServerNameTaken)
+        ));
         sqlx::query("DROP TRIGGER fail_audit")
             .execute(store.pool())
             .await?;
@@ -216,6 +469,28 @@ mod tests {
         assert_eq!(store.activity_counts().await?.servers, 0);
         assert_eq!(store.job("j").await?.runner_server_id.as_deref(), Some("s"));
         assert_eq!(sqlx::query_scalar::<_,String>("SELECT json_extract(event,'$.phase') FROM audit_log WHERE json_extract(event,'$.event')='server.revoke' ORDER BY rowid").fetch_all(store.pool()).await?,["revoking","retry","revoked"]);
+        let new = enroll("new").await?;
+        assert!(matches!(
+            store.server_grant("new", "m").await,
+            Err(StoreError::Forbidden)
+        ));
+        assert_eq!(store.job("j").await?.runner_server_id.as_deref(), Some("s"));
+        assert!(resume(Revocation::Finish).await.is_err());
+        assert_eq!(store.server_key("new").await?, Some(vec![2]));
+        for action in [Revocation::Start { archives: 0 }, Revocation::Finish] {
+            with_request_actor(
+                "a".into(),
+                store.revoke_server(&new, &[2], "new-key", action),
+            )
+            .await?;
+        }
+        let latest = enroll("latest").await?;
+        assert_eq!(store.servers().await?, [latest]);
+        for id in ["s", "new"] {
+            let previous = store.server(id).await?;
+            assert_eq!(previous.name, "machine");
+            assert_eq!(previous.status, "revoked");
+        }
         store.pool.close().await;
         std::fs::remove_file(path).unwrap();
         Ok(())
@@ -268,6 +543,19 @@ mod tests {
         assert!(store.create_deployment("d2", &input).await.is_err());
         assert!(store.update_deployment_state("d", "queued").await.is_err());
         revoke(Revocation::Finish).await?;
+        store
+            .register_server(
+                "replacement",
+                &CreateServerInput {
+                    name: "target",
+                    role: "deploy",
+                    ..machine()
+                },
+                Some((&[2], "a")),
+            )
+            .await?;
+        assert_eq!(store.deployment("d").await?.server_id, "s");
+        assert!(store.create_deployment("late", &input).await.is_err());
         assert_eq!(store.deployment("d").await?.state, "succeeded");
         assert_eq!(store.activity_counts().await?.release_archive_receipts, 1);
         store.pool.close().await;

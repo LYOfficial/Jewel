@@ -99,6 +99,25 @@ def exercise(root):
     doctor('SQLite database')
     assert broken.read_bytes() == b'broken SQLite file'
     broken.unlink()
+    # Upgrade the old inline UNIQUE with real dependent views and triggers.
+    # Bootstrap the remaining schema first, then substitute the original table
+    # while offline. Leave one retired registration and a live one to preserve.
+    cli('migrate')
+    with closing(sqlite3.connect(data / 'jewel.db')) as db:
+        triggers = db.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='servers'").fetchall()
+        assert len(triggers) == 3
+        db.executescript('''DROP TABLE servers;
+            CREATE TABLE servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL,
+                port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0,
+                host_key_fingerprint TEXT NOT NULL DEFAULT '', labels TEXT NOT NULL DEFAULT '[]',
+                capacity INTEGER NOT NULL DEFAULT 1);
+            INSERT INTO servers VALUES('retired','reuse','test.invalid',22,'runner','deploy','east','revoked',0,'pin','[]',2),
+                ('live','present','other.invalid',22,'runner','worker','west','pending',0,'','["linux"]',3);
+            INSERT INTO probe_history(server_id,automatic,status) VALUES('retired',0,'degraded');''')
+        for (sql,) in triggers:
+            db.execute(sql)
+    cli('migrate')
     server = serve()
     try:
         cli('backup', '--output', backup, error='data directory in use')
@@ -127,6 +146,10 @@ def exercise(root):
         credentials = dict(line.split('=', 1) for line in (data / 'bootstrap-admin.txt').read_text().splitlines())
         admin = api('auth/login', credentials)['token']
         api('auth/change-password', dict(username='admin', password=secrets.token_hex(24)), admin)
+        registration = dict(name='reuse', host='test.invalid', user='runner', role='deploy', region='east')
+        replacement = api('servers', registration, admin, 201)['id']
+        assert replacement != 'retired'
+        assert api('servers', registration, admin, 409)['error'] == 'server_name_taken'
         hooks = f'repositories/{repo_id}/webhooks'
         hook = api(hooks, dict(url='https://backup.invalid/notify', events=['run', 'pr']), admin, 201)['id']
         vault = 'admin/workflow-values/instance'
@@ -271,6 +294,10 @@ def exercise(root):
     for restart in range(2):
         server = serve()
         try:
+            available = {s['id']: s for s in api('servers', token=admin)['items']}
+            assert set(available) == {'live', replacement} and available['live']['capacity'] == 3
+            assert available[replacement]['name'] == 'reuse' and available[replacement]['last_probe'] is None
+            assert api(f'servers/{replacement}/probe-history', token=admin)['items'] == []
             assert api(f'runs/{run}/events', token=token) == history
             assert api(vault, token=admin) == dict(items=[metadata])
             restored_hook, = api(hooks, token=admin)['items']
@@ -288,6 +315,10 @@ def exercise(root):
             assert all(replayed[k] == v for k, v in pins.items())
             assert api(f'runs/{reviewed}', token=admin)['state'] == 'Merged'
             with closing(sqlite3.connect(data / 'jewel.db')) as db:
+                assert not db.execute('PRAGMA foreign_key_check').fetchall()
+                assert db.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='servers'").fetchone() == (3,)
+                assert db.execute("SELECT name,status FROM servers WHERE id='retired'").fetchone() == ('reuse', 'revoked')
+                assert db.execute('SELECT server_id FROM probe_history').fetchall() == [('retired',)]
                 assert db.execute('SELECT * FROM merge_intents').fetchall() == []
                 assert set(db.execute('SELECT * FROM merge_revisions')) == {
                     (pr, source, target, merged, 'merge'), (linear_pr, linear, stable, tip, 'rebase')}
@@ -304,6 +335,7 @@ def exercise(root):
         finally:
             server.terminate()
             server.wait(timeout=10)
+    print('Legacy server migration, same-name registration, restored views, triggers and isolated probe history OK')
     print('Merge and rebase CAS + SQLite abort, divergent replay, deleted source, wrong pins, two restarts and actor OK')
     print('Offline lock, WAL snapshot, checksum rejection, fresh restore, migration, Git refs and Run replay OK')
     del manifest['sha256'][snapshot]

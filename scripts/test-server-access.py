@@ -3358,6 +3358,8 @@ def exercise(directory, admin, password, browser, extra_secrets):
     api('servers', dedicated, admin, 400)
     api('servers', dict(dedicated, login=dict(method='password', password='unused')), admin, 409)
     api('servers', dict(dedicated, role='arbitrary'), admin, 400)
+    identity_url = base + '/api/v1/servers/identity'
+    page.route(identity_url, lambda route: route.fulfill(json={'fingerprint': 'SHA256:fixture'}))
     for locale, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
         page.set_viewport_size(dict(width=width, height=812))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
@@ -3366,9 +3368,23 @@ def exercise(directory, admin, password, browser, extra_secrets):
         dialog = page.get_by_role('dialog', name=messages['addServer'])
         dialog.locator('select:has(option[value="trusted"])').select_option('trusted')
         expect(dialog.get_by_text(messages['trustedWorkerHint'])).to_be_visible()
+        dialog.get_by_placeholder('worker-a').fill('worker')
+        dialog.get_by_placeholder('10.0.0.11').fill('duplicate.invalid')
+        dialog.get_by_placeholder('jewel', exact=True).fill('runner')
+        dialog.get_by_role('button', name=messages['readServerIdentity']).click()
+        dialog.get_by_role('checkbox').check()
+        password_field = dialog.locator('[name=password]')
+        password_field.fill('unused')
+        with page.expect_response(base + '/api/v1/servers') as conflict:
+            dialog.get_by_role('button', name=messages['signInAndAdd']).click()
+        assert conflict.value.status == 409 and conflict.value.json()['error'] == 'server_name_taken'
+        expect(dialog.get_by_role('alert')).to_have_text(messages['errors']['server_name_taken'])
+        expect(password_field).to_have_value('')
+        expect(dialog.get_by_placeholder('worker-a')).to_have_value('worker')
         assert dialog.evaluate('d => d.scrollWidth <= d.clientWidth')
         dialog.get_by_role('button', name=messages['close']).click()
-    print('Dedicated workers: managed enrollment only, host reuse refused, trilingual role prompt OK')
+    page.unroute(identity_url)
+    print('Dedicated workers: managed enrollment only, host isolation, trilingual name conflict before SSH OK')
     page.get_by_role('button', name=m['serverPermissions']).first.click()
     selector = page.get_by_label(m['grantMember'])
     selector.select_option(alice)

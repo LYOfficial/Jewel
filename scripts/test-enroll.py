@@ -75,9 +75,8 @@ def main(base, role, name, fingerprint):
         post('/ssh-keys', dict(entry, title='duplicate'), 409)
         request['login'] = dict(method='saved_key', key_id=saved['id'])
     assert compose(host, 'cat', path) == before
-    # Remove a separate registration before installing the real demo node.
-    # This exercises re-enrollment without disrupting the subsequent workload.
-    temporary = post('', dict(request, name=name + '-temporary'), 201)
+    # Exercise the exact same name, SSH account and pinned host twice.
+    temporary = post('', request, 201)
     prefix = '/' + temporary['id']
     revoke = prefix + '/revoke'
     preview = post(revoke, dict(action='check'), 200)
@@ -101,6 +100,7 @@ def main(base, role, name, fingerprint):
         try:
             assert post(revoke, apply, 409)['error'] == 'revoke_inspect'
             assert revocations() == 1 and compose(host, 'cat', path) == original
+            assert post('', request, 409)['error'] == 'server_name_taken'
             post(prefix + '/probe', {}, 409)
             post(prefix + '/key-rotation', dict(action='check'), 409)
             assert post(revoke, apply, 409)['error'] == 'revoke_changed'
@@ -124,12 +124,16 @@ def main(base, role, name, fingerprint):
             assert all(s['id'] != temporary['id'] for s in json.load(r)[field])
     if role == 'trusted':
         post('', dict(request, role='worker', name='untrusted-alias'), 409)
+    post('', dict(request, host_key_fingerprint='SHA256:mismatch'), 409)
+    assert compose(host, 'cat', path) == before
     result = post('', request, 201)
-    assert result['id'] != temporary['id']
-    print(role, 'SSH offboarding: rejection, bootstrap preservation, replay denial and re-enrollment OK', file=sys.stderr)
+    assert result['id'] != temporary['id'] and result['name'] == temporary['name'] == name
+    assert result['status'] == 'pending' and not result.get('last_probe')
+    assert post(revoke, apply, 409)['error'] == 'revoke_unavailable'
+    print(role, 'SSH offboarding: rejection, bootstrap preservation, replay denial and same-name re-enrollment OK', file=sys.stderr)
     keys = compose(host, 'cat', path)
     assert keys.startswith(before) and keys.count(' jewel-') == 1 and ' jewel-' + result['id'] in keys
-    post('', request, 409 if role == 'trusted' else 400)
+    assert post('', request, 409)['error'] == 'server_name_taken'
     if role == 'trusted':
         for other in ('worker', 'deploy'):
             post('', dict(request, name='alias', host='unused.invalid', role=other), 409)
@@ -139,7 +143,7 @@ def main(base, role, name, fingerprint):
         compose(host, 'passwd', '-d', 'jewel')
     else:
         post('/ssh-keys/' + saved['id'] + '/remove', {}, 200)
-        post('', request, 404)
+        post('', dict(request, name=name + '-missing-key'), 404)
     rotate = '/' + result['id'] + '/key-rotation'
 
     def pending_keys():
@@ -150,7 +154,7 @@ def main(base, role, name, fingerprint):
     post(rotate, dict(action='check'), 403, os.environ['JEWEL_API_TOKEN'])
     state = post(rotate, dict(action='check'), 200)
     assert set(state) == {'previous', 'next', 'phase'} and state['phase'] == 'ready' and state['next'] is None
-    assert state['previous'].startswith('SHA256:') and state['previous'] != fingerprint
+    assert state['previous'].startswith('SHA256:') and state['previous'] not in (fingerprint, preview['key'])
     change = dict(action='apply', confirm=True, previous=state['previous'], next=None)
     post(rotate, dict(change, previous=fingerprint), 409)
     post(rotate, dict(change, confirm=False), 409)

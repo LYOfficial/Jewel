@@ -6112,6 +6112,7 @@ fn store_error(error: StoreError) -> Response {
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
         StoreError::InvalidTransition(_)
+        | StoreError::ServerNameTaken
         | StoreError::RebaseUnavailable
         | StoreError::PathApprovalRequired
         | StoreError::PullRequestChanged => StatusCode::CONFLICT,

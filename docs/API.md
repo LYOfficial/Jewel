@@ -26,7 +26,7 @@ The Forge subset covers password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, basic task and run operations,
-audit search and gateway usage reports.
+audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport, live events, job execution, server management
 and delivery, are described separately below. Error bodies vary by endpoint;
@@ -305,6 +305,10 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/models/{id}/adapt/{report}/cancel` | Superadmin: stop further requests, preserve partial results and prevent selection |
 | GET | `/api/v1/models/{id}/adaptation-reports` | `items` newest first, plus current `health`. `checks` is a JSON string with options, progress, candidate results and usage. Legacy arrays are configuration checks only. |
 | GET | `/api/v1/models/{id}/usage` | Provider usage in `items` and `harness` counters by Run, role and pinned version, including the number of attempts |
+| GET, PUT | `/api/v1/models/{id}/budget` | Human superadmin session: read or replace the shared per-Run limit and prices. |
+| POST | `/api/v1/models/{id}/tokens` | Issue a short-lived Run credential with optional `max_cents` (201). |
+| POST | `/api/v1/models/{id}/tokens/{token_id}/revoke` | Revoke a credential (204); existing reservations and usage are retained. |
+| POST | `/api/v1/models/{id}/chat` | `x-jewel-gateway-token`, `run_id`, `messages`, optional `tools`, `max_tokens` (1–8192) and `stream`. |
 | PUT | `/api/v1/models/{id}/harness` | Superadmin: `{"harness":"minimal@1"}` overrides future Runs and resets adaptation status to `unadapted` |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record. Use `?limit=25` for paged reads. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |
 | GET | `/api/v1/deployments/{id}` | Single record with the same access as the list, plus `release_phase`, `transfer` and `retry`. Returns 404 for missing or inaccessible records. |
@@ -479,6 +483,22 @@ Use `instance`, `organization:acme` (registered organization slug) or `repositor
 Creating a Run snapshots the bindings and records a `models.selected` event. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching profile selected for that Run; Runs created without bindings retain instance-profile access only. The selection does not start an Agent.
 
 `health` counts `samples`, `steps`, `tool_parse_failures`, `edit_failures` and `loops` for up to 50 role attempts with the current Harness since the last selection. More than 10% parse failures over at least 20 steps flags `needs_retest`. Selection resets the window, not the usage history. A report with `usage.unsettled` may omit provider charges for an unanswered request.
+
+### Gateway spending limits
+
+`GET /api/v1/models/{id}/budget` returns `{revision,rates}`. Initially `revision` is `"0"` and `rates` is null. Send the observed revision when enabling or updating the policy:
+
+```json
+{"expected_revision":"0","enabled":true,"rates":{"input_cents_per_million":125,"output_cents_per_million":500,"run_max_cents":50}}
+```
+
+Prices are whole US cents per million tokens. The cap is whole US cents per Run **for this profile**. All three numbers must be integers from 0 to 10000000 and at least one price must be positive. A zero cap blocks calls. To remove the shared limit, PUT `{"expected_revision":"<current>","enabled":false}`. A stale revision or unchanged settings return 409 `gateway_budget_changed`. The update and `gateway.budget` audit event commit together. Budget and token issuance requests accept at most 4096 bytes each.
+
+`POST /api/v1/models/{id}/tokens` takes `run_id` and optional `ttl_seconds` (1–86400, default 900), positive `input_budget` and `output_budget` (defaults 100000 and 16000), `requests_per_minute` (1–10000, default 60) and `max_cents`. It returns `{token,token_id,model,expires_at}` once. An explicit amount must be between zero and the enabled shared cap. This additional credential limit uses the prices at issuance, even if the shared policy changes or is disabled. Omitting it still enforces the current shared policy.
+
+Before sending a request, the gateway checks the credential and the shared total under one SQLite write lock. It values all input and output tokens for this Run and profile at the **current** shared prices, including prior attempts, revoked credentials and outstanding reservations. It compares millionths of a cent without per-call rounding. Limits apply across roles using the same profile. HTTP 429 `gateway_budget_exceeded` means no upstream call was made. Issuing a replacement token does not reset the shared total.
+
+When either limit applies, reserve one input token per byte of serialized provider JSON and the requested maximum output; otherwise use one input token per four bytes rounded up. Both estimates count against token limits. A complete usage report replaces the reservation, a non-success HTTP response releases the reserved tokens, and a missing report retains the estimate. Provider-reported overruns can exceed the cap and then prevent further calls. These estimates are admission controls, not provider invoices. Probes and Harness evaluations are separate.
 
 ### Issue revisions and links
 

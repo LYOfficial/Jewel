@@ -74,7 +74,7 @@ const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default:
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
 const loadPullRequest = () => import("./PullRequestPage");
 const PullRequestPage = lazy(loadPullRequest);
-const HarnessPanel = lazy(() => import("./HarnessPanel").then((m) => ({ default: m.HarnessPanel })));
+const ModelCards = lazy(() => import("./HarnessPanel"));
 const EnginePanel = lazy(() => import("./EnginePanel").then((m) => ({ default: m.EnginePanel })));
 const ProxyPanel = lazy(() => import("./ProxyPanel").then((m) => ({ default: m.ProxyPanel })));
 const ImportPage = lazy(() => import("./ImportPage").then((m) => ({ default: m.ImportPage })));
@@ -3350,7 +3350,7 @@ function ModelsPage({
   reload: () => Promise<void>;
   api: Api;
 }) {
-  const { tr, term, time } = useLanguage();
+  const { tr } = useLanguage();
   const manage = !data.identity || data.identity.is_superadmin;
   return (
     <>
@@ -3368,62 +3368,7 @@ function ModelsPage({
       />
       <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
         {data.models.length ? (
-          [...data.models]
-            .sort((a, b) => Number(b.id === setup) - Number(a.id === setup))
-            .map((model) => {
-              return (
-                <div className="j-card flex min-w-0 flex-col gap-3 p-4 [overflow-wrap:anywhere]" key={model.id}>
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="flex min-w-0 items-center gap-2 text-[15px] font-bold">
-                      <Icon name="cpu" size={18} />
-                      {model.name}
-                    </h2>
-                    <span
-                      className={`j-chip shrink-0 j-chip-${model.adaptation_status === "adapted" ? "ok" : model.adaptation_status === "needs_retest" ? "warn" : "run"}`}
-                    >
-                      {model.adaptation_status === "adapted"
-                        ? tr("evaluated")
-                        : model.adaptation_status === "needs_retest"
-                          ? tr("retestNeeded")
-                          : tr("notEvaluated")}
-                    </span>
-                  </div>
-                  <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">{tr("model")}</span>
-                    <b>{model.model}</b>
-                  </div>
-                  <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">{tr("scope")}</span>
-                    <b>{term(model.scope)}</b>
-                  </div>
-                  <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">{tr("protocol")}</span>
-                    <b>{term(model.protocol)}</b>
-                  </div>
-                  <div className="model-line flex justify-between text-xs">
-                    <span className="text-[var(--muted)]">Harness</span>
-                    <b>{model.harness}</b>
-                  </div>
-                  {manage && (
-                    <div className="model-line flex justify-between text-xs">
-                      <span className="text-[var(--muted)]">{tr("key")}</span>
-                      <b>•••• {model.api_key_last4 || tr("notSet")}</b>
-                    </div>
-                  )}
-                  {manage && (
-                    <HarnessPanel
-                      setup={setup === model.id}
-                      model={model}
-                      admin={!!data.identity?.is_superadmin}
-                      available={data.servers.some(agentWorker)}
-                      api={api}
-                      reload={reload}
-                      time={time}
-                    />
-                  )}
-                </div>
-              );
-            })
+          <ModelCards data={data} setup={setup} available={data.servers.some(agentWorker)} api={api} reload={reload} />
         ) : (
           <div className="j-card col-span-full">
             <Empty

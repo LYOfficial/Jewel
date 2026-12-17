@@ -33,9 +33,34 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.calls += 1
         assert "run_id" not in data and "gateway_token" not in data
         assert "x-jewel-gateway-token" not in self.headers
         anthropic = self.path == "/v1/messages"
+        if data['stream']:
+            mode = data['messages'][-1]['content']
+            if mode == 'reject':
+                self.send_error(400)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            if anthropic:
+                events = [dict(type='message_start', message=dict(usage=dict(input_tokens=12, output_tokens=1))),
+                          dict(type='message_delta', usage=dict(output_tokens=7))]
+            else:
+                assert data['stream_options']['include_usage']
+                events = [dict(choices=[]), dict(usage=dict(prompt_tokens=12, completion_tokens=7))]
+            for event in events if mode == 'complete' else events[:1]:
+                self.wfile.write(b'data: ' + json.dumps(event).encode() + b'\r\n\r\n')
+            return
+        if not data.get('tools'):
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{invalid' if data['messages'][-1]['content'] == 'broken' else
+                             b'{"usage":{"input_tokens":-1,"output_tokens":0}}')
+            return
         tool = data["tools"][0]
         if tool.get("function", tool)["name"] == "jewel_ping":
             assert data["max_tokens"] == 256 and not data["stream"]
@@ -125,13 +150,14 @@ def exercise(directory, provider, node, base):
         req = Request(base + "/api/v1/" + path, None if body is None else json.dumps(body).encode(),
                       {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, method=method)
         with urlopen(req, timeout=10) as result:
-            return json.load(result)
+            return None if result.status == 204 else json.load(result)
 
     def expect_error(status, *args, **kwargs):
         try:
             api(*args, **kwargs)
         except HTTPError as error:
-            assert error.code == status, error.code
+            with error:
+                assert error.code == status, error.code
         else:
             raise AssertionError(f"expected HTTP {status} from {args[0]}")
 
@@ -249,6 +275,7 @@ def exercise(directory, provider, node, base):
     expect_error(409, f"models/{reviewer}/tokens", dict(run_id=run))
     previous = None
     previous_checkpoint = None
+    stream_cases = []
     for index, (protocol, cancel) in enumerate([("openai_compatible", False), ("anthropic", False), ("openai_compatible", True)]):
         started.clear()
         release.clear()
@@ -269,6 +296,21 @@ def exercise(directory, provider, node, base):
         expect_error(409, f"models/{fallback}/tokens", dict(run_id=run))
         expect_error(409, f"models/{other}/tokens", dict(run_id=run))
         path = f"models/{profile['id']}"
+        policy = path + '/budget'
+        rates = dict(input_cents_per_million=100, output_cents_per_million=400, run_max_cents=100)
+        saved = api(policy, dict(expected_revision='0', enabled=True, rates=rates), token=admin, method='PUT')
+        blocked = api(path + '/tokens', dict(run_id=run, max_cents=0))['token']
+        def deny(credential, path=path, run=run):
+            before = provider.calls
+            try:
+                api(path + '/chat', dict(run_id=run, gateway_token=credential, messages=[dict(role='user', content='stop')]))
+            except HTTPError as error:
+                with error:
+                    assert error.code == 429 and json.load(error) == {'error': 'gateway_budget_exceeded'}
+            else:
+                raise AssertionError('over-budget request accepted')
+            assert provider.calls == before
+        deny(blocked)
         if not cancel:
             expect_error(403, path + '/probe', {})
             probe = api(path + '/probe', {}, token=admin)
@@ -321,6 +363,13 @@ def exercise(directory, provider, node, base):
                 assert (work / "version.txt").read_text() == protocol
                 usage = api(path + "/usage")["items"]
                 assert usage == [dict(run_id=run, model_id=profile["id"], input_tokens=22, output_tokens=14, requests=2)], usage
+                closed = api(policy, dict(expected_revision=saved['revision'], enabled=True, rates=dict(rates, run_max_cents=0)),
+                             token=admin, method='PUT')
+                stream_cases.append((path, run, closed['revision']))
+                deny(token)
+                deny(api(path + '/tokens', dict(run_id=run))['token'])
+                assert api(path + '/usage')['items'] == usage
+                print(protocol, 'shared and per-token spending caps refused before provider contact OK')
                 check_metrics(2 + index, 1, 2 * (index + 1))
                 print(protocol, 'gateway histogram, reconciled token totals and queue gauges OK')
                 assert json.loads((bundle / "usage.json").read_text()) == dict(input_tokens=22, output_tokens=14)
@@ -370,6 +419,58 @@ def exercise(directory, provider, node, base):
             raise TimeoutError("agent session timed out")
         print(protocol, "cancelled" if cancel else "write + usage + checkpoint", "OK")
     print("Repository model scopes, atomic replacement, Run snapshots and gateway selection OK")
+    for path, run_id, revision in stream_cases:
+        api(path+'/budget', dict(expected_revision=revision, enabled=True, rates=dict(rates, output_cents_per_million=3000)),
+            token=admin, method='PUT')
+        receipt = api(path+'/tokens', dict(run_id=run_id, max_cents=1))
+        def stream(mode, path=path, run_id=run_id, receipt=receipt):
+            body = dict(run_id=run_id, stream=True, messages=[dict(role='user', content=mode)])
+            headers = {'Content-Type':'application/json', 'x-jewel-gateway-token':receipt['token']}
+            with urlopen(Request(base + '/api/v1/' + path + '/chat', json.dumps(body).encode(), headers), timeout=10) as response:
+                assert response.headers.get_content_type() == 'text/event-stream'
+                assert b'data:' in response.read()
+        try:
+            stream('reject')
+        except HTTPError as error:
+            with error:
+                assert error.code == 400
+        else:
+            raise AssertionError('provider rejection missing')
+        stream('complete')
+        row, = api(path+'/usage')['items']
+        assert (row['input_tokens'], row['output_tokens'], row['requests']) == (34, 21, 4), row
+        stream('missing')
+        row, = api(path+'/usage')['items']
+        assert row['input_tokens'] > 100 and row['output_tokens'] == 277 and row['requests'] == 5, row
+        before = provider.calls
+        try:
+            stream('complete')
+        except HTTPError as error:
+            with error:
+                assert error.code == 429 and json.load(error) == {'error': 'gateway_budget_exceeded'}
+        else:
+            raise AssertionError('incomplete usage released reservation')
+        assert before == provider.calls
+        for mode in ('broken', 'invalid'):
+            fresh = api(path+'/tokens', dict(run_id=run_id, max_cents=1))
+            body = dict(run_id=run_id, gateway_token=fresh['token'], messages=[dict(role='user', content=mode)])
+            if mode == 'broken':
+                expect_error(502, path+'/chat', body)
+            else:
+                assert api(path+'/chat', body)['usage']['input_tokens'] == -1
+            before = provider.calls
+            expect_error(429, path+'/chat', body)
+            if mode == 'broken':
+                api(f"{path}/tokens/{fresh['token_id']}/revoke", method='POST')
+            else:
+                with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+                    db.execute('UPDATE gateway_tokens SET expires_at=CURRENT_TIMESTAMP WHERE id=?', (fresh['token_id'],))
+            # Static API authentication still requires the original live credential at reservation.
+            expect_error(401, path+'/chat', body)
+            assert provider.calls == before
+        row, = api(path+'/usage')['items']
+        assert row['output_tokens'] == 789 and row['requests'] == 7, row
+    print('Both protocols: refund, stream settlement, missing or invalid usage, expiry and revocation OK')
     workflow = (ROOT / 'scripts/demo-service/.github/workflows/ci.yml').read_text(encoding='utf8')
     expect_error(400, jobs, dict(workflow=workflow.replace('matrix.variant', 'matrix.missing')))
     expect_error(400, jobs, dict(workflow=workflow.replace('if: false', 'if: always()')))
@@ -540,6 +641,7 @@ def test_pr_checks(api, expect_error, directory, task, workflow):
 def main():
     assert sys.version_info >= (3, 11)
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
+        provider.calls = 0
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))

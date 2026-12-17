@@ -297,9 +297,16 @@ def check_administration(page, directory, admin):
     expect(audit.locator('tbody tr').first).to_contain_text('client.submitted')
     assert all(s not in audit.inner_text() for s in ('private-audit-text', 'forged.event'))
     field = audit.get_by_role('searchbox')
+    pending = []
+    page.route(url, lambda route: pending.append(route), times=1)
+    field.fill('obsolete')
+    with page.expect_request(url):
+        field.press('Enter')
+    expect(audit.get_by_role('status')).to_have_text(m['loadingHistory'])
     field.fill('TEST.admin_panel')
     with page.expect_response(url) as first:
         field.press('Enter')
+    pending.pop().fulfill(status=403, json={})
     assert first.value.headers['cache-control'] == 'no-store'
     expect(audit.get_by_text('test.admin_panel', exact=True)).to_have_count(25)
     expect(page.locator('.j-new-task')).to_have_count(0)
@@ -359,7 +366,16 @@ def check_administration(page, directory, admin):
         days.nth(4).press('End')
         expect(days.last).to_be_focused()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    page.route(base + '/api/v1/admin/usage', lambda r: r.fulfill(status=403, json={}), times=1)
+    usage_url = base + '/api/v1/admin/usage'
+    page.route(usage_url, lambda r: pending.append(r), times=1)
+    with page.expect_request(usage_url):
+        region.get_by_role('button', name=m['refresh']).click()
+    page.get_by_role('link', name=m['auditLog'], exact=True).click()
+    expect(audit.locator('tbody tr')).to_have_count(25)
+    page.get_by_role('link', name=m['adminUsage'], exact=True).click()
+    expect(region.locator('dd')).to_have_text(['1', '1,500', '62'])
+    pending.pop().fulfill(status=403, json={})
+    page.route(usage_url, lambda r: r.fulfill(status=403, json={}), times=1)
     region.get_by_role('button', name=m['refresh']).click()
     expect(page.get_by_role('alert').filter(has_text=m['superAdministratorAccessRequired'])).to_be_visible()
     expect(page.get_by_text('usage-fixture', exact=True)).to_have_count(0)
@@ -368,6 +384,61 @@ def check_administration(page, directory, admin):
     page.get_by_role('button', name=m['testConnectionAndToolCalls']).click()
     expect(page.get_by_text(m['tooManyTestsTryAgainInSeconds'])).to_be_visible()
     print('Admin: three locales, audit pagination, failed request retry, revoked view and 30 keyboard-readable days OK')
+    path = f'models/{model}/budget'
+    endpoint = base + '/api/v1/' + path
+    with page.expect_response(endpoint) as response:
+        page.get_by_text(m['gatewayBudget'], exact=True).click()
+    assert response.value.headers['cache-control'] == 'no-store'
+    form = page.get_by_role('form', name=m['gatewayBudget'])
+    check = form.get_by_role('checkbox')
+    expect(check).not_to_be_checked()
+    check.check()
+    fields = form.get_by_role('spinbutton')
+    for i in range(3):
+        fields.nth(i).fill('0')
+    save = form.get_by_role('button', name=m['saveChanges'])
+    expect(save).to_be_disabled()
+    expect(form.get_by_role('alert')).to_have_text(m['gatewayPriceRequired'])
+    fields.first.fill('125')
+    fields.nth(1).fill('500')
+    fields.last.fill('7')
+    for locale, width in [('en', 360), ('zh-TW', 1440), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        picker.select_option(locale)
+        t = messages[locale]
+        for key, amount in [('gatewayInput', '125'), ('gatewayOutput', '500'), ('gatewayCap', '7')]:
+            expect(page.get_by_role('spinbutton', name=t[key])).to_have_value(amount)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    save.click()
+    expect(form.get_by_role('status')).to_have_text(m['gatewaySaved'])
+    current = api(path, token=admin)
+    assert current['rates'] == dict(input_cents_per_million=125, output_cents_per_million=500, run_max_cents=7)
+    api(path, dict(expected_revision=current['revision'], enabled=True, rates=dict(current['rates'], run_max_cents=2)),
+        admin, method='PUT')
+    fields.last.fill('5')
+    save.click()
+    expect(form.get_by_role('alert')).to_have_text(m['gatewayRefresh'])
+    expect(save).to_be_disabled()
+    expect(fields.last).to_have_value('5')
+    refresh = form.get_by_role('button', name=m['refresh'])
+    refresh.click()
+    expect(fields.last).to_have_value('2')
+    fields.last.fill('0')
+    page.route(endpoint, lambda r: r.fulfill(response=r.fetch(), json={}), times=1)
+    save.click()
+    expect(form.get_by_role('alert')).to_have_text(m['gatewayRefresh'])
+    refresh.click()
+    expect(fields.last).to_have_value('0')
+    check.uncheck()
+    form.get_by_role('button', name=m['confirmAction'].format(m['disable'])).click()
+    expect(form.get_by_role('status')).to_have_text(m['gatewaySaved'])
+    assert api(path, token=admin)['rates'] is None
+    check.check()
+    page.route(endpoint, lambda r: r.fulfill(status=403, json={}), times=1)
+    save.click()
+    expect(form).to_have_count(0)
+    expect(page.get_by_role('alert').filter(has_text=m['superAdministratorAccessRequired'])).to_be_visible()
+    print('Gateway limit: three locales, validation, stale edit, lost receipt, zero cap, disable and denial OK')
 
 
 def check_lazy_routes(page):

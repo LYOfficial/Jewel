@@ -358,6 +358,12 @@ rankings show the ten busiest repositories and model profiles by tokens.
 Totals include outstanding gateway reservations. They are not invoices;
 separate model evaluations have their own usage reports.
 
+### Model spending limits
+
+In **Models → Model spending limit** (`/#/models`), a human superadmin can enable a separate spending limit per Run for each model profile. Enter both prices in US cents per million tokens and the cap in US cents. Settings are off on upgrade. Use a cap of **zero** to block new gateway calls; disabling the setting removes the shared cap. Probes, evaluations and requests already sent are unaffected. Refresh after a concurrent edit or unconfirmed save. Search the audit log for `gateway.budget` to identify changes.
+
+On the next request the shared balance includes all earlier attempts and pending reservations at current prices, including usage before the policy was enabled. A token-specific cap stays at its original prices. Missing provider usage keeps the reservation. A large request may be refused even when the eventual token count would be lower. See [Gateway spending limits](API.md#gateway-spending-limits) for accounting rules. Use provider-side quotas for an invoice ceiling.
+
 ## Organization membership
 
 In **Admin → Users and organizations**, a signed-in human superadmin can create an organization, open **Manage members**, select an existing login and confirm a role change. The role covers **all** current and future repositories whose owner equals the organization slug. Guests and reporters can read code; developers and maintainers can also push to unprotected branches. Owners can also import repositories. Only instance superadmins manage membership. These roles do not grant access to personal tasks, discussions, models or servers.

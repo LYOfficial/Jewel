@@ -49,6 +49,48 @@ pub(super) async fn admin_usage(
         .map_err(store_error)
 }
 
+/// Read the current per-Run model spending policy as a human superadmin.
+#[utoipa::path(get, path = "/api/v1/models/{id}/budget", tag = "Administration",
+    responses((status = 200, body = jewel_store::GatewayBudget), (status = 404, description = "Unknown model")))]
+pub(super) async fn gateway_budget(
+    State(store): State<Store>,
+    Path(model): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+) -> Result<Json<jewel_store::GatewayBudget>, Response> {
+    store
+        .gateway_budget(admin(&auth, &headers)?, &model)
+        .await
+        .map(Json)
+        .map_err(store_error)
+}
+
+/// Update the shared Run cap. The current rates apply to prior and reserved tokens on the next call.
+#[utoipa::path(put, path = "/api/v1/models/{id}/budget", tag = "Administration", request_body = jewel_store::GatewayBudgetChange,
+    responses((status = 200, body = jewel_store::GatewayBudget), (status = 400, description = "Invalid rates or budget"),
+        (status = 404, description = "Unknown model"), (status = 409, description = "gateway_budget_changed"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid request fields")))]
+pub(super) async fn set_gateway_budget(
+    State(store): State<Store>,
+    Path(model): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::GatewayBudgetChange>,
+) -> Result<Json<jewel_store::GatewayBudget>, Response> {
+    store
+        .set_gateway_budget(admin(&auth, &headers)?, &model, change)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"gateway_budget_changed"})),
+            )
+                .into_response(),
+            other => store_error(other),
+        })
+}
+
 /// List organization role candidates and their current revision as a superadmin.
 #[utoipa::path(get, path = "/api/v1/admin/organizations/{id}/members", tag = "Administration", responses((status = 200, body = jewel_store::Roster)))]
 pub(super) async fn roster(

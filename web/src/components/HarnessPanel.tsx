@@ -2,6 +2,8 @@
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
 import { Icon } from "./Icon";
+import type { DataState } from "./JewelApp";
+import GatewayBudget from "./GatewayBudget";
 
 type Plan = {
   available: string[];
@@ -200,7 +202,50 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
   );
 }
 
-export function HarnessPanel({ model, admin, available, api, reload, time, setup }: Props) {
+export default function ModelCards({
+  data,
+  setup,
+  ...props
+}: Pick<Props, "available" | "api" | "reload"> & { data: DataState; setup?: string }) {
+  const { tr, term, time } = useLanguage();
+  const admin = !!data.identity?.is_superadmin;
+  const manage = !data.identity || admin;
+  return [...data.models]
+    .sort((a, b) => Number(b.id === setup) - Number(a.id === setup))
+    .map((model) => {
+      const adapted = model.adaptation_status === "adapted";
+      const retest = model.adaptation_status === "needs_retest";
+      const lines = [
+        [tr("model"), model.model],
+        [tr("scope"), term(model.scope)],
+        [tr("protocol"), term(model.protocol)],
+        ["Harness", model.harness],
+      ];
+      if (manage) lines.push([tr("key"), `•••• ${model.api_key_last4 || tr("notSet")}`]);
+      return (
+        <div className="j-card flex min-w-0 flex-col gap-3 p-4 [overflow-wrap:anywhere]" key={model.id}>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="flex min-w-0 items-center gap-2 text-[15px] font-bold">
+              <Icon name="cpu" size={18} />
+              {model.name}
+            </h2>
+            <span className={`j-chip shrink-0 j-chip-${adapted ? "ok" : retest ? "warn" : "run"}`}>
+              {tr(adapted ? "evaluated" : retest ? "retestNeeded" : "notEvaluated")}
+            </span>
+          </div>
+          {lines.map(([label, value]) => (
+            <div className="model-line flex justify-between text-xs" key={label}>
+              <span className="text-[var(--muted)]">{label}</span>
+              <b>{value}</b>
+            </div>
+          ))}
+          {manage && <HarnessPanel {...props} setup={setup === model.id} model={model} admin={admin} time={time} />}
+        </div>
+      );
+    });
+}
+
+function HarnessPanel({ model, admin, available, api, reload, time, setup }: Props) {
   const { tr } = useLanguage();
   const base = `/api/v1/models/${encodeURIComponent(model.id)}`;
   const [reports, setReports] = useState<Report[]>([]);
@@ -291,6 +336,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
   return (
     <div className="flex flex-col gap-2 text-xs">
       {admin && <ModelProbe api={api} base={base} />}
+      {admin && <GatewayBudget api={api} url={`${base}/budget`} />}
       {setup && !latest && (
         <p className="font-semibold text-[var(--brand)]">{tr("modelSavedStepChooseAnEvaluationPlan")}</p>
       )}

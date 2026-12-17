@@ -31,6 +31,8 @@ pub use audit::{AuditPage, AuditSearch};
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
 mod agent_git;
+mod gateway_budget;
+pub use gateway_budget::{GatewayBudget, GatewayBudgetChange, GatewayRates};
 mod git_access;
 pub use agent_git::AgentGitToken;
 mod git_tokens;
@@ -106,6 +108,8 @@ pub use workflow_checks::{
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("gateway_budget_exceeded")]
+    GatewayBudgetExceeded,
     #[error("git_storage_full")]
     GitStorageFull,
     #[error("password_service_busy")]
@@ -681,6 +685,7 @@ pub struct CreateModelProfileInput<'a> {
 
 #[derive(Debug, Clone)]
 pub struct IssueGatewayTokenInput<'a> {
+    pub max_cents: Option<i64>,
     pub model_id: &'a str,
     pub run_id: &'a str,
     pub ttl_seconds: i64,
@@ -906,6 +911,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS gateway_tokens (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, model_id TEXT NOT NULL REFERENCES model_profiles(id), run_id TEXT NOT NULL REFERENCES runs(id), expires_at TEXT NOT NULL, input_budget INTEGER NOT NULL, output_budget INTEGER NOT NULL, used_input INTEGER NOT NULL DEFAULT 0, used_output INTEGER NOT NULL DEFAULT 0, requests_per_minute INTEGER NOT NULL DEFAULT 60, request_count INTEGER NOT NULL DEFAULT 0, window_started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS gateway_usage (id TEXT PRIMARY KEY, token_id TEXT NOT NULL REFERENCES gateway_tokens(id) ON DELETE CASCADE, run_id TEXT NOT NULL, model_id TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS gateway_usage_by_token_time ON gateway_usage(token_id, created_at)").execute(&pool).await?;
+        gateway_budget::migrate(&pool).await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS gateway_usage_by_time ON gateway_usage(created_at)",
         )
@@ -3234,12 +3240,14 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("gateway token limits".into()));
         }
-        let issued = sqlx::query("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute)
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let issued = sqlx::query_as("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute)
             SELECT ?, ?, m.model_id, r.id, datetime('now', ?), ?, ?, ? FROM runs r
             JOIN tasks t ON t.id=r.task_id JOIN eligible_models m ON m.repository_id=t.repository_id AND m.model_id=?
             WHERE r.id=? AND r.state NOT IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused')
             AND (EXISTS (SELECT 1 FROM run_models WHERE run_id=r.id AND model_id=m.model_id)
-                OR (m.scope='instance' AND NOT EXISTS (SELECT 1 FROM run_models WHERE run_id=r.id)))")
+                OR (m.scope='instance' AND NOT EXISTS (SELECT 1 FROM run_models WHERE run_id=r.id)))
+            RETURNING id, model_id, run_id, expires_at, input_budget, output_budget, used_input, used_output, requests_per_minute, request_count, revoked, created_at")
             .bind(token_id)
             .bind(hash_token(token))
             .bind(format!("+{} seconds", input.ttl_seconds))
@@ -3248,14 +3256,15 @@ impl Store {
             .bind(input.requests_per_minute)
             .bind(input.model_id)
             .bind(input.run_id)
-            .execute(&self.pool)
-            .await?;
-        if issued.rows_affected() != 1 {
-            return Err(StoreError::InvalidTransition(
+            .fetch_optional(&mut *tx)
+            .await?.ok_or_else(|| StoreError::InvalidTransition(
                 "run cannot receive gateway tokens".into(),
-            ));
+            ))?;
+        if let Some(cap) = input.max_cents {
+            gateway_budget::pin(&mut tx, input.model_id, token_id, cap).await?;
         }
-        self.gateway_token(token_id).await
+        tx.commit().await?;
+        Ok(issued)
     }
 
     pub async fn gateway_token(&self, id: &str) -> Result<GatewayTokenRecord, StoreError> {
@@ -3266,18 +3275,19 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    pub async fn authorize_gateway_token(
+    /// Authorize and reserve the serialized provider request before sending it.
+    pub async fn reserve_gateway_request(
         &self,
         token: &str,
         run_id: &str,
         model_id: &str,
-        input_tokens: i64,
+        input_bytes: i64,
         output_tokens: i64,
     ) -> Result<String, StoreError> {
         if token.is_empty()
             || run_id.is_empty()
             || model_id.is_empty()
-            || input_tokens < 0
+            || input_bytes < 0
             || output_tokens < 0
         {
             return Err(StoreError::InvalidValue("gateway authorization".into()));
@@ -3291,6 +3301,8 @@ impl Store {
         if current.run_id != run_id || current.model_id != model_id {
             return Err(StoreError::InvalidValue("gateway token scope".into()));
         }
+        let input_tokens =
+            gateway_budget::admit(&mut transaction, &current, input_bytes, output_tokens).await?;
         if input_tokens > current.input_budget - current.used_input
             || output_tokens > current.output_budget - current.used_output
         {
@@ -4869,6 +4881,9 @@ mod tests {
             sqlx::raw_sql(change).execute(store.pool()).await?;
             assert!(matches!(with_request_actor(actor.into(), audit()).await, Err(StoreError::Forbidden)));
             assert!(matches!(with_request_actor(actor.into(), store.admin_usage(&session)).await, Err(StoreError::Forbidden)));
+            assert!(matches!(with_request_actor(actor.into(), store.gateway_budget(&session,"model")).await, Err(StoreError::Forbidden)));
+            let change = GatewayBudgetChange {expected_revision: "0".into(),enabled:false,rates:None};
+            assert!(matches!(with_request_actor(actor.into(), store.set_gateway_budget(&session,"model",change)).await, Err(StoreError::Forbidden)));
         }
         remove_fixture(store, path).await;
         Ok(())
@@ -9853,6 +9868,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_amount_is_shared_across_retries_and_pinned_per_credential(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='owner'")
+            .execute(store.pool())
+            .await?;
+        store.create_run("run", "task").await?;
+        store.create_run("other", "task").await?;
+        let issue = |run, cap| IssueGatewayTokenInput {
+            run_id: run,
+            model_id: "model",
+            ttl_seconds: 900,
+            input_budget: 500,
+            output_budget: 500,
+            requests_per_minute: 10,
+            max_cents: cap,
+        };
+        store
+            .issue_gateway_token("a", "a", &issue("run", None))
+            .await?;
+        let rates = GatewayRates {
+            input_cents_per_million: 100_000,
+            output_cents_per_million: 200_000,
+            run_max_cents: 2,
+        };
+        let change = GatewayBudgetChange {
+            expected_revision: "0".into(),
+            enabled: true,
+            rates: Some(rates),
+        };
+        let saved = with_request_actor(
+            "owner".into(),
+            store.set_gateway_budget(&session, "model", change),
+        )
+        .await?;
+        store
+            .issue_gateway_token("b", "b", &issue("run", None))
+            .await?;
+        store
+            .issue_gateway_token("pin", "pin", &issue("run", Some(1)))
+            .await?;
+        // Each reservation uses 1.1 cents; two concurrent roles cannot both spend it.
+        let call = |id| store.reserve_gateway_request(id, "run", "model", 5, 3);
+        let (used, winner) = match tokio::join!(call("a"), call("b")) {
+            (Ok(id), Err(StoreError::GatewayBudgetExceeded)) => (id, "a"),
+            (Err(StoreError::GatewayBudgetExceeded), Ok(id)) => (id, "b"),
+            other => panic!("unexpected admission: {other:?}"),
+        };
+        store.revoke_gateway_token("model", winner).await?;
+        store
+            .issue_gateway_token("new", "new", &issue("run", None))
+            .await?;
+        assert!(matches!(
+            call("new").await,
+            Err(StoreError::GatewayBudgetExceeded)
+        ));
+        assert_eq!(store.gateway_token("new").await?.request_count, 0);
+        store
+            .issue_gateway_token("other", "other", &issue("other", None))
+            .await?;
+        store
+            .reserve_gateway_request("other", "other", "model", 10, 5)
+            .await?;
+        for _ in 0..2 {
+            store.settle_gateway_usage(&used, 3, 3).await?;
+        }
+        let next = call("new").await?; // exactly 2 cents, without per-call rounding
+        store.settle_gateway_usage(&next, 10, 6).await?; // provider overrun is recorded
+        assert!(matches!(
+            store
+                .reserve_gateway_request("pin", "run", "model", 1, 1)
+                .await,
+            Err(StoreError::GatewayBudgetExceeded)
+        ));
+        let disable = GatewayBudgetChange {
+            expected_revision: saved.revision,
+            enabled: false,
+            rates: None,
+        };
+        with_request_actor(
+            "owner".into(),
+            store.set_gateway_budget(&session, "model", disable),
+        )
+        .await?;
+        store.pool().close().await;
+        let store = Store::connect(&path).await?;
+        assert!(matches!(
+            store
+                .reserve_gateway_request("pin", "run", "model", 5, 3)
+                .await,
+            Err(StoreError::GatewayBudgetExceeded)
+        ));
+        store
+            .reserve_gateway_request("pin", "run", "model", 4, 3)
+            .await?;
+        store
+            .reserve_gateway_request("new", "run", "model", 5, 3)
+            .await?;
+        assert_eq!(store.gateway_token("pin").await?.used_input, 4);
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn gateway_tokens_persist_scope_budget_usage_and_revocation() {
         let path =
             std::env::temp_dir().join(format!("jewel-gateway-token-{}.db", uuid::Uuid::now_v7()));
@@ -9896,12 +10016,12 @@ mod tests {
             .unwrap();
         let token = issue_gateway_token_for_test(&store, &model.id, &run.id).await;
         let used = store
-            .authorize_gateway_token(&token, &run.id, &model.id, 10, 5)
+            .reserve_gateway_request(&token, &run.id, &model.id, 39, 5)
             .await
             .unwrap();
         assert_eq!(store.gateway_token("token-1").await.unwrap().used_input, 10);
         assert!(store
-            .authorize_gateway_token(&token, "other-run", &model.id, 1, 1)
+            .reserve_gateway_request(&token, "other-run", &model.id, 1, 1)
             .await
             .is_err());
         let usage = store.gateway_usage(&run.id).await.unwrap();
@@ -9936,7 +10056,7 @@ mod tests {
             .revoke_gateway_token("other", "token-1")
             .await
             .is_err());
-        let request = || store.authorize_gateway_token(&token, &run.id, &model.id, 92, 98);
+        let request = || store.reserve_gateway_request(&token, &run.id, &model.id, 368, 98);
         let results = tokio::join!(request(), request());
         assert!(matches!(
             results,
@@ -9948,6 +10068,7 @@ mod tests {
             .unwrap();
         assert!(!store.gateway_token_is_valid(&token).await.unwrap());
         let limits = IssueGatewayTokenInput {
+            max_cents: None,
             model_id: &model.id,
             run_id: &run.id,
             ttl_seconds: 60,
@@ -9959,7 +10080,7 @@ mod tests {
             .issue_gateway_token("token-2", "limited", &limits)
             .await
             .unwrap();
-        let request = || store.authorize_gateway_token("limited", &run.id, &model.id, 1, 1);
+        let request = || store.reserve_gateway_request("limited", &run.id, &model.id, 1, 1);
         assert!(matches!(
             tokio::join!(request(), request()),
             (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))
@@ -9984,6 +10105,7 @@ mod tests {
                 "token-1",
                 token,
                 &IssueGatewayTokenInput {
+                    max_cents: None,
                     model_id,
                     run_id,
                     ttl_seconds: 900,

@@ -31,6 +31,15 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(server_access::invite))
         .routes(routes!(server_access::search_audit).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_access::admin_usage))
+        .routes(
+            routes!(
+                server_access::gateway_budget,
+                server_access::set_gateway_budget
+            )
+            .layer(DefaultBodyLimit::max(4096)),
+        )
+        .routes(routes!(issue_model_token).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(revoke_model_token))
         .routes(routes!(list_organizations, create_organization))
         .routes(routes!(server_access::roster, server_access::set_role))
         .routes(routes!(list_repositories, create_repository))

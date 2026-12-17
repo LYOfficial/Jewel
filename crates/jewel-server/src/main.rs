@@ -433,11 +433,6 @@ async fn serve() -> Result<()> {
             axum::routing::put(adaptation::choose),
         )
         .route("/api/v1/models/{id}/probe", post(model_probe::probe))
-        .route("/api/v1/models/{id}/tokens", post(issue_model_token))
-        .route(
-            "/api/v1/models/{id}/tokens/{token_id}/revoke",
-            post(revoke_model_token),
-        )
         .route("/api/v1/models/{id}/chat", post(model_chat))
         .route("/api/v1/models/{id}/usage", get(model_usage))
         .route(
@@ -2736,9 +2731,13 @@ struct ModelChatRequest {
     stream: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct IssueModelTokenRequest {
     run_id: String,
+    /// Optional stricter US cent cap at issuance prices, within the model's Run limit.
+    #[schema(minimum = 0, maximum = 10000000)]
+    max_cents: Option<i64>,
     #[serde(default = "default_gateway_ttl")]
     ttl_seconds: i64,
     #[serde(default = "default_gateway_input_budget")]
@@ -2762,6 +2761,19 @@ fn default_gateway_rpm() -> i64 {
     60
 }
 
+#[derive(serde::Serialize, utoipa::ToSchema)]
+struct ModelTokenReceipt {
+    token: String,
+    token_id: String,
+    expires_at: String,
+    model: String,
+}
+
+/// Issue a short-lived model credential. The plaintext is returned only once.
+#[utoipa::path(post, path = "/api/v1/models/{id}/tokens", tag = "Gateway", request_body = IssueModelTokenRequest,
+    responses((status = 201, body = ModelTokenReceipt), (status = 400, description = "Invalid limits or missing price"),
+        (status = 404, description = "Unknown model or Run"), (status = 409, description = "Run or model not eligible"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid request fields")))]
 async fn issue_model_token(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -2791,6 +2803,7 @@ async fn issue_model_token(
             &token_id,
             &issued.value,
             &jewel_store::IssueGatewayTokenInput {
+                max_cents: request.max_cents,
                 model_id: &id,
                 run_id: &request.run_id,
                 ttl_seconds: request.ttl_seconds,
@@ -2803,12 +2816,21 @@ async fn issue_model_token(
     {
         Ok(record) => (
             StatusCode::CREATED,
-            Json(json!({"token": issued.value, "token_id": record.id, "expires_at": record.expires_at, "model": profile.model})),
-        ).into_response(),
+            Json(ModelTokenReceipt {
+                token: issued.value,
+                token_id: record.id,
+                expires_at: record.expires_at,
+                model: profile.model,
+            }),
+        )
+            .into_response(),
         Err(error) => store_error(error),
     }
 }
 
+/// Revoke one credential. Prior usage stays charged to the Run.
+#[utoipa::path(post, path = "/api/v1/models/{id}/tokens/{token_id}/revoke", tag = "Gateway",
+    responses((status = 204), (status = 404, description = "Unknown token for this model")))]
 async fn revoke_model_token(
     State(store): State<Store>,
     Path((model_id, token_id)): Path<(String, String)>,
@@ -2863,20 +2885,23 @@ async fn model_chat(
         Ok(value) => value,
         Err(error) => return store_error(error),
     };
-    let input_tokens = body.to_string().len().div_ceil(4) as i64;
+    let input_bytes = body.to_string().len() as i64;
     let usage_id = match store
-        .authorize_gateway_token(
+        .reserve_gateway_request(
             token,
             &request.run_id,
             &id,
-            input_tokens,
+            input_bytes,
             i64::from(max_tokens),
         )
         .await
     {
         Ok(usage_id) => usage_id,
         Err(error) => {
-            let status = if matches!(error, StoreError::Conflict) {
+            let status = if matches!(
+                error,
+                StoreError::Conflict | StoreError::GatewayBudgetExceeded
+            ) {
                 StatusCode::TOO_MANY_REQUESTS
             } else if matches!(error, StoreError::NotFound) {
                 StatusCode::UNAUTHORIZED
@@ -6004,6 +6029,7 @@ async fn run_workflow(
 
 fn store_error(error: StoreError) -> Response {
     let status = match &error {
+        StoreError::GatewayBudgetExceeded => StatusCode::TOO_MANY_REQUESTS,
         StoreError::GitStorageFull => StatusCode::INSUFFICIENT_STORAGE,
         StoreError::PasswordBusy => {
             return login::limited(Duration::from_secs(1), "password_service_busy")

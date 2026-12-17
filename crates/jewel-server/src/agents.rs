@@ -878,6 +878,7 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
                     &id,
                     token,
                     &IssueGatewayTokenInput {
+                        max_cents: None,
                         run_id: run,
                         model_id: &model.model_id,
                         ttl_seconds: 720,

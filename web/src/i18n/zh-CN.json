@@ -84,6 +84,8 @@
   "revokeServer": "撤销全部权限",
   "noGrantMembers": "暂无可授权的普通成员。",
   "grantSaved": "服务器权限已保存。",
+  "grantChanged": "该成员的权限已被修改，本次更改未保存。请重新选择成员，核对最新权限。",
+  "grantReceiptUnknown": "无法确认权限是否已保存。请重新选择成员，核对最新权限后再操作。",
   "releaseConfigRequired": "请检查默认分支的 .jewel/jewel.yml，需包含健康检查、回滚命令和回滚健康检查。",
   "deployAfterMerge": "合并后部署至：{0}",
   "deployAfterApproval": "合并后须经超级管理员批准才能部署至：{0}",

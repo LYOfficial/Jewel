@@ -154,8 +154,13 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   session with worker access. They are always unprivileged `presubmit` jobs.
   Retrying an actor-scoped request ID checks current permissions before
   returning any original job, including after a worker has been assigned.
-* Grants are per host and human account, denied by default. Grant changes and
-  audit entries commit together. Delegated execution requires a personal repository
+* Grants are per host and human account, denied by default. Roster reads and
+  changes verify the original login session and current manager authority in
+  their respective transactions. Member creation rechecks the administrator
+  after password hashing. Grant changes and audit entries commit together.
+  Only superadmins can change a manager's rights. The web form compares all
+  four rights before writing; legacy POST clients replace them unconditionally.
+  Delegated execution requires a personal repository
   and is checked again at dispatch and before starting a release. Grants control
   scheduling, not OS isolation. Only delegate to people trusted with that account and
   its files, network and socket privileges. Use separate hosts for different

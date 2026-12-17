@@ -931,6 +931,12 @@ agent and evaluation slots. Save compares all four original values and records
 `server.edited` in the same transaction. To change the SSH endpoint, account
 or role, remove and re-enroll the host under the trust rules below.
 
+In **Server permissions**, select a member and review each right separately.
+Changes to a member's permissions by another manager can make your form stale.
+After a conflict or unconfirmed save, the panel reloads the roster and clears
+the selection. Select the member again to verify their rights before saving or
+revoking. A failed roster read can be retried without resending the change.
+
 An initial SSH exit status 127 leaves the server pending. Choose **Install node**;
 checking for updates before installation returns 409 `node_not_installed`.
 The initial SSH and platform check has a 15-second deadline. Installation

@@ -1555,17 +1555,21 @@ mod tests {
             UPDATE repositories SET owner='op'; UPDATE servers SET host_key_confirmed=1,status='ready';
             UPDATE run_releases SET delegated_by='op';
             INSERT INTO runs(id,task_id,state) VALUES('held','task','Created');").execute(store.pool()).await?;
-        let actor = crate::AuthUserRecord {
-            user: store.user("admin").await?,
-            is_superadmin: true,
-            must_change_password: false,
-        };
+        sqlx::query("INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','test',0)").execute(store.pool()).await?;
+        let session = store.issue_password_session("admin", "test").await?;
         let grant = |deploy| crate::ServerGrant {
             user_id: "op".into(),
             deploy,
             ..Default::default()
         };
-        store.set_server_grant("s", &actor, &grant(true)).await?;
+        let assign = async |deploy| {
+            crate::with_request_actor(
+                "admin".into(),
+                store.set_server_grant("s", &session, &grant(deploy), None),
+            )
+            .await
+        };
+        assign(true).await?;
         store
             .bind_release_for("held", "s", "digest", "op", true, true)
             .await?;
@@ -1576,8 +1580,8 @@ mod tests {
         Store::record_merge(&mut tx, "held", "revision").await?;
         tx.commit().await?;
         let id = store.release("held").await?.deployment_id.unwrap();
-        store.set_server_grant("s", &actor, &grant(false)).await?;
-        store.set_server_grant("s", &actor, &grant(true)).await?;
+        assign(false).await?;
+        assign(true).await?;
         assert!(matches!(
             store
                 .decide_release(&id, "admin", "s", "revision", true)

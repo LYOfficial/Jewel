@@ -24,7 +24,7 @@ document does not grant access to the operations it describes.
 
 The Forge subset covers password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
-server settings, code browsing and
+server settings and permissions, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
@@ -295,7 +295,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET/POST | `/api/v1/ssh-keys` | Personal human session only. List `{items,enabled}` or save `{method:"generate",title}` / `{method:"import",title,private_key,passphrase?}`. POST accepts at most 128 KiB, no extra fields; private key and passphrase are write-only (65536 and 4096 bytes). Returns only ID, title, fingerprint, public key and creation time. Up to 32 distinct keys per user. |
 | POST | `/api/v1/ssh-keys/{id}/remove` | Remove your own key from the vault. Other owners' IDs return 404. |
 | POST | `/api/v1/servers/identity` | `{host,port,name?}` → `{fingerprint}` from SSH key exchange, without user authentication on the node. An optional enrollment name is validated before connecting; a live or revoking name returns 409 `server_name_taken`. This check does not reserve a name. Compare the fingerprint with a trusted source. |
-| GET/POST | `/api/v1/servers/{id}/permissions` | Superadmin or host manager. GET returns `{users,items}`; POST replaces `{user_id,manage,operate,can_use,deploy}` with all four booleans required. All false removes the grant. |
+| GET/PUT/POST | `/api/v1/servers/{id}/permissions` | Human superadmin or host manager. GET returns `{users,items}`. PUT compares and replaces one member's grant with `{expected,grant}`. POST replaces a grant unconditionally for existing clients. Both writes are limited to 4096 bytes. |
 | PUT | `/api/v1/servers/{id}/settings` | Human superadmin or host manager. Send `{expected,settings}` with all four fields `{name,region,labels,capacity}` in each object. Decode the server row's `labels` JSON string to a string array. Returns the saved settings. 16 KiB maximum. SSH identity and role cannot be changed. 409 `server_name_taken`, `server_capacity_busy` or `server_settings_changed` (stale fields, removal or key rotation). Capacity 1–1024, exactly 1 on deployment targets. |
 | GET/POST | `/api/v1/servers` | List or register a server. For managed enrollment include `name,host,port,user,role` (`worker`, `deploy` or `trusted`), `host_key_confirmed:true`, `host_key_fingerprint` and `login` (`{method:"password",password}`, `{method:"saved_key",key_id}` from the caller's vault, or one-time `{method:"private_key",private_key,passphrase?}`). Returns 201 after dedicated key verification. An existing name, including a removal in progress, returns 409 `server_name_taken`. Host identity change or violation of trusted host isolation also returns 409. Omitting `login` selects legacy file-key registration for `worker` and `deploy` only. `trusted` requires a signed-in human superadmin, permits no delegated grants and cannot be specified as a job runner or deployment target. |
 | POST | `/api/v1/servers/{id}/revoke` | Human superadmin only. [Check and confirm removal](OPERATIONS.md#enroll-an-ssh-server). Only `phase:"revoked"` releases the name. Registering again creates a fresh ID and managed key, without copying permissions, probes or deployment bindings. Historical IDs and trust boundaries survive removal. |
@@ -489,6 +489,15 @@ Personal owners and instance superadmins can POST `{visibility,expected_revision
 `private` removes the baseline read grant. Both `internal` and `public` allow all signed-in human members to browse and clone code, including history. Neither allows anonymous access. Direct grants and organization roles continue to apply.
 
 ### Server permissions
+
+Read the roster before editing. Each grant is `{user_id,manage,operate,can_use,deploy}`;
+all four booleans are required. Use the same member ID in `expected` and
+`grant`. All false means no existing grant in `expected`, or removal in
+`grant`. The controller checks the original session, current manager rights and
+the member's four stored flags in the write transaction. A different snapshot
+returns 409 `server_grant_changed`. Changes for other members do not conflict.
+Read the roster again after a conflict or uncertain response; do not replay a
+write automatically. This comparison checks current values, not edit history.
 
 After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns readable repositories, personal tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
 

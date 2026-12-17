@@ -3508,13 +3508,46 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(deploy_card.get_by_text('lost-receipt', exact=False)).to_be_visible()
     assert api(deploy_path, dict(expected=changed, settings=original), admin, method='PUT') == original
     print('Trilingual server edits, name conflict, delegated management and concurrent change protection OK')
-    page.get_by_role('button', name=m['serverPermissions']).first.click()
-    selector = page.get_by_label(m['grantMember'])
+    endpoint = base + '/api/v1/' + permissions
+    page.route(endpoint, lambda route: route.fulfill(json=dict(users=[], items=[{}])), times=1)
+    card.get_by_role('button', name=m['serverPermissions']).click()
+    expect(card.get_by_text(m['couldNotLoadDataTryAgain'])).to_be_visible()
+    card.get_by_role('button', name=m['retry'], exact=True).click()
+    selector = card.get_by_label(m['grantMember'])
     selector.select_option(alice)
-    if page.get_by_label(m['grantUse']).count() == 0:
-        page.get_by_role('button', name=m['serverPermissions']).first.click()
-        page.get_by_role('button', name=m['serverPermissions']).last.click()
-        selector.select_option(alice)
+    save_rights = card.get_by_role('button', name=m['saveChanges'], exact=True)
+    expect(save_rights).to_be_disabled()
+    api(permissions, grant(alice, operate=True), manager)
+    card.get_by_label(m['grantUse']).check()
+    with page.expect_response(lambda r: r.url == endpoint and r.request.method == 'PUT') as conflict:
+        save_rights.click()
+    assert conflict.value.status == 409
+    assert conflict.value.request.post_data_json == dict(expected=grant(alice), grant=grant(alice, can_use=True))
+    expect(selector).to_have_value('')
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        expect(card.get_by_text(messages['grantChanged'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    selector.select_option(alice)
+    expect(card.get_by_label(m['grantOperate'])).to_be_checked()
+    expect(card.get_by_label(m['grantUse'])).not_to_be_checked()
+
+    def lose_grant(route):
+        assert route.request.method == 'PUT'
+        assert route.request.post_data_json == dict(expected=grant(alice, operate=True), grant=grant(alice))
+        assert route.fetch().status == 200
+        route.fulfill(status=200, json=grant(bob_id))
+
+    page.route(endpoint, lose_grant, times=1)
+    with page.expect_response(lambda r: r.url == endpoint and r.request.method == 'GET'):
+        card.get_by_role('button', name=m['revokeServer']).click()
+    expect(card.get_by_text(m['grantReceiptUnknown'], exact=True)).to_be_visible()
+    expect(selector).to_have_value('')
+    selector.select_option(alice)
+    expect(card.get_by_label(m['grantOperate'])).not_to_be_checked()
+    expect(card.get_by_role('button', name=m['revokeServer'])).to_have_count(0)
+    print('Host grants: malformed list recovery, competing manager, translated conflict and mismatched revoke receipt OK')
     page.get_by_label(m['grantUse']).check()
     page.get_by_role('button', name=m['saveChanges'], exact=True).click()
     expect(page.get_by_text(m['grantSaved'])).to_be_visible()

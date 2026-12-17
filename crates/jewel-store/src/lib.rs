@@ -87,7 +87,7 @@ mod reviewer;
 mod server_access;
 mod server_revocation;
 mod server_rotation;
-pub use server_access::{ServerGrant, ServerSettings, ServerSettingsChange};
+pub use server_access::{ServerGrant, ServerPermissions, ServerSettings, ServerSettingsChange};
 pub use server_revocation::Revocation;
 pub use server_rotation::ServerRotation;
 mod schedules;
@@ -5447,15 +5447,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grant_writes_recheck_the_session_after_waiting_for_the_writer(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "host", 1).await;
+        sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1),('u','user','User',0);
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','unused',0),('u','unused',0);")
+            .execute(store.pool()).await?;
+        let session = store.issue_password_session("admin", "unused").await?;
+        let other = store.issue_password_session("admin", "unused").await?;
+        let grant = ServerGrant {
+            user_id: "u".into(),
+            can_use: true,
+            ..Default::default()
+        };
+        let assign = async |token: &str| {
+            with_request_actor(
+                "admin".into(),
+                store.set_server_grant("host", token, &grant, None),
+            )
+            .await
+        };
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(hash_token(&session))
+            .execute(&mut *tx)
+            .await?;
+        let roster = async |token: &str| {
+            with_request_actor("admin".into(), store.server_grants("host", token)).await
+        };
+        assert!(roster(&session).await?.items.is_empty());
+        {
+            let pending = assign(&session);
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            tx.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+        }
+        assert!(matches!(roster(&session).await, Err(StoreError::Forbidden)));
+        assert!(roster(&other).await?.items.is_empty());
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(assign(&other).await, Err(StoreError::Forbidden)));
+        assert!(matches!(
+            with_request_actor("admin".into(), store.create_member(&other, "newuser")).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE event->>'$.kind' IN ('member.created','server.grant')").fetch_one(store.pool()).await?, 0);
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn trusted_host_is_exclusive_and_not_a_general_worker() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1),('user','user','User',0);
-          INSERT INTO auth_accounts(user_id,password_hash) VALUES('user','unused');").execute(store.pool()).await?;
-        let admin = AuthUserRecord {
-            user: store.user("admin").await?,
-            is_superadmin: true,
-            must_change_password: false,
-        };
+          INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('user','unused',1),('admin','unused',0);").execute(store.pool()).await?;
+        let admin = store.issue_password_session("admin", "unused").await?;
         let dedicated = CreateServerInput {
             name: "dedicated",
             host: "trusted.example",
@@ -5519,7 +5572,11 @@ mod tests {
                 ..rights
             };
             assert!(matches!(
-                store.set_server_grant("dedicated", &admin, &grant).await,
+                with_request_actor(
+                    "admin".into(),
+                    store.set_server_grant("dedicated", &admin, &grant, None)
+                )
+                .await,
                 Err(StoreError::Forbidden)
             ));
         }
@@ -6761,10 +6818,17 @@ mod tests {
                 .await?;
             sqlx::query("INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES(?,'unused',0)").bind(name).execute(store.pool()).await?;
         }
-        let admin = AuthUserRecord {
-            user: store.user("admin").await?,
-            is_superadmin: true,
-            must_change_password: false,
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        let session = store.issue_password_session("admin", "unused").await?;
+        let admin = store.session_auth_user(&session).await?.unwrap();
+        let assign = async |store: &Store, id: &str, grant: &ServerGrant| {
+            with_request_actor(
+                "admin".into(),
+                store.set_server_grant(id, &session, grant, None),
+            )
+            .await
         };
         let member = AuthUserRecord {
             user: store.user("acme").await?,
@@ -6788,22 +6852,18 @@ mod tests {
             ..none.clone()
         };
         assert!(store.visible_servers(Some(&member)).await?.is_empty());
-        assert!(store
-            .set_server_grant("target", &admin, &use_b)
-            .await
-            .is_err());
-        store.set_server_grant("b", &admin, &use_b).await?;
-        store.set_server_grant("target", &admin, &deploy).await?;
-        store
-            .set_server_grant(
-                "target",
-                &admin,
-                &ServerGrant {
-                    user_id: "other".into(),
-                    ..deploy.clone()
-                },
-            )
-            .await?;
+        assert!(assign(&store, "target", &use_b).await.is_err());
+        assign(&store, "b", &use_b).await?;
+        assign(&store, "target", &deploy).await?;
+        assign(
+            &store,
+            "target",
+            &ServerGrant {
+                user_id: "other".into(),
+                ..deploy.clone()
+            },
+        )
+        .await?;
         assert!(matches!(
             store
                 .bind_release_for("run", "target", "digest", "other", true, false)
@@ -6813,7 +6873,7 @@ mod tests {
         store
             .bind_release_for("run", "target", "digest", "acme", true, false)
             .await?;
-        store.set_server_grant("target", &admin, &none).await?;
+        assign(&store, "target", &none).await?;
         assert!(matches!(
             store.release("run").await,
             Err(StoreError::NotFound)
@@ -6860,7 +6920,7 @@ mod tests {
             true
         );
         assert_eq!(store.queued_jobs(1).await?.len(), 1);
-        store.set_server_grant("b", &admin, &none).await?;
+        assign(&store, "b", &none).await?;
         assert!(store.queued_jobs(1).await?.is_empty());
         assert!(store.claim_job("job").await.is_err());
         assert!(store.claim_agent().await?.is_none());
@@ -6871,7 +6931,7 @@ mod tests {
                 .await,
             Err(StoreError::Forbidden)
         ));
-        store.set_server_grant("b", &admin, &use_b).await?;
+        assign(&store, "b", &use_b).await?;
         assert_eq!(
             store.claim_job("job").await?.runner_server_id.as_deref(),
             Some("b")
@@ -6891,7 +6951,7 @@ mod tests {
         assert!(store.guide_agent("run", &member, &guide).await.is_err());
         guide.role = "coder".into();
         store.guide_agent("run", &member, &guide).await?;
-        store.set_server_grant("b", &admin, &none).await?;
+        assign(&store, "b", &none).await?;
         guide.request_id = uuid::Uuid::now_v7().to_string();
         assert!(store.guide_agent("run", &member, &guide).await.is_err());
         assert!(store
@@ -6901,7 +6961,7 @@ mod tests {
         assert!(store.agent_heartbeat(&claim).await.is_err());
         assert!(!store.job_attempt_active("job", 1).await?);
         assert!(!store.job_git_token_allows(&token, "acme", "api").await?);
-        store.set_server_grant("b", &admin, &use_b).await?;
+        assign(&store, "b", &use_b).await?;
         assert_eq!(store.run("run").await?.state, "NeedsHuman");
         assert!(store
             .prepare_publication(&claim, "base", None, "revision", "snapshot", 0)
@@ -6914,7 +6974,7 @@ mod tests {
         assert!(!store.job_attempt_active("job", 1).await?);
         assert!(store.job_attempt_active("job", 2).await?);
         sqlx::query("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'unavailable'); END").execute(store.pool()).await?;
-        assert!(store.set_server_grant("b", &admin, &none).await.is_err());
+        assert!(assign(&store, "b", &none).await.is_err());
         assert_eq!(store.server_grant("b", "acme").await?, use_b);
         assert!(store.job_attempt_active("job", 2).await?);
         sqlx::query("DROP TRIGGER fail_audit")
@@ -6927,8 +6987,8 @@ mod tests {
         store
             .prepare_publication(&next, "base", None, "revision", "checkpoint", 0)
             .await?;
-        store.set_server_grant("b", &admin, &none).await?;
-        store.set_server_grant("b", &admin, &use_b).await?;
+        assign(&store, "b", &none).await?;
+        assign(&store, "b", &use_b).await?;
         assert_eq!(
             store.pending_publications(false).await?,
             [next.attempt.as_str()]
@@ -6974,8 +7034,8 @@ mod tests {
             .is_none());
         let event = serde_json::json!({"kind":"workspace.ready","attempt":live.attempt,"takeover_id":"held"});
         store.workspace_event(&live, "held", None, &event).await?;
-        store.set_server_grant("b", &admin, &none).await?;
-        store.set_server_grant("b", &admin, &use_b).await?;
+        assign(&store, "b", &none).await?;
+        assign(&store, "b", &use_b).await?;
         assert!(store.retain_workspace(&live).await?.is_none());
         assert!(store
             .workspace_event(&live, "held", None, &event)

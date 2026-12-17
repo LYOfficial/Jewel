@@ -37,6 +37,14 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(server_access::search_audit).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_access::admin_usage))
         .routes(routes!(server_access::edit_server).layer(DefaultBodyLimit::max(16 * 1024)))
+        .routes(
+            routes!(
+                server_access::permissions,
+                server_access::replace_grant,
+                server_access::update_grant
+            )
+            .layer(DefaultBodyLimit::max(4096)),
+        )
         .routes(routes!(list_models, create_model))
         .routes(routes!(model_recipients))
         .routes(routes!(model_probe::probe).layer(DefaultBodyLimit::max(4096)))

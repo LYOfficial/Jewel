@@ -362,9 +362,50 @@ def check_budget(call, directory, admin, alice, model, run, extra_secrets):
     print('Gateway pricing: session checks, stale writes, audit rollback, token limit and revocation OK')
 
 
+def check_server_permissions(call, directory, admin, alice, server):
+    path = 'servers/' + server + '/permissions'
+    roster = call(path)
+    assert not roster['items']
+    uid, = [u['id'] for u in roster['users'] if u['username'] == 'alice']
+    assert not any(u['username'] == 'admin' for u in roster['users'])
+    empty = dict(user_id=uid, manage=False, operate=False, can_use=False, deploy=False)
+    read = dict(empty, operate=True)
+    use = dict(empty, can_use=True)
+    change = dict(expected=empty, grant=use)
+    for token in (alice, fixture['STATIC']):
+        call(path, token=token, status=403)
+        call(path, read, 403, token=token)
+        call(path, change, 403, method='PUT', token=token)
+    for method, body in [('POST', read), ('PUT', change)]:
+        api(path, dict(body, extra=True), admin, 422, method=method)
+        api(path, dict(body, extra='z' * 4096), admin, 413, method=method)
+    call(path, dict(change, grant=dict(use, deploy=True)), 400, method='PUT')
+    assert call(path, read) == read
+    assert call(path, change, 409, method='PUT')['error'] == 'server_grant_changed'
+    call(path, dict(change, expected=dict(read, user_id='wrong')), 409, method='PUT')
+    assert call(path)['items'] == [read]
+    edit = dict(change, expected=read)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.execute("""CREATE TRIGGER fail_grant BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind'='server.grant'
+                      BEGIN SELECT RAISE(ABORT,'test'); END""")
+        try:
+            api(path, edit, admin, 500, method='PUT')
+            assert call(path)['items'] == [read]
+        finally:
+            db.execute('DROP TRIGGER fail_grant')
+    assert call(path, edit, method='PUT') == use
+    call(path, dict(expected=read, grant=empty), 409, method='PUT')
+    assert call(path)['items'] == [use]
+    assert call(path, dict(expected=use, grant=empty), method='PUT') == empty
+    assert not call(path)['items']
+    assert len(call('admin/audit/search', dict(q='server.grant'))['items']) == 3
+    print('Server grants: live roster, scoped replacement, stale edits, revocation and audit rollback OK')
+
+
 def check_server_settings(call, directory, admin, alice):
     original = dict(name='worker-a', region='west', labels=['linux'], capacity=3)
     row = api('servers', dict(original, host='localhost', user='demo'), admin, 201)
+    check_server_permissions(call, directory, admin, alice, row['id'])
     path = 'servers/' + row['id'] + '/settings'
     changed = dict(name='worker-b', region='east', labels=['gpu', 'linux'], capacity=2)
     request = dict(expected=original, settings=changed)

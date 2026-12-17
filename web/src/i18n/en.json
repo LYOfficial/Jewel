@@ -84,6 +84,8 @@
   "revokeServer": "Revoke all permissions",
   "noGrantMembers": "No members available for grants.",
   "grantSaved": "Server permissions saved.",
+  "grantChanged": "This member’s permissions changed. Your edit was not saved. Select the member again to review the latest permissions.",
+  "grantReceiptUnknown": "Could not confirm the save. Select the member again and check the current permissions before retrying.",
   "releaseConfigRequired": "Check .jewel/jewel.yml on the default branch. Include a health check, rollback commands and a rollback health check.",
   "deployAfterMerge": "Deploy after merge to: {0}",
   "deployAfterApproval": "Deploy after merge and superadmin approval to: {0}",

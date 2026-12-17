@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { useRefresh } from "./Inbox";
 import { NodeDisk, type DiskSample } from "./NodeDisk";
@@ -11,6 +11,13 @@ type User = { id: string; username: string };
 export type Grant = { user_id: string; manage: boolean; operate: boolean; can_use: boolean; deploy: boolean };
 type Permissions = { items: Grant[]; users: User[] };
 const empty = { user_id: "", manage: false, operate: false, can_use: false, deploy: false };
+const rights = ["manage", "operate", "can_use", "deploy"] as const;
+function validGrant(row: Grant) {
+  return typeof row?.user_id === "string" && !!row.user_id && rights.every((key) => typeof row[key] === "boolean");
+}
+function sameGrant(a: Grant, b: Grant) {
+  return a.user_id === b.user_id && rights.every((key) => a[key] === b[key]);
+}
 
 type DataVolume = DiskSample & { reserve_bytes: number };
 export function DataDisk({ api }: { api: Api }) {
@@ -146,43 +153,73 @@ export function ServerAccess({ api, id, role, admin }: { api: Api; id: string; r
   const { tr } = useLanguage();
   const [data, setData] = useState<Permissions>();
   const [draft, setDraft] = useState(empty);
+  const [revision, refresh] = useState(0);
+  const [failed, setFailed] = useState(false);
+  const mutation = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useFeedback();
   const url = `/api/v1/servers/${encodeURIComponent(id)}/permissions`;
   useEffect(() => {
     const controller = new AbortController();
-    const { signal } = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+    setFailed(false);
     api<Permissions>(url, { signal })
       .then((rows) => {
-        if (!signal.aborted) setData(rows);
+        signal.throwIfAborted();
+        if (
+          !Array.isArray(rows?.users) ||
+          !rows.users.every((u) => typeof u?.id === "string" && u.id && typeof u.username === "string" && u.username) ||
+          !Array.isArray(rows.items) ||
+          !rows.items.every(validGrant) ||
+          new Set(rows.items.map((g) => g.user_id)).size !== rows.items.length ||
+          new Set(rows.users.map((u) => u.id)).size !== rows.users.length
+        )
+          throw new Error();
+        setData(rows);
       })
-      .catch((e) => {
-        if (!signal.aborted) setError(asError(e));
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
       });
-    return () => controller.abort();
-  }, [api, url, setError]);
+    return () => {
+      controller.abort();
+      mutation.current?.abort();
+    };
+  }, [api, url, revision]);
   const existing = data?.items.find((g) => g.user_id === draft.user_id);
+  const expected = existing ?? { ...empty, user_id: draft.user_id };
   const choices = [
     ["manage", "grantManage"],
     ["operate", "grantOperate"],
     ...(role === "worker" ? [["can_use", "grantUse"] as const] : [["deploy", "grantDeploy"] as const]),
   ] as const;
   async function save(grant: Grant) {
-    if (!data || busy || !grant.user_id) return;
+    if (!data || mutation.current || !grant.user_id || sameGrant(expected, grant)) return;
+    const controller = new AbortController();
+    mutation.current = controller;
     setBusy(true);
     setSaved(false);
     setError("");
     try {
-      const result = await api<Grant>(url, { method: "POST", body: JSON.stringify(grant) });
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+      const result = await api<Grant>(url, { method: "PUT", body: JSON.stringify({ expected, grant }), signal });
+      signal.throwIfAborted();
+      if (!validGrant(result) || !sameGrant(result, grant)) throw new Error();
       const items = data.items.filter((row) => row.user_id !== grant.user_id);
-      if (choices.some(([key]) => result[key])) items.push(result);
+      if (rights.some((key) => result[key])) items.push(result);
       setDraft(result);
       setData({ ...data, items });
       setSaved(true);
     } catch (e) {
-      setError(asError(e));
+      if (controller.signal.aborted) return;
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408) {
+        setError(e.status === 409 ? "grantChanged" : asError(e));
+      } else setError("grantReceiptUnknown");
+      setDraft(empty);
+      setData(undefined);
+      refresh((n) => n + 1);
     } finally {
+      mutation.current = null;
       setBusy(false);
     }
   }
@@ -230,7 +267,11 @@ export function ServerAccess({ api, id, role, admin }: { api: Api; id: string; r
                   </label>
                 ))}
                 <div className="flex flex-wrap gap-2">
-                  <button className="j-btn j-btn-sm j-btn-primary" onClick={() => void save(draft)}>
+                  <button
+                    className="j-btn j-btn-sm j-btn-primary"
+                    disabled={sameGrant(expected, draft)}
+                    onClick={() => void save(draft)}
+                  >
                     {tr("saveChanges")}
                   </button>
                   {existing && (
@@ -255,8 +296,15 @@ export function ServerAccess({ api, id, role, admin }: { api: Api; id: string; r
             )}
           </p>
         )
+      ) : failed ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="alert">{tr("couldNotLoadDataTryAgain")}</p>
+          <button className="j-btn j-btn-sm" onClick={() => refresh((n) => n + 1)}>
+            {tr("retry")}
+          </button>
+        </div>
       ) : (
-        !error && <p>{tr("loadingDetails")}</p>
+        <p>{tr("loadingDetails")}</p>
       )}
       {saved && (
         <p role="status" className="text-[var(--ok)]">

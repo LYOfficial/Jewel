@@ -411,10 +411,6 @@ async fn serve() -> Result<()> {
         )
         .route("/api/v1/servers/{id}/docker", post(server_docker))
         .route(
-            "/api/v1/servers/{id}/permissions",
-            get(server_access::list).post(server_access::save),
-        )
-        .route(
             "/api/v1/models/{id}/adapt",
             get(adaptation::plan).post(adaptation::start),
         )

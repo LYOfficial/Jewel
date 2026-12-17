@@ -1073,6 +1073,8 @@
   "usageOutput": "輸出詞元",
   "usageCalls": "{0} 次請求",
   "usageDaily": "每日詞元用量",
+  "usageDate": "選擇用量日期",
+  "usageEmpty": "近 30 天沒有模型閘道請求。",
   "usageScope": "依輸入和輸出詞元總數列出前十名。含尚未結算的預留用量，不含獨立評測。",
   "users": "使用者",
   "stored": "持久化",

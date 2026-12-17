@@ -1073,6 +1073,8 @@
   "usageOutput": "Output tokens",
   "usageCalls": "{0} requests",
   "usageDaily": "Daily token usage",
+  "usageDate": "Select usage date",
+  "usageEmpty": "No model gateway requests in the last 30 days.",
   "usageScope": "Top ten by combined input and output tokens. Includes unsettled reservations and excludes standalone evaluations.",
   "users": "Users",
   "stored": "Stored",

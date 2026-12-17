@@ -28,7 +28,7 @@ export default function GatewayBudget({ api, url }: Props) {
   const { tr } = useLanguage();
   const [open, setOpen] = useState(false);
   const [version, refresh] = useState(0);
-  const { value, error, status } = useResource<Policy>(api, open ? url : undefined, version);
+  const { value, error, status } = useResource<Policy>(api, open ? url : undefined, version, 12000);
   const reload = () => refresh((v) => v + 1);
   return (
     <details

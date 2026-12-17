@@ -1073,6 +1073,8 @@
   "usageOutput": "输出词元",
   "usageCalls": "{0} 次请求",
   "usageDaily": "每日词元用量",
+  "usageDate": "选择用量日期",
+  "usageEmpty": "近 30 天没有模型网关请求。",
   "usageScope": "按输入和输出词元总数列出前十名。含尚未结算的预留用量，不含独立评测。",
   "users": "用户",
   "stored": "持久化",

@@ -356,6 +356,11 @@ def check_administration(page, directory, admin):
         region = page.get_by_role('region', name=t['adminUsage'], exact=True)
         days = region.locator('button[aria-pressed]')
         expect(days).to_have_count(30)
+        date = region.get_by_role('combobox', name=t['usageDate'])
+        assert date.bounding_box()['height'] >= 44
+        date.select_option(index=7)
+        expect(days.nth(7)).to_have_attribute('aria-pressed', 'true')
+        expect(region.get_by_role('status')).to_have_text(days.nth(7).get_attribute('aria-label'))
         expect(region.locator('dd')).to_have_text(['1', '1,500', '62'])
         for label in ('usage-fixture', 'admin/accounting'):
             expect(region.get_by_text(label, exact=True)).to_be_visible()
@@ -365,8 +370,29 @@ def check_administration(page, directory, admin):
         expect(days.nth(4)).to_be_focused()
         days.nth(4).press('End')
         expect(days.last).to_be_focused()
+        assert date.input_value() == days.last.get_attribute('aria-label')[:10]
+        expect(region.locator('button[tabindex="0"]')).to_have_count(1)
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     usage_url = base + '/api/v1/admin/usage'
+    report = api('admin/usage', token=admin)
+    empty = dict(repositories=[], models=[], days=[dict(d, requests=0, input_tokens=0, output_tokens=0) for d in report['days']])
+    page.route(usage_url, lambda r: r.fulfill(json=empty), times=1)
+    region.get_by_role('button', name=m['refresh']).click()
+    expect(region.get_by_role('status')).to_have_text(m['usageEmpty'])
+    expect(region.locator('dd')).to_have_text(['0', '0', '0'])
+    expect(days).to_have_count(0)
+    page.route(usage_url, lambda r: r.fulfill(json=dict(report, days=[None, *report['days'][1:]])), times=1)
+    region.get_by_role('button', name=m['refresh']).click()
+    retry = page.get_by_role('alert').filter(has_text=m['couldNotLoadDataTryAgain']).get_by_role('button', name=m['retry'])
+    expect(retry).to_be_visible()
+    page.route(usage_url, lambda r: pending.append(r), times=1)
+    with page.expect_request(usage_url):
+        retry.click()
+    expect(page.get_by_text(m['loadingMetrics'], exact=True)).to_be_visible()
+    expect(retry).to_be_visible(timeout=16000)
+    retry.click()
+    expect(region.locator('dd')).to_have_text(['1', '1,500', '62'])
+    pending.pop().fulfill(json=empty)
     page.route(usage_url, lambda r: pending.append(r), times=1)
     with page.expect_request(usage_url):
         region.get_by_role('button', name=m['refresh']).click()
@@ -383,7 +409,7 @@ def check_administration(page, directory, admin):
     page.route(base + f'/api/v1/models/{model}/probe', lambda r: r.fulfill(status=429, json={}), times=1)
     page.get_by_role('button', name=m['testConnectionAndToolCalls']).click()
     expect(page.get_by_text(m['tooManyTestsTryAgainInSeconds'])).to_be_visible()
-    print('Admin: three locales, audit pagination, failed request retry, revoked view and 30 keyboard-readable days OK')
+    print('Admin: three locales, audit pagination, timeout recovery, revoked view, empty and 30 selectable days OK')
     path = f'models/{model}/budget'
     endpoint = base + '/api/v1/' + path
     with page.expect_response(endpoint) as response:

@@ -210,21 +210,31 @@ function Audit({ api }: { api: Api }) {
 type Bucket = { label: string; requests: number; input_tokens: number; output_tokens: number };
 type Report = { days: Bucket[]; repositories: Bucket[]; models: Bucket[] };
 const tokens = (b: Bucket) => b.input_tokens + b.output_tokens;
+const validBucket = (b: Bucket) =>
+  typeof b?.label === "string" &&
+  [b.requests, b.input_tokens, b.output_tokens].every((n) => Number.isSafeInteger(n) && n >= 0);
 
 function Usage({ api }: { api: Api }) {
   const { tr, locale } = useLanguage();
   const [version, setVersion] = useState(0);
-  const [day, select] = useState(29);
+  const [date, select] = useState<string>();
   const refresh = () => setVersion((v) => v + 1);
-  const { value, error, status } = useResource<Report>(api, "/api/v1/admin/usage", version);
-  if (!value && !error)
+  const { value, error, status } = useResource<Report>(api, "/api/v1/admin/usage", version, 12000);
+  if (value === undefined && !error)
     return (
       <p role="status" className="p-4">
         {tr("loadingMetrics")}
       </p>
     );
-  if (value?.days?.length !== 30 || !Array.isArray(value.models) || !Array.isArray(value.repositories))
+  if (
+    !value ||
+    ![value.days, value.models, value.repositories].every((rows) => Array.isArray(rows) && rows.every(validBucket)) ||
+    value.days.length !== 30 ||
+    !value.days.every((b, i) => /^\d{4}-\d\d-\d\d$/.test(b.label) && (!i || b.label > value.days[i - 1].label))
+  )
     return <Failure forbidden={status === 403} retry={refresh} />;
+  const selected = value.days.find((b) => b.label === date) ?? value.days[29];
+  const empty = !value.days.some((b) => b.requests || tokens(b));
   const number = (n: number) => n.toLocaleString(locale);
   const peak = Math.max(1, ...value.days.map(tokens));
   const total = (key: keyof Omit<Bucket, "label">) => number(value.days.reduce((sum, b) => sum + b[key], 0));
@@ -252,65 +262,86 @@ function Usage({ api }: { api: Api }) {
           </div>
         ))}
       </dl>
-      <div>
-        <h3 className="font-semibold">{tr("usageDaily")}</h3>
-        <div className="mt-2 flex h-24 items-stretch gap-0.5 border-b border-[var(--line)]">
-          {value.days.map((b, i) => (
-            <button
-              key={b.label}
-              className="flex min-w-0 flex-1 items-end justify-center"
-              aria-pressed={i === day}
-              tabIndex={i === day ? 0 : -1}
-              onKeyDown={(e) => {
-                const index = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: 29 }[e.key];
-                if (index === undefined) return;
-                e.preventDefault();
-                const target = e.currentTarget.parentElement?.children[Math.max(0, Math.min(29, index))];
-                if (target instanceof HTMLButtonElement) target.focus();
-              }}
-              aria-label={detail(b)}
-              title={detail(b)}
-              onFocus={() => select(i)}
-              onClick={() => select(i)}
-              onMouseEnter={() => select(i)}
-            >
-              <span
-                className={`w-full rounded-t ${i === day ? "bg-[var(--brand)]" : tokens(b) ? "bg-[var(--brand)] opacity-50" : "bg-[var(--line)]"}`}
-                style={{ height: tokens(b) ? `max(3px, ${(100 * tokens(b)) / peak}%)` : "2px" }}
-              />
-            </button>
-          ))}
-        </div>
-        <div className="mt-1 flex justify-between text-xs text-[var(--muted)]" aria-hidden="true">
-          <span>{value.days[0].label}</span>
-          <span>{value.days[29].label}</span>
-        </div>
-        <p className="mt-2 text-xs tabular-nums text-[var(--muted)]" role="status">
-          {detail(value.days[day])}
+      {empty ? (
+        <p className="rounded-lg bg-[var(--bg2)] p-4 text-center text-[var(--muted)]" role="status">
+          {tr("usageEmpty")}
         </p>
-      </div>
-      <div className="grid grid-cols-2 gap-5 max-[720px]:grid-cols-1">
-        {(["repositories", "models"] as const).map((key) => (
-          <div key={key} className="min-w-0">
-            <h3 className="mb-2 font-semibold">{tr(key)}</h3>
-            {!value[key].length && <p className="text-[var(--muted)]">{tr("noData")}</p>}
-            {value[key].map((b) => (
-              <div key={b.label} className="mb-3">
-                <div className="flex flex-wrap justify-between gap-1 text-xs">
-                  <bdi className="break-all">{b.label}</bdi>
-                  <span className="font-mono">{number(tokens(b))}</span>
-                </div>
-                <div className="mt-1 h-1 rounded bg-[var(--line2)]">
-                  <div
-                    className="h-full rounded bg-[var(--brand)]"
-                    style={{ width: `${(100 * tokens(b)) / Math.max(1, tokens(value[key][0]))}%` }}
+      ) : (
+        <>
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-semibold">{tr("usageDaily")}</h3>
+              <select
+                aria-label={tr("usageDate")}
+                className="j-input min-h-11 w-auto tabular-nums"
+                value={selected.label}
+                onChange={(e) => select(e.target.value)}
+              >
+                {value.days.map((b) => (
+                  <option key={b.label} value={b.label}>
+                    {b.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="mt-2 flex h-24 items-stretch gap-0.5 border-b border-[var(--line)]">
+              {value.days.map((b, i) => (
+                <button
+                  key={b.label}
+                  className="flex min-w-0 flex-1 items-end justify-center"
+                  aria-pressed={b === selected}
+                  tabIndex={b === selected ? 0 : -1}
+                  onKeyDown={(e) => {
+                    const index = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: 29 }[e.key];
+                    if (index === undefined) return;
+                    e.preventDefault();
+                    const target = e.currentTarget.parentElement?.children[Math.max(0, Math.min(29, index))];
+                    if (target instanceof HTMLButtonElement) target.focus();
+                  }}
+                  aria-label={detail(b)}
+                  title={detail(b)}
+                  onFocus={() => select(b.label)}
+                  onClick={() => select(b.label)}
+                >
+                  <span
+                    className={`w-full rounded-t ${b === selected ? "bg-[var(--brand)]" : tokens(b) ? "bg-[var(--brand)] opacity-50" : "bg-[var(--line)]"}`}
+                    style={{ height: tokens(b) ? `max(3px, ${(100 * tokens(b)) / peak}%)` : "2px" }}
                   />
-                </div>
+                </button>
+              ))}
+            </div>
+            <div className="mt-1 flex justify-between text-xs text-[var(--muted)]" aria-hidden="true">
+              <span>{value.days[0].label}</span>
+              <span>{value.days[29].label}</span>
+            </div>
+            <p className="mt-2 text-xs tabular-nums text-[var(--muted)]" role="status">
+              {detail(selected)}
+            </p>
+          </div>
+          <div className="grid grid-cols-2 gap-5 max-[720px]:grid-cols-1">
+            {(["repositories", "models"] as const).map((key) => (
+              <div key={key} className="min-w-0">
+                <h3 className="mb-2 font-semibold">{tr(key)}</h3>
+                {!value[key].length && <p className="text-[var(--muted)]">{tr("noData")}</p>}
+                {value[key].map((b) => (
+                  <div key={b.label} className="mb-3">
+                    <div className="flex flex-wrap justify-between gap-1 text-xs">
+                      <bdi className="break-all">{b.label}</bdi>
+                      <span className="font-mono">{number(tokens(b))}</span>
+                    </div>
+                    <div className="mt-1 h-1 rounded bg-[var(--line2)]">
+                      <div
+                        className="h-full rounded bg-[var(--brand)]"
+                        style={{ width: `${(100 * tokens(b)) / Math.max(1, tokens(value[key][0]))}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
               </div>
             ))}
           </div>
-        ))}
-      </div>
+        </>
+      )}
       <p className="text-xs leading-5 text-[var(--muted)]">{tr("usageScope")}</p>
     </section>
   );

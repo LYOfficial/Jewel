@@ -18,7 +18,7 @@ import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
 import { subscribe, type ReplayState } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
-import { CardHead, Chip, Empty, Field, IconBox, shortId, statusKind, StreamNotice } from "./RunShared";
+import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
 import { useResource, type Resource } from "./useResource";
 import type { RunTab } from "./RunPanels";
 import "./run-panels.css";
@@ -59,6 +59,7 @@ const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m
 
 const WorkflowJobs = lazy(() => import("./WorkflowJobs"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
+const DeploymentHistory = lazy(() => import("./DeploymentHistory"));
 const NodeDisk = lazy(() => import("./NodeDisk").then((m) => ({ default: m.NodeDisk })));
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
@@ -736,18 +737,6 @@ function Layout({
           ))}
         </nav>
       </main>
-    </div>
-  );
-}
-
-function PageHead({ title, description, action }: { title: string; description?: string; action?: ReactNode }) {
-  return (
-    <div className="mb-[18px] flex flex-wrap items-end justify-between gap-4">
-      <div>
-        <h1 className="text-[25px] font-bold tracking-tight max-[820px]:text-[23px]">{title}</h1>
-        {description && <p className="mt-0.5 text-sm text-[var(--muted)]">{description}</p>}
-      </div>
-      {action}
     </div>
   );
 }
@@ -3403,173 +3392,6 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
       />
     );
   return <DeploymentHistory key={data.identity?.user.id} api={api} servers={data.servers} />;
-}
-
-type DeploymentWindow = { before?: string; after?: string };
-type DeploymentPage = {
-  items: Deployment[];
-  counts: DataState["deploymentCounts"];
-  older: boolean;
-  newer: boolean;
-  missing: boolean;
-};
-
-function DeploymentHistory({ servers, api }: { servers: Server[]; api: Api }) {
-  const { tr, time } = useLanguage();
-  const heading = useRef<HTMLHeadingElement>(null);
-  const [query, go] = useState<DeploymentWindow>({});
-  const [result, setResult] = useState<{ query: DeploymentWindow; page?: DeploymentPage }>();
-  const waiting = query !== result?.query;
-  const page = waiting ? undefined : result?.page;
-  function turn(window: DeploymentWindow) {
-    heading.current?.focus({ preventScroll: true });
-    heading.current?.scrollIntoView({ block: "start" });
-    go(window);
-  }
-  useEffect(() => {
-    const controller = new AbortController();
-    const params = new URLSearchParams({ limit: "25", ...query });
-    void api<DeploymentPage>(`/api/v1/deployments?${params}`, {
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-    })
-      .then((page) => {
-        if (!page.counts || !Array.isArray(page.items)) throw new Error();
-        if (!controller.signal.aborted) setResult({ query, page });
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setResult({ query });
-      });
-    return () => controller.abort();
-  }, [api, query]);
-  return (
-    <>
-      <PageHead
-        title={tr("deploymentsLabel")}
-        description={tr("viewDeploymentTargetsHealthChecksAndRollbacks")}
-        action={
-          <button className="j-btn min-h-11" disabled={waiting} onClick={() => go({})}>
-            <Icon name="rotate" size={15} />
-            {tr(page?.newer ? "latestJobs" : "refresh")}
-          </button>
-        }
-      />
-      <div className="j-card overflow-hidden" aria-busy={waiting}>
-        <div className="j-card-head">
-          <h2 ref={heading} tabIndex={-1} className="scroll-mt-24 text-sm font-semibold">
-            {tr("deploymentHistory")}
-          </h2>
-          {page && (
-            <span className="text-xs text-[var(--muted)]">
-              {page.counts.total} {tr("records")}
-            </span>
-          )}
-        </div>
-        {page?.missing && (
-          <p role="status" className="p-4 text-sm text-[var(--warn)]">
-            {tr("inboxExpired")}
-          </p>
-        )}
-        {waiting ? (
-          <p role="status" className="j-muted p-4 text-sm">
-            {tr("loadingHistory")}
-          </p>
-        ) : !page ? (
-          <Empty
-            title={tr("couldNotLoadDataTryAgain")}
-            action={
-              <button className="j-btn min-h-11" onClick={() => go({ ...query })}>
-                {tr("retry")}
-              </button>
-            }
-          />
-        ) : page.items.length ? (
-          <>
-            <div className="hidden divide-y divide-[var(--line2)] max-[821px]:block">
-              {page.items.map((item) => (
-                <a
-                  key={item.id}
-                  href={`#/deploys/${encodeURIComponent(item.id)}`}
-                  className="block p-4 text-sm hover:bg-[var(--bg2)]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <b className="truncate">
-                      {servers.find((s) => s.id === item.server_id)?.name ?? shortId(item.server_id)}
-                    </b>
-                    <Chip value={item.state} />
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted)]">
-                    <code>{item.revision.slice(0, 12)}</code>
-                    <time>{time(item.updated_at)}</time>
-                  </div>
-                </a>
-              ))}
-            </div>
-            <div className="overflow-auto max-[821px]:hidden">
-              <table className="w-full border-collapse text-sm">
-                <thead>
-                  <tr className="text-left text-xs text-[var(--faint)]">
-                    <th className="px-[18px] py-2.5">{tr("statusLabel")}</th>
-                    <th className="px-[18px] py-2.5">{tr("runLabel")}</th>
-                    <th className="px-[18px] py-2.5">{tr("revision")}</th>
-                    <th className="px-[18px] py-2.5">{tr("health")}</th>
-                    <th className="px-[18px] py-2.5">{tr("updatedLabel")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {page.items.map((item) => (
-                    <tr
-                      className="border-t hover:bg-[var(--bg2)]"
-                      style={{ borderColor: "var(--line2)" }}
-                      key={item.id}
-                    >
-                      <td className="px-[18px] py-3">
-                        <Chip value={item.state} />
-                      </td>
-                      <td className="px-[18px] py-3 font-mono text-xs">
-                        {item.run_id ? tr("runIdPrefix") + shortId(item.run_id) : "—"}
-                      </td>
-                      <td className="px-[18px] py-3 font-mono text-xs">
-                        <a className="text-[var(--brand)]" href={`#/deploys/${encodeURIComponent(item.id)}`}>
-                          {item.revision.slice(0, 12)}
-                        </a>
-                      </td>
-                      <td className="px-[18px] py-3">
-                        <Chip value={item.health} />
-                      </td>
-                      <td className="px-[18px] py-3 text-xs text-[var(--muted)]">{time(item.updated_at)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        ) : (
-          <Empty title={tr("noDeployments")} detail={tr("targetsAndHealthAppearOnceARun")} />
-        )}
-        {page && (page.newer || page.older) && (
-          <nav
-            aria-label={tr("deploymentHistory")}
-            className="j-divider flex flex-wrap justify-between gap-2 border-t p-3"
-          >
-            <button
-              className="j-btn min-h-11"
-              disabled={!page.newer}
-              onClick={() => turn({ after: page.items[0]?.id })}
-            >
-              {tr("inboxPrevious")}
-            </button>
-            <button
-              className="j-btn min-h-11"
-              disabled={!page.older}
-              onClick={() => turn({ before: page.items.at(-1)?.id })}
-            >
-              {tr("inboxNext")}
-            </button>
-          </nav>
-        )}
-      </div>
-    </>
-  );
 }
 
 function SettingsPage({
